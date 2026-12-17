@@ -80,6 +80,27 @@ struct Scheduler {
         #endif
         var jobEvent: UInt16?
         var alarm = IntervalTimer()
+        // PROC_PDEATHSIG is not inherited across fork. Our exec path never
+        // elevates set-ID executables, so ordinary exec preserves it.
+        var deathSignal: UInt64 = 0
+
+        mutating func procctl(_ r: UserFrame) -> ResultCode {
+            guard r.x0 & 0xffff_ffff == 0, r.x1 == 0 || r.x1 == process.pid else { return .error(22) }
+            switch r.x2 & 0xffff_ffff {
+            case 11: // PROC_PDEATHSIG_CTL
+                guard let n = UserSpace.read(r.x3, 4, { b in
+                    UInt64(b[0]) | UInt64(b[1]) << 8 | UInt64(b[2]) << 16 | UInt64(b[3]) << 24
+                }) else { return .error(14) }
+                guard n <= 128 else { return .error(22) }
+                deathSignal = n
+                return .value(0)
+            case 12: // PROC_PDEATHSIG_STATUS
+                return UserSpace.write(r.x3, 4) { $0.put(0, deathSignal, width: 4) } ? .value(0) : .error(14)
+            case 22: // PROC_WXMAP_STATUS, W+X denied by the mapper for all processes
+                return UserSpace.write(r.x3, 4) { $0.put(0, 0x8000_0000, width: 4) } ? .value(0) : .error(14)
+            default: return .error(45)
+            }
+        }
 
         mutating func complete(_ result: ResultCode, _ request: UserFrame) {
             if case .error(let code) = result, !extended.report(request, code: code) {
@@ -289,6 +310,25 @@ struct Scheduler {
         if case .waiting = slots[i]?.state { slots[i]?.state = .ready }
     }
 
+    // True when a stop or resume needs to be reported to the parent.
+    private mutating func sendToSlot(_ signal: UInt64, _ i: Int) -> Bool {
+        var changed = false
+        if slots[i]?.process.signals.takeStop(signal) == true {
+            if slots[i]?.stopped == false {
+                slots[i]?.stop(UInt16(signal))
+                changed = true
+            }
+        } else {
+            if slots[i]?.stopped == true && (signal == 19 || signal == 9) {
+                slots[i]?.stopped = false
+                changed = signal == 19
+                slots[i]?.jobEvent = changed ? 19 : nil
+            }
+            post(signal, to: i)
+        }
+        return changed
+    }
+
     private mutating func kill(_ r: UserFrame, _ process: inout Process) -> ResultCode {
         let id = Int64(Int32(truncatingIfNeeded: r.x0))
         let signal = r.x1 & 0xffff_ffff
@@ -311,20 +351,7 @@ struct Scheduler {
             if process.uid != 0 && target.uid != process.uid { denied = true; continue }
             matched = true
             if case .zombie = slots[i]?.state { continue }
-            var changed = false
-            if slots[i]?.process.signals.takeStop(signal) == true {
-                if slots[i]?.stopped == false {
-                    slots[i]?.stop(UInt16(signal))
-                    changed = true
-                }
-            } else {
-                if slots[i]?.stopped == true && (signal == 19 || signal == 9) {
-                    slots[i]?.stopped = false
-                    changed = signal == 19
-                    slots[i]?.jobEvent = changed ? 19 : nil
-                }
-                post(signal, to: i)
-            }
+            let changed = sendToSlot(signal, i)
             if changed {
                 if target.ppid == process.pid {
                     if process.signals.wantsJobEvents { postProcess(20, to: &process) }
@@ -374,7 +401,13 @@ struct Scheduler {
         task.state = .zombie(status)
         if task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
         for i in 0..<slots.count {
-            if slots[i]?.process.ppid == pid { slots[i]?.process.ppid = UInt64(root + 1) }
+            if slots[i]?.process.ppid == pid {
+                slots[i]?.process.ppid = UInt64(root + 1)
+                if case .zombie = slots[i]?.state { continue }
+                if let signal = slots[i]?.deathSignal, signal != 0, sendToSlot(signal, i) {
+                    notifyJobParent(UInt64(root + 1))
+                }
+            }
             if case .waiting = slots[i]?.state { slots[i]?.state = .ready }
         }
         wakeIO()
@@ -523,6 +556,7 @@ struct Scheduler {
                     wakeIO()
                 }
                 continue
+            case 544: result = task.procctl(r)
             case 83, 86:
                 result = task.alarm.call(r, now: clock_ticks(), hz: SystemInfo.frequency)
                 let bit: UInt64 = 1 << (task.process.pid - 1)
