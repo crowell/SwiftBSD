@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 337 | 1 | 76 |
-| native | arm64 | 414 | 333 | 1 | 80 |
+| native | amd64 | 414 | 339 | 1 | 74 |
+| native | arm64 | 414 | 335 | 1 | 78 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -394,8 +394,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 562 | `cpuset_setdomain` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 563 | `getrandom` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 564 | `getfhat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 565 | `fhlink` | absent | absent | — |
-| 566 | `fhlinkat` | absent | absent | — |
+| 565 | `fhlink` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 566 | `fhlinkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 567 | `fhreadlink` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 568 | `funlinkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 569 | `copy_file_range` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |

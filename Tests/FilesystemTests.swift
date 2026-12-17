@@ -668,6 +668,7 @@ struct FSTests {
         terminalOwnership()
         timestamps()
         try fullFilesystem()
+        volatileHandles()
         print("Filesystem tests passed")
     }
 
@@ -1820,14 +1821,19 @@ struct FSTests {
         precondition(call(161, path("/bin/sh"), 512, uid: 0) == .error(45)) // compact world
         Platform.base = linkFixture()
         UserSpace.randomWord = 0x1122_3344_5566_7788
-        precondition(call(161, path("/tmp"), 512, uid: 0) == .error(45))
+        precondition(call(161, path("/tmp"), 512, uid: 0) == .value(0))
+        precondition(fs.mountID(handle: 512, uid: 0) == .value(3))
+        precondition(call(565, 512, path("/tmp/dir"), uid: 0) == .error(1))
         precondition(call(161, path("/dev/console"), 512, uid: 0) == .error(45))
-        precondition(call(161, path("/absolute"), 512, uid: 0) == .error(45))
+        precondition(call(161, path("/absolute"), 512, uid: 0) == .value(0))
+        precondition(fs.mountID(handle: 512, uid: 0) == .value(3))
         precondition(call(160, path("/absolute"), 512, uid: 0) == .value(0))
         precondition(call(567, 512, 640, 100, uid: 0) == .value(4) && word(640, 4) == 0x706d742f)
         precondition(call(298, 512, 0, uid: 0) == .error(31)) // no symlink traversal by handle
         precondition(call(161, path("/empty"), 8180, uid: 0) == .error(14))
         precondition(call(161, path("/empty"), 512, uid: 0) == .value(0))
+        precondition(call(565, 512, path("/tmp/new"), uid: 0) == .error(18))
+        precondition(call(565, 512, path("/new"), uid: 0) == .error(30))
         precondition(word(512, 8) == (143 << 32 | 1) && word(520, 4) == 20)
         precondition(fs.mountID(handle: 512, uid: 0) == .value(1))
         precondition(fs.mountID(handle: 512, uid: 1000) == .error(1))
@@ -2022,6 +2028,42 @@ struct FSTests {
         precondition(call(5, path("/dev/zero")) == .value(4))
         precondition(call(136, path("/tmp/smoke"), 0o700) == .value(0))
         precondition(call(137, path("/tmp/smoke")) == .value(0))
+    }
+
+    static func volatileHandles() {
+        var fs = Filesystem(), child = Filesystem()
+        defer { fs.onExit(); child.onExit() }
+        func path(_ name: String, at: Int = 1) -> UInt64 {
+            let data = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(at..<(at + data.count), with: data)
+            return UInt64(at)
+        }
+        func frame(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> UserFrame {
+            UserFrame(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: n)
+        }
+        precondition(fs.call(frame(136, path("/tmp/inside"), 0o755)) == .value(0))
+        precondition(fs.call(frame(5, path("/tmp/outside"), 0xa02, 0o600)) == .value(3))
+        precondition(fs.call(frame(161, path("/tmp/outside"), 512)) == .value(0))
+        let stat = frame(553, 512, 1024)
+        precondition(fs.call(stat) == .value(0))
+        let inode = UserSpace.word(1032)
+        precondition(child.call(frame(61, path("/tmp/inside"))) == .value(0))
+        precondition(child.call(frame(565, 512, path("/hidden"))) == .error(70))
+        precondition(fs.call(frame(565, 512, path("/tmp/inside/name"))) == .value(0))
+        precondition(child.call(stat) == .value(0) && UserSpace.word(1040) == 2)
+        precondition(child.call(frame(565, 512, path("/second"))) == .value(0))
+        precondition(child.call(frame(10, path("/name"))) == .value(0))
+        precondition(child.call(frame(10, path("/second"))) == .value(0))
+        precondition(child.call(stat) == .error(70))
+        precondition(fs.call(frame(9, path("/tmp/outside"), path("/tmp/alias", at: 64)), uid: 7) == .error(1))
+        precondition(fs.call(frame(10, path("/tmp/outside"))) == .value(0))
+        precondition(fs.call(frame(6, 3)) == .value(0))
+        precondition(fs.call(frame(5, path("/tmp/outside"), 0xa02, 0o600)) == .value(3))
+        precondition(fs.call(frame(551, 3, 1024)) == .value(0) && UserSpace.word(1032) == inode)
+        precondition(fs.call(stat) == .error(70))
+        precondition(fs.call(frame(565, 512, path("/tmp/stale"))) == .error(70))
+        precondition(fs.call(frame(10, path("/tmp/outside"))) == .value(0))
+        precondition(fs.call(frame(137, path("/tmp/inside"))) == .value(0))
     }
 
     static func terminalOwnership() {

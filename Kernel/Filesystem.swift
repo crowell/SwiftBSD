@@ -251,11 +251,13 @@ struct TemporaryFile {
     }
 
     var parent = -1
-    #if XFCE
     // A secondary directory entry pins the original slot, even after
     // its initial name is removed. Link chains are never created.
     var linked: Int?
-    #endif
+    var aliases = 0
+    var links: Int { aliases + (name.count == 0 ? 0 : 1) }
+    var reusable: Bool { opens == 0 && links == 0 }
+    var handleGeneration: UInt64 = 0
     #if NETWORK && LOCAL_SOCKETS
     var socket = false
     #endif
@@ -631,11 +633,7 @@ struct Filesystem {
             #endif
             case .random: 38
             case .world(let index, _): UInt64(64 + index)
-            #if XFCE
             case .temporary(let index): UInt64(512 + Table.withVolume { $0[index].linked ?? index })
-            #else
-            case .temporary(let index): UInt64(512 + index)
-            #endif
             #if NETWORK
             case .inet(let i, _, _): UInt64(384 + i)
             #if INTERFACES
@@ -761,11 +759,7 @@ struct Filesystem {
             case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
             case .dir: 0o040555
             case .temporary(let index): Table.withVolume { volume in
-                #if XFCE
                 let i = volume[index].linked ?? index
-                #else
-                let i = index
-                #endif
                 if volume[i].isSymlink { return 0o120000 | volume[i].attributes.mode }
                 if volume[i].isFIFO { return 0o010000 | volume[i].attributes.mode }
                 #if NETWORK && LOCAL_SOCKETS
@@ -933,16 +927,11 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER && MULTIUSER
             if self == .video { links = 2 }
             #endif
-            if let i = temporaryIndex, Table.withVolume({ $0[i].name.count }) == 0 { links = 0 }
-            #if XFCE
             if case .temporary(let index) = self {
-                links += Table.withVolume { volume in
-                    var n: UInt64 = 0
-                    for i in 0..<volume.count where volume[i].linked == index { n += 1 }
-                    return n
-                }
+                links = Table.withVolume { UInt64($0[index].links) }
+            } else if let i = temporaryIndex, Table.withVolume({ $0[i].name.count }) == 0 {
+                links = 0
             }
-            #endif
             let info = metadata
             let attributes = permissions
             let times = temporaryIndex.map { index in Table.withVolume { $0[index].times } }
@@ -1258,6 +1247,7 @@ struct Filesystem {
         private var logMounted = false
         private var varTmpMounted = false
         var volume = Volume(repeating: TemporaryFile())
+        var nextHandle: UInt64 = 0
         var notify = Inotify()
         var semaphores = Ksem()
         var attributes = ExtendedAttributes()
@@ -1270,11 +1260,7 @@ struct Filesystem {
         mutating func moving(_ index: Int, to parent: Int, name: TemporaryFile.Name) {
             let dir = volume[index].isDirectory
             let cookie = notify.nextCookie()
-            #if XFCE
             let inode = volume[index].linked ?? index
-            #else
-            let inode = index
-            #endif
             notify.send(inode, Inotify.moveSelf, directory: dir)
             notify.send(volume[index].parent, Inotify.movedFrom,
                         directory: dir, name: volume[index].name, cookie: cookie)
@@ -1291,28 +1277,19 @@ struct Filesystem {
             if volume[index].name.count > 0 {
                 notify.send(volume[index].parent, event, directory: directory, name: volume[index].name)
             }
-            #if XFCE
-            if !directory && volume[index].opens != 0 {
+            if volume[index].aliases != 0 {
                 for i in 0..<volume.count where volume[i].linked == index {
                     notify.send(volume[i].parent, event, directory: false, name: volume[i].name)
                 }
             }
-            #endif
         }
 
         mutating func removing(_ i: Int, replacing: Bool = false) {
             guard notify.active != 0, !Self.onDisk(i) else { return }
             let directory = volume[i].isDirectory
-            #if XFCE
             let inode = volume[i].linked ?? i
-            var last = i == inode || volume[inode].name.count == 0
-            for j in 0..<volume.count where j != i && volume[j].linked == inode { last = false }
             if !directory { notify.send(inode, Inotify.attrib, directory: false) }
-            if last { notify.send(inode, Inotify.deleteSelf, directory: directory) }
-            #else
-            if !directory { notify.send(i, Inotify.attrib, directory: false) }
-            notify.send(i, Inotify.deleteSelf, directory: directory)
-            #endif
+            if volume[inode].links == 1 { notify.send(inode, Inotify.deleteSelf, directory: directory) }
             if !replacing {
                 notify.send(volume[i].parent, Inotify.delete, directory: directory, name: volume[i].name)
             }
@@ -1417,7 +1394,7 @@ struct Filesystem {
                 BaseImage.visit(directory) { name, child in
                     guard let info = BaseImage.stat(child), info.mode & 0o170000 == 0o040000 else { return true }
                     for i in 0..<table.volume.count where !onDisk(i) &&
-                        table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
+                        table.volume[i].reusable {
                         table.volume[i] = TemporaryFile()
                         table.attributes.clear(i)
                         table.volume[i].name = TemporaryFile.Name(name)
@@ -1908,14 +1885,10 @@ struct Filesystem {
                     }
                     return .error(2)
                 }
-                #if XFCE
                 if !changingName || i < path.count, case .temporary(let slot) = child,
                    let inode = Table.withVolume({ $0[slot].linked }) {
                     match = .temporary(inode)
                 } else { match = child }
-                #else
-                match = child
-                #endif
             }
             if match.isSymlink, i < path.count || (follow && !changingName && !mkdir) {
                 guard links < 32 else { return .error(62) } // ELOOP
@@ -1954,6 +1927,7 @@ struct Filesystem {
     // confers no authority: every consumer independently requires root.
     static let rootType: UInt64 = 143
     private static let handleGeneration = cpu_random()
+    private static let tmpFSID: UInt64 = 135 << 32 | 3 // matches statfs
 
     // Hard links share the canonical image inode. Re-resolve its name in
     // the current namespace, so a covered vnode under /dev, /tmp, /data
@@ -1970,6 +1944,75 @@ struct Filesystem {
         } ?? nil
     }
 
+    // Issue a generation lazily, pinned to the inode, never to one of
+    // its names. Reusing a slot resets its token but not the mount counter.
+    private static func temporaryGeneration(_ index: Int) -> UInt64 {
+        Table.access { table in
+            if table.volume[index].handleGeneration == 0 {
+                repeat {
+                    guard table.nextHandle != .max else { return 0 }
+                    table.nextHandle += 1
+                } while table.nextHandle == handleGeneration
+                table.volume[index].handleGeneration = table.nextHandle ^ handleGeneration
+            }
+            return table.volume[index].handleGeneration
+        }
+    }
+
+    private func visible(_ directory: Directory) -> Bool {
+        if root == .root { return true }
+        var current = directory
+        // A temporary mount is either directly under / or under /var.
+        for _ in 0..<(Table.withVolume { $0.count } + 3) {
+            if current == root { return true }
+            if current == .root { break }
+            current = current.parent
+        }
+        return false
+    }
+
+    private func temporaryNode(_ inode: UInt64, generation: UInt64) -> Node? {
+        if inode < 512 {
+            let dir: Directory
+            switch inode {
+            case 15: dir = .tmp
+            case 16: dir = .run
+            case 17: dir = .varTmp
+            case 18: dir = .log
+            case 19: dir = .msgs
+            default: return nil
+            }
+            guard generation == Self.handleGeneration, visible(dir) else { return nil }
+            let present = dir.fixedPath { path in
+                visiblePath(path) { name in
+                    if case .found(.dir(let entry)) = resolve(name, uid: 0) { return entry == dir }
+                    return false
+                }
+            }
+            return present == true ? .dir(dir) : nil
+        }
+        let count = Table.withVolume { $0.count }
+        guard inode - 512 < UInt64(count) else { return nil }
+        let i = Int(inode - 512)
+        guard !Table.onDisk(i), Table.withVolume({
+            $0[i].handleGeneration == generation && $0[i].linked == nil && $0[i].links > 0
+        }) else { return nil }
+        if Table.withVolume({ $0[i].isDirectory }) {
+            return visible(.scratch(i)) ? .dir(.scratch(i)) : nil
+        }
+        // An inode may still be visible via another name after its first
+        // name was unlinked or moved beyond the process root.
+        if root == .root { return .temporary(i) }
+        for j in 0..<count {
+            let parent = Table.withVolume { volume -> Int? in
+                guard volume[j].name.count > 0, j == i || volume[j].linked == i else { return nil }
+                return volume[j].parent
+            }
+            if let parent, visible(.temporary(parent)) { return .temporary(i) }
+        }
+        return nil
+    }
+
     private func getHandle(_ r: UserFrame, uid: UInt64) -> ResultCode {
         let at = r.x8 == 564
         let flags = at ? UInt32(truncatingIfNeeded: r.x3) : (r.x8 == 160 ? 0x200 : 0)
@@ -1981,17 +2024,30 @@ struct Filesystem {
         case .error(let error): return .error(error)
         case .missing: return .error(2)
         case .found(let entry):
-            guard entry.mount == 1, let info = entry.metadata else { return .error(45) }
-            guard let canonical = imageNode(info.inode, uid: uid)?.metadata,
-                  canonical.mode == info.mode, canonical.size == info.size,
-                  canonical.uid == info.uid, canonical.gid == info.gid else { return .error(70) }
+            let fsid, inode, generation: UInt64
+            if entry.mount == 3 {
+                guard Self.handleGeneration != 0 else { return .error(5) }
+                fsid = Self.tmpFSID
+                inode = entry.inode
+                generation = entry.temporaryIndex.map(Self.temporaryGeneration) ?? Self.handleGeneration
+                guard generation != 0 else { return .error(5) }
+                guard temporaryNode(inode, generation: generation) == entry else { return .error(70) }
+            } else {
+                guard entry.mount == 1, let info = entry.metadata else { return .error(45) }
+                guard let canonical = imageNode(info.inode, uid: uid)?.metadata,
+                      canonical.mode == info.mode, canonical.size == info.size,
+                      canonical.uid == info.uid, canonical.gid == info.gid else { return .error(70) }
+                fsid = Self.rootType << 32 | 1
+                inode = info.inode
+                generation = Self.handleGeneration
+            }
             guard Self.handleGeneration != 0 else { return .error(5) }
             return UserSpace.write(at ? r.x2 : r.x1, 28) { bytes in
-                bytes.put(0, Self.rootType << 32 | 1)
+                bytes.put(0, fsid)
                 bytes.put(8, 20, width: 4) // fid_len and zero reserved field
-                bytes.put(12, info.inode, width: 4)
-                bytes.put(16, ~info.inode, width: 4)
-                bytes.put(20, Self.handleGeneration)
+                bytes.put(12, inode, width: 4)
+                bytes.put(16, ~inode, width: 4)
+                bytes.put(20, generation)
             } ? .value(0) : .error(14)
         }
     }
@@ -2003,8 +2059,12 @@ struct Filesystem {
         }) else { return .error(14) }
         guard uid == 0 else { return .error(1) }
         let inode = pair & 0xffff_ffff
-        guard fsid == Self.rootType << 32 | 1, header == 20, pair >> 32 == ~inode & 0xffff_ffff,
-              generation != 0, generation == Self.handleGeneration,
+        guard header == 20, pair >> 32 == ~inode & 0xffff_ffff, generation != 0 else { return .error(70) }
+        if fsid == Self.tmpFSID {
+            guard let entry = temporaryNode(inode, generation: generation) else { return .error(70) }
+            return .found(entry)
+        }
+        guard fsid == Self.rootType << 32 | 1, generation == Self.handleGeneration,
               let entry = imageNode(inode, uid: uid) else { return .error(70) } // ESTALE
         return .found(entry)
     }
@@ -2116,7 +2176,7 @@ struct Filesystem {
             var used = 0, count = 0
             for i in 0..<volume.count where Table.onDisk(i) == disk {
                 count += 1
-                if volume[i].name.count > 0 || volume[i].opens > 0 { used += 1 }
+                if !volume[i].reusable { used += 1 }
             }
             return (used, count, disk ? 65536 : Table.volatileCapacity)
         }
@@ -2230,7 +2290,7 @@ struct Filesystem {
         return Table.access { table in
             let disk = Table.onDisk(parent)
             for i in 0..<table.volume.count where Table.onDisk(i) == disk &&
-                table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
+                table.volume[i].reusable {
                 table.changed(i)
                 table.volume[i] = TemporaryFile()
                 if !disk { table.attributes.clear(i) }
@@ -2258,6 +2318,71 @@ struct Filesystem {
                 return .found(directory ? .dir(.scratch(i)) : .temporary(i))
             }
             return .error(28) // ENOSPC
+        }
+    }
+
+    // kern_linkat and kern_fhlinkat share the destination operation.
+    // link follows the source symlink. linkat does so only when requested.
+    private func hardLink(_ r: UserFrame, fd: Int, uid: UInt64) -> ResultCode {
+        let source: Lookup
+        let path: UInt64
+        let destination: Int
+        switch r.x8 {
+        case 565, 566:
+            guard uid == 0 else { return .error(1) }
+            source = handleLookup(r.x0, uid: uid)
+            path = r.x8 == 565 ? r.x1 : r.x2
+            destination = r.x8 == 565 ? -100 : Int(Int32(truncatingIfNeeded: r.x1))
+        case 495:
+            let flags = UInt32(truncatingIfNeeded: r.x4)
+            guard flags & ~0x6400 == 0 else { return .error(22) }
+            source = UserSpace.string(r.x1, limit: 1024, tooLong: Lookup.error(63)) { name in
+                let result = resolve(name, at: fd, allowEmpty: flags & 0x4000 != 0, uid: uid,
+                                     follow: flags & 0x400 != 0, beneath: flags & 0x2000 != 0)
+                if name.isEmpty, uid != 0, case .found = result { return .error(1) }
+                return result
+            } ?? .error(14)
+            path = r.x3
+            destination = Int(Int32(truncatingIfNeeded: r.x2))
+        default:
+            source = lookup(r.x0, uid: uid)
+            path = r.x1
+            destination = -100
+        }
+        let entry: Node
+        switch source {
+        case .missing: return .error(2)
+        case .error(let e): return .error(e)
+        case .found(let node): entry = node
+        }
+        guard entry.directory == nil else { return .error(1) }
+        switch lookup(path, at: destination, uid: uid, follow: false) {
+        case .found: return .error(17)
+        case .error(let e): return .error(e)
+        case .missing(let dir, let name):
+            guard Node.dir(dir).mount == entry.mount else { return .error(18) }
+            guard case .temporary(let i) = entry else { return .error(entry.mount == 1 ? 30 : 45) }
+            guard !Table.onDisk(i) else { return .error(45) }
+            // Preserve the existing owner-only hard link policy.
+            if let error = Table.withVolume({ volume -> UInt64? in
+                guard volume[i].links > 0 else { return 2 }
+                #if NETWORK && LOCAL_SOCKETS
+                if volume[i].socket { return 45 }
+                #endif
+                return uid == 0 || uid == volume[i].attributes.uid ? nil : 1
+            }) { return .error(error) }
+            switch create(in: dir, name: name, mode: 0, uid: uid, directory: false) {
+            case .error(let e): return .error(e)
+            case .found(.temporary(let new)):
+                Table.access { table in
+                    table.volume[new].linked = i
+                    table.volume[i].aliases += 1
+                    if let now = FileTime.now { table.volume[i].times.changed = now }
+                    table.notify.send(i, Inotify.attrib, directory: false)
+                }
+                return .value(0)
+            default: return .error(5)
+            }
         }
     }
 
@@ -2293,11 +2418,7 @@ struct Filesystem {
     // sticky directory only root, the directory owner or the entry owner
     // may remove it. The file's own write bit does not control unlink.
     private func removalError(_ index: Int, uid: UInt64) -> UInt64? {
-        #if XFCE
         let (parent, owner) = Table.withVolume { ($0[index].parent, $0[$0[index].linked ?? index].attributes.uid) }
-        #else
-        let (parent, owner) = Table.withVolume { ($0[index].parent, $0[index].attributes.uid) }
-        #endif
         let dir = Node.dir(.temporary(parent))
         if let e = dir.access(3, uid: uid, groups: groups) { return e }
         if uid == 0 || uid == owner || dir.mode & 0o1000 == 0 { return nil }
@@ -2329,15 +2450,15 @@ struct Filesystem {
         Table.access { $0.removing(index) }
         Table.edit(index) { volume in
             let parent = volume[index].parent
-            if parent >= 0, !Table.onDisk(index), let now = FileTime.now {
-                volume[parent].times.touch(now)
+            if !Table.onDisk(index), let now = FileTime.now {
+                if parent >= 0 { volume[parent].times.touch(now) }
+                let inode = volume[index].linked ?? index
+                volume[inode].times.changed = now
             }
-            #if XFCE
             if let target = volume[index].linked {
-                volume[target].opens -= 1
+                volume[target].aliases -= 1
                 volume[index].linked = nil
             }
-            #endif
             volume[index].name.count = 0
             volume[index].parent = -1
         }
@@ -2381,9 +2502,7 @@ struct Filesystem {
             if flags == 1 { return .error(17) } // AT_RENAME_NOREPLACE, even for the same vnode
             guard let old = entry.temporaryIndex else { return .error(30) }
             if old == index { return .value(0) }
-            #if XFCE
             if Table.withVolume({ ($0[old].linked ?? old) == ($0[index].linked ?? index) }) { return .value(0) }
-            #endif
             if !exchange {
                 if from.directory == nil && entry.directory != nil { return .error(21) }
                 if from.directory != nil && entry.directory == nil { return .error(20) }
@@ -2414,7 +2533,12 @@ struct Filesystem {
                 let old = volume[index].parent
                 if old >= 0 { volume[old].times.touch(now) }
                 if parent >= 0 { volume[parent].times.touch(now) }
-                if let replaced { volume[replaced].times.changed = now }
+                let inode = volume[index].linked ?? index
+                volume[inode].times.changed = now
+                if let replaced {
+                    let other = volume[replaced].linked ?? replaced
+                    volume[other].times.changed = now
+                }
             }
             if let replaced {
                 if exchange {
@@ -2423,12 +2547,10 @@ struct Filesystem {
                     volume[replaced].parent = volume[index].parent
                     volume[replaced].name = volume[index].name
                 } else {
-                    #if XFCE
                     if let target = volume[replaced].linked {
-                        volume[target].opens -= 1
+                        volume[target].aliases -= 1
                         volume[replaced].linked = nil
                     }
-                    #endif
                     volume[replaced].name.count = 0
                     volume[replaced].parent = -1
                 }
@@ -4178,42 +4300,7 @@ struct Filesystem {
                 default: return .error(2)
                 }
             }
-        #if XFCE
-        case 9, 495: // link and linkat on volatile regular files (ICE locks)
-            let at = r.x8 == 495
-            if at && r.x4 & 0xffff_ffff & ~0x400 != 0 { return .error(22) }
-            let index: Int
-            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, follow: at && r.x4 & 0x400 != 0) {
-            case .missing: return .error(2)
-            case .error(let e): return .error(e)
-            case .found(.temporary(let i)): index = i
-            case .found: return .error(1)
-            }
-            guard !Table.onDisk(index), Table.withVolume({
-                #if NETWORK && LOCAL_SOCKETS
-                if $0[index].socket { return false }
-                #endif
-                return uid == 0 || uid == $0[index].attributes.uid
-            }) else { return .error(1) }
-            let toFD = at ? Int(Int32(truncatingIfNeeded: r.x2)) : -100
-            switch lookup(at ? r.x3 : r.x1, at: toFD, uid: uid, changingName: true) {
-            case .found: return .error(17)
-            case .error(let e): return .error(e)
-            case .missing(let dir, let name):
-                guard let parent = dir.temporaryParent, !Table.onDisk(parent) else { return .error(18) }
-                switch create(in: dir, name: name, mode: 0, uid: uid, directory: false) {
-                case .error(let e): return .error(e)
-                case .found(.temporary(let new)):
-                    Table.withVolume {
-                        $0[new].linked = index
-                        $0[index].opens += 1
-                    }
-                    Table.access { $0.notify.send(index, Inotify.attrib, directory: false) }
-                    return .value(0)
-                default: return .error(5)
-                }
-            }
-        #endif
+        case 9, 495, 565, 566: return hardLink(r, fd: fd, uid: uid)
         case 128, 501, 602: // rename, renameat, renameat2
             let at = r.x8 != 128
             let flags = r.x8 == 602 ? UInt32(truncatingIfNeeded: r.x4) : 0
