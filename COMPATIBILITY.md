@@ -38,9 +38,9 @@ logs and shared build artifacts separate.
 make check-all
 make audit-base
 make check-vm-full check-vm-xfce
-make check-abi
-make check-threads
-make check-ipc
+make check-reference REFERENCE_FLAGS=--fetch
+make observe-abi
+make check-stack
 make check-network check-storage check-system
 make gaps-xfce ACCEL=hvf
 make gaps-xfce-x86_64
@@ -71,6 +71,32 @@ Check return values, errno, output memory and visible side effects. Print
 For behavior that differs between environments, run the same input on a
 stock FreeBSD reference system and explicitly identify SwiftBSD-only
 expectations. An upstream ATF/Kyua run is still needed.
+
+## What the syscall tests cover
+
+`make check-reference` runs the ABI probes, the pthread workload and three
+local IPC tests on each SwiftBSD architecture. It boots each stock
+15.2-RELEASE GENERIC kernel from verified media in a disposable QEMU
+snapshot, checks the SHA-256 of each test binary inside FreeBSD and requires
+the same probe success markers and zero exit statuses. Omit
+`REFERENCE_FLAGS=--fetch` after the first run. See the
+[reference guide](Tools/abi/README.md#compare-real-kernels) for intentional
+differences and instructions for rerunning one failing program.
+
+There are three different measurements. The [inventory](Tools/abi/coverage.md)
+counts source paths across build profiles. `make observe-abi` reports calls
+actually entered by a diagnostic ABI guest, including setup and shutdown.
+The reference probes assert specific results, errors and side effects. A
+single probe can use many calls, and a successful return can still hide an
+untested error path.
+
+| Area | Exercised behavior and limits |
+| --- | --- |
+| Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Extended attributes are volatile. Handles require root and expire with the read-only release mount. Descriptor execution is limited to ELF files. |
+| Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The system runs one CPU. Shared-address-space `rfork` remains unsupported. |
+| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. Shared memory has eight segments of up to 8 MiB each and eight attachments per process. POSIX `shm_open2` remains absent. |
+| Asynchronous I/O | Regular-file operations and memory locking run on later kernel entries. The current implementation accepts up to 16 requests per process and eight vectors per request with `SIGEV_NONE`. |
+| Time | POSIX timers, timer descriptors, per-thread and process CPU time, and privileged changes to the guest wall clock. Clock adjustments and kernel environment changes disappear on reboot. |
 
 ## Remaining work, in priority order
 

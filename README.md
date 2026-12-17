@@ -193,7 +193,10 @@ temporary services to host loopback and resolve a test name inside the guest.
 | `make check-system` | Full rc, login, job control, ifconfig, gateway ping, disk write and shutdown on both CPUs |
 | `make check-threads` | Dynamically linked FreeBSD pthreads on both CPUs, including TLS, signals and timed waits |
 | `make check-abi` | FreeBSD libc probes in [Tests/abi](Tests/abi) on both CPUs |
-| `make check-ipc` | Descriptor passing, pseudoterminal I/O, foreground signals and a real shell |
+| `make check-ipc` | Descriptor passing, directory-relative local sockets, pseudoterminal I/O, foreground signals and a real shell |
+| `make check-reference REFERENCE_FLAGS=--fetch` | Run the same ABI, pthread and IPC binaries on both SwiftBSD guests and stock FreeBSD 15.2 GENERIC on both CPUs. Omit the fetch flag after caching the images. |
+| `make observe-abi` | Record native calls reached by the ABI workload and distinguish successful returns, errors and unsupported operations |
+| `make check-stack` | Check fixed Swift stack frames in both desktop kernel objects |
 | `make check-vm-xfce` | All 32 desktop process slots with copy-on-write isolation on both CPUs |
 | `make gaps-xfce ACCEL=hvf`, `make gaps-xfce-x86_64` | Trace unsupported operations in real desktop applications |
 | `make check-xfce` | Stock Xfce windows, pixels, pointer and keyboard on both CPUs |

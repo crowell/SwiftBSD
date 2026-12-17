@@ -6,7 +6,7 @@ needed. Git is only required for revision lookup and pinning.
 
 ```sh
 src=/path/to/freebsd-src
-python3 -B Tools/abi/test_audit.py
+python3 -B -m unittest discover -s Tools/abi -p 'test_*.py'
 python3 -B Tools/abi/audit.py "$src" --check
 python3 -B Tools/abi/audit.py "$src" --ref release/15.2.0 --expect release --check
 python3 -B Tools/abi/audit.py "$src" --ref HEAD --json > /tmp/swiftbsd-abi.json
@@ -126,6 +126,10 @@ python3 -B Tools/abi/reference.py amd64 --only notify ksem
 python3 -B Tools/abi/reference.py arm64 --also .build/ipc.img --only socketat
 ```
 
+A full run rejects a volume with missing or unexpected test names. Use
+`--only` for an explicit subset. Rebuild the volume after editing a probe
+because its name alone cannot detect a changed source file.
+
 The runner checks the SHA-256 of the release disk, boots it through EFI
 with writes redirected to a temporary snapshot and disables guest networking.
 It copies the ELF files directly from the SwiftBSD test volume to a read-only
@@ -140,7 +144,11 @@ The runner exports `STOCK_FREEBSD_TEST=1` in the reference shell for explicit
 differences. FreeBSD can defer MADV_FREE reclamation, permit writable code
 on request, vary normal priorities and quantum under ULE, and allow root to
 select FIFO and round-robin scheduling. SwiftBSD checks its own stricter W^X
-policy, immediate reclamation and fixed scheduling behavior. A passing probe
+policy, immediate reclamation and fixed scheduling behavior. FreeBSD UFS2
+can decline an atomic name exchange that the SwiftBSD temporary filesystem
+must complete. The wall-time probe steps and slews the clock **inside the
+disposable guest**, then restores its prior value plus elapsed time. Never set
+the stock test flag on a production system. A passing probe
 covers the exercised inputs only. This suite does not replace upstream Kyua.
 
 ## Measure the calls the ABI workload reaches
