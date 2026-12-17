@@ -140,7 +140,12 @@ def payload(path, probes):
             entry = tarfile.TarInfo(name)
             entry.size, entry.mode = len(contents), 0o755
             archive.addfile(entry, io.BytesIO(contents))
-        for name, program in sorted(probes.items()):
+        # The no-daemon NLM probe runs before ifoff enables lo0.
+        # Otherwise the stock kernel retries rpcbind for 25 s each
+        # on IPv6 and IPv4 instead of getting an immediate route error.
+        order = sorted(probes, key=lambda key: (key != "rpc", key))
+        for name in order:
+            program = probes[name]
             binary = name + "-probe"
             add(binary, program)
             h = hashlib.sha256(program).hexdigest()
