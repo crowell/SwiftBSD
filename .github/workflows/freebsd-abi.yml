@@ -30,6 +30,8 @@ jobs:
           persist-credentials: false
       - name: Test the parser and routing inventory
         run: python3 -B Tools/abi/test_audit.py
+      - name: Check the published release inventory
+        run: python3 -B Tools/abi/coverage.py --check
       - name: Fetch FreeBSD syscall definitions
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
