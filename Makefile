@@ -236,3 +236,10 @@ check-all:
 check-vm: .build/vm.elf $(QEMU_DEP)
 	python3 Tests/boot.py --vm $(QEMU) $(QFLAGS) -kernel $<
 	$(MAKE) -f Arch/x86_64/Makefile check-vm
+
+.PHONY: audit-base
+.build/base-executables: Tests/BaseExecutables.swift Kernel/BaseImage.swift Kernel/ELF.swift Kernel/InitialStack.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -O -module-cache-path .build/host-cache $^ -o $@
+audit-base: .build/base-executables .build/base.img
+	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/base.img
+	.build/base-executables .build/base.img .build/x86_64/base.img
