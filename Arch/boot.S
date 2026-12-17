@@ -76,12 +76,12 @@ arm64_has_bti:
 .global enable_mmu
 enable_mmu:
     // 39-bit TTBR0, 4 KiB granule, inner shareable WBWA, no TTBR1.
-    // 32-bit physical addresses. MAIR 0 = normal WBWA, 1 = device nGnRnE.
+    // 36-bit physical addresses. MAIR 0 = normal WBWA, 1 = device nGnRnE.
     dsb sy
     msr ttbr0_el1, x0
     mov x0, #0xff
     msr mair_el1, x0
-    ldr x0, =0x803519
+    ldr x0, =0x100803519
     msr tcr_el1, x0
     isb
     tlbi vmalle1

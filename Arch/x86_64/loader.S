@@ -122,8 +122,8 @@ stage2:
     movw $bad_random, %si
     jz fatal
 
-    // The kernel, its page tables, user pages and fork snapshot all live
-    // inside this fixed physical arena. Require one contiguous usable record.
+    // Require a contiguous usable E820 record for each fixed physical arena.
+    // The package desktop also uses [4,5) GiB beyond the PCI hole.
     xorl %ebx, %ebx
 memory_map:
     movw $0x5000, %di
@@ -144,6 +144,41 @@ memory_map:
 1:
     cmpl $1, 16(%di)
     jne next_entry
+#if XFCE && PACKAGES
+    // Records may arrive in either order. Reject wrapped 64-bit ranges.
+    movl (%di), %eax
+    movl 4(%di), %edx
+    addl 8(%di), %eax
+    adcl 12(%di), %edx
+    jc next_entry
+    cmpl $1, 4(%di)
+    ja next_entry
+    jb check_high_end
+    cmpl $0, (%di)
+    jne next_entry
+check_high_end:
+    cmpl $1, %edx
+    jb check_low
+    ja high_covered
+    cmpl $0x40000000, %eax
+    jb check_low
+high_covered:
+    orb $2, arena_mask
+check_low:
+    cmpl $0, 4(%di)
+    jne check_arenas
+    cmpl $0x10000000, (%di)
+    ja check_arenas
+    testl %edx, %edx
+    jnz low_covered
+    cmpl $0xbf000000, %eax
+    jb check_arenas
+low_covered:
+    orb $1, arena_mask
+check_arenas:
+    cmpb $3, arena_mask
+    je memory_ready
+#else
     cmpl $0, 4(%di)
     jne next_entry
     movl (%di), %eax
@@ -153,14 +188,13 @@ memory_map:
     jne memory_ready
     addl 8(%di), %eax
     jc memory_ready
-#if XFCE && PACKAGES
-    cmpl $0xbf000000, %eax
-#elif XFCE
+#if XFCE
     cmpl $0x40000000, %eax
 #else
     cmpl $0x28000000, %eax
 #endif
     jae memory_ready
+#endif
 next_entry:
     testl %ebx, %ebx
     jnz memory_map
@@ -305,7 +339,14 @@ kernel_read:
     .quad 8
 destination: .long 0x10000000
 remaining: .long KERNEL_CHUNKS
+#if XFCE && PACKAGES
+arena_mask: .byte 0
+bad_memory: .asciz "SwiftBSD: need usable RAM at 256-3056 MiB and 4096-5120 MiB"
+#elif XFCE
+bad_memory: .asciz "SwiftBSD: need usable RAM at 256-1024 MiB"
+#else
 bad_memory: .asciz "SwiftBSD: need usable RAM from 256 through 640 MiB"
+#endif
 bad_random: .asciz "SwiftBSD: enable CPU RDRAND support for FreeBSD user programs"
 bad_cpu: .asciz "SwiftBSD: need x86-64 with NX"
 bad_a20: .asciz "SwiftBSD: cannot enable A20"

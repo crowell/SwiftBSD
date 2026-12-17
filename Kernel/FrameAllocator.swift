@@ -2,11 +2,11 @@
 // all ownership metadata outside user memory and modify it on one CPU.
 struct FrameAllocator {
     #if XFCE && PACKAGES
-    // Allow for transient allocation of both old and new catalogue
-    // buffers during realloc while the desktop stays resident.
-    static let capacity = 196608
-    private var available = InlineArray<3072, UInt64>(repeating: .max)
-    typealias Owners = InlineArray<196608, UInt8>
+    // 1 GiB above the PCI hole plus the original 768 MiB below 4 GiB.
+    static let highCount = 262144
+    static let capacity = highCount + 196608
+    private var available = InlineArray<7168, UInt64>(repeating: .max)
+    typealias Owners = InlineArray<458752, UInt8>
     #elseif XFCE
     // 640 MiB ending at the ARM64 supervisor alias or the x86 base image.
     static let capacity = 163840

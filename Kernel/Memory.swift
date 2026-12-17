@@ -286,7 +286,12 @@ enum UserSpace {
         precondition(tables + tableBytes * 2 * pidMax <= PackagePayload.base && PackagePayload.end <= 0xc000_0000)
         let storage = scratch + 4 * page
         let frames = scratch + 5 * page
-        RAM.zero(storage, 2 * page)
+        let upperFrames = scratch + 6 * page
+        RAM.zero(storage, 3 * page)
+        RAM.set(low + (upperPool >> 30) * 8, upperFrames | 3 | nx)
+        for i in 0..<UInt64(512) {
+            RAM.set(upperFrames + 8 * i, (upperPool + i * block) | nx | 0x83)
+        }
         RAM.set(low + 2 * 8, storage | 3 | nx)
         RAM.set(low + 5 * 8, frames | 3 | nx)
         for i in (tables / block)..<(PackagePayload.end / block) {
@@ -372,7 +377,8 @@ enum UserSpace {
         precondition(tableLimit <= 0x1_0000_0000)
         RAM.zero(scratch, 2 * page)
         RAM.set(root + 24, scratch | 3)
-        RAM.set(root + 32, aliasDirectory | 3)
+        RAM.set(root + (upperPool >> 30) * 8, upperPool | normal | 1 | pxn | uxn)
+        RAM.set(root + (alias >> 30) * 8, aliasDirectory | 3)
         for i in (PackagePayload.base / block)..<(tableLimit / block) {
             RAM.set(scratch + 8 * (i & 511), i * block | normal | 1 | pxn | uxn)
         }
@@ -405,11 +411,17 @@ enum UserSpace {
     // protections. The supervisor alias is always NX and never user accessible.
     // The upper levels, kernel and direct physical mapping remain resident.
     static let pidMax = ProcessCapacity.count
-    private static let poolEnd = pool + UInt64(FrameAllocator.capacity) * page
     #if XFCE && PACKAGES
-    // One shared supervisor-only directory at 4 GiB covers the active
-    // process. Keep all 32 table pairs outside the frame and DMA pools.
-    private static let alias: UInt64 = 0x1_0000_0000
+    private static let upperPool: UInt64 = 4 << 30
+    private static let upperCount = FrameAllocator.highCount
+    #else
+    private static let upperCount = 0
+    #endif
+    private static let poolEnd = pool + UInt64(FrameAllocator.capacity - upperCount) * page
+    #if XFCE && PACKAGES
+    // Leave slots 4 and 5 for upper RAM and the amd64 low frame alias.
+    // Slot 6 is a supervisor-only view of the active process.
+    private static let alias: UInt64 = 6 << 30
     #if arch(x86_64)
     private static let tables: UInt64 = 0x8800_0000
     private static let aliasDirectory = scratch + 3 * page
@@ -438,7 +450,7 @@ enum UserSpace {
     // A dedicated page between the current-root word and the leaf
     // tables. Neither the user nor its supervisor alias can write it.
     private static let zeroPage = current + page
-    private static let addressMask: UInt64 = 0xffff_f000
+    private static let addressMask: UInt64 = 0x1_ffff_f000
     private static var leaves: UInt64 { RAM.get(current) }
 
     #if arch(arm64)
@@ -612,10 +624,12 @@ enum UserSpace {
         RAM.zero(sparseDirectory, 8 * page + pidMax * sparseSlots * 8)
         for i in 0..<UInt64(8) {
             let entry = sparseDirectory + i * page
+            let address = AnonymousMemory.sparseStart + (i < 4 ? 0 : alias) + ((i % 4) << 30)
+            let offset = (address >> 30) * 8
             #if arch(x86_64)
-            RAM.set(low + (8 + i) * 8, entry | (i < 4 ? 7 : 3 | nx))
+            RAM.set(low + offset, entry | (i < 4 ? 7 : 3 | nx))
             #else
-            RAM.set(root + (8 + i) * 8, entry | 3)
+            RAM.set(root + offset, entry | 3)
             #endif
         }
     }
@@ -784,7 +798,7 @@ enum UserSpace {
     private static func acquire() -> UInt64 {
         // Callers check the entire operation's budget before touching PTEs.
         guard let index = unsafe frames.take() else { preconditionFailure() }
-        return pool + UInt64(index) * page
+        return frameAddress(index)
     }
 
     // Bit 58 is software-owned in these arm64 and amd64 leaf formats.
@@ -852,7 +866,7 @@ enum UserSpace {
         mutating func destroy() { _ = resize(0) }
 
         func clearTail(from offset: Int) {
-            let pa = pool + UInt64(frame(offset / 4096)) * page
+            let pa = frameAddress(frame(offset / 4096))
             let within = UInt64(offset) & mask
             RAM.zero(pa + within, page - within)
         }
@@ -862,7 +876,7 @@ enum UserSpace {
         func withChunk<T>(at offset: Int, count n: Int, _ body: (Span<UInt8>) -> T) -> T? {
             guard offset >= 0, n > 0, n <= count * 4096 - offset else { return nil }
             let within = offset & 4095
-            let pa = pool + UInt64(frame(offset / 4096)) * page + UInt64(within)
+            let pa = frameAddress(frame(offset / 4096)) + UInt64(within)
             return RAM.read(pa, min(n, 4096 - within), body)
         }
 
@@ -876,7 +890,7 @@ enum UserSpace {
             while moved < n {
                 let start = offset + moved
                 let within = start & 4095
-                let pa = pool + UInt64(frame(start / 4096)) * page + UInt64(within)
+                let pa = frameAddress(frame(start / 4096)) + UInt64(within)
                 let part = min(n - moved, 4096 - within)
                 let user = address + UInt64(moved)
                 if writing {
@@ -908,7 +922,7 @@ enum UserSpace {
                   prot == 0 || prot == 1 || prot == 3 && (!shared || writable),
                   mappingLimit(address, UInt64(n) * page, replacing: false) != nil else { return false }
             for i in 0..<n {
-                let pa = pool + UInt64(frame(i + start)) * page
+                let pa = frameAddress(frame(i + start))
                 let leaf = slot(address + UInt64(i) * page)
                 if shared {
                     bind(leaf, pa, prot)
@@ -1014,7 +1028,7 @@ enum UserSpace {
     private static func sharedFrame(_ backing: UInt64) -> Int? {
         guard backing & (external | 1) == (external | 1) else { return nil }
         let pa = backing & addressMask
-        guard pa >= pool, pa < poolEnd else { return nil }
+        guard inPool(pa) else { return nil }
         return frameIndex(pa)
     }
 
@@ -1066,7 +1080,7 @@ enum UserSpace {
     // and explicitly shared device pages have their own permanent backing.
     private static func charged(_ backing: UInt64) -> Bool {
         let pa = backing & addressMask
-        return pa == zeroPage || (pa >= pool && pa < poolEnd && backing & external == 0)
+        return pa == zeroPage || (inPool(pa) && backing & external == 0)
     }
 
     // The last 14 MiB before the frame pool are already supervisor-mapped
@@ -1103,7 +1117,7 @@ enum UserSpace {
         let backing = RAM.get(leaf + tableBytes)
         guard backing & (anonymous | heap | external | UserPage.executable) == anonymous else { return }
         let pa = backing & addressMask
-        guard pa >= pool, pa < poolEnd, RAM.get(leaf) & (wired | copyOnWrite | sharedReadOnly) == 0,
+        guard inPool(pa), RAM.get(leaf) & (wired | copyOnWrite | sharedReadOnly) == 0,
               unsafe !frames.shared(frameIndex(pa)) else { return }
         let index = SwapDevice.take(leaf)
         relocate(leaf, to: swapStart + UInt64(index) * page)
@@ -1241,9 +1255,29 @@ enum UserSpace {
         #endif
     }
 
+    // Allocate from the upper bank first so ordinary desktop operations
+    // exercise the extended physical addresses, including fork and swap.
+    private static func inPool(_ pa: UInt64) -> Bool {
+        #if XFCE && PACKAGES
+        if pa >= upperPool { return pa < upperPool + UInt64(upperCount) * page }
+        #endif
+        return pa >= pool && pa < poolEnd
+    }
+
+    private static func frameAddress(_ index: Int) -> UInt64 {
+        precondition(index >= 0 && index < FrameAllocator.capacity)
+        #if XFCE && PACKAGES
+        if index < upperCount { return upperPool + UInt64(index) * page }
+        #endif
+        return pool + UInt64(index - upperCount) * page
+    }
+
     private static func frameIndex(_ pa: UInt64) -> Int {
-        precondition(pa >= pool && pa < poolEnd && pa & mask == 0)
-        return Int((pa - pool) / page)
+        precondition(inPool(pa) && pa & mask == 0)
+        #if XFCE && PACKAGES
+        if pa >= upperPool { return Int((pa - upperPool) / page) }
+        #endif
+        return upperCount + Int((pa - pool) / page)
     }
 
     static func clone(into index: Int) -> Bool {

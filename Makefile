@@ -262,7 +262,7 @@ check-vm-xfce: .build/vm-xfce.elf $(QEMU_DEP)
 .build/vm-packages.elf: .build/vm-packages.o Arch/kernel.ld $(OBJS) .build/virtio.o
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
 check-vm-packages: .build/vm-packages.elf $(QEMU_DEP)
-	python3 Tests/boot.py --vm $(QEMU) $(subst 512M,3G,$(QFLAGS)) -kernel $<
+	python3 Tests/boot.py --vm $(QEMU) $(subst 512M,4G,$(QFLAGS)) -kernel $<
 	$(MAKE) -f Arch/x86_64/Makefile check-vm-packages
 
 .build/vm-full.elf: .build/vm-full.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o

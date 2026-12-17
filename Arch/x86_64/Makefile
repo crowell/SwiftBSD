@@ -127,8 +127,9 @@ $(OUT)/VMXfce.elf: $(PLATFORM) $(OUT)/vm-xfce.o
 check-vm-xfce: $(OUT)/VMXfce.img $(MACHINE)
 	python3 Tests/boot.py --vm $(subst 768M,2G,$(BOOT))
 $(OUT)/VMPackages.elf: $(PLATFORM) $(OUT)/virtio.o $(OUT)/vm-packages.o
+PACKAGE_MACHINE = -machine pc,max-ram-below-4g=3G
 check-vm-packages: $(OUT)/VMPackages.img $(MACHINE)
-	python3 Tests/boot.py --vm $(subst 768M,3G,$(BOOT))
+	python3 Tests/boot.py --vm $(subst -machine pc,$(PACKAGE_MACHINE),$(subst 768M,4G,$(BOOT)))
 $(OUT)/VMFull.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/vm-full.o
 check-vm-full: $(OUT)/VMFull.img $(OUT)/base.img $(MACHINE)
 	python3 Tests/boot.py --vm-full $(subst 768M,2G,$(BOOT)) \

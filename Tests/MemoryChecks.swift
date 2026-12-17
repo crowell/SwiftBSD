@@ -21,11 +21,15 @@ enum MemoryChecks {
         // This request fits the table budget exactly, but not the frame
         // budget. A later commit at the other end still needs a free slot.
         let low = AnonymousMemory.highStart
-        let pressure = UserSpace.end - low
+        let pressure: UInt64 = 576 << 20
         guard UserSpace.populate(low, pressure, 3),
-              !UserSpace.prepareSparse(base..<(base + (256 << 20))),
-              UserSpace.change(low, pressure, nil), UserSpace.availableFrames == initial
+              UserSpace.clone(into: 1), UserSpace.clone(into: 2),
+              !UserSpace.prepareSparse(base..<(base + (256 << 20)))
         else { Console.failure("VM sparse frame pressure") }
+        UserSpace.destroy(1)
+        UserSpace.destroy(2)
+        guard UserSpace.change(low, pressure, nil), UserSpace.availableFrames == initial
+        else { Console.failure("VM sparse pressure cleanup") }
         guard let first = arena.sparseRange(base, page),
               let pair = arena.sparseRange(code, 2 * page),
               let final = arena.sparseRange(last, page),

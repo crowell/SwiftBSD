@@ -106,7 +106,7 @@ def command(args, directory, serial, http=None):
     for path in (kernel, volume):
         if not path.is_file() or "," in str(path):
             raise ValueError(f"missing or unsupported path: {path}")
-    flags = [qemu, "-accel", args.accel, "-smp", "1", "-m", "3G" if args.packages else "2G",
+    flags = [qemu, "-accel", args.accel, "-smp", "1", "-m", "4G" if args.packages else "2G",
              "-no-reboot", "-monitor", "none", "-qmp", "stdio", "-serial", "pipe:" + str(serial)]
     if not args.hold or args.vnc is not None:
         flags += ["-display", "none"]
@@ -121,7 +121,7 @@ def command(args, directory, serial, http=None):
         if hvf or args.xfce:
             flags += ["-device", "virtio-rng-device"]
     else:
-        flags += ["-machine", "pc", "-cpu", "max,-avx,-fsgsbase",
+        flags += ["-machine", "pc,max-ram-below-4g=3G" if args.packages else "pc", "-cpu", "max,-avx,-fsgsbase",
                   "-drive", f"file={kernel},format=raw,if=ide,snapshot=on"]
     if not args.x11:
         return flags + ["-nic", "none"]
