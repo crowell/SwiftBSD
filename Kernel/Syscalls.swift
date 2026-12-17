@@ -67,7 +67,7 @@ struct Process {
         guard UserSpace.string(r.x0, { path in updated.rename(path); return true }) == true
         else { return .error(14) }
         var errno: UInt64 = 8
-        let loaded = fs.withExecutable(r.x0) { bytes -> UserFrame? in
+        let loaded = fs.withExecutable(r.x0, uid: uid) { bytes -> UserFrame? in
             guard let error = UserSpace.string(r.x0, { args.stageScript(bytes, path: $0) })
             else { errno = 14; return nil }
             if let error { errno = error; return nil }
@@ -301,6 +301,7 @@ struct Process {
     static func trap(_ r: inout UserFrame, isChild: Bool) -> UInt16? {
         // Assembly saves and restores the complete frame synchronously.
         let esr = unsafe run_user(&r)
+        if esr == .max { return 0 } // timer interrupt
         #if arch(x86_64)
         let syscall = esr == 0
         #else

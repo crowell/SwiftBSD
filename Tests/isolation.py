@@ -31,7 +31,8 @@ def fixture(args, directory, arch, mode, supervisor, target):
     arm = arch == "arm64"
     triple = "aarch64-none-none-elf" if arm else "x86_64-none-none-elf"
     obj, raw = directory / "probe.o", directory / "probe.bin"
-    subprocess.run([args.clang, "-target", triple, "-c", f"Tests/Isolation/{arch}.S",
+    source = "preempt-" + arch if mode == "PREEMPT" else arch
+    subprocess.run([args.clang, "-target", triple, "-c", f"Tests/Isolation/{source}.S",
                     f"-D{mode}", f"-DSUPERVISOR={supervisor}", f"-DTARGET={target}",
                     f"-DRX_PAGE={RX}", f"-DRW_PAGE={RW}", "-o", obj], check=True)
     subprocess.run([args.objcopy, "-O", "binary", "-j", ".text", obj, raw], check=True)
@@ -88,14 +89,23 @@ def run(args, arch, directory):
     image[pos:pos + len(rescue)] = bytes(len(rescue))
     # Supervisor-only virtual alias of the probe's RW page in Memory.swift.
     supervisor = (0x58000000 if arm else 0x28000000) + RW
-    for mode, target in [("READ_KERNEL", supervisor), ("WRITE_KERNEL", supervisor),
-                         ("WRITE_TEXT", RX), ("EXEC_DATA", RW)]:
+    modes = [("READ_KERNEL", supervisor), ("WRITE_KERNEL", supervisor),
+             ("WRITE_TEXT", RX), ("EXEC_DATA", RW)]
+    if arm:
+        modes.append(("PREEMPT", 0))
+    for mode, target in modes:
         elf, pc = fixture(args, directory, arch, mode, supervisor, target)
         image[pos:pos + len(elf)] = elf
         test.write_bytes(image)
         guest = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, timeout=30)
         log = guest.stdout.decode(errors="replace").replace("\r", "")
+        if mode == "PREEMPT":
+            if (guest.returncode or "SPIN_STARTED\nexit=0x0" not in log or
+                    "FAIL " in log or not log.endswith("exit=0x0\n")):
+                raise SystemExit(f"Timer failed to preempt {arch} user-mode loop\n{log}")
+            print(f"PASS synthetic {arch} PREEMPT and reap busy child", flush=True)
+            continue
         match = FAULT.search(log)
         if match:
             syndrome, actual_pc, address = (int(value, 16) for value in match.groups())

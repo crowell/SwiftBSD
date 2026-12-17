@@ -28,6 +28,9 @@ func kernelMain() {
     #endif
     UserSpace.initialize()
     SystemInfo.start()
+    #if arch(arm64)
+    if enable_preemption() != 0 { Console.write("Timer preemption online\n") }
+    #endif
     Console.write("MMU online\n")
     #if SINGLE_USER
     guard World.withFile("/sbin/init", { bytes in

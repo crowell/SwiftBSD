@@ -17,11 +17,13 @@ enum Platform {
         body([127, 69, 76, 70].span)
     }
 }
+func cpu_random() -> UInt64 { UserSpace.randomWord }
 func uart_ready() -> UInt8 { UserSpace.input.isEmpty ? 0 : 1 }
 func uart_read() -> UInt8 { UserSpace.input.removeFirst() }
 func uart_write(_ byte: UInt8) { UserSpace.output.append(byte) }
 
 enum UserSpace {
+    static var randomWord: UInt64 = 0x8877_6655_4433_2211
     static var input: [UInt8] = []
     static var output: [UInt8] = []
     static func read<T>(_ address: UInt64, _ length: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
@@ -249,23 +251,23 @@ struct FSTests {
         precondition(word(3000, 2) == 0x6867)
         child.onExit()
         precondition(call(3, 3, 3000, 2) == .value(0))
-        precondition(call(478, 3, 4095, 0) == .value(4095))
+        precondition(call(478, 3, 65535, 0) == .value(65535))
         precondition(call(4, 3, path("AB"), 2) == .value(1))
         precondition(call(4, 3, 1, 1) == .error(27))
-        precondition(call(480, 3, .max) == .error(22) && call(480, 3, 4097) == .error(27))
-        precondition(call(475, 3, 3000, 4, 4092) == .value(4) && word(3000, 4) == 0x41000000)
+        precondition(call(480, 3, .max) == .error(22) && call(480, 3, 65537) == .error(27))
+        precondition(call(475, 3, 3000, 4, 65532) == .value(4) && word(3000, 4) == 0x41000000)
         fs.onExec()
         precondition(call(6, 3) == .error(9))
         precondition(call(5, path("/tmp"), 0x20000) == .value(3))
         precondition(call(503, 3, path("a")) == .value(0))
-        for i in 0..<8 {
+        for i in 0..<32 {
             precondition(call(499, 3, path("file\(i)"), 0x201, 0o600) == .value(4))
             precondition(call(6, 4) == .value(0))
         }
         precondition(call(499, 3, path("extra"), 0x201, 0o600) == .error(28))
-        precondition(call(554, 3, 3000, 4096) == .value(320))
+        precondition(call(554, 3, 3000, 4096) == .value(1088))
         precondition(text(3088) == "file0")
-        for i in 0..<8 { precondition(call(503, 3, path("file\(i)")) == .value(0)) }
+        for i in 0..<32 { precondition(call(503, 3, path("file\(i)")) == .value(0)) }
         precondition(call(6, 3) == .value(0))
 
         // pipe2 must install both descriptors or neither. Repeated bad
@@ -453,6 +455,146 @@ struct FSTests {
         precondition(call(542, 3000, 0) == .value(0))
         for i in owners.indices { owners[i].onExit() }
         fs.onExit()
+        temporaryDirectories()
         print("Filesystem tests passed")
+    }
+
+    static func temporaryDirectories() {
+        var fs = Filesystem()
+        var user: UInt64 = 1000
+        func path(_ name: String, at: Int = 1) -> UInt64 {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(at..<(at + bytes.count), with: bytes)
+            return UInt64(at)
+        }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0,
+                  _ c: UInt64 = 0, _ d: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: number), uid: user)
+        }
+        let atcwd: UInt64 = 0xffff_ff9c
+        let word = UserSpace.word
+        let text = UserSpace.text
+
+        // Directory ownership, traversal and relative *at operations.
+        precondition(call(136, path("/etc/new"), 0o777) == .error(30))
+        precondition(call(136, path("/tmp/a/"), 0o777) == .value(0))
+        precondition(call(136, path("/tmp/a"), 0o700) == .error(17))
+        precondition(call(5, path("/tmp/a"), 0x20000) == .value(3))
+        precondition(call(551, 3, 4000) == .value(0))
+        precondition(word(4024, 2) == 0o40755 && word(4028, 4) == 1000 && word(4016, 8) == 2)
+        let firstInode = word(4008, 8)
+        precondition(call(496, 3, path("b"), 0o700) == .value(0))
+        precondition(call(551, 3, 4000) == .value(0) && word(4016, 8) == 3)
+        precondition(call(499, 3, path("b"), 0x20000) == .value(4))
+        precondition(call(13, 4) == .value(0))
+        precondition(call(326, 3000, 8) == .error(34) && call(326, 3000, 9) == .value(0))
+        precondition(text(3000) == "/tmp/a/b")
+        precondition(call(5, path("data"), 0x202, 0o600) == .value(5))
+        precondition(call(3, 4, 3000, 1) == .error(21))
+        precondition(call(554, 4, 3000, 4096) == .value(96))
+        precondition(text(3056) == ".." && word(3032, 8) == firstInode && text(3088) == "data")
+        precondition(call(137, path(".")) == .error(22) && call(137, path("data")) == .error(20))
+        precondition(call(503, 3, path("b"), 0x800) == .error(66))
+        precondition(call(10, path("/tmp/a/b")) == .error(1))
+        precondition(call(128, path("/tmp/a"), path("cycle", at: 200)) == .error(22))
+        precondition(call(501, 3, path("b"), 3, path("renamed", at: 200)) == .value(0))
+        precondition(call(326, 3000, 1024) == .value(0) && text(3000) == "/tmp/a/renamed")
+
+        // No search permission means even known filenames are inaccessible.
+        user = 2000
+        precondition(call(33, path("/tmp/a/renamed/data")) == .error(13))
+        precondition(call(499, 4, path("data")) == .error(13))
+        precondition(call(13, 4) == .error(13))
+        precondition(call(496, 3, path("forbidden"), 0o777) == .error(13))
+        precondition(call(15, path("/tmp/a"), 0o777) == .error(1))
+        precondition(call(124, 3, 0o777) == .error(1))
+        precondition(fs.withExecutable(path("/tmp/a/renamed/../../../bin/sh"), uid: user) { $0.count } == nil)
+        precondition(call(137, path("/tmp/a")) == .error(1)) // sticky /tmp
+        user = 1000
+        precondition(call(124, 4, 0o111) == .value(0))
+        user = 2000
+        precondition(call(33, path("data")) == .value(0))
+        precondition(call(5, path("data")) == .error(13))
+        precondition(call(5, path(".")) == .error(13))
+        precondition(call(10, path("data")) == .error(13))
+        user = 1000
+        precondition(call(124, 4, 0o1777) == .value(0))
+        user = 2000
+        precondition(call(10, path("data")) == .error(1))
+        precondition(call(128, path("data"), path("bad", at: 200)) == .error(1))
+        precondition(call(5, path("mine"), 0x201, 0o600) == .value(6))
+        user = 1000
+        precondition(call(128, path("data"), path("mine", at: 200)) == .value(0))
+        precondition(call(551, 6, 4000) == .value(0) && word(4016, 8) == 0)
+        precondition(call(10, path("mine")) == .value(0))
+        precondition(call(6, 5) == .value(0) && call(6, 6) == .value(0))
+
+        // Removed cwd and directory descriptors pin their inodes, even
+        // across fork. They cannot alias a newly created directory.
+        var child = fs
+        child.onFork()
+        precondition(call(503, 3, path("renamed"), 0x800) == .value(0))
+        precondition(call(326, 3000, 1024) == .error(2))
+        precondition(call(551, 4, 4000) == .value(0) && word(4016, 8) == 0)
+        precondition(call(12, path("/")) == .value(0))
+        precondition(call(6, 4) == .value(0))
+        precondition(call(496, 3, path("renamed"), 0o755) == .value(0))
+        precondition(child.call(.init(x0: 4, x1: path("stale"), x2: 0x201, x3: 0o644,
+                                      x4: 0, x5: 0, x8: 499), uid: user) == .error(2))
+        child.onExit()
+        precondition(call(552, atcwd, path("/tmp/a/renamed/stale"), 4000) == .error(2))
+        precondition(call(503, 3, path("renamed"), 0x800) == .value(0))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(137, path("/tmp/a")) == .value(0))
+
+        // A long cwd can be reached through short relative operations.
+        // Bound the reconstructed path and reclaim all entries afterwards.
+        let long = String(repeating: "x", count: 255)
+        precondition(call(12, path("/tmp")) == .value(0))
+        for _ in 0..<4 {
+            precondition(call(136, path(long), 0o700) == .value(0))
+            precondition(call(12, path(long)) == .value(0))
+        }
+        precondition(call(326, 3000, 1024) == .error(63))
+        for _ in 0..<4 {
+            precondition(call(12, path("..")) == .value(0))
+            precondition(call(137, path(long)) == .value(0))
+        }
+        for i in 0..<32 { precondition(call(136, path("d\(i)"), 0o755) == .value(0)) }
+        precondition(call(136, path("overflow"), 0o755) == .error(28))
+        for i in 0..<32 { precondition(call(137, path("d\(i)")) == .value(0)) }
+
+        // Adjacent payload slots must never bleed into a short read or
+        // a private mapping. Verify the last byte and the entire zero hole.
+        for i in 0..<2 {
+            let fd = UInt64(3 + i)
+            precondition(call(5, path("end\(i)"), 0x202, 0o600) == .value(fd))
+            precondition(call(476, fd, path(i == 0 ? "A" : "B"), 1, 65535) == .value(1))
+            precondition(call(10, path("end\(i)")) == .value(0))
+        }
+        for i in 0..<2 {
+            let fd = UInt64(3 + i)
+            precondition(fs.withContents(fd) { data in
+                guard data.count == 65536 && data[65535] == UInt8(65 + i) else { return false }
+                for j in 0..<65535 where data[j] != 0 { return false }
+                return true
+            } == true)
+            precondition(call(6, fd) == .value(0))
+        }
+
+        // Character devices and hardware failure propagation. The host
+        // supplies a known word in place of the guest hardware instruction.
+        precondition(call(5, path("/dev/zero"), 2) == .value(3))
+        precondition(call(3, 3, 3000, 13) == .value(13) && word(3000, 8) == 0 && word(3008, 5) == 0)
+        precondition(call(4, 3, 3000, 13) == .value(13))
+        precondition(call(5, path("/dev/random"), 1) == .error(13))
+        precondition(call(5, path("/dev/random")) == .value(4))
+        precondition(call(5, path("/dev/urandom")) == .value(5))
+        precondition(call(3, 4, 3000, 9) == .value(9) && word(3000, 8) == UserSpace.randomWord)
+        precondition(word(3008, 1) == 0x11 && call(3, 5, 0, 9) == .error(14))
+        UserSpace.randomWord = 0
+        precondition(call(3, 5, 3000, 1) == .error(5))
+        precondition(call(3, 5, 0, 0) == .value(0))
+        fs.onExit()
     }
 }

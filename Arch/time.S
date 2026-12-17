@@ -22,6 +22,9 @@ clock_wait:
     tbz x1, #7, busy
     mrs x2, cntv_ctl_el0
     tbnz x2, #0, busy
+    ldr x3, =quantum
+    ldr x3, [x3]
+    cbnz x3, idle_timer
     mrs x3, cntv_cval_el0
     mov x4, #0x08000000       // GICD
     add x5, x4, #0x10000      // GICC
@@ -73,3 +76,91 @@ clock_wait:
 busy:
     mov x0, #0
     ret
+
+// QEMU virt with GICv2. Reserve virtual timer PPI 27 on this CPU after
+// checking that firmware left the timer and both interfaces idle.
+.global enable_preemption
+enable_preemption:
+    mrs x0, cntv_ctl_el0
+    tbnz x0, #0, busy
+    mrs x1, cntfrq_el0
+    mov x2, #100
+    udiv x1, x1, x2
+    cbz x1, busy
+    mov x4, #0x08000000
+    add x5, x4, #0x10000
+    ldr w6, [x4]
+    cbnz w6, busy
+    ldr w6, [x5]
+    cbnz w6, busy
+    ldr w6, [x4, #0x100]
+    lsr w6, w6, #16
+    cbnz w6, busy
+    ldr w6, [x4, #0x200]
+    tbnz w6, #27, busy
+    strb wzr, [x4, #0x41b]
+    mov w6, #0x80
+    str w6, [x5, #4]
+    mov w6, #(1 << 27)
+    str w6, [x4, #0x100]
+    mov w0, #1
+    str w0, [x4]
+    str w0, [x5]
+    dsb sy
+    ldr x2, =quantum
+    str x1, [x2]
+    ret
+
+// IRQs are masked in EL1. Only take an interrupt across ERET into EL0.
+.global quantum_start, quantum_end
+quantum_start:
+    ldr x1, =quantum
+    ldr x1, [x1]
+    cbz x1, 1f
+    msr cntv_tval_el0, x1
+    mov x2, #1
+    msr cntv_ctl_el0, x2
+    isb
+1:  ret
+
+quantum_end:
+    ldr x1, =quantum
+    ldr x1, [x1]
+    cbz x1, 2f
+    mov x4, #0x08000000
+    add x5, x4, #0x10000
+    cbz x0, 1f
+    ldr w6, [x5, #12]         // GICC_IAR
+1:  msr cntv_ctl_el0, xzr
+    isb
+    mov w7, #(1 << 27)
+    str w7, [x4, #0x280]      // clear even on a simultaneous SVC
+    dsb sy
+    cbz x0, 2f
+    and w7, w6, #1023
+    cmp w7, #1020
+    b.hs 2f
+    str w6, [x5, #16]         // GICC_EOIR
+    dsb sy
+2:  ret
+
+idle_timer:
+    msr cntv_cval_el0, x0
+    mov x1, #1
+    msr cntv_ctl_el0, x1
+1:  isb
+    mrs x1, cntvct_el0
+    cmp x1, x0
+    b.hs 2f
+    dsb sy
+    wfi
+    b 1b
+2:  mov x8, x30
+    mov x0, xzr
+    bl quantum_end
+    mov x0, #1
+    ret x8
+
+.bss
+.balign 8
+quantum: .zero 8

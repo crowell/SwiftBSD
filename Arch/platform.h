@@ -30,3 +30,4 @@ unsigned char uart_ready(void);
 word clock_wait(word deadline);
 word trampoline_address(void);
 word trampoline_length(void);
+word enable_preemption(void);

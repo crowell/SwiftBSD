@@ -158,33 +158,18 @@ private struct TemporaryFile {
         }
     }
 
+    var parent = -1
+    var isDirectory = false
     var name = Name()
     var opens = 0
     var uid: UInt64 = 0
     var permissions: UInt64 = 0
     var size = 0
-    var data = InlineArray<4096, UInt8>(repeating: 0)
 
-    mutating func resize(_ length: UInt64) -> ResultCode {
-        guard length <= Int.max else { return .error(22) }
-        guard length <= data.count else { return .error(27) }
-        // Zero holes, including stale data after truncate or slot reuse.
-        while size < Int(length) {
-            data[size] = 0
-            size += 1
-        }
-        size = Int(length)
+    mutating func chmod(_ mode: UInt64, uid user: UInt64) -> ResultCode {
+        guard user == 0 || user == uid else { return .error(1) }
+        permissions = mode & (isDirectory ? 0o1777 : 0o777)
         return .value(0)
-    }
-
-    mutating func write(_ input: Span<UInt8>, at offset: Int) -> ResultCode {
-        if input.isEmpty { return .value(0) }
-        guard offset < data.count else { return .error(27) } // EFBIG
-        if offset > size { _ = resize(UInt64(offset)) }
-        let n = min(input.count, data.count - offset)
-        for i in 0..<n { data[offset + i] = input[i] }
-        size = max(size, offset + n)
-        return .value(UInt64(n))
     }
 }
 
@@ -193,28 +178,70 @@ struct Filesystem {
     private static let closeOnFork: UInt32 = 0x0800_0000
     private static let closeOnExec: UInt32 = 0x0010_0000
 
-    private enum Directory: UInt64 {
-        case root = 2, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp
+    private enum Directory: Equatable {
+        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp
+        case scratch(Int)
+
+        var inode: UInt64 {
+            switch self {
+            case .root: 2
+            case .etc: 3
+            case .rescue: 4
+            case .bin: 5
+            case .lib: 6
+            case .libexec: 7
+            case .sbin: 8
+            case .usr: 9
+            case .usrBin: 10
+            case .usrLib: 11
+            case .dev: 12
+            case .usrShare: 13
+            case .usrMisc: 14
+            case .tmp: 15
+            case .scratch(let index): UInt64(512 + index)
+            }
+        }
+
+        // The fixed /tmp root needs no volume slot. Every other directory
+        // on the volume has an index that remains stable across renames.
+        var temporaryParent: Int? {
+            switch self {
+            case .tmp: -1
+            case .scratch(let index): index
+            default: nil
+            }
+        }
+
+        static func temporary(_ index: Int) -> Directory { index < 0 ? .tmp : .scratch(index) }
 
         var parent: Directory {
             switch self {
             case .usrBin, .usrLib, .usrShare: .usr
             case .usrMisc: .usrShare
+            case .scratch(let i): .temporary(Table.withVolume { $0[i].parent })
             default: .root
             }
         }
 
         var links: UInt64 {
             switch self {
-            case .root: 11 // dot, dotdot, nine child directories
-            case .usr: 5
-            case .usrShare: 3
-            default: 2
+            case .root: return 11
+            case .usr: return 5
+            case .usrShare: return 3
+            case .tmp, .scratch:
+                let parent = temporaryParent
+                return Table.withVolume { volume in
+                    var n: UInt64 = 2
+                    for i in 0..<volume.count where volume[i].parent == parent &&
+                          volume[i].isDirectory && volume[i].name.count > 0 { n += 1 }
+                    return n
+                }
+            default: return 2
             }
         }
 
         // Use the literals in place, so no heap-backed paths are constructed.
-        func withPath<T>(_ body: (String) -> T) -> T {
+        func withStaticPath<T>(_ body: (String) -> T) -> T? {
             switch self {
             case .root: body("/")
             case .dev: body("/dev")
@@ -230,6 +257,7 @@ struct Filesystem {
             case .usrShare: body("/usr/share")
             case .usrMisc: body("/usr/share/misc")
             case .tmp: body("/tmp")
+            case .scratch: nil
             }
         }
 
@@ -252,17 +280,25 @@ struct Filesystem {
                 _ = entry("share", .dir(.usrShare))
             case .usrShare: _ = entry("misc", .dir(.usrMisc))
             case .dev:
-                guard entry("console", .console), entry("null", .null) else { return }
-                _ = entry("tty", .tty)
+                guard entry("console", .console), entry("null", .null), entry("random", .random),
+                      entry("tty", .tty), entry("urandom", .random) else { return }
+                _ = entry("zero", .zero)
             case .rescue:
                 // Hard links to the shared, immutable rescue executable.
                 guard entry("cat", .binary), entry("echo", .binary), entry("ls", .binary),
                       entry("pwd", .binary), entry("sh", .binary) else { return }
                 _ = entry("test", .binary)
-            case .tmp:
-                for index in 0..<Table.withVolume({ $0.count }) {
-                    let name = Table.withVolume { $0[index].name }
-                    if name.count > 0 && !body(name.bytes.span.extracting(0..<name.count), .temporary(index)) { return }
+            case .tmp, .scratch:
+                guard let parentIndex = temporaryParent else { return }
+                for i in 0..<Table.withVolume({ $0.count }) {
+                    // End the borrow before calling the visitor. For
+                    // getdirentries it may query a child's permissions.
+                    let item = Table.withVolume { volume -> (TemporaryFile.Name, Node)? in
+                        guard volume[i].name.count > 0, volume[i].parent == parentIndex else { return nil }
+                        let node: Node = volume[i].isDirectory ? .dir(.scratch(i)) : .temporary(i)
+                        return (volume[i].name, node)
+                    }
+                    if let (name, node) = item, !body(name.bytes.span.extracting(0..<name.count), node) { return }
                 }
             case .etc:
                 guard entry("motd", .motd) else { return }
@@ -274,7 +310,7 @@ struct Filesystem {
                         var i = path.count
                         while i > 0 && path[i - 1] != 47 { i -= 1 }
                         guard i > 1, i < path.count,
-                              withPath({ path.extracting(0..<(i - 1)).equals($0) }) else { return true }
+                              withStaticPath({ path.extracting(0..<(i - 1)).equals($0) }) == true else { return true }
                         return body(path.extracting(i..<path.count), .world(index, executable))
                     }
                     if more != true { return }
@@ -284,18 +320,20 @@ struct Filesystem {
     }
 
     private enum Node: Equatable {
-        case dir(Directory), motd, binary, console, null, tty, world(Int, Bool), temporary(Int), pipe(Int, UInt64)
+        case dir(Directory), motd, binary, console, null, tty, zero, random, world(Int, Bool), temporary(Int), pipe(Int, UInt64)
 
         var inode: UInt64 {
             switch self {
-            case .dir(let dir): dir.rawValue
+            case .dir(let dir): dir.inode
             case .motd: 32
             case .binary: 33
             case .console: 34
             case .null: 35
             case .tty: 36
+            case .zero: 37
+            case .random: 38
             case .world(let index, _): UInt64(64 + index)
-            case .temporary(let index): UInt64(48 + index)
+            case .temporary(let index): UInt64(512 + index)
             case .pipe(let index, _): UInt64(256 + index)
             }
         }
@@ -305,7 +343,19 @@ struct Filesystem {
             return nil
         }
 
-        var device: Bool { self == .console || self == .null || self == .tty }
+        var temporaryIndex: Int? {
+            switch self {
+            case .temporary(let i), .dir(.scratch(let i)): i
+            default: nil
+            }
+        }
+
+        var device: Bool {
+            switch self {
+            case .console, .null, .tty, .zero, .random: true
+            default: false
+            }
+        }
 
         var stream: Bool {
             if case .pipe = self { return true }
@@ -316,19 +366,23 @@ struct Filesystem {
             switch self {
             case .binary, .world(_, true): 0o100555
             case .motd, .world(_, false): 0o100444
-            case .console, .null, .tty: 0o020666
+            case .console, .null, .tty, .zero: 0o020666
+            case .random: 0o020444
             case .pipe: 0o010000
             case .dir(.tmp): 0o041777
+            case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].permissions }
             case .dir: 0o040555
             case .temporary(let i): Table.withVolume { 0o100000 | $0[i].permissions }
             }
         }
 
         func access(_ requested: UInt64, uid: UInt64) -> UInt64? {
-            if case .temporary(let i) = self {
+            if self == .random && requested & 2 != 0 { return 13 }
+            if let i = temporaryIndex {
                 return Table.withVolume { volume in
                     let owner = volume[i].uid == uid
-                    let granted = uid == 0 ? 6 : (volume[i].permissions >> (owner ? 6 : 0)) & 7
+                    let root: UInt64 = volume[i].isDirectory || volume[i].permissions & 0o111 != 0 ? 7 : 6
+                    let granted = uid == 0 ? root : (volume[i].permissions >> (owner ? 6 : 0)) & 7
                     return requested & ~granted == 0 ? nil : 13
                 }
             }
@@ -339,8 +393,13 @@ struct Filesystem {
         func contents<T>(_ body: (Span<UInt8>) -> T) -> T? {
             switch self {
             case .temporary(let i):
-                let snapshot = Table.withVolume { $0[i] }
-                return body(snapshot.data.span.extracting(0..<snapshot.size))
+                // Borrow in place. The caller only copies into userspace
+                // or a private mapping and must not reenter the filesystem.
+                return Table.access { table in
+                    let start = i * Table.capacity
+                    let end = start + table.volume[i].size
+                    return body(table.bytes.span.extracting(start..<end))
+                }
             case .binary: return Platform.withRescue(body)
             case .motd: return body(Filesystem.motd.utf8Span.span)
             case .world(let index, _): return World.withEntry(index) { _, data in body(data) }
@@ -374,8 +433,10 @@ struct Filesystem {
                 deviceID = 2
                 blockSize = 4096
             }
-            if case .temporary(let i) = self {
-                (links, owner) = Table.withVolume { ($0[i].name.count == 0 ? 0 : 1, $0[i].uid) }
+            if self == .random { links = 2 }
+            if let i = temporaryIndex {
+                owner = Table.withVolume { $0[i].uid }
+                if Table.withVolume({ $0[i].name.count }) == 0 { links = 0 }
             }
             return UserSpace.write(address, 224) { data in // sys/sys/stat.h
                 data.update(repeating: 0)
@@ -409,9 +470,43 @@ struct Filesystem {
     }
 
     private struct Table {
-        typealias Volume = InlineArray<8, TemporaryFile>
+        typealias Volume = InlineArray<32, TemporaryFile>
         var volume = Volume(repeating: TemporaryFile())
         var files = InlineArray<128, File?>(repeating: nil)
+        // Keep the two MiB of payload separate from metadata. A flat,
+        // zero-initialized array avoids constructing a 64 KiB stack value
+        // for every slot during initialization or lookup.
+        var bytes = InlineArray<2097152, UInt8>(repeating: 0)
+        static let capacity = 65536
+
+        private mutating func setSize(_ index: Int, _ length: Int) {
+            // Zero holes, including stale bytes after truncate or slot reuse.
+            let start = index * Self.capacity
+            let old = volume[index].size
+            if length > old {
+                for i in old..<length { bytes[start + i] = 0 }
+            }
+            volume[index].size = length
+        }
+
+        static func resize(_ index: Int, _ length: UInt64) -> ResultCode {
+            guard length <= Int.max else { return .error(22) }
+            guard length <= capacity else { return .error(27) }
+            access { $0.setSize(index, Int(length)) }
+            return .value(0)
+        }
+
+        static func write(_ index: Int, _ input: Span<UInt8>, at offset: Int) -> ResultCode {
+            // The caller already capped the copyin at the slot boundary.
+            guard offset <= capacity, input.count <= capacity - offset else { return .error(27) }
+            return access { table in
+                if offset > table.volume[index].size { table.setSize(index, offset) }
+                let start = index * capacity + offset
+                for i in 0..<input.count { table.bytes[start + i] = input[i] }
+                table.volume[index].size = max(table.volume[index].size, offset + input.count)
+                return .value(UInt64(input.count))
+            }
+        }
 
         #if hasFeature(Embedded)
         private nonisolated(unsafe) static var shared = Table()
@@ -459,7 +554,7 @@ struct Filesystem {
                 // reference per open description, independent of aliases.
                 switch file.node {
                 case .pipe(let i, _): Pipes.release(i)
-                case .temporary(let i): table.volume[i].opens -= 1
+                case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
                 default: break
                 }
                 table.files[slot] = nil
@@ -486,7 +581,7 @@ struct Filesystem {
     // operation that can create or truncate a file.
     private mutating func install(_ node: Node, flags: UInt32, at fd: Int, slot: Int) {
         Table.access { table in
-            if case .temporary(let i) = node {
+            if let i = node.temporaryIndex {
                 if flags & 0x400 != 0 { table.volume[i].size = 0 }
                 table.volume[i].opens += 1
             }
@@ -522,6 +617,7 @@ struct Filesystem {
     // A newly copied process initially owns no references. Claim exactly
     // the descriptors inherited by the child, skipping FD_CLOFORK aliases.
     mutating func onFork() {
+        if case .scratch(let i) = cwd { Table.withVolume { $0[i].opens += 1 } }
         for fd in 0..<descriptors.count {
             guard let handle = descriptors[fd] else { continue }
             if handle.closeOnFork { descriptors[fd] = nil }
@@ -530,6 +626,7 @@ struct Filesystem {
     }
 
     mutating func onExit() {
+        setWorkingDirectory(.root)
         for fd in 0..<descriptors.count { close(fd) }
     }
 
@@ -581,7 +678,8 @@ struct Filesystem {
         case error(UInt64)
     }
 
-    private func lookup(_ address: UInt64, at fd: Int = -100, allowEmpty: Bool = false) -> Lookup {
+    private func lookup(_ address: UInt64, at fd: Int = -100, allowEmpty: Bool = false,
+                        uid: UInt64, mkdir: Bool = false, changingName: Bool = false) -> Lookup {
         UserSpace.string(address) { path -> Lookup in
             guard path.count < 1024 else { return .error(63) } // PATH_MAX
             if path.isEmpty && !allowEmpty { return .error(2) }
@@ -596,10 +694,19 @@ struct Filesystem {
             while i < path.count {
                 guard let dir = current.directory else { return .error(20) }
                 if path[i] == 47 { i += 1; continue }
+                if case .scratch(let index) = dir, Table.withVolume({ $0[index].name.count }) == 0 {
+                    return .error(2)
+                }
+                if let e = current.access(1, uid: uid) { return .error(e) }
                 let start = i
                 while i < path.count && path[i] != 47 { i += 1 }
                 guard i - start <= 255 else { return .error(63) }
                 let name = path.extracting(start..<i)
+                var next = i
+                while next < path.count && path[next] == 47 { next += 1 }
+                if changingName && next == path.count && (name.equals(".") || name.equals("..")) {
+                    return .error(22)
+                }
                 var match: Node?
                 dir.visit { candidate, child in
                     guard name.count == candidate.count else { return true }
@@ -608,13 +715,157 @@ struct Filesystem {
                     return false
                 }
                 guard let match else {
-                    if i == path.count { return .missing(dir, TemporaryFile.Name(name)) }
+                    if i == path.count || (mkdir && next == path.count) {
+                        return .missing(dir, TemporaryFile.Name(name))
+                    }
                     return .error(2)
                 }
                 current = match
             }
             return .found(current)
         } ?? .error(14)
+    }
+
+    private mutating func setWorkingDirectory(_ dir: Directory) {
+        Table.withVolume { volume in
+            if case .scratch(let i) = cwd { volume[i].opens -= 1 }
+            if case .scratch(let i) = dir { volume[i].opens += 1 }
+        }
+        cwd = dir
+    }
+
+    private func getcwd(_ address: UInt64, _ capacity: UInt64) -> ResultCode {
+        func copy(_ name: Span<UInt8>) -> ResultCode {
+            let size = UInt64(name.count + 1)
+            guard capacity >= size else { return .error(34) }
+            return UserSpace.write(address, size) { output in
+                for i in 0..<name.count { output[i] = name[i] }
+                output[name.count] = 0
+            } ? .value(0) : .error(14)
+        }
+        if let result = cwd.withStaticPath({ copy($0.utf8Span.span) }) { return result }
+        // Build backwards in a fixed buffer. Follow the current parent
+        // chain so renaming an ancestor is reflected in descendants' cwd.
+        var buffer = InlineArray<1024, UInt8>(repeating: 0)
+        var start = buffer.count
+        var dir = cwd
+        while case .scratch(let index) = dir {
+            let name = Table.withVolume { $0[index].name }
+            guard name.count > 0 else { return .error(2) }
+            guard name.count + 1 <= start else { return .error(63) }
+            start -= name.count + 1
+            buffer[start] = 47
+            for i in 0..<name.count { buffer[start + 1 + i] = name.bytes[i] }
+            dir = dir.parent
+        }
+        guard start > 4 else { return .error(63) }
+        start -= 4
+        let prefix = "/tmp".utf8Span.span
+        for i in 0..<4 { buffer[start + i] = prefix[i] }
+        return copy(buffer.span.extracting(start..<buffer.count))
+    }
+
+    private func create(in dir: Directory, name: TemporaryFile.Name, mode: UInt64,
+                        uid: UInt64, directory: Bool) -> Lookup {
+        guard let parent = dir.temporaryParent else { return .error(30) }
+        if let e = Node.dir(dir).access(3, uid: uid) { return .error(e) }
+        return Table.withVolume { volume in
+            for i in 0..<volume.count where volume[i].opens == 0 && volume[i].name.count == 0 {
+                volume[i].name = name
+                volume[i].parent = parent
+                volume[i].uid = uid
+                volume[i].isDirectory = directory
+                volume[i].permissions = mode & ~mask & (directory ? 0o1777 : 0o777)
+                volume[i].size = 0
+                return .found(directory ? .dir(.scratch(i)) : .temporary(i))
+            }
+            return .error(28) // ENOSPC
+        }
+    }
+
+    // Removing an entry requires write and search on its parent. On a
+    // sticky directory only root, the directory owner or the entry owner
+    // may remove it. The file's own write bit does not control unlink.
+    private func removalError(_ index: Int, uid: UInt64) -> UInt64? {
+        let (parent, owner) = Table.withVolume { ($0[index].parent, $0[index].uid) }
+        let dir = Node.dir(.temporary(parent))
+        if let e = dir.access(3, uid: uid) { return e }
+        if uid == 0 || uid == owner || dir.mode & 0o1000 == 0 { return nil }
+        if parent >= 0 && Table.withVolume({ $0[parent].uid }) == uid { return nil }
+        return 1
+    }
+
+    private static func empty(_ index: Int) -> Bool {
+        Table.withVolume { volume in
+            for i in 0..<volume.count where volume[i].parent == index && volume[i].name.count > 0 {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func remove(_ entry: Node, directory: Bool, uid: UInt64) -> ResultCode {
+        if directory && entry.directory == nil { return .error(20) }
+        if !directory && entry.directory != nil { return .error(1) }
+        guard let index = entry.temporaryIndex else { return .error(30) }
+        if let e = removalError(index, uid: uid) { return .error(e) }
+        if directory && !Self.empty(index) { return .error(66) } // ENOTEMPTY
+        // An open fd or a cwd still pins the slot. Once unlinked it
+        // cannot be used to create children or reach a recycled parent.
+        Table.withVolume { volume in
+            volume[index].name.count = 0
+            volume[index].parent = -1
+        }
+        return .value(0)
+    }
+
+    private func rename(_ source: Lookup, _ target: Lookup, uid: UInt64) -> ResultCode {
+        let from: Node
+        switch source {
+        case .missing: return .error(2)
+        case .error(let e): return .error(e)
+        case .found(let entry): from = entry
+        }
+        guard let index = from.temporaryIndex else { return .error(30) }
+        if let e = removalError(index, uid: uid) { return .error(e) }
+        let parent: Int
+        let name: TemporaryFile.Name
+        var replaced: Int?
+        switch target {
+        case .error(let e): return .error(e)
+        case .missing(let dir, let newName):
+            guard let destination = dir.temporaryParent else { return .error(30) }
+            if let e = Node.dir(dir).access(3, uid: uid) { return .error(e) }
+            parent = destination
+            name = newName
+        case .found(let entry):
+            guard let old = entry.temporaryIndex else { return .error(30) }
+            if old == index { return .value(0) }
+            if from.directory == nil && entry.directory != nil { return .error(21) }
+            if from.directory != nil && entry.directory == nil { return .error(20) }
+            if let e = removalError(old, uid: uid) { return .error(e) }
+            if entry.directory != nil && !Self.empty(old) { return .error(66) }
+            (parent, name) = Table.withVolume { ($0[old].parent, $0[old].name) }
+            replaced = old
+        }
+        if from.directory != nil {
+            var ancestor = parent
+            while ancestor >= 0 {
+                if ancestor == index { return .error(22) }
+                ancestor = Table.withVolume { $0[ancestor].parent }
+            }
+            if Table.withVolume({ $0[index].parent }) != parent,
+               let e = from.access(2, uid: uid) { return .error(e) }
+        }
+        Table.withVolume { volume in
+            if let replaced {
+                volume[replaced].name.count = 0
+                volume[replaced].parent = -1
+            }
+            volume[index].parent = parent
+            volume[index].name = name
+        }
+        return .value(0)
     }
 
     static func executable(_ path: UInt64) -> Bool {
@@ -632,8 +883,8 @@ struct Filesystem {
         return file.node.contents(body)
     }
 
-    func withExecutable<T>(_ path: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
-        guard case .found(let entry) = lookup(path) else { return nil }
+    func withExecutable<T>(_ path: UInt64, uid: UInt64 = 0, _ body: (Span<UInt8>) -> T) -> T? {
+        guard case .found(let entry) = lookup(path, uid: uid) else { return nil }
         // Only immutable, verified world programs can become process images.
         switch entry {
         case .binary, .world(_, true): return entry.contents(body)
@@ -651,24 +902,16 @@ struct Filesystem {
         guard let target = free else { return .error(24) }
         guard let slot = Table.available() else { return .error(23) }
         let entry: Node
-        switch lookup(path, at: fd) {
+        switch lookup(path, at: fd, uid: uid) {
         case .error(let e): return .error(e)
         case .missing(let dir, let name):
             guard flags & 0x200 != 0 else { return .error(2) }
-            guard dir == .tmp else { return .error(30) }
             guard flags & 0x20000 == 0 else { return .error(20) }
-            let created = Table.withVolume { files -> Int? in
-                for i in 0..<files.count where files[i].opens == 0 && files[i].name.count == 0 {
-                    files[i].name = name
-                    files[i].uid = uid
-                    files[i].permissions = mode & ~mask & 0o777
-                    files[i].size = 0
-                    return i
-                }
-                return nil
+            switch create(in: dir, name: name, mode: mode, uid: uid, directory: false) {
+            case .found(let item): entry = item
+            case .error(let e): return .error(e)
+            default: return .error(2)
             }
-            guard let created else { return .error(28) } // ENOSPC
-            entry = .temporary(created)
         case .found(let node):
             if flags & 0xa00 == 0xa00 { return .error(17) }
             if flags & 0x20000 != 0 && node.directory == nil { return .error(20) }
@@ -688,15 +931,42 @@ struct Filesystem {
         func transfer(_ address: UInt64, _ count: UInt64, _ position: Int) -> ResultCode {
             if count == 0 { return .value(0) }
             guard count <= Int.max else { return .error(22) }
-            guard position < 4096 else { return .error(27) }
-            let length = min(count, UInt64(4096 - position))
+            let capacity = Table.capacity
+            guard position < capacity else { return .error(27) }
+            let length = min(count, UInt64(capacity - position))
             return UserSpace.read(address, length) { data in
-                Table.withVolume { $0[index].write(data, at: position) }
+                Table.write(index, data, at: position)
             } ?? .error(14)
         }
         let result = r.x8 == 121 ? vectors(r, start: start, transfer) : transfer(r.x1, r.x2, start)
         if case .value(let n) = result, n > 0 { return (result, start + Int(n)) }
         return (result, file.offset)
+    }
+
+    private static func readDevice(_ node: Node, _ address: UInt64, _ count: UInt64) -> ResultCode {
+        guard count <= Int.max else { return .error(22) }
+        if count == 0 || node == .null { return .value(0) }
+        if node == .zero {
+            return UserSpace.write(address, count) { $0.update(repeating: 0) } ? .value(count) : .error(14)
+        }
+        // The same hardware source as getrandom(2). A zero word signals
+        // failure. Never substitute predictable bytes for unavailable data.
+        let length = min(count, 4096)
+        var written: UInt64 = 0
+        let ok = UserSpace.write(address, length) { data in
+            var bits: UInt64 = 0
+            for i in 0..<data.count {
+                if i & 7 == 0 {
+                    bits = cpu_random()
+                    if bits == 0 { return }
+                }
+                data[i] = UInt8(truncatingIfNeeded: bits)
+                bits >>= 8
+                written += 1
+            }
+        }
+        if !ok { return .error(14) }
+        return written == 0 ? .error(5) : .value(written)
     }
 
     private static func read(_ file: File, into address: UInt64, count: UInt64) -> ResultCode {
@@ -824,7 +1094,7 @@ struct Filesystem {
             if r.x8 == 192 {
                 guard node(fd) != nil else { return .error(9) }
             } else {
-                switch lookup(r.x0) {
+                switch lookup(r.x0, uid: uid) {
                 case .error(let e): return .error(e)
                 case .missing: return .error(2)
                 case .found: break
@@ -837,58 +1107,51 @@ struct Filesystem {
             case 59, 64: return .value(0) // no POSIX or NFSv4 ACLs
             default: return .error(22)
             }
+        case 136, 496: // mkdir, mkdirat
+            let at = r.x8 == 496
+            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, mkdir: true) {
+            case .found: return .error(17)
+            case .error(let e): return .error(e)
+            case .missing(let dir, let name):
+                switch create(in: dir, name: name, mode: at ? r.x2 : r.x1, uid: uid, directory: true) {
+                case .error(let e): return .error(e)
+                case .found: return .value(0)
+                default: return .error(2)
+                }
+            }
         case 128, 501: // rename, renameat
             let at = r.x8 == 501
-            let source: Int
-            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100) {
-            case .error(let e): return .error(e)
-            case .missing: return .error(2)
-            case .found(.temporary(let index)): source = index
-            default: return .error(30)
-            }
             let toFD = Int(Int32(truncatingIfNeeded: r.x2))
-            let destination = lookup(at ? r.x3 : r.x1, at: at ? toFD : -100)
-            return Table.withVolume { volume in
-                guard uid == 0 || uid == volume[source].uid else { return .error(1) }
-                switch destination {
-                case .error(let e): return .error(e)
-                case .missing(.tmp, let name): volume[source].name = name
-                case .found(.temporary(let target)):
-                    if target == source { return .value(0) }
-                    guard uid == 0 || uid == volume[target].uid else { return .error(1) }
-                    let name = volume[target].name
-                    volume[target].name.count = 0
-                    volume[source].name = name
-                case .found(.dir): return .error(21)
-                default: return .error(30)
-                }
-                return .value(0)
-            }
+            return rename(lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, changingName: true),
+                          lookup(at ? r.x3 : r.x1, at: at ? toFD : -100, uid: uid, changingName: true),
+                          uid: uid)
         case 60: // umask
             let previous = mask
             mask = r.x0 & 0o777
             return .value(previous)
-        case 10, 15, 479, 490, 503: // unlink, chmod, truncate, fchmodat, unlinkat
-            if r.x8 == 503 && r.x2 != 0 { return .error(22) }
-            if r.x8 == 490 && r.x3 & ~UInt64(0x200) != 0 { return .error(22) }
-            let at = r.x8 == 490 || r.x8 == 503
-            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100) {
+        case 10, 137, 503: // unlink, rmdir, unlinkat
+            let at = r.x8 == 503
+            if at && r.x2 != 0 && r.x2 != 0x800 { return .error(22) }
+            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, changingName: true) {
             case .missing: return .error(2)
             case .error(let e): return .error(e)
             case .found(let entry):
-                guard case .temporary(let index) = entry else {
-                    return .error(entry.directory == nil ? 30 : 1)
-                }
+                return remove(entry, directory: r.x8 == 137 || (at && r.x2 == 0x800), uid: uid)
+            }
+        case 15, 479, 490: // chmod, truncate, fchmodat
+            let at = r.x8 == 490
+            if at && r.x3 & ~UInt64(0x200) != 0 { return .error(22) }
+            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid) {
+            case .missing: return .error(2)
+            case .error(let e): return .error(e)
+            case .found(let entry):
+                guard let index = entry.temporaryIndex else { return .error(30) }
                 if r.x8 == 479 {
+                    if entry.directory != nil { return .error(21) }
                     if let e = entry.access(2, uid: uid) { return .error(e) }
-                    return Table.withVolume { $0[index].resize(r.x1) }
+                    return Table.resize(index, r.x1)
                 }
-                return Table.withVolume { volume in
-                    guard uid == 0 || uid == volume[index].uid else { return .error(1) }
-                    if r.x8 == 15 || r.x8 == 490 { volume[index].permissions = (at ? r.x2 : r.x1) & 0o777 }
-                    else { volume[index].name.count = 0 }
-                    return .value(0)
-                }
+                return Table.withVolume { $0[index].chmod(at ? r.x2 : r.x1, uid: uid) }
             }
         case 551: return node(fd)?.stat(r.x1) ?? .error(9)
         case 12, 13, 33, 58, 376, 489, 500, 552: // chdir, access, readlink and *at
@@ -901,7 +1164,7 @@ struct Filesystem {
                 guard let entry = node(fd) else { return .error(9) }
                 result = .found(entry)
             } else {
-                result = lookup(at ? r.x1 : r.x0, at: at ? fd : -100, allowEmpty: flags & 0x4000 != 0)
+                result = lookup(at ? r.x1 : r.x0, at: at ? fd : -100, allowEmpty: flags & 0x4000 != 0, uid: uid)
             }
             switch result {
             case .missing: return .error(2)
@@ -910,7 +1173,8 @@ struct Filesystem {
                 switch r.x8 {
                 case 12, 13:
                     guard let dir = entry.directory else { return .error(20) }
-                    cwd = dir
+                    if let e = entry.access(1, uid: uid) { return .error(e) }
+                    setWorkingDirectory(dir)
                     return .value(0)
                 case 552: return entry.stat(r.x2)
                 case 58, 500: return .error(22) // no symbolic links
@@ -921,17 +1185,7 @@ struct Filesystem {
                     return .value(0)
                 }
             }
-        case 326: // __getcwd
-            func copy(_ path: String) -> ResultCode {
-                let text = path.utf8Span.span
-                let size = UInt64(text.count + 1)
-                guard r.x1 >= size else { return .error(34) }
-                return UserSpace.write(r.x0, size) { data in
-                    for i in 0..<text.count { data[i] = text[i] }
-                    data[text.count] = 0
-                } ? .value(0) : .error(14)
-            }
-            return cwd.withPath(copy)
+        case 326: return getcwd(r.x0, r.x1)
         case 569: // EINVAL requests the ordinary read/write fallback in cat and cp.
             let output = Int(Int32(truncatingIfNeeded: r.x2))
             guard node(fd) != nil, node(output) != nil else { return .error(9) }
@@ -955,7 +1209,7 @@ struct Filesystem {
                     if r.x8 == 4 { return Pipes.write(i, r.x1, r.x2) }
                     return Pipes.writev(i, r.x1, r.x2)
                 }
-                if file.node == .null {
+                if file.node == .null || file.node == .zero {
                     if r.x8 == 4 { return r.x2 <= Int.max ? .value(r.x2) : .error(22) }
                     return Self.vectors(r, start: 0) { _, length, _ in .value(length) }
                 }
@@ -970,16 +1224,12 @@ struct Filesystem {
                 return result
             case 95: return file.node.stream ? .error(22) : .value(0) // no pending writes
             case 124, 480: // fchmod, ftruncate
-                guard case .temporary(let i) = file.node else { return .error(r.x8 == 124 ? 30 : 22) }
-                return Table.withVolume { volume in
-                    if r.x8 == 480 {
-                        guard file.flags & 3 != 0 else { return .error(22) }
-                        return volume[i].resize(r.x1)
-                    }
-                    guard uid == 0 || uid == volume[i].uid else { return .error(1) }
-                    volume[i].permissions = r.x1 & 0o777
-                    return .value(0)
+                guard let i = file.node.temporaryIndex else { return .error(r.x8 == 124 ? 30 : 22) }
+                if r.x8 == 480 {
+                    guard file.flags & 3 != 0 else { return .error(22) }
+                    return Table.resize(i, r.x1)
                 }
+                return Table.withVolume { $0[i].chmod(r.x1, uid: uid) }
             case 475: // pread
                 guard file.flags & 3 != 1 else { return .error(9) }
                 guard !file.node.stream else { return .error(29) }
@@ -1030,7 +1280,9 @@ struct Filesystem {
                 guard file.flags & 3 != 1 else { return .error(9) }
                 if r.x8 == 3 {
                     if case .pipe(let i, _) = file.node { return Pipes.read(i, r.x1, r.x2) }
-                    if file.node == .null { return .value(0) }
+                    if file.node == .null || file.node == .zero || file.node == .random {
+                        return Self.readDevice(file.node, r.x1, r.x2)
+                    }
                     if file.node == .console {
                         return line.read(r.x1, r.x2, nonblocking: mayYield || file.flags & 4 != 0)
                     }

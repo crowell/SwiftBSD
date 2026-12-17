@@ -1,4 +1,4 @@
-// UserFrame layout in arm64.h. Only the synchronous EL0 vector can return.
+// UserFrame layout in platform.h. Only EL0 SVC, faults and IRQs return.
 // Save all user GPR and FP state, never expose kernel registers to EL0.
 .text
 .balign 2048
@@ -10,7 +10,9 @@ vectors:
 .endr
     b return_to_kernel
     .balign 128
-.rept 7
+    b return_from_irq
+    .balign 128
+.rept 6
     b fatal_vector
     .balign 128
 .endr
@@ -71,7 +73,8 @@ run_user:
     stp d10, d11, [sp, #128]
     stp d12, d13, [sp, #144]
     stp d14, d15, [sp, #160]
-    mov x30, x0
+    bl quantum_start
+    ldr x30, [sp]
     ldp x0, x1, [x30, #248]
     msr sp_el0, x0
     msr elr_el1, x1
@@ -87,8 +90,15 @@ run_user:
     ldr x30, [x30, #240]
     eret
 
+return_from_irq:
+    str x30, [sp, #176]
+    mov x30, #-1
+    str x30, [sp, #184]
+    b save_frame
 return_to_kernel:
     str x30, [sp, #176]
+    str xzr, [sp, #184]
+save_frame:
     ldr x30, [sp]
     gp stp
     simd stp
@@ -106,6 +116,8 @@ return_to_kernel:
     stp x0, x1, [x30, #288]
     msr fpcr, xzr
     msr fpsr, xzr
+    ldr x0, [sp, #184]
+    bl quantum_end
     ldr x30, [sp, #8]
     ldp x19, x20, [sp, #16]
     ldp x21, x22, [sp, #32]
@@ -117,6 +129,9 @@ return_to_kernel:
     ldp d10, d11, [sp, #128]
     ldp d12, d13, [sp, #144]
     ldp d14, d15, [sp, #160]
+    ldr x0, [sp, #184]
     add sp, sp, #192
+    cbnz x0, 1f
     mrs x0, esr_el1
+1:
     ret

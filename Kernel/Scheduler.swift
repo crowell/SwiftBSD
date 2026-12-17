@@ -1,5 +1,5 @@
-// Single CPU, cooperative scheduling. A task runs in its own address space
-// until it blocks, exits, yields, or uses up its budget of system calls.
+// Single CPU, round-robin scheduling. A task runs in its own address space
+// until a timer interrupt, blocking call, exit, yield or syscall budget.
 // Keep the suspended frame in supervisor RAM. Retrying a blocked call never
 // re-enters user mode or depends on the instruction that issued the trap.
 struct Scheduler {
@@ -191,6 +191,7 @@ struct Scheduler {
                 return
             }
             if !task.retry, let signal = Process.trap(&task.frame, isChild: task.process.pid != root + 1) {
+                if signal == 0 { return }
                 finish(&task, signal)
                 return
             }
