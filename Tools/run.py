@@ -31,6 +31,8 @@ def parse(argv):
                       help="single-user desktop without networking or persistent storage (default)")
     mode.add_argument("--system", action="store_true",
                       help="boot rc, log in as root and enable IPv4 and persistent /data")
+    parser.add_argument("--data-disk", metavar="PATH",
+                        help="interactive --system disk (default DATA_DISK or .local/data.raw)")
     parser.add_argument("--doctor", action="store_true",
                         help="check prerequisites only, never install, download, build or boot")
     parser.add_argument("--apps", action="store_true",
@@ -54,6 +56,22 @@ def parse(argv):
         parser.error("HVF needs an arm64 guest and Apple silicon. Use --accel tcg.")
     if args.bootstrap_swift and platform.system() != "Darwin":
         parser.error("--bootstrap-swift is for macOS. Install an Embedded Swift ELF toolchain.")
+    if args.data_disk is not None and (not args.system or args.smoke):
+        parser.error("--data-disk requires an interactive --system boot.")
+    if args.system and not args.smoke:
+        path = args.data_disk if args.data_disk is not None else os.getenv("DATA_DISK", ".local/data.raw")
+        if not path or "," in path:
+            raise Problem("Use a nonempty data disk path without commas.")
+        # As with Make, relative paths start at the checkout. Use an absolute
+        # path so QEMU cannot interpret a user-provided prefix as a protocol.
+        try:
+            disk = ROOT / Path(path).expanduser()
+        except RuntimeError as error:
+            raise Problem(f"Could not expand the data disk path {path}") from error
+        local = ROOT / ".local"
+        if disk.is_symlink() or disk.is_dir() or (local in disk.parents and local.is_symlink()):
+            raise Problem(f"Refusing a linked data disk, linked .local or directory at {disk}")
+        args.data_disk = disk
     return args
 
 
@@ -190,6 +208,8 @@ def boot(args, qemu, make):
         launch.append("--apps")
     if not args.smoke:
         launch.append("--hold")
+        if args.system:
+            launch.extend(["--data-disk", str(args.data_disk)])
     return [build, launch]
 
 
@@ -240,8 +260,6 @@ def main(argv=None):
     missing = sorted(p for p in programs if not shutil.which(p))
     if missing:
         errors.append(f"Install required programs: {', '.join(missing)}")
-    if args.system and not args.smoke and (ROOT / ".local").is_symlink():
-        errors.append("Refusing to create a persistent data disk under a linked .local directory.")
     if errors:
         for message in errors:
             print(f"  - {message}", file=sys.stderr)
@@ -265,7 +283,7 @@ def main(argv=None):
         print("Testing the desktop and guest input. No persistent disk will be used.", flush=True)
     elif args.system:
         print("Guest root login with outbound IPv4 and access to host loopback. Only /data persists in "
-              ".local/data.raw. Use one VM per disk. Press Enter here to shut down.", flush=True)
+              f"{args.data_disk}. Use one VM per disk. Press Enter here to shut down.", flush=True)
     else:
         print("Temporary root desktop, no guest network or disk. Press Enter here to shut down.", flush=True)
     subprocess.run(launch, cwd=ROOT, check=True)

@@ -14,8 +14,9 @@ menu and the five icons beside it launch Text Editor (Mousepad), File
 Manager (Thunar), Settings, Terminal and Web Browser. Dillo is a small
 graphical HTML browser. Use simple pages that do not require JavaScript.
 Omit `--apps` for an empty desktop, or `--system` for an isolated session.
-Use `--arch x86_64` for emulation on Apple silicon. Save files in `/data`,
-then press Enter in the launching terminal to sync the disk and shut down.
+Use `--arch x86_64 --fetch` for the first emulated Intel boot on Apple silicon.
+Save files in `/data`, then press Enter in the launching terminal to sync the
+disk and shut down.
 Closing QEMU directly can lose unsaved work.
 
 | Guest | FreeBSD rc, IPv4 and persistent storage | Single-user, temporary and offline |
@@ -32,8 +33,8 @@ The Swift kernel runs FreeBSD 15.2 `/sbin/init`. The system profile
 runs the unmodified rc scripts with this repository's [site configuration](../../Config/rc.conf).
 The host launcher logs in as root on the guest serial console. QEMU user
 networking has no port forwards. The disk defaults to `.local/data.raw`
-and can be changed with `DATA_DISK=path`. Only `/data` persists, with 96
-entries and up to 64 KiB per file. Use one VM at a time per disk.
+and can be changed with `--data-disk PATH` or `DATA_DISK=path`. Only `/data`
+persists, with 96 entries and up to 64 KiB per file. Use one VM at a time per disk.
 
 The single-user profile starts a shell directly from init. Both profiles
 use the guest shell to start the packaged Xorg server and execute

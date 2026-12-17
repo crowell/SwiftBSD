@@ -19,7 +19,8 @@ python3 Tools/run.py --system --apps --bootstrap-swift --fetch
 The first run can download a verified Swift toolchain to `.tools`, the pinned
 FreeBSD base and signed-catalogue packages. After setup, use
 `python3 Tools/run.py --system --apps`. Add `--arch x86_64` for the emulated
-Intel guest. For a temporary guest without a NIC or disk, omit `--system`.
+Intel guest. Include `--fetch` on the first boot of each architecture.
+For a temporary guest without a NIC or disk, omit `--system`.
 Use `--doctor` to check the host or `--smoke` to test headlessly with a
 disposable disk. See the [desktop guide](Tools/desktop/README.md).
 
@@ -162,8 +163,9 @@ this configuration covers a subset of FreeBSD's service and kernel APIs.
 The base stays read-only. `/tmp`, `/var/run`, `/var/tmp`, `/var/log` and
 `/var/msgs` are volatile. **Only `/data` persists.** It uses a dedicated
 16 MiB virtual disk in `.local/data.raw`, shared by all storage-enabled
-profiles and preserved by `make clean`. Run one VM per disk. Pass
-`DATA_DISK=.local/other.raw` to use another one. When QEMU has stopped,
+profiles and preserved by `make clean`. Run one VM per disk. Use
+`--data-disk .local/other.raw` with the interactive system launcher or set
+`DATA_DISK=.local/other.raw` for Make or the launcher. When QEMU has stopped,
 copy the file for backup or verify it with
 `python3 Tools/data-disk.py --check .local/data.raw`. Never use a physical
 drive as the data disk.

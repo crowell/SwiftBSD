@@ -55,6 +55,28 @@ class Runner(unittest.TestCase):
             self.assertEqual("--hold" in command, not args.smoke)
             self.assertEqual("--system" in command, args.system)
 
+    def test_interactive_data_disk(self):
+        with patch.dict(run.os.environ, {"DATA_DISK": "my disk.raw"}):
+            args = run.parse(["--system", "--apps"])
+            _, command = run.boot(args, "qemu", "make")
+            self.assertEqual(command[command.index("--data-disk") + 1], str(self.root / "my disk.raw"))
+            disk = self.root / "second.raw"
+            args = run.parse(["--system", "--data-disk", str(disk)])
+            self.assertEqual(run.boot(args, "qemu", "make")[1][-1], str(disk))
+            for options in ([], ["--system", "--apps", "--smoke"]):
+                args = run.parse(options)
+                self.assertNotIn("--data-disk", run.boot(args, "qemu", "make")[1])
+            self.assertFalse(disk.exists())
+            (self.root / ".local").symlink_to(self.cache)
+            with self.assertRaises(run.Problem):
+                run.parse(["--system", "--data-disk", ".local/data.raw"])
+            disk.symlink_to(self.archive)
+            for path in (str(disk), "bad,path", "", str(self.root)):
+                with self.assertRaises(run.Problem):
+                    run.parse(["--system", "--data-disk", path])
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                run.parse(["--system", "--smoke", "--data-disk", "unused.raw"])
+
     def test_first_boot_requires_consent(self):
         with self.assertRaisesRegex(run.Problem, "--fetch"):
             run.volume(run.parse([]))
