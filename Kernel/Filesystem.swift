@@ -3468,6 +3468,26 @@ struct Filesystem {
         guard index >= 0, index < descriptors.count, let descriptor = descriptors[index],
               let file = Table.file(descriptor.slot), file.flags & 3 != 1 else { return nil }
         guard file.fifo == nil else { return nil }
+        #if PACKAGES && XFCE
+        // A quarterly dependency often installs precisely the library
+        // already bundled for Xfce. For private mappings only, let the VM
+        // share immutable image pages after a byte-for-byte comparison.
+        // Recheck each time so in-place changes and upgrades stay visible.
+        if case .temporary(let i) = file.node, let base = Table.withVolume({ volume -> Int? in
+            let entry = volume[i]
+            guard entry.parent <= -7, entry.size >= 4096, entry.name.count != 0 else { return nil }
+            return BaseImage.lookup(-7 - entry.parent, entry.name.bytes.span.extracting(0..<entry.name.count))
+        }) {
+            return file.node.contents { bytes in
+                if let result = BaseImage.contents(base, { original -> T in
+                    if original.count != bytes.count { return body(bytes) }
+                    for j in 0..<bytes.count where bytes[j] != original[j] { return body(bytes) }
+                    return body(original)
+                }) { return result }
+                return body(bytes)
+            }
+        }
+        #endif
         return file.node.contents(body)
     }
 
@@ -5253,7 +5273,9 @@ struct Filesystem {
     func sharedMemory(_ number: UInt64) -> (index: Int, writable: Bool)? {
         guard number < descriptors.count, let handle = descriptors[Int(number)],
               let file = Table.file(handle.slot), case .shm(let i) = file.node else { return nil }
-        return (i, file.flags & 3 == 2)
+        // Like a read-only open, a descriptor limited to CAP_MMAP_R
+        // cannot grant write permission to this shared mapping later.
+        return (i, file.flags & 3 == 2 && handle.capability.allows(30)) // CAP_MMAP_W
     }
 
     private mutating func perform(_ r: UserFrame, uid: UInt64, mayYield: Bool) -> ResultCode? {

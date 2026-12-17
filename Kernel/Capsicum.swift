@@ -288,6 +288,8 @@ extension Filesystem {
                 // Immutable images and read-only package mappings cannot
                 // be promoted to shared writes by mprotect.
                 var readOnly = immutableFile(r.x4)
+                if let object = sharedMemory(UInt64(UInt32(truncatingIfNeeded: r.x4))),
+                   !object.writable { readOnly = true }
                 #if PACKAGES
                 if let file = packageFile(r.x4), !file.writable { readOnly = true }
                 #endif

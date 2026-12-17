@@ -1,4 +1,5 @@
 // FreeBSD named and anonymous memory objects, independent of the filesystem.
+#include <sys/capsicum.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -142,6 +143,19 @@ main(void)
     CHECK(ftruncate(fd, 2) == 0 && ftruncate(fd, page) == 0);
     p = mmap(NULL, page, rw, MAP_SHARED, fd, 0);
     CHECK(p != MAP_FAILED && p[1] == 'e' && p[2] == 0);
+
+    // Freeze a read-only handle independently of the creator descriptor.
+    cap_rights_t rights;
+    int reader = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    CHECK(reader >= 0);
+    CHECK(cap_rights_limit(reader, cap_rights_init(&rights, CAP_MMAP_R, CAP_FSTAT)) == 0);
+    CHECK(mmap(NULL, page, rw, MAP_SHARED, reader, 0) == MAP_FAILED && errno == ENOTCAPABLE);
+    q = mmap(NULL, page, PROT_READ, MAP_SHARED, reader, 0);
+    CHECK(q != MAP_FAILED && close(reader) == 0 && q[1] == 'e');
+    p[1] = 'w';
+    CHECK(q[1] == 'w');
+    CHECK(mprotect(q, page, rw) == -1 && errno == EACCES);
+    CHECK(munmap(q, page) == 0);
     CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == -1 && errno == EBUSY);
     CHECK(munmap(p, page) == 0);
     CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW) == 0);
