@@ -156,7 +156,7 @@ def payload(path, probes):
         add("run.sh", ("\n".join(script) + "\n").encode("ascii"))
 
 
-def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False):
+def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False, memory_mib=1536):
     arm = cpu == "arm64"
     if any("," in str(p) for p in (firmware, disk, payload_path)):
         raise ValueError("QEMU drive paths cannot contain commas")
@@ -166,7 +166,7 @@ def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False):
     if not arm and accel == "hvf":
         raise ValueError("Use TCG for the amd64 reference")
     network = "user,model=virtio-net-pci" if online else "none"
-    argv = [qemu, "-accel", accel, "-m", "3072M" if online else "1536M", "-smp", "1", "-nographic",
+    argv = [qemu, "-accel", accel, "-m", f"{memory_mib:d}M", "-smp", "1", "-nographic",
             "-monitor", "none", "-nic", network, "-no-reboot", "-device", "virtio-rng-pci"]
     if arm:
         argv += ["-machine", "virt,gic-version=3", "-cpu", "host" if accel == "hvf" else "max",
@@ -180,8 +180,8 @@ def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False):
     return argv
 
 
-def run(cpu, argv, log, *, racct=False, biba=False, large_disk=False):
-    deadline = time.monotonic() + 300
+def run(cpu, argv, log, *, racct=False, biba=False, volume_mib=64, timeout=300):
+    deadline = time.monotonic() + timeout
     buf = bytearray()
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as guest, log.open("wb") as output:
@@ -227,7 +227,7 @@ def run(cpu, argv, log, *, racct=False, biba=False, large_disk=False):
             # disk. The installer stays read-only and all writes are disposable.
             send("stty -echo; uname -mrs")
             until(b"FreeBSD 15.2-RELEASE " + cpu.encode())
-            size = "1600m" if large_disk else "64m"
+            size = f"{volume_mib:d}m"
             labels = "tunefs -l enable /dev/md0 && " if biba else ""
             send(f"mdconfig -a -t swap -s {size} -u 0 && newfs -O 2 /dev/md0 && "
                  f"{labels}mount -o acls /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")

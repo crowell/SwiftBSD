@@ -268,6 +268,24 @@ The desktop session itself is tested separately. Logs under
 `.build/reference/editors-<cpu>.log` record the actual package versions.
 The ordinary reference suites keep networking disabled.
 
+### Measure a Firefox install on stock FreeBSD
+
+Use the same cache and release media as the editor test. Each run needs an
+8 GiB GENERIC guest, a fresh 6 GiB swap-backed UFS2 volume inside the guest
+and network access for the signed quarterly catalogue and all dependencies.
+
+```sh
+python3 -B Tools/abi/pkg_reference.py arm64 --online-firefox
+python3 -B Tools/abi/pkg_reference.py amd64 --online-firefox
+```
+
+Each run starts with an empty package database, installs Firefox in the
+chroot and records filesystem usage, entry counts and package count.
+It checks dependencies and checksums with `pkg check -d -a` and
+`pkg check -s -a`, then runs `firefox --version`. The test leaves the
+browser UI closed. See `.build/reference/firefox-<cpu>.log` for script
+output, triggers, warnings and the package versions.
+
 ## Measure the calls the ABI workload reaches
 
 Run `make -j2 observe-abi` to boot diagnostic kernels with the same ABI

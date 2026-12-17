@@ -15,7 +15,11 @@ class ReferenceTests(unittest.TestCase):
             online = reference.command(*args, online=True)
             self.assertEqual(offline[offline.index("-nic") + 1], "none")
             self.assertEqual(online[online.index("-nic") + 1], "user,model=virtio-net-pci")
-            for command in offline, online:
+            large = reference.command(*args, memory_mib=8192)
+            self.assertEqual(large[large.index("-nic") + 1], "none")
+            self.assertEqual(large[large.index("-m") + 1], "8192M")
+            self.assertEqual(offline[offline.index("-m") + 1], "1536M")
+            for command in offline, online, large:
                 self.assertIn("file=disk,if=virtio,format=raw,snapshot=on", command)
                 self.assertIn("file=payload,if=virtio,format=raw,readonly=on", command)
 

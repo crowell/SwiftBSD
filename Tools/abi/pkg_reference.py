@@ -106,7 +106,7 @@ echo REFERENCE-DONE
 """
 
 
-EDITORS = r"""
+ONLINE = r"""
 ifconfig lo0 127.0.0.1 up
 ifconfig vtnet0 10.0.2.15/24 up
 route add default 10.0.2.2
@@ -123,7 +123,7 @@ echo 'nameserver 10.0.2.3' >/tmp/target/etc/resolv.conf
 mv pkg.pkg /tmp/target/tmp/
 # script(1) can consume the calling shell's unread input. Give the
 # chroot a script file and keep stdin separate from its program text.
-cat >/tmp/target/tmp/editors.sh <<'PKG_TEST'
+cat >/tmp/target/tmp/online.sh <<'PKG_TEST'
 export PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin
 export HOME=/root TERM=xterm
 cd /tmp
@@ -151,6 +151,10 @@ pkg -vv | tail -30
 pkg update -f
 echo STOCK-UPDATE-PASS
 date
+"""
+
+
+EDITORS = r"""
 pkg -o REPO_AUTOUPDATE=false install -y libdeflate
 test "$(stat -f %i /usr/local/bin/libdeflate-gzip)" = "$(stat -f %i /usr/local/bin/libdeflate-gunzip)"
 test "$(stat -f %l /usr/local/bin/libdeflate-gzip)" = 2
@@ -179,15 +183,44 @@ cat /data/nvim-test /data/vim-test
 test "$(cat /data/nvim-test)" = Neovim
 test "$(cat /data/vim-test)" = Vim
 echo STOCK-EDITOR-PASS
+"""
+
+
+FIREFOX = r"""
+# Install against a clean database. Measure the complete dependency
+# closure, including generated cache files and the repository database.
+pkg -o REPO_AUTOUPDATE=false install -y firefox
+pkg info -e firefox
+pkg query '%n-%v' firefox
+echo STOCK-INSTALL-PASS
+date
+df -ki /usr/local
+for d in /usr/local /data/cache /data/pkgdb /var; do
+    echo "STOCK-SIZE $d $(du -sk "$d" | awk '{print $1}') KiB $(find "$d" -print | wc -l) entries"
+done
+echo "STOCK-PACKAGES $(pkg info -q | wc -l)"
+pkg check -d -a
+pkg check -s -a
+echo STOCK-CHECK-PASS
+date
+timeout 45 /usr/local/bin/firefox --version > /tmp/firefox-version 2>&1 || { cat /tmp/firefox-version; exit 5; }
+cat /tmp/firefox-version
+grep -q '^Mozilla Firefox ' /tmp/firefox-version
+echo STOCK-FIREFOX-PASS
+"""
+
+
+ONLINE_END = r"""
 PKG_TEST
-chroot /tmp/target /bin/sh -eu /tmp/editors.sh </dev/null
+chroot /tmp/target /bin/sh -eu /tmp/online.sh </dev/null
 echo REFERENCE-DONE
 """
 
 
-def payload(path, cpu, *, editors=False):
+def payload(path, cpu, *, editors=False, firefox=False):
+    online = editors or firefox
     abi = "aarch64" if cpu == "arm64" else "amd64"
-    sources = packages.verified(abi, ("pkg",) if editors else PROGRAMS, fetch=False)
+    sources = packages.verified(abi, ("pkg",) if online else PROGRAMS, fetch=False)
     script = ["#!/bin/sh", "set -eu", "ulimit -c 0", "cd /tmp"]
     with tarfile.open(path, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         def add(name, data):
@@ -196,7 +229,7 @@ def payload(path, cpu, *, editors=False):
             archive.addfile(entry, io.BytesIO(data))
 
         # The same executable runs from the SwiftBSD package image.
-        if not editors:
+        if not online:
             add("pkgmap", (packages.cache(abi) / "pkgmap").read_bytes())
             script.extend(["chmod 755 pkgmap", "./pkgmap"])
         # Include the complete authenticated closure, including jq's dependency.
@@ -204,8 +237,9 @@ def payload(path, cpu, *, editors=False):
             data = source.read_bytes()
             add(name + ".pkg", data)
             script.append(f'test "$(sha256 -q {name}.pkg)" = {hashlib.sha256(data).hexdigest()}')
-        if editors:
-            add("run.sh", ("\n".join(script) + "\n" + EDITORS).encode("ascii"))
+        if online:
+            test = FIREFOX if firefox else EDITORS
+            add("run.sh", ("\n".join(script) + "\n" + ONLINE + test + ONLINE_END).encode("ascii"))
             return
         sample = io.BytesIO()
         with zipfile.ZipFile(sample, "w") as fixture:
@@ -218,8 +252,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      epilog="Requires cached reference media and verified pkg inputs.")
     parser.add_argument("cpu", choices=reference.RELEASE)
-    parser.add_argument("--online-editors", action="store_true",
-                        help="enable guest networking to install Neovim and Vim from signed FreeBSD quarterly")
+    live = parser.add_mutually_exclusive_group()
+    live.add_argument("--online-firefox", action="store_true",
+                      help="install Firefox from quarterly in an 8 GiB guest with a 6 GiB UFS2 volume")
+    live.add_argument("--online-editors", action="store_true",
+                      help="enable guest networking to install Neovim and Vim from signed FreeBSD quarterly")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
     parser.add_argument("--qemu")
     parser.add_argument("--accel", choices=("auto", "hvf", "tcg"), default="auto")
@@ -234,23 +271,42 @@ def main():
         work = Path(temp)
         disk = reference.media(args.cpu, False, work)
         path = work / "packages.tar"
-        online = args.online_editors
-        payload(path, args.cpu, editors=online)
-        argv = reference.command(args.cpu, qemu, firmware, disk, path, args.accel, online=online)
-        prefix = "editors-" if online else "pkg-"
+        firefox = args.online_firefox
+        online = args.online_editors or firefox
+        payload(path, args.cpu, editors=args.online_editors, firefox=firefox)
+        # The swap-backed UFS memory disk and the package working set share guest RAM.
+        if firefox:
+            memory, volume, timeout = 8192, 6144, 1500
+        elif online:
+            memory, volume, timeout = 3072, 1600, 300
+        else:
+            memory, volume, timeout = 1536, 64, 300
+        argv = reference.command(args.cpu, qemu, firmware, disk, path, args.accel,
+                                 online=online, memory_mib=memory)
+        prefix = "firefox-" if firefox else "editors-" if online else "pkg-"
         log = reference.CACHE / (prefix + args.cpu + ".log")
         print(f"Booting FreeBSD {args.cpu} for package tests, log {log}", flush=True)
-        output = reference.run(args.cpu, argv, log, large_disk=online)
+        output = reference.run(args.cpu, argv, log, volume_mib=volume, timeout=timeout)
         lines = output.splitlines()
         # pkg may exit successfully even if a script failed to run.
         if any(message in output for message in (b"pkg:", b"pkg-static:", b"ldconfig:")):
             raise RuntimeError(f"Unexpected pkg diagnostic, see {log}")
-        markers = ((b"STOCK-UPDATE-PASS", b"STOCK-HARDLINK-PASS", b"STOCK-INSTALL-PASS", b"STOCK-HEADLESS-PASS", b"STOCK-EDITOR-PASS")
-                   if online else (b"pkgmap probe passed", b"PKG-ADD-PASS", b"PKG-REPO-PASS", b"PKG-JQ-PASS"))
+        if firefox:
+            markers = (b"STOCK-UPDATE-PASS", b"STOCK-INSTALL-PASS", b"STOCK-CHECK-PASS", b"STOCK-FIREFOX-PASS")
+            tests = "quarterly Firefox install, checksums, dependencies and version"
+            for line in lines:
+                if line.startswith((b"STOCK-SIZE ", b"STOCK-PACKAGES ", b"Mozilla Firefox ")):
+                    print(line.decode("ascii", "replace"))
+        elif online:
+            markers = (b"STOCK-UPDATE-PASS", b"STOCK-HARDLINK-PASS", b"STOCK-INSTALL-PASS",
+                       b"STOCK-HEADLESS-PASS", b"STOCK-EDITOR-PASS")
+            tests = "quarterly install and editor saves"
+        else:
+            markers = (b"pkgmap probe passed", b"PKG-ADD-PASS", b"PKG-REPO-PASS", b"PKG-JQ-PASS")
+            tests = "pkg add, repository and jq dependency tests"
         for marker in markers:
             if marker not in lines:
                 raise RuntimeError(f"Missing {marker.decode()}, see {log}")
-        tests = "quarterly install and editor saves" if online else "pkg add, repository and jq dependency tests"
         print(f"FreeBSD 15.2 GENERIC {args.cpu} passed {tests}")
 
 
