@@ -112,7 +112,7 @@ struct ProcessInfo {
         }
     }
 
-    private var name = Command(repeating: 0)
+    private(set) var name = Command(repeating: 0)
 
     #if ABI_GAPS
     // Per executable, record the first ENOSYS and EOPNOTSUPP for each

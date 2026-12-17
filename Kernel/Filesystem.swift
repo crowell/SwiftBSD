@@ -2218,6 +2218,59 @@ struct Filesystem {
 
     var temporaryUsage: (used: Int, capacity: Int, slotBytes: Int) { usage(disk: false) }
 
+    // A single kernel-held inode reference survives rename, unlink and
+    // the exit of the enabling process. No user descriptor is consumed.
+    struct AccountingFile {
+        private var index: Int?
+        var enabled: Bool { index != nil }
+
+        mutating func configure(_ path: UInt64, fs: borrowing Filesystem, uid: UInt64) -> ResultCode {
+            guard uid == 0 else { return .error(1) }
+            if path == 0 { close(); return .value(0) }
+            switch fs.lookup(path, uid: uid, follow: false) {
+            case .missing: return .error(2)
+            case .error(let e): return .error(e)
+            case .found(let node):
+                if node.directory != nil { return .error(21) }
+                if node.isSymlink { return .error(31) }
+                guard node.mode & 0o170000 == 0o100000 else { return .error(13) }
+                if let e = node.access(2, uid: uid, groups: fs.groups) { return .error(e) }
+                guard case .temporary(let i) = node else { return .error(30) }
+                guard FileTime.now != nil else { return .error(5) }
+                Table.access { table in
+                    table.volume[i].opens += 1
+                    table.report(i, Inotify.open)
+                }
+                close()
+                index = i
+                return .value(0)
+            }
+        }
+
+        mutating func close() {
+            guard let i = index else { return }
+            Table.access { table in
+                table.report(i, Inotify.closeWrite)
+                table.volume[i].opens -= 1
+            }
+            index = nil
+        }
+
+        func append(_ record: Span<UInt8>) {
+            guard let i = index else { return }
+            #if STORAGE
+            if Table.onDisk(i) && Filesystem.dataFailed { return }
+            #endif
+            // Table.write checks space for the entire record before it
+            // modifies the file. A full log cannot prevent process exit.
+            let end = Table.withVolume { $0[i].size }
+            guard case .value = Table.write(i, record, at: end) else { return }
+            #if STORAGE
+            if Table.onDisk(i) { _ = Table.access { $0.commitPending() } }
+            #endif
+        }
+    }
+
     private func usage(disk: Bool) -> (used: Int, capacity: Int, slotBytes: Int) {
         Table.withVolume { volume in
             var used = 0, count = 0

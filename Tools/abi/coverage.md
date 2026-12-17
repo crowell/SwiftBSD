@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 349 | 1 | 64 |
-| native | arm64 | 414 | 345 | 1 | 68 |
+| native | amd64 | 414 | 350 | 1 | 63 |
+| native | arm64 | 414 | 346 | 1 | 67 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -61,7 +61,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 47 | `getgid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 49 | `getlogin` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 50 | `setlogin` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 51 | `acct` | absent | absent | — |
+| 51 | `acct` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 53 | `sigaltstack` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 54 | `ioctl` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift), [Syscalls](../../Kernel/Syscalls.swift) |
 | 55 | `reboot` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |

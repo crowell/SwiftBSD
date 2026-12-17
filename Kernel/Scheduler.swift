@@ -48,6 +48,7 @@ struct Scheduler {
 
     private struct Task {
         var process: Process
+        let started = clock_ticks()
         // During RFSPAWN only the child may run in the parent's VM.
         // The parent's slot stays live, even with pending fatal signals.
         var lendingVM = false
@@ -215,6 +216,7 @@ struct Scheduler {
     }
 
     private var slots = ProcessSlots<Task?>(repeating: nil)
+    private var accounting = Filesystem.AccountingFile()
     // At most 32 process slots. No scan of inactive timers on the hot path.
     private var armed: UInt64 = 0
     private var root = 0
@@ -717,6 +719,8 @@ struct Scheduler {
     }
 
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
+        accounting.record(task.process, usage: task.processUsage, start: task.started,
+                          forked: task.process.pid != root + 1 && !task.execed, status: status)
         #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
         if task.desktopSession { Display.rootSession(false) }
         #endif
@@ -837,6 +841,7 @@ struct Scheduler {
                 wakeIO()
             }
             switch r.x8 {
+            case 51: result = accounting.configure(r.x0, fs: task.process.fs, uid: task.process.uid)
             case 393: // sendfile
                 let before = task.sending?.sent ?? 0
                 guard let reply = task.process.fs.sendFile(r, pending: &task.sending) else {
@@ -1380,6 +1385,7 @@ struct Scheduler {
 
     mutating func run(_ process: Process, pc: UInt64, stack: UInt64,
                       environment: inout KernelEnvironment) -> UInt64 {
+        defer { accounting.close() }
         root = Int(process.pid) - 1
         var active = root
         // One queue per process, shared by its threads. Keep these outside

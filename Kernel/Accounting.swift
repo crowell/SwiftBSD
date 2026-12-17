@@ -40,6 +40,45 @@ struct ResourceUsage {
     }
 }
 
+extension Filesystem.AccountingFile {
+    // FreeBSD kern_acct.c stores positive, truncated IEEE binary32
+    // microseconds. Use integer arithmetic without touching FP state.
+    private static func encodedTime(_ ticks: UInt64, hz: UInt64) -> UInt64 {
+        let seconds = min(ticks / hz, (UInt64.max - 999_999) / 1_000_000)
+        let value = seconds * 1_000_000 + ticks % hz * 1_000_000 / hz
+        if value == 0 { return 0 }
+        let power = 63 - value.leadingZeroBitCount
+        let fraction = power > 23 ? value >> (power - 23) : value << (23 - power)
+        return UInt64(127 + power) << 23 | (fraction & 0x7f_ffff)
+    }
+
+    func record(_ p: borrowing Process, usage: ResourceUsage, start: UInt64,
+                forked: Bool, status: UInt16) {
+        guard enabled else { return }
+        let now = clock_ticks(), hz = SystemInfo.frequency
+        guard now >= start, let wall = SystemInfo.wall.at(now) else { return }
+        let elapsed = now - start
+        let borrow: UInt64 = wall.nanos < elapsed % hz * 1_000_000_000 / hz ? 1 : 0
+        // sys/acct.h acctv3 on both LP64 targets. Integral RSS and
+        // block I/O are untracked in rusage and stay zero here too.
+        var row = InlineArray<80, UInt8>(repeating: 0)
+        var bytes = row.mutableSpan
+        bytes[1] = 3
+        bytes.put(2, 80, width: 2)
+        for i in 0..<16 { bytes[4 + i] = p.info.name[i] }
+        bytes.put(20, Self.encodedTime(usage.user, hz: hz), width: 4)
+        bytes.put(24, Self.encodedTime(usage.system, hz: hz), width: 4)
+        bytes.put(28, Self.encodedTime(elapsed, hz: hz), width: 4)
+        bytes.put(32, wall.seconds &- (elapsed / hz) &- borrow)
+        bytes.put(40, p.credentials.realUID, width: 4)
+        bytes.put(44, p.credentials.realGID, width: 4)
+        bytes.put(56, p.fs.controllingTTY?.device ?? .max)
+        bytes.put(68, 80, width: 2)
+        bytes[72] = 0x20 | (forked ? 1 : 0) | (status & 0x7f == 0 ? 0 : 0x10)
+        append(row.span)
+    }
+}
+
 // wait4 is the older interface. Its implicit WEXITED and WTRAPPED and its
 // negative process-group selectors are normalized before matching children.
 struct WaitRequest {
