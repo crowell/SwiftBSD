@@ -70,6 +70,7 @@ struct Scheduler {
         var desktopSession = false
         #endif
         var jobEvent: UInt16?
+        var alarm = IntervalTimer()
 
         mutating func stop(_ signal: UInt16) {
             stopped = true
@@ -97,6 +98,8 @@ struct Scheduler {
     }
 
     private var slots = ProcessSlots<Task?>(repeating: nil)
+    // At most 32 process slots. No scan of inactive timers on the hot path.
+    private var armed: UInt64 = 0
     private var root = 0
     private var uuids = SystemInfo.UUIDGenerator()
 
@@ -335,6 +338,7 @@ struct Scheduler {
                 if case .waiting = threads[i]?.state { threads[i]?.state = .ready }
             }
         }
+        armed &= ~(1 << (task.process.pid - 1))
         task.process.fs.onExit()
         terminalEvents(&task)
         let pid = task.process.pid
@@ -483,6 +487,10 @@ struct Scheduler {
                     wakeIO()
                 }
                 continue
+            case 83, 86:
+                result = task.alarm.call(r, now: clock_ticks(), hz: SystemInfo.frequency)
+                let bit: UInt64 = 1 << (task.process.pid - 1)
+                if task.alarm.deadline != nil { armed |= bit } else { armed &= ~bit }
             case 82, 207, 310:
                 result = groupCall(r, &task.process)
             #if arch(x86_64)
@@ -588,6 +596,15 @@ struct Scheduler {
             #endif
             let now = clock_ticks()
             var earliest: UInt64?
+            var pending = armed
+            while pending != 0 {
+                let i = pending.trailingZeroBitCount
+                let bit: UInt64 = 1 << i
+                pending &= ~bit
+                if slots[i]?.alarm.expire(now) == true { post(14, to: i) }
+                if let due = slots[i]?.alarm.deadline { earliest = min(earliest ?? due, due) }
+                else { armed &= ~bit }
+            }
             // A ready check does not consume UART input. Share its result
             // across all sleepers until the next scan or user-mode entry.
             var inputReady: Bool?
