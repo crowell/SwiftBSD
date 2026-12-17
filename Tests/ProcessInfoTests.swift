@@ -59,10 +59,14 @@ struct ProcessInfoTests {
         rows[16] = info.record(pid: 3, ppid: 2, uid: 1000, group: 3, session: 2,
                                tty: (34, 3), state: .running)
         var request = UserFrame()
+        var snapshots = 0
         func query(_ selector: UInt64 = 8, _ argument: UInt64? = nil) -> ResultCode? {
             request.x1 = argument == nil ? 3 : 4
             UserSpace.put(16, selector | (argument ?? 0) << 32)
-            return ProcessInfo.call(request, rows: rows.span)
+            return ProcessInfo.call(request) {
+                snapshots += 1
+                $0 = rows
+            }
         }
         func name(_ row: UInt64) -> String {
             UserSpace.read(64 + row * 1088 + 447, 20) { bytes in
@@ -75,7 +79,7 @@ struct ProcessInfoTests {
             }!
         }
 
-        precondition(query() == nil) // unrelated MIB
+        precondition(query() == nil && snapshots == 0) // unrelated MIB
         UserSpace.put(8, 14 << 32 | 1)
         precondition(query() == .value(0) && UserSpace.word(32) == 3 * 1088)
         request.x2 = 64

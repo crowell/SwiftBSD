@@ -135,7 +135,7 @@ struct ProcessInfo {
                       groups: ids, groupCount: 1 + copied, groupOverflow: copied < groups.count)
     }
 
-    static func call(_ r: UserFrame, rows: Span<Record?>) -> ResultCode? {
+    static func call(_ r: UserFrame, populate: (inout Rows) -> Void) -> ResultCode? {
         guard r.x8 == 202 else { return nil } // __sysctl
         let n = r.x1 & 0xffff_ffff
         guard n == 3 || n == 4 else { return nil }
@@ -153,6 +153,9 @@ struct ProcessInfo {
         default: return .error(2)
         }
         guard r.x4 == 0 else { return .error(1) } // read-only
+        // Common libc and rc sysctls do not need a process table snapshot.
+        var rows = Rows(repeating: nil)
+        populate(&rows)
         var running: Record?
         var count = 0
         for i in 0..<rows.count {

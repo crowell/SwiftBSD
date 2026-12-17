@@ -48,10 +48,10 @@ struct Scheduler {
     private var root = 0
 
     private func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
-        var rows = ProcessInfo.Rows(repeating: nil)
-        for i in 0..<slots.count { rows[i] = slots[i]?.record(running: false) }
-        rows[Int(current.process.pid) - 1] = current.record(running: true)
-        return ProcessInfo.call(r, rows: rows.span)
+        ProcessInfo.call(r) { rows in
+            for i in 0..<slots.count { rows[i] = slots[i]?.record(running: false) }
+            rows[Int(current.process.pid) - 1] = current.record(running: true)
+        }
     }
 
     private mutating func fork(_ parent: Task) -> ResultCode {
