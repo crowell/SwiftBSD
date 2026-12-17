@@ -179,8 +179,17 @@ enum MemoryChecks {
         guard !UserSpace.occupied(base), !UserSpace.occupied(base + size - page)
         else { Console.failure("VM partial child") }
 
-        // A bad final page must not trigger a split on the valid prefix.
+        // Even with no uncommitted frames, an untouched zero page can
+        // become private. Neither mprotect nor a sibling may expose a write.
         UserSpace.activate(1)
+        let last = base + size - page
+        guard UserSpace.read(last, 1, { $0[0] }) == 0,
+              UserSpace.change(last, page, 1), !UserSpace.splitWrite(last),
+              UserSpace.change(last, page, 3), UserSpace.splitWrite(last),
+              UserSpace.write(last, 1, { $0[0] = 42 }), UserSpace.availableFrames == 0
+        else { Console.failure("VM deferred zero") }
+
+        // A bad final page must not trigger a split on the valid prefix.
         guard !UserSpace.write(edge, 2, { _ in Console.failure("VM invalid copyout") }),
               UserSpace.splitWrite(edge), UserSpace.read(edge, 1, { $0[0] }) == 0x41,
               UserSpace.change(base + page, page, 3),
@@ -189,7 +198,8 @@ enum MemoryChecks {
 
         // A single successful copyout must privatize both pages.
         UserSpace.activate(2)
-        guard UserSpace.change(base + page, page, 3),
+        guard UserSpace.read(last, 1, { $0[0] }) == 0,
+              UserSpace.change(base + page, page, 3),
               UserSpace.write(edge, 2, { $0[0] = 3; $0[1] = 4 }),
               UserSpace.read(edge, 2, { $0[0] == 3 && $0[1] == 4 }) == true
         else { Console.failure("VM crossing copyout") }

@@ -19,6 +19,14 @@ struct FrameAllocatorTests {
         for index in allocated { pool.release(index) }
         precondition(pool.free == FrameAllocator.capacity)
         reservations(&pool)
+        for _ in 0..<FrameAllocator.capacity { pool.reserveZero() }
+        precondition(pool.free == 0 && pool.take() == nil)
+        pool.releaseZero()
+        let privatePage = pool.take()!
+        precondition(pool.take() == nil)
+        for _ in 1..<FrameAllocator.capacity { pool.releaseZero() }
+        pool.release(privatePage)
+        precondition(pool.deferred == 0 && pool.free == FrameAllocator.capacity)
         print("Physical frame allocation, sharing, exhaustion and reuse tests passed")
     }
 

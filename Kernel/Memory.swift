@@ -202,6 +202,9 @@ enum UserSpace {
     private static let tableBytes = end / block * page
     private static let tables = root + (2 << 20)
     private static let current = root + (1 << 20)
+    // A dedicated page between the current-root word and the leaf
+    // tables. Neither the user nor its supervisor alias can write it.
+    private static let zeroPage = current + page
     private static let addressMask: UInt64 = 0xffff_f000
     private static var leaves: UInt64 { RAM.get(current) }
 
@@ -215,6 +218,7 @@ enum UserSpace {
 
     private static func initializeTables() {
         RAM.zero(tables, 2 * tableBytes * pidMax)
+        RAM.zero(zeroPage, page)
         RAM.set(current, 0)
         activate(0)
     }
@@ -271,8 +275,12 @@ enum UserSpace {
         let bits = normal | pxn | uxn | 3
         #endif
         let policy = (inherit & UserPage.zeroOnFork) | (prot == 5 ? UserPage.executable : 0)
-        RAM.set(slot + tableBytes, pa | bits | policy)
-        RAM.set(slot, prot == 0 ? UserPage.inaccessible : entry(pa, prot))
+        let backing = pa | bits | policy
+        let permanent = pa == zeroPage || pa >= Platform.imageStart
+        precondition(!permanent || (pa == zeroPage ? prot != 5 : prot == 5))
+        RAM.set(slot + tableBytes, permanent ? readProtected(backing) : backing)
+        if pa == zeroPage && prot == 3 { RAM.set(slot, entry(pa, 1) | copyOnWrite) }
+        else { RAM.set(slot, prot == 0 ? UserPage.inaccessible : entry(pa, prot)) }
     }
 
     #if GRAPHICS && FRAMEBUFFER
@@ -301,19 +309,21 @@ enum UserSpace {
     // and explicitly shared device pages have their own permanent backing.
     private static func charged(_ backing: UInt64) -> Bool {
         let pa = backing & addressMask
-        return pa >= pool && pa < alias
+        return pa == zeroPage || (pa >= pool && pa < alias)
     }
 
     private static func release(_ slot: UInt64) {
         let backing = RAM.get(slot + tableBytes)
-        if charged(backing) {
+        if backing & addressMask == zeroPage {
+            unsafe frames.releaseZero()
+        } else if charged(backing) {
             unsafe frames.release(frameIndex(backing & addressMask))
         }
         RAM.set(slot, 0)
         RAM.set(slot + tableBytes, 0)
     }
 
-    private static func resident() -> Int {
+    private static func committedPages() -> Int {
         var count = 0
         let table = leaves + tableBytes
         for i in 0..<(end / page) where charged(RAM.get(table + i * 8)) { count += 1 }
@@ -350,7 +360,7 @@ enum UserSpace {
         precondition(source != target)
         // Reserve one private page for every shared mapping. Fork can fail
         // for lack of memory, but a later write can always split its page.
-        guard resident() <= free else { return false }
+        guard committedPages() <= free else { return false }
         for i in 0..<(end / page) {
             let from = source + i * 8
             let to = target + i * 8
@@ -362,7 +372,8 @@ enum UserSpace {
                 continue
             }
             let old = RAM.get(from + tableBytes)
-            if !charged(old) {
+            if old & addressMask == zeroPage || !charged(old) {
+                if old & addressMask == zeroPage { unsafe frames.reserveZero() }
                 RAM.set(to + tableBytes, old)
                 RAM.set(to, bits)
                 continue
@@ -398,10 +409,13 @@ enum UserSpace {
         let old = RAM.get(leaf + tableBytes)
         precondition(old & UserPage.executable == 0)
         var pa = old & addressMask
-        let index = frameIndex(pa)
-        if unsafe frames.shared(index) {
+        if pa == zeroPage {
+            unsafe frames.releaseZero()
+            pa = acquire()
+            RAM.zero(pa, page)
+        } else if unsafe frames.shared(frameIndex(pa)) {
             // The old page stays pinned by at least one other mapping.
-            unsafe frames.release(index)
+            unsafe frames.release(frameIndex(pa))
             let fresh = acquire()
             RAM.copy(from: pa, to: fresh, count: page)
             pa = fresh
@@ -451,7 +465,6 @@ enum UserSpace {
                 let leaf = slot(address)
                 let pa = text.physical + (address - text.first)
                 bind(leaf, pa, 5)
-                RAM.set(leaf + tableBytes, readProtected(RAM.get(leaf + tableBytes)))
                 address += page
             }
             flush_tlb()
@@ -500,11 +513,14 @@ enum UserSpace {
             guard let library, let extra = required(linker, library, linker: true) else { return false }
             needed += extra
         }
-        guard needed <= free || needed <= free + resident() else { return false }
+        guard needed <= free || needed <= free + committedPages() else { return false }
         discard(leaves)
         install(image, bytes)
         if let linker, let library { install(linker, library) }
-        map(stack, end, 3)
+        // Only the argument block needs eager writable kernel access.
+        let args = end - UInt64(InitialStack.maximumBytes)
+        mapZero(stack, args, 3)
+        map(args, end, 3)
         map(trampoline, trampoline + page, 5)
         flush_tlb()
         RAM.copy(from: trampoline_address(), to: alias + trampoline, count: codeSize)
@@ -524,6 +540,19 @@ enum UserSpace {
             let start = Int(segment.offset)
             let data = bytes.extracting(start..<(start + Int(segment.fileSize)))
             mapBytes(va, limit, prot, data, text: TextPages(va, prot, data))
+        }
+    }
+
+    // Leave the unused part of large stacks and malloc arenas untouched.
+    // A read sees zeros. The first user store or kernel copyout materializes
+    // a private page through the same checked path as a forked mapping.
+    private static func mapZero(_ start: UInt64, _ limit: UInt64, _ prot: UInt64) {
+        precondition(prot == 0 || prot == 1 || prot == 3)
+        var va = start
+        while va < limit {
+            unsafe frames.reserveZero()
+            bind(slot(va), zeroPage, prot)
+            va += page
         }
     }
 
@@ -596,7 +625,8 @@ enum UserSpace {
             if prot == 5 { sync_code() }
         } else {
             guard pages <= free else { return false }
-            map(address, limit, prot)
+            if pages >= 16 { mapZero(address, limit, prot) }
+            else { map(address, limit, prot) }
             flush_tlb()
         }
         return true
@@ -649,7 +679,7 @@ enum UserSpace {
                     if prot == 3 {
                         // A read-only mapping may have been shared at fork.
                         // Restore both writable views immediately if exclusive.
-                        if unsafe frames.shared(frameIndex(pa)) {
+                        if unsafe pa == zeroPage || frames.shared(frameIndex(pa)) {
                             RAM.set(slot(va), entry(pa, 1) | copyOnWrite)
                         } else {
                             bind(slot(va), pa, prot, inherit: backing)

@@ -11,6 +11,22 @@ struct FrameAllocator {
     // budget. A split releases one share immediately before taking a frame.
     private(set) var free = capacity
 
+    // Untouched anonymous pages read from one permanent zero page outside
+    // the pool. Each mapping still commits a full private frame.
+    private(set) var deferred = 0
+
+    mutating func reserveZero() {
+        precondition(free > 0)
+        deferred += 1
+        free -= 1
+    }
+
+    mutating func releaseZero() {
+        precondition(deferred > 0)
+        deferred -= 1
+        free += 1
+    }
+
     mutating func take() -> Int? {
         guard free != 0 else { return nil }
         while available[cursor] == 0 { cursor = (cursor + 1) % available.count }
