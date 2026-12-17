@@ -68,3 +68,10 @@ Renumbering changes the affected slots. Argument names, SAL annotations and
 generator flags can trigger review even when binary layouts are unchanged.
 Audit event tags, typedef expansions, structure definitions, calling conventions,
 ioctl numbers, sysctl nodes and freebsd32 are outside this check.
+
+The [ABI workflow](../../.github/workflows/freebsd-abi.yml) runs on pull requests,
+pushes to main, manual dispatch and Mondays at 08:17 UTC. Separate jobs compare
+the pinned release commit and FreeBSD main. Each checks out only the two input
+files from FreeBSD and never executes upstream scripts. Inspect the changed
+slots in the job log, implement or document any gaps, then review a regenerated
+baseline. The job does not update a pin automatically.

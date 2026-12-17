@@ -1,0 +1,45 @@
+name: FreeBSD syscall compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: 188a89823921121b43c933fdee8060a1775d8dab
+            expect: release
+          - ref: main
+            expect: current
+    steps:
+      - name: Check out SwiftBSD
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test the parser and routing inventory
+        run: python3 -B Tools/abi/test_audit.py
+      - name: Fetch FreeBSD syscall definitions
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: freebsd/freebsd-src
+          ref: ${{ matrix.ref }}
+          path: .build/upstream
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /sys/kern/syscalls.master
+            /sys/sys/syscall.h
+      - name: Compare FreeBSD definitions with reviewed signatures and both CPU routes
+        run: python3 -B Tools/abi/audit.py .build/upstream --ref HEAD --expect "${{ matrix.expect }}" --check
