@@ -762,6 +762,13 @@ struct Scheduler {
         wakeIO()
     }
 
+    private mutating func terminateJail(_ jid: UInt64) {
+        for i in 0..<slots.count where slots[i]?.process.jid == jid {
+            _ = sendToSlot(9, i)
+        }
+        wakeIO()
+    }
+
     private mutating func runSlice(_ task: inout Task, aio: inout AsyncIO,
                                    environment: inout KernelEnvironment) {
         // Count only time in this slice. A sleeping task never receives
@@ -792,6 +799,12 @@ struct Scheduler {
             #else
             _ = step
             #endif
+            if jails.owners != 0 {
+                while let jid = jails.ownerExit() {
+                    terminateJail(jid)
+                    if task.process.jid == jid { postProcess(9, to: &task.process) }
+                }
+            }
             // Interrupted calls may have been completed under another
             // task's page table. Delay copyout until this thread is active.
             if !task.retry, let job = task.sending {
@@ -856,11 +869,8 @@ struct Scheduler {
             case 338, 436, 506, 507, 508, 597, 598:
                 let attachable = task.peers == 0 && task.borrowedVM == nil && !aio.pending
                 result = jails.call(r, process: &task.process, attachable: attachable)
-                if let jid = jails.removing {
-                    for i in 0..<slots.count where slots[i]?.process.jid == jid {
-                        _ = sendToSlot(9, i)
-                    }
-                }
+                if let jid = jails.removing { terminateJail(jid) }
+                wakeIO()
             case 45, 335:
                 let tid = task.tid
                 result = task.userTrace.call(r, process: task.process, tid: tid, name: task.threadName)
@@ -1453,6 +1463,9 @@ struct Scheduler {
                                          gid: task.process.credentials.realGID, exited: exited)
             }
             slots[active] = task
+            if jails.owners != 0 {
+                while let jid = jails.ownerExit() { terminateJail(jid) }
+            }
             closeProcesses()
             didWakeIO = false
             active = next(after: active)

@@ -89,7 +89,8 @@ struct Jails {
         var persist: Bool?
 
         var byDescriptor: Bool { flags & 16 != 0 }
-        var wantsDescriptor: Bool { flags & 64 != 0 }
+        var wantsDescriptor: Bool { flags & 0xc0 != 0 }
+        var owning: Bool { flags & 128 != 0 }
         var attach: Bool { flags & 4 != 0 }
         var create: Bool { flags & 1 != 0 }
         var update: Bool { flags & 2 != 0 }
@@ -119,8 +120,8 @@ struct Jails {
             let n = r.x1 & 0xffff_ffff
             guard n & 1 == 0, n <= 1024, flags & (get ? ~0xf8 : ~0xff) == 0,
                   flags & 0x30 != 0x30, get || create || update else { return 22 }
-            // No nested jails or owning descriptors yet.
-            if flags & 0xa0 != 0 { return 45 }
+            // No nested jails or descendant searches.
+            if flags & 32 != 0 { return 45 }
             if n > 64 { return 7 }
             guard n == 0 || UserSpace.accessible(r.x0, n * 16, writing: get) else { return 14 }
             for i in 0..<(n / 2) {
@@ -217,6 +218,7 @@ struct Jails {
     private var serial: UInt64 = 0
     private var lastID: UInt64 = 0
     private(set) var removing: UInt64?
+    private(set) var owners: UInt64 = 0
 
     private static func integer(_ address: UInt64) -> UInt64? {
         UserSpace.read(address, 4) { b in
@@ -233,9 +235,26 @@ struct Jails {
 
     private mutating func reap(_ i: Int) {
         if let p = prisons.span[i], p.members == 0 && !p.persistent {
+            owners &= ~(1 << i)
+            if !p.dying { Filesystem.retireJail(p.ticket) }
             p.root.pin(-1)
             prisons[i] = nil
         }
+    }
+
+    private mutating func remove(_ i: Int) -> UInt64? {
+        guard let p = prisons.span[i], !p.dying else { return nil }
+        prisons[i]?.persistent = false
+        prisons[i]?.dying = true
+        owners &= ~(1 << i)
+        Filesystem.retireJail(p.ticket)
+        reap(i)
+        return p.jid
+    }
+
+    mutating func ownerExit() -> UInt64? {
+        guard let i = Filesystem.takeJailClose() else { return nil }
+        return remove(i)
     }
 
     mutating func inherit(_ jid: UInt64) {
@@ -311,7 +330,10 @@ struct Jails {
                 }
             }
         }
-        if let i = found, prisons.span[i]?.dying == true { return .error(direct ? 22 : 2) }
+        if req.owning && process.uid != 0 { return .error(1) }
+        if let i = found, prisons.span[i]?.dying == true && !(req.get && req.flags & 8 != 0) {
+            return .error(direct ? 22 : 2)
+        }
         if !req.get && !direct && req.jid > 999999 { return .error(22) }
         if found == nil && !req.create { return .error(direct ? 22 : 2) }
         if found != nil && req.create && !req.update { return .error(17) }
@@ -327,9 +349,8 @@ struct Jails {
         guard let i = position else { return .error(35) }
         var p = prisons.span[i] ?? Prison()
         if direct && !req.attach {
-            p.persistent = false
-            p.dying = true
-            removing = p.jid
+            removing = remove(i)
+            return .value(0)
         } else if req.get {
             if let e = req.output(p) { return .error(e) }
         } else {
@@ -339,9 +360,9 @@ struct Jails {
                     repeat { lastID = lastID % 999999 + 1 } while find(lastID) != nil
                     p.jid = lastID
                 }
-                guard serial < (UInt64.max >> 20) else { return .error(35) }
+                guard serial < (UInt64.max >> 23) else { return .error(35) }
                 serial += 1
-                p.ticket = serial << 20 | p.jid
+                p.ticket = serial << 23 | UInt64(i) << 20 | p.jid
                 p.name = Text(p.jid)
                 if let path = req.path { p.path = path }
                 if let e = p.root.resolve(p.path.bytes.span.extracting(0..<p.path.count), fs: process.fs) { return .error(e) }
@@ -363,8 +384,10 @@ struct Jails {
             if let keep = req.persist { p.persistent = keep }
         }
         if req.wantsDescriptor, let output = req[.desc] {
-            let result = process.fs.installJail(p.ticket, privileged: process.uid == 0, address: output.address)
+            let result = process.fs.installJail(p.ticket, privileged: process.uid == 0,
+                                                owning: req.owning, address: output.address)
             if case .error = result { return result }
+            if req.owning { owners |= 1 << i }
         }
         if req.attach {
             p.root.attach(&process.fs)

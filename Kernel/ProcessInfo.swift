@@ -78,7 +78,7 @@ struct ProcessInfo {
             put(184, savedGID)
             put(188, UInt64(groupCount), 2)
             for i in 0..<groupCount { put(192 + 4 * i, UInt64(groups[i])) }
-            put(368, 0x10000000 | (tty == nil ? 0 : 2)) // P_INMEM, P_CONTROLT
+            put(368, 0x10000000 | (tty == nil ? 0 : 2) | (jid == 0 ? 0 : 0x01000000)) // P_INMEM, P_CONTROLT, P_JAILED
             put(376, (pid == session ? 2 : 0) | (tty == nil ? 0 : 1)) // KI_SLEADER, KI_CTTY
             switch state {
             case .running, .runnable: put(388, 2, 1) // SRUN
@@ -104,7 +104,7 @@ struct ProcessInfo {
                 put(568, .max) // NOCPU
             }
             if groupOverflow { put(588, 0x8000_0000) } // KI_CRF_GRP_OVERFLOW
-            put(592, jid)
+            put(592, running?.jid == jid ? 0 : jid)
             put(596, UInt64(threadCount))
             put(600, thread.tid)
             put(604, 3, 1) // PRI_TIMESHARE

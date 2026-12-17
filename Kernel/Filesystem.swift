@@ -721,6 +721,7 @@ struct Filesystem {
             if case .local = self { return true }
             #endif
             if case .mq = self { return true }
+            if case .jail = self { return true }
             if case .process = self { return true }
             if case .kqueue = self { return true }
             if case .ksem = self { return true }
@@ -757,7 +758,7 @@ struct Filesystem {
             case .kqueue, .timer: 0
             case .shm(let i): PosixSHM.access { 0o100000 | $0.mode(i) }
             case .mq(let i): PosixMQ.access { 0o010000 | $0.permissions(i).mode }
-            case .jail: 0o100700
+            case .jail(let ticket, _): ticket == 0 ? 0o100000 : 0o100700
             case .process(let i): Table.access { $0.processes[i]?.mode ?? 0 }
             case .ksem(let i): Table.access { 0o100000 | $0.semaphores.attributes(i).mode }
             case .notify: 0o100400
@@ -951,6 +952,11 @@ struct Filesystem {
             let times = temporaryIndex.map { index in Table.withVolume { $0[index].times } }
             return UserSpace.write(address, 224) { data in // sys/sys/stat.h
                 data.update(repeating: 0)
+                if case .jail = self {
+                    data.put(8, inode)
+                    data.put(24, mode, width: 2)
+                    return
+                }
                 if case .event = self { data.put(24, mode, width: 2); return }
                 data.put(0, deviceID) // st_dev
                 data.put(8, inode)
@@ -1128,6 +1134,7 @@ struct Filesystem {
         var flags: UInt32
         var fifo: Pipes.FIFO?
         var stream: Bool { fifo != nil || node.stream }
+        var jailOwner = false
         var processDaemon = false
         var offset = 0
         var references = 1
@@ -1352,6 +1359,7 @@ struct Filesystem {
         var records = Records()
         // A process can have independent opened descriptions, each with
         // multiple aliases. Defer close events until the task table is intact.
+        var closedJails: UInt64 = 0
         var processes = InlineArray<64, ProcessDescription?>(repeating: nil)
         var closedProcesses: UInt64 = 0
         var killProcesses: UInt64 = 0
@@ -1539,6 +1547,8 @@ struct Filesystem {
                 case .pty(let i, let master): Pseudoterminal.withPair(i) { $0.close(master: master) }
                 case .shm(let i): PosixSHM.access { $0.close(i) }
                 case .mq(let i): PosixMQ.access { $0.close(i) }
+                case .jail(let ticket, _):
+                    if ticket != 0 && file.jailOwner { table.closedJails |= 1 << ((ticket >> 20) & 7) }
                 case .process(let i):
                     // Each independent open has its own kill-on-close
                     // policy. Only the last one releases the PID pin.
@@ -1656,6 +1666,8 @@ struct Filesystem {
         }
         if l.mount != r.mount { return .value(3) } // unlike object types
         switch (l, r) {
+        case (.jail(let a, _), .jail(let b, _)):
+            return .value(a == b ? 0 : ((a & 0xfffff) < (b & 0xfffff) ? 1 : 2))
         case (.ksem(let a), .ksem(let b)), (.mq(let a), .mq(let b)),
              (.shm(let a), .shm(let b)), (.process(let a), .process(let b)): return .value(a < b ? 1 : 2)
         case (.channel, .channel), (.timer, .timer), (.event, .event),
@@ -3651,11 +3663,34 @@ struct Filesystem {
         return true
     }
 
-    mutating func installJail(_ ticket: UInt64, privileged: Bool, address: UInt64) -> ResultCode {
+    // A dead descriptor remains a real fd until the last close. Clear
+    // its ticket on removal so an owning fd cannot remove a reused slot.
+    static func retireJail(_ ticket: UInt64) {
+        Table.access { table in
+            for i in 0..<table.files.count {
+                if case .jail(let held, _) = table.files[i]?.node, held == ticket {
+                    table.files[i]?.node = .jail(0, privileged: false)
+                }
+            }
+            table.closedJails &= ~(1 << ((ticket >> 20) & 7))
+        }
+    }
+
+    static func takeJailClose() -> Int? {
+        Table.access { table in
+            guard table.closedJails != 0 else { return nil }
+            let i = table.closedJails.trailingZeroBitCount
+            table.closedJails &= table.closedJails - 1
+            return i
+        }
+    }
+
+    mutating func installJail(_ ticket: UInt64, privileged: Bool, owning: Bool, address: UInt64) -> ResultCode {
         for fd in 0..<descriptorLimit where descriptors[fd] == nil {
             guard let slot = Table.available() else { return .error(23) }
             guard UserSpace.write(address, 4, { $0.put(0, UInt64(fd), width: 4) }) else { return .error(14) }
             install(.jail(ticket, privileged: privileged), flags: privileged ? 2 : 0, at: fd, slot: slot)
+            if owning { Table.access { $0.files[slot]?.jailOwner = true } }
             return .value(0)
         }
         return .error(24)
@@ -3664,6 +3699,7 @@ struct Filesystem {
     func jailTicket(_ descriptor: UInt64, privileged: Bool) -> ResultCode {
         guard let n = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return .error(9) }
         guard case .jail(let ticket, let owner) = n else { return .error(22) }
+        if ticket == 0 { return .error(2) }
         if privileged && !owner { return .error(1) }
         return .value(ticket)
     }
@@ -3864,6 +3900,7 @@ struct Filesystem {
             guard let count = Table.file(index)?.counter else { return 0x20 }
             return events & ((count > 0 ? 0x41 : 0) | (count < UInt64.max - 1 ? 4 : 0))
         case .mq(let i): return PosixMQ.access { $0.readiness(i, events: events) }
+        case .jail(let ticket, _): return ticket == 0 ? 0x10 : 0
         case .process(let index):
             return Table.access { $0.processes[index]?.exited == true ? 0x10 : 0 }
         case .timer(let index):
@@ -4666,7 +4703,7 @@ struct Filesystem {
                 if r.x8 == 54 && r.x1 != 0x8004_667e { return .error(25) }
             }
             switch file.node {
-            case .ksem, .process, .mq:
+            case .ksem, .jail, .process, .mq:
                 switch r.x8 {
                 case 3, 4, 120, 121: return .error(45)
                 case 54: return .error(25)

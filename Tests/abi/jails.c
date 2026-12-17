@@ -4,6 +4,9 @@
 #include <sys/jail.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/user.h>
+#include <poll.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -42,6 +45,20 @@ inside(int mode, int id, int jd, const char *path, int parent)
     CHECK(access("/bin/sh", F_OK) < 0 && errno == ENOENT);
     CHECK(kill(parent, 0) < 0 && errno == ESRCH);
     CHECK(kill(getpid(), 0) == 0);
+    struct kinfo_proc kp;
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    n = sizeof(kp);
+    CHECK(sysctl(mib, nitems(mib), &kp, &n, NULL, 0) == 0 && n == sizeof(kp));
+    CHECK(kp.ki_jid == 0);
+    mib[3] = parent;
+    n = sizeof(kp);
+    CHECK(sysctl(mib, nitems(mib), &kp, &n, NULL, 0) == -1 && errno == ESRCH);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) _exit(kill(parent, 0) == -1 && errno == ESRCH &&
+        access("/marker", F_OK) == 0 && access("/bin/sh", F_OK) == -1 ? 0 : 2);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
     return 0;
 }
 
@@ -68,6 +85,19 @@ main(void)
     CHECK(!strcmp(host, "initial") && persist == 1);
     struct iovec update[] = {INT("jid", id), STR("host.hostname", "swift.test")};
     CHECK(jail_set(update, nitems(update), JAIL_UPDATE) == id);
+    int next = 0, actual = 0;
+    struct iovec list[] = {INT("lastjid", next), INT("jid", actual), FLAG("name")};
+    CHECK(jail_get(list, nitems(list), 0) == id && actual == id);
+    CHECK(list[5].iov_len == sizeof("swift"));
+    list[5].iov_len = 0;
+    next = id;
+    CHECK(jail_get(list, nitems(list), 0) < 0 && errno == ENOENT);
+    struct iovec bad[] = {INT("jid", id), STR("path", "/")};
+    CHECK(jail_set(bad, nitems(bad), JAIL_UPDATE) == -1 && errno == EINVAL);
+    struct stat st;
+    CHECK(fstat(jd, &st) == 0 && st.st_ino == id && st.st_mode == (S_IFREG | 0700));
+    struct pollfd pfd = {.fd = jd, .events = POLLIN};
+    CHECK(poll(&pfd, 1, 0) == 0);
     int dupfd = dup(jd);
     CHECK(dupfd >= 0 && close(jd) == 0);
     jd = dupfd;
@@ -80,11 +110,34 @@ main(void)
         if (!child) _exit(inside(i, id, jd, dir, parent));
         CHECK(waitpid(child, &status, 0) == child && status == 0);
     }
-    CHECK(jail_remove_jd(jd) == 0 && close(jd) == 0);
+    CHECK(jail_remove_jd(jd) == 0);
+    pfd.fd = jd;
+    CHECK(poll(&pfd, 1, 500) == 1 && (pfd.revents & POLLHUP));
+    CHECK(jail_get(byfd, nitems(byfd), JAIL_USE_DESC) == -1 && errno == ENOENT);
+    CHECK(close(jd) == 0);
     CHECK(jail_get(get, nitems(get), 0) < 0 && errno == ENOENT);
     id = jail_set(create, nitems(create) - 2, JAIL_CREATE);
     CHECK(id > 0 && jail_remove(id) == 0);
     CHECK(jail_remove(-1) < 0 && errno == EINVAL);
+
+    // An owning description survives dup, then removes its prison when
+    // the final reference closes. Reuse of a jid never rebinds an old fd.
+    int fixed = 9427;
+    struct iovec own[] = {INT("jid", fixed), INT("desc", jd), FLAG("persist")};
+    CHECK(jail_set(own, nitems(own), JAIL_CREATE | JAIL_OWN_DESC) == fixed);
+    int other = -1;
+    struct iovec hold[] = {INT("jid", fixed), INT("desc", other)};
+    dupfd = dup(jd);
+    CHECK(dupfd >= 0 && close(jd) == 0);
+    CHECK(jail_get(hold, nitems(hold), JAIL_GET_DESC) == fixed && other >= 0);
+    CHECK(close(dupfd) == 0);
+    CHECK(jail_get(hold, 2, 0) == -1 && errno == ENOENT);
+    CHECK(jail_set(own, nitems(own), JAIL_CREATE | JAIL_GET_DESC) == fixed);
+    CHECK(jail_remove_jd(other) < 0 && errno == ENOENT && close(other) == 0);
+    CHECK(close(jd) == 0 && jail_get(hold, 2, 0) == fixed);
+    struct iovec drop[] = {INT("jid", fixed), FLAG("nopersist")};
+    CHECK(jail_set(drop, nitems(drop), JAIL_UPDATE) == fixed);
+    CHECK(jail_get(hold, 2, 0) == -1 && errno == ENOENT);
     CHECK(chdir(dir) == 0 && unlink("marker") == 0 && chdir("/") == 0 && rmdir(dir) == 0);
     puts("jails probe passed");
     return 0;
