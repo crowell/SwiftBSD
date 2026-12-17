@@ -11,6 +11,7 @@ void uart_write(unsigned char byte);
 void power_off(void) __attribute__((noreturn));
 void enable_mmu(word table);
 void flush_tlb(void);
+void flush_page(word user, word alias);
 #ifdef __aarch64__
 void clean_code(word address, word length);
 #endif

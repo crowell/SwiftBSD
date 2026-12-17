@@ -258,10 +258,18 @@ struct Scheduler {
                 }
                 return
             }
-            if !task.retry, let signal = Process.trap(&task.frame, isChild: task.process.pid != root + 1) {
-                if signal == 0 { return }
-                finish(&task, signal)
-                return
+            if !task.retry {
+                switch Process.trap(&task.frame, isChild: task.process.pid != root + 1) {
+                case .syscall: break
+                case .preempt: return
+                case .retry:
+                    // A resolved page fault consumes one step of this slice.
+                    // Retry the store without rotating the entire run queue.
+                    continue
+                case .signal(let signal):
+                    finish(&task, signal)
+                    return
+                }
             }
             let retrying = task.retry
             task.retry = false
