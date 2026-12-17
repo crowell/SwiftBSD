@@ -14,7 +14,7 @@ import time
 # Fixed guest program names, source files and serial success markers.
 THREADS = (("pthread", "Tests/threads.c"),)
 IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"), ("socketat", "Tests/socketat.c"))
-ABI = tuple((p.stem, str(p)) for p in sorted(Path("Tests/abi").glob("*.c")))
+ABI = tuple((p.stem, str(p)) for p in sorted(Path(__file__).with_name("abi").glob("*.c")))
 
 
 def build(clang, archive, image, probes=THREADS):

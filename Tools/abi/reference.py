@@ -93,6 +93,35 @@ def programs(image, cpu):
     return result
 
 
+def select_probes(cpu, volumes, only):
+    # A successful run on every ELF found in an old volume can still miss a
+    # newly added test. Require the producer's current suite unless explicitly
+    # testing a subset. Renamed volumes must still contain one complete suite.
+    producer = runpy.run_path(str(ROOT / "Tests/threads.py"))
+    suites = {key.lower() + ".img": {name for name, _ in producer[key]}
+              for key in ("ABI", "THREADS", "IPC")}
+    probes = {}
+    for volume in volumes:
+        extra = programs(volume, cpu)
+        if not only:
+            expected = suites.get(volume.name)
+            if expected is None and extra.keys() not in suites.values():
+                raise ValueError(f"{volume} is not a complete test suite. Rebuild or pass --only.")
+            if expected is not None and extra.keys() != expected:
+                raise ValueError(f"Stale suite in {volume}: missing {sorted(expected - extra.keys())}, "
+                                 f"unexpected {sorted(extra.keys() - expected)}. Rebuild the image.")
+        duplicate = probes.keys() & extra.keys()
+        if duplicate:
+            raise ValueError(f"duplicate probes in {volume}: {sorted(duplicate)}")
+        probes.update(extra)
+    if only:
+        missing = set(only) - probes.keys()
+        if missing:
+            raise ValueError(f"missing probes: {sorted(missing)}")
+        return {name: probes[name] for name in only}
+    return probes
+
+
 def payload(path, probes):
     # Read-only, unpartitioned tar disk. No network or shared host directories.
     script = ["#!/bin/sh", "ulimit -c 0", "cd /tmp || exit 2", "export STOCK_FREEBSD_TEST=1"]
@@ -224,18 +253,9 @@ def main():
         parser.error("Install the matching QEMU emulator")
     firmware = args.firmware or Path(qemu).resolve().parents[1] / "share/qemu"
     image = args.image or (BUILD if arm else BUILD / "x86_64") / "abi.img"
-    probes = programs(image, args.cpu)
-    for volume in args.also:
-        extra = programs(volume, args.cpu)
-        duplicate = probes.keys() & extra.keys()
-        if duplicate:
-            parser.error(f"duplicate probes in {volume}: {sorted(duplicate)}")
-        probes.update(extra)
+    probes = select_probes(args.cpu, [image, *args.also], args.only)
     if args.only:
-        missing = set(args.only) - probes.keys()
-        if missing:
-            parser.error(f"missing probes: {sorted(missing)}")
-        probes = {name: probes[name] for name in args.only}
+        print(f"Explicit reference subset: {', '.join(sorted(probes))}", flush=True)
     CACHE.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=CACHE) as workdir:
         work = Path(workdir)
