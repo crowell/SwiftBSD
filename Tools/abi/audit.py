@@ -22,8 +22,7 @@ DISPATCH = {
 }
 # No success path even for valid inputs. Keep explicit denials and fallback
 # errors separate from routes with potentially useful behavior.
-DENIALS = {22: "unmount", 122: "settimeofday", 233: "clock_settime",
-           390: "kenv"}
+DENIALS = {22: "unmount", 122: "settimeofday", 233: "clock_settime"}
 
 
 def numbers(label):

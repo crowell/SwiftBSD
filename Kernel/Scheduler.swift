@@ -681,7 +681,8 @@ struct Scheduler {
         wakeIO()
     }
 
-    private mutating func runSlice(_ task: inout Task, aio: inout AsyncIO) {
+    private mutating func runSlice(_ task: inout Task, aio: inout AsyncIO,
+                                   environment: inout KernelEnvironment) {
         // Count only time in this slice. A sleeping task never receives
         // another process's ticks. The trap interval includes the switch
         // stub, everything else in the slice is charged to system time.
@@ -830,6 +831,7 @@ struct Scheduler {
                 }
                 result = reply
             case 592: result = task.extended.control(r)
+            case 390: result = environment.call(r, uid: task.process.uid)
             case 392: result = uuids.generate(r.x0, count: r.x1 & 0xffff_ffff)
             #if arch(x86_64)
             case 169, 220:
@@ -1273,7 +1275,8 @@ struct Scheduler {
         }
     }
 
-    mutating func run(_ process: Process, pc: UInt64, stack: UInt64) -> UInt64 {
+    mutating func run(_ process: Process, pc: UInt64, stack: UInt64,
+                      environment: inout KernelEnvironment) -> UInt64 {
         root = Int(process.pid) - 1
         var active = root
         // One queue per process, shared by its threads. Keep these outside
@@ -1284,7 +1287,7 @@ struct Scheduler {
             UserSpace.activate(active)
             var task = slots[active]!
             slots[active] = nil
-            runSlice(&task, aio: &queues[active])
+            runSlice(&task, aio: &queues[active], environment: &environment)
             if case .zombie = task.state { queues[active].discard() }
             #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
             if task.desktopSession && task.process.uid != 0 {

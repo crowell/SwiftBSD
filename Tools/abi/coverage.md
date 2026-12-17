@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 295 | 4 | 115 |
-| native | arm64 | 414 | 292 | 4 | 118 |
+| native | amd64 | 414 | 296 | 3 | 115 |
+| native | arm64 | 414 | 293 | 3 | 118 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -244,7 +244,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 387 | `__mac_get_file` | absent | absent | — |
 | 388 | `__mac_set_fd` | absent | absent | — |
 | 389 | `__mac_set_file` | absent | absent | — |
-| 390 | `kenv` | rejected | rejected | [Syscalls](../../Kernel/Syscalls.swift) |
+| 390 | `kenv` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 391 | `lchflags` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 392 | `uuidgen` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 393 | `sendfile` | absent | absent | — |

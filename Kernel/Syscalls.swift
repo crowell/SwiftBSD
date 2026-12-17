@@ -318,7 +318,6 @@ struct Process {
             return UserSpace.write(r.x0, 5) {
                 $0[0] = 114; $0[1] = 111; $0[2] = 111; $0[3] = 116; $0[4] = 0
             } ? .value(0) : .error(14)
-        case 390 where r.x0 == 0: return .error(2) // empty kernel environment
         case 22: return .error(22) // no unmountable filesystems
         case 54: return .error(25)     // ENOTTY
         case 65: return UserSpace.queryMapping(r.x0, r.x1, flags: r.x2, vector: nil)

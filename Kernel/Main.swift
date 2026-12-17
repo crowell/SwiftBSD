@@ -1,5 +1,6 @@
 private func launch(_ path: StaticString, _ arg: StaticString?, _ second: StaticString?,
-                    _ bytes: Span<UInt8>, timerOnline: Bool, asInit: Bool = false) {
+                    _ bytes: Span<UInt8>, environment: inout KernelEnvironment,
+                    timerOnline: Bool, asInit: Bool = false) {
     UserSpace.activate(asInit ? 0 : 1)
     guard let executable = Executable.load(bytes),
           let sp = UserSpace.prepare(executable, path, arg, second)
@@ -11,7 +12,7 @@ private func launch(_ path: StaticString, _ arg: StaticString?, _ second: Static
     process.memory = executable.memory
     process.resources.timerOnline = timerOnline
     var scheduler = Scheduler()
-    let status = scheduler.run(process, pc: executable.start, stack: sp)
+    let status = scheduler.run(process, pc: executable.start, stack: sp, environment: &environment)
     Console.write("exit="); Console.hex(status); Console.write("\n")
     guard status == 0 else { Console.failure("user program returned an error") }
 }
@@ -56,21 +57,22 @@ func kernelMain() {
     let timerOnline = enable_preemption() != 0
     if timerOnline { Console.write("Timer preemption online\n") }
     Console.write("MMU online\n")
+    var environment = KernelEnvironment()
     #if SINGLE_USER
     guard World.withFile("/sbin/init", { bytes in
         #if MULTIUSER
-        launch("/sbin/init", nil, nil, bytes, timerOnline: timerOnline, asInit: true)
+        launch("/sbin/init", nil, nil, bytes, environment: &environment, timerOnline: timerOnline, asInit: true)
         #else
-        launch("/sbin/init", "-s", nil, bytes, timerOnline: timerOnline, asInit: true)
+        launch("/sbin/init", "-s", nil, bytes, environment: &environment, timerOnline: timerOnline, asInit: true)
         #endif
         return true
     }) == true else { Console.failure("missing init") }
     #else
-    Platform.withRescue { launch("/rescue/echo", "hello", "SwiftBSD", $0, timerOnline: timerOnline) }
+    Platform.withRescue { launch("/rescue/echo", "hello", "SwiftBSD", $0, environment: &environment, timerOnline: timerOnline) }
     guard World.withFile("/bin/sh", { bytes in
-        launch("/bin/sh", "-c", "echo FreeBSD shell; echo $((6 * 7)); pwd", bytes, timerOnline: timerOnline)
+        launch("/bin/sh", "-c", "echo FreeBSD shell; echo $((6 * 7)); pwd", bytes, environment: &environment, timerOnline: timerOnline)
         #if INTERACTIVE
-        launch("/bin/sh", "-i", "+m", bytes, timerOnline: timerOnline)
+        launch("/bin/sh", "-i", "+m", bytes, environment: &environment, timerOnline: timerOnline)
         #endif
         return true
     }) == true else { Console.failure("missing /bin/sh") }
