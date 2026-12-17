@@ -4,20 +4,21 @@
 // the selected format, slot number and a checked byte count.
 struct DataVolume {
     #if PACKAGES && XFCE
-    typealias Files = InlineArray<2176, TemporaryFile>
+    typealias Files = InlineArray<8320, TemporaryFile>
     typealias Payload = PackagePayload
     static let slotBytes = 65536
     static let temporaryBytes = 131072
-    static let fileCount = 2176
+    static let fileCount = 8320
     static let extents = fileCount..<(fileCount + 11776)
     static let extentBytes = slotBytes
     static let extentBase = 16 << 20
     static let capacity = extents.count * slotBytes
     static let sectors: UInt64 = 3145728
-    private typealias Directory = InlineArray<1048576, UInt8>
-    static let slots = 32..<2080
+    private typealias Directory = InlineArray<65536, UInt8>
+    static let slots = 32..<8224
     private static let identity = "SwiftBSD Data v3"
-    private static let magic = "SBSDBNK4"
+    private static let magic = "SBSDBNK5"
+    private static let smallMagic = "SBSDBNK4"
     private static let legacyMagic = "SBSDBNK3"
     private static let legacyCount = 320
     private var end = slots.lowerBound
@@ -155,30 +156,37 @@ struct DataVolume {
         return table
     }()
 
-    private static func crc(_ data: Span<UInt8>) -> UInt64 {
-        var n = UInt32.max
+    private static func crc(_ data: Span<UInt8>, after checksum: UInt64 = 0) -> UInt64 {
+        var n = ~UInt32(checksum)
         for i in 0..<data.count { n = (n >> 8) ^ table[Int((n ^ UInt32(data[i])) & 255)] }
         return UInt64(~n)
     }
 
-    private static func header(_ start: UInt64) -> (generation: UInt64, checksum: UInt64) {
+    private static func header(_ start: UInt64) -> (generation: UInt64, checksum: UInt64, records: Int) {
         var header = Sector(repeating: 0)
         var buffer = header.mutableSpan
         guard VirtioBlock.read(start, into: &buffer),
               crc(header.span.extracting(0..<24)) == header.span.littleWord(at: 24)
-        else { return (0, 0) }
+        else { return (0, 0, 0) }
         let tag = header.span.extracting(0..<8)
         let checksum = header.span.littleWord(at: 16)
         #if PACKAGES && XFCE
         // Legacy banks have a bare CRC32. New ones authenticate the
         // occupied directory prefix length in the high half as well.
         let count = checksum >> 32
-        guard tag.equals(magic) ? count > 0 && count <= slots.count :
-                (tag.equals(legacyMagic) && count == 0) else { return (0, 0) }
+        let records: Int
+        if tag.equals(legacyMagic) && count == 0 { records = legacyCount }
+        else {
+            if tag.equals(smallMagic) { records = 2048 }
+            else if tag.equals(magic) { records = slots.count }
+            else { return (0, 0, 0) }
+            guard count > 0 && count <= records else { return (0, 0, 0) }
+        }
         #else
-        guard tag.equals(magic) else { return (0, 0) }
+        guard tag.equals(magic) else { return (0, 0, 0) }
+        let records = slots.count
         #endif
-        return (header.span.littleWord(at: 8), checksum)
+        return (header.span.littleWord(at: 8), checksum, records)
     }
 
     mutating func mount(_ files: inout Files, _ bytes: inout Payload) -> Bool {
@@ -197,7 +205,7 @@ struct DataVolume {
             let candidate = left ? first : second
             let start: UInt64 = left ? 1 : Self.secondBank
             for i in Self.slots { files[i] = TemporaryFile() }
-            if candidate.generation > 0, Self.load(start, candidate.checksum, &files, &bytes) {
+            if candidate.generation > 0, Self.load(start, candidate.checksum, candidate.records, &files, &bytes) {
                 #if PACKAGES && XFCE
                 for i in Self.slots where files[i].name.count != 0 {
                     end = i + 1
@@ -255,7 +263,7 @@ struct DataVolume {
     }
     #endif
 
-    private static func load(_ start: UInt64, _ checksum: UInt64, _ files: inout Files,
+    private static func load(_ start: UInt64, _ checksum: UInt64, _ records: Int, _ files: inout Files,
                              _ bytes: inout Payload) -> Bool {
         var directory = Directory(repeating: 0)
         #if PACKAGES && XFCE
@@ -265,22 +273,19 @@ struct DataVolume {
         #else
         let count = slots.count
         #endif
-        var pos = 0
-        while pos < count * 512 {
-            let n = min(65536, count * 512 - pos)
-            var part = directory.mutableSpan._consumingExtracting(pos..<(pos + n))
-            guard VirtioBlock.read(start + 1 + UInt64(pos / 512), into: &part) else { return false }
-            pos += n
-        }
-        let prefix = directory.span.extracting(0..<(count * 512))
-        #if PACKAGES && XFCE
-        guard crc(prefix) == checksum & 0xffff_ffff else { return false }
-        #else
-        guard crc(prefix) == checksum else { return false }
-        #endif
+        // Stream the directory in bounded chunks. Its size on disk
+        // must not determine the kernel stack required by mount or sync.
+        var directoryCRC: UInt64 = 0
         var block = Block(repeating: 0)
         for i in slots.lowerBound..<(slots.lowerBound + count) {
-            let offset = (i - slots.lowerBound) * 512
+            let pos = (i - slots.lowerBound) * 512
+            let offset = pos % directory.count
+            if offset == 0 {
+                let n = min(directory.count, count * 512 - pos)
+                var part = directory.mutableSpan._consumingExtracting(0..<n)
+                guard VirtioBlock.read(start + 1 + UInt64(pos / 512), into: &part) else { return false }
+                directoryCRC = crc(part.span, after: directoryCRC)
+            }
             let record = directory.span.extracting(offset..<(offset + 512))
             let length = Int(record[0])
             if length == 0 { continue }
@@ -360,7 +365,7 @@ struct DataVolume {
                     guard !occupied[b] else { return false }
                     occupied[b] = true
                 }
-                let source = legacy ? start + UInt64(1 + legacyCount + files[i].extent * 128) : sector(start, backing)
+                let source = start + UInt64(1 + records + files[i].extent * (slotBytes / 512))
                 var digest = UInt32.max
                 #else
                 let source = sector(start, backing)
@@ -391,6 +396,11 @@ struct DataVolume {
                 guard checked else { return false }
             }
         }
+        #if PACKAGES && XFCE
+        guard directoryCRC == checksum & 0xffff_ffff else { return false }
+        #else
+        guard directoryCRC == checksum else { return false }
+        #endif
         // Reject orphans and loops before exposing any entry to path lookup.
         for i in slots where files[i].name.count > 0 {
             var parent = files[i].parent
@@ -427,6 +437,8 @@ struct DataVolume {
         let candidates = Self.slots
         let directoryLength = directory.count
         #endif
+        var directoryCRC: UInt64 = 0
+        var pos = 0
         for i in candidates where entries[i].name.count > 0 {
             let item = entries[i]
             let backing = item.backing(i)
@@ -435,10 +447,17 @@ struct DataVolume {
                   (1...255).contains(item.name.count), !(item.isDirectory && item.isSymlink),
                   item.size >= 0, Self.valid(kind: kind, mode: item.attributes.mode, size: UInt64(item.size), backing: backing)
             else { return false }
-            let offset = (i - Self.slots.lowerBound) * 512
+            let absolute = (i - Self.slots.lowerBound) * 512
+            while absolute - pos >= directory.count {
+                guard VirtioBlock.write(start + 1 + UInt64(pos / 512), from: directory.span) else { return false }
+                directoryCRC = Self.crc(directory.span, after: directoryCRC)
+                pos += directory.count
+                directory = Directory(repeating: 0)
+            }
+            let offset = absolute - pos
             directory[offset] = UInt8(item.name.count)
             #if PACKAGES && XFCE
-            directoryLength = offset + 512
+            directoryLength = absolute + 512
             if item.size > 0 {
                 var fields = directory.mutableSpan
                 fields.storeWord(UInt64(item.extent), at: offset + 48)
@@ -541,19 +560,14 @@ struct DataVolume {
             #endif
             #endif
         }
-        var pos = 0
-        while pos < directoryLength {
-            let next = min(pos + 65536, directoryLength)
-            guard VirtioBlock.write(start + 1 + UInt64(pos / 512),
-                                    from: directory.span.extracting(pos..<next)) else { return false }
-            pos = next
-        }
-        guard VirtioBlock.flush() else { return false }
+        let tail = directory.span.extracting(0..<(directoryLength - pos))
+        guard VirtioBlock.write(start + 1 + UInt64(pos / 512), from: tail),
+              VirtioBlock.flush() else { return false }
+        let checksum = Self.crc(tail, after: directoryCRC)
         let magic = Self.magic.utf8Span.span
         for i in 0..<8 { header[i] = magic[i] }
         var fields = header.mutableSpan
         fields.storeWord(generation + 1, at: 8)
-        let checksum = Self.crc(directory.span.extracting(0..<directoryLength))
         #if PACKAGES && XFCE
         fields.storeWord(checksum | UInt64(directoryLength / 512) << 32, at: 16)
         #else

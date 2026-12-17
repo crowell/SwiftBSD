@@ -54,7 +54,7 @@ def command(args, directory, serial, http=None):
         flags += ["-display", "none"]
     if args.vnc is not None:
         flags += ["-vnc", f"127.0.0.1:{args.vnc}"]
-    address = "0x80000000" if arm else "0x40000000"
+    address = "0x80000000" if arm else "0x48000000" if args.packages else "0x40000000"
     flags += ["-device", f"loader,file={volume},addr={address},force-raw=on"]
     if arm:
         hvf = args.accel == "hvf"
@@ -240,12 +240,23 @@ def graphics(console, directory, args, http=None):
     start_xorg(console)
     if args.xfce:
         launch(console, directory)
+        if args.apps:
+            from session import open_desktop_apps
+            open_desktop_apps(console, directory, interactive=args.hold)
         if args.packages and not args.hold:
-            # Grow in 64 KiB writes across the original 2 MiB boundary.
-            # A nonzero first byte detects lost data during promotion.
-            console.run("(printf S && dd if=/dev/zero bs=65536 count=255 && printf F) >/data/large")
-            console.run("cksum </data/large && sync", b"2531092157 16711682")
-            console.run("pkg update -f")
+            # Grow in 64 KiB writes past the former 16 MiB limit.
+            # A nonzero first byte detects lost data during relocation.
+            console.run("(printf S && dd if=/dev/zero bs=65536 count=512 && printf F) >/data/large")
+            console.run("cksum </data/large && sync", b"3645778696 33554434")
+            if args.online:
+                start = time.monotonic()
+                log = console.run("pkg update -f", b"packages processed.")
+                for line in log.splitlines():
+                    if b"FreeBSD-ports repository update completed." in line:
+                        print(line.decode(), f"({time.monotonic() - start:.2f} s)", flush=True)
+                catalogue_check(console)
+            else:
+                console.run("pkg update -f")
             console.run("pkg install -y tree jq")
             console.run("pkg info -e oniguruma && pkg check -s -a")
             console.run("echo '[21,21]' | jq -M add", b"\n42\n")
@@ -266,10 +277,7 @@ def graphics(console, directory, args, http=None):
             console.run("sync")
         if http is not None:
             check_http(console, directory, http)
-        elif args.apps:
-            from session import open_desktop_apps
-            open_desktop_apps(console, directory, interactive=args.hold)
-        elif not args.hold:
+        elif not args.apps and not args.hold:
             exercise(console, directory)
     else:
         xeyes(console, directory)
@@ -307,6 +315,11 @@ def diagnose(console):
         console.run(program + " --version", diagnostic=True)
 
 
+def catalogue_check(console):
+    console.run('test "$(stat -f %z /data/pkgdb/repos/FreeBSD-ports/db)" -gt 16777216')
+    console.run("pkg -o REPO_AUTOUPDATE=false search -q '^fd-find-'", b"\nfd-find-")
+
+
 def smoke(args, directory, work):
     with ExitStack() as stack:
         def fifo(suffix):
@@ -321,15 +334,12 @@ def smoke(args, directory, work):
         if args.http:
             from session import local_server
             http = local_server(stack)
-        if args.online and not args.reopen:
-            from quarterly import serve
-            repo, url = serve(stack, repository.ABI[args.arch], directory)
         argv = command(args, directory, work / "uart", http)
         started = time.monotonic()
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
-        session.deadline = time.monotonic() + (360 if args.xfce else 120)
+        session.deadline = time.monotonic() + (600 if args.online else 360 if args.xfce else 120)
         console = Console(session, reader, sender, started)
         try:
             if args.system:
@@ -350,13 +360,20 @@ def smoke(args, directory, work):
                 console.send("")
                 console.until(b" # ")
                 print(f"Single-user shell ready after {time.monotonic() - started:.2f} s", flush=True)
+            if args.online:
+                # Return unused jemalloc arenas promptly. pkg's catalogue
+                # growth and the running desktop share a finite frame pool.
+                console.send("export MALLOC_CONF=retain:false,narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0")
+                console.send("export PKG_CONFIG_FILE=/packages/online.conf")
+                console.run("/usr/local/bin/pkg -vv", b"/usr/share/keys/pkg")
             if args.packages and args.reopen:
-                console.run("cksum </data/large", b"2531092157 16711682")
+                console.run("cksum </data/large", b"3645778696 33554434")
                 console.run("rm /data/large")
                 console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
                 console.run("test ! -f /usr/local/bin/tree && test -x /usr/local/bin/xfce4-terminal")
                 console.run("echo '[21,21]' | /usr/local/bin/jq -M add", b"\n42\n")
                 if args.online:
+                    catalogue_check(console)
                     console.run("/usr/local/bin/fd --color=never -j 1 -t f '^jq$' /usr/local/bin", b"\n/usr/local/bin/jq\n")
                     console.run("pkg delete -y fd-find")
                 console.run("pkg delete -y jq && pkg autoremove -y && sync")
@@ -368,8 +385,6 @@ def smoke(args, directory, work):
                 return
             if args.accel == "hvf" and b"Timer preemption online" not in console.log:
                 raise RuntimeError("GICv3 virtual timer did not initialize")
-            if args.online:
-                console.send("export SWIFTBSD_QUARTERLY=" + url)
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
             console.send("export PATH=/usr/local/bin:/usr/local/libexec:/bin:/usr/bin:/sbin:/usr/sbin")
             for line, prefix in CHECKS:
@@ -378,8 +393,6 @@ def smoke(args, directory, work):
                 graphics(console, directory, args, http)
             elif args.diagnose:
                 diagnose(console)
-            if args.online and not args.hold and not {"tree", "jq", "oniguruma", "zip", "fd-find"} <= repo.served:
-                raise RuntimeError("guest did not retrieve every archive from quarterly")
             if args.hold and guest.poll() is not None:
                 if guest.returncode:
                     raise RuntimeError("QEMU stopped with an error")
@@ -415,7 +428,7 @@ def main():
     parser.add_argument("--data-disk", type=Path, default=PROJECT / ".local/data.raw",
                         help="persistent data disk for interactive --system boots")
     parser.add_argument("--online", action="store_true")
-    parser.add_argument("--packages", action="store_true", help="use the Xfce package image and v3 disk")
+    parser.add_argument("--packages", action="store_true", help="use the Xfce package image and persistent disk")
     parser.add_argument("--apps", action="store_true", help="open Dillo and Xfce Terminal together")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
     parser.add_argument("--vnc", type=int, metavar="NUMBER", help="with --hold, use loopback-only VNC")
@@ -425,7 +438,8 @@ def main():
     if args.packages:
         args.system = True
         if args.data_disk == PROJECT / ".local/data.raw":
-            args.data_disk = PROJECT / ".local" / f"xfce-pkg-{args.arch}.raw"
+            profile = "repo" if args.online else "pkg"
+            args.data_disk = PROJECT / ".local" / f"xfce-{profile}-{args.arch}.raw"
     if args.online and not args.packages:
         parser.error("--online requires --packages")
     if args.http and (not args.system or args.hold or args.apps):

@@ -164,7 +164,7 @@ struct ProcessResources {
         #if XFCE
         #if PACKAGES
         case 1: return UInt64(DataVolume.capacity)
-        case 5, 6: return 640 << 20
+        case 5, 6: return UInt64(FrameAllocator.capacity) << 12
         case 10: return 1024 << 20
         #else
         case 1: return 131072

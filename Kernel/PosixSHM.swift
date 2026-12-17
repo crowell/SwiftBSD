@@ -56,11 +56,7 @@ struct PosixSHM {
     private var pages = InlineArray<16, UserSpace.SharedPages>(repeating: UserSpace.SharedPages())
     // Indexed only by the kernel frame allocator. A zero is not a POSIX
     // object. System V mappings have a different attachment lifetime.
-    #if XFCE
-    private var owners = InlineArray<163840, UInt8>(repeating: 0)
-    #else
-    private var owners = InlineArray<65536, UInt8>(repeating: 0)
-    #endif
+    private var owners = FrameAllocator.Owners(repeating: 0)
 
     private func lookup(_ name: borrowing Name) -> Int? {
         for i in 0..<objects.count where objects[i]?.name.matches(name) == true { return i }

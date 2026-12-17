@@ -67,7 +67,7 @@ private enum RAM {
 // slot and extent numbers, never physical addresses.
 struct PackagePayload {
     #if XFCE
-    // The combined desktop keeps all 640 MiB of user frames. Place its
+    // The combined desktop keeps all 768 MiB of user frames. Place its
     // file window beyond both the image and the supervisor alias.
     #if arch(x86_64)
     static let base: UInt64 = 0x9000_0000
@@ -75,7 +75,7 @@ struct PackagePayload {
     static let base: UInt64 = 0xc000_0000
     #endif
     static let size = DataVolume.extentBase + DataVolume.extents.count * DataVolume.extentBytes
-    typealias Views<T> = InlineArray<13952, T>
+    typealias Views<T> = InlineArray<20096, T>
     static func offset(_ index: Int) -> Int {
         if DataVolume.extents.contains(index) {
             return DataVolume.offset(index)
@@ -159,7 +159,9 @@ enum Platform {
     // Only full-base QEMU images arrange this 1 GiB, read-only region.
     // Read a fixed-size prefix first. The image decoder validates its own
     // magic, architecture, directory tables and each requested file range.
-    #if arch(x86_64)
+    #if arch(x86_64) && XFCE && PACKAGES
+    fileprivate static let imageStart: UInt64 = 0x4800_0000
+    #elseif arch(x86_64)
     fileprivate static let imageStart: UInt64 = 0x4000_0000
     #else
     fileprivate static let imageStart: UInt64 = 0x8000_0000
@@ -248,8 +250,18 @@ enum UserSpace {
         for i in (tables / block)..<(PackagePayload.end / block) {
             RAM.set(storage + 8 * (i & 511), i * block | nx | 0x83)
         }
-        for i in (pool / block)..<(poolEnd / block) {
+        // The first 640 MiB of frames need the alternate supervisor
+        // view. The remaining 128 MiB have a direct identity mapping.
+        for i in (pool / block)..<(end / block) {
             RAM.set(frames + 8 * i, i * block | nx | 0x83)
+        }
+        let volume = scratch + 2 * page
+        RAM.set(low + 8, volume | 3 | nx)
+        precondition(tables == Platform.imageStart + (1 << 30))
+        for i in (end / block)..<(tables / block) {
+            let directory = i < 1024 ? volume : storage
+            let flags: UInt64 = i * block < poolEnd ? 0x83 : 0x81
+            RAM.set(directory + 8 * (i & 511), i * block | flags | nx)
         }
         #endif
         RAM.set(low + (alias >> 30) * 8, aliasDirectory | 3 | nx)
@@ -262,7 +274,7 @@ enum UserSpace {
         RAM.set(low + 3 * 8, directory | 3)
         RAM.set(directory + ((apic / block) & 511) * 8, table | 3)
         RAM.set(table, apic | nx | 0x1b)
-        #if FULL_BASE
+        #if FULL_BASE && !(XFCE && PACKAGES)
         let volume = table + page
         RAM.set(low + 8, volume | 1)
         for i in 0..<UInt64(512) {
@@ -351,7 +363,7 @@ enum UserSpace {
     // process. Keep all 32 table pairs outside the frame and DMA pools.
     private static let alias: UInt64 = 0x1_0000_0000
     #if arch(x86_64)
-    private static let tables: UInt64 = 0x8000_0000
+    private static let tables: UInt64 = 0x8800_0000
     private static let aliasDirectory = scratch + 3 * page
     #else
     private static let tables: UInt64 = 0xf000_0000

@@ -75,6 +75,22 @@ def probe(abi, clang, source, directory):
     return destination.read_bytes()
 
 
+def desktop_client(put):
+    put("/usr/local/sbin", mode=0o755, kind=tarfile.DIRTYPE)
+    for path in ("/usr/local/sbin/pkg-static", "/usr/local/sbin/pkg", "/usr/local/bin/pkg"):
+        put(path, b"/packages/pkg-static", 0o777, tarfile.SYMTYPE)
+    put("/usr/local/etc/pkg.conf", b"/packages/pkg.conf", 0o777, tarfile.SYMTYPE)
+    # Let the installed FreeBSD client select mirrors and authenticate
+    # quarterly with the release's own configuration and trusted keys.
+    # It sizes downloads against free space on the temporary filesystem.
+    put("/packages/ports", mode=0o755, kind=tarfile.DIRTYPE)
+    put("/packages/ports/FreeBSD.conf", b'FreeBSD-ports-kmods: { enabled: no }\n')
+    put("/packages/online.conf",
+        b'PKG_DBDIR: "/data/pkgdb"\nPKG_CACHEDIR: "/data/cache"\n'
+        b'REPOS_DIR: ["/etc/pkg", "/packages/ports"]\n'
+        b'PKG_ENV: { TMPDIR: "/data/cache" }\nIP_VERSION: 4\n')
+
+
 def add_repository(nodes, output, files, rows, machine, test=None):
     # pkg compares even the first file:// fetch against epoch zero.
     created = int(time.time())
@@ -103,11 +119,7 @@ def add_repository(nodes, output, files, rows, machine, test=None):
     if test is not None:
         put("/usr/local", b"/data/local", 0o777, tarfile.SYMTYPE)
     else:
-        put("/usr/local/sbin", mode=0o755, kind=tarfile.DIRTYPE)
-        for path in ("/usr/local/sbin/pkg-static", "/usr/local/sbin/pkg"):
-            put(path, b"/packages/pkg-static", 0o777, tarfile.SYMTYPE)
-        put("/usr/local/bin/pkg", (ROOT / "Tools/desktop/pkg.sh").read_bytes(), 0o755)
-        put("/usr/local/etc/pkg.conf", b"/packages/pkg.conf", 0o777, tarfile.SYMTYPE)
+        desktop_client(put)
     for path in ("/packages", "/packages/repos"):
         put(path, mode=0o755, kind=tarfile.DIRTYPE)
     if test is not None:

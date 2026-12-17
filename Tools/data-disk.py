@@ -30,7 +30,7 @@ PACKAGES = Format(320 << 20, 1 << 20, b"2", 128)
 DESKTOP = Format(1536 << 20, 2 << 20, b"3", 320)
 POOL_BLOCK = 65536
 POOL_BLOCKS = 11776
-POOL_SLOTS = 2048
+POOL_SLOTS = 8192
 DIRECTORIES = (b"bin", b"lib", b"libexec", b"share", b"man", b"include", b"pkgdb", b"cache",
                b"repo", b"local", b"sbin", b"etc")
 
@@ -40,12 +40,12 @@ def generation(disk, start, layout=DATA):
     disk.seek(start * 512)
     header = disk.read(512)
     tag, gen, crc, check = struct.unpack_from("<8sQQQ", header)
-    pooled = layout == DESKTOP and tag == b"SBSDBNK4"
+    pooled = layout == DESKTOP and tag in (b"SBSDBNK4", b"SBSDBNK5")
     if (not pooled and tag != layout.magic) or not gen or zlib.crc32(header[:24]) != check:
         return 0
     slots = count = layout.slots
     if pooled:
-        slots = POOL_SLOTS
+        slots = 2048 if tag == b"SBSDBNK4" else POOL_SLOTS
         count, crc = crc >> 32, crc & 0xffffffff
         if not 1 <= count <= slots:
             return 0

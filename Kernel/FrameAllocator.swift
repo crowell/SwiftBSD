@@ -1,16 +1,23 @@
 // Set bits denote frames with no owners. Keep
 // all ownership metadata outside user memory and modify it on one CPU.
 struct FrameAllocator {
-    #if XFCE
+    #if XFCE && PACKAGES
+    // Allow for transient allocation of both old and new catalogue
+    // buffers during realloc while the desktop stays resident.
+    static let capacity = 196608
+    private var available = InlineArray<3072, UInt64>(repeating: .max)
+    typealias Owners = InlineArray<196608, UInt8>
+    #elseif XFCE
     // 640 MiB ending at the ARM64 supervisor alias or the x86 base image.
     static let capacity = 163840
     private var available = InlineArray<2560, UInt64>(repeating: .max)
-    private var owners = InlineArray<163840, UInt8>(repeating: 0)
+    typealias Owners = InlineArray<163840, UInt8>
     #else
     static let capacity = 65536
     private var available = InlineArray<1024, UInt64>(repeating: .max)
-    private var owners = InlineArray<65536, UInt8>(repeating: 0)
+    typealias Owners = InlineArray<65536, UInt8>
     #endif
+    private var owners = Owners(repeating: 0)
     private var cursor = 0
 
     // One charge per mapping. Each owner after the first reserves a future

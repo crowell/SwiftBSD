@@ -75,26 +75,26 @@ def test_extents(path):
         assert "usable generation 1" in tool(path, "--desktop", "--check")
 
 
-def test_pool(path):
+def test_pool(path, magic, limit):
     # Reserve the full directory but checksum just its populated prefix.
     # Exercise the last record and the last two blocks across a short tail.
     bank = (768 << 20) + 512
     capacity = 11776
     data = bytes(range(256)) * 256
     digest = zlib.crc32(struct.pack("<II", zlib.crc32(data), zlib.crc32(b"x")))
-    payload = bank + 2049 * 512 + (capacity - 2) * 65536
+    payload = bank + (limit + 1) * 512 + (capacity - 2) * 65536
     with path.open("r+b") as disk:
         disk.seek(payload)
         disk.write(data + b"x")
         for slots, extent, overlap, valid in (
-                (2048, capacity - 2, True, False), (2048, capacity - 1, False, False),
-                (2048, 2**64 - 1, False, False), (2049, 0, False, False),
-                (4, capacity - 2, False, True), (2048, capacity - 2, False, True)):
+                (limit, capacity - 2, True, False), (limit, capacity - 1, False, False),
+                (limit, 2**64 - 1, False, False), ((limit + 1), 0, False, False),
+                (4, capacity - 2, False, True), (limit, capacity - 2, False, True)):
             table = bytearray(slots * 512)
             for i in range(1 + int(overlap)):
                 struct.pack_into("<BBB5x6Q8xB", table, (slots - 1 - i) * 512,
                                  1, 0, 0, 0o644, 0, 0, len(data) + 1, digest, extent, 65 + i)
-            header = struct.pack("<8sQQ", b"SBSDBNK4", 3, (slots << 32) | zlib.crc32(table))
+            header = struct.pack("<8sQQ", magic, 3, (slots << 32) | zlib.crc32(table))
             disk.seek(bank)
             disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
             disk.write(table)
@@ -118,7 +118,8 @@ def test(driver, pool=None):
         if pool is not None:
             subprocess.run([pool, v3], check=True)
         test_extents(v3)
-        test_pool(v3)
+        test_pool(v3, b"SBSDBNK4", 2048)
+        test_pool(v3, b"SBSDBNK5", 8192)
         with v3.open("r+b") as disk:
             disk.seek((768 << 20) + 512)
             disk.write(bytes(512))

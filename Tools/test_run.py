@@ -56,16 +56,26 @@ class Runner(unittest.TestCase):
             self.assertEqual(Path(build[-1]).name, target)
             self.assertIn("--packages", launch)
             self.assertIn("--system", launch)
-            self.assertIn(str(self.root / ".local" / f"xfce-pkg-{arch}.raw"), launch)
+            self.assertIn(str(self.root / ".local" / f"xfce-repo-{arch}.raw"), launch)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             run.parse(["--include", "jq"])
 
     def test_quarterly_requires_package_profile(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             run.parse(["--online", "--system"])
-        for flags in ([], ["--online"]):
+        for flags, online in [([], True), (["--online"], True), (["--local"], False),
+                              (["--include", "zip"], False)]:
             args = run.parse(["--packages", "--apps", *flags])
-            self.assertEqual("--online" in run.boot(args, "qemu", "make")[1], bool(flags))
+            launch = run.boot(args, "qemu", "make")[1]
+            self.assertEqual("--online" in launch, online)
+            disk = "repo" if online else "pkg"
+            self.assertIn(str(self.root / ".local" / f"xfce-{disk}-{args.arch}.raw"), launch)
+        self.assertFalse(run.parse(["--packages", "--smoke"]).online)
+        self.assertTrue(run.parse(["--packages", "--smoke", "--online"]).online)
+        for invalid in (["--local"], ["--packages", "--online", "--local"],
+                        ["--packages", "--online", "--include", "zip"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                run.parse(invalid)
 
     def test_apps_with_and_without_a_window(self):
         for options in (["--apps"], ["--apps", "--system", "--smoke"]):

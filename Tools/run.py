@@ -33,8 +33,11 @@ def parse(argv):
                       help="boot rc, log in as root and enable IPv4 and persistent /data")
     mode.add_argument("--packages", action="store_true",
                       help="boot Xfce with pkg and a dedicated persistent disk")
-    parser.add_argument("--online", action="store_true",
-                        help="enable on-demand authenticated quarterly package downloads with --packages")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--online", action="store_true",
+                        help="guest pkg uses FreeBSD quarterly over HTTPS (interactive --packages default)")
+    source.add_argument("--local", action="store_true",
+                        help="use only staged packages and the offline package disk")
     parser.add_argument("--include", action="append", default=[], metavar="NAME",
                         help="stage another FreeBSD package and dependencies with --packages")
     parser.add_argument("--data-disk", metavar="PATH",
@@ -57,11 +60,16 @@ def parse(argv):
     args = parser.parse_args(argv)
     apple = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
     args.arch = args.arch or ("arm64" if apple else "x86_64")
-    if args.online and not args.packages:
-        parser.error("--online requires --packages")
+    if (args.online or args.local) and not args.packages:
+        parser.error("--online and --local require --packages")
+    if args.online and args.include:
+        parser.error("--include adds packages to the local repository. Use pkg install online.")
     if args.include and not args.packages:
         parser.error("--include requires --packages")
     if args.packages:
+        # Keep normal smoke tests deterministic, and keep explicitly staged
+        # packages selectable. Interactive desktops use the FreeBSD mirror.
+        args.online = args.online or not (args.local or args.include or args.smoke)
         args.system = True
     args.hvf = apple and args.arch == "arm64"
     if args.accel == "hvf" and not args.hvf:
@@ -71,7 +79,8 @@ def parse(argv):
     if args.data_disk is not None and (not args.system or args.smoke):
         parser.error("--data-disk requires an interactive --system boot.")
     if args.system and not args.smoke:
-        default = f".local/xfce-pkg-{args.arch}.raw" if args.packages else os.getenv("DATA_DISK", ".local/data.raw")
+        profile = "repo" if args.online else "pkg"
+        default = f".local/xfce-{profile}-{args.arch}.raw" if args.packages else os.getenv("DATA_DISK", ".local/data.raw")
         path = args.data_disk if args.data_disk is not None else default
         if not path or "," in path:
             raise Problem("Use a nonempty data disk path without commas.")
@@ -168,7 +177,7 @@ def volume(args):
     sources = [TOOLS / "pack-base.py", *(TOOLS / "desktop" / name for name in
                 ("stage.py", "repository.py", "panel.sh"))]
     if args.packages:
-        sources += [TOOLS / "packages.py", TOOLS / "desktop/pkg.sh", TOOLS / "desktop/quarterly.py"]
+        sources += [TOOLS / "packages.py", TOOLS / "desktop/quarterly.py"]
     sources += [ROOT / "Config" / name for name in stage.BASE["SITE_FILES"]]
     if archive.is_file():
         sources.append(archive)
@@ -299,6 +308,9 @@ def main(argv=None):
             hint = "" if args.fetch else " Add --fetch to retrieve any missing packages."
             raise Problem("Guest image staging failed." + hint) from error
     build, launch = boot(args, qemu, make)
+    if args.packages:
+        print("pkg      " + ("FreeBSD quarterly via guest HTTPS" if args.online else
+                             "Local staged subset only. Use --online for FreeBSD quarterly."), flush=True)
     subprocess.run(build, cwd=ROOT, check=True)
     if args.smoke:
         print("Testing the desktop and guest input. No persistent disk will be used.", flush=True)
