@@ -147,7 +147,7 @@ def payload(path, probes):
         add("run.sh", ("\n".join(script) + "\n").encode("ascii"))
 
 
-def command(cpu, qemu, firmware, disk, payload_path, accel):
+def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False):
     arm = cpu == "arm64"
     if any("," in str(p) for p in (firmware, disk, payload_path)):
         raise ValueError("QEMU drive paths cannot contain commas")
@@ -156,8 +156,9 @@ def command(cpu, qemu, firmware, disk, payload_path, accel):
                  platform.machine() == "arm64" else "tcg")
     if not arm and accel == "hvf":
         raise ValueError("Use TCG for the amd64 reference")
-    argv = [qemu, "-accel", accel, "-m", "1536M", "-smp", "1", "-nographic",
-            "-monitor", "none", "-nic", "none", "-no-reboot", "-device", "virtio-rng-pci"]
+    network = "user,model=virtio-net-pci" if online else "none"
+    argv = [qemu, "-accel", accel, "-m", "3072M" if online else "1536M", "-smp", "1", "-nographic",
+            "-monitor", "none", "-nic", network, "-no-reboot", "-device", "virtio-rng-pci"]
     if arm:
         argv += ["-machine", "virt,gic-version=3", "-cpu", "host" if accel == "hvf" else "max",
                  "-bios", firmware / "edk2-aarch64-code.fd"]
@@ -170,7 +171,7 @@ def command(cpu, qemu, firmware, disk, payload_path, accel):
     return argv
 
 
-def run(cpu, argv, log, *, racct=False):
+def run(cpu, argv, log, *, racct=False, large_disk=False):
     deadline = time.monotonic() + 300
     buf = bytearray()
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -211,7 +212,8 @@ def run(cpu, argv, log, *, racct=False):
             # disk. The installer stays read-only and all writes are disposable.
             send("stty -echo; uname -mrs")
             until(b"FreeBSD 15.2-RELEASE " + cpu.encode())
-            send("mdconfig -a -t swap -s 64m -u 0 && newfs -O 2 /dev/md0 && "
+            size = "1600m" if large_disk else "64m"
+            send(f"mdconfig -a -t swap -s {size} -u 0 && newfs -O 2 /dev/md0 && "
                  "mount -o acls /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")
             until(b"FS-READY")
             send("tar -xf /dev/vtbd1 -C /tmp && /bin/sh /tmp/run.sh || echo SETUP-''FAILED")

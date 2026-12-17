@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise verified FreeBSD packages in an offline, disposable GENERIC guest."""
+"""Exercise verified FreeBSD packages in a disposable GENERIC guest. Offline by default."""
 import argparse
 import hashlib
 import io
@@ -106,9 +106,81 @@ echo REFERENCE-DONE
 """
 
 
-def payload(path, cpu):
+EDITORS = r"""
+ifconfig lo0 127.0.0.1 up
+ifconfig vtnet0 10.0.2.15/24 up
+route add default 10.0.2.2
+mkdir -p /tmp/target/dev /tmp/target/var/run /tmp/target/var/tmp /tmp/target/tmp /tmp/target/usr/local /tmp/target/data /tmp/target/root
+for d in /bin /sbin /lib /libexec /usr/bin /usr/lib /usr/libexec /usr/sbin /usr/share; do
+    mkdir -p "/tmp/target$d"
+    mount -t nullfs -o ro "$d" "/tmp/target$d"
+done
+mount -t devfs devfs /tmp/target/dev
+mkdir /tmp/target/etc
+tar -C /etc -cf - . | tar -C /tmp/target/etc -xf -
+unlink /tmp/target/etc/resolv.conf 2>/dev/null || true
+echo 'nameserver 10.0.2.3' >/tmp/target/etc/resolv.conf
+mv pkg.pkg /tmp/target/tmp/
+chroot /tmp/target /bin/sh -eu <<'PKG_TEST'
+export PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root TERM=xterm
+cd /tmp
+tar -xOf pkg.pkg '*/sbin/pkg-static' >/tmp/pkg-static
+chmod 755 /tmp/pkg-static
+mkdir /data/cache /data/pkgdb /tmp/ports
+# Match the networked Xfce profile. Keep the stock FreeBSD-ports
+# repository, its TLS verification and its trusted signing keys.
+echo 'FreeBSD-ports-kmods: { enabled: no }' >/tmp/ports/FreeBSD.conf
+cat > /tmp/pkg.conf <<'CONF'
+PKG_DBDIR: "/data/pkgdb"
+PKG_CACHEDIR: "/data/cache"
+REPOS_DIR: ["/etc/pkg", "/tmp/ports"]
+PKG_RWHICH_DATABASE: no
+PKG_ENV: { TMPDIR: "/data/cache" }
+IP_VERSION: 4
+CONF
+export PKG_CONFIG_FILE=/tmp/pkg.conf
+pkg() { /tmp/pkg-static "$@"; }
+date
+pkg -v
+cat /etc/pkg/FreeBSD.conf
+ls /usr/share/keys/pkg/trusted
+pkg -vv | tail -30
+pkg update -f
+echo STOCK-UPDATE-PASS
+date
+pkg -o REPO_AUTOUPDATE=false install -y neovim vim
+pkg info -e neovim
+pkg info -e vim
+pkg check -s -a
+pkg query '%n-%v' neovim vim
+echo STOCK-INSTALL-PASS
+date
+nvim --version | head -4
+vim --version | head -5
+nvim --headless -u NONE -i NONE -c 'call writefile(["hello"], "/tmp/hi")' -c 'qa!'
+test "$(cat /tmp/hi)" = hello
+vim -Nu NONE -i NONE -es -c 'call writefile(["ok"], "/tmp/vim")' -c 'qa!'
+test "$(cat /tmp/vim)" = ok
+echo STOCK-HEADLESS-PASS
+# Run the desktop save commands on an actual guest PTY. No X server is needed.
+timeout 20 script -eq /dev/null nvim -u NONE -i NONE -n -c 'call setline(1, "Neovim")' \
+    -c 'wq! /data/nvim-test' >/tmp/nvim.log 2>&1 || { tail -c 1200 /tmp/nvim.log; exit 3; }
+timeout 20 script -eq /dev/null vim -Nu NONE -i NONE -n -c 'call setline(1, "Vim")' \
+    -c 'wq! /data/vim-test' >/tmp/vim.log 2>&1 || { tail -c 1200 /tmp/vim.log; exit 4; }
+sync
+cat /data/nvim-test /data/vim-test
+test "$(cat /data/nvim-test)" = Neovim
+test "$(cat /data/vim-test)" = Vim
+echo STOCK-EDITOR-PASS
+PKG_TEST
+echo REFERENCE-DONE
+"""
+
+
+def payload(path, cpu, *, editors=False):
     abi = "aarch64" if cpu == "arm64" else "amd64"
-    sources = packages.verified(abi, PROGRAMS, fetch=False)
+    sources = packages.verified(abi, ("pkg",) if editors else PROGRAMS, fetch=False)
     script = ["#!/bin/sh", "set -eu", "ulimit -c 0", "cd /tmp"]
     with tarfile.open(path, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         def add(name, data):
@@ -117,13 +189,17 @@ def payload(path, cpu):
             archive.addfile(entry, io.BytesIO(data))
 
         # The same executable runs from the SwiftBSD package image.
-        add("pkgmap", (packages.cache(abi) / "pkgmap").read_bytes())
-        script.extend(["chmod 755 pkgmap", "./pkgmap"])
+        if not editors:
+            add("pkgmap", (packages.cache(abi) / "pkgmap").read_bytes())
+            script.extend(["chmod 755 pkgmap", "./pkgmap"])
         # Include the complete authenticated closure, including jq's dependency.
         for name, source in sources.items():
             data = source.read_bytes()
             add(name + ".pkg", data)
             script.append(f'test "$(sha256 -q {name}.pkg)" = {hashlib.sha256(data).hexdigest()}')
+        if editors:
+            add("run.sh", ("\n".join(script) + "\n" + EDITORS).encode("ascii"))
+            return
         sample = io.BytesIO()
         with zipfile.ZipFile(sample, "w") as fixture:
             fixture.writestr(zipfile.ZipInfo("sample.txt"), b"swiftbsd", zipfile.ZIP_DEFLATED)
@@ -133,8 +209,10 @@ def payload(path, cpu):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
-                                     epilog="Requires cached reference media and signed pkg inputs. No downloads.")
+                                     epilog="Requires cached reference media and verified pkg inputs.")
     parser.add_argument("cpu", choices=reference.RELEASE)
+    parser.add_argument("--online-editors", action="store_true",
+                        help="enable guest networking to install Neovim and Vim from signed FreeBSD quarterly")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
     parser.add_argument("--qemu")
     parser.add_argument("--accel", choices=("auto", "hvf", "tcg"), default="auto")
@@ -149,19 +227,24 @@ def main():
         work = Path(temp)
         disk = reference.media(args.cpu, False, work)
         path = work / "packages.tar"
-        payload(path, args.cpu)
-        argv = reference.command(args.cpu, qemu, firmware, disk, path, args.accel)
-        log = reference.CACHE / ("pkg-" + args.cpu + ".log")
-        print(f"Booting FreeBSD {args.cpu} for offline pkg tests, log {log}", flush=True)
-        output = reference.run(args.cpu, argv, log)
+        online = args.online_editors
+        payload(path, args.cpu, editors=online)
+        argv = reference.command(args.cpu, qemu, firmware, disk, path, args.accel, online=online)
+        prefix = "editors-" if online else "pkg-"
+        log = reference.CACHE / (prefix + args.cpu + ".log")
+        print(f"Booting FreeBSD {args.cpu} for package tests, log {log}", flush=True)
+        output = reference.run(args.cpu, argv, log, large_disk=online)
         lines = output.splitlines()
         # pkg may exit successfully even if a script failed to run.
         if any(message in output for message in (b"pkg:", b"pkg-static:", b"ldconfig:")):
             raise RuntimeError(f"Unexpected pkg diagnostic, see {log}")
-        for marker in (b"pkgmap probe passed", b"PKG-ADD-PASS", b"PKG-REPO-PASS", b"PKG-JQ-PASS"):
+        markers = ((b"STOCK-UPDATE-PASS", b"STOCK-INSTALL-PASS", b"STOCK-HEADLESS-PASS", b"STOCK-EDITOR-PASS")
+                   if online else (b"pkgmap probe passed", b"PKG-ADD-PASS", b"PKG-REPO-PASS", b"PKG-JQ-PASS"))
+        for marker in markers:
             if marker not in lines:
                 raise RuntimeError(f"Missing {marker.decode()}, see {log}")
-        print(f"FreeBSD 15.2 GENERIC {args.cpu} passed pkg add, repository and jq dependency tests")
+        tests = "quarterly install and editor saves" if online else "pkg add, repository and jq dependency tests"
+        print(f"FreeBSD 15.2 GENERIC {args.cpu} passed {tests}")
 
 
 if __name__ == "__main__":

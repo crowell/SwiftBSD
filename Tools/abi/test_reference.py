@@ -8,6 +8,17 @@ import reference
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_network_is_opt_in(self):
+        for cpu in reference.RELEASE:
+            args = (cpu, "qemu", Path("firmware"), Path("disk"), Path("payload"), "tcg")
+            offline = reference.command(*args)
+            online = reference.command(*args, online=True)
+            self.assertEqual(offline[offline.index("-nic") + 1], "none")
+            self.assertEqual(online[online.index("-nic") + 1], "user,model=virtio-net-pci")
+            for command in offline, online:
+                self.assertIn("file=disk,if=virtio,format=raw,snapshot=on", command)
+                self.assertIn("file=payload,if=virtio,format=raw,readonly=on", command)
+
     def test_library_traces_are_per_program(self):
         suite = runpy.run_path(str(reference.ROOT / "Tests/threads.py"))
         good = b"\tlibc.so.7 => /lib/libc.so.7 (0x200000)\r\n"

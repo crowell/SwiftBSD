@@ -222,6 +222,26 @@ disposable guest**, then restores its prior value plus elapsed time. Never set
 the stock test flag on a production system. A passing probe
 covers the exercised inputs only. This suite does not replace upstream Kyua.
 
+### Compare editor saves with stock FreeBSD
+
+After `make check-packages-reference` has populated both package caches
+and the release media are available, run either opt-in network test.
+
+```sh
+python3 -B Tools/abi/pkg_reference.py arm64 --online-editors
+python3 -B Tools/abi/pkg_reference.py amd64 --online-editors
+```
+
+Each command boots a disposable 3 GiB GENERIC guest with QEMU user
+networking and no host directory sharing. The guest runs the verified
+`pkg-static` bootstrap inside a UFS2 memory-disk chroot, updates the signed
+FreeBSD quarterly catalogue, installs Neovim and Vim, and runs `pkg check -s -a`.
+It checks file contents after headless scripts and the Xfce test's interactive
+save commands on a guest pseudo-terminal provided by `script(1)`.
+The desktop session itself is tested separately. Logs under
+`.build/reference/editors-<cpu>.log` record the actual package versions.
+The ordinary reference suites keep networking disabled.
+
 ## Measure the calls the ABI workload reaches
 
 Run `make -j2 observe-abi` to boot diagnostic kernels with the same ABI
