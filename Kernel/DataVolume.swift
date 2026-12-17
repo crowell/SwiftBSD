@@ -9,6 +9,12 @@ struct DataVolume {
     static let slotBytes = 2 << 20
     static let temporaryBytes = 131072
     static let fileCount = 448
+    // v3 keeps all original slot addresses. Six large payloads fit in
+    // previously unused space at the end of *each* bank. Their indices
+    // are distinct from all ordinary (including volatile) file indices.
+    static let extents = fileCount..<(fileCount + 6)
+    static let extentBytes = 16 << 20
+    static let extentBase = (16 << 20) + slots.count * slotBytes
     static let sectors: UInt64 = 3145728
     private typealias Directory = InlineArray<163840, UInt8>
     static let slots = 32..<352
@@ -79,6 +85,11 @@ struct DataVolume {
 
     // Disk payloads start after the 32 volatile 64 KiB slots in RAM.
     static func offset(_ index: Int) -> Int {
+        #if PACKAGES && XFCE
+        if extents.contains(index) {
+            return extentBase + (index - extents.lowerBound) * extentBytes
+        }
+        #endif
         precondition(slots.contains(index))
         #if XFCE && PACKAGES
         return (16 << 20) + (index - slots.lowerBound) * slotBytes
@@ -88,7 +99,11 @@ struct DataVolume {
     }
 
     private static func sector(_ bank: UInt64, _ index: Int) -> UInt64 {
-        bank + UInt64(1 + slots.count) + UInt64(index - slots.lowerBound) * UInt64(slotBytes / 512)
+        #if PACKAGES && XFCE
+        return bank + UInt64(1 + slots.count) + UInt64((offset(index) - (16 << 20)) / 512)
+        #else
+        return bank + UInt64(1 + slots.count) + UInt64(index - slots.lowerBound) * UInt64(slotBytes / 512)
+        #endif
     }
 
     private static func contents<T>(_ bytes: borrowing Payload, _ index: Int, _ size: Int,
@@ -101,8 +116,14 @@ struct DataVolume {
         #endif
     }
 
-    private static func valid(kind: UInt8, mode: UInt64, size: UInt64) -> Bool {
-        switch kind {
+    private static func valid(kind: UInt8, mode: UInt64, size: UInt64, backing: Int) -> Bool {
+        #if PACKAGES && XFCE
+        if extents.contains(backing) {
+            return kind == 0 && mode <= 0o777 && size > slotBytes && size <= extentBytes
+        }
+        #endif
+        guard slots.contains(backing) else { return false }
+        return switch kind {
         case 0: mode <= 0o777 && size <= slotBytes
         case 1: mode <= 0o1777 && size == 0
         case 2: links && mode <= 0o777 && (1...1023).contains(size)
@@ -228,7 +249,18 @@ struct DataVolume {
             let gid = record.littleWord(at: 24)
             let size = record.littleWord(at: 32)
             let name = TemporaryFile.Name(record.extracting(64..<(64 + length)))
-            guard valid(kind: record[2], mode: mode, size: size),
+            #if PACKAGES && XFCE
+            // Byte 5 was reserved (zero) in the original v3 records.
+            // Reject out-of-bounds and duplicate claims before reading.
+            let extent = Int(record[5])
+            if extent != 0 {
+                guard extent <= extents.count else { return false }
+                for j in slots.lowerBound..<i where files[j].extent == extent { return false }
+                files[i].extent = extent
+            }
+            #endif
+            let backing = files[i].backing(i)
+            guard valid(kind: record[2], mode: mode, size: size, backing: backing),
                   uid < UInt32.max, gid < UInt32.max,
                   length != 1 || name.bytes[0] != 46,
                   length != 2 || name.bytes[0] != 46 || name.bytes[1] != 46 else { return false }
@@ -271,17 +303,17 @@ struct DataVolume {
             if size > 0 {
                 // Never read past the final occupied sector. The rounded
                 // DMA tail and bytes from failed banks are outside st_size.
-                let base = Self.offset(i)
+                let base = Self.offset(backing)
                 var cursor = 0
                 while cursor < Int(size) {
                     let n = min(block.count, Int(size) - cursor)
                     let rounded = (n + 511) & ~511
                     var chunk = block.mutableSpan._consumingExtracting(0..<rounded)
-                    guard VirtioBlock.read(sector(start, i) + UInt64(cursor / 512), into: &chunk) else { return false }
+                    guard VirtioBlock.read(sector(start, backing) + UInt64(cursor / 512), into: &chunk) else { return false }
                     for j in 0..<n { bytes[base + cursor + j] = chunk[j] }
                     cursor += n
                 }
-                let checked = contents(bytes, i, Int(size)) { data in
+                let checked = contents(bytes, backing, Int(size)) { data in
                     crc(data) == record.littleWord(at: 40) && (record[2] != 2 || validLink(data))
                 }
                 guard checked else { return false }
@@ -314,14 +346,16 @@ struct DataVolume {
         var block = Block(repeating: 0)
         for i in Self.slots where files[i].name.count > 0 {
             let item = files[i]
+            let backing = item.backing(i)
             let kind: UInt8 = item.isDirectory ? 1 : item.isSymlink ? 2 : 0
             guard item.attributes.uid < UInt32.max, item.attributes.gid < UInt32.max,
                   (1...255).contains(item.name.count), !(item.isDirectory && item.isSymlink),
-                  item.size >= 0, Self.valid(kind: kind, mode: item.attributes.mode, size: UInt64(item.size))
+                  item.size >= 0, Self.valid(kind: kind, mode: item.attributes.mode, size: UInt64(item.size), backing: backing)
             else { return false }
             let offset = (i - Self.slots.lowerBound) * 512
             directory[offset] = UInt8(item.name.count)
             #if PACKAGES && XFCE
+            directory[offset + 5] = UInt8(item.extent)
             if item.parent <= -7 {
                 let dir = -7 - item.parent
                 guard Self.localParent(dir) == item.parent,
@@ -366,7 +400,7 @@ struct DataVolume {
                 continue
             }
             #endif
-            let checksum = Self.contents(bytes, i, item.size) { data -> UInt64? in
+            let checksum = Self.contents(bytes, backing, item.size) { data -> UInt64? in
                 if kind == 2 && !Self.validLink(data) { return nil }
                 var cursor = 0
                 while cursor < data.count {
@@ -374,7 +408,7 @@ struct DataVolume {
                     let rounded = (n + 511) & ~511
                     for j in 0..<n { block[j] = data[cursor + j] }
                     for j in n..<rounded { block[j] = 0 }
-                    guard VirtioBlock.write(Self.sector(start, i) + UInt64(cursor / 512),
+                    guard VirtioBlock.write(Self.sector(start, backing) + UInt64(cursor / 512),
                                             from: block.span.extracting(0..<rounded)) else { return nil }
                     cursor += n
                 }

@@ -162,6 +162,23 @@ followed by the writable file slots. ARM64 places the window at
 `0x68000000` and amd64 at `0x30000000`. The physical page allocator never
 owns these pages. Other profiles do not reserve this window.
 
+The 3 GiB Xfce package profile uses its own serial (`SwiftBSD-pkg3`)
+and a 1536 MiB sparse disk. In v3 each bank has 320 directory records
+and 320 ordinary 2 MiB payload slots. A regular file growing past 2 MiB
+moves to one of six 16 MiB extents after the ordinary slots. Truncating
+it back to 2 MiB or less releases its extent. A move while mapped fails
+with `EBUSY`. Extent exhaustion returns `ENOSPC`. The supervisor RAM
+window uses 16 MiB for temporary data, 640 MiB for ordinary slots and
+96 MiB for extents. Direct mappings pin the physical backing independently
+of the directory index.
+
+Record byte 5 selects the backing. Zero preserves the original v3 slot
+and 1 through 6 select the corresponding extent. Recovery rejects a
+snapshot with repeated, oversized or out-of-range claims. Existing v3
+images need no conversion. Use the updated kernel and validation tool
+once large files have been written. Earlier versions can reject these
+snapshots or fall back to a stale bank.
+
 A file mapping pins its slot through close, unlink and fork. The kernel
 checks the descriptor mode and file bounds, zeros the unused tail of a
 short final page and prevents a writable alias of that page. Shrinking a

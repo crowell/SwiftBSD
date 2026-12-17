@@ -241,6 +241,10 @@ def graphics(console, directory, args, http=None):
     if args.xfce:
         launch(console, directory)
         if args.packages and not args.hold:
+            # Grow in 64 KiB writes across the original 2 MiB boundary.
+            # A nonzero first byte detects lost data during promotion.
+            console.run("(printf S && dd if=/dev/zero bs=65536 count=255 && printf F) >/data/large")
+            console.run("cksum </data/large && sync", b"2531092157 16711682")
             console.run("pkg update -f")
             console.run("pkg install -y tree jq")
             console.run("pkg info -e oniguruma && pkg check -s -a")
@@ -343,6 +347,8 @@ def smoke(args, directory, work):
                 console.until(b" # ")
                 print(f"Single-user shell ready after {time.monotonic() - started:.2f} s", flush=True)
             if args.packages and args.reopen:
+                console.run("cksum </data/large", b"2531092157 16711682")
+                console.run("rm /data/large")
                 console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
                 console.run("test ! -f /usr/local/bin/tree && test -x /usr/local/bin/xfce4-terminal")
                 console.run("echo '[21,21]' | /usr/local/bin/jq -M add", b"\n42\n")

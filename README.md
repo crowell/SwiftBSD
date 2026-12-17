@@ -65,7 +65,10 @@ staged subset. Omit `--online` to use only staged packages. Add
 Use small, trusted packages. Scripts run as root. The desktop image is
 read-only and its preinstalled files cannot be replaced. The writable
 overlay supports 320 persistent entries, including directories and the
-package database. Large packages, upgrades and packages needing unsupported
+package database. Six files may grow beyond 2 MiB, up to 16 MiB each.
+Keep the kernel and disk tools together when using these larger files.
+Older builds can reject the snapshot or fall back to an earlier one.
+Large packages, upgrades and packages needing unsupported
 filesystem features or services can fail. The experimental guest is
 unsuitable for running untrusted software.
 

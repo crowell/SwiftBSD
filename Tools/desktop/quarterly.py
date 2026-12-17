@@ -54,10 +54,12 @@ class Quarterly:
             raise ValueError("expected comma-separated package names")
         names = query.split(",")
         selected = repository.closure(self.rows, names, False)
+        if len(selected) > 320 or sum(row["pkgsize"] > 2 << 20 for row in selected.values()) > 6:
+            raise ValueError("dependency set exceeds guest disk limits")
         files = {}
         for name, row in selected.items():
             repository.check_row(name, row)
-            if row["pkgsize"] > 2 << 20 or len(selected) > 320:
+            if row["pkgsize"] > 16 << 20:
                 raise ValueError(f"{name} exceeds the guest disk limits")
             files[row["path"]] = name
         if path in ("meta.conf", "data.pkg", "packagesite.pkg"):

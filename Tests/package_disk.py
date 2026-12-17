@@ -40,6 +40,41 @@ def publish(disk, table, target, kind=2):
     disk.flush()
 
 
+def test_extents(path):
+    # Keep the untouched, pre-extension generation as a fallback. Construct
+    # a valid second snapshot using the final large-file extent, then
+    # corrupt one field at a time while recalculating the directory CRC.
+    bank = (768 << 20) + 512
+    payload = bank + 321 * 512 + (640 << 20) + 5 * (16 << 20)
+    body = bytes(range(256)) * 65536
+    with path.open("r+b") as disk:
+        disk.seek(1024)
+        table = bytearray(disk.read(320 * 512))
+        disk.seek(payload)
+        disk.write(body)
+        checksum = zlib.crc32(body)
+        for extent, size, duplicate, valid in (
+                (6, len(body), True, False), (0, len(body), False, False),
+                (7, len(body), False, False), (6, len(body) + 1, False, False),
+                (6, 0, False, False), (6, len(body), False, True)):
+            records = bytearray(table)
+            for i in range(1 + int(duplicate)):
+                struct.pack_into("<BBB2xB2x5Q16xB", records, (318 + i) * 512,
+                                 1, 0, 0, extent, 0o644, 0, 0, size, checksum, 65 + i)
+            header = struct.pack("<8sQQ", b"SBSDBNK3", 2, zlib.crc32(records))
+            disk.seek(bank)
+            disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
+            disk.write(records)
+            disk.flush()
+            expected = 2 if valid else 1
+            assert f"usable generation {expected}" in tool(path, "--check", "--desktop")
+        # Damage only the last byte of the valid extent.
+        disk.seek(payload + len(body) - 1)
+        disk.write(b"\0")
+        disk.flush()
+        assert "usable generation 1" in tool(path, "--desktop", "--check")
+
+
 def test(driver):
     with tempfile.TemporaryDirectory(dir=".build") as root:
         v1, v2 = (Path(root, f"v{n}.raw") for n in (1, 2))
@@ -48,6 +83,10 @@ def test(driver):
         assert v3.stat().st_size == 1536 << 20
         tool(v3, "--packages", ok=False)
         tool(v3, "--check", "--desktop")
+        test_extents(v3)
+        with v3.open("r+b") as disk:
+            disk.seek((768 << 20) + 512)
+            disk.write(bytes(512))
         tool(v1)
         tool(v1, "--desktop", ok=False)
         tool(v2, "--packages")

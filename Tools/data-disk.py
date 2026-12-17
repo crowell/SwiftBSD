@@ -42,7 +42,7 @@ def generation(disk, start, layout=DATA):
     directory = disk.read(layout.slots * 512)
     if len(directory) != layout.slots * 512 or zlib.crc32(directory) != crc:
         return 0
-    parents, dirs, names = {}, set(), set()
+    parents, dirs, names, extents = {}, set(), set(), set()
     for slot in range(layout.slots):
         record = directory[slot * 512:(slot + 1) * 512]
         length, parent, kind = record[:3]
@@ -59,8 +59,17 @@ def generation(disk, start, layout=DATA):
                 parent = path
         mode, uid, gid, size, crc = struct.unpack_from("<5Q", record, 8)
         name = record[64:64 + length]
+        capacity = layout.slot_bytes
+        payload = slot * capacity
+        if layout == DESKTOP and record[5]:
+            extent = record[5]
+            if extent > 6 or extent in extents or kind != 0 or size <= layout.slot_bytes:
+                return 0
+            extents.add(extent)
+            capacity = 16 << 20
+            payload = layout.slots * layout.slot_bytes + (extent - 1) * capacity
         if (kind > 2 or mode > (0o1777 if kind == 1 else 0o777)
-                or max(uid, gid) >= 0xffffffff or size > layout.slot_bytes or (kind == 1 and size)
+                or max(uid, gid) >= 0xffffffff or size > capacity or (kind == 1 and size)
                 or (kind == 2 and (layout == DATA or not 1 <= size <= 1023))
                 or name in (b".", b"..") or b"/" in name or b"\0" in name
                 or (parent, name) in names):
@@ -73,7 +82,7 @@ def generation(disk, start, layout=DATA):
         if kind == 1:
             dirs.add(32 + slot)
         if size:
-            disk.seek((start + 1 + layout.slots) * 512 + slot * layout.slot_bytes)
+            disk.seek((start + 1 + layout.slots) * 512 + payload)
             data = disk.read(size)
             if len(data) != size or zlib.crc32(data) != crc or (kind == 2 and b"\0" in data):
                 return 0

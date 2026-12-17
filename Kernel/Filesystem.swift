@@ -256,10 +256,19 @@ struct TemporaryFile {
     var linked: Int?
     var aliases = 0
     var links: Int { aliases + (name.count == 0 ? 0 : 1) }
+    #if PACKAGES && XFCE
+    var extent = 0
+    #endif
+    func backing(_ index: Int) -> Int {
+        #if PACKAGES && XFCE
+        if extent != 0 { return DataVolume.extents.lowerBound + extent - 1 }
+        #endif
+        return index
+    }
     func reusable(_ index: Int) -> Bool {
         guard opens == 0 && links == 0 else { return false }
         #if PACKAGES
-        return !UserSpace.fileBusy(index)
+        return !UserSpace.fileBusy(backing(index))
         #else
         return true
         #endif
@@ -870,7 +879,7 @@ struct Filesystem {
                 // Borrow in place. The caller only copies into userspace
                 // or a private mapping and must not reenter the filesystem.
                 return Table.access { table in
-                    let start = Table.start(i)
+                    let start = table.payloadOffset(i)
                     let end = start + table.volume[i].size
                     #if PACKAGES
                     return table.bytes.withBytes(start..<end, body)
@@ -1237,21 +1246,27 @@ struct Filesystem {
         #else
         static let diskCapacity = 65536
         #endif
-        static func capacity(_ index: Int) -> Int { onDisk(index) ? diskCapacity : volatileCapacity }
-
-        static func start(_ index: Int) -> Int {
+        static func capacity(_ index: Int) -> Int {
             #if PACKAGES && XFCE
-            return PackagePayload.offset(index)
+            return onDisk(index) ? DataVolume.extentBytes : volatileCapacity
+            #else
+            return onDisk(index) ? diskCapacity : volatileCapacity
+            #endif
+        }
+
+        func payloadOffset(_ index: Int) -> Int {
+            #if PACKAGES && XFCE
+            return PackagePayload.offset(volume[index].backing(index))
             #elseif PACKAGES
-            return onDisk(index) ? DataVolume.offset(index) : index * volatileCapacity
+            return Self.onDisk(index) ? DataVolume.offset(index) : index * Self.volatileCapacity
             #elseif XFCE && STORAGE
             // Skip the persistent slot range when numbering volatile payloads.
             let disk = DataVolume.slots
             if disk.contains(index) { return index * 65536 }
             let ordinal = index < disk.lowerBound ? index : index - disk.count
-            return disk.upperBound * 65536 + ordinal * volatileCapacity
+            return disk.upperBound * 65536 + ordinal * Self.volatileCapacity
             #else
-            return index * volatileCapacity
+            return index * Self.volatileCapacity
             #endif
         }
 
@@ -1273,7 +1288,7 @@ struct Filesystem {
         mutating func flush() -> Bool {
             // Include a mapping removed since the previous barrier, and
             // every live mapping that could still acquire write access.
-            for i in DataVolume.slots where UserSpace.needsFileSync(i) { disk.changed(i) }
+            for i in DataVolume.slots where UserSpace.needsFileSync(volume[i].backing(i)) { disk.changed(i) }
             guard !failed && disk.commit(volume, bytes) else { failed = true; return false }
             return true
         }
@@ -1293,7 +1308,7 @@ struct Filesystem {
             }
             if payload && savedIndex == nil {
                 savedIndex = index
-                let start = Self.start(index)
+                let start = payloadOffset(index)
                 for j in 0..<savedVolume[index].size { savedBytes[j] = bytes[start + j] }
             }
         }
@@ -1303,7 +1318,7 @@ struct Filesystem {
             defer { savedIndex = nil }
             if !failed && disk.commit(volume, bytes) { return true }
             if let i = savedIndex {
-                let start = Self.start(i)
+                let start = payloadOffset(i)
                 for j in 0..<savedVolume[i].size { bytes[start + j] = savedBytes[j] }
             }
             volume = savedVolume
@@ -1422,9 +1437,42 @@ struct Filesystem {
             if let now = FileTime.now { volume[index].times.touch(now) }
         }
 
+        #if PACKAGES && XFCE
+        // Keep payloads contiguous for exec and direct MAP_SHARED. Only
+        // crossing the 2 MiB boundary requires a move. Open descriptions
+        // retain the logical slot, mappings pin the physical backing.
+        private mutating func moveIfNeeded(_ index: Int, _ length: Int) -> UInt64? {
+            guard Self.onDisk(index),
+                  (length > Self.diskCapacity) != (volume[index].extent != 0) else { return nil }
+            if UserSpace.fileBusy(volume[index].backing(index)) { return 16 }
+            var next = 0
+            if length > Self.diskCapacity {
+                var used = 0
+                for i in DataVolume.slots where volume[i].extent != 0 {
+                    if volume[i].reusable(i) {
+                        // An unlinked file lost its last descriptor and mapping.
+                        volume[i].size = 0
+                        volume[i].extent = 0
+                    } else {
+                        used |= 1 << volume[i].extent
+                    }
+                }
+                for n in 1...DataVolume.extents.count where used & (1 << n) == 0 { next = n; break }
+                if next == 0 { return 28 }
+            }
+            let source = payloadOffset(index)
+            volume[index].extent = next
+            let destination = payloadOffset(index)
+            for n in 0..<min(length, volume[index].size) {
+                bytes[destination + n] = bytes[source + n]
+            }
+            return nil
+        }
+        #endif
+
         private mutating func setSize(_ index: Int, _ length: Int) {
             // Zero holes, including stale bytes after truncate or slot reuse.
-            let start = Self.start(index)
+            let start = payloadOffset(index)
             let old = volume[index].size
             changed(index, payload: true)
             if length > old {
@@ -1440,12 +1488,19 @@ struct Filesystem {
             guard length <= capacity(index) else { return .error(27) }
             #if PACKAGES
             if onDisk(index) && Filesystem.dataFailed { return .error(5) }
-            if UserSpace.fileBusy(index) && length < withVolume({ $0[index].size }) {
-                return .error(16)
-            }
             #endif
-            access { $0.setSize(index, Int(length)) }
-            return .value(0)
+            return access { table in
+                #if PACKAGES
+                if length < table.volume[index].size && UserSpace.fileBusy(table.volume[index].backing(index)) {
+                    return .error(16)
+                }
+                #endif
+                #if PACKAGES && XFCE
+                if let e = table.moveIfNeeded(index, Int(length)) { return .error(e) }
+                #endif
+                table.setSize(index, Int(length))
+                return .value(0)
+            }
         }
 
         static func write(_ index: Int, _ input: Span<UInt8>, at offset: Int) -> ResultCode {
@@ -1456,9 +1511,13 @@ struct Filesystem {
                 #if PACKAGES
                 if onDisk(index) && table.failed { return .error(5) }
                 #endif
+                #if PACKAGES && XFCE
+                let length = max(table.volume[index].size, offset + input.count)
+                if let e = table.moveIfNeeded(index, length) { return .error(e) }
+                #endif
                 if offset > table.volume[index].size { table.setSize(index, offset) }
                 table.changed(index, payload: true)
-                let start = Self.start(index) + offset
+                let start = table.payloadOffset(index) + offset
                 for i in 0..<input.count { table.bytes[start + i] = input[i] }
                 table.volume[index].size = max(table.volume[index].size, offset + input.count)
                 if !input.isEmpty { table.modified(index) }
@@ -2313,7 +2372,7 @@ struct Filesystem {
         return Table.access { table in
             let size = table.volume[i].size
             guard size <= min(552, into.count) else { return .error(27) }
-            let start = Table.start(i)
+            let start = table.payloadOffset(i)
             func read(_ text: Span<UInt8>) -> ResultCode {
                 guard validNote(text) else { return .error(22) }
                 for j in 0..<size { into[j] = text[j] }
@@ -2653,7 +2712,7 @@ struct Filesystem {
                 case .error(let error): return .error(error)
                 case .found(.temporary(let i)):
                     Table.access { table in
-                        let start = Table.start(i)
+                        let start = table.payloadOffset(i)
                         for j in 0..<target.count { table.bytes[start + j] = target[j] }
                         table.volume[i].size = target.count
                         table.volume[i].isSymlink = true
@@ -2844,7 +2903,7 @@ struct Filesystem {
               let file = Table.file(handle.slot), case .temporary(let i) = file.node,
               file.node.mode & 0o170000 == 0o100000 else { return nil }
         let writable = file.flags & 3 == 2 && !(Table.onDisk(i) && Self.dataFailed)
-        return (i, UInt64(file.node.size), file.flags & 3 != 1, writable)
+        return (Table.withVolume { $0[i].backing(i) }, UInt64(file.node.size), file.flags & 3 != 1, writable)
     }
     #endif
 
@@ -4339,7 +4398,7 @@ struct Filesystem {
         if offset < end {
             Table.access { table in
                 table.changed(index, payload: true)
-                let base = Table.start(index)
+                let base = table.payloadOffset(index)
                 for i in Int(offset)..<Int(end) { table.bytes[base + i] = 0 }
                 table.modified(index)
             }

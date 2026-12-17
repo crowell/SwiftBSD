@@ -49,10 +49,10 @@ private enum RAM {
 }
 
 #if PACKAGES
-// The package profile reserves a separate, page-aligned RAM window in
-// the 2 GiB machine. The first 2 MiB hold tmpfs. No file can alias the
-// allocator, page tables, another slot or kernel metadata. The disk format
-// stores only file contents and lengths, never physical addresses.
+// Each package profile reserves a separate, page-aligned RAM window
+// for tmpfs and disk payloads. No file can alias the allocator, page
+// tables, another slot or kernel metadata. The disk stores validated
+// slot and extent numbers, never physical addresses.
 struct PackagePayload {
     #if XFCE
     // The combined desktop keeps all 640 MiB of user frames. Place its
@@ -62,15 +62,20 @@ struct PackagePayload {
     #else
     static let base: UInt64 = 0xc000_0000
     #endif
-    static let size = 656 << 20
-    typealias Views<T> = InlineArray<448, T>
+    static let size = DataVolume.extentBase + DataVolume.extents.count * DataVolume.extentBytes
+    typealias Views<T> = InlineArray<454, T>
     static func offset(_ index: Int) -> Int {
-        if DataVolume.slots.contains(index) { return DataVolume.offset(index) }
+        if DataVolume.slots.contains(index) || DataVolume.extents.contains(index) {
+            return DataVolume.offset(index)
+        }
         let slot = index < 32 ? index : index - DataVolume.slots.count
         return slot << 17
     }
 
     static func index(at offset: Int) -> Int {
+        if offset >= DataVolume.extentBase {
+            return DataVolume.extents.lowerBound + (offset - DataVolume.extentBase) / DataVolume.extentBytes
+        }
         if offset >= 16 << 20 { return 32 + (offset - (16 << 20)) / DataVolume.slotBytes }
         let slot = offset >> 17
         return slot < 32 ? slot : slot + DataVolume.slots.count
@@ -634,7 +639,7 @@ enum UserSpace {
         let i = PackagePayload.index(at: offset)
         let delta = adding ? 1 : -1
         unsafe views.pages[i] += delta
-        if DataVolume.slots.contains(i) && readProtected(backing) != backing {
+        if (DataVolume.slots.contains(i) || i >= DataVolume.fileCount) && readProtected(backing) != backing {
             unsafe views.writers[i] += delta
             unsafe views.modified[i] = true
         }
@@ -643,8 +648,18 @@ enum UserSpace {
 
     static func mapFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64, size: UInt64,
                         protection: UInt64, writable: Bool) -> Bool {
-        let capacity = DataVolume.slots.contains(index) ? DataVolume.slotBytes : DataVolume.temporaryBytes
-        guard index >= 0, index < DataVolume.fileCount, offset & mask == 0, length > 0,
+        let capacity: Int
+        if index >= 0 && index < DataVolume.fileCount {
+            capacity = DataVolume.slots.contains(index) ? DataVolume.slotBytes : DataVolume.temporaryBytes
+        } else {
+            #if XFCE
+            guard DataVolume.extents.contains(index) else { return false }
+            capacity = DataVolume.extentBytes
+            #else
+            return false
+            #endif
+        }
+        guard offset & mask == 0, length > 0,
               size <= capacity, offset <= size, length <= size - offset,
               protection <= 1 || (protection == 3 && writable),
               let limit = mappingLimit(address, length, replacing: false) else { return false }
