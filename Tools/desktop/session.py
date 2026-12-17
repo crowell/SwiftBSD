@@ -35,8 +35,11 @@ def visible(tree):
 
 def windows(c, directory, check, label):
     end = min(c.session.deadline, time.monotonic() + (150 if label == "session" else 85))
+    initial = True
     while time.monotonic() < end:
-        time.sleep(0.7)
+        if not initial or label != "session":
+            time.sleep(0.7)
+        initial = False
         start = len(c.log)
         try:
             tree = c.run("xwininfo -root -tree", quiet=True)
@@ -72,6 +75,26 @@ def launch(c, directory):
     # must start the window manager, panel, settings, desktop and Thunar.
     started = time.monotonic()
     c.send("xfce4-session &")
+    # Repeatedly running xwininfo during startup walks every window and
+    # competes with Xorg on the same virtual CPU. Sample QEMU scan-out
+    # until the wallpaper and panel are present, then verify the clients.
+    # Window creation precedes painting, especially under software emulation.
+    # Check both the panel and desktop to rule out a black scan-out with a cursor.
+    until = min(c.session.deadline, time.monotonic() + 175)
+    while time.monotonic() < until:
+        frame = c.session.capture()
+        def pixel(x, y):
+            start = (1024 * y + x) * 3
+            return frame[start:start + 3]
+        if (len(set(frame[:24 * 3072])) > 24 and max(pixel(700, 12)) < 120 and
+                all(pixel(x, y)[2] > pixel(x, y)[0] + 35
+                    for x in (150, 850) for y in (200, 600))):
+            break
+        # Drain UART while waiting, without forking any guest processes.
+        c.until(None, timeout=0.35)
+    else:
+        c.session.shot.replace(directory / "unpainted.ppm")
+        raise RuntimeError("the mapped Xfce windows did not paint the framebuffer")
     windows(c, directory, visible, "session")
     c.run("xprop -root _NET_SUPPORTING_WM_CHECK", b"_NET_SUPPORTING_WM_CHECK(WINDOW): window id")
     # Confirm identities and parentage, independent of window names.
@@ -82,21 +105,6 @@ def launch(c, directory):
     required = {b"xfwm4", b"xfsettingsd", b"xfce4-panel", b"xfdesktop", b"Thunar"}
     if len(managers) != 1 or required - clients:
         raise RuntimeError(f"missing Xfce session processes: {required - clients!r}")
-    # Window creation precedes painting, especially under software emulation.
-    # Check both the panel and desktop to rule out a black scan-out with a cursor.
-    for _ in range(75):
-        frame = c.session.capture()
-        def pixel(x, y):
-            start = (1024 * y + x) * 3
-            return frame[start:start + 3]
-        if (len(set(frame[:24 * 3072])) > 24 and max(pixel(700, 12)) < 120 and
-                all(pixel(x, y)[2] > pixel(x, y)[0] + 35
-                    for x in (150, 850) for y in (200, 600))):
-            break
-        time.sleep(0.4)
-    else:
-        c.session.shot.replace(directory / "unpainted.ppm")
-        raise RuntimeError("the mapped Xfce windows did not paint the framebuffer")
     now = time.monotonic()
     print(f"Xfce visible after {now - c.started:.2f} s from QEMU launch, "
           f"{now - started:.2f} s from xfce4-session", flush=True)

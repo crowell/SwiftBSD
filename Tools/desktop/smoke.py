@@ -103,8 +103,11 @@ class Console:
             raise RuntimeError("short UART write")
 
     def until(self, text, start=0, timeout=None):
+        """Wait for a marker or drain the serial port for a bounded interval."""
+        if text is None and timeout is None:
+            raise ValueError("a serial drain needs a timeout")
         end = time.monotonic() + timeout if timeout else None
-        while text not in self.log[start:]:
+        while text is None or text not in self.log[start:]:
             if end is not None and time.monotonic() >= end:
                 return False
             if time.monotonic() > self.session.deadline:
