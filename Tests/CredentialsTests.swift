@@ -87,6 +87,22 @@ struct CredentialTests {
     static func main() {
         savedIDs(group: false)
         savedIDs(group: true)
+
+        // Debug permission is checked against all target credentials,
+        // including supplementary groups and privilege changes since exec.
+        let caller = Credentials(1001)
+        var target = Credentials(0)
+        precondition(!caller.canDebug(target))
+        precondition(target.call(.init(x0: 1001, x1: 0, x2: 0, x8: 181)) == .value(0))
+        var extra = target
+        precondition(target.call(.init(x0: 0, x1: 0, x2: 0, x8: 596)) == .value(0))
+        precondition(target.call(.init(x0: 1001, x1: 0, x2: 0, x8: 23)) == .value(0))
+        precondition(!caller.canDebug(target) && Credentials(0).canDebug(target))
+        target.onExec()
+        precondition(caller.canDebug(target))
+        precondition(extra.call(.init(x0: 1001, x1: 0, x2: 0, x8: 23)) == .value(0))
+        extra.onExec()
+        precondition(!caller.canDebug(extra))
         var identity = Credentials(0)
         func call(_ n: UInt64, _ a: UInt64 = 0, _ b: UInt64 = 0, _ c: UInt64 = 0) -> ResultCode? {
             identity.call(.init(x0: a, x1: b, x2: c, x8: n))

@@ -968,6 +968,7 @@ struct Filesystem {
     private struct File {
         var node: Node
         var flags: UInt32
+        var processDaemon = false
         var offset = 0
         var references = 1
         var chargeUID: UInt32 = 0
@@ -984,8 +985,7 @@ struct Filesystem {
     }
 
     private struct ProcessDescription {
-        let slot: Int
-        let daemon: Bool
+        var opens = 1
         let start = FileTime.now ?? FileTime()
         var uid: UInt64, gid: UInt64
         var exited = false
@@ -1165,8 +1165,8 @@ struct Filesystem {
         typealias Slots<Element> = InlineArray<128, Element>
         #endif
         var files = Slots<File?>(repeating: nil)
-        // One pdfork description per process, independent of descriptor
-        // aliases. Defer last-close events until the task table is intact.
+        // A process can have independent opened descriptions, each with
+        // multiple aliases. Defer close events until the task table is intact.
         var processes = InlineArray<64, ProcessDescription?>(repeating: nil)
         var closedProcesses: UInt64 = 0
         var killProcesses: UInt64 = 0
@@ -1341,9 +1341,14 @@ struct Filesystem {
                 case .pty(let i, let master): Pseudoterminal.withPair(i) { $0.close(master: master) }
                 case .mq(let i): PosixMQ.access { $0.close(i) }
                 case .process(let i):
-                    table.closedProcesses |= 1 << i
-                    if table.processes[i]?.daemon == false { table.killProcesses |= 1 << i }
-                    table.processes[i] = nil
+                    // Each independent open has its own kill-on-close
+                    // policy. Only the last one releases the PID pin.
+                    if !file.processDaemon { table.killProcesses |= 1 << i }
+                    table.processes[i]?.opens -= 1
+                    if table.processes[i]?.opens == 0 {
+                        table.closedProcesses |= 1 << i
+                        table.processes[i] = nil
+                    }
                 case .kqueue(let i): Kqueue.release(i)
                 case .ksem(let i): table.semaphores.close(i)
                 case .timer(let i): table.timers[i] = nil
@@ -1500,9 +1505,17 @@ struct Filesystem {
 
     // A newly copied process initially owns no references. Claim exactly
     // the descriptors inherited by the child, skipping FD_CLOFORK aliases.
-    mutating func onFork() {
+    mutating func onFork(empty: Bool = false) {
         notifyingPID = 0
         if case .scratch(let i) = cwd { Table.withVolume { $0[i].opens += 1 } }
+        if empty {
+            // No child references have been acquired. Dropping these
+            // copies must not close any descriptor owned by the parent.
+            for fd in 0..<descriptors.count { descriptors[fd] = nil }
+            queueFDs = 0
+            mask = 0o022
+            return
+        }
         for fd in 0..<descriptors.count {
             guard let handle = descriptors[fd] else { continue }
             if queueFDs > 0, case .kqueue = node(fd) {
@@ -1516,6 +1529,11 @@ struct Filesystem {
     mutating func onExit() {
         setWorkingDirectory(.root)
         for fd in 0..<descriptors.count { close(fd) }
+    }
+
+    mutating func clearDescriptors() {
+        for fd in 0..<descriptors.count { close(fd) }
+        mask = 0o022
     }
 
     mutating func onExec() {
@@ -2820,19 +2838,22 @@ struct Filesystem {
         return .value(8)
     }
 
-    // The child has already inherited its table and cannot inherit this
-    // descriptor. Publish only after the parent-side copyout succeeds.
+    // At fork, publish only after the parent-side copyout succeeds.
+    // pdopenpid returns the new descriptor as a syscall result instead.
     mutating func installProcess(_ index: Int, uid: UInt64, gid: UInt64, flags: UInt64,
-                                 address: UInt64) -> ResultCode {
+                                 address: UInt64? = nil) -> ResultCode {
         guard index >= 0 && index < 64 else { return .error(35) }
         for fd in 0..<descriptorLimit where descriptors[fd] == nil {
             guard let slot = Table.available() else { return .error(23) }
-            guard UserSpace.write(address, 4, { $0.put(0, UInt64(fd), width: 4) }) else { return .error(14) }
+            if let address, !UserSpace.write(address, 4, { $0.put(0, UInt64(fd), width: 4) }) { return .error(14) }
             Table.access {
-                $0.processes[index] = ProcessDescription(slot: slot, daemon: flags & 1 != 0, uid: uid, gid: gid)
+                if $0.processes[index] != nil { $0.processes[index]?.opens += 1 }
+                else { $0.processes[index] = ProcessDescription(uid: uid, gid: gid) }
+                $0.closedProcesses &= ~(1 << index)
             }
             install(.process(index), flags: (flags & 2 != 0 ? Self.closeOnExec : 0) | 2, at: fd, slot: slot)
-            return .value(UInt64(index + 1))
+            Table.access { $0.files[slot]?.processDaemon = flags & 1 != 0 }
+            return .value(UInt64(address == nil ? fd : index + 1))
         }
         return .error(24)
     }
@@ -2853,24 +2874,57 @@ struct Filesystem {
 
     // pdwait takes its own reference across sleeps, so another thread can
     // close or replace the original fd without changing the wait target.
-    static func retainProcess(_ index: Int) {
-        if let slot = Table.access({ $0.processes[index]?.slot }) { Table.retain(slot) }
+    struct ProcessHold {
+        let index: Int
+        fileprivate let slot: Int
     }
 
-    static func releaseProcess(_ index: Int) {
-        if let slot = Table.access({ $0.processes[index]?.slot }) { Table.release(slot) }
+    func retainProcess(_ descriptor: UInt64, index: Int) -> ProcessHold? {
+        let fd = Int(Int32(truncatingIfNeeded: descriptor))
+        guard case .process(let i) = node(fd), i == index, let entry = descriptors[fd] else { return nil }
+        Table.retain(entry.slot)
+        return ProcessHold(index: i, slot: entry.slot)
     }
 
-    static func takeProcessClose() -> (index: Int, kill: Bool)? {
+    static func releaseProcess(_ hold: ProcessHold) { Table.release(hold.slot) }
+
+    static func takeProcessClose() -> (index: Int, kill: Bool, last: Bool)? {
         Table.access { table in
-            guard table.closedProcesses != 0 else { return nil }
-            let i = table.closedProcesses.trailingZeroBitCount
+            let events = table.closedProcesses | table.killProcesses
+            guard events != 0 else { return nil }
+            let i = events.trailingZeroBitCount
             let bit: UInt64 = 1 << i
             let kill = table.killProcesses & bit != 0
+            let last = table.closedProcesses & bit != 0
             table.closedProcesses &= ~bit
             table.killProcesses &= ~bit
-            return (i, kill)
+            return (i, kill, last)
         }
+    }
+
+    // pddupfd and SCM_RIGHTS both transfer an existing description without
+    // re-opening a pathname. Neither can acquire a privileged device.
+    func transferable(_ fd: Int) -> ResultCode {
+        guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
+              let file = Table.file(descriptor.slot) else { return .error(9) }
+        switch file.node {
+        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process, .mq: break
+        case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
+        default: return .error(45)
+        }
+        return .value(UInt64(descriptor.slot))
+    }
+
+    mutating func importDescriptor(_ result: ResultCode) -> ResultCode {
+        guard case .value(let source) = result else { return result }
+        guard let slot = Int(exactly: source),
+              Table.access({ slot < $0.files.count && $0.files[slot] != nil }) else { return .error(9) }
+        for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+            Table.retain(slot)
+            descriptors[fd] = Descriptor(slot: slot, closeOnExec: true)
+            return .value(UInt64(fd))
+        }
+        return .error(24)
     }
 
     private mutating func newQueue(_ flags: UInt64, uid: UInt64) -> ResultCode {
@@ -3974,20 +4028,6 @@ extension Filesystem {
         install(.local(Int(index), uid: owner, gid: group),
                 flags: Self.socketFlags(flags), at: target, slot: slot)
         return .value(UInt64(target))
-    }
-
-    // A queued right references the same open file description, never
-    // a pathname or a descriptor number in the sender. No socket, directory
-    // or privileged device is transferable. New node types default to deny.
-    private func transferable(_ fd: Int) -> ResultCode {
-        guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
-              let file = Table.file(descriptor.slot) else { return .error(9) }
-        switch file.node {
-        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process, .mq: break
-        case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
-        default: return .error(45)
-        }
-        return .value(UInt64(descriptor.slot))
     }
 
     private mutating func localIO(_ index: Int, _ r: UserFrame, uid: UInt64, pid: UInt64,

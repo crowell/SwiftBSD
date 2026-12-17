@@ -72,6 +72,9 @@ struct SignalState {
     }
     private var actions = InlineArray<128, Action>(repeating: Action())
     var block = Mask()
+    // Per-thread pointer to the user counter used by rtld and libthr.
+    // Inherited by fork. A new pthread registers its own word.
+    var fastBlock: UInt64?
     var pending = PendingSignals()
     var timers = PosixTimers()
     // Unlike a pthread_kill notification, a process signal blocked by
@@ -173,7 +176,21 @@ struct SignalState {
     mutating func deliver(_ r: inout UserFrame) -> UInt16? {
         while ready {
             let lo = all.lo & ~block.lo
-            let signal = UInt64(lo != 0 ? lo.trailingZeroBitCount + 1 :
+            // Check the word only with a deliverable signal and with this
+            // thread's address space active. SIGKILL and SIGSTOP bypass it.
+            if let address = fastBlock, lo & Mask.unmaskable == 0 {
+                guard let value = blockWord(address) else { fastBlock = nil; return 11 }
+                if value & ~0xf != 0 {
+                    guard UserSpace.write(address, 4, { $0.put(0, UInt64(value | 1), width: 4) }) else {
+                        fastBlock = nil
+                        return 11
+                    }
+                    return nil
+                }
+            }
+            let forced = lo & Mask.unmaskable
+            let next = forced == 0 ? lo : forced
+            let signal = UInt64(next != 0 ? next.trailingZeroBitCount + 1 :
                                (all.hi & ~block.hi).trailingZeroBitCount + 65)
             let notice = take(signal)
             if ignored(signal) { continue }
@@ -218,7 +235,43 @@ struct SignalState {
         return nil
     }
 
+    private func blockWord(_ address: UInt64) -> UInt32? {
+        UserSpace.read(address, 4) { bytes in
+            var word: UInt32 = 0
+            for i in 0..<4 { word |= UInt32(bytes[i]) << (8 * i) }
+            return word
+        }
+    }
+
+    // No user-mode store can interleave with the read/compare/write on
+    // this single CPU. Never retain a borrowed user buffer across a yield.
+    private mutating func fastBlockCall(_ r: UserFrame) -> ResultCode {
+        let cmd = r.x0 & 0xffff_ffff
+        switch cmd {
+        case 1: // SETPTR registers the address without faulting it in
+            guard fastBlock == nil else { return .error(16) }
+            guard r.x1 & 3 == 0 else { return .error(22) }
+            fastBlock = r.x1
+        case 2, 3: // UNBLOCK, UNSETPTR
+            guard let address = fastBlock else { return .error(22) }
+            guard let word = blockWord(address) else { fastBlock = nil; return .error(14) }
+            if cmd == 3 {
+                guard word <= 1 else { return .error(16) }
+                fastBlock = nil
+            } else {
+                guard word == 1 else { return .error(16) }
+                guard UserSpace.write(address, 4, { $0.update(repeating: 0) }) else {
+                    fastBlock = nil
+                    return .error(14)
+                }
+            }
+        default: return .error(22)
+        }
+        return .value(0)
+    }
+
     mutating func onExec() {
+        fastBlock = nil
         if timers.allocated {
             for id in 3..<32 { _ = updateTimer(UInt32(id), extra: nil) }
             timers = PosixTimers()
@@ -229,6 +282,7 @@ struct SignalState {
 
     mutating func call(_ r: UserFrame) -> ResultCode? {
         switch r.x8 {
+        case 573: return fastBlockCall(r)
         case 53: return alternate.configure(r) // sigaltstack
         case 343: // sigpending
             return UserSpace.write(r.x0, 16) {

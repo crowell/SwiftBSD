@@ -225,7 +225,7 @@ enum InitialStack {
         entry(25, 3)                    // AT_HWCAP (FP, ASIMD)
         entry(26, 0)                    // AT_HWCAP2
         #endif
-        entry(27, 0)                    // AT_BSDFLAGS
+        entry(27, 1)                    // AT_BSDFLAGS, ELF_BSDF_SIGFASTBLK
         entry(28, UInt64(argc))         // AT_ARGC
         entry(29, base + UInt64(argv))  // AT_ARGV
         entry(30, UInt64(envc))         // AT_ENVC

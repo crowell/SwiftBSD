@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 288 | 4 | 122 |
-| native | arm64 | 414 | 285 | 4 | 125 |
+| native | amd64 | 414 | 293 | 4 | 117 |
+| native | arm64 | 414 | 290 | 4 | 120 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -166,7 +166,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 247 | `clock_getcpuclockid2` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 248 | `ntp_gettime` | absent | absent | — |
 | 250 | `minherit` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 251 | `rfork` | absent | absent | — |
+| 251 | `rfork` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 253 | `issetugid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 254 | `lchown` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 255 | `aio_read` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -402,7 +402,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 570 | `__sysctlbyname` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 571 | `shm_open2` | absent | absent | — |
 | 572 | `shm_rename` | absent | absent | — |
-| 573 | `sigfastblock` | absent | absent | — |
+| 573 | `sigfastblock` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 574 | `__realpathat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 575 | `close_range` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 576 | `rpctls_syscall` | absent | absent | — |
@@ -428,11 +428,11 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 596 | `setgroups` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 597 | `jail_attach_jd` | absent | absent | — |
 | 598 | `jail_remove_jd` | absent | absent | — |
-| 600 | `pdrfork` | absent | absent | — |
+| 600 | `pdrfork` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 601 | `pdwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 602 | `renameat2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 603 | `pdopenpid` | absent | absent | — |
-| 604 | `pddupfd` | absent | absent | — |
+| 603 | `pdopenpid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 604 | `pddupfd` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 605 | `pdptrace` | absent | absent | — |
 
 ## Compatibility calls

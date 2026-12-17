@@ -88,7 +88,7 @@ struct InitialStackTests {
             precondition(guardBase & 7 == 0 && aux[17] == 64)
             precondition(guardBase >= aux[20]! + 8 && guardBase + 64 <= word(argv))
             for i in UInt64(0)..<8 { precondition(word(guardBase + i * 8) == firstWord + i) }
-            precondition(aux[18] == 1502000 && aux[19] == 1 && aux[27] == 0)
+            precondition(aux[18] == 1502000 && aux[19] == 1 && aux[27] == 1)
             precondition(word(aux[20]!) == 4096 && aux[21] == 8)
             precondition(aux[28] == word(sp) && aux[29] == argv && aux[30] == UInt64(env.count) && aux[31] == envp)
             let ps = aux[32]!

@@ -22,9 +22,10 @@ struct Scheduler {
         var retry = false
         var timeout: UInt64?
         var mask: SignalState.Mask
+        var fastBlock: UInt64?
         var alternate = SignalState.AlternateStack()
         var saved: SignalState.Mask?
-        var processWait: Int?
+        var processWait: Filesystem.ProcessHold?
         var timerRead: Int?
         var pending = PendingSignals()
         var eventWait = Kqueue.Wait()
@@ -53,7 +54,7 @@ struct Scheduler {
         var threadName: ProcessInfo.Command?
         var tid: UInt64 { threadID ?? (100000 + process.pid) }
         var cursor = 0
-        var processWait: Int?
+        var processWait: Filesystem.ProcessHold?
         var timerRead: Int?
         var peers = 0
         var eventWait = Kqueue.Wait()
@@ -68,7 +69,7 @@ struct Scheduler {
             get {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
-                       alternate: process.signals.alternate, saved: process.signals.saved,
+                       fastBlock: process.signals.fastBlock, alternate: process.signals.alternate, saved: process.signals.saved,
                        processWait: processWait, timerRead: timerRead,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
                        name: threadName, priority: process.resources.normalPriority,
@@ -85,6 +86,7 @@ struct Scheduler {
                 retry = newValue.retry
                 timeout = newValue.timeout
                 process.signals.block = newValue.mask
+                process.signals.fastBlock = newValue.fastBlock
                 process.signals.alternate = newValue.alternate
                 process.signals.saved = newValue.saved
                 processWait = newValue.processWait
@@ -223,8 +225,37 @@ struct Scheduler {
     }
 
     private mutating func fork(_ parent: inout Task) -> ResultCode {
-        let descriptor = parent.frame.x8 == 518
+        let syscall = parent.frame.x8
+        let descriptor = syscall == 518 || syscall == 600
         let flags = parent.frame.x1 & 0xffff_ffff
+        var empty = false, detached = false
+        if syscall == 251 || syscall == 600 {
+            let rf = (descriptor ? parent.frame.x2 : parent.frame.x0) & 0xffff_ffff
+            let copy: UInt64 = 4, proc: UInt64 = 16, nowait: UInt64 = 64, clear: UInt64 = 4096
+            let procdesc: UInt64 = 1 << 28, spawn: UInt64 = 1 << 31
+            if rf & spawn != 0 { return .error(rf == spawn ? 45 : 22) }
+            // sys/unistd.h: reject unknown flags, RFSTOPPED and RFHIGHPID.
+            guard rf & ~0x1ff9_7074 == 0, (rf & procdesc != 0) == descriptor,
+                  !descriptor || rf & proc != 0, rf & (copy | clear) != (copy | clear),
+                  rf & 0x0ff0_0000 == 0 || rf & 0x80000 != 0,
+                  (rf >> 20) & 255 <= 128 else { return .error(22) }
+            // No shared VM, shared signals, or alternate parent signals.
+            guard rf & ~(copy | proc | nowait | clear | procdesc) == 0 else { return .error(45) }
+            empty = rf & clear != 0
+            detached = rf & nowait != 0
+            if rf & proc == 0 {
+                // The calling process already owns a private descriptor
+                // table and address space. RFCFDG also resets the umask.
+                if empty {
+                    parent.process.fs.clearDescriptors()
+                    terminalEvents(&parent)
+                    wakeIO()
+                }
+                return .value(0)
+            }
+            // RFPROC alone requires sharing both the cwd and descriptor table.
+            if rf & (copy | clear) == 0 { return .error(45) }
+        }
         if descriptor {
             guard flags & ~15 == 0 else { return .error(22) }
             guard flags & 8 == 0 else { return .error(45) } // no PD_PTRACE_CAP support
@@ -257,15 +288,15 @@ struct Scheduler {
             child.domainPolicy = parent.domainPolicy
             child.enforceOnExec = parent.enforceOnExec
             child.process.memory.peak = child.process.memory.resident
-            child.process.ppid = pid
+            child.process.ppid = detached ? UInt64(root + 1) : pid
             child.process.pid = UInt64(i + 1)
             if let updated {
                 parent.process.fs = updated
                 child.hasDescriptor = true
-                child.waitByPID = flags & 4 == 0 // PD_NOWAITPID
+                child.waitByPID = !detached && flags & 4 == 0 // PD_NOWAITPID
             }
             child.process.wireFuture = false
-            child.process.fs.onFork()
+            child.process.fs.onFork(empty: empty)
             child.process.signals.onFork()
             ResultCode.value(0).apply(to: &child.frame)
             #if arch(x86_64)
@@ -743,7 +774,7 @@ struct Scheduler {
                 task.exitValue = UInt32(truncatingIfNeeded: r.x0)
                 finish(&task, UInt16(r.x0 & 255) << 8)
                 return
-            case 2, 66, 518:
+            case 2, 66, 251, 518, 600:
                 result = fork(&task)
             #if arch(x86_64)
             case 229: // freebsd7_shmctl
@@ -782,6 +813,8 @@ struct Scheduler {
             case 584: result = task.barrier.call(r)
             case 519, 520:
                 result = descriptorOperation(r, &task)
+            case 603, 604:
+                result = openOrDuplicate(r, &task)
             case 601:
                 guard let reply = descriptorWait(r, &task) else {
                     task.state = .waiting
@@ -1270,6 +1303,49 @@ struct Scheduler {
 }
 
 extension Scheduler {
+    private mutating func openOrDuplicate(_ r: UserFrame, _ task: inout Task) -> ResultCode {
+        let pid: UInt64
+        let opening = r.x8 == 603
+        let flags = r.x1 & 0xffff_ffff
+        if opening {
+            guard flags & ~11 == 0 else { return .error(22) }
+            guard flags & 8 == 0 else { return .error(45) }
+            pid = r.x0 & 0xffff_ffff
+        } else {
+            guard r.x2 & 0xffff_ffff == 0 else { return .error(22) }
+            let result = task.process.fs.processID(r.x0, forWait: true)
+            guard case .value(let target) = result else { return result }
+            pid = target
+        }
+        guard pid > 0, pid <= slots.count else { return .error(3) }
+        let i = Int(pid) - 1
+        let remote = Int(Int32(truncatingIfNeeded: r.x1))
+        let ids: Credentials
+        if pid == task.process.pid {
+            if !opening {
+                let source = task.process.fs.transferable(remote)
+                return task.process.fs.importDescriptor(source)
+            }
+            ids = task.process.credentials
+        } else {
+            guard let target = slots.span[i] else { return .error(3) }
+            if !opening, case .zombie = target.state { return .error(3) }
+            // Recheck the current target credentials on every pddupfd.
+            guard task.process.credentials.canDebug(target.process.credentials) else { return .error(1) }
+            if case .zombie = target.state { return .error(16) }
+            if !opening {
+                return task.process.fs.importDescriptor(target.process.fs.transferable(remote))
+            }
+            ids = target.process.credentials
+        }
+        let result = task.process.fs.installProcess(i, uid: ids.realUID, gid: ids.realGID, flags: flags)
+        if case .value = result {
+            if pid == task.process.pid { task.hasDescriptor = true }
+            else { slots[i]?.hasDescriptor = true }
+        }
+        return result
+    }
+
     // The owning thread may have moved between the process slot and the
     // suspended peer pool since the notification was queued.
     private mutating func updatePeerTimer(_ pid: UInt64, _ id: UInt32, extra: UInt64?) -> Bool {
@@ -1893,7 +1969,7 @@ extension Scheduler {
         guard let request = WaitRequest(frame, group: task.process.group) else { return .error(22) }
         let index: Int
         if let held = task.processWait {
-            index = held
+            index = held.index
         } else {
             let result = task.process.fs.processID(r.x0, forWait: true)
             guard case .value(let pid) = result else { return result }
@@ -1929,16 +2005,18 @@ extension Scheduler {
     private static func sleepForProcess(_ index: Int, _ options: UInt32, _ task: inout Task) -> ResultCode? {
         guard options & 1 == 0 else { return .error(35) }
         if task.processWait == nil {
-            Filesystem.retainProcess(index)
-            task.processWait = index
+            guard let held = task.process.fs.retainProcess(task.frame.x0, index: index) else {
+                return .error(9)
+            }
+            task.processWait = held
         }
         return nil
     }
 
     private mutating func wakeProcessWaiters(_ index: Int) {
-        for i in 0..<slots.count where slots[i]?.processWait == index { slots[i]?.state = .ready }
+        for i in 0..<slots.count where slots[i]?.processWait?.index == index { slots[i]?.state = .ready }
         if peerCount > 0 {
-            for i in 0..<threads.count where threads[i]?.processWait == index { threads[i]?.state = .ready }
+            for i in 0..<threads.count where threads[i]?.processWait?.index == index { threads[i]?.state = .ready }
         }
     }
 
@@ -1946,6 +2024,11 @@ extension Scheduler {
         while let event = Filesystem.takeProcessClose() {
             let i = event.index
             guard slots[i]?.hasDescriptor == true else { continue }
+            if !event.last {
+                if event.kill, case .zombie = slots[i]?.state { continue }
+                if event.kill { _ = sendToSlot(9, i) }
+                continue
+            }
             slots[i]?.hasDescriptor = false
             if case .zombie = slots[i]?.state {
                 if slots[i]?.waitByPID == false { slots[i] = nil }
