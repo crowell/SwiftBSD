@@ -41,6 +41,7 @@ struct Scheduler {
 
     private struct Task {
         var process: Process
+        var attachments = SysVSharedMemory.Attachments(repeating: nil)
         var frame: UserFrame
         var state = State.ready
         var retry = false
@@ -219,6 +220,8 @@ struct Scheduler {
         for i in (root + 1)..<slots.count where slots[i] == nil && i + 1 != pid {
             guard UserSpace.clone(into: i) else { return .error(12) }
             var child = Task(process: parent.process, frame: parent.frame)
+            child.attachments = parent.attachments
+            sharedMemory.inherit(parent.attachments)
             child.extended = parent.extended
             child.setID = parent.setID
             child.domainPolicy = parent.domainPolicy
@@ -348,6 +351,7 @@ struct Scheduler {
     }
 
     private var messages = SysVMessages()
+    private var sharedMemory = SysVSharedMemory()
 
     // Every queue shares the same bounded pool of headers and segments.
     // Retrying in the waiter's address space also handles late IPC_RMID.
@@ -518,6 +522,7 @@ struct Scheduler {
         let pid = task.process.pid
         Filesystem.systemV { $0.exit(pid) }
         UserSpace.destroy(Int(pid) - 1)
+        sharedMemory.discard(&task.attachments)
         task.state = .zombie(status)
         if task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
         for i in 0..<slots.count {
@@ -607,6 +612,12 @@ struct Scheduler {
                 return
             case 2, 66:
                 result = fork(task)
+            #if arch(x86_64)
+            case 229: // freebsd7_shmctl
+                fallthrough
+            #endif
+            case 228, 230, 231, 512:
+                result = sharedMemory.call(r, process: &task.process, views: &task.attachments)
             #if arch(x86_64)
             case 170, 224: // COMPAT_FREEBSD7
                 fallthrough
@@ -769,6 +780,7 @@ struct Scheduler {
             case 59, 492: // execve, fexecve
                 if let failure = task.process.exec(&task.frame) { task.complete(failure, r) }
                 else {
+                    sharedMemory.discard(&task.attachments)
                     #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
                     let parent = task.process.ppid
                     let login = parent > 0 && parent <= slots.count &&
@@ -1026,6 +1038,7 @@ struct Scheduler {
                     slots[i]?.process.fs.onExit()
                     UserSpace.destroy(i)
                 }
+                sharedMemory.shutdown()
                 let signal = status & 0x7f
                 return signal == 0 ? UInt64(status >> 8) : 128 + UInt64(signal)
             }

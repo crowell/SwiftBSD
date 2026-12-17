@@ -140,7 +140,7 @@ struct Process {
             unsafe info.rename(buffer.span)
         }
     }
-    private var anon = AnonymousMemory()
+    var anon = AnonymousMemory()
     private var guardAllocated = false
 
     private func output(_ address: UInt64, _ count: UInt64) -> ResultCode {

@@ -327,11 +327,63 @@ enum UserSpace {
         else { RAM.set(slot, prot == 0 ? UserPage.inaccessible : entry(pa, prot)) }
     }
 
+    // This software bit lives in the supervisor alias only. Valid entries
+    // are shared RAM, invalid entries are unmapped framebuffer aliases.
+    private static let external = UserPage.guardEntry << 1
+
+    // A System V segment owns each frame exactly once, even with many
+    // mappings in one or more processes. The scheduler manages its lifetime.
+    struct SharedPages {
+        private var indices = InlineArray<2048, UInt32>(repeating: 0)
+        private var count = 0
+
+        mutating func allocate(_ length: UInt64) -> Bool {
+            precondition(count == 0 && length > 0 && length & mask == 0)
+            guard length / page <= indices.count, length / page <= free else { return false }
+            count = Int(length / page)
+            for i in 0..<count {
+                let pa = acquire()
+                RAM.zero(pa, page)
+                indices[i] = UInt32(frameIndex(pa))
+            }
+            return true
+        }
+
+        mutating func destroy() {
+            for i in 0..<count { unsafe frames.release(Int(indices[i])) }
+            count = 0
+        }
+
+        func attach(_ address: UInt64, readOnly: Bool) -> Bool {
+            guard mappingLimit(address, UInt64(count) * page, replacing: false) != nil else { return false }
+            for i in 0..<count {
+                let pa = pool + UInt64(indices[i]) * page
+                let leaf = slot(address + UInt64(i) * page)
+                bind(leaf, pa, readOnly ? 1 : 3)
+                let alias = RAM.get(leaf + tableBytes) | external
+                RAM.set(leaf + tableBytes, readOnly ? readProtected(alias) : alias)
+            }
+            flush_tlb()
+            return true
+        }
+    }
+
+    static func detachShared(_ address: UInt64, length: UInt64) {
+        // Only reached for a live, complete attachment. Ordinary munmap
+        // cannot punch holes in it or replace it with private mappings.
+        for i in 0..<(length / page) {
+            let leaf = slot(address + i * page)
+            precondition(RAM.get(leaf + tableBytes) & (external | 1) == (external | 1))
+            release(leaf)
+        }
+        flush_tlb()
+    }
+
     #if GRAPHICS && FRAMEBUFFER
     // The supervisor alias of a shared display page stays INVALID. Its
     // software bits hold the mapping type and write ceiling. No copyin,
     // copyout, COW split or frame allocator operation touches these pages.
-    private static let video = UserPage.guardEntry << 1
+    private static let video = external
     private static let videoWrite = UserPage.inaccessible
 
     static func installFramebuffer(_ address: UInt64, _ mapping: Framebuffer.Mapping) -> Bool {
@@ -353,7 +405,7 @@ enum UserSpace {
     // and explicitly shared device pages have their own permanent backing.
     private static func charged(_ backing: UInt64) -> Bool {
         let pa = backing & addressMask
-        return pa == zeroPage || (pa >= pool && pa < poolEnd)
+        return pa == zeroPage || (pa >= pool && pa < poolEnd && backing & external == 0)
     }
 
     private static func release(_ slot: UInt64) {
@@ -716,7 +768,7 @@ enum UserSpace {
         repeat {
             guard RAM.get(slot(va)) != 0 else { return .error(12) }
             #if GRAPHICS && FRAMEBUFFER
-            if RAM.get(slot(va) + tableBytes) & video != 0 { return .error(45) }
+            if RAM.get(slot(va) + tableBytes) & (video | 1) == video { return .error(45) }
             #endif
             va += page
         } while va < limit
@@ -773,18 +825,25 @@ enum UserSpace {
         if address < AnonymousMemory.highStart && limit > trampoline { return false }
         #endif
         var va = address
-        if let prot {
+        if prot == nil {
+            while va < limit {
+                if RAM.get(slot(va) + tableBytes) & (external | 1) == (external | 1) { return false }
+                va += page
+            }
+        } else if let prot {
             var copies = 0
             while va < limit {
                 let bits = RAM.get(slot(va))
                 guard bits != 0 else { return false }
                 let backing = RAM.get(slot(va) + tableBytes)
+                if prot == 3 && backing & (external | 1) == (external | 1) &&
+                   readProtected(backing) == backing { return false }
                 if prot == 3 && backing & addressMask >= Platform.imageStart {
                     copies += 1
                     guard copies <= free else { return false }
                 }
                 #if GRAPHICS && FRAMEBUFFER
-                if backing & video != 0 && (prot == 5 || (prot == 3 && backing & videoWrite == 0)) {
+                if backing & (video | 1) == video && (prot == 5 || (prot == 3 && backing & videoWrite == 0)) {
                     return false
                 }
                 #endif
@@ -821,13 +880,11 @@ enum UserSpace {
                 if RAM.get(slot(va)) != UserPage.guardEntry {
                     let backing = RAM.get(slot(va) + tableBytes)
                     let pa = backing & addressMask
-                    #if GRAPHICS && FRAMEBUFFER
-                    if backing & video != 0 {
+                    if backing & external != 0 {
                         RAM.set(slot(va), prot == 0 ? UserPage.inaccessible : entry(pa, prot))
                         va += page
                         continue
                     }
-                    #endif
                     if prot == 3 {
                         // A read-only mapping may have been shared at fork.
                         // Restore both writable views immediately if exclusive.
@@ -866,7 +923,7 @@ enum UserSpace {
         var current = va
         while current < va + count {
             #if GRAPHICS && FRAMEBUFFER
-            if RAM.get(slot(current) + tableBytes) & video != 0 { return false }
+            if RAM.get(slot(current) + tableBytes) & (video | 1) == video { return false }
             #endif
             let pte = RAM.get(slot(current))
             if !permits(pte, writing: writing && pte & copyOnWrite == 0) { return false }
@@ -886,7 +943,7 @@ enum UserSpace {
         #endif
         var address = va
         while address < va + count {
-            guard RAM.get(slot(address) + tableBytes) & UserPage.executable == 0 else { return false }
+            guard RAM.get(slot(address) + tableBytes) & (UserPage.executable | external) == 0 else { return false }
             address += page
         }
         address = va
