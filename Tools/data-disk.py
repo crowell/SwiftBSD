@@ -27,6 +27,7 @@ class Format(NamedTuple):
 
 DATA = Format(16 << 20, 65536, b"1", 96)
 PACKAGES = Format(320 << 20, 1 << 20, b"2", 128)
+DESKTOP = Format(1536 << 20, 2 << 20, b"3", 320)
 DIRECTORIES = (b"bin", b"lib", b"libexec", b"share", b"man", b"include", b"pkgdb", b"cache",
                b"repo", b"local", b"sbin", b"etc")
 
@@ -47,15 +48,24 @@ def generation(disk, start, layout=DATA):
         length, parent, kind = record[:3]
         if not length:
             continue
+        if layout == DESKTOP:
+            parent |= record[4] << 8
+            n = record[3]
+            if n:
+                path = record[384:384 + n]
+                if (parent or n > 128 or (path != b"/usr/local" and not path.startswith(b"/usr/local/"))
+                        or b"\0" in path or any(c in (b"", b".", b"..") for c in path[1:].split(b"/"))):
+                    return 0
+                parent = path
         mode, uid, gid, size, crc = struct.unpack_from("<5Q", record, 8)
         name = record[64:64 + length]
         if (kind > 2 or mode > (0o1777 if kind == 1 else 0o777)
                 or max(uid, gid) >= 0xffffffff or size > layout.slot_bytes or (kind == 1 and size)
-                or (kind == 2 and (layout != PACKAGES or not 1 <= size <= 1023))
+                or (kind == 2 and (layout == DATA or not 1 <= size <= 1023))
                 or name in (b".", b"..") or b"/" in name or b"\0" in name
                 or (parent, name) in names):
             return 0
-        if layout == PACKAGES and any(struct.unpack_from("<Q", record, n)[0] >= 10**9
+        if layout != DATA and any(struct.unpack_from("<Q", record, n)[0] >= 10**9
                                       for n in (328, 344, 360, 376)):
             return 0
         names.add((parent, name))
@@ -69,7 +79,7 @@ def generation(disk, start, layout=DATA):
                 return 0
     for parent in parents.values():
         path = set()
-        while parent:
+        while parent and isinstance(parent, int):
             if parent not in dirs or parent in path:
                 return 0
             path.add(parent)
@@ -98,6 +108,10 @@ def prepare(path, layout=DATA):
     # A crash before publication cannot expose a partially formatted disk.
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".swiftbsd-") as disk:
         directory = bytearray(layout.slots * 512)
+        if layout == DESKTOP:
+            for i, name in enumerate((b"pkgdb", b"cache", b"repo")):
+                struct.pack_into("<BBB5xQ", directory, i * 512, len(name), 0, 1, 0o755)
+                directory[i * 512 + 64:i * 512 + 64 + len(name)] = name
         if layout == PACKAGES:
             for i, name in enumerate(DIRECTORIES):
                 # /usr/local resolves into this disk. Keep the bootstrap
@@ -128,7 +142,9 @@ def prepare(path, layout=DATA):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="verify snapshots without creating a file")
-    parser.add_argument("--packages", action="store_true", help="use a dedicated 320 MiB v2 package disk")
+    formats = parser.add_mutually_exclusive_group()
+    formats.add_argument("--desktop", action="store_true", help="use a dedicated v3 Xfce package disk")
+    formats.add_argument("--packages", action="store_true", help="use a dedicated 320 MiB v2 package disk")
     parser.add_argument("path", type=Path)
     args = parser.parse_args()
-    (verify if args.check else prepare)(args.path, PACKAGES if args.packages else DATA)
+    (verify if args.check else prepare)(args.path, DESKTOP if args.desktop else PACKAGES if args.packages else DATA)

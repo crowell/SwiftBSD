@@ -31,6 +31,10 @@ def parse(argv):
                       help="single-user desktop without networking or persistent storage (default)")
     mode.add_argument("--system", action="store_true",
                       help="boot rc, log in as root and enable IPv4 and persistent /data")
+    mode.add_argument("--packages", action="store_true",
+                      help="boot Xfce with pkg and a dedicated persistent disk")
+    parser.add_argument("--include", action="append", default=[], metavar="NAME",
+                        help="stage another FreeBSD package and dependencies with --packages")
     parser.add_argument("--data-disk", metavar="PATH",
                         help="interactive --system disk (default DATA_DISK or .local/data.raw)")
     parser.add_argument("--doctor", action="store_true",
@@ -51,6 +55,10 @@ def parse(argv):
     args = parser.parse_args(argv)
     apple = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
     args.arch = args.arch or ("arm64" if apple else "x86_64")
+    if args.include and not args.packages:
+        parser.error("--include requires --packages")
+    if args.packages:
+        args.system = True
     args.hvf = apple and args.arch == "arm64"
     if args.accel == "hvf" and not args.hvf:
         parser.error("HVF needs an arm64 guest and Apple silicon. Use --accel tcg.")
@@ -59,7 +67,8 @@ def parse(argv):
     if args.data_disk is not None and (not args.system or args.smoke):
         parser.error("--data-disk requires an interactive --system boot.")
     if args.system and not args.smoke:
-        path = args.data_disk if args.data_disk is not None else os.getenv("DATA_DISK", ".local/data.raw")
+        default = f".local/xfce-pkg-{args.arch}.raw" if args.packages else os.getenv("DATA_DISK", ".local/data.raw")
+        path = args.data_disk if args.data_disk is not None else default
         if not path or "," in path:
             raise Problem("Use a nonempty data disk path without commas.")
         # As with Make, relative paths start at the checkout. Use an absolute
@@ -148,17 +157,19 @@ def volume(args):
     abi = stage.repository.ABI[args.arch]
     machine, archive = stage.MACHINES[abi]
     directory = ROOT / ".build/xfce" / abi
-    image = directory / "xfce.img"
+    image = directory / ("xfce-pkg.img" if args.packages else "xfce.img")
     for path in (directory, archive.parent, archive, image):
         if path.resolve() != path:
             raise Problem(f"Refusing a symlink in the guest build path {path}")
     sources = [TOOLS / "pack-base.py", *(TOOLS / "desktop" / name for name in
                 ("stage.py", "repository.py", "panel.sh"))]
+    if args.packages:
+        sources.append(TOOLS / "packages.py")
     sources += [ROOT / "Config" / name for name in stage.BASE["SITE_FILES"]]
     if archive.is_file():
         sources.append(archive)
     header = stage.BASE["HEADER"]
-    if image.is_file() and image.stat().st_mtime_ns >= max(p.stat().st_mtime_ns for p in sources):
+    if not args.include and image.is_file() and image.stat().st_mtime_ns >= max(p.stat().st_mtime_ns for p in sources):
         with image.open("rb") as stream:
             data = stream.read(header.size)
         if len(data) == header.size:
@@ -188,6 +199,8 @@ def volume(args):
         raise Problem("Desktop catalogue missing. Add --fetch to download verified guest packages.")
     print("Desktop  Stage verified packages " + ("with downloads allowed" if args.fetch else "offline"))
     commands.append([sys.executable, "Tools/desktop/stage.py", args.arch, "--xfce", "--image"]
+                    + (["--packages"] if args.packages else [])
+                    + [f"--include={name}" for name in args.include]
                     + ([] if args.fetch else ["--offline"]))
     return commands
 
@@ -196,14 +209,16 @@ def boot(args, qemu, make):
     # Only kernel build targets are used. Image targets could invoke the
     # network-enabled staging recipe even when downloads were not requested.
     if args.arch == "arm64":
-        name = "xfce-system" if args.system else "xfce"
+        name = "xfce-packages" if args.packages else "xfce-system" if args.system else "xfce"
         suffix = "-hvf" if args.accel == "hvf" else ""
         build = [make, f".build/{name}{suffix}.elf"]
     else:
-        image = "XfceSystem.img" if args.system else "Xfce.img"
+        image = "XfcePackages.img" if args.packages else "XfceSystem.img" if args.system else "Xfce.img"
         build = [make, "-f", "Arch/x86_64/Makefile", ".build/x86_64/" + image]
     launch = [sys.executable, "-u", "Tools/desktop/smoke.py", args.arch,
               "--system" if args.system else "--xfce", "--accel", args.accel, "--qemu", qemu]
+    if args.packages:
+        launch.append("--packages")
     if args.apps:
         launch.append("--apps")
     if not args.smoke:

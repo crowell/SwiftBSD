@@ -54,6 +54,32 @@ private enum RAM {
 // allocator, page tables, another slot or kernel metadata. The disk format
 // stores only file contents and lengths, never physical addresses.
 struct PackagePayload {
+    #if XFCE
+    // The combined desktop keeps all 640 MiB of user frames. Place its
+    // file window beyond both the image and the supervisor alias.
+    #if arch(x86_64)
+    static let base: UInt64 = 0x9000_0000
+    #else
+    static let base: UInt64 = 0xc000_0000
+    #endif
+    static let size = 656 << 20
+    typealias Views<T> = InlineArray<448, T>
+    static func offset(_ index: Int) -> Int {
+        if DataVolume.slots.contains(index) { return DataVolume.offset(index) }
+        let slot = index < 32 ? index : index - DataVolume.slots.count
+        return slot << 17
+    }
+
+    static func index(at offset: Int) -> Int {
+        if offset >= 16 << 20 { return 32 + (offset - (16 << 20)) / DataVolume.slotBytes }
+        let slot = offset >> 17
+        return slot < 32 ? slot : slot + DataVolume.slots.count
+    }
+    #else
+    typealias Views<T> = InlineArray<160, T>
+    static func index(at offset: Int) -> Int {
+        offset < 2 << 20 ? offset >> 16 : 32 + (offset - (2 << 20)) / DataVolume.slotBytes
+    }
     #if arch(x86_64)
     static let base: UInt64 = 0x3000_0000
     #else
@@ -63,6 +89,7 @@ struct PackagePayload {
     static func offset(_ index: Int) -> Int {
         DataVolume.slots.contains(index) ? DataVolume.offset(index) : index << 16
     }
+    #endif
     static let end = base + UInt64(size)
 
     subscript(_ offset: Int) -> UInt8 {
@@ -102,6 +129,11 @@ enum Platform {
     #else
     fileprivate static let imageStart: UInt64 = 0x8000_0000
     #endif
+    // Only the 1 GiB image window is immutable. Package pages may lie above it.
+    fileprivate static func inImage(_ pa: UInt64) -> Bool {
+        pa >= imageStart && pa < imageStart + (1 << 30)
+    }
+
     static func withBase<T>(_ body: (Span<UInt8>) -> T) -> T {
         #if FULL_BASE
         let address = imageStart
@@ -158,13 +190,19 @@ enum UserSpace {
             if pa != start { pte |= nx }
             RAM.set(high + 8 * i, pte)
         }
-        #if PACKAGES
+        #if PACKAGES && !XFCE
         precondition(poolEnd <= PackagePayload.base && PackagePayload.end <= Platform.imageStart)
         for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
             RAM.set(high + 8 * i, i * block | nx | 0x83)
         }
         #endif
         RAM.zero(aliasDirectory, page)
+        #if PACKAGES && XFCE
+        precondition(alias + end <= PackagePayload.base && PackagePayload.end <= 0xc000_0000)
+        for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
+            RAM.set(aliasDirectory + 8 * (i & 511), i * block | nx | 0x83)
+        }
+        #endif
         RAM.set(low + (alias >> 30) * 8, aliasDirectory | 3 | nx)
         // The local APIC sits in PDPT slot 3. Only its 4 KiB register page
         // is visible, supervisor-only, NX, PCD + PWT (UC in the default PAT).
@@ -222,7 +260,14 @@ enum UserSpace {
             if pa != 0x4020_0000 { pte |= pxn }
             RAM.set(high + 8 * i, pte)
         }
-        #if PACKAGES
+        #if PACKAGES && XFCE
+        precondition(PackagePayload.base == 0xc000_0000 && PackagePayload.end <= 0x1_0000_0000)
+        RAM.zero(scratch, page)
+        RAM.set(root + 24, scratch | 3)
+        for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
+            RAM.set(scratch + 8 * (i & 511), i * block | normal | 1 | pxn | uxn)
+        }
+        #elseif PACKAGES
         precondition(alias + end <= PackagePayload.base && PackagePayload.end <= Platform.imageStart)
         for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
             RAM.set(high + 8 * (i & 511), i * block | normal | 1 | pxn | uxn)
@@ -443,7 +488,7 @@ enum UserSpace {
         #endif
         let policy = (inherit & (UserPage.zeroOnFork | anonymous | heap)) | (prot == 5 ? UserPage.executable : 0)
         let backing = pa | bits | policy
-        let permanent = pa == zeroPage || pa >= Platform.imageStart
+        let permanent = pa == zeroPage || Platform.inImage(pa)
         precondition(!permanent || (pa == zeroPage ? prot != 5 : (prot == 1 || prot == 5)))
         RAM.set(slot + tableBytes, permanent ? readProtected(backing) : backing)
         if pa == zeroPage && prot == 3 { RAM.set(slot, entry(pa, 1) | copyOnWrite) }
@@ -566,9 +611,9 @@ enum UserSpace {
     // serialized VM path. Keep it independent of Table.access, which can
     // already be borrowed when exec discards the old address space.
     private struct FileViews {
-        var pages = InlineArray<160, Int>(repeating: 0)
-        var writers = InlineArray<160, Int>(repeating: 0)
-        var modified = InlineArray<160, Bool>(repeating: false)
+        var pages = PackagePayload.Views<Int>(repeating: 0)
+        var writers = PackagePayload.Views<Int>(repeating: 0)
+        var modified = PackagePayload.Views<Bool>(repeating: false)
     }
     private nonisolated(unsafe) static var views = FileViews()
 
@@ -586,8 +631,7 @@ enum UserSpace {
         let pa = backing & addressMask
         guard pa >= PackagePayload.base, pa < PackagePayload.end else { return false }
         let offset = Int(pa - PackagePayload.base)
-        let i = offset < (2 << 20) ? offset >> 16 :
-            DataVolume.slots.lowerBound + (offset - (2 << 20)) / DataVolume.slotBytes
+        let i = PackagePayload.index(at: offset)
         let delta = adding ? 1 : -1
         unsafe views.pages[i] += delta
         if DataVolume.slots.contains(i) && readProtected(backing) != backing {
@@ -599,8 +643,8 @@ enum UserSpace {
 
     static func mapFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64, size: UInt64,
                         protection: UInt64, writable: Bool) -> Bool {
-        let capacity = DataVolume.slots.contains(index) ? DataVolume.slotBytes : 65536
-        guard index >= 0, index < DataVolume.slots.upperBound, offset & mask == 0, length > 0,
+        let capacity = DataVolume.slots.contains(index) ? DataVolume.slotBytes : DataVolume.temporaryBytes
+        guard index >= 0, index < DataVolume.fileCount, offset & mask == 0, length > 0,
               size <= capacity, offset <= size, length <= size - offset,
               protection <= 1 || (protection == 3 && writable),
               let limit = mappingLimit(address, length, replacing: false) else { return false }
@@ -763,7 +807,7 @@ enum UserSpace {
             let old = RAM.get(from + tableBytes)
             // INHERIT_ZERO on an immutable data page still needs private
             // backing in the child. Its charge was included in the preflight.
-            if old & addressMask >= Platform.imageStart && old & UserPage.zeroOnFork != 0 {
+            if Platform.inImage(old & addressMask) && old & UserPage.zeroOnFork != 0 {
                 unsafe frames.reserveZero()
                 bind(to, zeroPage, bits == UserPage.inaccessible ? 0 : 1, inherit: old)
                 continue
@@ -1345,7 +1389,7 @@ enum UserSpace {
                     denied()
                     return false
                 }
-                if prot == 3 && backing & addressMask >= Platform.imageStart {
+                if prot == 3 && Platform.inImage(backing & addressMask) {
                     copies += 1
                     guard copies <= free else { return false }
                 }
@@ -1380,7 +1424,7 @@ enum UserSpace {
                 if prot == 3 {
                     let backing = slot(va) + tableBytes
                     let old = RAM.get(backing)
-                    if old & addressMask >= Platform.imageStart { RAM.set(backing, old & ~UInt64(1)) }
+                    if Platform.inImage(old & addressMask) { RAM.set(backing, old & ~UInt64(1)) }
                 }
             }
             va += page
@@ -1396,7 +1440,7 @@ enum UserSpace {
                     if prot == 3 && backing & external == 0 {
                         // A read-only mapping may have been shared at fork.
                         // Restore both writable views immediately if exclusive.
-                        if pa >= Platform.imageStart {
+                        if Platform.inImage(pa) {
                             let fresh = acquire()
                             RAM.copy(from: pa, to: fresh, count: page)
                             bind(slot(va), fresh, prot, inherit: backing)

@@ -3,7 +3,21 @@
 // Sector zero is immutable. Device and RAM addresses derive only from
 // the selected format, slot number and a checked byte count.
 struct DataVolume {
-    #if PACKAGES
+    #if PACKAGES && XFCE
+    typealias Files = InlineArray<448, TemporaryFile>
+    typealias Payload = PackagePayload
+    static let slotBytes = 2 << 20
+    static let temporaryBytes = 131072
+    static let fileCount = 448
+    static let sectors: UInt64 = 3145728
+    private typealias Directory = InlineArray<163840, UInt8>
+    static let slots = 32..<352
+    private static let identity = "SwiftBSD Data v3"
+    private static let magic = "SBSDBNK3"
+    private static let links = true
+    #elseif PACKAGES
+    static let temporaryBytes = 65536
+    static let fileCount = 160
     typealias Files = InlineArray<160, TemporaryFile>
     typealias Payload = PackagePayload
     static let slotBytes = 1 << 20
@@ -48,7 +62,11 @@ struct DataVolume {
         var size = 0
         var checksum: UInt64 = 0
     }
+    #if XFCE
+    private var copies = InlineArray<320, Copy>(repeating: Copy())
+    #else
     private var copies = InlineArray<128, Copy>(repeating: Copy())
+    #endif
 
     mutating func changed(_ index: Int) {
         precondition(Self.slots.contains(index))
@@ -62,7 +80,11 @@ struct DataVolume {
     // Disk payloads start after the 32 volatile 64 KiB slots in RAM.
     static func offset(_ index: Int) -> Int {
         precondition(slots.contains(index))
+        #if XFCE && PACKAGES
+        return (16 << 20) + (index - slots.lowerBound) * slotBytes
+        #else
         return (2 << 20) + (index - slots.lowerBound) * slotBytes
+        #endif
     }
 
     private static func sector(_ bank: UInt64, _ index: Int) -> UInt64 {
@@ -145,29 +167,88 @@ struct DataVolume {
         return false
     }
 
+    #if PACKAGES && XFCE
+    // Negative parent IDs below the six reserved roots refer to read-only
+    // directory entries under /usr/local. Store canonical paths instead
+    // of image indices so an image rebuild cannot silently redirect writes.
+    static func same(_ a: Span<UInt8>, _ b: Span<UInt8>) -> Bool {
+        guard a.count == b.count else { return false }
+        for i in 0..<a.count where a[i] != b[i] { return false }
+        return true
+    }
+
+    static func localParent(_ index: Int) -> Int? {
+        let allowed = BaseImage.path(index) { path in
+            path.count >= 10 && path.count <= 128 &&
+            path.extracting(0..<10).equals("/usr/local") && (path.count == 10 || path[10] == 47)
+        }
+        return allowed == true ? -7 - index : nil
+    }
+
+    private static func restoreParent(_ path: Span<UInt8>, child: Span<UInt8>) -> Int? {
+        var parent = BaseImage.root, start = 1
+        while start < path.count {
+            var end = start
+            while end < path.count && path[end] != 47 { end += 1 }
+            guard let next = BaseImage.lookup(parent, path.extracting(start..<end)),
+                  let info = BaseImage.stat(next), info.mode & 0o170000 == 0o040000 else { return nil }
+            parent = next
+            start = end + 1
+        }
+        guard let ref = localParent(parent), BaseImage.lookup(parent, child) == nil,
+              BaseImage.path(parent, { same($0, path) }) == true else { return nil }
+        return ref
+    }
+    #endif
+
     private static func load(_ start: UInt64, _ checksum: UInt64, _ files: inout Files,
                              _ bytes: inout Payload) -> Bool {
         var directory = Directory(repeating: 0)
-        var buffer = directory.mutableSpan
-        guard VirtioBlock.read(start + 1, into: &buffer), crc(directory.span) == checksum else { return false }
+        var pos = 0
+        while pos < directory.count {
+            let n = min(65536, directory.count - pos)
+            var part = directory.mutableSpan._consumingExtracting(pos..<(pos + n))
+            guard VirtioBlock.read(start + 1 + UInt64(pos / 512), into: &part) else { return false }
+            pos += n
+        }
+        guard crc(directory.span) == checksum else { return false }
         var block = Block(repeating: 0)
         for i in slots {
             let offset = (i - slots.lowerBound) * 512
             let record = directory.span.extracting(offset..<(offset + 512))
             let length = Int(record[0])
             if length == 0 { continue }
+            #if PACKAGES && XFCE
+            let parent = Int(record[1]) | (Int(record[4]) << 8)
+            #else
             let parent = Int(record[1])
+            #endif
             let mode = record.littleWord(at: 8)
             let uid = record.littleWord(at: 16)
             let gid = record.littleWord(at: 24)
             let size = record.littleWord(at: 32)
             let name = TemporaryFile.Name(record.extracting(64..<(64 + length)))
             guard valid(kind: record[2], mode: mode, size: size),
-                  parent == 0 || slots.contains(parent), uid < UInt32.max, gid < UInt32.max,
+                  uid < UInt32.max, gid < UInt32.max,
                   length != 1 || name.bytes[0] != 46,
                   length != 2 || name.bytes[0] != 46 || name.bytes[1] != 46 else { return false }
             for n in 0..<length where name.bytes[n] == 0 || name.bytes[n] == 47 { return false }
-            let parentIndex = parent == 0 ? -4 : parent
+            let parentIndex: Int
+            #if PACKAGES && XFCE
+            let pathLength = Int(record[3])
+            if pathLength > 0 {
+                guard parent == 0, pathLength <= 128,
+                      let ref = restoreParent(record.extracting(384..<(384 + pathLength)),
+                                              child: record.extracting(64..<(64 + length))) else { return false }
+                parentIndex = ref
+            } else {
+                guard parent == 0 || slots.contains(parent) else { return false }
+                parentIndex = parent == 0 ? -4 : parent
+            }
+            #else
+            guard parent == 0 || slots.contains(parent) else { return false }
+            parentIndex = parent == 0 ? -4 : parent
+            #endif
             for j in slots.lowerBound..<i where files[j].parent == parentIndex && files[j].name.count == length {
                 var equal = true
                 for k in 0..<length where files[j].name.bytes[k] != name.bytes[k] { equal = false; break }
@@ -211,6 +292,9 @@ struct DataVolume {
             var parent = files[i].parent
             var remaining = slots.count
             while parent != -4 {
+                #if PACKAGES && XFCE
+                if parent <= -7 { break } // resolved and validated above
+                #endif
                 guard remaining > 0, slots.contains(parent), files[parent].isDirectory else { return false }
                 remaining -= 1
                 parent = files[parent].parent
@@ -232,13 +316,29 @@ struct DataVolume {
             let item = files[i]
             let kind: UInt8 = item.isDirectory ? 1 : item.isSymlink ? 2 : 0
             guard item.attributes.uid < UInt32.max, item.attributes.gid < UInt32.max,
-                  item.parent == -4 || Self.slots.contains(item.parent),
                   (1...255).contains(item.name.count), !(item.isDirectory && item.isSymlink),
                   item.size >= 0, Self.valid(kind: kind, mode: item.attributes.mode, size: UInt64(item.size))
             else { return false }
             let offset = (i - Self.slots.lowerBound) * 512
             directory[offset] = UInt8(item.name.count)
+            #if PACKAGES && XFCE
+            if item.parent <= -7 {
+                let dir = -7 - item.parent
+                guard Self.localParent(dir) == item.parent,
+                      BaseImage.path(dir, { path in
+                          directory[offset + 3] = UInt8(path.count)
+                          for j in 0..<path.count { directory[offset + 384 + j] = path[j] }
+                          return true
+                      }) == true else { return false }
+            } else if item.parent != -4 {
+                guard Self.slots.contains(item.parent) else { return false }
+                directory[offset + 1] = UInt8(truncatingIfNeeded: item.parent)
+                directory[offset + 4] = UInt8(item.parent >> 8)
+            }
+            #else
+            guard item.parent == -4 || Self.slots.contains(item.parent) else { return false }
             directory[offset + 1] = item.parent == -4 ? 0 : UInt8(item.parent)
+            #endif
             directory[offset + 2] = kind
             for j in 0..<item.name.count { directory[offset + 64 + j] = item.name.bytes[j] }
             var record = directory.mutableSpan
@@ -288,7 +388,14 @@ struct DataVolume {
             copies[n].checksum = checksum
             #endif
         }
-        guard VirtioBlock.write(start + 1, from: directory.span), VirtioBlock.flush() else { return false }
+        var pos = 0
+        while pos < directory.count {
+            let next = min(pos + 65536, directory.count)
+            guard VirtioBlock.write(start + 1 + UInt64(pos / 512),
+                                    from: directory.span.extracting(pos..<next)) else { return false }
+            pos = next
+        }
+        guard VirtioBlock.flush() else { return false }
         let magic = Self.magic.utf8Span.span
         for i in 0..<8 { header[i] = magic[i] }
         var fields = header.mutableSpan

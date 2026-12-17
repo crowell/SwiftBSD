@@ -75,6 +75,81 @@ def probe(abi, clang, source, directory):
     return destination.read_bytes()
 
 
+def add_repository(nodes, output, files, rows, machine, test=None):
+    # pkg compares even the first file:// fetch against epoch zero.
+    created = int(time.time())
+
+    def put(path, data=b"", mode=0o644, kind=tarfile.REGTYPE):
+        item = tarfile.TarInfo("." + path)
+        item.mtime = created
+        key = BASE["absolute"](item.name)
+        if key in nodes:
+            raise ValueError(f"package setup would replace {path}")
+        item.type, item.mode, item.size = kind, mode, len(data)
+        if kind == tarfile.SYMTYPE:
+            item.linkname = data.decode("ascii")
+        output.write(bytes(-output.tell() % 4096))
+        if output.tell() + len(data) >= BASE["LIMIT"]:
+            raise ValueError("package volume exceeds image limit")
+        nodes[key] = BASE["Node"](item, output.tell(), len(data))
+        output.write(data)
+
+    # The distribution contains an empty /usr/local directory.
+    local = nodes.get(b"/usr/local") if test is not None else None
+    if local:
+        if not local.member.isdir() or any(k.startswith(b"/usr/local/") for k in nodes):
+            raise ValueError("unexpected base contents under /usr/local")
+        del nodes[b"/usr/local"]
+    if test is not None:
+        put("/usr/local", b"/data/local", 0o777, tarfile.SYMTYPE)
+    else:
+        put("/usr/local/sbin", mode=0o755, kind=tarfile.DIRTYPE)
+        for path in ("/usr/local/sbin/pkg-static", "/usr/local/sbin/pkg", "/usr/local/bin/pkg"):
+            put(path, b"/packages/pkg-static", 0o777, tarfile.SYMTYPE)
+        put("/usr/local/etc/pkg.conf", b"/packages/pkg.conf", 0o777, tarfile.SYMTYPE)
+    for path in ("/packages", "/packages/repos"):
+        put(path, mode=0o755, kind=tarfile.DIRTYPE)
+    if test is not None:
+        put("/packages/pkgmap", test, 0o755)
+    for name, path in files.items():
+        if name != "pkg":
+            put("/packages/" + name + ".pkg", path.read_bytes())
+    with files["pkg"].open("rb") as source, repository.decompress(source, 80 << 20) as package:
+        item = package.getmember("/usr/local/sbin/pkg-static")
+        if not item.isfile() or not 0 < item.size <= 32 << 20:
+            raise ValueError("unexpected pkg-static archive member")
+        binary = package.extractfile(item).read()
+        if (len(binary) != item.size or not binary.startswith(b"\x7fELF\x02\x01\x01")
+                or int.from_bytes(binary[18:20], "little") != machine):
+            raise ValueError("wrong pkg-static executable")
+        put("/packages/pkg-static", binary, 0o755)
+    put("/packages/pkg.conf",
+        b'PKG_DBDIR: "/data/pkgdb"\nPKG_CACHEDIR: "/data/cache"\n'
+        b'REPOS_DIR: ["/packages/repos"]\n')
+    put("/packages/repos/Local.conf", b'Local: { url: "file:///packages", enabled: true }\n')
+    # Publish only authenticated rows. The guest reads the small
+    # subset from the immutable image via pkg's normal file backend.
+    def catalogue(name, member, data):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w:gz") as package:
+            info = tarfile.TarInfo(member)
+            info.size = len(data)
+            package.addfile(info, io.BytesIO(data))
+        put("/packages/" + name + ".pkg", archive.getvalue())
+
+    def encode(value):
+        return json.dumps(value, separators=(",", ":")).encode()
+
+    catalogue("data", "data", encode(dict(groups=[], expired_packages=[], packages=rows)))
+    catalogue("packagesite", "packagesite.yaml", b"".join(encode(r) + b"\n" for r in rows))
+    # Keep compression memory below the guest's per-process limit.
+    put("/packages/meta.conf", b'version = 2; packing_format = "tgz";\n')
+    sample = io.BytesIO()
+    with zipfile.ZipFile(sample, "w") as fixture:
+        fixture.writestr(zipfile.ZipInfo("sample.txt"), b"swiftbsd", zipfile.ZIP_DEFLATED)
+    put("/packages/sample.zip", sample.getvalue())
+
+
 def image(abi, names, fetch, clang):
     directory = cache(abi)
     rows = []
@@ -97,72 +172,7 @@ def image(abi, names, fetch, clang):
             nodes = BASE["payloads"](source, output)
             BASE["add_site"](nodes, output, BASE["site_files"](ROOT / "Config", archive, target))
 
-            # pkg compares even the first file:// fetch against epoch zero.
-            created = int(time.time())
-
-            def put(path, data=b"", mode=0o644, kind=tarfile.REGTYPE):
-                item = tarfile.TarInfo("." + path)
-                item.mtime = created
-                key = BASE["absolute"](item.name)
-                if key in nodes:
-                    raise ValueError(f"package setup would replace {path}")
-                item.type, item.mode, item.size = kind, mode, len(data)
-                if kind == tarfile.SYMTYPE:
-                    item.linkname = data.decode("ascii")
-                output.write(bytes(-output.tell() % 4096))
-                if output.tell() + len(data) >= BASE["LIMIT"]:
-                    raise ValueError("package volume exceeds image limit")
-                nodes[key] = BASE["Node"](item, output.tell(), len(data))
-                output.write(data)
-
-            # The distribution contains an empty /usr/local directory.
-            local = nodes.get(b"/usr/local")
-            if local:
-                if not local.member.isdir() or any(k.startswith(b"/usr/local/") for k in nodes):
-                    raise ValueError("unexpected base contents under /usr/local")
-                del nodes[b"/usr/local"]
-            put("/usr/local", b"/data/local", 0o777, tarfile.SYMTYPE)
-            for path in ("/packages", "/packages/repos"):
-                put(path, mode=0o755, kind=tarfile.DIRTYPE)
-            test = probe(abi, clang, source, Path(temp))
-            put("/packages/pkgmap", test, 0o755)
-            for name, path in files.items():
-                if name != "pkg":
-                    put("/packages/" + name + ".pkg", path.read_bytes())
-            with files["pkg"].open("rb") as source, repository.decompress(source, 80 << 20) as package:
-                item = package.getmember("/usr/local/sbin/pkg-static")
-                if not item.isfile() or not 0 < item.size <= 32 << 20:
-                    raise ValueError("unexpected pkg-static archive member")
-                binary = package.extractfile(item).read()
-                if (len(binary) != item.size or not binary.startswith(b"\x7fELF\x02\x01\x01")
-                        or int.from_bytes(binary[18:20], "little") != machine):
-                    raise ValueError("wrong pkg-static executable")
-                put("/packages/pkg-static", binary, 0o755)
-            put("/packages/pkg.conf",
-                b'PKG_DBDIR: "/data/pkgdb"\nPKG_CACHEDIR: "/data/cache"\n'
-                b'REPOS_DIR: ["/packages/repos"]\n')
-            put("/packages/repos/Local.conf", b'Local: { url: "file:///packages", enabled: true }\n')
-            # Publish only authenticated rows. The guest reads the small
-            # subset from the immutable image via pkg's normal file backend.
-            def catalogue(name, member, data):
-                archive = io.BytesIO()
-                with tarfile.open(fileobj=archive, mode="w:gz") as package:
-                    info = tarfile.TarInfo(member)
-                    info.size = len(data)
-                    package.addfile(info, io.BytesIO(data))
-                put("/packages/" + name + ".pkg", archive.getvalue())
-
-            def encode(value):
-                return json.dumps(value, separators=(",", ":")).encode()
-
-            catalogue("data", "data", encode(dict(groups=[], expired_packages=[], packages=rows)))
-            catalogue("packagesite", "packagesite.yaml", b"".join(encode(r) + b"\n" for r in rows))
-            # Keep compression memory below the guest's per-process limit.
-            put("/packages/meta.conf", b'version = 2; packing_format = "tgz";\n')
-            sample = io.BytesIO()
-            with zipfile.ZipFile(sample, "w") as fixture:
-                fixture.writestr(zipfile.ZipInfo("sample.txt"), b"swiftbsd", zipfile.ZIP_DEFLATED)
-            put("/packages/sample.zip", sample.getvalue())
+            add_repository(nodes, output, files, rows, machine, probe(abi, clang, source, Path(temp)))
             BASE["finish"](machine, nodes, output)
         (Path(temp) / "pkgmap").replace(directory / "pkgmap")
         pending.replace(target)

@@ -174,7 +174,7 @@ def desktop_config(nodes, output):
         output.write(data)
 
 
-def image(abi, directory, rows, output, desktop=False):
+def image(abi, directory, rows, output, desktop=False, packages=None):
     machine, release = MACHINES[abi]
     with release.open("rb") as source:
         digest = hashlib.sha256()
@@ -209,6 +209,12 @@ def image(abi, directory, rows, output, desktop=False):
     for path in REQUIRED:
         if path.encode() not in nodes:
             raise ValueError(f"missing probe file: {path}")
+    if packages is not None:
+        pkg = runpy.run_path(str(PROJECT / "Tools/packages.py"))
+        metadata = []
+        names, fetch = packages
+        files = pkg["verified"](abi, [*pkg["DEFAULTS"], *names], fetch, metadata)
+        pkg["add_repository"](nodes, output, files, metadata, machine)
     return BASE["finish"](machine, nodes, output)
 
 
@@ -219,7 +225,11 @@ def main():
     parser.add_argument("--image", action="store_true", help="download verified packages and write the guest image")
     parser.add_argument("--catalog-sha256", help="require this exact signed packagesite.yaml digest")
     parser.add_argument("--xfce", action="store_true", help="stage a complete set of Xfce session components")
+    parser.add_argument("--packages", action="store_true", help="add a pkg-static repository to Xfce")
+    parser.add_argument("--include", action="append", default=[], help="include another verified FreeBSD package")
     args = parser.parse_args()
+    if (args.packages and not (args.xfce and args.image)) or (args.include and not args.packages):
+        parser.error("--packages requires --xfce --image, --include requires --packages")
     abi = repository.ABI[args.arch]
     directory = BUILD / "xfce" / abi
     if directory.resolve() != directory:
@@ -228,11 +238,12 @@ def main():
     chosen = repository.stage(directory, abi, plan=not args.image, offline=args.offline,
                               expected=args.catalog_sha256, desktop=args.xfce)
     if args.image:
-        destination = directory / ("xfce.img" if args.xfce else "probe.img")
+        destination = directory / ("xfce-pkg.img" if args.packages else "xfce.img" if args.xfce else "probe.img")
         with tempfile.TemporaryDirectory(dir=directory) as work:
             pending = Path(work) / "probe.img"
             with pending.open("wb") as output:
-                count, size = image(abi, directory, chosen, output, args.xfce)
+                count, size = image(abi, directory, chosen, output, args.xfce,
+                                    (args.include, not args.offline) if args.packages else None)
             pending.replace(destination)
         print(f"{destination} contains {count} entries, {size} bytes")
 

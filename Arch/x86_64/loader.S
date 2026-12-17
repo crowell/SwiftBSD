@@ -153,7 +153,9 @@ memory_map:
     jne memory_ready
     addl 8(%di), %eax
     jc memory_ready
-#if XFCE
+#if XFCE && PACKAGES
+    cmpl $0xb9000000, %eax
+#elif XFCE
     cmpl $0x40000000, %eax
 #else
     cmpl $0x28000000, %eax

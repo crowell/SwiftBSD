@@ -29,7 +29,9 @@ func kernelMain() {
     Console.write("FDT RAM="); Console.hex(hardware.ramSize)
     Console.write(" PL011="); Console.hex(hardware.uartBase); Console.write("\n")
     #endif
-    #if FULL_BASE && arch(arm64)
+    #if XFCE && PACKAGES && arch(arm64)
+    guard hardware.ramSize >= 3 << 30 else { Console.failure("desktop packages need 3 GiB") }
+    #elseif FULL_BASE && arch(arm64)
     guard hardware.ramSize >= 2 << 30 else { Console.failure("full base needs 2 GiB") }
     #endif
     UserSpace.initialize()

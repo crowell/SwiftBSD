@@ -48,6 +48,18 @@ class Runner(unittest.TestCase):
         self.assertNotIn("--hold", launch)
         self.assertNotIn("--data-disk", launch)
 
+    def test_package_disks_and_build_targets(self):
+        for arch, target in (("arm64", "xfce-packages-hvf.elf"), ("x86_64", "XfcePackages.img")):
+            args = run.parse(["--packages", "--apps", "--arch", arch])
+            args.accel = "hvf" if arch == "arm64" else "tcg"
+            build, launch = run.boot(args, "qemu", "make")
+            self.assertEqual(Path(build[-1]).name, target)
+            self.assertIn("--packages", launch)
+            self.assertIn("--system", launch)
+            self.assertIn(str(self.root / ".local" / f"xfce-pkg-{arch}.raw"), launch)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run.parse(["--include", "jq"])
+
     def test_apps_with_and_without_a_window(self):
         for options in (["--apps"], ["--apps", "--system", "--smoke"]):
             args = run.parse(options)

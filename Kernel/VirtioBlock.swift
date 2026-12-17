@@ -35,7 +35,9 @@ enum VirtioBlock {
             guard issue(.identify, 0, 20) else { return false }
             var matches = false
             VirtioDMA.withBytes(payload, 20) {
-                #if PACKAGES
+                #if PACKAGES && XFCE
+                matches = $0[13] == 0 && $0.span.extracting(0..<13).equals("SwiftBSD-pkg3")
+                #elseif PACKAGES
                 matches = $0[13] == 0 && $0.span.extracting(0..<13).equals("SwiftBSD-pkg2")
                 #else
                 matches = $0[13] == 0 && $0.span.extracting(0..<13).equals("SwiftBSD-data")
@@ -58,7 +60,13 @@ enum VirtioBlock {
             queue.notify(device)
             let started = clock_ticks()
             let limit = min(SystemInfo.frequency, 16_000_000_000) * 5
-            for i in 0..<10_000_000 {
+            // Under HVF ten million polls can finish before a host flush
+            // completes. Use elapsed ticks for the deadline. Keep a separate
+            // bounded fallback only when the hardware clock stops advancing.
+            var last = started
+            var stalled = 0
+            var i = 0
+            while stalled < 10_000 {
                 if let result = queue.pop() {
                     var status: UInt8 = 255
                     VirtioDMA.withBytes(header + 16, 1) { status = $0[0] }
@@ -67,7 +75,14 @@ enum VirtioBlock {
                     return true
                 }
                 if queue.failed { return fail("invalid used ring") }
-                if i & 1023 == 1023 && clock_ticks() &- started > limit { break }
+                i += 1
+                if i == 1024 {
+                    let now = clock_ticks()
+                    if limit > 0 && now &- started >= limit { break }
+                    stalled = now == last || limit == 0 ? stalled + 1 : 0
+                    last = now
+                    i = 0
+                }
                 virtio_pause()
             }
             return fail("request timed out")

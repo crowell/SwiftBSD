@@ -1,4 +1,4 @@
-"""Check both disk formats and pass the exact fresh images to the Swift driver tests."""
+"""Check all three disk formats, then pass the serial images to Swift driver tests."""
 from pathlib import Path
 import struct
 import subprocess
@@ -43,8 +43,35 @@ def publish(disk, table, target, kind=2):
 def test(driver):
     with tempfile.TemporaryDirectory(dir=".build") as root:
         v1, v2 = (Path(root, f"v{n}.raw") for n in (1, 2))
+        v3 = Path(root, "xfce.raw")
+        tool(v3, "--desktop")
+        assert v3.stat().st_size == 1536 << 20
+        tool(v3, "--packages", ok=False)
+        tool(v3, "--check", "--desktop")
         tool(v1)
+        tool(v1, "--desktop", ok=False)
         tool(v2, "--packages")
+        tool(v2, "--desktop", ok=False)
+        # A high-numbered writable directory rooted in the desktop image.
+        # Check the parent extension byte and reject malformed overlay paths
+        # even when the bank and directory checksums are valid.
+        with v3.open("r+b") as disk:
+            disk.seek(1024)
+            table = bytearray(disk.read(320 * 512))
+            for name, ok in ((b"/usr/local/lib", True), (b"/usr/local/../bin", False),
+                             (b"/usr/locality", False), (b"/etc", False)):
+                i = 300 * 512
+                struct.pack_into("<BBBB4xQ", table, i, 1, 0, 1, len(name), 0o755)
+                table[i + 64] = ord("x")
+                table[i + 384:i + 384 + len(name)] = name
+                struct.pack_into("<BBBBB3xQ", table, 301 * 512, 1, 76, 0, 0, 1, 0o644)
+                table[301 * 512 + 64] = ord("y")
+                header = struct.pack("<8sQQ", b"SBSDBNK3", 2, zlib.crc32(table))
+                disk.seek(512)
+                disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
+                disk.write(table)
+                disk.flush()
+                tool(v3, "--desktop", "--check", ok=ok)
         assert v1.stat().st_size == 16 << 20 and v2.stat().st_size == 320 << 20
         # An existing image must not be upgraded or silently reinitialized.
         data = v1.read_bytes()

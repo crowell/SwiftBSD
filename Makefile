@@ -475,7 +475,12 @@ check-xfce: smoke-xfce smoke-xfce-x86_64
 .build/system-hvf.elf: .build/system.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
 .build/xfce-gaps.o: EXTRA_FLAGS += -DABI_GAPS
-.build/xfce-gaps.o .build/xfce-system.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
+.build/xfce-packages.o: EXTRA_FLAGS += -DPACKAGES
+.build/xfce-packages.elf: .build/xfce-packages.o $(ARM_OBJS) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+.build/xfce-packages-hvf.elf: .build/xfce-packages.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+.build/xfce-gaps.o .build/xfce-system.o .build/xfce-packages.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
 	$(SWIFTC) $(SWIFTFLAGS) $(XFCE_SYSTEM_FLAGS) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 .build/xfce-system.elf: .build/xfce-system.o $(ARM_OBJS) .build/display.o Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)

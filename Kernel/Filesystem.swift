@@ -331,7 +331,21 @@ struct Filesystem {
             }
         }
 
+        // Base directories retain their identity. New package files have
+        // writable backing, while names already on the image stay immutable.
+        var writableParent: Int? {
+            #if PACKAGES && XFCE
+            if case .base(let index) = self, Filesystem.dataMounted {
+                return DataVolume.localParent(index)
+            }
+            #endif
+            return temporaryParent
+        }
+
         static func temporary(_ index: Int) -> Directory {
+            #if PACKAGES && XFCE
+            if index <= -7 { return .base(-7 - index) }
+            #endif
             if index == -4 { return .data }
             if index == -6 { return .msgs }
             if index == -5 { return .log }
@@ -450,8 +464,20 @@ struct Filesystem {
             if name.equals("..") { return .dir(parent) }
             if self == .root && name.equals("data") && Filesystem.dataMounted { return .dir(.data) }
             if let index = baseIndex {
-                guard let i = BaseImage.lookup(index, name) else { return nil }
-                return imageChild(name, index: i)
+                if let i = BaseImage.lookup(index, name) { return imageChild(name, index: i) }
+                #if PACKAGES && XFCE
+                if let parent = writableParent {
+                    return Table.withVolume { volume in
+                        for i in DataVolume.slots where volume[i].parent == parent &&
+                            volume[i].name.count == name.count &&
+                            DataVolume.same(volume[i].name.bytes.span.extracting(0..<name.count), name) {
+                            return volume[i].isDirectory ? .dir(.scratch(i)) : .temporary(i)
+                        }
+                        return nil
+                    }
+                }
+                #endif
+                return nil
             }
             var match: Node?
             visit { candidate, child in
@@ -472,10 +498,23 @@ struct Filesystem {
             guard entry(".", .dir(self)), entry("..", .dir(parent)) else { return }
             if self == .root && Filesystem.dataMounted && !entry("data", .dir(.data)) { return }
             if let index = baseIndex {
+                var more = true
                 BaseImage.visit(index) { name, child in
-                    guard let node = imageChild(name, index: child) else { return false }
-                    return body(name, node)
+                    guard let node = imageChild(name, index: child) else { more = false; return false }
+                    more = body(name, node)
+                    return more
                 }
+                #if PACKAGES && XFCE
+                if more, let parent = writableParent {
+                    for i in DataVolume.slots {
+                        let item = Table.withVolume { volume -> (TemporaryFile.Name, Node)? in
+                            guard volume[i].parent == parent && volume[i].name.count > 0 else { return nil }
+                            return (volume[i].name, volume[i].isDirectory ? .dir(.scratch(i)) : .temporary(i))
+                        }
+                        if let (name, node) = item, !body(name.bytes.span.extracting(0..<name.count), node) { return }
+                    }
+                }
+                #endif
                 return
             }
             switch self {
@@ -684,6 +723,9 @@ struct Filesystem {
             #endif
             case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random: 2
             case .dir(.data): 4
+            #if PACKAGES && XFCE
+            case .dir(.base(let index)): Filesystem.dataMounted && DataVolume.localParent(index) != nil ? 4 : 1
+            #endif
             case .dir(.scratch(let i)), .temporary(let i): Table.onDisk(i) ? 4 : 3
             case .dir(.tmp), .dir(.run), .dir(.log), .dir(.msgs), .dir(.varTmp): 3
             #if NETWORK
@@ -800,7 +842,7 @@ struct Filesystem {
             if requested & 2 != 0 && mount == 4 && Filesystem.dataFailed { return 30 }
             #endif
             if let info = metadata {
-                if requested & 2 != 0 { return 30 } // EROFS
+                if requested & 2 != 0 && mount != 4 { return 30 } // EROFS
                 let file = FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode)
                 return file.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
@@ -1181,7 +1223,9 @@ struct Filesystem {
         #endif
 
         static func onDisk(_ index: Int) -> Bool {
-            #if STORAGE
+            #if PACKAGES && XFCE
+            return index == -4 || index <= -7 || DataVolume.slots.contains(index)
+            #elseif STORAGE
             return index == -4 || DataVolume.slots.contains(index)
             #else
             return false
@@ -1196,7 +1240,9 @@ struct Filesystem {
         static func capacity(_ index: Int) -> Int { onDisk(index) ? diskCapacity : volatileCapacity }
 
         static func start(_ index: Int) -> Int {
-            #if PACKAGES
+            #if PACKAGES && XFCE
+            return PackagePayload.offset(index)
+            #elseif PACKAGES
             return onDisk(index) ? DataVolume.offset(index) : index * volatileCapacity
             #elseif XFCE && STORAGE
             // Skip the persistent slot range when numbering volatile payloads.
@@ -2268,10 +2314,16 @@ struct Filesystem {
             let size = table.volume[i].size
             guard size <= min(552, into.count) else { return .error(27) }
             let start = Table.start(i)
-            let text = table.bytes.span.extracting(start..<(start + size))
-            guard validNote(text) else { return .error(22) }
-            for j in 0..<size { into[j] = text[j] }
-            return .value(UInt64(size))
+            func read(_ text: Span<UInt8>) -> ResultCode {
+                guard validNote(text) else { return .error(22) }
+                for j in 0..<size { into[j] = text[j] }
+                return .value(UInt64(size))
+            }
+            #if PACKAGES
+            return table.bytes.withBytes(start..<(start + size), read)
+            #else
+            return read(table.bytes.span.extracting(start..<(start + size)))
+            #endif
         }
     }
 
@@ -2462,8 +2514,7 @@ struct Filesystem {
             dir = dir.parent
         }
         if dir == root { return copy(buffer.span.extracting(start..<buffer.count)) }
-        let fits = dir.withStaticPath { root in
-            let prefix = root.utf8Span.span
+        let fits = dir.fixedPath { prefix in
             guard start > prefix.count else { return false }
             start -= prefix.count
             for i in 0..<prefix.count { buffer[start + i] = prefix[i] }
@@ -2475,7 +2526,7 @@ struct Filesystem {
 
     private func create(in dir: Directory, name: TemporaryFile.Name, mode: UInt64,
                         uid: UInt64, directory: Bool) -> Lookup {
-        guard let parent = dir.temporaryParent else { return .error(30) }
+        guard let parent = dir.writableParent else { return .error(30) }
         guard uid < UInt32.max && groups.effective < UInt32.max else { return .error(22) }
         if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
         return Table.access { table in
@@ -2694,7 +2745,7 @@ struct Filesystem {
         case .error(let e): return .error(e)
         case .missing(let dir, let newName):
             if exchange { return .error(2) }
-            guard let destination = dir.temporaryParent else { return .error(30) }
+            guard let destination = dir.writableParent else { return .error(30) }
             if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
             parent = destination
             name = newName

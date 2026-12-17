@@ -41,12 +41,14 @@ def command(args, directory, serial, http=None):
         default = "xfce-hvf.elf" if args.xfce else "x11-hvf.elf"
     if args.system:
         default = ("xfce-system-hvf.elf" if args.accel == "hvf" else "xfce-system.elf") if arm else "XfceSystem.img"
+    if args.packages:
+        default = ("xfce-packages-hvf.elf" if args.accel == "hvf" else "xfce-packages.elf") if arm else "XfcePackages.img"
     kernel = args.kernel or out / default
-    volume = directory / ("xfce.img" if args.xfce else "probe.img")
+    volume = directory / ("xfce-pkg.img" if args.packages else "xfce.img" if args.xfce else "probe.img")
     for path in (kernel, volume):
         if not path.is_file() or "," in str(path):
             raise ValueError(f"missing or unsupported path: {path}")
-    flags = [qemu, "-accel", args.accel, "-smp", "1", "-m", "2G",
+    flags = [qemu, "-accel", args.accel, "-smp", "1", "-m", "3G" if args.packages else "2G",
              "-no-reboot", "-monitor", "none", "-qmp", "stdio", "-serial", "pipe:" + str(serial)]
     if not args.hold or args.vnc is not None:
         flags += ["-display", "none"]
@@ -70,7 +72,8 @@ def command(args, directory, serial, http=None):
         disk = args.data_disk if args.hold else serial.parent / "smoke.raw"
         if "," in str(disk):
             raise ValueError("QEMU data disk paths cannot contain commas")
-        subprocess.run([sys.executable, PROJECT / "Tools" / "data-disk.py", disk], check=True)
+        subprocess.run([sys.executable, PROJECT / "Tools" / "data-disk.py",
+                        *(["--desktop"] if args.packages else []), disk], check=True)
         nic = "virtio-net-device" if arm else "virtio-net-pci,disable-modern=on,addr=0x06"
         block = "virtio-blk-device" if arm else "virtio-blk-pci,disable-modern=on,addr=0x05"
         net = "user,id=net0" + ("" if args.hold else ",restrict=on")
@@ -80,7 +83,7 @@ def command(args, directory, serial, http=None):
         flags += ["-netdev", net,
                   "-device", nic + ",netdev=net0",
                   "-drive", f"if=none,id=storage,format=raw,file={disk}",
-                  "-device", block + ",drive=storage,serial=SwiftBSD-data"]
+                  "-device", block + ",drive=storage,serial=" + ("SwiftBSD-pkg3" if args.packages else "SwiftBSD-data")]
     else:
         flags += ["-nic", "none"]
     if arm:
@@ -116,6 +119,12 @@ class Console:
                 data = os.read(self.reader, 65536)
                 self.log.extend(data.replace(b"\r", b""))
                 if b"FAIL " in self.log or b"Fatal server error:" in self.log or len(self.log) > 1 << 20:
+                    # The kernel prints exception registers after the failure marker.
+                    # Collect the rest of this diagnostic before stopping QEMU.
+                    if b"FAIL " in self.log:
+                        time.sleep(0.15)
+                        if select.select([self.reader], [], [], 0)[0]:
+                            self.log.extend(os.read(self.reader, 8192))
                     raise RuntimeError("guest error or console overflow")
             elif self.session.guest.poll() is not None:
                 raise RuntimeError(f"QEMU stopped while waiting for {text!r}")
@@ -231,6 +240,14 @@ def graphics(console, directory, args, http=None):
     start_xorg(console)
     if args.xfce:
         launch(console, directory)
+        if args.packages and not args.hold:
+            console.run("pkg update -f")
+            console.run("pkg install -y tree jq")
+            console.run("pkg info -e oniguruma && pkg check -s -a")
+            console.run("echo '[21,21]' | jq -M add", b"\n42\n")
+            console.run("tree /usr/local/bin | grep xfce4-terminal")
+            console.run("pkg delete -y tree && pkg autoremove -y")
+            console.run("sync")
         if http is not None:
             check_http(console, directory, http)
         elif args.apps:
@@ -314,6 +331,17 @@ def smoke(args, directory, work):
                 console.send("")
                 console.until(b" # ")
                 print(f"Single-user shell ready after {time.monotonic() - started:.2f} s", flush=True)
+            if args.packages and args.reopen:
+                console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
+                console.run("test ! -f /usr/local/bin/tree && test -x /usr/local/bin/xfce4-terminal")
+                console.run("echo '[21,21]' | /usr/local/bin/jq -M add", b"\n42\n")
+                console.run("pkg delete -y jq && pkg autoremove -y && sync")
+                console.send("/sbin/reboot -pq")
+                console.until(b"System halted")
+                if guest.wait(timeout=10):
+                    raise RuntimeError("QEMU exited with an error")
+                print("PASS Xfce package disk cold boot, verification and removal")
+                return
             if args.accel == "hvf" and b"Timer preemption online" not in console.log:
                 raise RuntimeError("GICv3 virtual timer did not initialize")
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
@@ -343,7 +371,7 @@ def smoke(args, directory, work):
             if args.xfce:
                 log = work / "session.log"
                 log.write_bytes(bytes(console.log))
-                log.replace(directory / "session.log")
+                log.replace(directory / ("reopen.log" if args.reopen else "session.log"))
 
 
 def main():
@@ -358,12 +386,17 @@ def main():
                         help="with --system, test Dillo against a temporary HTTP server on host loopback")
     parser.add_argument("--data-disk", type=Path, default=PROJECT / ".local/data.raw",
                         help="persistent data disk for interactive --system boots")
+    parser.add_argument("--packages", action="store_true", help="use the Xfce package image and v3 disk")
     parser.add_argument("--apps", action="store_true", help="open Dillo and Xfce Terminal together")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
     parser.add_argument("--vnc", type=int, metavar="NUMBER", help="with --hold, use loopback-only VNC")
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--qemu")
     args = parser.parse_args()
+    if args.packages:
+        args.system = True
+        if args.data_disk == PROJECT / ".local/data.raw":
+            args.data_disk = PROJECT / ".local" / f"xfce-pkg-{args.arch}.raw"
     if args.http and (not args.system or args.hold or args.apps):
         parser.error("--http requires a headless --system boot without --apps")
     if args.vnc is not None and (not args.hold or not 0 <= args.vnc <= 99):
@@ -380,7 +413,15 @@ def main():
     if directory.resolve() != directory or not directory.is_dir():
         parser.error("run stage.py --image first in a non-symlink build tree")
     with tempfile.TemporaryDirectory(dir=directory) as work:
+        args.reopen = False
         smoke(args, directory, Path(work))
+        if args.packages and not args.hold:
+            for pipe in ("uart.in", "uart.out"):
+                (Path(work) / pipe).unlink()
+            args.reopen = True
+            smoke(args, directory, Path(work))
+            subprocess.run([sys.executable, PROJECT / "Tools" / "data-disk.py",
+                            "--check", "--desktop", Path(work) / "smoke.raw"], check=True)
 
 
 if __name__ == "__main__":
