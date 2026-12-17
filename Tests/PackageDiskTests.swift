@@ -19,7 +19,12 @@ extension MutableSpan where Element == UInt8 {
 extension UserSpace {
     static var pinned: Int?
     static func fileBusy(_ index: Int) -> Bool { index == pinned }
-    static func needsFileSync(_ index: Int) -> Bool { false }
+    static var modified: Int?
+    static func needsFileSync(_ index: Int) -> Bool {
+        guard index == modified else { return false }
+        modified = nil
+        return true
+    }
 }
 
 #if !XFCE

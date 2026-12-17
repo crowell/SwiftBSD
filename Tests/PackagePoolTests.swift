@@ -96,7 +96,28 @@ struct PackagePoolTests {
                 precondition(disk.resize(131071, 1, &files, bytes) == nil)
                 precondition(bytes[PackagePayload.offset(files[131071].backing(131071))] == 42)
             }
-            print("Full v7 directory, 17-bit parent and final hard link tests passed")
+            // One changed byte after warming both banks requires one
+            // short payload, the 96-record tail and two header writes.
+            precondition(call(476, 3, 256, 1, 0) == .value(1))
+            precondition(call(95, 3) == .value(0))
+            VirtioBlock.transferred = 0
+            UserSpace.memory[256] = 78
+            precondition(call(476, 3, 256, 1, 0) == .value(1))
+            precondition(call(95, 3) == .value(0))
+            precondition(VirtioBlock.transferred == (96 + 3) * 512)
+            // Promoting the alias onto its canonical inode must touch
+            // both ends of the directory, leaving the middle reusable.
+            precondition(call(10, path("/data/dir/file")) == .value(0))
+            VirtioBlock.transferred = 0
+            precondition(call(95, 3) == .value(0))
+            precondition(VirtioBlock.transferred == (128 + 96 + 3) * 512)
+            checkVolume { disk, files, bytes in
+                precondition(files[32].name.count == 0 && files[131071].aliases == 0)
+                precondition(files[131071].parent == -4 && files[131071].name.count == 4)
+                precondition(disk.resize(131071, 1, &files, bytes) == nil)
+                precondition(bytes[PackagePayload.offset(files[131071].backing(131071))] == 78)
+            }
+            print("Full v7 directory, 17-bit parent, hard link promotion and bounded fsync passed")
             return
         }
 
@@ -414,10 +435,54 @@ struct PackagePoolTests {
         print("v7 direct I/O, append, truncate, cold restore and CRC fallback passed")
     }
 
+    private static func directoryTail() {
+        checkVolume { disk, files, bytes in
+            // The first chunk changes length across a sparse gap. On
+            // both banks a remount must validate its new zero padding.
+            let name = TemporaryFile.Name("map".utf8Span.span)
+            files[35].name = name
+            files[35].parent = -4
+            precondition(disk.resize(35, 1, &files, bytes) == nil)
+            files[35].size = 1
+            let index = files[35].backing(35)
+            bytes[DataVolume.offset(index)] = 71
+            for _ in 0..<2 {
+                disk.changed(35)
+                precondition(disk.commit(files, bytes))
+            }
+            files[310].name = TemporaryFile.Name("end".utf8Span.span)
+            files[310].parent = -4
+            for i in [310, 35] {
+                disk.changed(i)
+                precondition(disk.commit(files, bytes))
+            }
+            // A shared mapping can change payload bytes without any
+            // file write syscall or metadata update.
+            bytes[DataVolume.offset(index)] = 72
+            UserSpace.modified = index
+            VirtioBlock.transferred = 0
+            disk.collectMappings()
+            precondition(disk.commit(files, bytes) && VirtioBlock.transferred == 65536 + 3 * 512)
+            checkVolume { cold, entries, data in
+                precondition(entries[310].name.count == 3)
+                precondition(cold.resize(35, 1, &entries, data) == nil)
+                precondition(data[DataVolume.offset(entries[35].backing(35))] == 72)
+            }
+            files[310] = TemporaryFile()
+            disk.changed(310)
+            precondition(disk.commit(files, bytes))
+            checkVolume { _, entries, _ in
+                precondition(entries[310].name.count == 0 && entries[35].size == 1)
+            }
+        }
+        print("Expanded v7 sparse directory growth, mapped changes and trimming passed")
+    }
+
     static func main() throws {
         let path = URL(fileURLWithPath: CommandLine.arguments[1])
         VirtioBlock.fixture = try Data(contentsOf: path, options: .alwaysMapped)
-        if CommandLine.arguments.last == "--stream" { streaming() }
+        if CommandLine.arguments.last == "--tail" { directoryTail() }
+        else if CommandLine.arguments.last == "--stream" { streaming() }
         else if DataVolume.expanded { expanded() }
         else { legacy() }
     }

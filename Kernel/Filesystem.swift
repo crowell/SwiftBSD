@@ -1679,6 +1679,8 @@ struct Filesystem {
         }
 
         mutating func removeName(_ i: Int, freeing: Bool = true) {
+            // Replaced and promoted aliases may be in another directory chunk.
+            disk.changed(i)
             names.remove(i, volume.span)
             countDirectory(i, -1)
             if freeing { firstVacant = min(firstVacant, i) }
@@ -3053,7 +3055,12 @@ struct Filesystem {
                 #endif
                 if recordTimes, let now = FileTime.now {
                     table.volume[i].times = FileTimes(access: now, modified: now, changed: now, birth: now)
-                    if parent >= 0 { table.volume[parent].times.touch(now) }
+                    if parent >= 0 {
+                        #if PACKAGES && XFCE
+                        if disk { table.changed(parent) }
+                        #endif
+                        table.volume[parent].times.touch(now)
+                    }
                 }
                 table.volume[i].size = 0
                 if !disk { table.notify.send(parent, Inotify.create, directory: directory, name: name) }
@@ -3127,6 +3134,9 @@ struct Filesystem {
             case .found(.temporary(let new)):
                 Table.access { table in
                     table.volume[new].linked = i
+                    #if PACKAGES && XFCE
+                    table.changed(i)
+                    #endif
                     table.volume[i].aliases += 1
                     if let now = FileTime.now { table.volume[i].times.changed = now }
                     table.notify.send(i, Inotify.attrib, directory: false)

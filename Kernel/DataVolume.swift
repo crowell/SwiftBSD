@@ -100,8 +100,24 @@ struct DataVolume {
     #if PACKAGES
     private(set) var dirty = false
     #if XFCE
+    // Each v7 directory chunk covers 128 records. A bank bit means that
+    // bank has received these exact records and length at a completed
+    // barrier. Checksums summarize bytes only, never substitute for a
+    // change notification. After mount both copies start untrusted.
+    private struct DirectoryPart {
+        var banks: UInt8 = 0
+        var length = 0
+        var checksum: UInt32 = 0
+    }
+    private var parts = InlineArray<1024, DirectoryPart>(repeating: DirectoryPart())
+
+    private mutating func invalidateDirectory(_ index: Int) {
+        parts[(index - Self.slots.lowerBound) / 128].banks = 0
+    }
+
     mutating func changed(_ index: Int) {
         precondition(Self.slots.contains(index))
+        if Self.expanded { invalidateDirectory(index) }
         end = max(end, index + 1)
         dirty = true
     }
@@ -109,6 +125,9 @@ struct DataVolume {
     mutating func collectMappings() {
         for i in 0..<pool.blocks.count where UserSpace.needsFileSync(Self.fileCount + i) {
             pool.blocks[i].banks = 0
+            if Self.expanded && pool.blocks[i].owner != 0 {
+                invalidateDirectory(Int(pool.blocks[i].owner))
+            }
             dirty = true
         }
     }
@@ -276,6 +295,49 @@ struct DataVolume {
     }
 
     #if PACKAGES && XFCE
+    // CRC32(A || B) = shift(CRC32(A), count(B)) XOR CRC32(B).
+    // A full directory chunk is 2^16 bytes. Square the one-byte
+    // zero-input transformation 16 times, once for the entire boot.
+    private typealias CRCShift = InlineArray<32, UInt32>
+    private static func apply(_ transform: borrowing CRCShift, _ input: UInt32) -> UInt32 {
+        var value: UInt32 = 0
+        for i in 0..<32 where input & (1 << i) != 0 { value ^= transform[i] }
+        return value
+    }
+
+    private static let shiftChunk: CRCShift = {
+        var shift = CRCShift(repeating: 0)
+        for i in 0..<32 {
+            let n: UInt32 = 1 << i
+            shift[i] = (n >> 8) ^ table[Int(n & 255)]
+        }
+        for _ in 0..<16 {
+            let prior = shift
+            for i in 0..<32 { shift[i] = apply(prior, prior[i]) }
+        }
+        return shift
+    }()
+
+    private mutating func writeDirectory(_ data: Span<UInt8>, to bank: UInt64, at offset: Int,
+                                         after crc: UInt64) -> UInt64? {
+        let sector = bank + 1 + UInt64(offset / 512)
+        let index = offset / 65536
+        let bit: UInt8 = bank == 1 ? 1 : 2
+        if !Self.expanded || parts[index].banks & bit == 0 {
+            guard VirtioBlock.write(sector, from: data) else { return nil }
+            if !Self.expanded { return Self.crc(data, after: crc) }
+            parts[index].checksum = UInt32(Self.crc(data))
+        }
+        var prefix = UInt32(crc)
+        if data.count == 65536 {
+            prefix = Self.apply(Self.shiftChunk, prefix)
+        } else {
+            // Only the final chunk can have a short length.
+            for _ in 0..<data.count { prefix = (prefix >> 8) ^ Self.table[Int(prefix & 255)] }
+        }
+        return UInt64(prefix ^ parts[index].checksum)
+    }
+
     // Bank 4 stores CRC32 of the sequence of little-endian CRC32s of
     // its 64 KiB blocks. A small write need only hash its own blocks.
     private static func fold(_ previous: UInt32, _ checksum: UInt32) -> UInt32 {
@@ -874,8 +936,18 @@ struct DataVolume {
         let candidates = active
         let bit: UInt8 = start == 1 ? 1 : 2
         if Self.expanded {
+            // Growing a short last chunk into a full one or trimming a
+            // suffix requires fresh zeroed padding, even across sparse gaps.
+            var last = candidates.upperBound
+            while last > candidates.lowerBound && entries[last - 1].name.count == 0 { last -= 1 }
+            let length = max(1, last - candidates.lowerBound) * 512
+            for j in 0..<parts.count {
+                let n = min(directory.count, max(0, length - j * directory.count))
+                if n != parts[j].length { parts[j] = DirectoryPart(length: n) }
+            }
             guard store.plan(entries, candidates, Self.blockCount) else { return false }
             for i in candidates where PackageStore.live(entries[i]) {
+                if store.saved[i].first != store.saved[i].planned { invalidateDirectory(i) }
                 let item = entries[i]
                 if staged == i {
                     guard store.saved[i].planned == 0 else { return false }
@@ -887,6 +959,7 @@ struct DataVolume {
                     // Prefix writes can destroy a mirror even after a
                     // truncate or unlink frees the staging reservation.
                     if store.saved[i].first < store.overwritten {
+                        invalidateDirectory(i)
                         store.saved[i].mirrored = false
                         for b in item.run { pool.blocks[b].banks &= ~bit }
                     }
@@ -899,9 +972,26 @@ struct DataVolume {
         let candidates = Self.slots
         let directoryLength = directory.count
         #endif
+        #if PACKAGES && XFCE
         var directoryCRC: UInt64 = 0
         var pos = 0
+        #else
+        let pos = 0
+        #endif
         for i in candidates where entries[i].name.count > 0 {
+            let absolute = (i - Self.slots.lowerBound) * 512
+            #if PACKAGES && XFCE
+            while absolute - pos >= directory.count {
+                guard let crc = writeDirectory(directory.span, to: start, at: pos, after: directoryCRC) else { return false }
+                directoryCRC = crc
+                pos += directory.count
+                if !Self.expanded || parts[pos / directory.count].banks & bit == 0 {
+                    directory = Directory(repeating: 0)
+                }
+            }
+            directoryLength = absolute + 512
+            if Self.expanded && parts[pos / directory.count].banks & bit != 0 { continue }
+            #endif
             let item = entries[i]
             let backing = item.backing(i)
             let kind: UInt8 = item.isDirectory ? 1 : item.isSymlink ? 2 : item.linked != nil ? 3 : 0
@@ -909,17 +999,9 @@ struct DataVolume {
                   (1...255).contains(item.name.count), !(item.isDirectory && item.isSymlink),
                   item.size >= 0, Self.valid(kind: kind, mode: item.attributes.mode, size: UInt64(item.size), backing: backing)
             else { return false }
-            let absolute = (i - Self.slots.lowerBound) * 512
-            while absolute - pos >= directory.count {
-                guard VirtioBlock.write(start + 1 + UInt64(pos / 512), from: directory.span) else { return false }
-                directoryCRC = Self.crc(directory.span, after: directoryCRC)
-                pos += directory.count
-                directory = Directory(repeating: 0)
-            }
             let offset = absolute - pos
             directory[offset] = UInt8(item.name.count)
             #if PACKAGES && XFCE
-            directoryLength = absolute + 512
             if let target = item.linked {
                 guard Self.slots.contains(target), entries[target].name.count > 0,
                       entries[target].linked == nil, !entries[target].isDirectory,
@@ -1048,9 +1130,13 @@ struct DataVolume {
             #endif
         }
         let tail = directory.span.extracting(0..<(directoryLength - pos))
-        guard VirtioBlock.write(start + 1 + UInt64(pos / 512), from: tail),
+        #if PACKAGES && XFCE
+        guard let checksum = writeDirectory(tail, to: start, at: pos, after: directoryCRC),
               VirtioBlock.flush() else { return false }
-        let checksum = Self.crc(tail, after: directoryCRC)
+        #else
+        guard VirtioBlock.write(start + 1, from: tail), VirtioBlock.flush() else { return false }
+        let checksum = Self.crc(tail)
+        #endif
         let magic = Self.magic.utf8Span.span
         for i in 0..<8 { header[i] = magic[i] }
         #if PACKAGES && XFCE
@@ -1070,6 +1156,9 @@ struct DataVolume {
         // even when the final header write fails.
         let flushed: UInt8 = start == 1 ? 1 : 2
         #if XFCE
+        if Self.expanded {
+            for j in 0..<PackagePool.count(directoryLength) { parts[j].banks |= flushed }
+        }
         store.staged = nil
         store.overwritten = 0
         for i in candidates where entries[i].name.count > 0 || (Self.expanded && PackageStore.live(entries[i])) {
