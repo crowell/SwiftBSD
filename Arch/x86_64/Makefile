@@ -187,6 +187,12 @@ $(OUT)/threads.img: Tests/threads.py Tests/threads.c Tools/pack-base.py Config/r
 smoke-threads: $(OUT)/Full.img $(OUT)/threads.img $(MACHINE)
 	python3 Tests/threads.py run $(X86_DEVICES) $(X86_VOLUME) -nic none
 
+.PHONY: smoke-ipc
+$(OUT)/ipc.img: Tests/threads.py Tests/rights.c Tests/pty.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build-ipc $(CLANG) $(OUT)/base.txz $@
+smoke-ipc: $(OUT)/Xfce.img $(OUT)/ipc.img $(MACHINE)
+	python3 Tests/threads.py run-ipc $(X86_DEVICES) $(X86_VOLUME) -nic none
+
 XFCE_IMAGE = .build/xfce/amd64/xfce.img
 $(XFCE_IMAGE): $(OUT)/rescue Tools/pack-base.py Tools/desktop/repository.py Tools/desktop/stage.py Tools/desktop/panel.sh Config/rc.conf Config/fstab Config/resolv.conf
 	python3 Tools/desktop/stage.py x86_64 --image --xfce

@@ -417,6 +417,17 @@ smoke-threads-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-threads
 check-threads: test-umtx smoke-threads smoke-threads-x86_64
 
+# Run IPC tests on the local-socket kernel without package downloads,
+# graphical devices, networking or persistent storage.
+.PHONY: smoke-ipc smoke-ipc-x86_64 check-ipc
+.build/ipc.img: Tests/threads.py Tests/rights.c Tests/pty.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+	python3 Tests/threads.py build-ipc $(CLANG) .build/base.txz $@
+smoke-ipc: .build/xfce.elf .build/ipc.img $(QEMU_DEP)
+	python3 Tests/threads.py run-ipc $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device
+smoke-ipc-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-ipc
+check-ipc: smoke-ipc smoke-ipc-x86_64
+
 # The desktop uses a distinct kernel/volume. Switching accelerators never
 # reuses the other interrupt controller or changes any persistent disk.
 XFCE_IMAGE = .build/xfce/aarch64/xfce.img

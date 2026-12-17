@@ -1,4 +1,4 @@
-"""Cross-link a pthread probe and run it on a disposable FreeBSD guest image."""
+"""Cross-link and run the pthread or IPC probes on a disposable FreeBSD image."""
 import hashlib
 import os
 from pathlib import Path
@@ -11,7 +11,12 @@ import tempfile
 import time
 
 
-def build(clang, archive, image):
+# Fixed guest program names, source files and serial success markers.
+THREADS = (("pthread", "Tests/threads.c"),)
+IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"))
+
+
+def build(clang, archive, image, probes=THREADS):
     base = runpy.run_path("Tools/pack-base.py")
     if image.suffix != ".img" or image.resolve() == archive.resolve():
         raise SystemExit("Expected a separate test image")
@@ -29,29 +34,39 @@ def build(clang, archive, image):
         source.seek(0)
         subprocess.run(["tar", "-xJf", "-", "-C", root, "./usr/include", "./usr/lib",
                         "./lib", "./libexec"], stdin=source, check=True)
-        program = root / "pthread-probe"
-        subprocess.run([clang, f"--target={cpu}-unknown-freebsd15.2", f"--sysroot={root}",
-                        "-fuse-ld=lld", "-pthread", "-fPIE", "-pie", "-Wall", "-Werror",
-                        "Tests/threads.c", "-o", program], check=True)
+        for name, path in probes:
+            links = ["-pthread"] if name == "pthread" else []
+            subprocess.run([clang, f"--target={cpu}-unknown-freebsd15.2", f"--sysroot={root}",
+                            "-fuse-ld=lld", *links, "-fPIE", "-pie", "-Wall", "-Werror",
+                            path, "-o", root / (name + "-probe")], check=True)
         source.seek(0)
         with (root / "test.img").open("wb") as output:
             output.write(bytes(base["HEADER"].size))
             nodes = base["payloads"](source, output)
             base["add_site"](nodes, output, site)
-            member = tarfile.TarInfo("./usr/bin/pthread-probe")
-            member.mode = 0o755
-            path = base["absolute"](member.name)
-            if path in nodes:
-                raise SystemExit("Test binary would replace a release file")
-            data = program.read_bytes()
-            output.write(bytes(-output.tell() % 4096))
-            nodes[path] = base["Node"](member, output.tell(), len(data))
-            output.write(data)
+            for name, _ in probes:
+                program = root / (name + "-probe")
+                member = tarfile.TarInfo("./usr/bin/" + program.name)
+                member.mode = 0o755
+                path = base["absolute"](member.name)
+                if path in nodes:
+                    raise SystemExit("Test binary would replace a release file")
+                data = program.read_bytes()
+                output.write(bytes(-output.tell() % 4096))
+                nodes[path] = base["Node"](member, output.tell(), len(data))
+                output.write(data)
             base["finish"](machine, nodes, output)
         (root / "test.img").replace(image)
 
 
-def run(argv):
+def run(argv, probes=THREADS):
+    commands = [""]  # Accept /bin/sh at the single-user prompt.
+    expected = [b"System halted"]
+    for name, _ in probes:
+        commands.extend([f"/usr/bin/{name}-probe", f"echo {name}-status=$?"])
+        expected.extend([f"{name} probe passed".encode(), f"{name}-status=0".encode()])
+    commands.append("/sbin/reboot -pq")
+    script = ("\n".join(commands) + "\n").encode("ascii")
     output = bytearray()
     sent = login = False
     deadline = time.monotonic() + 180
@@ -75,25 +90,27 @@ def run(argv):
                     login = True
                 if not sent and (b"RETURN for /bin/sh:" in output or
                                  (login and b"root@swiftbsd:~ # " in output)):
-                    guest.stdin.write(b'\n/usr/bin/pthread-probe\necho pthread-status=$?\n/sbin/reboot -pq\n')
+                    guest.stdin.write(script)
                     guest.stdin.flush()
                     sent = True
             else:
-                raise SystemExit("Timed out running pthread probe")
+                raise SystemExit("Timed out running guest probes")
             code = guest.wait(timeout=2)
         finally:
             if guest.poll() is None:
                 guest.kill()
     lines = output.splitlines()
-    if code or not sent or any(line not in lines for line in
-                               (b"pthread probe passed", b"pthread-status=0", b"System halted")):
-        raise SystemExit("pthread probe failed")
+    missing = [marker.decode() for marker in expected if marker not in lines]
+    if code or not sent or missing:
+        raise SystemExit(f"Guest checks failed (QEMU status {code}, missing {missing})")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 5 and sys.argv[1] == "build":
-        build(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
-    elif len(sys.argv) >= 3 and sys.argv[1] == "run":
-        run(sys.argv[2:])
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    probes = IPC if command.endswith("-ipc") else THREADS
+    if len(sys.argv) == 5 and command in ("build", "build-ipc"):
+        build(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), probes)
+    elif len(sys.argv) >= 3 and command in ("run", "run-ipc"):
+        run(sys.argv[2:], probes)
     else:
-        raise SystemExit("usage: threads.py build CLANG BASE.txz TEST.img | run QEMU [flags...]")
+        raise SystemExit("usage: threads.py build[-ipc] CLANG BASE.txz TEST.img | run[-ipc] QEMU [flags...]")
