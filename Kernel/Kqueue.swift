@@ -4,6 +4,7 @@ struct Kqueue {
     struct Wait {
         fileprivate var id: UInt64 = 0
         fileprivate var end: UInt64?
+        var pollEnd: UInt64?
     }
     struct Status {
         var data: UInt64 = 0
@@ -104,13 +105,14 @@ struct Kqueue {
             }
         }
     }
-    static func readable(_ index: Int, now: UInt64, probe: Probe) -> Bool {
-        access { pool in pool.queues[index].hasEvent(now, probe) }
+    static func readable(_ index: Int, now: UInt64, next: inout UInt64?, probe: Probe) -> Bool {
+        access { pool in pool.queues[index].hasEvent(now, &next, probe) }
     }
-    private func hasEvent(_ now: UInt64, _ probe: Probe) -> Bool {
+    private func hasEvent(_ now: UInt64, _ next: inout UInt64?, _ probe: Probe) -> Bool {
         for i in 0..<notes.count {
             guard var note = notes[i], note.enabled else { continue }
             if Self.sample(&note, now, probe) != nil { return true }
+            if let due = note.due { next = min(next ?? due, due) }
         }
         return false
     }
@@ -144,9 +146,8 @@ struct Kqueue {
         guard let slot = match ?? empty else { return 12 }
         var note = notes[slot] ?? Note(event: event)
         if adding {
-            let token = note.event.token
+            guard flags & 0x200 == 0 else { return 22 }
             note = Note(event: event)
-            if flags & 0x200 != 0 && match != nil { note.event.token = token }
             note.event.flags &= Self.once | Self.clear | Self.dispatch | Self.add
             switch event.filter {
             case Self.read, Self.write:
@@ -172,9 +173,11 @@ struct Kqueue {
             default: return 22
             }
         }
+        if flags & 0x200 == 0 { note.event.token = event.token }
         if flags & Self.enable != 0 { note.enabled = true }
         if flags & Self.disable != 0 { note.enabled = false }
         if event.filter == Self.user {
+            note.event.data = event.data
             let bits = event.options & 0x00ff_ffff
             switch event.options >> 30 {
             case 1: note.event.options &= bits

@@ -1137,6 +1137,7 @@ struct Filesystem {
         return Table.file(handle.slot)?.node
     }
 
+    var pollTimer: UInt64?
     private var queueFDs = 0
     private mutating func close(_ fd: Int) {
         guard let handle = descriptors[fd] else { return }
@@ -1937,7 +1938,9 @@ struct Filesystem {
         case .local(let i, _, _): return Table.access { $0.local.poll(i, events) }
         #endif
         case .kqueue(let index):
-            let ready = Kqueue.readable(index, now: clock_ticks()) { eventStatus($0, writing: $1) }
+            var timer = pollTimer
+            let ready = Kqueue.readable(index, now: clock_ticks(), next: &timer) { eventStatus($0, writing: $1) }
+            pollTimer = timer
             return ready ? events & 0x41 : 0
         case .channel(let index, _, _): return Pipes.poll(index, events)
         case .console:

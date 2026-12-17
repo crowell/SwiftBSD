@@ -481,8 +481,14 @@ struct Scheduler {
                         continue
                     }
                 }
-                guard let check = IOWait.scan(r, fs: &task.process.fs, deadline: &task.timeout,
+                // A timer on a polled kqueue may wake the caller before
+                // its own deadline. Keep the original timeout across retries.
+                task.process.fs.pollTimer = nil
+                if !retrying { task.eventWait.pollEnd = nil }
+                guard let check = IOWait.scan(r, fs: &task.process.fs, deadline: &task.eventWait.pollEnd,
                                               now: clock_ticks(), hz: SystemInfo.frequency) else {
+                    task.timeout = task.eventWait.pollEnd
+                    if let due = task.process.fs.pollTimer { task.timeout = min(task.timeout ?? due, due) }
                     task.state = .io
                     task.retry = true
                     return
