@@ -100,10 +100,19 @@ sync""", "created-by-arm64", "written-by-amd64", "65536")
         newer = max(snapshot(1), snapshot(16385))[1]
         raw.seek((newer + 1) * 512)
         raw.write(b"\xff")
+    initialize(disk)  # Host validator accepts the surviving generation too.
     boot(amd, disk, """cd /data/project
 test ! -e final && test ! -e block && echo recovered
 cat two""", "recovered", "created-by-arm64", "written-by-amd64")
 
+    with disk.open("r+b") as raw:
+        for sector in (1, 16385):
+            raw.seek(sector * 512)
+            raw.write(b"broken")
+    damaged = disk.read_bytes()
+    initialize(disk, valid=False)
+    if disk.read_bytes() != damaged:
+        sys.exit("Damaged snapshots were overwritten")
     with disk.open("r+b") as raw:
         raw.write(b"unknown disk")
     before = disk.read_bytes()

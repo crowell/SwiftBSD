@@ -49,6 +49,21 @@ struct CredentialTests {
         precondition(call(79, 3, 8) == .value(3))
         precondition(UserSpace.data.withLock { [$0[8], $0[12], $0[16]] } == [9, 21, 40])
 
+        // The compatibility ABI takes the effective gid from the first
+        // element. Reject -1 without replacing either set of groups.
+        UserSpace.data.withLock { bytes in
+            for i in 8..<12 { bytes[i] = 255 }
+            bytes[12] = 7
+        }
+        precondition(call(80, 2, 8) == .error(22))
+        precondition(call(43) == .value(9) && identity.groups.effective == 9)
+        precondition(call(595) == .value(2) && !identity.groups.contains(7))
+        precondition(identity.groups.contains(21) && identity.groups.contains(40))
+        var legacy = identity
+        UserSpace.data.withLock { $0[8] = 254 }
+        precondition(legacy.call(.init(x0: 2, x1: 8, x2: 0, x8: 80)) == .value(0))
+        precondition(legacy.groups.effective == 0xffff_fffe && legacy.groups.contains(7))
+
         var child = identity
         precondition(call(183, 11) == .value(0) && call(24) == .value(0))
         precondition(call(25) == .value(11) && call(183, 0) == .value(0))

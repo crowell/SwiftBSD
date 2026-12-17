@@ -606,6 +606,9 @@ struct Filesystem {
         }
 
         func access(_ requested: UInt64, uid: UInt64, groups: borrowing GroupSet) -> UInt64? {
+            #if STORAGE
+            if requested & 2 != 0 && mount == 4 && Filesystem.dataFailed { return 30 }
+            #endif
             if let info = metadata {
                 if requested & 2 != 0 { return 30 } // EROFS
                 let file = FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode)
@@ -742,15 +745,47 @@ struct Filesystem {
         typealias Volume = DataVolume.Files
         var bytes = DataVolume.Payload(repeating: 0)
         var disk = DataVolume()
+        // One operation can rename two entries or write one payload.
+        // Keep rollback state in the table, never on a caller's stack.
+        var failed = false
+        private var savedVolume = Volume(repeating: TemporaryFile())
+        private var savedIndex: Int?
+        private var savedBytes = InlineArray<65536, UInt8>(repeating: 0)
+
+        private mutating func snapshot(_ index: Int, payload: Bool) {
+            if !disk.dirty {
+                savedVolume = volume
+                disk.dirty = true
+            }
+            if payload && savedIndex == nil {
+                savedIndex = index
+                let start = index * Self.capacity
+                for j in 0..<savedVolume[index].size { savedBytes[j] = bytes[start + j] }
+            }
+        }
+
+        mutating func commitPending() -> Bool {
+            guard disk.dirty else { return true }
+            defer { savedIndex = nil }
+            if !failed && disk.commit(volume, bytes) { return true }
+            if let i = savedIndex {
+                let start = i * Self.capacity
+                for j in 0..<savedVolume[i].size { bytes[start + j] = savedBytes[j] }
+            }
+            volume = savedVolume
+            disk.dirty = false
+            failed = true
+            return false
+        }
         #else
         typealias Volume = InlineArray<32, TemporaryFile>
         var bytes = InlineArray<2097152, UInt8>(repeating: 0)
         #endif
         static func onDisk(_ parent: Int) -> Bool { parent == -4 || parent >= volatileSlots.upperBound }
 
-        mutating func changed(_ index: Int) {
+        mutating func changed(_ index: Int, payload: Bool = false) {
             #if STORAGE
-            if Self.onDisk(index) { disk.dirty = true }
+            if Self.onDisk(index) { snapshot(index, payload: payload) }
             #endif
         }
 
@@ -774,10 +809,10 @@ struct Filesystem {
             // Zero holes, including stale bytes after truncate or slot reuse.
             let start = index * Self.capacity
             let old = volume[index].size
+            changed(index, payload: true)
             if length > old {
                 for i in old..<length { bytes[start + i] = 0 }
             }
-            changed(index)
             volume[index].size = length
         }
 
@@ -793,7 +828,7 @@ struct Filesystem {
             guard offset <= capacity, input.count <= capacity - offset else { return .error(27) }
             return access { table in
                 if offset > table.volume[index].size { table.setSize(index, offset) }
-                table.changed(index)
+                table.changed(index, payload: true)
                 let start = index * capacity + offset
                 for i in 0..<input.count { table.bytes[start + i] = input[i] }
                 table.volume[index].size = max(table.volume[index].size, offset + input.count)
@@ -915,10 +950,6 @@ struct Filesystem {
     private mutating func install(_ node: Node, flags: UInt32, at fd: Int, slot: Int) {
         Table.access { table in
             if let i = node.temporaryIndex {
-                if flags & 0x400 != 0 && !table.volume[i].isDirectory {
-                    table.volume[i].size = 0
-                    table.changed(i)
-                }
                 table.volume[i].opens += 1
             }
             table.files[slot] = File(node: node, flags: flags & 15)
@@ -1165,10 +1196,10 @@ struct Filesystem {
         Table.access { $0.disk.mount(&$0.volume, &$0.bytes) }
     }
 
+    static var dataFailed: Bool { Table.access { $0.failed } }
+
     static func sync() -> Bool {
-        Table.access { table in
-            !table.disk.dirty || table.disk.commit(table.volume, table.bytes)
-        }
+        Table.access { $0.commitPending() && !$0.failed }
     }
 
     #if GRAPHICS && MULTIUSER
@@ -1196,6 +1227,7 @@ struct Filesystem {
 
     static func saveNote(_ text: Span<UInt8>) -> ResultCode {
         guard dataMounted else { return .error(19) }
+        guard !dataFailed else { return .error(30) }
         guard text.count <= 552 else { return .error(27) }
         guard validNote(text) else { return .error(22) }
         let name = "notes.txt".utf8Span.span
@@ -1277,16 +1309,18 @@ struct Filesystem {
     private func create(in dir: Directory, name: TemporaryFile.Name, mode: UInt64,
                         uid: UInt64, directory: Bool) -> Lookup {
         guard let parent = dir.temporaryParent else { return .error(30) }
+        guard uid < UInt32.max && groups.effective < UInt32.max else { return .error(22) }
         if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
-        return Table.edit(parent) { volume in
-            let slots = Table.onDisk(parent) ? Table.volatileSlots.upperBound..<volume.count : Table.volatileSlots
-            for i in slots where volume[i].opens == 0 && volume[i].name.count == 0 {
-                volume[i].name = name
-                volume[i].parent = parent
-                volume[i].isDirectory = directory
+        return Table.access { table in
+            let slots = Table.onDisk(parent) ? Table.volatileSlots.upperBound..<table.volume.count : Table.volatileSlots
+            for i in slots where table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
+                table.changed(i)
+                table.volume[i].name = name
+                table.volume[i].parent = parent
+                table.volume[i].isDirectory = directory
                 let bits = mode & ~mask & (directory ? 0o1777 : 0o777)
-                volume[i].attributes = FilePermissions(uid: uid, gid: groups.effective, mode: bits)
-                volume[i].size = 0
+                table.volume[i].attributes = FilePermissions(uid: uid, gid: groups.effective, mode: bits)
+                table.volume[i].size = 0
                 return .found(directory ? .dir(.scratch(i)) : .temporary(i))
             }
             return .error(28) // ENOSPC
@@ -1462,6 +1496,13 @@ struct Filesystem {
             if node == .tty && line.foreground == nil { return .error(6) }
             entry = node == .tty ? .console : node
         }
+        if flags & 0x400 != 0, case .temporary(let i) = entry {
+            _ = Table.resize(i, 0)
+        }
+        #if STORAGE
+        // A failed create or truncate must not consume a descriptor.
+        guard Table.access({ $0.commitPending() }) else { return .error(5) }
+        #endif
         install(entry, flags: flags, at: target, slot: slot)
         return .value(UInt64(target))
     }
@@ -1728,7 +1769,7 @@ struct Filesystem {
         let result = perform(r, uid: uid, mayYield: mayYield)
         #if STORAGE
         // Commit only after all file-table and userspace borrows have ended.
-        if !Self.sync() && result != nil { return .error(5) }
+        if !Table.access({ $0.commitPending() }) { return .error(5) }
         #endif
         return result
     }
@@ -1954,9 +1995,16 @@ struct Filesystem {
                     target.offset = Int(r.x3)
                 }
                 let (result, next) = Self.write(target, r)
+                #if STORAGE
+                guard Table.access({ $0.commitPending() }) else { return .error(5) }
+                #endif
                 if r.x8 != 476 { Table.access { $0.files[handle.slot]?.offset = next } }
                 return result
-            case 95: return file.node.stream ? .error(22) : .value(0) // no pending writes
+            case 95: // fsync
+                #if STORAGE
+                if file.node.mount == 4 && !Self.sync() { return .error(5) }
+                #endif
+                return file.node.stream ? .error(22) : .value(0)
             case 480: // ftruncate
                 guard let i = file.node.temporaryIndex, file.flags & 3 != 0 else { return .error(22) }
                 return Table.resize(i, r.x1)

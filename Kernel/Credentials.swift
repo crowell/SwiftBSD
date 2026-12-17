@@ -125,6 +125,9 @@ struct Credentials {
                     return true
                 }) == true else { return .error(14) }
             }
+            // Legacy setgroups also chooses the owner group of newly created
+            // files. As with setegid, never install the chown sentinel.
+            guard next.effective < UInt32.max else { return .error(22) }
             groups = next
             group.effective = next.effective
         default: return nil

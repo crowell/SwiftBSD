@@ -131,6 +131,9 @@ struct DataVolume {
         var block = Block(repeating: 0)
         for i in Self.slots where files[i].name.count > 0 {
             let item = files[i]
+            guard item.attributes.uid < UInt32.max, item.attributes.gid < UInt32.max,
+                  item.parent == -4 || Self.slots.contains(item.parent),
+                  (1...255).contains(item.name.count), (0...65536).contains(item.size) else { return false }
             let offset = (i - Self.slots.lowerBound) * 512
             directory[offset] = UInt8(item.name.count)
             directory[offset + 1] = item.parent == -4 ? 0 : UInt8(item.parent)

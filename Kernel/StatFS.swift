@@ -68,12 +68,14 @@ enum Mounts {
             // Each file or subdirectory reserves one fixed slot. Unlinked
             // files remain charged while an open description references them.
             let free = UInt64(usage.capacity - usage.used)
+            #if STORAGE
             if id == 4 {
-                volume(143, "swiftbsd", "/dev/vtbd0", "/data", flags: 0x100c,
+                volume(143, "swiftbsd", "/dev/vtbd0", "/data", flags: Filesystem.dataFailed ? 0x100d : 0x100c,
                        block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
                        files: UInt64(usage.capacity + 1), available: free)
                 return
             }
+            #endif
             volume(135, "tmpfs", "tmpfs", "/tmp", flags: 0x100c,
                    block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
                    files: UInt64(usage.capacity + 1), available: free)

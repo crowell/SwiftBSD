@@ -226,7 +226,7 @@ struct Process {
             guard uid == 0 else { return .error(1) }
             guard r.x0 & 0x4008 != 0 else { return .error(45) }
             #if STORAGE
-            if !Filesystem.sync() { return .error(5) }
+            if r.x0 & 4 == 0 && !Filesystem.sync() { return .error(5) } // RB_NOSYNC
             #endif
             Console.write("System halted\n")
             power_off()

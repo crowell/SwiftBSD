@@ -62,6 +62,7 @@ extension Span where Element == UInt8 {
         return true
     }
 }
+#if !STORAGE
 @main
 struct FSTests {
     static func expectExecError(_ fs: Filesystem, _ path: UInt64, _ expected: UInt64, uid: UInt64 = 0) {
@@ -1010,3 +1011,5 @@ struct FSTests {
         precondition(call(10, path("/tmp/group")) == .value(0))
     }
 }
+
+#endif

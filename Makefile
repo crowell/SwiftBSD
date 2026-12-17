@@ -344,3 +344,10 @@ check-notes: .build/desktop.elf .build/site.img $(QEMU_DEP)
 	$(MAKE) -f Arch/x86_64/Makefile check-notes \
 	    ARM_COMMAND="$(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET) $(DISK_FLAGS) $(ARM_BLOCK) $(ARM_SCREEN)" \
 	    DATA_DISK=@DISK@ QEMU_X86="$(QEMU_X86)"
+
+.build/test-Storage: Tests/FilesystemTests.swift Tests/StorageTests.swift Kernel/Filesystem.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift Kernel/DataVolume.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -O -DSTORAGE -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
+.PHONY: test-storage
+test-storage: .build/test-Storage
+	$<
+test: test-storage
