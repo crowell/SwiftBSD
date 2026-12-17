@@ -63,5 +63,22 @@ Connect the serial console at 115200 baud, 8N1. The UART probe checks the
 scratch register and cannot confirm that a cable or terminal is connected.
 A USB serial adapter on the target PC cannot replace COM1. There is no
 display or USB keyboard driver after handoff. The kernel runs on a single
-CPU with volatile storage. Physical power-off is unsupported. Timer
-preemption and positive sleep intervals currently require QEMU TCG on x86_64.
+CPU with volatile storage. Physical power-off is unsupported. Outside
+supported QEMU TCG configurations, scheduling is cooperative. Short,
+bounded TSC polling intervals allow the scheduler to wait for deadlines
+if the counter is calibrated and advancing. This consumes CPU while idle.
+
+`make check-intel` uses an emulated Broadwell CPU with the hypervisor bit
+hidden. It verifies a full login, a sleep spanning multiple polling intervals,
+and a halted CPU with interrupts masked. A private QEMU monitor checks the
+final CPU state. This exercises the fallback path under emulation.
+
+## Console login image
+
+Use `make image-login-uefi` at the repository root to build the self-contained
+800 MiB GPT disk at `.build/uefi/Multi.img`. It uses the same full-volume
+loader as `Full.img` and boots the kernel with the ordinary FreeBSD init path.
+`make multi-user-uefi` boots it in QEMU, and `make smoke-login-uefi` verifies a
+fresh local login through getty, PAM, and the shell. The initial root account
+has no password. Keep the guest isolated. Use the whole image for testing,
+since the EFI application needs `BASE.IMG` on its boot volume.
