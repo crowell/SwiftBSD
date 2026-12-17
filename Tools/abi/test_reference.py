@@ -1,5 +1,6 @@
 """Offline checks for reference image selection. No guest or downloads."""
 from pathlib import Path
+import runpy
 import unittest
 from unittest.mock import patch
 
@@ -7,6 +8,19 @@ import reference
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_library_traces_are_per_program(self):
+        suite = runpy.run_path(str(reference.ROOT / "Tests/threads.py"))
+        good = b"\tlibc.so.7 => /lib/libc.so.7 (0x200000)\r\n"
+        traces = b"".join(f"# LD_TRACE_LOADED_OBJECTS=1 {path} -?\r\n".encode() +
+                          good + f"# echo linked-{path}=$?\r\nlinked-{path}=0\r\n".encode()
+                          for path in suite["LINK_TARGETS"])
+        verify = suite["verify_links"]
+        verify(traces)
+        with self.assertRaisesRegex(SystemExit, "ypxfr"):
+            verify(traces.replace(good, b"", 1))
+        with self.assertRaisesRegex(SystemExit, "ypxfr"):
+            verify(traces.replace(good, good + b"libextra => not found\r\n", 1))
+
     @patch.object(reference, "programs")
     def test_stale_abi(self, programs):
         image = Path("abi.img")

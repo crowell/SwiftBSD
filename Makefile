@@ -429,7 +429,10 @@ smoke-abi-x86_64:
 check-abi: smoke-abi smoke-abi-x86_64
 
 .PHONY: check-reference
-check-reference: check-abi check-threads check-ipc
+# A single amd64 submake owns the Full.img shared by the ABI and pthread
+# tests. Independent recursive makes can both start writing it under -j.
+check-reference: test-umtx smoke-abi smoke-threads smoke-ipc
+	$(MAKE) -f Arch/x86_64/Makefile smoke-abi smoke-threads smoke-ipc
 	python3 -B Tools/abi/reference.py arm64 --also .build/threads.img --also .build/ipc.img $(REFERENCE_FLAGS)
 	python3 -B Tools/abi/reference.py amd64 --also .build/x86_64/threads.img --also .build/x86_64/ipc.img $(REFERENCE_FLAGS)
 
@@ -502,6 +505,7 @@ check-stack: .build/xfce-system.o
 .build/observe.elf: .build/observe.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
 observe-abi-arm64: .build/observe.elf .build/abi.img $(QEMU_DEP)
+	$(RM) .build/observe.json
 	python3 Tests/threads.py run-abi $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none >.build/observe.log || { tail -40 .build/observe.log; exit 1; }
 	python3 -B Tools/abi/observe.py arm64 .build/observe.log --json .build/observe.json
 observe-abi-amd64:

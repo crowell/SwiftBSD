@@ -60,7 +60,7 @@ main(void)
         CHECK(matches(sub, "b", a) && matches(sub, "c", b));
         CHECK(renameat2(sub, "b", sub, "c", AT_RENAME_EXCHANGE) == 0);
     } else {
-        CHECK(errno == EOPNOTSUPP);
+        CHECK(errno == EOPNOTSUPP && getenv("STOCK_FREEBSD_TEST") != NULL);
     }
     CHECK(matches(sub, "c", a) && matches(sub, "b", b));
     CHECK(renameat2(dir, "sub", dir, "new", 0) == 0);

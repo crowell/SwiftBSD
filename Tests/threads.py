@@ -61,6 +61,21 @@ def build(clang, archive, image, probes=THREADS):
         (root / "test.img").replace(image)
 
 
+LINK_TARGETS = ("/usr/libexec/ypxfr", "/usr/sbin/nfsdumpstate", "/usr/sbin/rpc.yppasswdd",
+                "/usr/sbin/rpc.ypupdated", "/usr/sbin/yp_mkdb", "/usr/sbin/yppush")
+
+
+def verify_links(output):
+    # Delimit each trace so a previous program's libc cannot satisfy it.
+    data = output.replace(b"\r", b"")
+    for path in LINK_TARGETS:
+        _, start, data = data.partition(f"LD_TRACE_LOADED_OBJECTS=1 {path} -?\n".encode())
+        trace, end, data = data.partition(f"\nlinked-{path}=0\n".encode())
+        if not start or not end or b"=> not found" in trace or not any(
+                line.strip().startswith(b"libc.so.7 => /lib/libc.so.7 (0x") for line in trace.splitlines()):
+            raise SystemExit(f"Missing or incomplete runtime linker trace for {path}")
+
+
 def run(argv, probes=THREADS):
     commands = [""]  # Accept /bin/sh at the single-user prompt.
     expected = [b"System halted"]
@@ -70,8 +85,7 @@ def run(argv, probes=THREADS):
     # Exercise real PT_INTERP placement for the six largest release ELF
     # layouts. Trace library resolution without starting any RPC services.
     if probes is ABI:
-        for path in ("/usr/libexec/ypxfr", "/usr/sbin/nfsdumpstate", "/usr/sbin/rpc.yppasswdd",
-                     "/usr/sbin/rpc.ypupdated", "/usr/sbin/yp_mkdb", "/usr/sbin/yppush"):
+        for path in LINK_TARGETS:
             commands.extend([f"LD_TRACE_LOADED_OBJECTS=1 {path} -?", f"echo linked-{path}=$?"])
             expected.append(f"linked-{path}=0".encode())
     commands.append("/sbin/reboot -pq")
@@ -110,8 +124,8 @@ def run(argv, probes=THREADS):
                 guest.kill()
     lines = output.splitlines()
     missing = [marker.decode() for marker in expected if marker not in lines]
-    if probes is ABI and b"=> not found" in output:
-        raise SystemExit("Unresolved shared object in the runtime linker survey")
+    if probes is ABI:
+        verify_links(output)
     if code or not sent or missing:
         raise SystemExit(f"Guest checks failed (QEMU status {code}, missing {missing})")
 
