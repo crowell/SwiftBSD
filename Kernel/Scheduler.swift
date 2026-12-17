@@ -377,7 +377,9 @@ struct Scheduler {
             #if NETWORK
             if Network.service() { wakeIO() }
             #endif
-            #if GRAPHICS
+            #if GRAPHICS && FRAMEBUFFER
+            if Framebuffer.poll() { wakeIO() }
+            #elseif GRAPHICS
             Display.tick()
             #endif
             let now = clock_ticks()

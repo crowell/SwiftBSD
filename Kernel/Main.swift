@@ -42,7 +42,9 @@ func kernelMain() {
     if Filesystem.mountData() { Console.write("Mounted /data on virtio-blk\n") }
     else { Console.write("Data disk unavailable or invalid, /data offline\n") }
     #endif
-    #if GRAPHICS
+    #if GRAPHICS && FRAMEBUFFER
+    Framebuffer.start()
+    #elseif GRAPHICS
     Display.start()
     #endif
     #if NETWORK

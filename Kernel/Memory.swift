@@ -274,7 +274,35 @@ enum UserSpace {
         RAM.set(slot, prot == 0 ? UserPage.inaccessible : entry(pa, prot))
     }
 
+    #if GRAPHICS && FRAMEBUFFER
+    // The supervisor alias of a shared display page stays INVALID. Its
+    // software bits hold the mapping type and write ceiling. No copyin,
+    // copyout, COW split or frame allocator operation touches these pages.
+    private static let video = UserPage.guardEntry << 1
+    private static let videoWrite = UserPage.inaccessible
+
+    static func installFramebuffer(_ address: UInt64, _ mapping: Framebuffer.Mapping) -> Bool {
+        guard let limit = mappingLimit(address, mapping.count, replacing: false) else { return false }
+        let tag = video | (mapping.writable ? videoWrite : 0)
+        var va = address
+        while va < limit {
+            let pa = mapping.start + (va - address)
+            RAM.set(slot(va) + tableBytes, pa | tag)
+            RAM.set(slot(va), entry(pa, mapping.protection))
+            va += page
+        }
+        flush_tlb()
+        return true
+    }
+    #endif
     private static func release(_ slot: UInt64) {
+        #if GRAPHICS && FRAMEBUFFER
+        if RAM.get(slot + tableBytes) & video != 0 {
+            RAM.set(slot, 0)
+            RAM.set(slot + tableBytes, 0)
+            return
+        }
+        #endif
         let pa = RAM.get(slot + tableBytes) & addressMask
         if pa != 0 {
             precondition(pa >= pool && pa < alias)
@@ -287,7 +315,12 @@ enum UserSpace {
     private static func resident() -> Int {
         var count = 0
         let table = leaves + tableBytes // guards have no backing frame
+        #if GRAPHICS && FRAMEBUFFER
+        // Only present supervisor aliases reserve physical frames.
+        for i in 0..<(end / page) where RAM.get(table + i * 8) & 1 != 0 { count += 1 }
+        #else
         for i in 0..<(end / page) where RAM.get(table + i * 8) != 0 { count += 1 }
+        #endif
         return count
     }
 
@@ -333,6 +366,13 @@ enum UserSpace {
                 continue
             }
             let old = RAM.get(from + tableBytes)
+            #if GRAPHICS && FRAMEBUFFER
+            if old & video != 0 {
+                RAM.set(to + tableBytes, old)
+                RAM.set(to, bits)
+                continue
+            }
+            #endif
             if old & UserPage.zeroOnFork != 0 {
                 let pa = acquire()
                 RAM.zero(pa, page)
@@ -525,6 +565,12 @@ enum UserSpace {
             while va < limit {
                 let bits = RAM.get(slot(va))
                 guard bits != 0 else { return false }
+                #if GRAPHICS && FRAMEBUFFER
+                let backing = RAM.get(slot(va) + tableBytes)
+                if backing & video != 0 && (prot == 5 || (prot == 3 && backing & videoWrite == 0)) {
+                    return false
+                }
+                #endif
                 // FreeBSD vm_map_protect skips regular guard entries.
                 if bits != UserPage.guardEntry && !UserPage.allows(prot, alias: RAM.get(slot(va) + tableBytes)) {
                     return false
@@ -545,6 +591,13 @@ enum UserSpace {
                 if RAM.get(slot(va)) != UserPage.guardEntry {
                     let backing = RAM.get(slot(va) + tableBytes)
                     let pa = backing & addressMask
+                    #if GRAPHICS && FRAMEBUFFER
+                    if backing & video != 0 {
+                        RAM.set(slot(va), prot == 0 ? UserPage.inaccessible : entry(pa, prot))
+                        va += page
+                        continue
+                    }
+                    #endif
                     if prot == 3 {
                         // A read-only mapping may have been shared at fork.
                         // Restore both writable views immediately if exclusive.
@@ -568,6 +621,9 @@ enum UserSpace {
         guard va < end, count <= end - va else { return false }
         var current = va
         while current < va + count {
+            #if GRAPHICS && FRAMEBUFFER
+            if RAM.get(slot(current) + tableBytes) & video != 0 { return false }
+            #endif
             let pte = RAM.get(slot(current))
             if !permits(pte, writing: writing && pte & copyOnWrite == 0) { return false }
             current = (current & ~mask) + page

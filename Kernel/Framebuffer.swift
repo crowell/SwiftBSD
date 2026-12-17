@@ -1,0 +1,215 @@
+#if GRAPHICS && FRAMEBUFFER
+// FreeBSD sys/sys/fbio.h and sys/dev/vt/hw/fb/vt_fb.c. The Xorg scfb
+// module uses its VT descriptor for both FBIOGTYPE and mmap(2).
+enum Framebuffer {
+    static let stride = UInt64(DisplayHardware.width * 4)
+    static let size = stride * UInt64(DisplayHardware.height)
+
+    // Only the first surface is scanout. Neither the two compositor
+    // surfaces nor the fw_cfg/virtio queues may enter a user page table.
+    struct Mapping {
+        let start: UInt64
+        let count: UInt64
+        let protection: UInt64
+        let writable: Bool
+
+        init?(offset: UInt64, count: UInt64, protection: UInt64, writable: Bool) {
+            guard Framebuffer.available, offset & 4095 == 0,
+                  offset < size, count > 0, count <= size - offset,
+                  protection == 1 || (writable && protection == 3) else { return nil }
+            self.start = display_frame() + offset
+            self.count = count
+            self.protection = protection
+            self.writable = writable
+        }
+    }
+
+    // Single CPU. Only bootstrap and synchronous syscall handlers touch
+    // this state, with interrupts masked. No callbacks may reschedule.
+    private struct State {
+        var attached = false
+        var input = DisplayInput()
+        var vt = VideoTerminal()
+    }
+    private nonisolated(unsafe) static var state = State()
+    private static func access<T>(_ body: (inout State) -> T) -> T {
+        unsafe body(&state)
+    }
+
+    static var available: Bool { access { $0.attached } }
+
+    static func start() {
+        let base = display_frame()
+        guard base != 0, base & 4095 == 0, size == 3_145_728,
+              base < display_dma(), display_dma() - base == 3 * size,
+              DisplayHardware.attach() else {
+            Console.write("Framebuffer unavailable, using serial\n")
+            return
+        }
+        access { state in
+            state.attached = true
+            if !state.input.start() { Console.write("Framebuffer input incomplete\n") }
+        }
+        Console.write("FreeBSD /dev/fb0 1024x768 XRGB8888 online\n")
+    }
+
+    static func number(_ argument: UInt64, _ value: UInt64, bytes: UInt64 = 4) -> ResultCode {
+        UserSpace.write(argument, bytes) { data in
+            for i in 0..<data.count { data[i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+        } ? .value(0) : .error(14)
+    }
+
+    static func ioctl(_ command: UInt64, _ argument: UInt64) -> ResultCode {
+        guard available else { return .error(6) }
+        switch command {
+        case 0x4018_4600, 0x400c_4674: // FBIOGTYPE, FBIO_GETRGBOFFS
+            let type = command == 0x4018_4600
+            let words: InlineArray<6, UInt64> = [
+                type ? 7 : 16, // FBTYPE_MEMCOLOR, or red channel offset
+                type ? UInt64(DisplayHardware.height) : 8,
+                type ? UInt64(DisplayHardware.width) : 0, 32, 0, size
+            ]
+            return UserSpace.write(argument, type ? 24 : 12) { data in
+                for i in 0..<data.count {
+                    data[i] = UInt8(truncatingIfNeeded: words[i / 4] >> (8 * (i % 4)))
+                }
+            } ? .value(0) : .error(14)
+        case 0x4004_466b: return number(argument, 0) // FBIO_GETWINORG
+        case 0x4008_466d: return number(argument, 0, bytes: 8) // FBIO_GETDISPSTART
+        case 0x4004_466f: return number(argument, stride) // FBIO_GETLINEWIDTH
+        default: return .error(25) // no palette, power management or mode setting
+        }
+    }
+
+    static func vtClose(_ slot: Int) {
+        access { state in
+            if state.vt.controller == slot { state.vt = VideoTerminal() }
+        }
+    }
+
+    static func vtIoctl(_ command: UInt64, _ argument: UInt64, slot: Int, writable: Bool) -> ResultCode {
+        if command & 0xff00 == 0x4600 {
+            guard access({ $0.vt.graphics }) else { return .error(25) }
+            return ioctl(command, argument)
+        }
+        return access { $0.vt.ioctl(command, argument, slot: slot, writable: writable) }
+    }
+
+    static func canMap(_ slot: Int) -> Bool {
+        access { $0.vt.graphics && $0.vt.controller == slot }
+    }
+
+    // Poll the actual QEMU keyboard. There is no path to the serial
+    // terminal queue, including when a process has both descriptors.
+    static func poll() -> Bool {
+        access { state in
+            guard state.attached, state.vt.controller != nil else { return false }
+            var input = state.input
+            input.poll({ state.vt.key($0, down: $1) }, { _, _, _ in })
+            state.input = input
+            return state.vt.count != 0
+        }
+    }
+
+    static func read(_ address: UInt64, _ count: UInt64) -> ResultCode {
+        if count == 0 { return .value(0) }
+        guard count <= Int.max else { return .error(22) }
+        guard poll() else { return .error(35) }
+        return access { $0.vt.read(address, Int(count)) }
+    }
+}
+
+// One physical seat and one VT, addressed as ttyv0 / VT 1. The open
+// description owns the graphics lease through dup and fork. A request
+// to switch to a different terminal fails, so no release signal is due.
+private struct VideoTerminal {
+    var controller: Int?
+    private(set) var graphics = false
+    private var mode: UInt64 = 0
+    private var raw = false
+    private var translation = DisplayKeyboard()
+    private var bytes = InlineArray<256, UInt8>(repeating: 0)
+    private var head = 0
+    private(set) var count = 0
+
+    mutating func ioctl(_ command: UInt64, _ argument: UInt64, slot: Int, writable: Bool) -> ResultCode {
+        switch command {
+        case 0x4004_634a: return Framebuffer.number(argument, 0x200) // CONS_GETVERS
+        case 0x4004_7601: return Framebuffer.number(argument, controller == nil ? 1 : UInt64(UInt32.max))
+        case 0x4004_7607, 0x4004_7608: return Framebuffer.number(argument, 1) // GETACTIVE, GETINDEX
+        case 0x2004_7605, 0x2004_7606: // VT_ACTIVATE, VT_WAITACTIVE
+            return argument == 1 || (command == 0x2004_7606 && argument == 0) ? .value(0) : .error(22)
+        case 0x4008_7603: return Framebuffer.number(argument, mode, bytes: 8) // VT_GETMODE
+        case 0x4004_4b09: return Framebuffer.number(argument, graphics ? 1 : 0) // KDGETMODE
+        case 0x4004_4b06: return Framebuffer.number(argument, raw ? 0 : 1) // KDGKBMODE
+        case 0x8008_7602, 0x2004_4b0a, 0x2004_4b07: break
+        default: return .error(25)
+        }
+        guard writable else { return .error(9) }
+        guard controller == nil || controller == slot else { return .error(1) }
+        switch command {
+        case 0x8008_7602: // VT_SETMODE
+            guard let proposed = UserSpace.read(argument, 8, { data -> UInt64 in
+                var value: UInt64 = 0
+                for i in 0..<8 { value |= UInt64(data[i]) << (8 * i) }
+                return value
+            }) else { return .error(14) }
+            if proposed & 255 == 0 { mode = 0 }
+            else {
+                guard proposed & 255 == 1, (1...128).contains((proposed >> 16) & 65535),
+                      (1...128).contains((proposed >> 32) & 65535) else { return .error(22) }
+                mode = proposed
+            }
+        case 0x2004_4b0a: // KDSETMODE
+            guard argument <= 2 else { return .error(22) }
+            graphics = argument == 1
+        default: // KDSKBMODE
+            guard argument <= 1 else { return .error(22) }
+            raw = argument == 0
+            translation = DisplayKeyboard()
+            count = 0
+        }
+        controller = graphics || raw || mode != 0 ? slot : nil
+        return .value(0)
+    }
+
+    private mutating func enqueue(_ byte: UInt8) {
+        bytes[(head + count) % bytes.count] = byte
+        count += 1
+    }
+
+    mutating func key(_ code: Int, down: Bool) {
+        if !raw {
+            if let byte = translation.translate(code, down: down), count < bytes.count { enqueue(byte) }
+            return
+        }
+        // Translate the extended virtio key codes to set 1 make/break.
+        let scan: UInt8
+        switch code {
+        case 1...83, 87, 88: scan = UInt8(code)
+        case 96: scan = 0x1c
+        case 97: scan = 0x1d
+        case 98: scan = 0x35
+        case 100: scan = 0x38
+        case 102...111:
+            let table: InlineArray<10, UInt8> = [71, 72, 73, 75, 77, 79, 80, 81, 82, 83]
+            scan = table[code - 102]
+        case 125, 126: scan = UInt8(code - 34)
+        default: return
+        }
+        guard count <= bytes.count - (code >= 96 ? 2 : 1) else { return }
+        if code >= 96 { enqueue(0xe0) }
+        enqueue(scan | (down ? 0 : 0x80))
+    }
+
+    mutating func read(_ destination: UInt64, _ limit: Int) -> ResultCode {
+        let n = min(limit, count)
+        guard UserSpace.write(destination, UInt64(n), { data in
+            for i in 0..<n { data[i] = bytes[(head + i) % bytes.count] }
+        }) else { return .error(14) }
+        count -= n
+        head = (head + n) % bytes.count
+        return .value(UInt64(n))
+    }
+}
+#endif

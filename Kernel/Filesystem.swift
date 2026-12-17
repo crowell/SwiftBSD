@@ -425,6 +425,9 @@ struct Filesystem {
                 _ = entry("share", .dir(.usrShare))
             case .usrShare: _ = entry("misc", .dir(.usrMisc))
             case .dev:
+                #if GRAPHICS && FRAMEBUFFER
+                if Framebuffer.available && (!entry("fb0", .framebuffer) || !entry("ttyv0", .video)) { return }
+                #endif
                 guard entry("console", .console), entry("null", .null), entry("random", .random),
                       entry("tty", .tty), entry("ttyu0", .console), entry("urandom", .random) else { return }
                 _ = entry("zero", .zero)
@@ -466,6 +469,9 @@ struct Filesystem {
 
     private enum Node: Equatable {
         case dir(Directory), motd, binary, console, null, tty, zero, random
+        #if GRAPHICS && FRAMEBUFFER
+        case framebuffer, video
+        #endif
         case world(Int, Bool), temporary(Int), base(Int)
         #if NETWORK
         case inet(Int, uid: UInt32, gid: UInt32)
@@ -515,6 +521,10 @@ struct Filesystem {
             case .null: 35
             case .tty: 36
             case .zero: 37
+            #if GRAPHICS && FRAMEBUFFER
+            case .framebuffer: 39
+            case .video: 40
+            #endif
             case .random: 38
             case .world(let index, _): UInt64(64 + index)
             case .temporary(let index): UInt64(512 + index)
@@ -542,6 +552,9 @@ struct Filesystem {
 
         var mount: UInt64 {
             switch self {
+            #if GRAPHICS && FRAMEBUFFER
+            case .framebuffer, .video: 2
+            #endif
             case .dir(.dev), .console, .null, .tty, .zero, .random: 2
             case .dir(.data): 4
             case .dir(.scratch(let i)), .temporary(let i): Table.onDisk(i) ? 4 : 3
@@ -559,6 +572,9 @@ struct Filesystem {
 
         var device: Bool {
             switch self {
+            #if GRAPHICS && FRAMEBUFFER
+            case .framebuffer, .video: true
+            #endif
             case .console, .null, .tty, .zero, .random: true
             default: false
             }
@@ -581,6 +597,9 @@ struct Filesystem {
             case .dir(.root): metadata?.mode ?? 0o040555
             case .binary, .world(_, true): 0o100555
             case .motd, .world(_, false): 0o100444
+            #if GRAPHICS && FRAMEBUFFER
+            case .framebuffer, .video: 0o020600
+            #endif
             case .console: Table.access { 0o020000 | $0.terminal.mode }
             case .null, .tty, .zero: 0o020666
             case .random: 0o020644
@@ -618,6 +637,11 @@ struct Filesystem {
                 return permissions.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
             if self == .dir(.data) || self == .dir(.run) || self == .dir(.msgs) || self == .dir(.log) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
+            #if GRAPHICS && FRAMEBUFFER
+            if self == .framebuffer || self == .video {
+                return requested & 1 != 0 || (requested != 0 && uid != 0) ? 13 : nil
+            }
+            #endif
             if self == .random && requested & 2 != 0 && uid != 0 { return 13 }
             if requested & 2 != 0 && !device && self != .dir(.tmp) && self != .dir(.varTmp) { return 30 }
             return requested & 1 != 0 && mode & 1 == 0 ? 13 : nil
@@ -918,6 +942,9 @@ struct Filesystem {
                 #if INTERFACES
                 case .control(let i, _, _): Interfaces.close(i)
                 #endif
+                #endif
+                #if GRAPHICS && FRAMEBUFFER
+                case .video: Framebuffer.vtClose(slot)
                 #endif
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
@@ -1428,6 +1455,18 @@ struct Filesystem {
         return entry.mount == 1 && entry.mode & 0o170000 == 0o100000
     }
 
+    #if GRAPHICS && FRAMEBUFFER
+    // Recheck credentials on inherited and duplicated descriptors. A serial
+    // console fd is never authorized by its terminal name or by its number.
+    func framebufferMode(_ fd: UInt64, uid: UInt64) -> ResultCode? {
+        guard fd < descriptors.count, let handle = descriptors[Int(fd)],
+              let file = Table.file(handle.slot), file.node == .framebuffer || file.node == .video
+        else { return nil }
+        guard uid == 0, file.flags & 3 != 1 else { return .error(13) }
+        guard file.node == .framebuffer || Framebuffer.canMap(handle.slot) else { return .error(13) }
+        return .value(UInt64(file.flags & 3))
+    }
+    #endif
     func withContents<T>(_ fd: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         let index = Int(Int32(truncatingIfNeeded: fd))
         guard index >= 0, index < descriptors.count, let descriptor = descriptors[index],
@@ -1641,6 +1680,10 @@ struct Filesystem {
         case .control(let index, _, _): return Interfaces.poll(index, events)
         #endif
         #endif
+        #if GRAPHICS && FRAMEBUFFER
+        case .framebuffer: return events & 0x41 // read returns EOF
+        case .video: return Framebuffer.poll() ? events & 0x41 : 0
+        #endif
         case .channel(let index, _, _): return Pipes.poll(index, events)
         case .console:
             var ready = events & 4 // synchronous output
@@ -1700,6 +1743,9 @@ struct Filesystem {
             case 3, 4, 30, 98, 121, 541: return true
             default: return false
             }
+        #endif
+        #if GRAPHICS && FRAMEBUFFER
+        case .video: return r.x8 == 3
         #endif
         case .console: return r.x8 == 3
         case .channel:
@@ -1988,6 +2034,10 @@ struct Filesystem {
                     if r.x8 == 4 { return r.x2 <= Int.max ? .value(r.x2) : .error(22) }
                     return Self.vectors(r, start: 0) { _, length, _ in .value(length) }
                 }
+                #if GRAPHICS && FRAMEBUFFER
+                // Like fbd(4), pixels are accessed via mmap, not write(2).
+                if file.node == .framebuffer || file.node == .video { return .error(45) }
+                #endif
                 if file.node == .console { return nil } // UART output is handled by the platform
                 var target = file
                 if r.x8 == 476 {
@@ -2024,6 +2074,16 @@ struct Filesystem {
                 Table.access { $0.files[handle.slot]?.offset = next }
                 return .value(UInt64(next))
             case 54:
+                #if GRAPHICS && FRAMEBUFFER
+                if file.node == .framebuffer || file.node == .video {
+                    guard uid == 0 else { return .error(13) }
+                    if r.x1 == 0x4004_667a { return Framebuffer.number(r.x2, file.node == .video ? 4 : 0) }
+                    if r.x1 != 0x8004_667e {
+                        if file.node == .framebuffer { return Framebuffer.ioctl(r.x1, r.x2) }
+                        return Framebuffer.vtIoctl(r.x1, r.x2, slot: handle.slot, writable: file.flags & 3 != 0)
+                    }
+                }
+                #endif
                 if r.x1 == 0x4004_667a && file.node.device { // FIODTYPE
                     return UserSpace.write(r.x2, 4) {
                         $0.put(0, file.node == .console ? 4 : 0, width: 4)
@@ -2073,6 +2133,13 @@ struct Filesystem {
             default:
                 guard file.flags & 3 != 1 else { return .error(9) }
                 if r.x8 == 3 {
+                    #if GRAPHICS && FRAMEBUFFER
+                    if file.node == .framebuffer { return .value(0) }
+                    if file.node == .video {
+                        guard uid == 0 else { return .error(13) }
+                        return Framebuffer.read(r.x1, r.x2)
+                    }
+                    #endif
                     if case .channel(let i, _, _) = file.node { return Pipes.read(i, r.x1, r.x2) }
                     if file.node == .null || file.node == .zero || file.node == .random {
                         return Self.readDevice(file.node, r.x1, r.x2)
