@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 296 | 3 | 115 |
-| native | arm64 | 414 | 293 | 3 | 118 |
+| native | amd64 | 414 | 303 | 3 | 108 |
+| native | arm64 | 414 | 300 | 3 | 111 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -118,8 +118,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 148 | `quotactl` | absent | absent | — |
 | 154 | `nlm_syscall` | absent | absent | — |
 | 155 | `nfssvc` | absent | absent | — |
-| 160 | `lgetfh` | absent | absent | — |
-| 161 | `getfh` | absent | absent | — |
+| 160 | `lgetfh` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 161 | `getfh` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 165 | `sysarch` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
 | 166 | `rtprio` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 169 | `semsys` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -176,7 +176,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 276 | `lutimes` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 289 | `preadv` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 290 | `pwritev` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 298 | `fhopen` | absent | absent | — |
+| 298 | `fhopen` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 300 | `modnext` | absent | absent | — |
 | 301 | `modstat` | absent | absent | — |
 | 302 | `modfnext` | absent | absent | — |
@@ -382,21 +382,21 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 550 | `fdatasync` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 551 | `fstat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 552 | `fstatat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 553 | `fhstat` | absent | absent | — |
+| 553 | `fhstat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 554 | `getdirentries` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 555 | `statfs` | partial | partial | [StatFS](../../Kernel/StatFS.swift) |
 | 556 | `fstatfs` | partial | partial | [StatFS](../../Kernel/StatFS.swift) |
 | 557 | `getfsstat` | partial | partial | [StatFS](../../Kernel/StatFS.swift) |
-| 558 | `fhstatfs` | absent | absent | — |
+| 558 | `fhstatfs` | partial | partial | [StatFS](../../Kernel/StatFS.swift) |
 | 559 | `mknodat` | absent | absent | — |
 | 560 | `kevent` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 561 | `cpuset_getdomain` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 562 | `cpuset_setdomain` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 563 | `getrandom` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 564 | `getfhat` | absent | absent | — |
+| 564 | `getfhat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 565 | `fhlink` | absent | absent | — |
 | 566 | `fhlinkat` | absent | absent | — |
-| 567 | `fhreadlink` | absent | absent | — |
+| 567 | `fhreadlink` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 568 | `funlinkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 569 | `copy_file_range` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 570 | `__sysctlbyname` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |

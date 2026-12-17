@@ -1748,6 +1748,73 @@ struct Filesystem {
         return .found(current)
     }
 
+    // sys/mount.h fhandle_t: fsid_t (8) plus a filesystem-specific
+    // struct fid (20). A release image remains immutable for this boot.
+    // The public generation rejects stale handles after a new mount. It
+    // confers no authority: every consumer independently requires root.
+    static let rootType: UInt64 = 143
+    private static let handleGeneration = cpu_random()
+
+    // Hard links share the canonical image inode. Re-resolve its name in
+    // the current namespace, so a covered vnode under /dev, /tmp, /data
+    // or /var cannot be reached by manufacturing an image index.
+    private func imageNode(_ inode: UInt64, uid: UInt64) -> Node? {
+        guard inode >= 1024, inode - 1024 < UInt64(BaseImage.count) else { return nil }
+        let index = Int(inode - 1024)
+        return BaseImage.path(index) { path -> Node? in
+            guard case .found(let entry) = resolve(path, uid: uid, follow: false),
+                  entry.mount == 1, entry.baseIndex == index, entry.inode == inode else { return nil }
+            return entry
+        } ?? nil
+    }
+
+    private func getHandle(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        let at = r.x8 == 564
+        let flags = at ? UInt32(truncatingIfNeeded: r.x3) : (r.x8 == 160 ? 0x200 : 0)
+        guard flags & ~0x2200 == 0 else { return .error(22) }
+        guard uid == 0 else { return .error(1) }
+        let dir = at ? Int(Int32(truncatingIfNeeded: r.x0)) : -100
+        switch lookup(at ? r.x1 : r.x0, at: dir, uid: uid,
+                      follow: flags & 0x200 == 0, beneath: flags & 0x2000 != 0) {
+        case .error(let error): return .error(error)
+        case .missing: return .error(2)
+        case .found(let entry):
+            guard entry.mount == 1, let info = entry.metadata else { return .error(45) }
+            guard let canonical = imageNode(info.inode, uid: uid)?.metadata,
+                  canonical.mode == info.mode, canonical.size == info.size,
+                  canonical.uid == info.uid, canonical.gid == info.gid else { return .error(70) }
+            guard Self.handleGeneration != 0 else { return .error(5) }
+            return UserSpace.write(at ? r.x2 : r.x1, 28) { bytes in
+                bytes.put(0, Self.rootType << 32 | 1)
+                bytes.put(8, 20, width: 4) // fid_len and zero reserved field
+                bytes.put(12, info.inode, width: 4)
+                bytes.put(16, ~info.inode, width: 4)
+                bytes.put(20, Self.handleGeneration)
+            } ? .value(0) : .error(14)
+        }
+    }
+
+    private func handleLookup(_ address: UInt64, uid: UInt64) -> Lookup {
+        guard let (fsid, header, pair, generation) = UserSpace.read(address, 28, { bytes in
+            (Self.fileWord(bytes, 0), Self.fileWord(bytes, 8) & 0xffff_ffff,
+             Self.fileWord(bytes, 12), Self.fileWord(bytes, 20))
+        }) else { return .error(14) }
+        guard uid == 0 else { return .error(1) }
+        let inode = pair & 0xffff_ffff
+        guard fsid == Self.rootType << 32 | 1, header == 20, pair >> 32 == ~inode & 0xffff_ffff,
+              generation != 0, generation == Self.handleGeneration,
+              let entry = imageNode(inode, uid: uid) else { return .error(70) } // ESTALE
+        return .found(entry)
+    }
+
+    func mountID(handle: UInt64, uid: UInt64) -> ResultCode {
+        switch handleLookup(handle, uid: uid) {
+        case .found(let entry): return .value(entry.mount)
+        case .error(let error): return .error(error)
+        case .missing: return .error(70)
+        }
+    }
+
     func mountID(path: UInt64, uid: UInt64 = 0) -> ResultCode {
         switch lookup(path, uid: uid) {
         case .found(let entry): return .value(entry.mount)
@@ -2248,8 +2315,17 @@ struct Filesystem {
         }
     }
 
-    private mutating func open(_ path: UInt64, at fd: Int, flags: UInt32, mode: UInt64,
+    private enum OpenSource {
+        case path(UInt64, Int)
+        case handle(UInt64)
+    }
+
+    private mutating func open(_ source: OpenSource, flags: UInt32, mode: UInt64,
                                uid: UInt64) -> ResultCode {
+        if case .handle = source {
+            guard uid == 0 else { return .error(1) }
+            guard flags & 0x200 == 0 else { return .error(22) } // O_CREAT
+        }
         // O_NONBLOCK, O_NOFOLLOW, O_CREAT, O_TRUNC, O_EXCL, O_APPEND,
         // O_NOCTTY, O_DIRECTORY, O_CLOEXEC, O_VERIFY, O_SHLOCK and O_EXLOCK.
         guard flags & 3 != 3, flags & ~0x0832_8f3f == 0 else { return .error(22) }
@@ -2258,8 +2334,15 @@ struct Filesystem {
         guard let target = free else { return .error(24) }
         guard let slot = Table.available() else { return .error(23) }
         let entry: Node
-        let follow = flags & 0x100 == 0 && flags & 0xa00 != 0xa00
-        switch lookup(path, at: fd, uid: uid, follow: follow) {
+        let resolved: Lookup
+        switch source {
+        case .path(let path, let fd):
+            let follow = flags & 0x100 == 0 && flags & 0xa00 != 0xa00
+            resolved = lookup(path, at: fd, uid: uid, follow: follow)
+        case .handle(let address):
+            resolved = handleLookup(address, uid: uid)
+        }
+        switch resolved {
         case .error(let e): return .error(e)
         case .missing(let dir, let name):
             guard flags & 0x200 != 0 else { return .error(2) }
@@ -3081,8 +3164,8 @@ struct Filesystem {
     func shouldBlock(_ r: UserFrame) -> Bool {
         // flock uses LOCK_NB independently of the descriptor's O_NONBLOCK.
         if r.x8 == 131 { return r.x1 & 4 == 0 }
-        if r.x8 == 5 || r.x8 == 499 {
-            let flags = r.x8 == 5 ? r.x1 : r.x2
+        if r.x8 == 5 || r.x8 == 298 || r.x8 == 499 {
+            let flags = r.x8 == 499 ? r.x2 : r.x1
             return flags & 0x30 != 0 && flags & 4 == 0
         }
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
@@ -3526,8 +3609,20 @@ struct Filesystem {
         #endif
         case 131: return flock(fd, r.x1)
         case 209: return poll(r)
-        case 5: return open(r.x0, at: -100, flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
-        case 499: return open(r.x1, at: fd, flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3, uid: uid)
+        case 5: return open(.path(r.x0, -100), flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
+        case 499: return open(.path(r.x1, fd), flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3, uid: uid)
+        case 160, 161, 564: return getHandle(r, uid: uid)
+        case 298: return open(.handle(r.x0), flags: UInt32(truncatingIfNeeded: r.x1), mode: 0, uid: uid)
+        case 553, 567:
+            if r.x8 == 567 {
+                guard uid == 0 else { return .error(1) }
+                guard r.x2 <= Int.max else { return .error(22) }
+            }
+            switch handleLookup(r.x0, uid: uid) {
+            case .found(let entry): return r.x8 == 553 ? entry.stat(r.x1) : entry.readlink(r.x1, r.x2)
+            case .error(let error): return .error(error)
+            case .missing: return .error(70)
+            }
         case 504: // posix_openpt
             let flags = UInt32(truncatingIfNeeded: r.x0)
             guard flags & 3 == 2, flags & ~0x108006 == 0 else { return .error(22) }

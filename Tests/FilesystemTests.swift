@@ -1547,7 +1547,54 @@ struct FSTests {
             return fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: number), uid: uid)
         }
 
+        precondition(call(161, path("/bin/sh"), 512, uid: 0) == .error(45)) // compact world
         Platform.base = linkFixture()
+        UserSpace.randomWord = 0x1122_3344_5566_7788
+        precondition(call(161, path("/tmp"), 512, uid: 0) == .error(45))
+        precondition(call(161, path("/dev/console"), 512, uid: 0) == .error(45))
+        precondition(call(161, path("/absolute"), 512, uid: 0) == .error(45))
+        precondition(call(160, path("/absolute"), 512, uid: 0) == .value(0))
+        precondition(call(567, 512, 640, 100, uid: 0) == .value(4) && word(640, 4) == 0x706d742f)
+        precondition(call(298, 512, 0, uid: 0) == .error(31)) // no symlink traversal by handle
+        precondition(call(161, path("/empty"), 8180, uid: 0) == .error(14))
+        precondition(call(161, path("/empty"), 512, uid: 0) == .value(0))
+        precondition(word(512, 8) == (143 << 32 | 1) && word(520, 4) == 20)
+        precondition(fs.mountID(handle: 512, uid: 0) == .value(1))
+        precondition(fs.mountID(handle: 512, uid: 1000) == .error(1))
+        precondition(call(553, 512, 1024) == .error(1) && call(298, 512) == .error(1))
+        precondition(call(567, 512, 640, 4) == .error(1) && call(161, path("/empty"), 640) == .error(1))
+        precondition(call(553, 8180, 1024, uid: 0) == .error(14))
+        precondition(call(553, 512, .max, uid: 0) == .error(14))
+        precondition(call(298, 512, 1, uid: 0) == .error(30)) // read-only
+        precondition(call(298, 512, 0x400, uid: 0) == .error(30)) // O_TRUNC
+        precondition(call(298, 512, 0x200, uid: 0) == .error(22)) // O_CREAT
+        precondition(call(298, 512, 0x20000, uid: 0) == .error(20))
+        precondition(call(298, 512, 0x100000, uid: 0) == .value(3))
+        fs.onExec()
+        precondition(call(6, 3) == .error(9))
+        for i in 512..<540 {
+            UserSpace.memory[i] ^= 1
+            precondition(call(553, 512, 1024, uid: 0) == .error(70))
+            precondition(call(298, 512, uid: 0) == .error(70))
+            UserSpace.memory[i] ^= 1
+        }
+        precondition(call(553, 512, 1024, uid: 0) == .value(0))
+        // Even a well-formed index cannot reveal a vnode covered by tmpfs.
+        let covered = BaseImage.lookup(BaseImage.root, "tmp".utf8Span.span)!
+        let inode = BaseImage.stat(covered)!.inode
+        for i in 0..<4 {
+            let byte = UInt8(truncatingIfNeeded: inode >> (8 * i))
+            UserSpace.memory[524 + i] = byte
+            UserSpace.memory[528 + i] = ~byte
+        }
+        precondition(call(553, 512, 1024, uid: 0) == .error(70))
+        precondition(call(161, path("/"), 512, uid: 0) == .value(0))
+        precondition(call(298, 512, 0x20000, uid: 0) == .value(3))
+        precondition(call(564, 3, path("empty"), 640, 0x2000, uid: 0) == .value(0))
+        precondition(call(564, 3, path("../empty"), 640, 0x2000, uid: 0) == .error(93))
+        precondition(call(564, 3, path("/empty"), 640, 0x2000, uid: 0) == .error(93))
+        precondition(call(564, 3, path("empty"), 640, 0x4000, uid: 0) == .error(22))
+        precondition(call(6, 3) == .value(0))
         precondition(BaseImage.active && !fs.canExecute(path("/bin/sh")))
         expectExecError(fs, path("/cycle"), 62)
         expectExecError(fs, path("/empty"), 8)
@@ -1572,6 +1619,12 @@ struct FSTests {
         let url = URL(fileURLWithPath: CommandLine.arguments[2])
         Platform.base = try Data(contentsOf: url, options: .alwaysMapped)
         precondition(BaseImage.active && BaseImage.count > 30_000)
+        precondition(call(161, path("/rescue/sh"), 512, uid: 0) == .value(0))
+        precondition(call(161, path("/rescue/echo"), 640, uid: 0) == .value(0))
+        precondition(UserSpace.memory[512..<540] == UserSpace.memory[640..<668])
+        precondition(call(298, 512, 0, uid: 0) == .value(3))
+        precondition(call(3, 3, 720, 4) == .value(4) && word(720, 4) == 0x464c457f)
+        precondition(call(6, 3) == .value(0))
         // The stock pam_xdg sequence uses a root-owned prefix, directory
         // fds, fchownat and an exclusive per-session file in /var/run.
         precondition(fs.mountID(path: path("/var/run")) == .value(3))

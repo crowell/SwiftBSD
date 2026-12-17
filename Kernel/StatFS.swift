@@ -55,7 +55,7 @@ enum Mounts {
             let bytes = full ? Platform.withBase { $0.count } :
                 Platform.withWorld { $0.count } + Platform.withRescue { $0.count }
             func root(_ source: String) {
-                volume(143, "swiftbsd", source, "/",
+                volume(Filesystem.rootType, "swiftbsd", source, "/",
                        flags: 0x5009, block: 4096, blocks: (UInt64(bytes) + 4095) / 4096,
                        free: 0, files: rootFiles, available: 0)
             }
@@ -85,8 +85,13 @@ enum Mounts {
     static func call(_ r: UserFrame, fs: borrowing Filesystem, uid: UInt64 = 0) -> ResultCode? {
         let first, records, address: UInt64
         switch r.x8 {
-        case 555, 556: // statfs, fstatfs
-            let mount = r.x8 == 555 ? fs.mountID(path: r.x0, uid: uid) : fs.mountID(descriptor: r.x0)
+        case 555, 556, 558: // statfs, fstatfs, fhstatfs
+            let mount: ResultCode
+            switch r.x8 {
+            case 555: mount = fs.mountID(path: r.x0, uid: uid)
+            case 556: mount = fs.mountID(descriptor: r.x0)
+            default: mount = fs.mountID(handle: r.x0, uid: uid)
+            }
             guard case .value(let id) = mount else { return mount }
             guard id > 0, id <= count else { return .error(9) }
             first = id

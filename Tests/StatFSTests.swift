@@ -18,6 +18,12 @@ enum BaseImage {
     }
 }
 struct Filesystem {
+    static let rootType: UInt64 = 143
+    func mountID(handle: UInt64, uid: UInt64) -> ResultCode {
+        guard handle != 0 else { return .error(14) }
+        guard uid == 0 else { return .error(1) }
+        return handle == 1 ? .value(1) : .error(70)
+    }
     var temporaryUsage = (used: 2, capacity: 32, slotBytes: 65536)
     func mountID(path: UInt64, uid: UInt64) -> ResultCode {
         if path == 0 { return .error(14) }
@@ -64,7 +70,10 @@ struct StatFSTests {
         let word = UserSpace.word
         let text = UserSpace.text
         let root = 8, dev = root + 2344, tmp = dev + 2344
-        precondition(call(558, 0, 0) == nil)
+        precondition(call(558, 0, 0) == .error(14))
+        precondition(call(558, 1, 8) == .error(1))
+        let handle = UserFrame(x0: 1, x1: 8, x2: 0, x8: 558)
+        precondition(Mounts.call(handle, fs: fs) == .value(0) && word(8 + 192) == 143 << 32 | 1)
         precondition(call(557, 0, 0, 1) == .value(3))
         precondition(call(557, 8, 0, 2) == .value(3))
         precondition(call(557, 8, 2343, 1) == .value(0))
