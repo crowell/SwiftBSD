@@ -58,6 +58,7 @@ clean:
 
 .build/test-%: Tests/%Tests.swift Kernel/%.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
+.build/test-UserMutex: Kernel/SystemInfo.swift Kernel/FrameAllocator.swift
 .build/test-InitialStack: Kernel/ELF.swift
 .build/test-SystemInfo: SAFE += -DNETWORK
 .build/test-SystemInfo: Kernel/FrameAllocator.swift
@@ -320,11 +321,13 @@ system desktop smoke-desktop smoke-system:
 system-x86_64 desktop-x86_64 network-x86_64 smoke-system-x86_64 smoke-desktop-x86_64 smoke-network-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile $(patsubst %-x86_64,%,$@)
 
-.build/test-LocalStreams: Tests/LocalStreamsTests.swift Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/Credentials.swift Kernel/Pipe.swift Kernel/LocalStreams.swift Kernel/World.swift Kernel/BaseImage.swift $(wildcard Kernel/Network*.swift) | .build
+.build/test-LocalStreams-XFCE: SAFE += -O -DXFCE
+.build/test-LocalStreams .build/test-LocalStreams-XFCE: Tests/LocalStreamsTests.swift Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/Credentials.swift Kernel/Pipe.swift Kernel/LocalStreams.swift Kernel/World.swift Kernel/BaseImage.swift $(wildcard Kernel/Network*.swift) | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -DNETWORK -DLOCAL_SOCKETS -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-local
-test-local: .build/test-LocalStreams
-	$<
+test-local: .build/test-LocalStreams .build/test-LocalStreams-XFCE
+	.build/test-LocalStreams
+	.build/test-LocalStreams-XFCE
 test: test-local
 
 .build/test-Network: Tests/NetworkTests.swift Tests/InterfacesTests.swift Kernel/Interfaces.swift $(wildcard Kernel/Network*.swift) | .build
@@ -386,3 +389,15 @@ test: test-storage
 
 .build/xfce.elf: .build/xfce.o $(ARM_OBJS) .build/display.o Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+
+.PHONY: test-umtx check-threads smoke-threads smoke-threads-x86_64
+test-umtx: .build/test-UserMutex
+	$<
+test: test-umtx
+.build/threads.img: Tests/threads.py Tests/threads.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+	python3 Tests/threads.py build $(CLANG) .build/base.txz $@
+smoke-threads: .build/base.elf .build/threads.img $(QEMU_DEP)
+	python3 Tests/threads.py run $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none
+smoke-threads-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-threads
+check-threads: test-umtx smoke-threads smoke-threads-x86_64

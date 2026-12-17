@@ -158,7 +158,13 @@ struct Process {
         // libthr requests anonymous read/write stacks and protects
         // their low guard page separately with mprotect.
         let mode = flags & ~0x60000  // NOCORE, PREFAULT_READ
-        let options: UInt64 = mode == 0x400 && prot == 3 ? 0x1002 : mode
+        let options: UInt64
+        switch mode {
+        case 0x400, 0x402, 0x1400, 0x1402:
+            guard prot == 3, fd == 0xffff_ffff else { return .error(22) }
+            options = 0x1002
+        default: options = mode
+        }
         var memory = anon
         #if GRAPHICS && FRAMEBUFFER
         if let access = fs.framebufferMode(fd, uid: uid) {
@@ -275,11 +281,6 @@ struct Process {
         case 54: return .error(25)     // ENOTTY
         case 73, 74:
             return UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2) ? .value(0) : .error(22)
-        case 432:  // thr_self
-            return UserSpace.write(r.x0, 8) { bytes in
-                bytes.update(repeating: 0)
-                bytes[0] = UInt8(pid)
-            } ? .value(0) : .error(14)
         case 477: return mmap(r)
         case 250: // minherit(INHERIT_ZERO) for libc arc4random state
             guard r.x2 == 3, UserSpace.inheritZero(r.x0, r.x1) else { return .error(22) }

@@ -174,3 +174,9 @@ system desktop smoke-desktop smoke-system:
 check-notes: $(OUT)/Desktop.img $(OUT)/site.img $(MACHINE)
 	python3 Tests/Display.py --persistence --capture $(OUT)/notes.ppm $(ARM_COMMAND) --amd64 \
 	    $(X86_DEVICES) $(X86_VOLUME) $(X86_NET) $(DISK_FLAGS) $(X86_BLOCK) -vga none $(SCREEN)
+
+.PHONY: smoke-threads
+$(OUT)/threads.img: Tests/threads.py Tests/threads.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build $(CLANG) $(OUT)/base.txz $@
+smoke-threads: $(OUT)/Full.img $(OUT)/threads.img $(MACHINE)
+	python3 Tests/threads.py run $(X86_DEVICES) $(X86_VOLUME) -nic none

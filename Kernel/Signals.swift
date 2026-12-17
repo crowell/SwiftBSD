@@ -13,7 +13,7 @@ struct SignalState {
     }
     private var actions = InlineArray<128, Action>(repeating: Action())
     var block = Mask()
-    private var pending = Mask()
+    var pending = Mask()
     var saved: Mask?
 
     private func ignored(_ signal: UInt64) -> Bool {
