@@ -97,6 +97,7 @@ extension NetworkStack {
         guard let peer = sockets[index].loopPeer else { return .error(32) }
         if io.name != 0 { return .error(56) }
         if io.size == 0 { return .value(0) }
+        guard MACInterface.allows(loop: true) else { return .error(1) }
         let result = sockets[peer].append(io)
         updateLocalWindow(peer)
         return result

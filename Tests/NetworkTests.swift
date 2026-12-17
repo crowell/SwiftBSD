@@ -65,6 +65,7 @@ struct NetworkTests {
         datagrams()
         tcp()
         timeout()
+        interfacePolicy()
         loopback()
         #if INTERFACES
         InterfacesTests.run()
@@ -253,6 +254,39 @@ struct NetworkTests {
         precondition(net.driver.output.last?.bytes[47] == 0x11)
     }
 
+    static func interfacePolicy() {
+        var net = NetworkStack()
+        defer { MACInterface.active = nil }
+        precondition(net.driver.start())
+        precondition(net.open(type: 2, protocolNumber: 17, uid: 0) == .value(0))
+        precondition(net.bind(0, NetworkAddress(ip: guest, port: 9876)) == nil)
+        // Activate after userspace submitted a packet, before address
+        // resolution. No queued payload or ARP request can reach the NIC.
+        UserSpace.put(16, 0x0202_000a_5000_0210)
+        let send = UserFrame(x1: 64, x2: 1, x4: 16, x5: 16, x8: 133)
+        precondition(net.call(send, index: 0, nonblocking: true) == .value(1))
+        MACInterface.active = MACInterface()
+        precondition(net.service(now: 1) && net.sockets[0].outgoing.count == 0)
+        precondition(net.driver.output.isEmpty && net.sockets[0].error == 1)
+        precondition(net.call(send, index: 0, nonblocking: true) == .error(1))
+        precondition(net.call(send, index: 0, nonblocking: true) == .error(1))
+
+        var packet = NetworkFrame()
+        packet.count = 43
+        packet.put(34, 53)
+        packet.put(36, 9876)
+        packet.put(38, 9)
+        packet.bytes[42] = 100
+        packet.finish(from: router, to: guest, proto: 17)
+        packet.ethernet(from: routerMAC, to: net.driver.mac)
+        net.driver.input = packet
+        _ = net.service(now: 2)
+        precondition(net.driver.input == nil && net.sockets[0].available == 0)
+        MACInterface.active?.other = 1
+        net.driver.input = packet
+        precondition(net.service(now: 3) && net.sockets[0].available == 1)
+    }
+
     static func loopback() {
         var net = NetworkStack()
         precondition(net.driver.start())
@@ -287,7 +321,13 @@ struct NetworkTests {
         precondition(call(listener, accept) == .error(22))
         precondition(call(listener, listen) == .value(0))
         precondition(call(listener, accept) == .error(35))
+        MACInterface.active = MACInterface(loopback: 0)
+        precondition(call(first, connect) == .error(1))
+        MACInterface.active?.loopback = 1
         precondition(call(first, connect) == .value(0))
+        MACInterface.active?.loopback = 0
+        precondition(call(first, write) == .error(1))
+        MACInterface.active = nil
         precondition(call(second, connect) == .error(61)) // backlog is full
         precondition(net.sockets[listener].poll(5) == 1)
         precondition(call(listener, UserFrame(x3: 1, x8: 541)) == .error(22))

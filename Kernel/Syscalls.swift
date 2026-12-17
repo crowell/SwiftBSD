@@ -367,7 +367,7 @@ struct Process {
         case 17:
             return UserSpace.resizeBreak(r.x0, usage: &memory, resources: resources, wireFuture: wireFuture)
         #endif
-        case 300...303, 306...309: return KernelModules.call(r)
+        case 300...309, 444: return KernelModules.call(r, uid: uid)
         case 36: // sync
             #if STORAGE
             if !Filesystem.sync() { return .error(5) }

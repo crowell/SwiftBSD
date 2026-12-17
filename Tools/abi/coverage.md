@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 370 | 9 | 35 |
-| native | arm64 | 414 | 367 | 9 | 38 |
+| native | amd64 | 414 | 373 | 9 | 32 |
+| native | arm64 | 414 | 370 | 9 | 35 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -181,8 +181,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 301 | `modstat` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 302 | `modfnext` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 303 | `modfind` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 304 | `kldload` | absent | absent | — |
-| 305 | `kldunload` | absent | absent | — |
+| 304 | `kldload` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 305 | `kldunload` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 306 | `kldfind` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 307 | `kldnext` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 308 | `kldstat` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
@@ -286,7 +286,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 441 | `ksem_timedwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 442 | `thr_suspend` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 443 | `thr_wake` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 444 | `kldunloadf` | absent | absent | — |
+| 444 | `kldunloadf` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 445 | `audit` | absent | absent | — |
 | 446 | `auditon` | absent | absent | — |
 | 447 | `getauid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |

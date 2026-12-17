@@ -65,6 +65,37 @@ also validate the label first, preserving credentials on failure.
 policy. SwiftBSD cannot load external MAC policies. These checks give no
 Biba, MLS, partition or other policy enforcement.
 
+### Optional interface policy
+
+In a disposable network guest, root can enable the Swift implementation
+of FreeBSD `mac_ifoff`. It starts with loopback allowed and other interfaces
+blocked. The following sequence tests that default, allows external traffic
+and unloads the policy.
+
+```sh
+kldload mac_ifoff
+kldstat -m mac_ifoff
+ping -4 -n -t 1 -c 1 10.0.2.2
+sysctl security.mac.ifoff.other_enabled=1
+ping -4 -n -c 1 10.0.2.2
+kldunload mac_ifoff
+```
+
+Only `mac_ifoff` and `mac_ifoff.ko` are supported load names. SwiftBSD
+activates code already linked into the kernel and reports the separate
+policy state's size. There is no loader for external kernel object files.
+The policy does not allocate labels. The `bpfrecv_enabled` setting has no
+effect until a BPF receive path exists.
+
+[The ABI probe](../../Tests/abi/ifoff.c) checks module discovery, privilege,
+settings, rejection of duplicate loads and reset on reload. It also verifies
+UDP loopback when networking is present. The stock comparison configures
+`lo0` inside the single-user snapshot. The default SwiftBSD ABI image omits
+the NIC. Run `make check-network` for the networked guests on both CPUs.
+That suite uses the release's utilities to block and allow a ping and
+checks loopback TCP with the policy loaded. Host tests cover queued frames,
+receive filtering and writes on an existing loopback connection.
+
 ## Refreshing the baseline
 
 Use reviewed commit IDs from `baseline.json` to regenerate the existing

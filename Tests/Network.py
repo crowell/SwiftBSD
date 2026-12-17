@@ -17,6 +17,7 @@ def commands(udp, tcp):
     # and write the entire reply in one datagram. Never use an external DNS
     # server if someone runs this against a locally configured image.
     return rf"""
+/sbin/kldload mac_ifoff && /sbin/kldstat -m mac_ifoff && echo ifoff_loaded
 echo SERVER_REPLY | /usr/bin/nc -4 -n -N -l -w 5 127.0.0.1 19001 >/tmp/server &
 server=$!
 /bin/sleep 1
@@ -25,8 +26,11 @@ echo connect_status=$?
 wait $server
 echo accept_status=$?
 /bin/cat /tmp/server
+/rescue/ping -4 -n -t 1 -c 1 10.0.2.2 2>/tmp/blocked || /bin/cat /tmp/blocked
+/sbin/sysctl security.mac.ifoff.other_enabled=1 && echo ifoff_allowed
 /rescue/ping -4 -n -c 1 10.0.2.2
 echo ping_status=$?
+/sbin/kldunload mac_ifoff && echo ifoff_unloaded
 echo UDP_REQUEST | /usr/bin/nc -4 -u -n -w 2 10.0.2.2 {udp}
 echo udp_status=$?
 if [ ! -e /etc/resolv.conf ]; then
@@ -122,7 +126,8 @@ def test(udp, tcp):
             if guest.poll() is None:
                 guest.kill()
     lines = output.splitlines()
-    for line in (b"IPv4 online", b"SERVER_REPLY", b"connect_status=0", b"CLIENT_REQUEST",
+    for line in (b"ping: sendto: Operation not permitted",
+                 b"ifoff_loaded", b"ifoff_allowed", b"ifoff_unloaded", b"IPv4 online", b"SERVER_REPLY", b"connect_status=0", b"CLIENT_REQUEST",
                  b"accept_status=0", b"ping_status=0", b"UDP_REPLY", b"udp_status=0",
                  b"TCP_REPLY", b"tcp_status=0", b"dns_status=0", b"fetch_status=0",
                  b"3080895703 32768", b"System halted"):

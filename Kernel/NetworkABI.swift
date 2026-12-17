@@ -65,6 +65,7 @@ extension NetworkStack {
         }
         let source = address.ip == NetworkAddress.loopback ? NetworkAddress.loopback : NetworkAddress.guest
         guard sockets[index].local.ip == 0 || sockets[index].local.ip == source else { return .error(49) }
+        if proto == 6 && !MACInterface.allows(loop: address.local) { return .error(1) }
         if proto == 6 && address.local { return connectLocal(index, to: address) }
         let random = proto == 6 ? cpu_random() : 1
         guard random != 0 else { return .error(5) }
@@ -147,6 +148,7 @@ private extension NetworkSocket {
             }
         }
         guard target.unicast, proto == 1 || target.port != 0 else { return .error(39) }
+        guard MACInterface.allows(loop: target.local) else { return .error(1) }
         let source = target.ip == NetworkAddress.loopback ? NetworkAddress.loopback : NetworkAddress.guest
         guard local.ip == 0 || local.ip == source else { return .error(49) }
         let start = NetworkFrame.transport + (proto == 6 ? 20 : proto == 17 ? 8 : 0)

@@ -413,6 +413,9 @@ struct SystemInfo {
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
         case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
         case mac = 0x0400_0401, macVersion = 0x0400_0401_0400, macLabeled = 0x0400_0401_0401
+        case ifoff = 0x0400_0401_0402
+        case ifoffEnabled = 0x0400_0401_0402_0400, ifoffLoop = 0x0400_0401_0402_0401
+        case ifoffOther = 0x0400_0401_0402_0402, ifoffBPF = 0x0400_0401_0402_0403
         case devctlQueue = 0x0006_0401_0400
         #if NETWORK
         case inet = 0x0001_0405_0400
@@ -438,6 +441,13 @@ struct SystemInfo {
         case jailPersist, jailDying, jailParent, jailChildren, jailChildLimit
         case jailIPv4, jailIPv6
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
+
+        var ifoffSetting: Bool {
+            switch self {
+            case .ifoffEnabled, .ifoffLoop, .ifoffOther, .ifoffBPF: true
+            default: false
+            }
+        }
 
         // Root may request the current behavior during rc. A different
         // setting fails instead of reporting an unsupported live change.
@@ -468,6 +478,11 @@ struct SystemInfo {
         func withName<T>(_ body: (String) -> T) -> T {
             switch self {
             case .console: body("kern.console")
+            case .ifoff: body("security.mac.ifoff")
+            case .ifoffEnabled: body("security.mac.ifoff.enabled")
+            case .ifoffLoop: body("security.mac.ifoff.lo_enabled")
+            case .ifoffOther: body("security.mac.ifoff.other_enabled")
+            case .ifoffBPF: body("security.mac.ifoff.bpfrecv_enabled")
             case .mac: body("security.mac")
             case .macVersion: body("security.mac.version")
             case .macLabeled: body("security.mac.labeled")
@@ -560,6 +575,11 @@ struct SystemInfo {
             if Key.rootMountHold.withName({ name.equals($0) }) { return .rootMountHold }
             if Key.localBase.withName({ name.equals($0) }) { return .localBase }
             if name.equals("hw.availpages") { return .availPages }
+            if name.equals("security.mac.ifoff") { return .ifoff }
+            if name.equals("security.mac.ifoff.enabled") { return .ifoffEnabled }
+            if name.equals("security.mac.ifoff.lo_enabled") { return .ifoffLoop }
+            if name.equals("security.mac.ifoff.other_enabled") { return .ifoffOther }
+            if name.equals("security.mac.ifoff.bpfrecv_enabled") { return .ifoffBPF }
             if name.equals("security.mac") { return .mac }
             if name.equals("security.mac.version") { return .macVersion }
             if name.equals("security.mac.labeled") { return .macLabeled }
@@ -592,7 +612,8 @@ struct SystemInfo {
 
         func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
             switch self {
-            case .mac: body(1, "N")
+            case .mac, .ifoff: body(1, "N")
+            case .ifoffEnabled, .ifoffLoop, .ifoffOther, .ifoffBPF: body(2, "I")
             case .macVersion: body(6, "IU")
             case .macLabeled: body(9, "QU")
             case .availPages: body(7, "L")
@@ -647,9 +668,12 @@ struct SystemInfo {
             key = result
         }
         guard let key else { return .error(2) }
+        if (key == .ifoff || key.ifoffSetting) && MACInterface.active == nil { return .error(2) }
         if !translate && r.x4 != 0 {
             guard query == 0 else { return .error(1) }
-            if key != .devname { // devname takes a device number as input
+            if key.ifoffSetting {
+                guard uid == 0 else { return .error(1) }
+            } else if key != .devname { // devname takes a device number as input
                 guard uid == 0, let expected = key.fixedSetting else { return .error(1) }
                 guard r.x5 == 4 else { return .error(22) }
                 guard let matches = UserSpace.read(r.x4, 4, {
@@ -705,7 +729,7 @@ struct SystemInfo {
                         case .jailID, .jailPath: bytes[2] = 8; bytes[3] = 0x80 // CTLFLAG_RDTUN
                         case .jailName, .jailHostname, .jailPersist, .jailChildLimit, .jailIPv4, .jailIPv6:
                             bytes[3] = 0xc0
-                        default: bytes[3] = key.fixedSetting != nil ? 0xc0 : 0x80
+                        default: bytes[3] = key.fixedSetting != nil || key.ifoffSetting ? 0xc0 : 0x80
                         }
                     }
                     for i in 0..<name.count where i + 4 < bytes.count { bytes[i + 4] = name[i] }
@@ -713,7 +737,30 @@ struct SystemInfo {
             }
         }
         switch key {
-        case .mac: return .error(21) // node, used by libc mac_is_present
+        case .mac, .ifoff: return .error(21) // nodes used by libc mac_is_present
+        case .ifoffEnabled, .ifoffLoop, .ifoffOther, .ifoffBPF:
+            guard var policy = MACInterface.active else { return .error(2) }
+            func exchange(_ value: inout UInt32) -> ResultCode {
+                let reply = number(UInt64(value))
+                guard case .value = reply, r.x4 != 0 else { return reply }
+                guard r.x5 == 4 else { return .error(22) }
+                guard let next = UserSpace.read(r.x4, 4, { bytes in
+                    var n: UInt32 = 0
+                    for i in 0..<4 { n |= UInt32(bytes[i]) << (8 * i) }
+                    return n
+                }) else { return .error(14) }
+                value = next
+                return reply
+            }
+            let result: ResultCode
+            switch key {
+            case .ifoffEnabled: result = exchange(&policy.enabled)
+            case .ifoffLoop: result = exchange(&policy.loopback)
+            case .ifoffOther: result = exchange(&policy.other)
+            default: result = exchange(&policy.bpf)
+            }
+            if r.x4 != 0, case .value = result { MACInterface.active = policy }
+            return result
         case .macVersion: return number(6)
         case .macLabeled: return number(0, 8) // no policy labels any object
         case .random: // KERN_ARND

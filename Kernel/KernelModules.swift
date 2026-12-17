@@ -1,6 +1,6 @@
-// A single statically linked kernel. Each component has one permanent
-// reference from the kernel, independent of whether a device is attached.
-// Use a SwiftBSD namespace so these IDs cannot imply FreeBSD .ko support.
+// The statically linked components have permanent references. The optional
+// mac_ifoff policy can be activated separately by name. Its code is built
+// into the Swift kernel. External object files are never linked or run.
 enum KernelModules {
     private static let last = 10
 
@@ -42,6 +42,7 @@ enum KernelModules {
         case 10: body("swiftbsd/framebuffer")
         #endif
         #endif
+        case last + 1 where MACInterface.active != nil: body("mac_ifoff")
         default: nil
         }
     }
@@ -53,13 +54,29 @@ enum KernelModules {
                 // the boot image, so use the logical kernel filename.
                 var start = 0
                 for i in 0..<bytes.count where bytes[i] == 47 { start = i + 1 }
-                if bytes.extracting(start..<bytes.count).equals("kernel") { return .value(1) }
+                let name = bytes.extracting(start..<bytes.count)
+                if name.equals("kernel") { return .value(1) }
+                if MACInterface.active != nil && policyName(name) { return .value(2) }
             } else {
-                for i in 1...last {
+                for i in 1...(last + 1) {
                     if withModule(i, { bytes.equals($0) }) == true { return .value(UInt64(i)) }
                 }
             }
             return .error(2)
+        } ?? .error(14)
+    }
+
+    private static func policyName(_ name: Span<UInt8>) -> Bool {
+        name.equals("mac_ifoff") || name.equals("mac_ifoff.ko")
+    }
+
+    private static func load(_ address: UInt64, uid: UInt64) -> ResultCode {
+        UserSpace.string(address, limit: 1024, tooLong: ResultCode.error(63)) { name in
+            guard uid == 0 else { return .error(1) }
+            guard policyName(name) else { return .error(2) }
+            guard MACInterface.active == nil else { return .error(17) }
+            MACInterface.active = MACInterface()
+            return .value(2)
         } ?? .error(14)
     }
 
@@ -73,7 +90,7 @@ enum KernelModules {
         }) else { return .error(14) }
         if file {
             guard version == 2080 || version == 1056 else { return .error(22) }
-            guard id == 1 else { return .error(2) }
+            guard id == 1 || (id == 2 && MACInterface.active != nil) else { return .error(2) }
         } else {
             guard version == 1048 || version == 56 else { return .error(22) }
         }
@@ -85,9 +102,9 @@ enum KernelModules {
             out.put(refs, 1, width: 4)
             out.put(refs + 4, UInt64(id), width: 4)
             if file {
-                // Report the actual linked span including BSS and boot stack,
-                // while keeping the load address at 1040 private for everyone.
-                out.put(1048, kernel_image_size())
+                // Only the policy state is separate. Its code is already
+                // counted in the kernel. Keep both load addresses private.
+                out.put(1048, id == 1 ? kernel_image_size() : UInt64(MemoryLayout<MACInterface>.size))
                 if version == 2080 {
                     for i in 0..<text.count { out[1056 + i] = text[i] }
                 }
@@ -98,23 +115,38 @@ enum KernelModules {
         return ok ? .value(0) : .error(14)
     }
 
-    static func call(_ r: UserFrame) -> ResultCode {
+    static func call(_ r: UserFrame, uid: UInt64 = .max) -> ResultCode {
         let id = Int(Int32(truncatingIfNeeded: r.x0))
         switch r.x8 {
-        case 300, 302: // modnext and modfnext traverse the same built-ins
+        case 304: return load(r.x0, uid: uid)
+        case 305, 444:
+            if r.x8 == 444 && r.x1 & 0xffff_ffff > 1 { return .error(22) }
+            guard uid == 0 else { return .error(1) }
+            if id == 1 { return .error(16) }
+            guard id == 2, MACInterface.active != nil else { return .error(2) }
+            MACInterface.active = nil
+            return .value(0)
+        case 300, 302: // modnext includes active policies, modfnext stays in the file
             if r.x8 == 300 && id == 0 { return .value(1) }
             guard withModule(id, { _ in true }) == true else { return .error(2) }
-            for i in (id + 1)..<(last + 1) {
+            if id == last + 1 { return .value(0) }
+            let limit = r.x8 == 300 ? last + 1 : last
+            for i in (id + 1)..<(limit + 1) {
                 if withModule(i, { _ in true }) == true { return .value(UInt64(i)) }
             }
             return .value(0)
         case 301: return withModule(id) { stat(r.x1, id: id, file: false, name: $0) } ?? .error(2)
-        case 308: return stat(r.x1, id: id, file: true, name: "kernel")
+        case 308:
+            if id == 2 { return stat(r.x1, id: id, file: true, name: "mac_ifoff.ko") }
+            return stat(r.x1, id: id, file: true, name: "kernel")
         case 303, 306: return find(r.x0, file: r.x8 == 306)
         case 307: // kldnext
             if id == 0 { return .value(1) }
-            return id == 1 ? .value(0) : .error(2)
-        case 309: return id == 1 ? .value(1) : .error(2) // kldfirstmod
+            if id == 1 { return .value(MACInterface.active == nil ? 0 : 2) }
+            return id == 2 && MACInterface.active != nil ? .value(0) : .error(2)
+        case 309: // kldfirstmod
+            if id == 1 { return .value(1) }
+            return id == 2 && MACInterface.active != nil ? .value(UInt64(last + 1)) : .error(2)
         default: return .error(78)
         }
     }

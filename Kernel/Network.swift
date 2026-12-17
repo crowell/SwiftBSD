@@ -197,10 +197,15 @@ struct NetworkStack {
     // invocation stays bounded even with continuous network input.
     mutating func service(now: UInt64) -> Bool {
         guard driver.online else { return false }
+        let wire = MACInterface.allows(loop: false)
+        let loop = MACInterface.allows(loop: true)
         var changed = false
         var packet = NetworkFrame()
         for _ in 0..<16 {
             guard driver.receive(&packet) else { break }
+            // Drain the device even when dropping input. This gate also
+            // suppresses automatic ARP and ICMP replies.
+            if !wire { continue }
             guard packet.count >= 14, packet.get(0, 6) == driver.mac || packet.get(0, 6) == 0xffff_ffff_ffff else { continue }
             if packet.get(12) == 0x0806 { arp(packet, now: now) }
             else if packet.get(12) == 0x0800 { deliver(&packet, now: now) }
@@ -209,6 +214,18 @@ struct NetworkStack {
         for i in 0..<sockets.count where sockets[i].proto != 0 {
             if sockets[i].tcp == .listening || sockets[i].tcp == .loopback { continue }
             if sockets[i].writeClosed { sockets[i].finishWrite() }
+            // An outstanding packet or retransmission may predate a
+            // policy change. Reject it before any ARP or driver call.
+            if !wire || !loop {
+                let pending = sockets[i].outgoing.count > 0
+                let local = pending && NetworkAddress(ip: sockets[i].outgoing.get(30, 4)).local
+                if (!wire && sockets[i].ackNeeded) || (pending && !(local ? loop : wire)) {
+                    sockets[i].fail(1)
+                    if sockets[i].detached { sockets[i].proto = 0 }
+                    changed = true
+                    continue
+                }
+            }
             if sockets[i].ackNeeded, let mac = resolve(sockets[i].peer.hop, now: now) {
                 sockets[i].segment(&packet, flags: 0x10)
                 packet.ethernet(from: driver.mac, to: mac)
