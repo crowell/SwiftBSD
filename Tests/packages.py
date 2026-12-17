@@ -21,6 +21,12 @@ REMOVE = [
     'test -z "$(pkg info -q)"',
 ]
 INSTALL = [
+    # Exercise the guest file like a ports login-shell registration hook.
+    "test -f /etc/shells && test ! -L /etc/shells && grep -x /bin/sh /etc/shells",
+    "cp /etc/shells /data/original",
+    "echo /usr/local/bin/testshell >> /etc/shells",
+    "test ! -w /etc && test ! -w /etc/passwd",
+    "if rm /etc/shells 2>/dev/null; then false; else true; fi",
     "/packages/pkgmap",
     "pkg -v",
     "cp /packages/tree.pkg /packages/unzip.pkg /data/repo/",
@@ -32,6 +38,8 @@ INSTALL = [
     "stat -f %m /usr/local/bin/tree > /data/mtime",
 ]
 REOPEN = [
+    'test "$(grep -xc /usr/local/bin/testshell /etc/shells)" = 1',
+    "cat /data/original > /etc/shells && cmp /data/original /etc/shells",
     'test "$(stat -f %m /usr/local/bin/tree)" = "$(cat /data/mtime)"',
     *VERIFY, *REMOVE,
     # The dependency and jq both use a POST-INSTALL script to rebuild

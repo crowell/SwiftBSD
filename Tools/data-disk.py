@@ -58,17 +58,20 @@ def generation(disk, start, layout=DATA):
         length, parent, kind = record[:3]
         if not length:
             continue
+        name = record[64:64 + length]
         if layout == DESKTOP:
             parent |= record[4] << 8
+        if layout != DATA:
             n = record[3]
             if n:
                 path = record[384:384 + n]
-                if (parent or n > 128 or (path != b"/usr/local" and not path.startswith(b"/usr/local/"))
+                local = layout == DESKTOP and (path == b"/usr/local" or path.startswith(b"/usr/local/"))
+                shells = path == b"/etc" and name == b"shells" and kind == 0
+                if (parent or n > 128 or not (local or shells)
                         or b"\0" in path or any(c in (b"", b".", b"..") for c in path[1:].split(b"/"))):
                     return 0
                 parent = path
         mode, uid, gid, size, crc = struct.unpack_from("<5Q", record, 8)
-        name = record[64:64 + length]
         capacity = layout.slot_bytes
         payload = slot * capacity
         if pooled:

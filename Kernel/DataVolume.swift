@@ -229,16 +229,19 @@ struct DataVolume {
         for _ in 0..<4 { n = (n >> 8) ^ table[Int(n & 255)] }
         return n
     }
+    #endif
 
+    #if PACKAGES
     // Negative parent IDs below the six reserved roots refer to read-only
-    // directory entries under /usr/local. Store canonical paths instead
-    // of image indices so an image rebuild cannot silently redirect writes.
+    // directory entries. Store canonical paths so an image rebuild cannot
+    // silently redirect writes.
     static func same(_ a: Span<UInt8>, _ b: Span<UInt8>) -> Bool {
         guard a.count == b.count else { return false }
         for i in 0..<a.count where a[i] != b[i] { return false }
         return true
     }
 
+    #if XFCE
     static func localParent(_ index: Int) -> Int? {
         let allowed = BaseImage.path(index) { path in
             path.count >= 10 && path.count <= 128 &&
@@ -246,8 +249,24 @@ struct DataVolume {
         }
         return allowed == true ? -7 - index : nil
     }
+    #endif
 
-    private static func restoreParent(_ path: Span<UInt8>, child: Span<UInt8>) -> Int? {
+    // A package hook may append to the guest's list of login shells.
+    // Permit precisely this existing regular file, never a directory or
+    // symlink. All other overlays remain confined to new /usr/local names.
+    private static func overlayParent(_ parent: Int, child: Span<UInt8>, kind: UInt8) -> Int? {
+        if kind == 0, child.equals("shells"), BaseImage.path(parent, { $0.equals("/etc") }) == true,
+           let index = BaseImage.lookup(parent, child), BaseImage.stat(index)?.mode == 0o100644 {
+            return -7 - parent
+        }
+        #if XFCE
+        return localParent(parent)
+        #else
+        return nil
+        #endif
+    }
+
+    private static func restoreParent(_ path: Span<UInt8>, child: Span<UInt8>, kind: UInt8) -> Int? {
         var parent = BaseImage.root, start = 1
         while start < path.count {
             var end = start
@@ -257,9 +276,9 @@ struct DataVolume {
             parent = next
             start = end + 1
         }
-        guard let ref = localParent(parent), BaseImage.lookup(parent, child) == nil,
-              BaseImage.path(parent, { same($0, path) }) == true else { return nil }
-        return ref
+        guard BaseImage.path(parent, { same($0, path) }) == true,
+              path.equals("/etc") || BaseImage.lookup(parent, child) == nil else { return nil }
+        return overlayParent(parent, child: child, kind: kind)
     }
     #endif
 
@@ -322,12 +341,13 @@ struct DataVolume {
                   length != 2 || name.bytes[0] != 46 || name.bytes[1] != 46 else { return false }
             for n in 0..<length where name.bytes[n] == 0 || name.bytes[n] == 47 { return false }
             let parentIndex: Int
-            #if PACKAGES && XFCE
+            #if PACKAGES
             let pathLength = Int(record[3])
             if pathLength > 0 {
                 guard parent == 0, pathLength <= 128,
                       let ref = restoreParent(record.extracting(384..<(384 + pathLength)),
-                                              child: record.extracting(64..<(64 + length))) else { return false }
+                                              child: record.extracting(64..<(64 + length)),
+                                              kind: record[2]) else { return false }
                 parentIndex = ref
             } else {
                 guard parent == 0 || slots.contains(parent) else { return false }
@@ -406,7 +426,7 @@ struct DataVolume {
             var parent = files[i].parent
             var remaining = slots.count
             while parent != -4 {
-                #if PACKAGES && XFCE
+                #if PACKAGES
                 if parent <= -7 { break } // resolved and validated above
                 #endif
                 guard remaining > 0, slots.contains(parent), files[parent].isDirectory else { return false }
@@ -462,9 +482,12 @@ struct DataVolume {
                 var fields = directory.mutableSpan
                 fields.storeWord(UInt64(item.extent), at: offset + 48)
             }
+            #endif
+            #if PACKAGES
             if item.parent <= -7 {
                 let dir = -7 - item.parent
-                guard Self.localParent(dir) == item.parent,
+                let name = item.name.bytes.span.extracting(0..<item.name.count)
+                guard Self.overlayParent(dir, child: name, kind: kind) == item.parent,
                       BaseImage.path(dir, { path in
                           directory[offset + 3] = UInt8(path.count)
                           for j in 0..<path.count { directory[offset + 384 + j] = path[j] }

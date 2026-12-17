@@ -107,8 +107,30 @@ def test_pool(path, magic, limit):
         assert "usable generation 1" in tool(path, "--desktop", "--check")
 
 
+def test_shell_list(path, desktop):
+    # A single writable regular file must not authorize other /etc paths,
+    # even with valid directory and header checksums.
+    flag, version, count = ("--desktop", b"3", 320) if desktop else ("--packages", b"2", 128)
+    tool(path, flag)
+    with path.open("r+b") as disk:
+        for name, kind, valid in ((b"shells", 0, True), (b"shells", 1, False),
+                                  (b"passwd", 0, False), (b"shells.new", 0, False)):
+            records = bytearray(count * 512)
+            struct.pack_into("<BBBB4xQ", records, 0, len(name), 0, kind, 4, 0o644)
+            records[64:64 + len(name)] = name
+            records[384:388] = b"/etc"
+            header = struct.pack("<8sQQ", b"SBSDBNK" + version, 1, zlib.crc32(records))
+            disk.seek(512)
+            disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
+            disk.write(records)
+            disk.flush()
+            tool(path, flag, "--check", ok=valid)
+
+
 def test(driver, pool=None):
     with tempfile.TemporaryDirectory(dir=".build") as root:
+        test_shell_list(Path(root, "shells-v2.raw"), False)
+        test_shell_list(Path(root, "shells-v3.raw"), True)
         v1, v2 = (Path(root, f"v{n}.raw") for n in (1, 2))
         v3 = Path(root, "xfce.raw")
         tool(v3, "--desktop")

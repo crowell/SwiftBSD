@@ -381,7 +381,7 @@ struct Filesystem {
         }
 
         static func temporary(_ index: Int) -> Directory {
-            #if PACKAGES && XFCE
+            #if PACKAGES
             if index <= -7 { return .base(-7 - index) }
             #endif
             if index == -4 { return .data }
@@ -478,6 +478,11 @@ struct Filesystem {
                 if name.equals("tmp") { return .dir(.tmp) }
                 if name.equals("dev") { return .dir(.dev) }
             }
+            #if PACKAGES
+            if name.equals("shells"), let copy = Table.access({ $0.shellList }), copy.image == index {
+                return .temporary(copy.slot)
+            }
+            #endif
             if name.equals("log"), BaseImage.path(index, { $0.equals("/var/log") }) == true {
                 Table.seed(index, at: .log)
                 return .dir(.log)
@@ -1330,6 +1335,45 @@ struct Filesystem {
         #if PACKAGES
         var bytes = PackagePayload()
         var failed = false
+        var shellList: (image: Int, slot: Int)?
+
+        // Keep /etc itself read-only, including removal and renaming.
+        // Seed the regular file from the actual release once, including
+        // on older disks. A full disk leaves the original file visible.
+        mutating func mountShellList() {
+            let name = "shells".utf8Span.span
+            guard let dir = BaseImage.lookup(BaseImage.root, "etc".utf8Span.span),
+                  let image = BaseImage.lookup(dir, name),
+                  let info = BaseImage.stat(image), info.mode == 0o100644,
+                  info.size <= DataVolume.slotBytes else { return }
+            let parent = -7 - dir
+            var free: Int?
+            for i in DataVolume.slots {
+                if volume[i].parent == parent {
+                    shellList = (image, i)
+                    return
+                }
+                if free == nil && volume[i].name.count == 0 { free = i }
+            }
+            guard let i = free else { return }
+            let size = Int(info.size)
+            #if XFCE
+            guard reserve(i, size) == nil else { return }
+            #endif
+            let offset = payloadOffset(i)
+            _ = BaseImage.contents(image) { contents in
+                for j in 0..<size { bytes[offset + j] = contents[j] }
+            }
+            let time = FileTime(seconds: info.mtime)
+            volume[i].times = FileTimes(access: time, modified: time, changed: time, birth: time)
+            volume[i].attributes = FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode & 0o777)
+            volume[i].parent = parent
+            volume[i].name = TemporaryFile.Name(name)
+            volume[i].size = size
+            changed(i, payload: true)
+            shellList = (image, i)
+        }
+
         // Batch package extraction and SQLite writes until a durability
         // barrier. Failure leaves the previous bank available on cold boot.
         private mutating func snapshot(_ index: Int, payload: Bool) { disk.changed(index) }
@@ -2415,7 +2459,13 @@ struct Filesystem {
 
     #if STORAGE
     static func mountData() -> Bool {
-        Table.access { $0.disk.mount(&$0.volume, &$0.bytes) }
+        Table.access { table in
+            guard table.disk.mount(&table.volume, &table.bytes) else { return false }
+            #if PACKAGES
+            table.mountShellList()
+            #endif
+            return true
+        }
     }
 
     static var dataFailed: Bool { Table.access { $0.failed } }
