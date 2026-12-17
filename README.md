@@ -50,7 +50,8 @@ CPU profile, log in and read `/data/demo/history` again.
 
 ## Boot performance
 
-Run `python3 Tools/bench-boot.py --runs 3` to time the serial system
+On Apple silicon, `make system ACCEL=hvf` uses hardware acceleration for
+the ARM64 serial system. Run `python3 Tools/bench-boot.py --runs 3` to time the serial system
 profile. Each run starts a new QEMU process, uses a disposable data disk
 and measures host elapsed time to the first FreeBSD login prompt. Image
 preparation and compilation are excluded. The full login, shell, network,
@@ -80,18 +81,24 @@ See [memory layout and fault handling](DESIGN.md#memory-layout).
 On an Apple silicon Mac with standalone Cocoa-enabled QEMU, run
 
 ```sh
-make xfce ACCEL=hvf
+make xfce-system ACCEL=hvf
 ```
 
 This opens a local QEMU window and starts the stock FreeBSD Xfce session
 on the ARM64 Swift kernel. The panel launches Mousepad, Thunar and Settings.
 Press Enter in the launching terminal to shut down. The first boot downloads
 and verifies the package set. Later boots reuse the local image.
-Use `make xfce` for ARM64 software emulation or `make xfce-x86_64`
-to run the x86_64 FreeBSD packages under QEMU TCG.
 
-This experimental desktop runs as root from single-user init. It has no NIC
-and uses volatile storage. Files you save under `/tmp` disappear at shutdown.
+The `xfce-system` launcher runs FreeBSD init and rc, logs in as root on
+the guest serial console, then starts the Xfce session. It uses the same
+persistent `/data` volume and IPv4 setup as `make system`. Save your work
+under `/data`. The desktop home directory is temporary. For x86_64 use
+`make xfce-system-x86_64`.
+
+For a quick session without a network card or data disk, use
+`make xfce ACCEL=hvf` or `make xfce-x86_64`. Omit `ACCEL=hvf` for ARM64
+software emulation. Both launchers run as root and are intended for local
+experiments with trusted inputs.
 HVF accelerates the guest CPU. Xorg draws to a software framebuffer.
 See [Xfce and Xorg](Tools/desktop/README.md) for the automated input test,
 boot details and limitations. The smaller Xorg tests run on both CPUs.
@@ -106,7 +113,8 @@ Notes, **F3** for System or **F4** for the night palette. After login,
 
 | Profile | ARM64 virt | x86_64 BIOS | x86_64 UEFI |
 | --- | --- | --- | --- |
-| FreeBSD Xfce | `make xfce` or `make xfce ACCEL=hvf` | `make xfce-x86_64` | — |
+| FreeBSD Xfce, rc, storage, IPv4 | `make xfce-system` or `make xfce-system ACCEL=hvf` | `make xfce-system-x86_64` | — |
+| Single-user Xfce | `make xfce` or `make xfce ACCEL=hvf` | `make xfce-x86_64` | — |
 | Built-in graphical console, storage, IPv4 | `make desktop` | `make desktop-x86_64` | `make desktop-uefi` |
 | Serial, storage, IPv4 | `make system` | `make system-x86_64` | `make system-uefi` |
 | Serial, isolated login | `make multi-user` | `make multi-user-x86_64` | `make multi-user-uefi` |

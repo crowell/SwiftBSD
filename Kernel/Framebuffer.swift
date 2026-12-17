@@ -154,10 +154,16 @@ enum Framebuffer {
     }
 }
 
-// One physical seat and one VT, addressed as ttyv0 / VT 1. The open
+// One physical seat and one VT, numbered from 1 for ioctls. The open
 // description owns the graphics lease through dup and fork. A request
 // to switch to a different terminal fails, so no release signal is due.
 private struct VideoTerminal {
+    #if MULTIUSER
+    // The stock /etc/ttys requests getty on ttyv0 through ttyv7.
+    private static let index: UInt64 = 9 // ttyv8
+    #else
+    private static let index: UInt64 = 1 // ttyv0
+    #endif
     var controller: Int?
     private(set) var graphics = false
     private var mode: UInt64 = 0
@@ -170,10 +176,10 @@ private struct VideoTerminal {
     mutating func ioctl(_ command: UInt64, _ argument: UInt64, slot: Int, writable: Bool) -> ResultCode {
         switch command {
         case 0x4004_634a: return Framebuffer.number(argument, 0x200) // CONS_GETVERS
-        case 0x4004_7601: return Framebuffer.number(argument, controller == nil ? 1 : UInt64(UInt32.max))
-        case 0x4004_7607, 0x4004_7608: return Framebuffer.number(argument, 1) // GETACTIVE, GETINDEX
+        case 0x4004_7601: return Framebuffer.number(argument, controller == nil ? Self.index : UInt64(UInt32.max))
+        case 0x4004_7607, 0x4004_7608: return Framebuffer.number(argument, Self.index) // GETACTIVE, GETINDEX
         case 0x2004_7605, 0x2004_7606: // VT_ACTIVATE, VT_WAITACTIVE
-            return argument == 1 || (command == 0x2004_7606 && argument == 0) ? .value(0) : .error(22)
+            return argument == Self.index || (command == 0x2004_7606 && argument == 0) ? .value(0) : .error(22)
         case 0x4008_7603: return Framebuffer.number(argument, mode, bytes: 8) // VT_GETMODE
         case 0x4004_4b09: return Framebuffer.number(argument, graphics ? 1 : 0) // KDGETMODE
         case 0x4004_4b06: return Framebuffer.number(argument, raw ? 0 : 1) // KDGKBMODE

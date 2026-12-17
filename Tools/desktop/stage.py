@@ -165,6 +165,10 @@ def image(abi, directory, rows, output, desktop=False):
                     if selected(item.name, desktop) and not item.isdir():
                         append_member(nodes, output, archive, item, machine, desktop)
     if desktop:
+        # The same volume supports single-user and multiuser kernels. Site
+        # files are additions to the pinned release, never replacements.
+        config = BASE["site_files"](PROJECT / "Config", release, directory / "xfce.img")
+        BASE["add_site"](nodes, output, config)
         desktop_config(nodes, output)
         for name in ("xfdesktop", "xfsettingsd", "xfce4-appfinder", "Thunar", "thunar",
                      "iceauth", "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "gdbus",

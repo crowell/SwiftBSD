@@ -153,7 +153,11 @@ memory_map:
     jne memory_ready
     addl 8(%di), %eax
     jc memory_ready
+#if XFCE
+    cmpl $0x40000000, %eax
+#else
     cmpl $0x28000000, %eax
+#endif
     jae memory_ready
 next_entry:
     testl %ebx, %ebx

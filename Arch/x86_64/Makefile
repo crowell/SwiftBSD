@@ -60,9 +60,10 @@ $(OUT)/%.elf: $(ARCH)/kernel.ld
 $(OUT)/%.bin: $(OUT)/%.elf
 	$(OBJCOPY) -O binary $< $@
 
+$(OUT)/Xfce.img $(OUT)/XfceSystem.img: LOADER_FLAGS = -DXFCE
 $(OUT)/%.img: $(OUT)/%.bin $(ARCH)/loader.S $(ARCH)/preflight.inc $(ARCH)/Makefile
 	chunks=$$(( ($$(wc -c < $<) + 32767) / 32768 )); \
-	    $(CLANG) -target x86_64-none-none-elf -DKERNEL_CHUNKS=$$chunks -c $(ARCH)/loader.S -o $(OUT)/$*.loader.o
+	    $(CLANG) -target x86_64-none-none-elf -DKERNEL_CHUNKS=$$chunks $(LOADER_FLAGS) -c $(ARCH)/loader.S -o $(OUT)/$*.loader.o
 	$(LD_LLD) --image-base=0 -Ttext=0x7c00 --oformat=binary -o $(OUT)/$*.loader $(OUT)/$*.loader.o
 	cat $(OUT)/$*.loader > $@
 	dd if=$< bs=32768 conv=sync >> $@
@@ -149,7 +150,8 @@ $(OUT)/system.o: PROFILE = $(SYSTEM_FLAGS)
 $(OUT)/desktop.o: PROFILE = $(SYSTEM_FLAGS) -DGRAPHICS
 $(OUT)/x11.o: PROFILE = $(X11_FLAGS)
 $(OUT)/xfce.o: PROFILE = $(X11_FLAGS) -DXFCE
-$(OUT)/xfce.o $(OUT)/x11.o $(OUT)/net.o $(OUT)/system.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
+$(OUT)/xfce-system.o: PROFILE = $(XFCE_SYSTEM_FLAGS)
+$(OUT)/xfce-system.o $(OUT)/xfce.o $(OUT)/x11.o $(OUT)/net.o $(OUT)/system.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 $(OUT)/Xfce.elf: $(DEVICE_OBJS) $(OUT)/xfce.o $(OUT)/display.o
 $(OUT)/X11.elf: $(DEVICE_OBJS) $(OUT)/x11.o $(OUT)/display.o
@@ -182,10 +184,16 @@ smoke-threads: $(OUT)/Full.img $(OUT)/threads.img $(MACHINE)
 	python3 Tests/threads.py run $(X86_DEVICES) $(X86_VOLUME) -nic none
 
 XFCE_IMAGE = .build/xfce/amd64/xfce.img
-$(XFCE_IMAGE): $(OUT)/rescue Tools/pack-base.py Tools/desktop/repository.py Tools/desktop/stage.py Tools/desktop/panel.sh
+$(XFCE_IMAGE): $(OUT)/rescue Tools/pack-base.py Tools/desktop/repository.py Tools/desktop/stage.py Tools/desktop/panel.sh Config/rc.conf Config/fstab Config/resolv.conf
 	python3 Tools/desktop/stage.py x86_64 --image --xfce
 
 .PHONY: xfce smoke-xfce
 xfce: XFCE_DISPLAY = --hold
 xfce smoke-xfce: $(OUT)/Xfce.img $(XFCE_IMAGE) $(MACHINE)
 	python3 -u Tools/desktop/smoke.py x86_64 --xfce --qemu "$(QEMU_X86)" $(XFCE_DISPLAY)
+
+$(OUT)/XfceSystem.elf: $(DEVICE_OBJS) $(OUT)/xfce-system.o $(OUT)/display.o
+.PHONY: xfce-system smoke-xfce-system
+xfce-system: XFCE_DISPLAY = --hold --data-disk "$(DATA_DISK)"
+xfce-system smoke-xfce-system: $(OUT)/XfceSystem.img $(XFCE_IMAGE) $(MACHINE)
+	python3 -u Tools/desktop/smoke.py x86_64 --system --qemu "$(QEMU_X86)" $(XFCE_DISPLAY)

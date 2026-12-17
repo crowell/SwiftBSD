@@ -270,7 +270,8 @@ check-site: .build/base.img .build/site.img
 	python3 Tests/verify-site.py .build/x86_64/base.img .build/x86_64/site.img
 
 include Tools/devices.mk
-ARM_DEVICES = $(QEMU) -machine virt,gic-version=2 -cpu max -accel tcg -smp 1 -m 2G \
+ARM_MACHINE = -machine virt,gic-version=2 -cpu max -accel tcg
+ARM_DEVICES = $(QEMU) $(ARM_MACHINE) -smp 1 -m 2G \
     -display none -serial stdio -monitor none -global virtio-mmio.force-legacy=true
 ARM_BLOCK = -device virtio-blk-device,$(BLOCK_ID)
 ARM_VOLUME = -device loader,file=$(word 2,$^),addr=0x80000000,force-raw=on
@@ -311,7 +312,12 @@ desktop smoke-desktop: GRAPHICS = $(ARM_SCREEN)
 smoke-desktop: COMMAND = python3 Tests/Display.py --capture .build/desktop.ppm
 smoke-system: COMMAND = python3 Tests/boot.py --system
 smoke-desktop smoke-system: override DATA_DISK = .build/$@.raw
-system smoke-system: .build/system.elf .build/site.img $(QEMU_DEP)
+ACCEL ?= tcg
+ARM_ACCEL_SUFFIX = $(if $(filter hvf,$(ACCEL)),-hvf)
+ifeq ($(ACCEL),hvf)
+system smoke-system: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf -device virtio-rng-device
+endif
+system smoke-system: .build/system$(ARM_ACCEL_SUFFIX).elf .build/site.img $(QEMU_DEP)
 desktop smoke-desktop: .build/desktop.elf .build/site.img $(QEMU_DEP)
 system desktop smoke-desktop smoke-system:
 	python3 Tools/data-disk.py "$(DATA_DISK)"
@@ -368,11 +374,13 @@ check-notes: .build/desktop.elf .build/site.img $(QEMU_DEP)
 	    ARM_COMMAND="$(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET) $(DISK_FLAGS) $(ARM_BLOCK) $(ARM_SCREEN)" \
 	    DATA_DISK=@DISK@ QEMU_X86="$(QEMU_X86)"
 
-.build/test-Storage: Tests/FilesystemTests.swift Tests/StorageTests.swift Kernel/Filesystem.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift Kernel/DataVolume.swift | .build
+.build/test-Storage-XFCE: SAFE += -DXFCE
+.build/test-Storage .build/test-Storage-XFCE: Tests/FilesystemTests.swift Tests/StorageTests.swift Kernel/Filesystem.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift Kernel/DataVolume.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DSTORAGE -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-storage
-test-storage: .build/test-Storage
-	$<
+test-storage: .build/test-Storage .build/test-Storage-XFCE
+	.build/test-Storage
+	.build/test-Storage-XFCE
 test: test-storage
 
 .build/time-hvf.o: Arch/time.S | .build
@@ -405,10 +413,9 @@ check-threads: test-umtx smoke-threads smoke-threads-x86_64
 
 # The desktop uses a distinct kernel/volume. Switching accelerators never
 # reuses the other interrupt controller or changes any persistent disk.
-ACCEL ?= tcg
 XFCE_IMAGE = .build/xfce/aarch64/xfce.img
-XFCE_KERNEL = .build/xfce$(if $(filter hvf,$(ACCEL)),-hvf).elf
-$(XFCE_IMAGE): .build/rescue Tools/pack-base.py Tools/desktop/repository.py Tools/desktop/stage.py Tools/desktop/panel.sh
+XFCE_KERNEL = .build/xfce$(ARM_ACCEL_SUFFIX).elf
+$(XFCE_IMAGE): .build/rescue Tools/pack-base.py Tools/desktop/repository.py Tools/desktop/stage.py Tools/desktop/panel.sh Config/rc.conf Config/fstab Config/resolv.conf
 	python3 Tools/desktop/stage.py arm64 --image --xfce
 
 .PHONY: xfce smoke-xfce
@@ -417,6 +424,21 @@ xfce smoke-xfce: $(XFCE_KERNEL) $(XFCE_IMAGE) $(QEMU_DEP)
 	python3 -u Tools/desktop/smoke.py arm64 --xfce --accel $(ACCEL) --qemu "$(QEMU)" $(XFCE_DISPLAY)
 
 .PHONY: xfce-x86_64 smoke-xfce-x86_64 check-xfce
-xfce-x86_64 smoke-xfce-x86_64:
+xfce-x86_64 smoke-xfce-x86_64 xfce-system-x86_64 smoke-xfce-system-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile $(patsubst %-x86_64,%,$@)
 check-xfce: smoke-xfce smoke-xfce-x86_64
+
+# Run the stock multiuser startup before launching the same Xfce session.
+.build/system-hvf.elf: .build/system.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+.build/xfce-system.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
+	$(SWIFTC) $(SWIFTFLAGS) $(XFCE_SYSTEM_FLAGS) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+.build/xfce-system.elf: .build/xfce-system.o $(ARM_OBJS) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+.build/xfce-system-hvf.elf: .build/xfce-system.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+
+.PHONY: xfce-system smoke-xfce-system xfce-system-x86_64 smoke-xfce-system-x86_64
+xfce-system: XFCE_DISPLAY = --hold --data-disk "$(DATA_DISK)"
+xfce-system smoke-xfce-system: .build/xfce-system$(ARM_ACCEL_SUFFIX).elf $(XFCE_IMAGE) $(QEMU_DEP)
+	python3 -u Tools/desktop/smoke.py arm64 --system --accel $(ACCEL) --qemu "$(QEMU)" $(XFCE_DISPLAY)

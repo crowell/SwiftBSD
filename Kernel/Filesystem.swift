@@ -205,7 +205,7 @@ struct FilePermissions {
     }
 }
 
-// Slots 0..<32 back volatile roots. A mounted /data uses a separate range.
+// A mounted /data uses a fixed range separate from volatile roots.
 // Unlinked files keep their slot until the last open description closes.
 struct TemporaryFile {
     struct Name {
@@ -434,7 +434,16 @@ struct Filesystem {
             case .usrShare: _ = entry("misc", .dir(.usrMisc))
             case .dev:
                 #if GRAPHICS && FRAMEBUFFER
-                if Framebuffer.available && (!entry("fb0", .framebuffer) || !entry("ttyv0", .video) || !entry("sysmouse", .mouse)) { return }
+                if Framebuffer.available {
+                    guard entry("fb0", .framebuffer), entry("sysmouse", .mouse) else { return }
+                    #if MULTIUSER
+                    // FreeBSD reserves ttyv8 for XDM. Xorg can discover it
+                    // by issuing VT_OPENQRY on the syscons /dev/vga alias.
+                    guard entry("ttyv8", .video), entry("vga", .video) else { return }
+                    #else
+                    guard entry("ttyv0", .video) else { return }
+                    #endif
+                }
                 #endif
                 guard entry("console", .console), entry("null", .null), entry("random", .random),
                       entry("tty", .tty), entry("ttyu0", .console), entry("urandom", .random) else { return }
@@ -688,7 +697,7 @@ struct Filesystem {
                 // Borrow in place. The caller only copies into userspace
                 // or a private mapping and must not reenter the filesystem.
                 return Table.access { table in
-                    let start = i * Table.capacity
+                    let start = Table.start(i)
                     let end = start + table.volume[i].size
                     return body(table.bytes.span.extracting(start..<end))
                 }
@@ -775,12 +784,15 @@ struct Filesystem {
                 }
             }
             if self == .random || self == .console { links = 2 }
+            #if GRAPHICS && FRAMEBUFFER && MULTIUSER
+            if self == .video { links = 2 }
+            #endif
             if let i = temporaryIndex, Table.withVolume({ $0[i].name.count }) == 0 { links = 0 }
             #if XFCE
             if case .temporary(let index) = self {
                 links += Table.withVolume { volume in
                     var n: UInt64 = 0
-                    for i in Table.volatileSlots where volume[i].linked == index { n += 1 }
+                    for i in 0..<volume.count where volume[i].linked == index { n += 1 }
                     return n
                 }
             }
@@ -820,15 +832,34 @@ struct Filesystem {
     }
 
     private struct Table {
-        // The persistent volume has a fixed 64 KiB slot format. Keep both
-        // its payload stride and the volatile/data boundary in sync.
-        #if XFCE && !STORAGE
-        static let volatileSlots = 0..<128
-        static let capacity = 131072
+        #if XFCE
+        static let volatileCapacity = 131072
         #else
-        static let volatileSlots = 0..<32
-        static let capacity = 65536
+        static let volatileCapacity = 65536
         #endif
+
+        static func onDisk(_ index: Int) -> Bool {
+            #if STORAGE
+            return index == -4 || DataVolume.slots.contains(index)
+            #else
+            return false
+            #endif
+        }
+
+        static func capacity(_ index: Int) -> Int { onDisk(index) ? 65536 : volatileCapacity }
+
+        static func start(_ index: Int) -> Int {
+            #if XFCE && STORAGE
+            // Skip the persistent slot range when numbering volatile payloads.
+            let disk = DataVolume.slots
+            if disk.contains(index) { return index * 65536 }
+            let ordinal = index < disk.lowerBound ? index : index - disk.count
+            return disk.upperBound * 65536 + ordinal * volatileCapacity
+            #else
+            return index * volatileCapacity
+            #endif
+        }
+
         #if STORAGE
         typealias Volume = DataVolume.Files
         var bytes = DataVolume.Payload(repeating: 0)
@@ -847,7 +878,7 @@ struct Filesystem {
             }
             if payload && savedIndex == nil {
                 savedIndex = index
-                let start = index * Self.capacity
+                let start = Self.start(index)
                 for j in 0..<savedVolume[index].size { savedBytes[j] = bytes[start + j] }
             }
         }
@@ -857,7 +888,7 @@ struct Filesystem {
             defer { savedIndex = nil }
             if !failed && disk.commit(volume, bytes) { return true }
             if let i = savedIndex {
-                let start = i * Self.capacity
+                let start = Self.start(i)
                 for j in 0..<savedVolume[i].size { bytes[start + j] = savedBytes[j] }
             }
             volume = savedVolume
@@ -872,7 +903,6 @@ struct Filesystem {
         typealias Volume = InlineArray<32, TemporaryFile>
         var bytes = InlineArray<2097152, UInt8>(repeating: 0)
         #endif
-        static func onDisk(_ parent: Int) -> Bool { parent == -4 || parent >= volatileSlots.upperBound }
 
         mutating func changed(_ index: Int, payload: Bool = false) {
             #if STORAGE
@@ -904,7 +934,7 @@ struct Filesystem {
 
         private mutating func setSize(_ index: Int, _ length: Int) {
             // Zero holes, including stale bytes after truncate or slot reuse.
-            let start = index * Self.capacity
+            let start = Self.start(index)
             let old = volume[index].size
             changed(index, payload: true)
             if length > old {
@@ -915,18 +945,19 @@ struct Filesystem {
 
         static func resize(_ index: Int, _ length: UInt64) -> ResultCode {
             guard length <= Int.max else { return .error(22) }
-            guard length <= capacity else { return .error(27) }
+            guard length <= capacity(index) else { return .error(27) }
             access { $0.setSize(index, Int(length)) }
             return .value(0)
         }
 
         static func write(_ index: Int, _ input: Span<UInt8>, at offset: Int) -> ResultCode {
             // The caller already capped the copyin at the slot boundary.
-            guard offset <= capacity, input.count <= capacity - offset else { return .error(27) }
+            let limit = capacity(index)
+            guard offset <= limit, input.count <= limit - offset else { return .error(27) }
             return access { table in
                 if offset > table.volume[index].size { table.setSize(index, offset) }
                 table.changed(index, payload: true)
-                let start = index * capacity + offset
+                let start = Self.start(index) + offset
                 for i in 0..<input.count { table.bytes[start + i] = input[i] }
                 table.volume[index].size = max(table.volume[index].size, offset + input.count)
                 return .value(UInt64(input.count))
@@ -970,7 +1001,8 @@ struct Filesystem {
                 }
                 BaseImage.visit(directory) { name, child in
                     guard let info = BaseImage.stat(child), info.mode & 0o170000 == 0o040000 else { return true }
-                    for i in volatileSlots where table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
+                    for i in 0..<table.volume.count where !onDisk(i) &&
+                        table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
                         table.volume[i].name = TemporaryFile.Name(name)
                         table.volume[i].parent = parent
                         table.volume[i].isDirectory = true
@@ -1344,7 +1376,7 @@ struct Filesystem {
         return Table.access { table in
             let size = table.volume[i].size
             guard size <= min(552, into.count) else { return .error(27) }
-            let start = i * Table.capacity
+            let start = Table.start(i)
             let text = table.bytes.span.extracting(start..<(start + size))
             guard validNote(text) else { return .error(22) }
             for j in 0..<size { into[j] = text[j] }
@@ -1376,16 +1408,19 @@ struct Filesystem {
     }
     #endif
 
-    var dataUsage: (used: Int, capacity: Int, slotBytes: Int) { usage(DataVolume.slots) }
+    var dataUsage: (used: Int, capacity: Int, slotBytes: Int) { usage(disk: true) }
     #endif
 
-    var temporaryUsage: (used: Int, capacity: Int, slotBytes: Int) { usage(Table.volatileSlots) }
+    var temporaryUsage: (used: Int, capacity: Int, slotBytes: Int) { usage(disk: false) }
 
-    private func usage(_ slots: Range<Int>) -> (used: Int, capacity: Int, slotBytes: Int) {
+    private func usage(disk: Bool) -> (used: Int, capacity: Int, slotBytes: Int) {
         Table.withVolume { volume in
-            var used = 0
-            for i in slots where volume[i].name.count > 0 || volume[i].opens > 0 { used += 1 }
-            return (used, slots.count, Table.capacity)
+            var used = 0, count = 0
+            for i in 0..<volume.count where Table.onDisk(i) == disk {
+                count += 1
+                if volume[i].name.count > 0 || volume[i].opens > 0 { used += 1 }
+            }
+            return (used, count, disk ? 65536 : Table.volatileCapacity)
         }
     }
 
@@ -1439,8 +1474,9 @@ struct Filesystem {
         guard uid < UInt32.max && groups.effective < UInt32.max else { return .error(22) }
         if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
         return Table.access { table in
-            let slots = Table.onDisk(parent) ? Table.volatileSlots.upperBound..<table.volume.count : Table.volatileSlots
-            for i in slots where table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
+            let disk = Table.onDisk(parent)
+            for i in 0..<table.volume.count where Table.onDisk(i) == disk &&
+                table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
                 table.changed(i)
                 table.volume[i].name = name
                 table.volume[i].parent = parent
@@ -1680,7 +1716,7 @@ struct Filesystem {
         func transfer(_ address: UInt64, _ count: UInt64, _ position: Int) -> ResultCode {
             if count == 0 { return .value(0) }
             guard count <= Int.max else { return .error(22) }
-            let capacity = Table.capacity
+            let capacity = Table.capacity(index)
             guard position < capacity else { return .error(27) }
             let length = min(count, UInt64(capacity - position))
             return UserSpace.read(address, length) { data in
@@ -2091,8 +2127,11 @@ struct Filesystem {
             case .found(.temporary(let i)): index = i
             case .found: return .error(1)
             }
-            guard Table.volatileSlots.contains(index), Table.withVolume({
-                !$0[index].socket && (uid == 0 || uid == $0[index].attributes.uid)
+            guard !Table.onDisk(index), Table.withVolume({
+                #if NETWORK && LOCAL_SOCKETS
+                if $0[index].socket { return false }
+                #endif
+                return uid == 0 || uid == $0[index].attributes.uid
             }) else { return .error(1) }
             let toFD = at ? Int(Int32(truncatingIfNeeded: r.x2)) : -100
             switch lookup(at ? r.x3 : r.x1, at: toFD, uid: uid, changingName: true) {

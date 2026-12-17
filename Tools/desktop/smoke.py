@@ -39,6 +39,8 @@ def command(args, directory, serial):
         default = "xfce.elf" if arm else "Xfce.img"
     if args.accel == "hvf":
         default = "xfce-hvf.elf" if args.xfce else "x11-hvf.elf"
+    if args.system:
+        default = ("xfce-system-hvf.elf" if args.accel == "hvf" else "xfce-system.elf") if arm else "XfceSystem.img"
     kernel = args.kernel or out / default
     volume = directory / ("xfce.img" if args.xfce else "probe.img")
     for path in (kernel, volume):
@@ -63,7 +65,20 @@ def command(args, directory, serial):
                   "-drive", f"file={kernel},format=raw,if=ide,snapshot=on"]
     if not args.x11:
         return flags + ["-nic", "none"]
-    flags += ["-device", "ramfb", "-nic", "none"]
+    flags += ["-device", "ramfb"]
+    if args.system:
+        disk = args.data_disk if args.hold else serial.parent / "smoke.raw"
+        if "," in str(disk):
+            raise ValueError("QEMU data disk paths cannot contain commas")
+        subprocess.run([sys.executable, PROJECT / "Tools" / "data-disk.py", disk], check=True)
+        nic = "virtio-net-device" if arm else "virtio-net-pci,disable-modern=on,addr=0x06"
+        block = "virtio-blk-device" if arm else "virtio-blk-pci,disable-modern=on,addr=0x05"
+        flags += ["-netdev", "user,id=net0" + ("" if args.hold else ",restrict=on"),
+                  "-device", nic + ",netdev=net0",
+                  "-drive", f"if=none,id=storage,format=raw,file={disk}",
+                  "-device", block + ",drive=storage,serial=SwiftBSD-data"]
+    else:
+        flags += ["-nic", "none"]
     if arm:
         return flags + ["-global", "virtio-mmio.force-legacy=true",
                         "-device", "virtio-keyboard-device", "-device", "virtio-tablet-device"]
@@ -262,15 +277,29 @@ def smoke(args, directory, work):
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
-        session.deadline = time.monotonic() + (240 if args.xfce else 120)
+        session.deadline = time.monotonic() + (360 if args.xfce else 120)
         console = Console(session, reader, sender, started)
         try:
-            console.until(b"RETURN for /bin/sh")
+            if args.system:
+                console.until(b"login: ")
+                print(f"FreeBSD login after {time.monotonic() - started:.2f} s", flush=True)
+                console.send("root")
+                console.until(b"root@swiftbsd:~ # ")
+                if not all(text in console.log for text in
+                           (b"FreeBSD base mounted", b"Mounted /data", b"IPv4 online")):
+                    raise RuntimeError("missing base, storage or network device")
+                console.run("test -s /etc/motd && test -s /var/run/os-release && test -s /var/msgs/bounds")
+                console.run("/sbin/ifconfig vtnet0", b"inet 10.0.2.15")
+                if not args.hold:
+                    console.run("echo swiftbsd-ok >/data/xfce-test && sync && cat /data/xfce-test",
+                                b"\nswiftbsd-ok\n")
+            else:
+                console.until(b"RETURN for /bin/sh")
+                console.send("")
+                console.until(b" # ")
+                print(f"Single-user shell ready after {time.monotonic() - started:.2f} s", flush=True)
             if args.accel == "hvf" and b"Timer preemption online" not in console.log:
                 raise RuntimeError("GICv3 virtual timer did not initialize")
-            console.send("")
-            console.until(b" # ")
-            print(f"Single-user shell ready after {time.monotonic() - started:.2f} s", flush=True)
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
             console.send("export PATH=/usr/local/bin:/usr/local/libexec:/bin:/usr/bin:/sbin:/usr/sbin")
             for line, prefix in CHECKS:
@@ -283,6 +312,10 @@ def smoke(args, directory, work):
                 if guest.returncode:
                     raise RuntimeError("QEMU stopped with an error")
                 return
+            if args.system:
+                if b"login_tty /dev/ttyv" in console.log or b"getty repeating" in console.log:
+                    raise RuntimeError("a text login is competing with the Xorg virtual terminal")
+                console.run("sync")
             console.send("/sbin/reboot -pq")
             console.until(b"System halted")
             if guest.wait(timeout=10):
@@ -304,6 +337,9 @@ def main():
     parser.add_argument("--xfce", action="store_true", help="boot the staged Xfce session and verify its windows")
     parser.add_argument("--x11", action="store_true", help="start Xorg and verify real client pixels")
     parser.add_argument("--diagnose", action="store_true", help="also print unscored Xfce session failures")
+    parser.add_argument("--system", action="store_true", help="boot multiuser rc with virtio storage and IPv4")
+    parser.add_argument("--data-disk", type=Path, default=PROJECT / ".local/data.raw",
+                        help="persistent data disk for interactive --system boots")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
     parser.add_argument("--vnc", type=int, metavar="NUMBER", help="with --hold, use loopback-only VNC")
     parser.add_argument("--kernel", type=Path)
@@ -311,6 +347,8 @@ def main():
     args = parser.parse_args()
     if args.vnc is not None and (not args.hold or not 0 <= args.vnc <= 99):
         parser.error("--vnc requires --hold and a display number between 0 and 99")
+    if args.system:
+        args.xfce = True
     if args.hold or args.xfce:
         args.x11 = True
     if args.accel == "hvf" and (args.arch != "arm64" or not args.x11):

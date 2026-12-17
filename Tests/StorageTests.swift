@@ -123,6 +123,25 @@ struct StorageTests {
             fs.call(UserFrame(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: n))
         }
         let path = text(1, "/data/file"), other = text(32, "/data/other")
+        #if XFCE
+        if name == "success" {
+            // Fill both sides of the /data slot range. Every volatile
+            // payload must remain distinct through its last valid byte.
+            precondition(fs.temporaryUsage == (0, 128, 131072))
+            precondition(fs.dataUsage == (0, 96, 65536))
+            for i in 0..<128 {
+                precondition(call(5, text(64, "/tmp/t\(i)"), 0xa02, 0o600) == .value(3))
+                precondition(call(478, 3, 131071) == .value(131071))
+                UserSpace.memory[512] = UInt8(i)
+                precondition(call(4, 3, 512, 1) == .value(1))
+                precondition(call(4, 3, 512, 1) == .error(27))
+                precondition(call(6, 3) == .value(0))
+            }
+            precondition(call(136, text(64, "/tmp/extra"), 0o700) == .error(28))
+            precondition(fs.temporaryUsage.used == 128 && fs.dataUsage.used == 0)
+            precondition(VirtioBlock.operations.isEmpty)
+        }
+        #endif
         if name == "full" {
             for i in DataVolume.slots {
                 precondition(call(136, text(64, "/data/d\(i)"), 0o700) == .value(0))
@@ -164,6 +183,21 @@ struct StorageTests {
             precondition(call(4, 3, 128, 3) == .error(5)) // previously open handle
             precondition(call(5, path, 2) == .error(30)) // new write access
         }
+        #if XFCE
+        if success {
+            precondition(call(480, 3, 65537) == .error(27))
+            precondition(fs.dataUsage.used == 1)
+            for i in 0..<128 {
+                let name = text(64, "/tmp/t\(i)")
+                precondition(call(5, name) == .value(4))
+                precondition(call(478, 4, 131071) == .value(131071))
+                precondition(call(3, 4, 512, 1) == .value(1) && UserSpace.memory[512] == UInt8(i))
+                precondition(call(6, 4) == .value(0))
+                precondition(call(10, name) == .value(0))
+            }
+            precondition(fs.temporaryUsage.used == 0)
+        }
+        #endif
         // Failed open must not leak fd 4. Other mounts must stay usable.
         precondition(call(5, text(64, "/tmp/file"), 0x202, 0o600) == .value(4))
         precondition(call(4, 4, 128, 3) == .value(3) && call(95, 4) == .value(0))

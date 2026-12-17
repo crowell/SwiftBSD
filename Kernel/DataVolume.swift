@@ -3,8 +3,16 @@
 // drive. Sector zero is immutable. No offsets or lengths supplied by the
 // disk are used to address either DMA buffers or the block device.
 struct DataVolume {
+    // Keep v1 slot numbers, parent IDs and byte offsets fixed. With Xfce,
+    // slots 0...31 and 128...223 are volatile and their 128 KiB payloads
+    // follow the original 8 MiB region in memory.
+    #if XFCE
+    typealias Files = InlineArray<224, TemporaryFile>
+    typealias Payload = InlineArray<25165824, UInt8>
+    #else
     typealias Files = InlineArray<128, TemporaryFile>
     typealias Payload = InlineArray<8388608, UInt8>
+    #endif
     private typealias Sector = InlineArray<512, UInt8>
     private typealias Directory = InlineArray<49152, UInt8>
     private typealias Block = InlineArray<65536, UInt8>

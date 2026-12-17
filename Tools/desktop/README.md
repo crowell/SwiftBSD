@@ -5,45 +5,61 @@ and a standalone QEMU build with HVF, Cocoa, ramfb, virtio-rng and QMP.
 The package tools need Python 3.9+, curl, OpenSSL and zstd.
 
 ```sh
-make xfce ACCEL=hvf
+make xfce-system ACCEL=hvf
 ```
 
 QEMU opens a native 1024×768 window. The **SwiftBSD** menu and the three
 icons beside it launch Text Editor (Mousepad), File Manager (Thunar) and
-Settings. Press Enter in the terminal or close the QEMU window to stop.
-This profile uses one ARM64 vCPU, 2 GiB of guest RAM, GICv3 and the host
-CPU model. No VNC or network listener is needed. The UTM framework-only
-fallback lacks a standalone Cocoa display. To use software emulation with
-the same ARM64 userland, run `make xfce ACCEL=tcg`. This uses GICv2. For x86_64, use `make xfce-x86_64` with
-`qemu-system-x86_64` and a graphical QEMU frontend.
+Settings. Save files in `/data`, then press Enter in the launching terminal
+to sync the disk and shut down. Closing QEMU directly can lose unsaved work.
 
-The guest runs the Swift kernel, FreeBSD 15.2 `/sbin/init` in single-user
-mode and the FreeBSD shell. The host starts the packaged Xorg server and
-runs [the session commands](session.py) in that shell. The launcher creates a
+| Guest | FreeBSD rc, IPv4 and persistent storage | Single-user, temporary and offline |
+| --- | --- | --- |
+| ARM64 with Apple HVF | `make xfce-system ACCEL=hvf` | `make xfce ACCEL=hvf` |
+| ARM64 under TCG | `make xfce-system` | `make xfce` |
+| x86_64 under TCG | `make xfce-system-x86_64` | `make xfce-x86_64` |
+
+Each guest uses one vCPU and 2 GiB of RAM. HVF uses the ARM host CPU
+and GICv3. ARM software emulation uses GICv2. No VNC listener is needed.
+The UTM framework-only fallback lacks a standalone Cocoa display.
+
+The Swift kernel runs FreeBSD 15.2 `/sbin/init`. The system profile
+runs the unmodified rc scripts with this repository's [site configuration](../../Config/rc.conf).
+The host launcher logs in as root on the guest serial console. QEMU user
+networking has no port forwards. The disk defaults to `.local/data.raw`
+and can be changed with `DATA_DISK=path`. Only `/data` persists, with 96
+entries and up to 64 KiB per file. Use one VM at a time per disk.
+
+The single-user profile starts a shell directly from init. Both profiles
+use the guest shell to start the packaged Xorg server and execute
+[the session commands](session.py). The launcher prepares a
 temporary home, MIME and font settings, GTK caches and a panel layout.
 It starts the private D-Bus session and Xfconf service before launching
 `xfce4-session`. Xfce starts its window manager, settings daemon, panel,
-Thunar and desktop. The drivers use `/dev/fb0`, `/dev/ttyv0` and
-`/dev/sysmouse`. CPU execution is hardware accelerated under HVF. The
+Thunar and desktop. The drivers use `/dev/fb0`, `/dev/sysmouse` and
+`/dev/ttyv8` (single-user uses `/dev/ttyv0`). CPU execution is hardware accelerated under HVF. The
 framebuffer is software rendered with compositing off.
 
-**Use this image only for experiments.** The session runs as root and bypasses
-multiuser rc and login. FreeBSD base and packages are read-only. The guest
-has no network card or persistent data disk. Files saved in `/tmp` are lost
+**Use these images only for experiments.** The session runs as root.
+FreeBSD base and packages are read-only. Files saved in `/tmp` are lost
 on shutdown. The menu includes a small set of applications. File monitoring,
 thumbnail services, power management, session saving and some settings are
 unavailable. The kernel has a 17-process limit and partial libthr support.
 D-Bus and GTK may report missing services or file monitors on the guest serial
-console. Use the terminal or window close button to stop the VM.
+console.
 
 ### Verify a cold boot
 
 ```sh
+make smoke-xfce-system ACCEL=hvf
+make smoke-xfce-system-x86_64
 make smoke-xfce ACCEL=hvf
 make smoke-xfce-x86_64
 ```
 
-The headless test checks Xorg, the window manager property, actual session
+The system tests use a temporary disk and restricted QEMU networking.
+They check late rc output, the IPv4 address and a disk write.
+Every headless test checks Xorg, the window manager property, actual session
 processes and rendered panel and wallpaper pixels. It clicks the panel to
 open Mousepad, types through QEMU's keyboard, checks the modified document
 title and opens Thunar and Settings. Interactive boots skip the injected
@@ -91,7 +107,7 @@ The second command opens unauthenticated VNC on `127.0.0.1` port 5901, accessibl
 
 The stock `mouse` driver reads FreeBSD SysMouse packets from `/dev/sysmouse`. The stock `kbd` driver receives raw scan codes from the virtual console. Its termios setup still reports an unsupported ioctl. The current seat supports a left button and a US keyboard. There is no window manager in this test.
 
-Without `--xfce`, `--x11` or `--hold`, the test runs just the version commands in the ordinary single-user kernel built by `make .build/base.elf` or `make -f Arch/x86_64/Makefile .build/x86_64/Full.img`. This profile has no network device. Both profiles accept `--qemu PATH`, `--kernel PATH` and `--diagnose`. Diagnostics print the actual output and status of `xfce4-session`, `xfwm4` and `xfce4-panel` separately from the required checks. On the smaller X11 builds, all three programs reach GLib but fail to create a Pango fontconfig thread. The session also warns about a missing D-Bus machine ID.
+Without `--xfce`, `--x11` or `--hold`, the test runs just the version commands in the ordinary single-user kernel built by `make .build/base.elf` or `make -f Arch/x86_64/Makefile .build/x86_64/Full.img`. This profile has no network device. Both profiles accept `--qemu PATH`, `--kernel PATH` and `--diagnose`. Diagnostics print the actual output and status of `xfce4-session`, `xfwm4` and `xfce4-panel` separately from the required checks. The smaller X11 images omit the desktop-specific configuration and runtime data.
 
 ## Package provenance and repeatability
 

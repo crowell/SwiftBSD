@@ -79,7 +79,8 @@ class Probe(unittest.TestCase):
                 self.assertEqual(strings, table + entry.size * count)
                 source.seek(table)
                 index = source.read()
-            required = {b"/etc/machine-id", b"/usr/local/etc/swiftbsd-panel.sh",
+            required = {b"/etc/rc.conf", b"/etc/fstab", b"/etc/resolv.conf",
+                        b"/etc/machine-id", b"/usr/local/etc/swiftbsd-panel.sh",
                         b"/usr/local/bin/xfce4-session", b"/usr/local/bin/mousepad", b"/bin/sh"}
             for record in entry.iter_unpack(index[:strings - table]):
                 _, _, mode, _, _, _, _, address, length, _, start, _, amount = record

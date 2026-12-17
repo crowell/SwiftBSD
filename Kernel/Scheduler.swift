@@ -60,7 +60,7 @@ struct Scheduler {
         }
         var execed = false
         var stopped = false
-        #if GRAPHICS && STORAGE && MULTIUSER
+        #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
         var desktopSession = false
         #endif
         var jobEvent: UInt16?
@@ -267,7 +267,7 @@ struct Scheduler {
     }
 
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
-        #if GRAPHICS && STORAGE && MULTIUSER
+        #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
         if task.desktopSession { Display.rootSession(false) }
         #endif
         discardThreads(&task)
@@ -398,7 +398,7 @@ struct Scheduler {
             case 59:
                 if let failure = task.process.exec(&task.frame) { failure.apply(to: &task.frame) }
                 else {
-                    #if GRAPHICS && STORAGE && MULTIUSER
+                    #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
                     let parent = task.process.ppid
                     let login = parent > 0 && parent <= slots.count &&
                         slots[Int(parent - 1)]?.process.info.named("login") == true
@@ -558,7 +558,7 @@ struct Scheduler {
             var task = slots[active]!
             slots[active] = nil
             runSlice(&task)
-            #if GRAPHICS && STORAGE && MULTIUSER
+            #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
             if task.desktopSession && task.process.uid != 0 {
                 task.desktopSession = false
                 Display.rootSession(false)
