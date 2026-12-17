@@ -394,19 +394,19 @@ struct DataVolume {
 
     // Package state must survive a cold boot. The release does not ship
     // /var/lib. Allow its creation and new service directories below
-    // /var/db and /var/cache, without replacing any base files.
+    // /var/db, /var/cache and /var/spool, preserving base files.
     static func stateDirectory(_ parent: Int, child: Span<UInt8>) -> Bool {
         guard parent <= -7, BaseImage.lookup(-7 - parent, child) == nil else { return false }
         return BaseImage.path(-7 - parent) { path in
             (path.equals("/var") && child.equals("lib")) ||
-                path.equals("/var/cache") || path.equals("/var/db")
+                path.equals("/var/cache") || path.equals("/var/db") || path.equals("/var/spool")
         } == true
     }
 
     static func localParent(_ index: Int, merging: Bool = false) -> Int? {
         let allowed = BaseImage.path(index) { path in
             if merging && (path.equals("/etc") || path.equals("/var") ||
-                           path.equals("/var/cache") || path.equals("/var/db")) { return true }
+                           path.equals("/var/cache") || path.equals("/var/db") || path.equals("/var/spool")) { return true }
             return path.count >= 10 && path.count <= 128 &&
             path.extracting(0..<10).equals("/usr/local") && (path.count == 10 || path[10] == 47)
         }
