@@ -94,6 +94,9 @@ struct UserMutex {
                 return Self.store(address, owner | tid) ? .value(0) : .error(14)
             }
             if op == 4 { return .error(16) }
+            // A signal can arrive after unlock selected this waiter. Retry
+            // acquisition first so a free mutex is not left without an owner.
+            if let interrupted { return .error(interrupted) }
             guard Self.store(address, owner | held) else { return .error(14) }
             return park(token)
         case 6:
@@ -215,6 +218,7 @@ struct UserMutex {
         }
         if retry {
             if let error = interrupted {
+                if op == 5 || op == 17 { return mutex(address, op, tid, r.x2, wake) }
                 if op == 12 || op == 13 { return rwlock(address, op, r.x2, wake) }
                 if op == 8 && wake(Key(address, .condition), 0) == 0 { _ = Self.store(address, 0) }
                 if error == 4, let out = remainder, let deadline {

@@ -169,6 +169,17 @@ struct UserMutexTests {
         precondition(t.retry(1) == .value(0) && t.retry(2) == .value(0))
         precondition(t.run(0, 23, sem) == .value(0) && UserSpace.get(sem) == 2)
 
+        // Losing the acquisition race must not restart a relative timeout.
+        // A signal racing the next wake still leaves a winner for the lock.
+        precondition(t.run(0, 5, lock) == .value(0) && t.run(1, 5, lock, 0, 0, time) == nil)
+        precondition(t.run(0, 6, lock) == .value(0) && t.run(2, 5, lock) == .value(0))
+        counter.withLock { $0 += 100 }
+        precondition(t.retry(1) == nil && t.waiters[1].deadline == 1_300_000)
+        precondition(t.run(2, 6, lock) == .value(0))
+        t.waiters[1].interrupt(4)
+        precondition(t.retry(1) == .value(0) && UserSpace.get(lock) == 100_001)
+        precondition(t.run(1, 6, lock) == .value(0))
+
         precondition(t.run(0, 12, rw) == .value(0) && t.run(1, 13, rw) == nil)
         precondition(t.run(2, 12, rw) == nil && UserSpace.get(rw + 8) == 1 << 32 | 1)
         precondition(t.run(0, 14, rw) == .value(0) && t.retry(1) == .value(0) && t.blocked[2])
@@ -181,7 +192,7 @@ struct UserMutexTests {
 
         UserSpace.put(time, 0)
         UserSpace.put(time + 8, 1)
-        precondition(t.run(0, 15, word, 7, 0, time) == nil && t.waiters[0].deadline == 300_001)
+        precondition(t.run(0, 15, word, 7, 0, time) == nil && t.waiters[0].deadline == clock_ticks() + 1)
         precondition(t.retry(0, error: 60) == .error(60))
         UserSpace.put(time + 8, 1_000_000_000)
         precondition(t.run(0, 15, word, 7, 0, time) == .error(22))
