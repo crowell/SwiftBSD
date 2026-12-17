@@ -76,7 +76,7 @@ enum Mounts {
                 return
             }
             #endif
-            volume(135, "tmpfs", "tmpfs", "/tmp", flags: 0x100c,
+            volume(135, "tmpfs", "tmpfs", "/tmp", flags: 0x0800100c,
                    block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
                    files: UInt64(usage.capacity + 1), available: free)
         }

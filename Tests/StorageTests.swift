@@ -171,6 +171,9 @@ struct StorageTests {
         precondition(call(5, path, 0x202, 0o600) == .error(22) && VirtioBlock.operations.isEmpty)
         fs.groups.effective = 0
         precondition(call(5, path, 0x202, 0o600) == .value(3))
+        precondition(call(192, 3, 59) == .value(0)) // Data v1 has no ACL records
+        precondition(call(349, 3, 2, 1024) == .error(45))
+        precondition(call(348, path, 2, 1024) == .error(45))
         // The v1 disk format has no extended attribute storage.
         precondition(call(371, 3, 1, text(128, "tag")) == .error(45))
         precondition(call(438, path, 1) == .error(45))

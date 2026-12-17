@@ -655,6 +655,7 @@ struct FSTests {
         semaphores()
         sysvSemaphores()
         extendedAttributes()
+        accessLists()
         asynchronousIO()
         advisoryLocks()
         fileOperations()
@@ -858,6 +859,89 @@ struct FSTests {
         precondition(call(356, 1, 1, 110, 512, 1) == .value(1))
         precondition(call(357, 1, 1, 110) == .value(1))
         precondition(call(358, 1, 1, 110) == .value(0))
+    }
+
+    static func accessLists() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        let path: UInt64 = 1, buffer: UInt64 = 512
+        func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  uid: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: n), uid: uid)
+        }
+        func name(_ path: String) {
+            let bytes = Array(path.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+        }
+        func put(_ offset: Int, _ value: UInt64) {
+            var bytes = UserSpace.memory.mutableSpan
+            bytes.put(512 + offset, value, width: 4)
+        }
+        func entry(_ index: Int, _ tag: UInt64, _ bits: UInt64, _ id: UInt64 = 0xffff_ffff) {
+            put(24 + index * 16, tag)
+            put(28 + index * 16, id)
+            put(32 + index * 16, bits)
+        }
+        name("/etc/motd")
+        precondition(call(347, path, 2, buffer) == .error(45))
+        precondition(call(191, path, 59) == .value(0))
+        name("/tmp/acl")
+        precondition(call(349, 3, 2, buffer) == .error(9))
+        precondition(call(347, path, 2, buffer) == .error(2))
+        fs.groups = GroupSet(77)
+        precondition(call(5, path, 0x202, 0o600) == .value(3))
+        precondition(call(191, path, 59) == .value(1) && call(192, 3, 60) == .value(254))
+        precondition(call(192, 3, 64) == .value(0))
+        precondition(call(349, 3, 4, buffer) == .error(22))
+        precondition(call(349, 3, 2, 0) == .error(14))
+        precondition(call(350, 3, 2, 8100) == .error(14))
+        put(0, 32)
+        precondition(call(349, 3, 2, buffer) == .error(22))
+        put(0, 254)
+        precondition(call(349, 3, 2, buffer) == .value(0))
+        precondition(UserSpace.word(516, 4) == 3 && UserSpace.word(544, 4) == 6)
+        precondition(UserSpace.word(512 + 4080, 8) == 0)
+        put(4, 33)
+        precondition(call(354, 3, 2, buffer) == .error(22))
+        put(4, 6)
+        entry(0, 1, 6)
+        entry(1, 2, 0, 100)
+        entry(2, 4, 2)
+        entry(3, 8, 4, 42)
+        entry(4, 16, 6)
+        entry(5, 32, 7)
+        precondition(call(354, 3, 2, buffer, uid: 100) == .value(0))
+        precondition(call(350, 3, 2, buffer, uid: 100) == .error(1))
+        precondition(call(350, 3, 2, buffer) == .value(0))
+        // No partial mutation on invalid IDs, permissions, flags or missing mask.
+        for (offset, bad, good) in [(44, 0xffff_ffff, 100), (48, 8, 0), (52, 1, 0), (88, 4, 16)] {
+            put(offset, UInt64(bad))
+            precondition(call(350, 3, 2, buffer) == .error(22))
+            put(offset, UInt64(good))
+        }
+        fs.groups.insert(42)
+        precondition(call(33, path, 4, uid: 100) == .error(13))
+        precondition(call(33, path, 4, uid: 101) == .value(0))
+        precondition(call(33, path, 2, uid: 101) == .value(0))
+        precondition(call(33, path, 6, uid: 101) == .error(13)) // no group union
+        precondition(call(33, path, 1, uid: 101) == .error(13)) // no OTHER fallback
+        fs.groups = GroupSet(41)
+        precondition(call(33, path, 1, uid: 101) == .value(0))
+
+        // Old layout has no max count. The same ACL is visible via both ABIs.
+        precondition(call(349, 3, 0, buffer) == .value(0))
+        precondition(UserSpace.word(512, 4) == 6 && UserSpace.word(532, 4) == 100)
+        put(4 + 4 * 12 + 8, 4)
+        precondition(call(350, 3, 0, buffer) == .value(0))
+        precondition(call(551, 3, 5000) == .value(0) && UserSpace.word(5024, 2) == 0o100647)
+        name("/tmp")
+        precondition(call(348, path, 1, buffer) == .value(0))
+        precondition(call(351, path, 3) == .value(0))
+        name("/tmp/acl")
+        precondition(call(6, 3) == .value(0) && call(10, path) == .value(0))
+        precondition(call(5, path, 0x202, 0o600) == .value(3))
+        precondition(call(349, 3, 0, buffer) == .value(0) && UserSpace.word(512, 4) == 3)
+        precondition(call(10, path) == .value(0))
     }
 
     static func notifications() {

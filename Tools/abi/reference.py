@@ -205,7 +205,7 @@ def run(cpu, argv, log):
             send("stty -echo; uname -mrs")
             until(b"FreeBSD 15.2-RELEASE " + cpu.encode())
             send("mdconfig -a -t swap -s 64m -u 0 && newfs -O 2 /dev/md0 && "
-                 "mount /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")
+                 "mount -o acls /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")
             until(b"FS-READY")
             send("tar -xf /dev/vtbd1 -C /tmp && /bin/sh /tmp/run.sh || echo SETUP-''FAILED")
             until(b"REFERENCE-DONE")

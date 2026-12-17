@@ -743,8 +743,9 @@ struct Filesystem {
             case .notify: 0o100400
             case .event: 0o010000
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
-            case .dir(.tmp), .dir(.varTmp): 0o041777
-            case .dir(.run), .dir(.log), .dir(.msgs), .dir(.data): 0o040755
+            case .dir(.tmp), .dir(.varTmp), .dir(.run), .dir(.log), .dir(.msgs):
+                0o040000 | (permissions?.mode ?? 0)
+            case .dir(.data): 0o040755
             case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
             case .dir: 0o040555
             case .temporary(let index): Table.withVolume { volume in
@@ -770,6 +771,9 @@ struct Filesystem {
             }
             if self == .console { return Table.access { $0.terminal } }
             if let i = temporaryIndex { return Table.withVolume { $0[i].attributes } }
+            if let i = directory?.temporaryParent, i < 0, i != -4 {
+                return Table.access { $0.roots[-i - 1] }
+            }
             return nil
         }
 
@@ -783,16 +787,20 @@ struct Filesystem {
                 return file.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
             if let permissions {
+                if let i = watchIndex, !Table.onDisk(i) {
+                    let acl = Table.access { $0.attributes[acl: i].access }
+                    return acl.access(requested, file: permissions, uid: uid, groups: groups, directory: directory != nil)
+                }
                 return permissions.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
-            if self == .dir(.data) || self == .dir(.run) || self == .dir(.msgs) || self == .dir(.log) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
+            if self == .dir(.data) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
             #if GRAPHICS && FRAMEBUFFER
             if self == .framebuffer || self == .video || self == .mouse {
                 return requested & 1 != 0 || (requested != 0 && uid != 0) ? 13 : nil
             }
             #endif
             if self == .random && requested & 2 != 0 && uid != 0 { return 13 }
-            if requested & 2 != 0 && !device && self != .dir(.tmp) && self != .dir(.varTmp) { return 30 }
+            if requested & 2 != 0 && !device { return 30 }
             return requested & 1 != 0 && mode & 1 == 0 ? 13 : nil
         }
 
@@ -1238,6 +1246,11 @@ struct Filesystem {
         var notify = Inotify()
         var semaphores = Ksem()
         var attributes = ExtendedAttributes()
+        // Negative temporary parent IDs for /tmp, run, var/tmp, (disk), log and msgs.
+        var roots: InlineArray<6, FilePermissions> = [
+            .init(mode: 0o1777), .init(mode: 0o755), .init(mode: 0o1777),
+            .init(), .init(mode: 0o755), .init(mode: 0o755),
+        ]
 
         mutating func moving(_ index: Int, to parent: Int, name: TemporaryFile.Name) {
             let dir = volume[index].isDirectory
@@ -2147,7 +2160,17 @@ struct Filesystem {
                 table.volume[i].name = name
                 table.volume[i].parent = parent
                 table.volume[i].isDirectory = directory
-                let bits = mode & ~mask & (directory ? 0o1777 : 0o777)
+                var bits = mode & ~mask & (directory ? 0o1777 : 0o777)
+                if !disk {
+                    let inherited = table.attributes[acl: parent].defaults
+                    if !inherited.empty {
+                        // UFS intersects the already umask-filtered mode with the
+                        // inherited ACL. Only directories copy the default list.
+                        bits &= ~UInt64(0o777) | inherited.mode
+                        table.attributes[acl: i].access = inherited
+                        if directory { table.attributes[acl: i].defaults = inherited }
+                    }
+                }
                 table.volume[i].attributes = FilePermissions(uid: uid, gid: groups.effective, mode: bits)
                 if !disk, let now = FileTime.now {
                     table.volume[i].times = FileTimes(access: now, modified: now, changed: now, birth: now)
@@ -2201,7 +2224,7 @@ struct Filesystem {
         let dir = Node.dir(.temporary(parent))
         if let e = dir.access(3, uid: uid, groups: groups) { return e }
         if uid == 0 || uid == owner || dir.mode & 0o1000 == 0 { return nil }
-        if parent >= 0 && Table.withVolume({ $0[parent].attributes.uid }) == uid { return nil }
+        if dir.permissions?.uid == uid { return nil }
         return 1
     }
 
@@ -2827,6 +2850,58 @@ struct Filesystem {
         #endif
     }
 
+    // FreeBSD sys/kern/vfs_acl.c. ACL checks validate content without
+    // modifying the vnode or requiring ownership. Deletes are default-only.
+    private func accessList(_ r: UserFrame, fd: Int, uid: UInt64) -> ResultCode {
+        let entry: Node
+        switch r.x8 {
+        case 349, 350, 352, 354:
+            guard let file = node(fd) else { return .error(9) }
+            guard file.mount != 5 else { return .error(22) }
+            entry = file
+        default:
+            switch lookup(r.x0, uid: uid, follow: r.x8 < 425) {
+            case .found(let file): entry = file
+            case .missing: return .error(2)
+            case .error(let e): return .error(e)
+            }
+        }
+        guard entry.mount == 3, let i = entry.watchIndex, let attributes = entry.permissions else {
+            return .error(45)
+        }
+        let type = UInt32(truncatingIfNeeded: r.x1)
+        guard type < 4 else { return .error(22) } // no NFSv4 ACLs
+        let defaults = type & 1 != 0
+        let old = type < 2
+        let deleting = r.x8 == 351 || r.x8 == 352 || r.x8 == 427
+        if defaults && entry.directory == nil { return .error(deleting ? 20 : 22) }
+        var list = FileACL()
+        switch r.x8 {
+        case 347, 349, 425:
+            list = Table.access { defaults ? $0.attributes[acl: i].defaults : $0.attributes[acl: i].access }
+            return list.write(r.x2, old: old, mode: defaults ? nil : attributes.mode)
+        case 351, 352, 427:
+            guard defaults else { return .error(22) }
+        default:
+            if let e = FileACL.read(r.x2, old: old, into: &list) { return .error(e) }
+            if r.x8 == 353 || r.x8 == 354 || r.x8 == 428 { return .value(0) }
+        }
+        guard uid == 0 || uid == attributes.uid else { return .error(1) }
+        Table.access { table in
+            if defaults {
+                table.attributes[acl: i].defaults = list
+            } else {
+                table.attributes[acl: i].access = list
+                let mode = (attributes.mode & ~0o777) | list.mode
+                if i < 0 { table.roots[-i - 1].mode = mode }
+                else { table.volume[i].attributes.mode = mode }
+            }
+            if i >= 0, let now = FileTime.now { table.volume[i].times.changed = now }
+            table.report(i, Inotify.attrib)
+        }
+        return .value(0)
+    }
+
     // FreeBSD sys/kern/vfs_extattr.c. File calls follow the final link,
     // link calls operate on it, and fd calls operate on the open vnode.
     private func extendedAttribute(_ r: UserFrame, fd: Int, uid: UInt64) -> ResultCode {
@@ -3439,6 +3514,11 @@ struct Filesystem {
         if let i = entry.temporaryIndex {
             Table.edit(i) { $0[i].attributes = attributes }
             Table.access { $0.report(i, Inotify.attrib) }
+        } else if let i = entry.watchIndex, i < 0 {
+            Table.access {
+                $0.roots[-i - 1] = attributes
+                $0.report(i, Inotify.attrib)
+            }
         } else {
             Table.access { $0.terminal = attributes }
         }
@@ -3820,6 +3900,8 @@ struct Filesystem {
                 return .value(UInt64(i))
             }
             return .error(24)
+        case 347...354, 425...428:
+            return accessList(r, fd: fd, uid: uid)
         case 356...358, 371...373, 412...414, 437...439:
             return extendedAttribute(r, fd: fd, uid: uid)
         case 577: return specialDescriptor(r, uid: uid)
@@ -3846,20 +3928,24 @@ struct Filesystem {
             default: return .error(45) // recvmsg/sendmsg including ancillary data
             }
         case 191, 192, 513: // pathconf, fpathconf, lpathconf
+            let entry: Node
             if r.x8 == 192 {
-                guard node(fd) != nil else { return .error(9) }
+                guard let file = node(fd) else { return .error(9) }
+                entry = file
             } else {
                 switch lookup(r.x0, uid: uid, follow: r.x8 != 513) {
                 case .error(let e): return .error(e)
                 case .missing: return .error(2)
-                case .found: break
+                case .found(let file): entry = file
                 }
             }
             switch r.x1 {
             case 4: return .value(255)  // NAME_MAX
             case 5: return .value(1024) // PATH_MAX
             case 8: return .value(1)    // NO_TRUNC
-            case 59, 64: return .value(0) // no POSIX or NFSv4 ACLs
+            case 59: return .value(entry.mount == 3 ? 1 : 0) // ACL_EXTENDED
+            case 60: return .value(entry.mount == 3 ? FileACL.maximum : 3) // ACL_PATH_MAX
+            case 64: return .value(0) // no NFSv4 ACLs
             default: return .error(22)
             }
         case 138, 206, 276, 494, 546, 547: return setTimes(r, fd: fd, uid: uid)

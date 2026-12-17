@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 310 | 1 | 103 |
-| native | arm64 | 414 | 306 | 1 | 107 |
+| native | amd64 | 414 | 322 | 1 | 91 |
+| native | arm64 | 414 | 318 | 1 | 95 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -215,14 +215,14 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 343 | `sigpending` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 345 | `sigtimedwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 346 | `sigwaitinfo` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 347 | `__acl_get_file` | absent | absent | — |
-| 348 | `__acl_set_file` | absent | absent | — |
-| 349 | `__acl_get_fd` | absent | absent | — |
-| 350 | `__acl_set_fd` | absent | absent | — |
-| 351 | `__acl_delete_file` | absent | absent | — |
-| 352 | `__acl_delete_fd` | absent | absent | — |
-| 353 | `__acl_aclcheck_file` | absent | absent | — |
-| 354 | `__acl_aclcheck_fd` | absent | absent | — |
+| 347 | `__acl_get_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 348 | `__acl_set_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 349 | `__acl_get_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 350 | `__acl_set_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 351 | `__acl_delete_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 352 | `__acl_delete_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 353 | `__acl_aclcheck_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 354 | `__acl_aclcheck_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 355 | `extattrctl` | absent | absent | — |
 | 356 | `extattr_set_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 357 | `extattr_get_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -270,10 +270,10 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 421 | `getcontext` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 422 | `setcontext` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 423 | `swapcontext` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 425 | `__acl_get_link` | absent | absent | — |
-| 426 | `__acl_set_link` | absent | absent | — |
-| 427 | `__acl_delete_link` | absent | absent | — |
-| 428 | `__acl_aclcheck_link` | absent | absent | — |
+| 425 | `__acl_get_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 426 | `__acl_set_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 427 | `__acl_delete_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 428 | `__acl_aclcheck_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 429 | `sigwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 430 | `thr_create` | absent | absent | — |
 | 431 | `thr_exit` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |

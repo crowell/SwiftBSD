@@ -29,11 +29,29 @@ struct ExtendedAttributes {
         return 6 + index
     }
 
+    // Match the same inode lifetime and mount boundary as named attributes.
+    // Keep validated ACLs separate from untyped extattr payloads.
+    struct Lists {
+        var access = FileACL()
+        var defaults = FileACL()
+    }
+    #if XFCE
+    private var lists = InlineArray<134, Lists>(repeating: Lists())
+    #else
+    private var lists = InlineArray<38, Lists>(repeating: Lists())
+    #endif
+
+    subscript(acl index: Int) -> Lists {
+        get { lists[Self.slot(index)] }
+        set { lists[Self.slot(index)] = newValue }
+    }
+
     mutating func clear(_ index: Int) {
         let slot = Self.slot(index)
         let base = slot * Self.capacity
         for i in 0..<used[slot] { bytes[base + i] = 0 }
         used[slot] = 0
+        lists[slot] = Lists()
     }
 
     private func next(_ i: Int) -> Int {

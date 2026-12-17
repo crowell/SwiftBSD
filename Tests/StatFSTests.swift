@@ -93,6 +93,7 @@ struct StatFSTests {
         precondition(text(dev + 280) == "devfs" && text(dev + 1320) == "/dev")
         precondition(word(dev + 16) == 512 && word(dev + 32) == 2 && word(dev + 40) == 2)
         precondition(text(tmp + 280) == "tmpfs" && text(tmp + 1320) == "/tmp")
+        precondition(word(tmp + 8) == 0x0800100c) // MNT_ACLS on the volatile mount
         precondition(word(tmp + 16) == 65536 && word(tmp + 32) == 32)
         precondition(word(tmp + 40) == 30 && word(tmp + 48) == 30)
         precondition(word(tmp + 56) == 33 && word(tmp + 64) == 30)
