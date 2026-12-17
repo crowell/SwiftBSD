@@ -37,8 +37,19 @@ def windows(c, directory, check, label):
     end = min(c.session.deadline, time.monotonic() + 85)
     while time.monotonic() < end:
         time.sleep(0.7)
-        if check(c.run("xwininfo -root -tree", quiet=True)):
-            return
+        start = len(c.log)
+        try:
+            tree = c.run("xwininfo -root -tree", quiet=True)
+        except RuntimeError:
+            # Panel tooltips can disappear between QueryTree and GetGeometry.
+            # Retry this transient X11 race only, discarding the partial tree.
+            output = c.log[start:]
+            if b"\nresult=1\n" in output and (b"X Error: 3: Window" in output or
+                                              b"X Error: 9: Drawable" in output):
+                continue
+            raise
+        if check(tree):
+            return tree
     c.session.capture()
     c.session.shot.replace(directory / "xfce-failed.ppm")
     c.run("ps -axo pid,ppid,comm", diagnostic=True)
@@ -63,9 +74,14 @@ def launch(c, directory):
     c.send("xfce4-session &")
     windows(c, directory, visible, "session")
     c.run("xprop -root _NET_SUPPORTING_WM_CHECK", b"_NET_SUPPORTING_WM_CHECK(WINDOW): window id")
-    time.sleep(1)
-    if not visible(c.run("xwininfo -root -tree")):
-        raise RuntimeError("session lost a window after startup")
+    # Confirm identities and parentage, independent of window names.
+    processes = c.run("ps -axo pid,ppid,comm")
+    rows = re.findall(rb"(?m)^ *([0-9]+) +([0-9]+) +(\S+) *$", processes)
+    managers = {pid for pid, _, name in rows if name == b"xfce4-session"}
+    clients = {name for _, parent, name in rows if parent in managers}
+    required = {b"xfwm4", b"xfsettingsd", b"xfce4-panel", b"xfdesktop", b"Thunar"}
+    if len(managers) != 1 or required - clients:
+        raise RuntimeError(f"missing Xfce session processes: {required - clients!r}")
     # Window creation precedes painting, especially under software emulation.
     # Check both the panel and desktop to rule out a black scan-out with a cursor.
     for _ in range(75):
@@ -97,11 +113,29 @@ def exercise(c, directory):
         session.pointer(x, 16, False)
         time.sleep(0.35)
         session.click(x, 16)
-        windows(c, directory, lambda tree: title in tree, title)
+        return windows(c, directory, lambda tree: title in tree, title)
 
-    open_app(114, b'"Untitled 1 - Mousepad"')
+    tree = open_app(114, b'"Untitled 1 - Mousepad"')
+    editor = re.search(rb'(0x[0-9a-f]+) "Untitled 1 - Mousepad"', tree).group(1)
+    # Xwininfo can see the 640x480 client before Xfwm reparents or focuses
+    # it. Wait for the editor surface before clicking into the document.
     session.pointer(600, 450, False)
-    time.sleep(0.3)
+    for _ in range(80):
+        frame = session.capture()
+        if all(frame[i:i + 60] == b"\xff" * 60 for i in
+               (3 * (1024 * y + 320) for y in (200, 300, 400))):
+            break
+        time.sleep(0.2)
+    else:
+        raise RuntimeError("Mousepad did not paint its document")
+    session.click(600, 450)
+    for _ in range(25):
+        active = c.run("xprop -root _NET_ACTIVE_WINDOW", quiet=True)
+        if re.search(rb"window id # " + editor + rb"\b", active):
+            break
+        time.sleep(0.2)
+    else:
+        raise RuntimeError("Mousepad did not receive focus")
     session.type("swiftbsd")
     windows(c, directory, lambda tree: b'"*Untitled 1 - Mousepad"' in tree, "modified document")
     session.capture()
