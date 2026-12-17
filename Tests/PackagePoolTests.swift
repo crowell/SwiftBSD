@@ -37,9 +37,129 @@ final class PackagePayload {
 
 @main
 struct PackagePoolTests {
-    static func main() throws {
-        let path = URL(fileURLWithPath: CommandLine.arguments[1])
-        VirtioBlock.fixture = try Data(contentsOf: path, options: .alwaysMapped)
+    @inline(never)
+    private static func checkVolume(_ check: (inout DataVolume, inout DataVolume.Files, PackagePayload) -> Void) {
+        var disk = DataVolume()
+        var files = DataVolume.Files(repeating: TemporaryFile())
+        var bytes = PackagePayload()
+        precondition(disk.mount(&files, &bytes))
+        check(&disk, &files, bytes)
+    }
+
+    private static func expanded() {
+        precondition(DataVolume.records == 131040 && DataVolume.cacheBlocks == 32)
+        precondition(Filesystem.mountData())
+        var fs = Filesystem()
+        func path(_ name: String, _ at: Int = 1) -> UInt64 {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(at..<(at + bytes.count), with: bytes)
+            return UInt64(at)
+        }
+        func call(_ nr: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0) -> ResultCode? {
+            fs.call(UserFrame(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: nr))
+        }
+        if CommandLine.arguments.last == "--link" {
+            // Reserving a single block for a symlink can itself flush.
+            // Neither the previous bank nor the new one may publish the
+            // empty regular inode used while the syscall is in progress.
+            precondition(call(5, path("/data/test"), 0x202, 0o600) == .value(3))
+            let full = UInt64(DataVolume.cacheBlocks * DataVolume.slotBytes)
+            precondition(call(480, 3, full) == .value(0))
+            precondition(call(57, path("test"), path("/data/link", 128)) == .value(0))
+            checkVolume { _, files, _ in precondition(files[36].name.count == 0) }
+            precondition(call(95, 3) == .value(0))
+            checkVolume { _, files, _ in
+                precondition(files[36].isSymlink && files[36].size == 4)
+            }
+            print("Expanded v7 symlink snapshot under cache pressure passed")
+            return
+        }
+        if CommandLine.arguments.last == "--high" {
+            // The host generated a completely full table, with an alias
+            // in slot 32 targeting the final inode under parent 131070.
+            precondition(call(5, path("/data/link"), 2) == .value(3))
+            precondition(call(5, path("/data/dir/file")) == .value(4))
+            precondition(call(5, path("/data/extra"), 0x202, 0o600) == .error(28))
+            UserSpace.memory[256] = 42
+            precondition(call(4, 3, 256, 1) == .value(1))
+            precondition(call(3, 4, 257, 1) == .value(1) && UserSpace.memory[257] == 42)
+            precondition(call(95, 3) == .value(0))
+            checkVolume { disk, files, bytes in
+                precondition(files[32].linked == 131071 && files[131071].aliases == 1)
+                precondition(files[131071].parent == 131070 && files[131071].size == 1)
+                precondition(disk.resize(131071, 1, &files, bytes) == nil)
+                precondition(bytes[PackagePayload.offset(files[131071].backing(131071))] == 42)
+            }
+            print("Full v7 directory, 17-bit parent and final hard link tests passed")
+            return
+        }
+
+        // A file stays resident while mapped. Require more than twice
+        // the entire cache, with a different marker in each short tail.
+        let end = UInt64(7 * DataVolume.slotBytes + 13)
+        for n in 0..<10 {
+            let fd = UInt64(3 + n)
+            precondition(call(5, path("/data/run\(n)"), 0x202, 0o600) == .value(fd))
+            UserSpace.memory[256] = UInt8(41 + n)
+            precondition(call(476, fd, 256, 1, end) == .value(1))
+            if n == 0 { UserSpace.pinned = fs.packageFile(fd)!.index + 4 }
+        }
+        precondition(VirtioBlock.transferred > 0)
+        precondition(fs.packageFile(3)!.index + 4 == UserSpace.pinned)
+        precondition(call(480, 3, 1) == .error(16))
+        UserSpace.pinned = nil
+        for n in 0..<10 {
+            let fd = UInt64(3 + n)
+            precondition(call(475, fd, 257, 2, end - 1) == .value(2))
+            precondition(UserSpace.memory[257] == 0 && UserSpace.memory[258] == 41 + n)
+        }
+        precondition(call(95, 3) == .value(0))
+        checkVolume { disk, files, bytes in
+            for n in 0..<10 {
+                let i = n + 35
+                precondition(files[i].extent < 0 && files[i].size == end + 1)
+                precondition(disk.resize(i, files[i].size, &files, bytes) == nil)
+                let base = PackagePayload.offset(files[i].backing(i))
+                precondition(bytes[base] == 0 && bytes[base + Int(end)] == 41 + n)
+                disk.evict(-1, &files)
+            }
+        }
+        // The newest payload fails its CRC, so mount must recover all
+        // files from the prior bank, including uncached payloads.
+        UserSpace.memory[256] = 94
+        precondition(call(476, 3, 256, 1, 0) == .value(1))
+        precondition(call(95, 3) == .value(0))
+        let second = VirtioBlock.sectors / 2 + 1
+        func generation(_ bank: UInt64) -> UInt64 {
+            let header = VirtioBlock.writes[bank]!
+            return header.span.littleWord(at: 8)
+        }
+        let latest: UInt64 = generation(1) > generation(second) ? 1 : second
+        let table = VirtioBlock.writes[latest + 1]!
+        let first = table.span.littleWord(at: 3 * 512 + 48)
+        let sector = latest + 1 + UInt64(DataVolume.records) + first * 128
+        precondition(VirtioBlock.writes[sector]![0] == 94)
+        VirtioBlock.writes[sector]![0] ^= 1
+        checkVolume { disk, files, bytes in
+            precondition(disk.resize(35, files[35].size, &files, bytes) == nil)
+            let base = PackagePayload.offset(files[35].backing(35))
+            precondition(bytes[base] == 0 && bytes[base + Int(end)] == 41)
+        }
+        VirtioBlock.writes[sector]![0] ^= 1
+        // Fail a durability barrier. The last published bank must survive.
+        UserSpace.memory[256] = 99
+        precondition(call(476, 3, 256, 1, 0) == .value(1))
+        VirtioBlock.failFlush = true
+        precondition(call(95, 3) == .error(5) && Filesystem.dataFailed)
+        checkVolume { disk, files, bytes in
+            precondition(disk.resize(35, files[35].size, &files, bytes) == nil)
+            precondition(bytes[PackagePayload.offset(files[35].backing(35))] == 94)
+        }
+        print("Expanded v7 cache eviction, refills, CRC and failed flush rollback tests passed")
+    }
+
+    @inline(never)
+    static func legacy() {
         precondition(Filesystem.mountData())
         var fs = Filesystem()
         let name = Array("/data/datafile".utf8) + [0]
@@ -151,5 +271,12 @@ struct PackagePoolTests {
         precondition(call(5, extra, 0x202, 0o600) == .value(4))
         precondition(call(33, old) == .error(2) && call(6, 4) == .value(0))
         print("Desktop shared storage, directory index, dirty block and rollback tests passed")
+    }
+
+    static func main() throws {
+        let path = URL(fileURLWithPath: CommandLine.arguments[1])
+        VirtioBlock.fixture = try Data(contentsOf: path, options: .alwaysMapped)
+        if DataVolume.expanded { expanded() }
+        else { legacy() }
     }
 }

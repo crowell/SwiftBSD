@@ -16,7 +16,14 @@ struct DataVolume {
     static let temporaryBytes = 131072
     static var fileCount: Int { records + 128 }
     static var extents: Range<Int> { fileCount..<(fileCount + cacheBlocks) }
-    static var cacheBlocks: Int { expanded ? 10240 : 11776 }
+    static var cacheBlocks: Int {
+        #if hasFeature(Embedded)
+        expanded ? 10240 : 11776
+        #else
+        // Exercise real eviction and refill in small host fixtures.
+        expanded ? 32 : 11776
+        #endif
+    }
     static let extentBytes = slotBytes
     static let extentBase = 16 << 20
     static var capacity: Int { cacheBlocks * slotBytes }

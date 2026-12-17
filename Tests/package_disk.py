@@ -71,7 +71,7 @@ def verify_copy(path, old_offset, slot, body, gen, label):
     assert "usable generation 1" in tool(target, "--desktop", "--check")
 
 
-def test_hardlinks(path, version, slots):
+def test_hardlinks(path, version, slots, pool=None):
     """Check all bits of parent IDs and a hard link to the last possible slot."""
     bank = path.stat().st_size // 2 + 512
     table = bytearray(slots * 512)
@@ -106,6 +106,8 @@ def test_hardlinks(path, version, slots):
     with new.open("rb") as copy:
         copy.seek((8 << 30) + 1024)
         assert copy.read(len(table)) == table
+    if pool is not None:
+        subprocess.run([pool, new, "--high"], check=True)
     # V7 uses only bit zero of byte 5. Earlier pooled formats reserve it.
     table[5] = 2 if version == b"SBSDBNK7" else 1
     write()
@@ -124,7 +126,7 @@ def test_hardlinks(path, version, slots):
         assert copy.read(512) == bytes(512)
 
 
-def test_large(root):
+def test_large(root, pool):
     for invalid in ("-1", "0", "3", "4.5", "65", "18446744073709551615"):
         path = Path(root, "invalid.raw")
         tool(path, "--desktop", "--size-gib", invalid, ok=False)
@@ -144,7 +146,10 @@ def test_large(root):
         tool(path, "--desktop", "--check")
         tool(path, "--packages", "--check", ok=False)
         if gib == 4:
-            test_hardlinks(path, b"SBSDBNK7", 131040)
+            if pool is not None:
+                subprocess.run([pool, path], check=True)
+                subprocess.run([pool, path, "--link"], check=True)
+            test_hardlinks(path, b"SBSDBNK7", 131040, pool)
         if gib == 64:
             test_pool(path, b"SBSDBNK7", 131040)
             tool(path, "--expand-to", Path(root, "shrink.raw"), "--size-gib", "4", ok=False)
@@ -265,7 +270,7 @@ def test_shell_list(path, desktop):
 
 def test(driver, pool=None):
     with tempfile.TemporaryDirectory(dir=".build") as root:
-        test_large(root)
+        test_large(root, pool)
         test_shell_list(Path(root, "shells-v2.raw"), False)
         test_shell_list(Path(root, "shells-v3.raw"), True)
         v1, v2 = (Path(root, f"v{n}.raw") for n in (1, 2))
