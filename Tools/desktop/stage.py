@@ -19,12 +19,14 @@ MACHINES = {"aarch64": (183, BUILD / "base.txz"), "amd64": (62, BUILD / "x86_64"
 BINARIES = {
     "xfconf-query", "xfce4-session", "xfce4-panel", "xfwm4",
     "dbus-daemon", "dbus-launch", "dbus-run-session", "dbus-uuidgen",
-    "xauth", "xinit", "xkbcomp", "xdpyinfo", "xeyes", "xsetroot",
+    "xauth", "xinit", "xkbcomp", "xdpyinfo", "xeyes", "xsetroot", "xev",
 }
 REQUIRED = {"/usr/local/bin/" + name for name in BINARIES} | {
     "/usr/local/libexec/Xorg",
     "/usr/local/lib/xfce4/xfconf/xfconfd",
     "/usr/local/lib/xorg/modules/drivers/scfb_drv.so",
+    "/usr/local/lib/xorg/modules/input/mouse_drv.so",
+    "/usr/local/lib/xorg/modules/input/kbd_drv.so",
 }
 XKB = "/usr/local/share/X11/xkb"
 KEYMAPS = "/usr/local/share/xkeyboard-config-2"

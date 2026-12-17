@@ -18,7 +18,8 @@ ABI = {"arm64": "aarch64", "x86_64": "amd64"}
 MIB = 1 << 20
 ROOTS = ("xfce4-conf", "xfce4-session", "xfce4-panel", "xfce4-wm",
          "xf86-video-scfb", "xorg-server", "xinit", "xauth", "xkbcomp",
-         "xkeyboard-config", "dbus", "xdpyinfo", "xeyes", "xsetroot")
+         "xkeyboard-config", "dbus", "xdpyinfo", "xeyes", "xsetroot",
+         "xf86-input-keyboard", "xf86-input-mouse", "xev")
 
 
 def decompress(source, limit):
