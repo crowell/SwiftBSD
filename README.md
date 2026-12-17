@@ -30,6 +30,51 @@ persists. The guest runs as root, and system mode can reach the host network.
 Use trusted content only. This is an experimental OS. See the
 [compatibility report and roadmap](COMPATIBILITY.md) before relying on it.
 
+## Install FreeBSD packages in a persistent guest
+
+After the compiler setup below, use the serial package profile. It boots the
+FreeBSD release through init, rc and login. The first build uses curl,
+OpenSSL and zstd to verify the quarterly catalogue and selected archives.
+
+| Guest | Host command | Persistent volume |
+| --- | --- | --- |
+| ARM64 on Apple silicon | `make packages ACCEL=hvf` | `.local/pkg-arm64.raw` |
+| ARM64 under emulation | `make packages` | `.local/pkg-arm64.raw` |
+| x86_64 under emulation | `make packages-x86_64` | `.local/pkg-x86_64.raw` |
+
+Log in as `root` and try
+
+```sh
+pkg update -f
+pkg install -y tree unzip
+pkg info
+pkg check -s -a
+/usr/local/bin/tree /usr/local/bin
+/usr/local/bin/unzip -p /packages/sample.zip sample.txt
+sync && /sbin/reboot -pq
+```
+
+Run the same host command again. Check `pkg info` and run the programs
+without reinstalling. Use `pkg delete -y tree unzip` for removal. You can
+also use `pkg add /packages/tree.pkg` to install a staged archive directly.
+
+The unmodified FreeBSD pkg-static uses a local `file:///packages` repository.
+The host builds it from authenticated FreeBSD package metadata and the
+original archives. The guest can install from that subset offline. To stage
+another small package and its dependencies, run
+`python3 -B Tools/packages.py arm64 --fetch --include zip` on the host before
+booting. Substitute `x86_64` for the Intel image. Rebuilding the image resets
+the selection to the defaults plus any explicit `--include` options.
+
+Each CPU gets its own 320 MiB sparse disk with two snapshots,
+128 entries including directories, and a 1 MiB limit per file. The paths
+`/usr/local`, `/data/pkgdb` and `/data/cache` persist there. The release base
+remains read-only. Always sync before a quick reboot. Use a different
+`PACKAGE_DISK=.local/another-arm64.raw` for a new experiment. The package
+profile has no X server. Full online catalogue updates, arbitrary port
+scripts, large dependencies, kernel modules and upgrades remain unverified
+or unsupported. Never share a package disk between architectures.
+
 ## Boot to a FreeBSD login
 
 On Apple silicon install Xcode command line tools and either QEMU or UTM
@@ -215,6 +260,8 @@ temporary services to host loopback and resolve a test name inside the guest.
 | `make check-network` | Stock ping, nc, local DNS, TCP streams and a checksummed HTTP download on both CPUs |
 | `make check-system` | Full rc, login, job control, ifconfig, gateway ping, disk write and shutdown on both CPUs |
 | `make check-threads` | Dynamically linked FreeBSD pthreads on both CPUs, including TLS, signals and timed waits |
+| `make check-packages` | Fresh install, cold reboot, checksums, execution and deletion on both CPUs |
+| `make check-packages-reference` | Stock GENERIC package and mapping tests using cached reference media from `make check-reference REFERENCE_FLAGS=--fetch` |
 | `make check-abi` | FreeBSD libc probes in [Tests/abi](Tests/abi) on both CPUs |
 | `make check-ipc` | Descriptor passing, directory-relative local sockets, pseudoterminal I/O, foreground signals and a real shell |
 | `make check-reference REFERENCE_FLAGS=--fetch` | Run the same ABI, pthread and IPC binaries on both SwiftBSD guests and stock FreeBSD 15.2 GENERIC on both CPUs. Omit the fetch flag after caching the images. |

@@ -3,6 +3,7 @@
 DATA_DISK ?= .local/data.raw
 DISK_FLAGS = -drive if=none,id=storage,format=raw,file=$(DATA_DISK)
 BLOCK_ID = drive=storage,serial=SwiftBSD-data
+PACKAGE_INPUTS = Tools/packages.py Tools/desktop/repository.py Tools/pack-base.py Tests/pkgmap.c Config/rc.conf Config/fstab Config/resolv.conf
 DEVICE_FLAGS = -DSINGLE_USER -DFULL_BASE -DVIRTIO
 STORAGE_FLAGS = $(DEVICE_FLAGS) -DSTORAGE
 .PHONY: data-disk

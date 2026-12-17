@@ -1,8 +1,26 @@
 #if STORAGE
-// Two complete snapshots occupy disjoint halves of a dedicated 16 MiB
-// drive. Sector zero is immutable. No offsets or lengths supplied by the
-// disk are used to address either DMA buffers or the block device.
+// Two complete snapshots occupy disjoint halves of a dedicated drive.
+// Sector zero is immutable. Device and RAM addresses derive only from
+// the selected format, slot number and a checked byte count.
 struct DataVolume {
+    #if PACKAGES
+    typealias Files = InlineArray<160, TemporaryFile>
+    typealias Payload = PackagePayload
+    static let slotBytes = 1 << 20
+    static let sectors: UInt64 = 655360
+    private typealias Directory = InlineArray<65536, UInt8>
+    static let slots = 32..<160
+    private static let identity = "SwiftBSD Data v2"
+    private static let magic = "SBSDBNK2"
+    private static let links = true
+    #else
+    static let slotBytes = 65536
+    static let sectors: UInt64 = 32768
+    private typealias Directory = InlineArray<49152, UInt8>
+    static let slots = 32..<128
+    private static let identity = "SwiftBSD Data v1"
+    private static let magic = "SBSDBNK1"
+    private static let links = false
     // Keep v1 slot numbers, parent IDs and byte offsets fixed. With Xfce,
     // slots 0...31 and 128...223 are volatile and their 128 KiB payloads
     // follow the original 8 MiB region in memory.
@@ -13,14 +31,48 @@ struct DataVolume {
     typealias Files = InlineArray<128, TemporaryFile>
     typealias Payload = InlineArray<8388608, UInt8>
     #endif
+    #endif
+    private static let secondBank = sectors / 2 + 1
     private typealias Sector = InlineArray<512, UInt8>
-    private typealias Directory = InlineArray<49152, UInt8>
     private typealias Block = InlineArray<65536, UInt8>
-    static let slots = 32..<128
     private var bank: UInt64 = 0
     private var generation: UInt64 = 0
     var mounted: Bool { generation != 0 }
     var dirty = false
+
+    // Disk payloads start after the 32 volatile 64 KiB slots in RAM.
+    static func offset(_ index: Int) -> Int {
+        precondition(slots.contains(index))
+        return (2 << 20) + (index - slots.lowerBound) * slotBytes
+    }
+
+    private static func sector(_ bank: UInt64, _ index: Int) -> UInt64 {
+        bank + UInt64(1 + slots.count) + UInt64(index - slots.lowerBound) * UInt64(slotBytes / 512)
+    }
+
+    private static func contents<T>(_ bytes: borrowing Payload, _ index: Int, _ size: Int,
+                                    _ body: (Span<UInt8>) -> T) -> T {
+        let start = offset(index)
+        #if PACKAGES
+        return bytes.withBytes(start..<(start + size), body)
+        #else
+        return body(bytes.span.extracting(start..<(start + size)))
+        #endif
+    }
+
+    private static func valid(kind: UInt8, mode: UInt64, size: UInt64) -> Bool {
+        switch kind {
+        case 0: mode <= 0o777 && size <= slotBytes
+        case 1: mode <= 0o1777 && size == 0
+        case 2: links && mode <= 0o777 && (1...1023).contains(size)
+        default: false
+        }
+    }
+
+    private static func validLink(_ target: Span<UInt8>) -> Bool {
+        for i in 0..<target.count where target[i] == 0 { return false }
+        return true
+    }
 
     private static let table: InlineArray<256, UInt32> = {
         var table = InlineArray<256, UInt32>(repeating: 0)
@@ -42,7 +94,7 @@ struct DataVolume {
         var header = Sector(repeating: 0)
         var buffer = header.mutableSpan
         guard VirtioBlock.read(start, into: &buffer),
-              header.span.extracting(0..<8).equals("SBSDBNK1"),
+              header.span.extracting(0..<8).equals(magic),
               crc(header.span.extracting(0..<24)) == header.span.littleWord(at: 24)
         else { return (0, 0) }
         return (header.span.littleWord(at: 8), header.span.littleWord(at: 16))
@@ -51,18 +103,18 @@ struct DataVolume {
     mutating func mount(_ files: inout Files, _ bytes: inout Payload) -> Bool {
         var identity = Sector(repeating: 0)
         var buffer = identity.mutableSpan
-        guard !mounted, VirtioBlock.start(), VirtioBlock.sectors == 32768,
+        guard !mounted, VirtioBlock.start(), VirtioBlock.sectors == Self.sectors,
               VirtioBlock.read(0, into: &buffer),
-              identity.span.extracting(0..<16).equals("SwiftBSD Data v1"),
+              identity.span.extracting(0..<16).equals(Self.identity),
               identity.span.littleWord(at: 16) == VirtioBlock.sectors else { return false }
         for i in 24..<512 where identity[i] != 0 { return false }
         let first = Self.header(1)
-        let second = Self.header(16385)
+        let second = Self.header(Self.secondBank)
         for attempt in 0..<2 {
             let newerFirst = first.generation >= second.generation
             let left = (attempt == 0) == newerFirst
             let candidate = left ? first : second
-            let start: UInt64 = left ? 1 : 16385
+            let start: UInt64 = left ? 1 : Self.secondBank
             for i in Self.slots { files[i] = TemporaryFile() }
             if candidate.generation > 0, Self.load(start, candidate.checksum, &files, &bytes) {
                 bank = start
@@ -91,9 +143,8 @@ struct DataVolume {
             let gid = record.littleWord(at: 24)
             let size = record.littleWord(at: 32)
             let name = TemporaryFile.Name(record.extracting(64..<(64 + length)))
-            guard record[2] <= 1, parent == 0 || slots.contains(parent),
-                  uid < UInt32.max, gid < UInt32.max, size <= 65536,
-                  record[2] == 1 ? (mode <= 0o1777 && size == 0) : mode <= 0o777,
+            guard valid(kind: record[2], mode: mode, size: size),
+                  parent == 0 || slots.contains(parent), uid < UInt32.max, gid < UInt32.max,
                   length != 1 || name.bytes[0] != 46,
                   length != 2 || name.bytes[0] != 46 || name.bytes[1] != 46 else { return false }
             for n in 0..<length where name.bytes[n] == 0 || name.bytes[n] == 47 { return false }
@@ -105,14 +156,35 @@ struct DataVolume {
             }
             files[i].name = name
             files[i].parent = parentIndex
-            files[i].isDirectory = record[2] != 0
+            files[i].isDirectory = record[2] == 1
+            files[i].isSymlink = record[2] == 2
             files[i].attributes = FilePermissions(uid: uid, gid: gid, mode: mode)
             files[i].size = Int(size)
+            #if PACKAGES
+            func stamp(_ at: Int) -> FileTime {
+                FileTime(seconds: record.littleWord(at: at), nanos: record.littleWord(at: at + 8))
+            }
+            for j in 0..<4 where record.littleWord(at: 328 + j * 16) >= 1_000_000_000 { return false }
+            files[i].times = FileTimes(access: stamp(320), modified: stamp(336),
+                                       changed: stamp(352), birth: stamp(368))
+            #endif
             if size > 0 {
-                var chunk = block.mutableSpan
-                guard VirtioBlock.read(start + 97 + UInt64(i - slots.lowerBound) * 128, into: &chunk),
-                      crc(block.span.extracting(0..<Int(size))) == record.littleWord(at: 40) else { return false }
-                for j in 0..<Int(size) { bytes[i * 65536 + j] = block[j] }
+                // Never read past the final occupied sector. The rounded
+                // DMA tail and bytes from failed banks are outside st_size.
+                let base = Self.offset(i)
+                var cursor = 0
+                while cursor < Int(size) {
+                    let n = min(block.count, Int(size) - cursor)
+                    let rounded = (n + 511) & ~511
+                    var chunk = block.mutableSpan._consumingExtracting(0..<rounded)
+                    guard VirtioBlock.read(sector(start, i) + UInt64(cursor / 512), into: &chunk) else { return false }
+                    for j in 0..<n { bytes[base + cursor + j] = chunk[j] }
+                    cursor += n
+                }
+                let checked = contents(bytes, i, Int(size)) { data in
+                    crc(data) == record.littleWord(at: 40) && (record[2] != 2 || validLink(data))
+                }
+                guard checked else { return false }
             }
         }
         // Reject orphans and loops before exposing any entry to path lookup.
@@ -131,7 +203,7 @@ struct DataVolume {
     mutating func commit(_ files: borrowing Files, _ bytes: borrowing Payload) -> Bool {
         if !dirty { return true }
         guard mounted, generation < UInt64.max else { return false }
-        let start: UInt64 = bank == 1 ? 16385 : 1
+        let start: UInt64 = bank == 1 ? Self.secondBank : 1
         var header = Sector(repeating: 0)
         // Invalidate the older bank first. The active bank is never modified.
         guard VirtioBlock.write(start, from: header.span), VirtioBlock.flush() else { return false }
@@ -139,31 +211,53 @@ struct DataVolume {
         var block = Block(repeating: 0)
         for i in Self.slots where files[i].name.count > 0 {
             let item = files[i]
+            let kind: UInt8 = item.isDirectory ? 1 : item.isSymlink ? 2 : 0
             guard item.attributes.uid < UInt32.max, item.attributes.gid < UInt32.max,
                   item.parent == -4 || Self.slots.contains(item.parent),
-                  (1...255).contains(item.name.count), (0...65536).contains(item.size) else { return false }
+                  (1...255).contains(item.name.count), !(item.isDirectory && item.isSymlink),
+                  item.size >= 0, Self.valid(kind: kind, mode: item.attributes.mode, size: UInt64(item.size))
+            else { return false }
             let offset = (i - Self.slots.lowerBound) * 512
             directory[offset] = UInt8(item.name.count)
             directory[offset + 1] = item.parent == -4 ? 0 : UInt8(item.parent)
-            directory[offset + 2] = item.isDirectory ? 1 : 0
+            directory[offset + 2] = kind
             for j in 0..<item.name.count { directory[offset + 64 + j] = item.name.bytes[j] }
-            let data = bytes.span.extracting((i * 65536)..<(i * 65536 + item.size))
             var record = directory.mutableSpan
             record.storeWord(item.attributes.mode, at: offset + 8)
             record.storeWord(item.attributes.uid, at: offset + 16)
             record.storeWord(item.attributes.gid, at: offset + 24)
             record.storeWord(UInt64(item.size), at: offset + 32)
-            record.storeWord(Self.crc(data), at: offset + 40)
-            if item.size > 0 {
-                let rounded = (item.size + 511) & ~511
-                for j in 0..<item.size { block[j] = data[j] }
-                for j in item.size..<rounded { block[j] = 0 }
-                guard VirtioBlock.write(start + 97 + UInt64(i - Self.slots.lowerBound) * 128,
-                                        from: block.span.extracting(0..<rounded)) else { return false }
+            #if PACKAGES
+            // The name ends before byte 320 even for NAME_MAX.
+            record.storeWord(item.times.access.seconds, at: offset + 320)
+            record.storeWord(item.times.access.nanos, at: offset + 328)
+            record.storeWord(item.times.modified.seconds, at: offset + 336)
+            record.storeWord(item.times.modified.nanos, at: offset + 344)
+            record.storeWord(item.times.changed.seconds, at: offset + 352)
+            record.storeWord(item.times.changed.nanos, at: offset + 360)
+            record.storeWord(item.times.birth.seconds, at: offset + 368)
+            record.storeWord(item.times.birth.nanos, at: offset + 376)
+            #endif
+            if item.size == 0 { continue }
+            let checksum = Self.contents(bytes, i, item.size) { data -> UInt64? in
+                if kind == 2 && !Self.validLink(data) { return nil }
+                var cursor = 0
+                while cursor < data.count {
+                    let n = min(block.count, data.count - cursor)
+                    let rounded = (n + 511) & ~511
+                    for j in 0..<n { block[j] = data[cursor + j] }
+                    for j in n..<rounded { block[j] = 0 }
+                    guard VirtioBlock.write(Self.sector(start, i) + UInt64(cursor / 512),
+                                            from: block.span.extracting(0..<rounded)) else { return nil }
+                    cursor += n
+                }
+                return Self.crc(data)
             }
+            guard let checksum else { return false }
+            record.storeWord(checksum, at: offset + 40)
         }
         guard VirtioBlock.write(start + 1, from: directory.span), VirtioBlock.flush() else { return false }
-        let magic = "SBSDBNK1".utf8Span.span
+        let magic = Self.magic.utf8Span.span
         for i in 0..<8 { header[i] = magic[i] }
         var fields = header.mutableSpan
         fields.storeWord(generation + 1, at: 8)

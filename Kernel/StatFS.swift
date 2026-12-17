@@ -70,7 +70,12 @@ enum Mounts {
             let free = UInt64(usage.capacity - usage.used)
             #if STORAGE
             if id == 4 {
-                volume(143, "swiftbsd", "/dev/vtbd0", "/data", flags: Filesystem.dataFailed ? 0x100d : 0x100c,
+                #if PACKAGES
+                let flags: UInt64 = 0x1008
+                #else
+                let flags: UInt64 = 0x100c
+                #endif
+                volume(143, "swiftbsd", "/dev/vtbd0", "/data", flags: Filesystem.dataFailed ? flags | 1 : flags,
                        block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
                        files: UInt64(usage.capacity + 1), available: free)
                 return

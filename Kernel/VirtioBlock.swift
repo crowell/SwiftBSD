@@ -1,10 +1,10 @@
-#if VIRTIO
+#if VIRTIO && STORAGE
 // One dedicated QEMU data disk. Only the serialized kernel execution path
 // calls this driver. No user or filesystem pointers enter a DMA descriptor.
 enum VirtioBlock {
     private static let header = VirtioDMA.storage + 65536
     private static let payload = header + 4096
-    private static let expectedSectors: UInt64 = 32768
+    private static let expectedSectors: UInt64 = DataVolume.sectors
     private enum Command: UInt64 { case read = 0, write = 1, flush = 4, identify = 8 }
 
     private struct Driver {
@@ -35,7 +35,11 @@ enum VirtioBlock {
             guard issue(.identify, 0, 20) else { return false }
             var matches = false
             VirtioDMA.withBytes(payload, 20) {
+                #if PACKAGES
+                matches = $0[13] == 0 && $0.span.extracting(0..<13).equals("SwiftBSD-pkg2")
+                #else
                 matches = $0[13] == 0 && $0.span.extracting(0..<13).equals("SwiftBSD-data")
+                #endif
             }
             guard matches else { return fail("unexpected disk serial") }
             capacity = size

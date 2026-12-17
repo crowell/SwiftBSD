@@ -219,6 +219,20 @@ struct Process {
         default: options = mode
         }
         var memory = anon
+        #if PACKAGES
+        if options == 1, let file = fs.packageFile(fd) {
+            guard file.readable && (prot <= 1 || (prot == 3 && file.writable)) else { return .error(13) }
+            guard r.x5 <= file.size, r.x1 <= file.size - r.x5 else { return .error(22) }
+            guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
+                                           flags: 0x1002, descriptor: .max, offset: 0)
+            else { return .error(memory.error) }
+            guard UserSpace.mapFile(file.index, address: va, offset: r.x5, length: r.x1, size: file.size,
+                                    protection: prot, writable: file.writable) else { return .error(22) }
+            self.memory.mapped(r.x1)
+            anon = memory
+            return .value(va)
+        }
+        #endif
         if let object = fs.sharedMemory(fd) {
             let type = options & 0x00ff_ffff
             guard type == 1 || type == 2 else { return .error(22) }

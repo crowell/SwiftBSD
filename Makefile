@@ -305,13 +305,14 @@ check-storage: override DATA_DISK = @DISK@
 ARM_NET = $(NET) -device virtio-net-device,netdev=net0
 ARM_SCREEN = $(SCREEN) -device virtio-keyboard-device -device virtio-tablet-device
 .build/net.o: PROFILE = $(NET_FLAGS)
+.build/packages.o: PROFILE = $(SYSTEM_FLAGS) -DPACKAGES
 .build/system.o: PROFILE = $(SYSTEM_FLAGS)
 .build/desktop.o: PROFILE = $(SYSTEM_FLAGS) -DGRAPHICS
 .build/x11.o: PROFILE = $(X11_FLAGS)
-.build/x11.o .build/desktop.o .build/net.o .build/system.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
+.build/x11.o .build/desktop.o .build/net.o .build/system.o .build/packages.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
 	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 .build/x11.elf .build/desktop.elf: .build/display.o
-.build/x11.elf .build/desktop.elf .build/system.elf .build/net.elf: .build/%.elf: .build/%.o $(ARM_OBJS) Arch/kernel.ld
+.build/x11.elf .build/desktop.elf .build/system.elf .build/net.elf .build/packages.elf: .build/%.elf: .build/%.o $(ARM_OBJS) Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
 
 .PHONY: system desktop smoke-desktop smoke-network smoke-system network
@@ -326,7 +327,7 @@ smoke-system: override DATA_DISK = $(or $(BENCH_DISK),.build/$@.raw)
 ACCEL ?= tcg
 ARM_ACCEL_SUFFIX = $(if $(filter hvf,$(ACCEL)),-hvf)
 ifeq ($(ACCEL),hvf)
-system smoke-system: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf -device virtio-rng-device
+system smoke-system packages smoke-packages: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf -device virtio-rng-device
 endif
 system: .build/system$(ARM_ACCEL_SUFFIX).elf .build/site.img $(QEMU_DEP)
 smoke-system: $(or $(BENCH_KERNEL),.build/system$(ARM_ACCEL_SUFFIX).elf) .build/site.img $(QEMU_DEP)
@@ -515,3 +516,34 @@ observe-abi-arm64: .build/observe.elf .build/abi.img $(QEMU_DEP)
 observe-abi-amd64:
 	$(MAKE) -f Arch/x86_64/Makefile observe-abi
 observe-abi: observe-abi-arm64 observe-abi-amd64
+
+# A separate package disk per ABI. Tests only use private temporary disks.
+.PHONY: packages packages-x86_64 smoke-packages smoke-packages-x86_64 check-packages check-packages-reference
+.build/packages-hvf.elf: .build/packages.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+.build/pkg/aarch64/root.img: $(PACKAGE_INPUTS) .build/rescue
+	python3 -B Tools/packages.py arm64 --fetch --clang $(CLANG)
+packages smoke-packages: override DATA_DISK = $(or $(PACKAGE_DISK),.local/pkg-arm64.raw)
+packages smoke-packages: override BLOCK_ID = drive=storage,serial=SwiftBSD-pkg2
+smoke-packages: override DATA_DISK = @DISK@
+smoke-packages: override NET = -netdev user,id=net0,restrict=on
+smoke-packages: COMMAND = python3 -B Tests/packages.py arm64
+packages smoke-packages: .build/packages$(ARM_ACCEL_SUFFIX).elf .build/pkg/aarch64/root.img $(QEMU_DEP)
+	$(if $(filter packages,$@),python3 Tools/data-disk.py --packages "$(DATA_DISK)")
+	$(COMMAND) $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET) $(DISK_FLAGS) $(ARM_BLOCK)
+
+packages-x86_64 smoke-packages-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile $(patsubst %-x86_64,%,$@)
+check-packages: test-package-disk smoke-packages smoke-packages-x86_64
+check-packages-reference: .build/pkg/aarch64/root.img .build/pkg/amd64/root.img
+	python3 -B Tools/abi/pkg_reference.py arm64 --accel $(ACCEL)
+	python3 -B Tools/abi/pkg_reference.py amd64 --accel tcg
+.build/pkg/amd64/root.img: $(PACKAGE_INPUTS)
+	$(MAKE) -f Arch/x86_64/Makefile $@
+
+.build/test-PackageDisk: Tests/PackageDiskTests.swift Kernel/DataVolume.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -O -DSTORAGE -DPACKAGES -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
+.PHONY: test-package-disk
+test-package-disk: .build/test-PackageDisk
+	python3 -B Tests/package_disk.py $<
+test: test-package-disk

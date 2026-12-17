@@ -48,6 +48,41 @@ private enum RAM {
     }
 }
 
+#if PACKAGES
+// The package profile reserves a separate, page-aligned RAM window in
+// the 2 GiB machine. The first 2 MiB hold tmpfs. No file can alias the
+// allocator, page tables, another slot or kernel metadata. The disk format
+// stores only file contents and lengths, never physical addresses.
+struct PackagePayload {
+    #if arch(x86_64)
+    static let base: UInt64 = 0x3000_0000
+    #else
+    static let base: UInt64 = 0x6800_0000
+    #endif
+    static let size = 130 << 20
+    static func offset(_ index: Int) -> Int {
+        DataVolume.slots.contains(index) ? DataVolume.offset(index) : index << 16
+    }
+    static let end = base + UInt64(size)
+
+    subscript(_ offset: Int) -> UInt8 {
+        get {
+            precondition(offset >= 0 && offset < Self.size)
+            return RAM.read(Self.base + UInt64(offset), 1) { $0[0] }
+        }
+        set {
+            precondition(offset >= 0 && offset < Self.size)
+            RAM.edit(Self.base + UInt64(offset), 1) { $0[0] = newValue }
+        }
+    }
+
+    func withBytes<T>(_ range: Range<Int>, _ body: (Span<UInt8>) -> T) -> T {
+        precondition(range.lowerBound >= 0 && range.upperBound <= Self.size)
+        return RAM.read(Self.base + UInt64(range.lowerBound), range.count, body)
+    }
+}
+#endif
+
 enum Platform {
     #if arch(x86_64)
     static let machine: UInt16 = 62
@@ -123,6 +158,12 @@ enum UserSpace {
             if pa != start { pte |= nx }
             RAM.set(high + 8 * i, pte)
         }
+        #if PACKAGES
+        precondition(poolEnd <= PackagePayload.base && PackagePayload.end <= Platform.imageStart)
+        for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
+            RAM.set(high + 8 * i, i * block | nx | 0x83)
+        }
+        #endif
         RAM.zero(aliasDirectory, page)
         RAM.set(low + (alias >> 30) * 8, aliasDirectory | 3 | nx)
         // The local APIC sits in PDPT slot 3. Only its 4 KiB register page
@@ -181,6 +222,12 @@ enum UserSpace {
             if pa != 0x4020_0000 { pte |= pxn }
             RAM.set(high + 8 * i, pte)
         }
+        #if PACKAGES
+        precondition(alias + end <= PackagePayload.base && PackagePayload.end <= Platform.imageStart)
+        for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
+            RAM.set(high + 8 * (i & 511), i * block | normal | 1 | pxn | uxn)
+        }
+        #endif
         enable_mmu(root)
         initializeTables()
     }
@@ -445,14 +492,84 @@ enum UserSpace {
         }
     }
 
+    #if PACKAGES
+    // Like the frame allocator, this state is accessed only on the
+    // serialized VM path. Keep it independent of Table.access, which can
+    // already be borrowed when exec discards the old address space.
+    private struct FileViews {
+        var pages = InlineArray<160, Int>(repeating: 0)
+        var writers = 0
+        var modified = false
+    }
+    private nonisolated(unsafe) static var views = FileViews()
+
+    static func fileBusy(_ index: Int) -> Bool {
+        unsafe views.pages[index] != 0
+    }
+
+    static func needsFileSync() -> Bool {
+        let changed = unsafe views.modified || views.writers > 0
+        unsafe views.modified = false
+        return changed
+    }
+
+    private static func accountFile(_ backing: UInt64, adding: Bool) -> Bool {
+        let pa = backing & addressMask
+        guard pa >= PackagePayload.base, pa < PackagePayload.end else { return false }
+        let offset = Int(pa - PackagePayload.base)
+        let i = offset < (2 << 20) ? offset >> 16 :
+            DataVolume.slots.lowerBound + (offset - (2 << 20)) / DataVolume.slotBytes
+        let delta = adding ? 1 : -1
+        unsafe views.pages[i] += delta
+        if DataVolume.slots.contains(i) && readProtected(backing) != backing {
+            unsafe views.writers += delta
+            unsafe views.modified = true
+        }
+        return true
+    }
+
+    static func mapFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64, size: UInt64,
+                        protection: UInt64, writable: Bool) -> Bool {
+        let capacity = DataVolume.slots.contains(index) ? DataVolume.slotBytes : 65536
+        guard index >= 0, index < DataVolume.slots.upperBound, offset & mask == 0, length > 0,
+              size <= capacity, offset <= size, length <= size - offset,
+              protection <= 1 || (protection == 3 && writable),
+              let limit = mappingLimit(address, length, replacing: false) else { return false }
+        var va = address
+        // Prevent access to stale slot bytes after truncate or reuse.
+        // Never expose a writable partial page past EOF.
+        let rounded = limit - address
+        let partial = rounded > size - offset
+        guard !partial || protection <= 1 else { return false }
+        let base = PackagePayload.base + UInt64(PackagePayload.offset(index)) + offset
+        if partial { RAM.zero(base + size - offset, rounded - (size - offset)) }
+        while va < limit {
+            let pte = slot(va)
+            bind(pte, base + (va - address), protection)
+            let bits = RAM.get(pte + tableBytes) | external
+            let alias = writable && !partial ? bits : readProtected(bits)
+            RAM.set(pte + tableBytes, alias)
+            precondition(accountFile(alias, adding: true))
+            va += page
+        }
+        flush_tlb()
+        return true
+    }
+    #endif
+
     // Only valid external RAM entries are shared memory. Framebuffer
     // supervisor aliases are invalid and must never enter this path.
     private static func sharedFrame(_ backing: UInt64) -> Int? {
         guard backing & (external | 1) == (external | 1) else { return nil }
-        return frameIndex(backing & addressMask)
+        let pa = backing & addressMask
+        guard pa >= pool, pa < poolEnd else { return nil }
+        return frameIndex(pa)
     }
 
     private static func accountAlias(_ backing: UInt64, adding: Bool) {
+        #if PACKAGES
+        if accountFile(backing, adding: adding) { return }
+        #endif
         guard let index = sharedFrame(backing) else { return }
         PosixSHM.access { $0.alias(index, writable: readProtected(backing) != backing, adding: adding) }
     }
@@ -992,8 +1109,9 @@ enum UserSpace {
             #endif
             va += page
         } while va < limit
-        // All file mappings here are private snapshots. There is no shared
-        // dirty vnode data for msync to send to a pager.
+        #if PACKAGES
+        if vector == nil && flags & 1 == 0 && !Filesystem.sync() { return .error(5) }
+        #endif
         guard let vector, start < limit else { return .value(0) }
         guard write(vector, (limit - start) / page, { bytes in
             for i in 0..<bytes.count {
@@ -1140,7 +1258,10 @@ enum UserSpace {
                     return false
                 }
                 if prot == 3 && backing & (external | 1) == (external | 1) &&
-                   readProtected(backing) == backing { return false }
+                   readProtected(backing) == backing {
+                    denied()
+                    return false
+                }
                 if prot == 3 && backing & addressMask >= Platform.imageStart {
                     copies += 1
                     guard copies <= free else { return false }

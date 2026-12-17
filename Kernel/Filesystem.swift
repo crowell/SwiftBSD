@@ -269,7 +269,7 @@ struct TemporaryFile {
     var name = Name()
     var opens = 0
     var attributes = FilePermissions()
-    fileprivate var times = FileTimes()
+    var times = FileTimes()
     var size = 0
 }
 
@@ -819,7 +819,11 @@ struct Filesystem {
                 return Table.access { table in
                     let start = Table.start(i)
                     let end = start + table.volume[i].size
+                    #if PACKAGES
+                    return table.bytes.withBytes(start..<end, body)
+                    #else
                     return body(table.bytes.span.extracting(start..<end))
+                    #endif
                 }
             case .base(let i): return BaseImage.contents(i, body)
             case .binary: return Platform.withRescue(body)
@@ -1166,10 +1170,17 @@ struct Filesystem {
             #endif
         }
 
-        static func capacity(_ index: Int) -> Int { onDisk(index) ? 65536 : volatileCapacity }
+        #if STORAGE
+        static let diskCapacity = DataVolume.slotBytes
+        #else
+        static let diskCapacity = 65536
+        #endif
+        static func capacity(_ index: Int) -> Int { onDisk(index) ? diskCapacity : volatileCapacity }
 
         static func start(_ index: Int) -> Int {
-            #if XFCE && STORAGE
+            #if PACKAGES
+            return onDisk(index) ? DataVolume.offset(index) : index * volatileCapacity
+            #elseif XFCE && STORAGE
             // Skip the persistent slot range when numbering volatile payloads.
             let disk = DataVolume.slots
             if disk.contains(index) { return index * 65536 }
@@ -1182,8 +1193,23 @@ struct Filesystem {
 
         #if STORAGE
         typealias Volume = DataVolume.Files
-        var bytes = DataVolume.Payload(repeating: 0)
         var disk = DataVolume()
+        #if PACKAGES
+        var bytes = PackagePayload()
+        var failed = false
+        // Batch package extraction and SQLite writes until a durability
+        // barrier. Failure leaves the previous bank available on cold boot.
+        private mutating func snapshot(_ index: Int, payload: Bool) { disk.dirty = true }
+
+        mutating func commitPending() -> Bool { !failed }
+
+        mutating func flush() -> Bool {
+            if UserSpace.needsFileSync() { disk.dirty = true }
+            guard !failed && disk.commit(volume, bytes) else { failed = true; return false }
+            return true
+        }
+        #else
+        var bytes = DataVolume.Payload(repeating: 0)
         // One operation can rename two entries or write one payload.
         // Keep rollback state in the table, never on a caller's stack.
         var failed = false
@@ -1216,6 +1242,7 @@ struct Filesystem {
             failed = true
             return false
         }
+        #endif
         #elseif XFCE
         typealias Volume = InlineArray<128, TemporaryFile>
         var bytes = InlineArray<16777216, UInt8>(repeating: 0)
@@ -1318,7 +1345,10 @@ struct Filesystem {
 
         mutating func modified(_ index: Int) {
             report(index, Inotify.modify)
-            if !Self.onDisk(index), let now = FileTime.now { volume[index].times.touch(now) }
+            #if !PACKAGES
+            if Self.onDisk(index) { return }
+            #endif
+            if let now = FileTime.now { volume[index].times.touch(now) }
         }
 
         private mutating func setSize(_ index: Int, _ length: Int) {
@@ -1337,6 +1367,11 @@ struct Filesystem {
             if withVolume({ $0[index].isFIFO }) { return .error(22) }
             guard length <= Int.max else { return .error(22) }
             guard length <= capacity(index) else { return .error(27) }
+            #if PACKAGES
+            if UserSpace.fileBusy(index) && length < withVolume({ $0[index].size }) {
+                return .error(16)
+            }
+            #endif
             access { $0.setSize(index, Int(length)) }
             return .value(0)
         }
@@ -1557,7 +1592,7 @@ struct Filesystem {
                 line.session = session
                 serialGeneration = table.serialGeneration
             }
-            table.files[slot] = File(node: node, flags: flags & 15,
+            table.files[slot] = File(node: node, flags: flags & 0x4000f,
                                      chargeUID: UInt32(truncatingIfNeeded: chargeUID), lock: lock)
         }
         descriptors[fd] = Descriptor(slot: slot, closeOnExec: flags & Self.closeOnExec != 0,
@@ -1844,12 +1879,15 @@ struct Filesystem {
         guard source.count < 1024 else { return .error(63) }
         if source.isEmpty && !allowEmpty { return .error(2) }
         var current = Node.dir(cwd)
+        var searched = false
         if !source.isEmpty && source[0] == 47 {
             if beneath { return .error(93) } // ENOTCAPABLE
             current = .dir(root)
         } else if fd != -100 { // AT_FDCWD
-            guard let dir = node(fd) else { return .error(9) }
-            current = dir
+            guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+                  let file = Table.file(handle.slot) else { return .error(9) }
+            current = file.node
+            searched = file.flags & 0x40000 != 0
         }
 
         // Directories have a single parent. Constrain each component and
@@ -1864,7 +1902,9 @@ struct Filesystem {
             if case .scratch(let index) = dir, Table.withVolume({ $0[index].name.count }) == 0 {
                 return .error(2)
             }
-            if let e = current.access(1, uid: uid, groups: groups) { return .error(e) }
+            // O_SEARCH checked the starting directory at open time only.
+            if !searched, let e = current.access(1, uid: uid, groups: groups) { return .error(e) }
+            searched = false
             let start = i
             while i < path.count && path.bytes[i] != 47 { i += 1 }
             guard i - start <= 255 else { return .error(63) }
@@ -2116,7 +2156,11 @@ struct Filesystem {
     static var dataFailed: Bool { Table.access { $0.failed } }
 
     static func sync() -> Bool {
+        #if PACKAGES
+        Table.access { $0.flush() }
+        #else
         Table.access { $0.commitPending() && !$0.failed }
+        #endif
     }
 
     #if GRAPHICS && MULTIUSER
@@ -2178,7 +2222,7 @@ struct Filesystem {
                 count += 1
                 if !volume[i].reusable { used += 1 }
             }
-            return (used, count, disk ? 65536 : Table.volatileCapacity)
+            return (used, count, disk ? Table.diskCapacity : Table.volatileCapacity)
         }
     }
 
@@ -2291,6 +2335,9 @@ struct Filesystem {
             let disk = Table.onDisk(parent)
             for i in 0..<table.volume.count where Table.onDisk(i) == disk &&
                 table.volume[i].reusable {
+                #if PACKAGES
+                if UserSpace.fileBusy(i) { continue }
+                #endif
                 table.changed(i)
                 table.volume[i] = TemporaryFile()
                 if !disk { table.attributes.clear(i) }
@@ -2309,7 +2356,12 @@ struct Filesystem {
                     }
                 }
                 table.volume[i].attributes = FilePermissions(uid: uid, gid: groups.effective, mode: bits)
-                if !disk, let now = FileTime.now {
+                #if PACKAGES
+                let recordTimes = true
+                #else
+                let recordTimes = !disk
+                #endif
+                if recordTimes, let now = FileTime.now {
                     table.volume[i].times = FileTimes(access: now, modified: now, changed: now, birth: now)
                     if parent >= 0 { table.volume[parent].times.touch(now) }
                 }
@@ -2395,9 +2447,13 @@ struct Filesystem {
             case .found: return .error(17)
             case .error(let error): return .error(error)
             case .missing(let dir, let name):
+                #if PACKAGES
+                if target.isEmpty { return .error(22) }
+                #else
                 if let parent = dir.temporaryParent, Table.onDisk(parent) {
                     return .error(45) // Data v1 stores only regular files and directories.
                 }
+                #endif
                 switch create(in: dir, name: name, mode: 0o777, uid: uid, directory: false) {
                 case .error(let error): return .error(error)
                 case .found(.temporary(let i)):
@@ -2574,11 +2630,27 @@ struct Filesystem {
         return entry.mount == 1 && entry.mode & 0o170000 == 0o100000
     }
 
-    // Executable private mappings may originate only in the immutable root.
-    // In particular, a writable tmpfs file is never a source of instructions.
-    func permitsExecution(_ descriptor: UInt64) -> Bool {
-        immutableFile(descriptor)
+    private func executableMount(_ entry: Node) -> Bool {
+        #if PACKAGES
+        if entry.mount == 4 { return true }
+        #endif
+        return entry.mount == 1
     }
+
+    // Executable mappings of mutable package files are always private copies.
+    func permitsExecution(_ descriptor: UInt64) -> Bool {
+        guard let entry = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return false }
+        return executableMount(entry) && entry.mode & 0o170000 == 0o100000
+    }
+
+    #if PACKAGES
+    func packageFile(_ number: UInt64) -> (index: Int, size: UInt64, readable: Bool, writable: Bool)? {
+        guard number < descriptors.count, let handle = descriptors[Int(number)],
+              let file = Table.file(handle.slot), case .temporary(let i) = file.node,
+              file.node.mode & 0o170000 == 0o100000 else { return nil }
+        return (i, UInt64(file.node.size), file.flags & 3 != 1, file.flags & 3 == 2)
+    }
+    #endif
 
     #if GRAPHICS && FRAMEBUFFER
     // Recheck credentials on inherited and duplicated descriptors. A serial
@@ -2649,7 +2721,7 @@ struct Filesystem {
 
     private func executionError(_ entry: Node, uid: UInt64) -> UInt64? {
         let mode = entry.mode
-        guard entry.mount == 1, mode & 0o170000 == 0o100000, mode & 0o111 != 0 else {
+        guard executableMount(entry), mode & 0o170000 == 0o100000, mode & 0o111 != 0 else {
             return 13 // EACCES, including noexec and non-regular files
         }
         guard entry.size != 0 else { return 8 } // ENOEXEC
@@ -2770,7 +2842,9 @@ struct Filesystem {
         }
         // O_NONBLOCK, O_NOFOLLOW, O_CREAT, O_TRUNC, O_EXCL, O_APPEND,
         // O_NOCTTY, O_DIRECTORY, O_CLOEXEC, O_VERIFY, O_SHLOCK and O_EXLOCK.
-        guard flags & 3 != 3, flags & ~0x0832_8f3f == 0 else { return .error(22) }
+        guard flags & 3 != 3, flags & ~0x0836_8f3f == 0 else { return .error(22) }
+        let search = flags & 0x40000 != 0
+        if search && (flags & 0x20000 == 0 || flags & 0x603 != 0) { return .error(22) }
         var free: Int?
         for i in 0..<descriptorLimit where descriptors[i] == nil { free = i; break }
         guard let target = free else { return .error(24) }
@@ -2801,7 +2875,7 @@ struct Filesystem {
             #endif
             if node.isSymlink { return .error(31) } // O_NOFOLLOW
             if flags & 0x20000 != 0 && node.directory == nil { return .error(20) }
-            let requested: UInt64 = (flags & 3 == 1 ? 0 : 4) | (flags & 0x403 != 0 ? 2 : 0)
+            let requested: UInt64 = search ? 1 : (flags & 3 == 1 ? 0 : 4) | (flags & 0x403 != 0 ? 2 : 0)
             if node.directory != nil && requested & 2 != 0 { return .error(21) }
             if let e = node.access(requested, uid: uid, groups: groups) { return .error(e) }
             if node == .tty, let pty {
@@ -4030,7 +4104,10 @@ struct Filesystem {
         #endif
         // Data v1 has no timestamp fields. Do not acknowledge a change
         // which the on-disk record cannot represent.
-        guard let i = entry.temporaryIndex, !Table.onDisk(i) else { return .error(45) }
+        guard let i = entry.temporaryIndex else { return .error(45) }
+        #if !PACKAGES
+        guard !Table.onDisk(i) else { return .error(45) }
+        #endif
         if uid != 0 && uid != entry.permissions?.uid {
             guard access.nanos == now && modified.nanos == now else { return .error(1) }
             if let error = entry.access(2, uid: uid, groups: groups) { return .error(error) }
@@ -4038,7 +4115,7 @@ struct Filesystem {
         guard let stamp = FileTime.now else { return .error(5) }
         if access.nanos == now { access = stamp }
         if modified.nanos == now { modified = stamp }
-        Table.withVolume { volume in
+        Table.edit(i) { volume in
             // A seconds field of -1 is the kernel's VNOVAL sentinel.
             if access.nanos != omit && access.seconds != .max { volume[i].times.access = access }
             if modified.nanos != omit && modified.seconds != .max {
@@ -4409,6 +4486,12 @@ struct Filesystem {
             if let fifo = file.fifo, r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 {
                 return transferFIFO(fifo, handle.slot, file.flags, r, mayYield: mayYield)
             }
+            if file.flags & 0x40000 != 0 {
+                switch r.x8 {
+                case 3, 120, 289, 475, 554: return .error(9)
+                default: break
+                }
+            }
             if case .revoked(let tty) = file.node {
                 switch r.x8 {
                 case 3, 120:
@@ -4582,7 +4665,7 @@ struct Filesystem {
                 case 3: return .value(UInt64(file.flags)) // F_GETFL
                 case 4: // F_SETFL: O_NONBLOCK, O_APPEND
                     guard arg >= 0 && arg <= 15 else { return .error(22) }
-                    Table.access { $0.files[handle.slot]?.flags = (file.flags & 3) | (UInt32(arg) & 12) }
+                    Table.access { $0.files[handle.slot]?.flags = (file.flags & 0x40003) | (UInt32(arg) & 12) }
                     return .value(0)
                 case 19, 20:
                     guard case .shm(let i) = file.node else { return .error(22) }

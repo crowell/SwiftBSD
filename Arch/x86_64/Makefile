@@ -150,13 +150,14 @@ X86_NET = $(NET) -device virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0
 $(OUT)/display.o: Arch/display.S | $(OUT)
 	$(CLANG) -target x86_64-none-none-elf -c $< -o $@
 $(OUT)/net.o: PROFILE = $(NET_FLAGS)
+$(OUT)/packages.o: PROFILE = $(SYSTEM_FLAGS) -DPACKAGES
 $(OUT)/system.o: PROFILE = $(SYSTEM_FLAGS)
 $(OUT)/desktop.o: PROFILE = $(SYSTEM_FLAGS) -DGRAPHICS
 $(OUT)/x11.o: PROFILE = $(X11_FLAGS)
 $(OUT)/xfce.o: PROFILE = $(X11_FLAGS) -DXFCE
 $(OUT)/xfce-gaps.o: PROFILE = $(XFCE_SYSTEM_FLAGS) -DABI_GAPS
 $(OUT)/xfce-system.o: PROFILE = $(XFCE_SYSTEM_FLAGS)
-$(OUT)/xfce-gaps.o $(OUT)/xfce-system.o $(OUT)/xfce.o $(OUT)/x11.o $(OUT)/net.o $(OUT)/system.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
+$(OUT)/xfce-gaps.o $(OUT)/xfce-system.o $(OUT)/xfce.o $(OUT)/x11.o $(OUT)/net.o $(OUT)/system.o $(OUT)/packages.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 $(OUT)/Xfce.elf: $(DEVICE_OBJS) $(OUT)/xfce.o $(OUT)/display.o
 $(OUT)/X11.elf: $(DEVICE_OBJS) $(OUT)/x11.o $(OUT)/display.o
@@ -231,3 +232,16 @@ observe-abi: $(OUT)/Observe.img $(OUT)/abi.img $(MACHINE)
 	$(RM) $(OUT)/observe.json
 	python3 Tests/threads.py run-abi $(X86_DEVICES) $(X86_VOLUME) -nic none >$(OUT)/observe.log || { tail -40 $(OUT)/observe.log; exit 1; }
 	python3 -B Tools/abi/observe.py amd64 $(OUT)/observe.log --json $(OUT)/observe.json
+
+.PHONY: packages smoke-packages
+$(OUT)/Packages.elf: $(DEVICE_OBJS) $(OUT)/packages.o
+.build/pkg/amd64/root.img: $(PACKAGE_INPUTS) $(OUT)/rescue
+	python3 -B Tools/packages.py x86_64 --fetch --clang $(CLANG)
+packages smoke-packages: override DATA_DISK = $(or $(PACKAGE_DISK),.local/pkg-x86_64.raw)
+packages smoke-packages: override BLOCK_ID = drive=storage,serial=SwiftBSD-pkg2
+smoke-packages: override DATA_DISK = @DISK@
+smoke-packages: override NET = -netdev user,id=net0,restrict=on
+smoke-packages: COMMAND = python3 -B Tests/packages.py amd64
+packages smoke-packages: $(OUT)/Packages.img .build/pkg/amd64/root.img $(MACHINE)
+	$(if $(filter packages,$@),python3 Tools/data-disk.py --packages "$(DATA_DISK)")
+	$(COMMAND) $(X86_DEVICES) $(X86_VOLUME) $(X86_NET) $(DISK_FLAGS) $(X86_BLOCK)

@@ -1,0 +1,84 @@
+"""Check both disk formats and pass the exact fresh images to the Swift driver tests."""
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+TOOL = Path(__file__).resolve().parents[1] / "Tools/data-disk.py"
+
+
+def tool(path, *args, ok=True):
+    result = subprocess.run([sys.executable, TOOL, path, *args], text=True, capture_output=True)
+    if (result.returncode == 0) != ok:
+        raise AssertionError(f"Unexpected result for {path} {args}: {result.stdout} {result.stderr}")
+    return result.stdout
+
+
+def publish(disk, table, target, kind=2):
+    """Independently encode a v2 bank with a full slot and a candidate link."""
+    bank = (160 << 20) + 512
+    records = bytearray(table)
+    # Carry the bootstrap symlinks into the newly authored bank.
+    for n in range(128):
+        if records[512 * n + 2] == 2:
+            disk.seek(130 * 512 + (n << 20))
+            link = disk.read(512)
+            disk.seek(bank + 129 * 512 + (n << 20))
+            disk.write(link)
+    data = bytes(range(256)) * 4096
+    for n, name, typ, body in ((8, b"tool", 0, data), (95, b"alias", kind, target)):
+        struct.pack_into("<BBB5x5Q16x8s", records, n * 512, len(name), 32, typ,
+                         0o755, 0, 0, len(body), zlib.crc32(body), name)
+        disk.seek(bank + 129 * 512 + (n << 20))
+        disk.write(body)
+    header = struct.pack("<8sQQ", b"SBSDBNK2", 2, zlib.crc32(records))
+    disk.seek(bank)
+    disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
+    disk.write(records)
+    disk.flush()
+
+
+def test(driver):
+    with tempfile.TemporaryDirectory(dir=".build") as root:
+        v1, v2 = (Path(root, f"v{n}.raw") for n in (1, 2))
+        tool(v1)
+        tool(v2, "--packages")
+        assert v1.stat().st_size == 16 << 20 and v2.stat().st_size == 320 << 20
+        # An existing image must not be upgraded or silently reinitialized.
+        data = v1.read_bytes()
+        tool(v1, "--packages", ok=False)
+        assert v1.read_bytes() == data
+        tool(v1, "--check")
+        modified = v2.stat().st_mtime_ns
+        tool(v2, ok=False)
+        tool(v2, "--packages")
+        assert v2.stat().st_mtime_ns == modified
+        subprocess.run([driver, v1, v2], check=True)
+        with v2.open("r+b") as disk:
+            disk.seek(1024)
+            table = disk.read(128 * 512)
+            for target in (b"", b"a\0b", b"x" * 1024):
+                publish(disk, table, target)
+                assert "usable generation 1" in tool(v2, "--packages", "--check")
+            publish(disk, table, b"tool", kind=3)
+            assert "usable generation 1" in tool(v2, "--packages", "--check")
+            publish(disk, table, b"x" * 1023)
+            assert "usable generation 2" in tool(v2, "--packages", "--check")
+            # Damage the last payload byte, preserving the header and table.
+            disk.seek((160 << 20) + 130 * 512 + (9 << 20) - 1)
+            disk.write(b"\0")
+            disk.flush()
+            assert "usable generation 1" in tool(v2, "--packages", "--check")
+            disk.seek(512)
+            disk.write(bytes(512))
+            disk.flush()
+            modified = v2.stat().st_mtime_ns
+            tool(v2, "--packages", ok=False)
+            assert v2.stat().st_mtime_ns == modified
+    print("Package disk format and image preservation tests passed")
+
+
+if __name__ == "__main__":
+    test(sys.argv[1])
