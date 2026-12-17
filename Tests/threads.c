@@ -118,18 +118,45 @@ process_signal(void *wait)
     return NULL;
 }
 
+static void *
+explicit_normal(void *unused)
+{
+    struct rtprio priority;
+    CHECK(rtprio_thread(RTP_LOOKUP, 0, &priority) == 0);
+    CHECK(priority.type == RTP_PRIO_NORMAL && priority.prio == 39);
+    return unused;
+}
+
 static void
 thread_arguments(void)
 {
     const struct timespec zero = { 0 }, negative = { .tv_sec = -1 };
     struct thr_param param = { .flags = 8 };
+    struct rtprio original, value = { RTP_PRIO_IDLE, 0 };
+    pthread_attr_t attr;
+    pthread_t thread;
     long tid;
 
     // A short thr_param still supplies its last partial field.
     CHECK(thr_new(&param, 65) == -1 && errno == EINVAL);
     param.flags = 0;
-    ((unsigned char *)&param.rtp)[0] = 1;
-    CHECK(thr_new(&param, 73) == -1 && errno == EOPNOTSUPP);
+    param.rtp = &value;
+    ((unsigned char *)&param.rtp)[7] = 0xff;
+    CHECK(thr_new(&param, 80) == -1 && errno == EFAULT);
+    CHECK(thr_new(&param, 79) == -1 && errno == EINVAL);
+    value.type = RTP_PRIO_FIFO;
+    int denied = geteuid() == 0 ? EOPNOTSUPP : EPERM;
+    CHECK(thr_new(&param, 79) == -1 && errno == denied);
+    CHECK(rtprio_thread(RTP_LOOKUP, 0, &original) == 0);
+    value = (struct rtprio){ RTP_PRIO_NORMAL, 39 };
+    CHECK(rtprio_thread(RTP_SET, 0, &value) == 0);
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setschedpolicy(&attr, SCHED_OTHER) == 0);
+    CHECK(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
+    CHECK(pthread_create(&thread, &attr, explicit_normal, NULL) == 0);
+    CHECK(pthread_attr_destroy(&attr) == 0);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(rtprio_thread(RTP_SET, 0, &original) == 0);
     CHECK(thr_self(&tid) == 0 && thr_wake(tid) == 0);
     CHECK(thr_suspend(&negative) == -1 && errno == EINVAL);
     CHECK(thr_suspend(&zero) == 0);

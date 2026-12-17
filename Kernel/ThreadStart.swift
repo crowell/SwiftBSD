@@ -5,7 +5,7 @@ enum ThreadStart {
         UserSpace.write(address, 8) { $0.storeWord(tid, at: 0) }
     }
 
-    static func prepare(_ r: UserFrame, tid: UInt64, frame: inout UserFrame) -> ResultCode {
+    static func prepare(_ r: UserFrame, tid: UInt64, uid: UInt64, frame: inout UserFrame) -> ResultCode {
         let size = r.x1 & 0xffff_ffff
         guard size >= 48, size <= 104 else { return .error(22) }
         var args = InlineArray<10, UInt64>(repeating: 0)
@@ -17,11 +17,23 @@ enum ThreadStart {
             }
             return true
         }) == true else { return .error(14) }
-        // Explicit scheduling policies and kernel-suspended starts need
-        // different semantics. libthr implements its own suspended start.
         let flags = args[8] & 0xffff_ffff // four padding bytes before rtp
         guard flags & ~7 == 0 else { return .error(22) }
-        guard flags & 1 == 0, args[9] == 0 else { return .error(45) }
+        guard flags & 1 == 0 else { return .error(45) } // THR_SUSPENDED
+        if args[9] != 0 {
+            guard let rtp = UserSpace.read(args[9], 4, { bytes in
+                (UInt16(bytes[0]) | UInt16(bytes[1]) << 8, UInt16(bytes[2]) | UInt16(bytes[3]) << 8)
+            }) else { return .error(14) }
+            switch rtp.0 {
+            // FreeBSD kern_thr.c ignores rtp.prio when both parent and
+            // child are timesharing. Scheduler inherits the caller's value.
+            case 3: break
+            case 2, 10: // RTP_PRIO_REALTIME, RTP_PRIO_FIFO
+                guard uid == 0 else { return .error(1) }
+                return .error(rtp.1 > 31 ? 22 : 45)
+            default: return .error(22)
+            }
+        }
         let stack = args[2], length = args[3]
         let (top, overflow) = stack.addingReportingOverflow(length)
         let aligned = top & ~UInt64(15)

@@ -841,7 +841,7 @@ extension Scheduler {
         for i in 0..<threads.count where threads[i] == nil {
             let id = nextID
             var frame = UserFrame()
-            let result = ThreadStart.prepare(task.frame, tid: id, frame: &frame)
+            let result = ThreadStart.prepare(task.frame, tid: id, uid: task.process.uid, frame: &frame)
             guard case .value = result else { return result }
             nextID += 1
             task.peers += 1
