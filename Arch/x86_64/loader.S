@@ -1,5 +1,8 @@
 // Raw BIOS disk. Sector 0 loads sectors 1..7 immediately after itself.
 // The remainder contains a flat kernel padded to 32 KiB transfer units.
+#if KERNEL_CHUNKS < 1 || KERNEL_CHUNKS > 2048
+#error kernel exceeds the reserved 64 MiB physical image area
+#endif
 .section .text
 .code16
 .global _start
@@ -17,6 +20,7 @@ canonical:
     movb %dl, drive
     movw $0x55aa, %bx
     movb $0x41, %ah
+    stc
     int $0x13
     jc disk_error
     cmpw $0xaa55, %bx
@@ -30,6 +34,7 @@ canonical:
 disk_read:
     movb drive, %dl
     movb $0x42, %ah
+    stc
     int $0x13
     jc disk_error
     ret
@@ -37,14 +42,31 @@ disk_read:
 disk_error:
     movw $bad_disk, %si
 fatal:
+    // BIOS teletype for physical PCs and COM1 for headless QEMU.
+    movw $0x3fb, %dx
+    movb $3, %al
+    outb %al, %dx
+    call print_error
+    jmp halt
+print_error:
     cld
     lodsb
     testb %al, %al
-    jz halt
+    jz 2f
+    movb %al, %ah
+    movw $0x3fd, %dx
+    movw $0xffff, %cx
+1:  inb %dx, %al
+    testb $0x20, %al
+    loopz 1b
+    movw $0x3f8, %dx
+    movb %ah, %al
+    outb %al, %dx
     movw $7, %bx
     movb $0x0e, %ah
     int $0x10
-    jmp fatal
+    jmp print_error
+2:  ret
 halt:
     cli
     hlt
@@ -91,6 +113,11 @@ memory_map:
     jne memory_error
     cmpl $20, %ecx
     jb memory_error
+    cmpl $24, %ecx
+    jb 1f
+    testb $1, 20(%di)
+    jz next_entry
+1:
     cmpl $1, 16(%di)
     jne next_entry
     cmpl $0, 4(%di)
@@ -115,12 +142,37 @@ cpu_error:
     jmp fatal
 
 memory_ready:
+    call check_a20
+    jne read_chunk
     movw $0x2401, %ax            // BIOS A20 support
     int $0x15
+    call check_a20
+    jne read_chunk
     inb $0x92, %al               // Fast A20, keep reset deasserted
     andb $0xfe, %al
     orb $2, %al
     outb %al, $0x92
+    call check_a20
+    jne read_chunk
+    movw $bad_a20, %si
+    jmp fatal
+
+// ZF is set if the E820 scratch address aliases the byte 1 MiB above it.
+// Only modify the low address, and restore it before enabling interrupts.
+check_a20:
+    cli
+    pushw %es
+    movw $0xffff, %ax
+    movw %ax, %es
+    movb 0x5000, %ah
+    movb %es:0x5010, %al
+    notb %al
+    movb %al, 0x5000
+    cmpb %es:0x5010, %al
+    movb %ah, 0x5000
+    popw %es
+    sti
+    ret
 
 read_chunk:
     // Use a low bounce buffer. Traditional BIOS EDD cannot reliably
@@ -225,4 +277,5 @@ destination: .long 0x10000000
 remaining: .long KERNEL_CHUNKS
 bad_memory: .asciz "SwiftBSD: need usable RAM from 256 through 640 MiB"
 bad_cpu: .asciz "SwiftBSD: need x86-64 with NX"
+bad_a20: .asciz "SwiftBSD: cannot enable A20"
 .org 4096

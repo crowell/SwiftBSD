@@ -69,3 +69,10 @@ x86_64:
 
 run-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile run
+
+.PHONY: shell-x86_64 smoke-x86_64
+shell-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile shell
+
+smoke-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke

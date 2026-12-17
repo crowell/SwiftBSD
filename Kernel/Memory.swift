@@ -24,6 +24,16 @@ private enum RAM {
         unsafe dst.update(from: src, count: Int(count))
     }
 
+    static func copy(_ bytes: Span<UInt8>, to destination: UInt64) {
+        guard !bytes.isEmpty else { return }
+        // Source length comes from the bounded span. The caller validates
+        // that its destination fits in the supervisor alias of user RAM.
+        bytes.withUnsafeBufferPointer { source in
+            let target = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(destination))!
+            unsafe target.update(from: source.baseAddress!, count: bytes.count)
+        }
+    }
+
     static func zero(_ address: UInt64, _ size: UInt64) {
         let p = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(address))!
         unsafe p.initialize(repeating: 0, count: Int(size))
@@ -169,10 +179,8 @@ enum UserSpace {
             guard RAM.get(slot(lo)) == 0 else { return false }
             RAM.zero(pool + lo, hi - lo)
             let count = Int(segment.fileSize)
-            RAM.edit(pool + va, count) { target in
-                let start = Int(segment.offset)
-                for j in 0..<count { target[j] = bytes[start + j] }
-            }
+            let start = Int(segment.offset)
+            RAM.copy(bytes.extracting(start..<(start + count)), to: pool + va)
             // Translate ELF PF_X/PF_W/PF_R to FreeBSD PROT_*.
             let prot = 1 | (UInt64(segment.flags) & 2) | (UInt64(segment.flags) & 1) << 2
             map(lo, hi, prot)

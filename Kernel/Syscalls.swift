@@ -39,6 +39,78 @@ extension Span where Element == UInt8 {
 }
 
 struct Process {
+    // The first scheduler is synchronous. One parent can have one child.
+    // It may wait for the resulting zombie or spawn again after reaping it.
+    private var fs = Filesystem()
+    private var childStatus: UInt64?
+    private var inheritZero: (UInt64, UInt64)?
+
+    private func collect(_ vector: UInt64, environment: Bool,
+                         into args: inout ExecArguments) -> UInt64? {
+        if environment && vector == 0 { return nil }
+        var slot = vector
+        while true {
+            guard let pointer = UserSpace.read(slot, 8, { $0.littleWord(at: 0) }) else { return 14 }
+            if pointer == 0 { return !environment && slot == vector ? 22 : nil }
+            guard let fits = UserSpace.string(pointer, { args.append($0, environment: environment) })
+            else { return 14 }
+            if !fits { return 7 } // E2BIG
+            slot += 8  // bounded by UserSpace.read
+        }
+    }
+
+    private mutating func exec(_ r: inout UserFrame) -> ResultCode? {
+        guard fs.canExecute(r.x0) else { return .error(2) }
+        var args = ExecArguments()
+        if let e = collect(r.x1, environment: false, into: &args) { return .error(e) }
+        if let e = collect(r.x2, environment: true, into: &args) { return .error(e) }
+        // The backing image is immutable and was validated on first launch.
+        Platform.withRescue { bytes in
+            guard let image = ELFImage.parse(bytes, machine: Platform.machine),
+                  UserSpace.load(image, bytes), let sp = UserSpace.prepare(image, args)
+            else { Console.failure("rescue image invariant") }
+            r = Self.entry(pc: image.entry, stack: sp)
+        }
+        anon = AnonymousMemory()
+        inheritZero = nil
+        guardAllocated = false
+        fs.onExec()
+        return nil
+    }
+
+    private mutating func fork(_ frame: UserFrame) -> ResultCode {
+        guard pid == 2, childStatus == nil else { return .error(35) } // EAGAIN
+        var child = self
+        child.pid = 3
+        var registers = frame
+        ResultCode.value(0).apply(to: &registers)
+        #if arch(x86_64)
+        registers.x2 = 1
+        #else
+        registers.x1 = 1
+        #endif
+        UserSpace.saveParent()
+        if let (va, size) = inheritZero { UserSpace.clearOnFork(va, size) }
+        childStatus = child.resume(&registers)
+        UserSpace.restoreParent()
+        return .value(3)
+    }
+
+    private mutating func wait(_ r: UserFrame) -> ResultCode {
+        let requested = Int32(truncatingIfNeeded: r.x0)
+        guard let status = childStatus, requested == -1 || requested == 0 || requested == 3
+        else { return .error(10) }
+        guard r.x3 == 0 else { return .error(78) } // rusage unsupported
+        if r.x1 != 0 {
+            guard UserSpace.write(r.x1, 4, { bytes in
+                bytes.update(repeating: 0)
+                bytes[1] = UInt8(status)
+            }) else { return .error(14) }
+        }
+        childStatus = nil
+        return .value(3)
+    }
+
     private var pid: UInt64 = 2
     private var anon = AnonymousMemory()
     private var guardAllocated = false
@@ -69,7 +141,9 @@ struct Process {
     }
 
     mutating func dispatch(_ r: UserFrame) -> ResultCode {
+        if let result = fs.call(r) { return result }
         switch r.x8 {
+        case 7: return wait(r)
         case 3 where r.x0 == 0:
             if r.x2 == 0 { return .value(0) }
             var count = 0
@@ -100,7 +174,6 @@ struct Process {
         case 39: return .value(pid == 2 ? 1 : 2)      // getppid
         case 24, 25, 43, 47: return .value(1000)
         case 253: return .value(0)     // issetugid
-        case 5, 33, 58, 499, 500, 552: return .error(2) // no filesystem yet
         case 54: return .error(25)     // ENOTTY
         case 73, 74:
             return UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2) ? .value(0) : .error(22)
@@ -121,10 +194,13 @@ struct Process {
             else { return .error(22) }
             UserSpace.populate(va, r.x1, r.x2)
             return .value(va)
-        case 250: // minherit(INHERIT_ZERO). This kernel cannot fork.
+        case 250: // minherit(INHERIT_ZERO) for libc arc4random state
             guard r.x2 == 3, r.x0 >= AnonymousMemory.lowerBound,
                   r.x0 < AnonymousMemory.upperBound, r.x0 & 4095 == 0,
+                  r.x1 > 0, r.x1 <= AnonymousMemory.upperBound - r.x0,
                   UserSpace.accessible(r.x0, r.x1) else { return .error(22) }
+            guard inheritZero == nil else { return .error(12) }
+            inheritZero = (r.x0, r.x1)
             return .value(0)
         case 563: // getrandom
             guard r.x2 == 0 else { return .error(22) }
@@ -142,9 +218,6 @@ struct Process {
             }
             if failed { return .error(5) }
             return ok ? .value(r.x1) : .error(14)
-        case 326:  // __getcwd
-            guard r.x1 >= 2 else { return .error(34) }
-            return UserSpace.write(r.x0, 2) { $0[0] = 47; $0[1] = 0 } ? .value(0) : .error(14)
         default: return .error(78)  // ENOSYS, including unavailable Capsicum
         }
     }
@@ -180,6 +253,20 @@ struct Process {
                 Console.write("FAIL user fault ")
                 Console.fault(esr, r.pc, r.far)
             }
+            // libc and libthr also use syscall(2) and __syscall(2).
+            if r.x8 == 0 || r.x8 == 198 {
+                r.x8 = r.x0
+                r.x0 = r.x1
+                r.x1 = r.x2
+                r.x2 = r.x3
+                r.x3 = r.x4
+                r.x4 = r.x5
+                #if arch(arm64)
+                r.x5 = r.x6
+                #else
+                r.x5 = UserSpace.read(r.sp &+ 8, 8) { $0.littleWord(at: 0) } ?? 0
+                #endif
+            }
             #if TRACE
             Console.write("svc "); Console.hex(r.x8)
             Console.write(" "); Console.hex(r.x0)
@@ -191,6 +278,15 @@ struct Process {
             Console.write("\n")
             #endif
             if r.x8 == 1 { return r.x0 & 255 }
+            if r.x8 == 2 || r.x8 == 66 {
+                let result = fork(r)
+                result.apply(to: &r)
+                continue
+            }
+            if r.x8 == 59 {
+                if let failure = exec(&r) { failure.apply(to: &r) }
+                continue
+            }
             #if arch(x86_64)
             if r.x8 == 165 {
                 let result = Self.sysarch(&r)

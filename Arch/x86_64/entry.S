@@ -1,8 +1,8 @@
-// BIOS loader enters long mode with interrupts masked, identity mapping
-// active, writable stack space reserved by the kernel linker script.
+// Enter in long mode with the kernel arena identity-mapped.
 .section .text.boot,"ax",@progbits
 .global _start
 _start:
+    cli
     cld
     xor %ebp, %ebp
     mov $stack_top, %esp
@@ -35,6 +35,12 @@ _start:
     mov $0x3fc, %dx
     mov $3, %al
     outb %al, %dx
+    // The final kernel page tables make this guard read-only.
+    call cpu_random
+    test %rax, %rax
+    jz 1f
+    mov %rax, __stack_chk_guard(%rip)
+1:
     call kernel_main
     jmp power_off
 
@@ -153,6 +159,6 @@ __stack_chk_fail:
 .balign 8
 .global __stack_chk_guard
 __stack_chk_guard:
-    .quad 0x43a6d281f70a0d00   // Diagnostic sentinel only
+    .quad 0x43a6d281f70a0d00   // Diagnostic fallback without RDRAND
 mxcsr_default:
     .long 0x1f80

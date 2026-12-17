@@ -16,8 +16,11 @@ SWIFTFLAGS = -swift-version 6 -strict-memory-safety -warnings-as-errors -parse-a
     -import-objc-header Arch/platform.h -module-name SwiftBSD
 KERNEL = $(wildcard Kernel/*.swift)
 MACHINE = $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+PLATFORM = $(OUT)/entry.o $(OUT)/guest.o $(OUT)/switch.o
+BOOT = $(QEMU_X86) $(QFLAGS) -drive file=$<,format=raw,if=ide,snapshot=on
 
-.PHONY: all run verify boot-test
+.DELETE_ON_ERROR:
+.PHONY: all run verify boot-test shell smoke trace
 all: $(OUT)/SwiftBSD.img
 
 $(OUT):
@@ -37,12 +40,16 @@ $(OUT)/%.o: $(ARCH)/%.S | $(OUT)
 $(OUT)/switch.o: Arch/amd64abi/switch.S | $(OUT)
 	$(CLANG) -target x86_64-none-none-elf -c $< -o $@
 
-$(OUT)/kernel.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
-	$(SWIFTC) $(SWIFTFLAGS) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+$(OUT)/shell.o: MODE = -DINTERACTIVE
+$(OUT)/trace.o: MODE = -DTRACE
+$(OUT)/kernel.o $(OUT)/shell.o $(OUT)/trace.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) $(MODE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 $(OUT)/BootTest.o: $(ARCH)/BootTest.swift Kernel/Console.swift Arch/platform.h $(ARCH)/Makefile | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) -emit-object $(ARCH)/BootTest.swift Kernel/Console.swift -o $@
 
-$(OUT)/SwiftBSD.elf: $(OUT)/entry.o $(OUT)/kernel.o $(OUT)/guest.o $(OUT)/switch.o
+$(OUT)/SwiftBSD.elf: $(PLATFORM) $(OUT)/kernel.o
+$(OUT)/Shell.elf: $(PLATFORM) $(OUT)/shell.o
+$(OUT)/Trace.elf: $(PLATFORM) $(OUT)/trace.o
 $(OUT)/BootTest.elf: $(OUT)/entry.o $(OUT)/BootTest.o
 $(OUT)/%.elf: $(ARCH)/kernel.ld
 	$(LD_LLD) -T $(ARCH)/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
@@ -58,7 +65,11 @@ $(OUT)/%.img: $(OUT)/%.bin $(ARCH)/loader.S $(ARCH)/Makefile
 	dd if=$< bs=32768 conv=sync >> $@
 
 boot-test: $(OUT)/BootTest.img $(MACHINE)
-	$(QEMU_X86) $(QFLAGS) -drive file=$<,format=raw,if=ide,readonly=off,snapshot=on
-
 run: $(OUT)/SwiftBSD.img $(MACHINE)
-	$(QEMU_X86) $(QFLAGS) -drive file=$<,format=raw,if=ide,readonly=off,snapshot=on
+shell: $(OUT)/Shell.img $(MACHINE)
+trace: $(OUT)/Trace.img $(MACHINE)
+boot-test run shell trace:
+	$(BOOT)
+
+smoke: $(OUT)/Shell.img $(MACHINE)
+	python3 Tests/boot.py $(BOOT)
