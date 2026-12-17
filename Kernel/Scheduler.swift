@@ -752,6 +752,9 @@ struct Scheduler {
 
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
         if task.process.jid != 0 { jails.leave(task.process.jid) }
+        #if NETWORK
+        if task.retry && task.frame.x8 == 154 { Network.stopLockService(task.tid) }
+        #endif
         task.userTrace.close()
         accounting.record(task.process, usage: task.processUsage, start: task.started,
                           forked: task.process.pid != root + 1 && !task.execed, status: status)
@@ -929,14 +932,20 @@ struct Scheduler {
             #endif
             case 155:
                 result = nfs.call(r, fs: task.process.fs, uid: task.process.uid)
-            case 154: // nlm_syscall requires local rpcbind and rpc.statd
+            case 154: // nlm_syscall
                 if task.process.uid != 0 { result = .error(1) }
                 else {
                     #if NETWORK
-                    let count = Int32(truncatingIfNeeded: r.x2)
-                    result = .error((1...256).contains(count) && Network.hasRPCBind ? 45 : 22)
+                    let tid = task.tid
+                    guard let rc = Network.lockService(r, tid: tid, now: clock_ticks(), timeout: &task.timeout) else {
+                        task.retry = true
+                        task.state = .io
+                        return
+                    }
+                    task.timeout = nil
+                    result = rc
                     #else
-                    result = .error(22)
+                    result = .error(22) // no local rpcbind or status monitor
                     #endif
                 }
             case 576: // rpctls_syscall requires an outstanding kernel TLS upcall.
@@ -1770,6 +1779,9 @@ extension Scheduler {
             if let t = threads[i], t.retry && (t.frame.x8 == 459 || t.frame.x8 == 460) {
                 Filesystem.cancelMQ(t.tid)
             }
+            #if NETWORK
+            if let t = threads[i], t.retry && t.frame.x8 == 154 { Network.stopLockService(t.tid) }
+            #endif
             if let tid = threads[i]?.tid { Filesystem.systemV { $0.cancel(tid) } }
             if let job = threads[i]?.sending { Filesystem.releaseSendFile(job) }
             if let slot = threads[i]?.timerRead { Filesystem.releaseTimer(slot) }
@@ -2064,6 +2076,19 @@ extension Scheduler {
     private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4) {
         switch thread.state {
         case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore, .signalWait, .message, .sysv, .mq:
+            #if NETWORK
+            if thread.retry && thread.frame.x8 == 154 {
+                // FreeBSD svc_run exits on a signal. Startup interrupted
+                // before registration is not a successful service run.
+                let active = Network.stopLockService(thread.tid)
+                let rc: ResultCode = active && errno == 4 ? .value(0) : .error(errno)
+                rc.apply(to: &thread.frame)
+                thread.retry = false
+                thread.state = .ready
+                thread.timeout = nil
+                return
+            }
+            #endif
             if thread.retry && (thread.frame.x8 == 459 || thread.frame.x8 == 460) {
                 Filesystem.cancelMQ(thread.tid)
             }

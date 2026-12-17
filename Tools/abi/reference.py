@@ -99,7 +99,7 @@ def select_probes(cpu, volumes, only):
     # testing a subset. Renamed volumes must still contain one complete suite.
     producer = runpy.run_path(str(ROOT / "Tests/threads.py"))
     suites = {key.lower() + ".img": {name for name, _ in producer[key]}
-              for key in ("ABI", "THREADS", "IPC", "RCTL", "SCTP", "BIBA")}
+              for key in ("ABI", "THREADS", "IPC", "RCTL", "SCTP", "BIBA", "NLM")}
     probes = {}
     for volume in volumes:
         extra = programs(volume, cpu)
@@ -125,6 +125,16 @@ def select_probes(cpu, volumes, only):
 def payload(path, probes):
     # Read-only, unpartitioned tar disk. No network or shared host directories.
     script = ["#!/bin/sh", "ulimit -c 0", "cd /tmp || exit 2", "export STOCK_FREEBSD_TEST=1"]
+    if "nlm" in probes:
+        if len(probes) != 1:
+            raise ValueError("run the NLM service separately from the no-daemon probes")
+        # No NIC. The release daemons need writable /var state in this
+        # single-user snapshot. All mounts are memory-backed.
+        script.extend(["ifconfig lo0 127.0.0.1 up || exit 2",
+                       "mount -t tmpfs tmpfs /var || exit 2",
+                       "mkdir -p /var/run /var/db /var/db/statd /var/log || exit 2",
+                       "/usr/sbin/rpcbind || exit 2", "sleep 1",
+                       "/usr/sbin/rpc.statd || exit 2", "sleep 1"])
     if "swap" in probes:
         # Never use the installer, the test volume, or an existing disk.
         # md0 holds /tmp. Only create the new provider inside the guest.

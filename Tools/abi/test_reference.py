@@ -1,6 +1,8 @@
 """Offline checks for reference image selection. No guest or downloads."""
 from pathlib import Path
 import runpy
+import tarfile
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +24,24 @@ class ReferenceTests(unittest.TestCase):
             for command in offline, online, large:
                 self.assertIn("file=disk,if=virtio,format=raw,snapshot=on", command)
                 self.assertIn("file=payload,if=virtio,format=raw,readonly=on", command)
+
+    def test_rpc_service_isolation(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "probes.tar"
+
+            def script(*names):
+                reference.payload(path, dict.fromkeys(names, b"elf"))
+                with tarfile.open(path) as archive:
+                    return archive.extractfile("run.sh").read()
+
+            ordinary = script("ifoff", "rpc")
+            self.assertLess(ordinary.index(b"BEGIN rpc "), ordinary.index(b"BEGIN ifoff "))
+            self.assertNotIn(b"/usr/sbin/rpcbind", ordinary)
+            service = script("nlm")
+            self.assertLess(service.index(b"/usr/sbin/rpcbind"), service.index(b"/usr/sbin/rpc.statd"))
+            self.assertLess(service.index(b"/usr/sbin/rpc.statd"), service.index(b"BEGIN nlm "))
+            with self.assertRaisesRegex(ValueError, "separately"):
+                script("nlm", "rpc")
 
     def test_library_traces_are_per_program(self):
         suite = runpy.run_path(str(reference.ROOT / "Tests/threads.py"))

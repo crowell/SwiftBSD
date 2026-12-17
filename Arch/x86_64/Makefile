@@ -239,6 +239,13 @@ $(OUT)/FeedForward.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-gue
 smoke-ffclock: $(OUT)/FeedForward.img $(OUT)/abi.img $(MACHINE)
 	python3 Tests/threads.py run-ffclock $(X86_DEVICES) $(X86_VOLUME) -nic none
 
+.PHONY: smoke-nlm
+$(OUT)/nlm.img: Tests/threads.py Tests/nlm.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build-nlm $(CLANG) $(OUT)/base.txz $@
+smoke-nlm: override NET = -netdev user,id=net0,restrict=on
+smoke-nlm: $(OUT)/Net.img $(OUT)/nlm.img $(MACHINE)
+	python3 Tests/threads.py run-nlm $(X86_DEVICES) $(X86_VOLUME) $(X86_NET)
+
 .PHONY: smoke-sctp
 $(OUT)/sctp.img: Tests/threads.py Tests/sctp.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
 	python3 Tests/threads.py build-sctp $(CLANG) $(OUT)/base.txz $@

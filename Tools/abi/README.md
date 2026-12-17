@@ -206,6 +206,15 @@ make check-reference REFERENCE_FLAGS=--fetch
 make check-reference
 ```
 
+Use `make check-nlm` to compare a live network lock manager separately.
+Both architectures start the kernel service on a single IPv4 UDP loopback
+address and exchange NLMv4 NULL, TEST, LOCK, CANCEL and UNLOCK calls. The
+probe checks grace and reclaim handling, stale file handles, signal-driven
+shutdown and rebinding. GENERIC runs the stock rpcbind and rpc.statd on
+loopback. The SwiftBSD probe answers and checks the RPCBIND and status
+monitor messages itself. SwiftBSD has no NFS exports, remote lock grants,
+TCP or IPv6 NLM service, or general rpc.lockd support.
+
 The reference boots require standalone QEMU with its bundled EDK II
 firmware. Set `QEMU_FIRMWARE` to the directory containing the edk2 images
 if QEMU is installed elsewhere. ARM64 uses HVF on Apple silicon. Use

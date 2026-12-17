@@ -533,6 +533,18 @@ check-ffclock: smoke-ffclock smoke-ffclock-x86_64
 	python3 -B Tools/abi/reference.py arm64 $(REFERENCE_FLAGS) --only ffclock
 	python3 -B Tools/abi/reference.py amd64 $(REFERENCE_FLAGS) --only ffclock
 
+.PHONY: check-nlm smoke-nlm smoke-nlm-x86_64
+.build/nlm.img: Tests/threads.py Tests/nlm.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+	python3 Tests/threads.py build-nlm $(CLANG) .build/base.txz $@
+smoke-nlm: override NET = -netdev user,id=net0,restrict=on
+smoke-nlm: .build/net.elf .build/nlm.img $(QEMU_DEP)
+	python3 Tests/threads.py run-nlm $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET)
+smoke-nlm-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-nlm
+check-nlm: smoke-nlm smoke-nlm-x86_64
+	python3 -B Tools/abi/reference.py arm64 --image .build/nlm.img $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 --image .build/x86_64/nlm.img $(REFERENCE_FLAGS)
+
 .PHONY: check-sctp smoke-sctp smoke-sctp-x86_64
 .build/sctp.img: Tests/threads.py Tests/sctp.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
 	python3 Tests/threads.py build-sctp $(CLANG) .build/base.txz $@
