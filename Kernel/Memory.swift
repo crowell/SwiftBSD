@@ -62,13 +62,14 @@ enum Platform {
     // Only full-base QEMU images arrange this 1 GiB, read-only region.
     // Read a fixed-size prefix first. The image decoder validates its own
     // magic, architecture, directory tables and each requested file range.
+    #if arch(x86_64)
+    fileprivate static let imageStart: UInt64 = 0x4000_0000
+    #else
+    fileprivate static let imageStart: UInt64 = 0x8000_0000
+    #endif
     static func withBase<T>(_ body: (Span<UInt8>) -> T) -> T {
         #if FULL_BASE
-        #if arch(x86_64)
-        let address: UInt64 = 0x4000_0000
-        #else
-        let address: UInt64 = 0x8000_0000
-        #endif
+        let address = imageStart
         let size = Int(RAM.get(address + 8) & 0xffff_ffff)
         guard size >= 24 && size <= 1 << 30 else { return body(Span()) }
         return RAM.read(address, size, body)
@@ -295,18 +296,18 @@ enum UserSpace {
         return true
     }
     #endif
+
+    // Only private RAM is charged to the allocator. Immutable release text
+    // and explicitly shared device pages have their own permanent backing.
+    private static func charged(_ backing: UInt64) -> Bool {
+        let pa = backing & addressMask
+        return pa >= pool && pa < alias
+    }
+
     private static func release(_ slot: UInt64) {
-        #if GRAPHICS && FRAMEBUFFER
-        if RAM.get(slot + tableBytes) & video != 0 {
-            RAM.set(slot, 0)
-            RAM.set(slot + tableBytes, 0)
-            return
-        }
-        #endif
-        let pa = RAM.get(slot + tableBytes) & addressMask
-        if pa != 0 {
-            precondition(pa >= pool && pa < alias)
-            unsafe frames.release(Int((pa - pool) / page))
+        let backing = RAM.get(slot + tableBytes)
+        if charged(backing) {
+            unsafe frames.release(frameIndex(backing & addressMask))
         }
         RAM.set(slot, 0)
         RAM.set(slot + tableBytes, 0)
@@ -314,13 +315,8 @@ enum UserSpace {
 
     private static func resident() -> Int {
         var count = 0
-        let table = leaves + tableBytes // guards have no backing frame
-        #if GRAPHICS && FRAMEBUFFER
-        // Only present supervisor aliases reserve physical frames.
-        for i in 0..<(end / page) where RAM.get(table + i * 8) & 1 != 0 { count += 1 }
-        #else
-        for i in 0..<(end / page) where RAM.get(table + i * 8) != 0 { count += 1 }
-        #endif
+        let table = leaves + tableBytes
+        for i in 0..<(end / page) where charged(RAM.get(table + i * 8)) { count += 1 }
         return count
     }
 
@@ -366,13 +362,11 @@ enum UserSpace {
                 continue
             }
             let old = RAM.get(from + tableBytes)
-            #if GRAPHICS && FRAMEBUFFER
-            if old & video != 0 {
+            if !charged(old) {
                 RAM.set(to + tableBytes, old)
                 RAM.set(to, bits)
                 continue
             }
-            #endif
             if old & UserPage.zeroOnFork != 0 {
                 let pa = acquire()
                 RAM.zero(pa, page)
@@ -420,6 +414,59 @@ enum UserSpace {
         return true
     }
 
+    // Only whole RX pages inside the validated file span qualify.
+    // Partial pages and BSS stay private and zero padded.
+    private struct TextPages {
+        let first: UInt64
+        let limit: UInt64
+        let physical: UInt64
+        var count: Int { Int((limit - first) / page) }
+
+        init?(_ va: UInt64, _ prot: UInt64, _ bytes: Span<UInt8>) {
+            #if FULL_BASE
+            guard prot == 5, bytes.count >= page else { return nil }
+            first = (va + mask) & ~mask
+            limit = (va + UInt64(bytes.count)) & ~mask
+            guard first < limit else { return nil }
+            // The release volume is identity-mapped read-only for the
+            // lifetime of the VM. Never retain a pointer into other RAM.
+            let pa = bytes.withUnsafeBufferPointer { UInt64(UInt(bitPattern: $0.baseAddress!)) }
+            guard pa >= Platform.imageStart, pa < Platform.imageStart + (1 << 30),
+                  pa & mask == va & mask,
+                  UInt64(bytes.count) <= Platform.imageStart + (1 << 30) - pa else { return nil }
+            physical = pa + (first - va)
+            #else
+            return nil
+            #endif
+        }
+    }
+
+    private static func mapBytes(_ va: UInt64, _ limit: UInt64, _ prot: UInt64,
+                                 _ data: Span<UInt8>, text: TextPages?) {
+        if let text {
+            map(va & ~mask, text.first, prot)
+            map(text.limit, limit, prot)
+            var address = text.first
+            while address < text.limit {
+                let leaf = slot(address)
+                let pa = text.physical + (address - text.first)
+                bind(leaf, pa, 5)
+                RAM.set(leaf + tableBytes, readProtected(RAM.get(leaf + tableBytes)))
+                address += page
+            }
+            flush_tlb()
+            RAM.copy(data.extracting(0..<Int(text.first - va)), to: alias + va)
+            RAM.copy(data.extracting(Int(text.limit - va)..<data.count), to: alias + text.limit)
+        } else {
+            map(va & ~mask, limit, prot)
+            flush_tlb()
+            RAM.copy(data, to: alias + va)
+        }
+        #if arch(arm64)
+        if prot == 5 { clean_code(alias + (va & ~mask), limit - (va & ~mask)) }
+        #endif
+    }
+
     // Count and validate every page before discarding the old process image.
     // The linker occupies a separate range above all main executable segments.
     private static func required(_ image: ELFImage, _ bytes: Span<UInt8>, linker: Bool) -> Int? {
@@ -434,6 +481,11 @@ enum UserSpace {
                   segment.flags == 4 || segment.flags == 5 || segment.flags == 6 else { return nil }
             previous = (limit + mask) & ~mask
             count += Int((previous - (va & ~mask)) / page)
+            if segment.flags == 5 {
+                let start = Int(segment.offset)
+                let data = bytes.extracting(start..<(start + Int(segment.fileSize)))
+                count -= TextPages(va, 5, data)?.count ?? 0
+            }
         }
         return count
     }
@@ -469,13 +521,9 @@ enum UserSpace {
             let va = segment.address + image.base
             let limit = (va + segment.memorySize + mask) & ~mask
             let prot = 1 | (UInt64(segment.flags) & 2) | (UInt64(segment.flags) & 1) << 2
-            map(va & ~mask, limit, prot)
-            flush_tlb()
             let start = Int(segment.offset)
-            RAM.copy(bytes.extracting(start..<(start + Int(segment.fileSize))), to: alias + va)
-            #if arch(arm64)
-            if prot == 5 { clean_code(alias + (va & ~mask), limit - (va & ~mask)) }
-            #endif
+            let data = bytes.extracting(start..<(start + Int(segment.fileSize)))
+            mapBytes(va, limit, prot, data, text: TextPages(va, prot, data))
         }
     }
 
@@ -538,18 +586,18 @@ enum UserSpace {
     static func installMapping(_ address: UInt64, _ count: UInt64, _ prot: UInt64,
                                _ data: Span<UInt8>?, replacing: Bool) -> Bool {
         guard UserPage.allows(prot, alias: 0) || (prot == 5 && data != nil),
-              let limit = mappingLimit(address, count, replacing: replacing),
-              (limit - address) / page <= free else { return false }
-        map(address, limit, prot)
-        flush_tlb()
+              let limit = mappingLimit(address, count, replacing: replacing) else { return false }
+        let pages = Int((limit - address) / page)
         if let data {
-            RAM.copy(data.extracting(0..<min(Int(limit - address), data.count)), to: alias + address)
-        }
-        if prot == 5 {
-            #if arch(arm64)
-            clean_code(alias + address, limit - address)
-            #endif
-            sync_code()
+            let bytes = data.extracting(0..<min(Int(limit - address), data.count))
+            let text = TextPages(address, prot, bytes)
+            guard pages - (text?.count ?? 0) <= free else { return false }
+            mapBytes(address, limit, prot, bytes, text: text)
+            if prot == 5 { sync_code() }
+        } else {
+            guard pages <= free else { return false }
+            map(address, limit, prot)
+            flush_tlb()
         }
         return true
     }
