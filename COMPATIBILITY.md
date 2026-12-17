@@ -31,11 +31,15 @@ No row implies full conformance.
   merge new files into the existing `/usr/local` tree. The installation
   database, cache and added files survive shutdown. The image's preinstalled
   files cannot be upgraded in place.
-* Desktop `--online` accepts exact names with `pkg install`. The host
-  authenticates the signed quarterly catalogue and serves selected rows and
-  verified archives to pkg-static through a temporary local HTTP service.
-  The guest cannot yet consume the full online catalogue directly. Host
-  verification and the guest's trust in that local connection are required.
+* Interactive package desktops run FreeBSD pkg-static directly against
+  signed quarterly mirrors over HTTPS. QEMU provides IPv4 networking.
+  The guest can update and search the full ports catalogue. The separate
+  kernel-module repository and optional reverse file index are disabled.
+  Installation remains limited by storage, address space and the services
+  and kernel features each package requires. The packaged desktop has
+  8,192 persistent entries and 736 MiB shared by the database, cache and
+  installed software. Go applications such as lazygit can install but fail
+  during startup when their virtual reservations exceed the 1 GiB window.
 
 ## Reproduce failures and measure changes
 
@@ -45,11 +49,15 @@ logs and shared build artifacts separate.
 ```sh
 make check-all
 make audit-base
-make check-vm-full check-vm-xfce
+make check-vm-full check-vm-xfce check-vm-packages
 make check-reference REFERENCE_FLAGS=--fetch
 make observe-abi
 make check-packages check-packages-reference
 make check-rctl
+make check-sctp
+make check-ffclock
+python3 -B Tools/abi/pkg_reference.py arm64 --online-editors
+python3 -B Tools/abi/pkg_reference.py amd64 --online-editors
 python3 Tools/run.py --packages --online --apps --fetch --smoke
 python3 Tools/run.py --packages --online --apps --fetch --smoke --arch x86_64
 make check-stack
@@ -102,26 +110,29 @@ The reference probes assert specific results, errors and side effects. A
 single probe can use many calls, and a successful return can still hide an
 untested error path.
 
-The `aaaf51d` survey used the 414 native slots in FreeBSD 15.2.
-The ABI volume contained 71 tests. The pthread and IPC volumes added
-four more for the stock comparisons. All 75 passed on SwiftBSD and
+The December 17 survey used the 414 native slots in FreeBSD 15.2.
+The ABI volume contained 76 tests. The pthread and IPC volumes added
+four more for the stock comparisons. All 80 passed on SwiftBSD and
 FreeBSD GENERIC on each architecture. Only the ABI volume contributes
 to the two runtime columns. These counts include calls that completed
 with an error in one invocation and returned a value in another.
 
 | CPU | Partial routes across profiles | Explicitly rejected | No route | Entered in ABI guest | Returned a value at least once |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| amd64 | 387 | 11 | 16 | 362 | 320 |
-| arm64 | 384 | 11 | 19 | 363 | 318 |
+| amd64 | 395 | 10 | 9 | 362 | 321 |
+| arm64 | 392 | 10 | 12 | 363 | 319 |
 
 Both diagnostic guests saw unsupported operations on `read`, `mount`,
 `socket`, `flock`, `sched_setscheduler`, `rtprio_thread`, `mmap`
 and `procctl`. A single unsupported option can set that flag even when
 other uses of the call work.
 
-On both stock kernels, seven missing routes also returned `ENOSYS` for
-the tested inputs. These include `shmsys`, the three `ffclock_*` calls,
-`__setugid`, `nnpfs_syscall` and `afs3_syscall`. FreeBSD arm64 also
+Both stock kernels returned `ENOSYS` for the tested inputs to
+`shmsys`, `__setugid`, `nnpfs_syscall` and `afs3_syscall`. The three
+feed-forward clock calls also return `ENOSYS` on GENERIC. SwiftBSD's
+opt-in FFCLOCK profile tests calibration, counter reads, privileged
+estimate changes and child visibility. A reference kernel compiled with
+FFCLOCK is still needed for the enabled comparison. FreeBSD arm64 also
 returned `ENOSYS` for `break`, `semsys` and `msgsys`. The inventory
 keeps these missing paths visible. The five `rctl_*` calls returned
 `ENOSYS` in the default profile. The separate `make check-rctl` workload
@@ -138,17 +149,22 @@ programs. SwiftBSD also verifies persistence across separate QEMU processes.
 The GENERIC comparison runs inside a disposable guest chroot and also
 creates a repository with `pkg repo`.
 
-The separate online Xfce smoke test runs `pkg install -y zip` in a real
-Xfce Terminal child, creates an archive and checks its contents. The guest
-also installs tree, jq with oniguruma, and fd-find from quarterly. A Rust
-executable larger than 2 MiB searches the merged tree before and after a
-cold boot. The test verifies a 16,711,682-byte file on both boots, checks
-the package database and removes the installed software. The host checks
-which verified archives it served and validates the resulting disk snapshots.
+The online Xfce smoke test opens Dillo and Xfce Terminal, refreshes the
+guest catalogue, searches for fd-find and checks that the database
+exceeds 16 MiB. It installs tree, jq and oniguruma, creates and reads
+an archive with zip, and runs fd-find before and after a cold boot. A
+terminal child installs Vim and Neovim and uses each to save a buffer
+on `/data`. Both boots check a 33,554,434-byte file and after reboot the
+test checks editor output, installed package checksums and removal of
+selected packages. The host independently validates the snapshots.
+Stock GENERIC uses a disposable UFS chroot and a PTY for the editor
+comparison. That test does not run Xfce.
 
 | Area | Exercised behavior and limits |
 | --- | --- |
 | Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Volatile mounts support extended attributes, POSIX.1e ACLs, hard links, FIFOs and handle-based links. Handles require root. Hard links require owner or root. Descriptor execution is limited to ELF files. Chroot confines pathname and interpreter lookup. |
+| Event queues | `EVFILT_PROC` supports `NOTE_EXIT` with wait status, including children already in the zombie state. Fork tracking, exec and reap notifications remain unsupported. |
+| SCTP | Four system calls support IPv4 loopback one-to-many sockets, association discovery, record delivery and peeloff in network profiles. Limits include 12 associations, 10 streams and 16 shared 4 KiB records. No external SCTP packets, multihoming or partial reliability. The stock comparison loads `sctp.ko`. |
 | Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover legacy thread creation, atomic credential changes and timer profiling. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
 | IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. System V supports eight segments of up to 8 MiB each and eight attachments per process. POSIX shared memory supports 16 objects of up to 8 MiB each. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
 | Machine-specific operations | amd64 reads and sets the FS base. ARM64 `sysarch(ARM64_GUARD_PAGE)` enforces branch targets on BTI-capable CPUs across fork and protection changes. SwiftBSD leaves the BTI auxiliary-vector bit clear. SVE state is unsupported and `ARM64_GET_SVE_VL` returns `EINVAL`. |
@@ -167,20 +183,21 @@ which verified archives it served and validates the resulting disk snapshots.
 
 ## Remaining interfaces
 
-The [generated inventory](Tools/abi/coverage.md) lists 16 missing native
+The [generated inventory](Tools/abi/coverage.md) lists nine missing native
 routes common to both CPUs. ARM64 has three additional missing routes.
-Eleven more calls have validation and error paths only. Eight are MAC
-label and policy calls. The other three match the tested tmpfs errors
-for `quotactl`, `undelete` and `extattrctl`. There is no quota backend,
-whiteout support or configurable external attribute store.
+Ten more calls have validation and error paths only. Eight are MAC
+label and policy calls. The remaining two match the tested tmpfs errors
+for `quotactl` and `extattrctl`. There is no quota backend or configurable
+external attribute store. Whiteouts and `undelete` work on volatile tmpfs.
+There are no union mounts or persistent whiteouts. Dynamic tmpfs mounts
+support attributes. SwiftBSD refuses SYSTEM writes on a read-only mount
+even for root, where GENERIC permits them in the tested case.
 
 | Subsystem | Common missing slots |
 | --- | ---: |
 | Swap activation and removal | 2 |
 | NFS, network locks and RPC TLS | 3 |
 | AFS and NNPFS service hooks | 2 |
-| SCTP | 4 |
-| Feed-forward clock operations | 3 |
 | Legacy shared memory multiplexer and `__setugid` | 2 |
 
 ## Remaining work, in priority order

@@ -94,13 +94,15 @@ replacing any direct mappings with writable copies. An inherited-zero child
 receives zero backing even when its parent maps read-only release data.
 Partial pages and memory beyond the end of a segment use zero-padded
 private frames. This prevents a mapping from exposing neighboring data.
-A guard reserves virtual space without taking a frame.
-An ordinary `PROT_NONE` mapping retains its contents. Only a guard accepts a
-fixed replacement. Unmapping releases both the frame and the reservation.
-Executable file mappings come from the read-only volume. The supervisor
-table remembers which pages can execute even after protections are reduced.
-Anonymous data cannot be promoted to code and code cannot be made writable
-by the user. ARM64 cleans copied instructions to the point of unification
+A guard or a new anonymous `PROT_NONE` reservation uses no frame.
+Either can accept a fixed overlay. Reducing permissions on existing
+memory to `PROT_NONE` preserves its contents and commitment. Unmapping
+releases the frame and the reservation. The supervisor table remembers
+the maximum permissions of image mappings after a protection change.
+Image code stays read-only. Private anonymous scratch pages can switch
+between writable and executable, with a range check before any changes
+and an instruction-cache sync when publishing new code. ARM64 cleans
+copied instructions to the point of unification
 before instruction-cache invalidation.
 
 ## Scheduling and kernel ownership
@@ -230,11 +232,8 @@ has a supervisor alias at 4 GiB. On amd64 the low 640 MiB of physical
 frames are also accessible at physical address plus 5 GiB. The read-only
 image starts at `0x48000000` on amd64 and `0x80000000` on ARM64.
 Each process tracks the highest installed leaf to bound fork and exit
-scans. Anonymous PROT_NONE reservations defer physical commitment.
-Private scratch pages can alternate between RW and RX for runtimes
-such as LuaJIT. Writable and executable permissions remain mutually
-exclusive. ARM64 exposes CTR_EL0 and cache maintenance by virtual
-address, and synchronizes code when granting execute permission.
+scans. ARM64 exposes CTR_EL0 and cache maintenance by virtual address
+for userland runtimes such as LuaJIT.
 
 A thread gets its own trap frame, TLS pointer, signal mask and wait state.
 The scheduler rotates runnable threads inside each process while sharing
@@ -258,7 +257,9 @@ release, devices and persistent storage are unsupported.
 Pseudoterminal pairs have shared termios state, bounded input and output
 queues and a generation number. Interrupt, stop, resize and hangup signals
 are routed to the matching controlling terminal and foreground process group.
-Kqueue supports descriptor, user and relative timer events. Eventfd provides
+Kqueue supports descriptor, user, relative timer and process exit events.
+Exit notes capture a wait status before PID reuse and can also attach to
+a zombie. Reading a note leaves the child's wait status intact. Eventfd provides
 shared counter and semaphore modes. Interval timers currently support
 ITIMER_REAL. Alternate signal stacks and CPU contexts are per thread.
 Both libthr and the signal machinery run on one CPU.
