@@ -229,6 +229,7 @@ struct TemporaryFile {
     var socket = false
     #endif
     var isDirectory = false
+    var isSymlink = false
     var name = Name()
     var opens = 0
     var attributes = FilePermissions()
@@ -534,14 +535,16 @@ struct Filesystem {
             return BaseImage.stat(i)
         }
 
-        var symlink: Int? {
-            guard case .base(let index) = self, mode & 0o170000 == 0o120000 else { return nil }
-            return index
+        var isSymlink: Bool {
+            switch self {
+            case .base, .temporary: mode & 0o170000 == 0o120000
+            default: false
+            }
         }
 
         func readlink(_ address: UInt64, _ count: UInt64) -> ResultCode {
-            guard let index = symlink, count <= Int.max else { return .error(22) }
-            return BaseImage.contents(index) { target -> ResultCode in
+            guard isSymlink, count <= Int.max else { return .error(22) }
+            return contents { target -> ResultCode in
                 let n = min(Int(count), target.count)
                 if n == 0 { return .value(0) }
                 return UserSpace.write(address, UInt64(n)) { output in
@@ -676,7 +679,13 @@ struct Filesystem {
             case .dir(.run), .dir(.log), .dir(.msgs), .dir(.data): 0o040755
             case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
             case .dir: 0o040555
-            case .temporary(let i): Table.withVolume { volume in
+            case .temporary(let index): Table.withVolume { volume in
+                #if XFCE
+                let i = volume[index].linked ?? index
+                #else
+                let i = index
+                #endif
+                if volume[i].isSymlink { return 0o120000 | volume[i].attributes.mode }
                 #if NETWORK && LOCAL_SOCKETS
                 let type: UInt64 = volume[i].socket ? 0o140000 : 0o100000
                 #else
@@ -1031,6 +1040,7 @@ struct Filesystem {
                     guard let info = BaseImage.stat(child), info.mode & 0o170000 == 0o040000 else { return true }
                     for i in 0..<table.volume.count where !onDisk(i) &&
                         table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
+                        table.volume[i] = TemporaryFile()
                         table.volume[i].name = TemporaryFile.Name(name)
                         table.volume[i].parent = parent
                         table.volume[i].isDirectory = true
@@ -1325,7 +1335,7 @@ struct Filesystem {
     private func lookup(_ address: UInt64, at fd: Int = -100, allowEmpty: Bool = false,
                         uid: UInt64, mkdir: Bool = false, changingName: Bool = false,
                         follow: Bool = true) -> Lookup {
-        UserSpace.string(address) {
+        UserSpace.string(address, limit: 1024, tooLong: Lookup.error(63)) {
             resolve($0, at: fd, allowEmpty: allowEmpty, uid: uid, mkdir: mkdir,
                     changingName: changingName, follow: follow)
         } ?? .error(14)
@@ -1373,7 +1383,7 @@ struct Filesystem {
                     return .error(2)
                 }
                 #if XFCE
-                if !changingName, case .temporary(let slot) = child,
+                if !changingName || i < path.count, case .temporary(let slot) = child,
                    let inode = Table.withVolume({ $0[slot].linked }) {
                     match = .temporary(inode)
                 } else { match = child }
@@ -1381,13 +1391,16 @@ struct Filesystem {
                 match = child
                 #endif
             }
-            if let link = match.symlink, i < path.count || (follow && !changingName && !mkdir) {
+            if match.isSymlink, i < path.count || (follow && !changingName && !mkdir) {
                 guard links < 32 else { return .error(62) } // ELOOP
                 links += 1
                 let end = i
-                guard let fits = BaseImage.contents(link, { path.replacePrefix(end, with: $0) })
+                guard let error = match.contents({ target -> UInt64 in
+                    if target.isEmpty { return 2 } // namei_follow_link
+                    return path.replacePrefix(end, with: target) ? 0 : 63
+                })
                 else { return .error(5) }
-                guard fits else { return .error(63) }
+                if error != 0 { return .error(error) }
                 // Relative targets start at the containing directory.
                 if path.bytes[0] == 47 { current = .dir(.root) }
                 i = 0
@@ -1557,11 +1570,9 @@ struct Filesystem {
             for i in 0..<table.volume.count where Table.onDisk(i) == disk &&
                 table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
                 table.changed(i)
+                table.volume[i] = TemporaryFile()
                 table.volume[i].name = name
                 table.volume[i].parent = parent
-                #if NETWORK && LOCAL_SOCKETS
-                table.volume[i].socket = false
-                #endif
                 table.volume[i].isDirectory = directory
                 let bits = mode & ~mask & (directory ? 0o1777 : 0o777)
                 table.volume[i].attributes = FilePermissions(uid: uid, gid: groups.effective, mode: bits)
@@ -1570,6 +1581,34 @@ struct Filesystem {
             }
             return .error(28) // ENOSPC
         }
+    }
+
+    private func symlink(_ address: UInt64, path: UInt64, at fd: Int, uid: UInt64) -> ResultCode {
+        // Copy the target verbatim, including relative or dangling names.
+        // No user pointer survives this call. The regular slot has at least
+        // 64 KiB of backing, so no fallible operation follows creation.
+        UserSpace.string(address, limit: 1024, tooLong: ResultCode.error(63)) { target in
+            switch lookup(path, at: fd, uid: uid, follow: false) {
+            case .found: return .error(17)
+            case .error(let error): return .error(error)
+            case .missing(let dir, let name):
+                if let parent = dir.temporaryParent, Table.onDisk(parent) {
+                    return .error(45) // Data v1 stores only regular files and directories.
+                }
+                switch create(in: dir, name: name, mode: 0o777, uid: uid, directory: false) {
+                case .error(let error): return .error(error)
+                case .found(.temporary(let i)):
+                    Table.access { table in
+                        let start = Table.start(i)
+                        for j in 0..<target.count { table.bytes[start + j] = target[j] }
+                        table.volume[i].size = target.count
+                        table.volume[i].isSymlink = true
+                    }
+                    return .value(0)
+                default: return .error(5)
+                }
+            }
+        } ?? .error(14)
     }
 
     // Removing an entry requires write and search on its parent. On a
@@ -1767,7 +1806,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             if node.mode & 0o170000 == 0o140000 { return .error(45) }
             #endif
-            if node.symlink != nil { return .error(31) } // O_NOFOLLOW
+            if node.isSymlink { return .error(31) } // O_NOFOLLOW
             if flags & 0x20000 != 0 && node.directory == nil { return .error(20) }
             let requested: UInt64 = (flags & 3 == 1 ? 0 : 4) | (flags & 0x403 != 0 ? 2 : 0)
             if node.directory != nil && requested & 2 != 0 { return .error(21) }
@@ -2254,6 +2293,8 @@ struct Filesystem {
             case 59, 64: return .value(0) // no POSIX or NFSv4 ACLs
             default: return .error(22)
             }
+        case 57: return symlink(r.x0, path: r.x1, at: -100, uid: uid)
+        case 502: return symlink(r.x0, path: r.x2, at: Int(Int32(truncatingIfNeeded: r.x1)), uid: uid)
         case 136, 496: // mkdir, mkdirat
             let at = r.x8 == 496
             switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, mkdir: true) {

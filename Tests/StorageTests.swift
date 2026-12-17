@@ -123,6 +123,9 @@ struct StorageTests {
             fs.call(UserFrame(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: n))
         }
         let path = text(1, "/data/file"), other = text(32, "/data/other")
+        // No symlink record exists in Data v1. Never serialize a link as
+        // a regular file or create an entry which disappears on reboot.
+        precondition(call(57, path, other) == .error(45) && fs.dataUsage.used == 0)
         #if XFCE
         if name == "success" {
             // Fill both sides of the /data slot range. Every volatile

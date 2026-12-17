@@ -34,9 +34,11 @@ enum UserSpace {
         return body(memory.span.extracting(Int(address)..<Int(address + length)))
     }
     static var memory = [UInt8](repeating: 0xee, count: 8192)
-    static func string<T>(_ address: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
+    static func string<T>(_ address: UInt64, limit: UInt64 = 4096, tooLong: T? = nil,
+                          _ body: (Span<UInt8>) -> T) -> T? {
         guard address > 0, address < memory.count,
               let nul = memory[Int(address)...].firstIndex(of: 0) else { return nil }
+        guard nul - Int(address) < limit else { return tooLong }
         return body(memory.span.extracting(Int(address)..<nul))
     }
     static func write(_ address: UInt64, _ length: UInt64, _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
@@ -93,6 +95,27 @@ struct FSTests {
         let word = UserSpace.word
         let text = UserSpace.text
         let atcwd: UInt64 = 0xffff_ff9c
+        // Unlink checks the link owner, while open checks the target owner.
+        // Reusing the link's slot must not expose it as another symlink.
+        do {
+            let name: UInt64 = 2048
+            let bytes = Array("/tmp/alias".utf8) + [0]
+            UserSpace.memory.replaceSubrange(2048..<(2048 + bytes.count), with: bytes)
+            func unprivileged(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0) -> ResultCode? {
+                fs.call(.init(x0: a, x1: b, x2: 0, x3: 0, x4: 0, x5: 0, x8: n), uid: 1000)
+            }
+            precondition(call(5, path("/tmp/private"), 0xa02, 0o600) == .value(3))
+            precondition(call(6, 3) == .value(0))
+            precondition(call(57, .max, name) == .error(14))
+            precondition(call(57, path("private"), name) == .value(0))
+            precondition(unprivileged(10, name) == .error(1) && unprivileged(5, name) == .error(13))
+            precondition(call(10, name) == .value(0))
+            precondition(unprivileged(57, path("private"), name) == .value(0))
+            precondition(unprivileged(5, name) == .error(13) && unprivileged(10, name) == .value(0))
+            precondition(call(5, name, 0xa02, 0o600) == .value(3) && call(6, 3) == .value(0))
+            precondition(call(58, name, 3000, 1) == .error(22))
+            precondition(call(10, name) == .value(0) && call(10, path("/tmp/private")) == .value(0))
+        }
         precondition(call(42, 0) == nil && call(3, 0) == .value(0) && call(4, 1) == nil)
         precondition(!Filesystem.executable(path("/rescue")) && !Filesystem.executable(path("/etc/motd")))
         expectExecError(fs, path("/rescue"), 13)
