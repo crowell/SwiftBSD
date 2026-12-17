@@ -1346,7 +1346,7 @@ struct Filesystem {
         #endif
         static func capacity(_ index: Int) -> Int {
             #if PACKAGES && XFCE
-            return onDisk(index) ? DataVolume.capacity : volatileCapacity
+            return onDisk(index) ? DataVolume.maxFileSize : volatileCapacity
             #else
             return onDisk(index) ? diskCapacity : volatileCapacity
             #endif
@@ -1645,7 +1645,26 @@ struct Filesystem {
         }
 
         mutating func ensureResident(_ index: Int) -> Bool {
-            volume[index].extent >= 0 || reserve(index, volume[index].size) == nil
+            if volume[index].extent >= 0 { return true }
+            // mmap and the ELF loader still borrow a contiguous span.
+            guard volume[index].size <= DataVolume.capacity else { return false }
+            if disk.staged == index && !flush() { return false }
+            return reserve(index, volume[index].size) == nil
+        }
+
+        func direct(_ index: Int, _ length: Int) -> Bool {
+            Self.onDisk(index) && DataVolume.expanded &&
+                (disk.staged == index || max(length, volume[index].size) > DataVolume.streamThreshold)
+        }
+
+        mutating func stream(_ index: Int, size: Int, at offset: Int, _ data: Span<UInt8>) -> UInt64? {
+            if let current = disk.staged, current != index, !flush() { return 5 }
+            if let error = disk.stream(index, size: size, at: offset, input: data, &volume, bytes) {
+                if error == 5 { failed = true }
+                return error
+            }
+            modified(index)
+            return nil
         }
 
         mutating func invalidate(_ index: Int, _ bytes: Range<Int>) {
@@ -1684,6 +1703,10 @@ struct Filesystem {
                 }
                 #endif
                 #if PACKAGES && XFCE
+                if length > 0 && table.direct(index, Int(length)) {
+                    if let e = table.stream(index, size: Int(length), at: Int(length), Span()) { return .error(e) }
+                    return .value(0)
+                }
                 if let e = table.reserve(index, Int(length)) { return .error(e) }
                 #endif
                 table.setSize(index, Int(length))
@@ -1701,6 +1724,10 @@ struct Filesystem {
                 #endif
                 #if PACKAGES && XFCE
                 let length = max(table.volume[index].size, offset + input.count)
+                if table.direct(index, length) {
+                    if let e = table.stream(index, size: length, at: offset, input) { return .error(e) }
+                    return .value(UInt64(input.count))
+                }
                 if let e = table.reserve(index, length) { return .error(e) }
                 #endif
                 if offset > table.volume[index].size { table.setSize(index, offset) }
@@ -3785,7 +3812,24 @@ struct Filesystem {
                 for i in 0..<n { output[i] = source[file.offset + i] }
             } ? .value(UInt64(n)) : .error(14)
         }
-        let result = file.node.contents(copy) ?? .error(9)
+        let result: ResultCode
+        #if PACKAGES && XFCE
+        if case .temporary(let i) = file.node, let direct = Table.access({ table -> ResultCode? in
+            let size = table.volume[i].size
+            guard table.volume[i].extent < 0 && table.direct(i, size) else { return nil }
+            let n = min(Int(count), max(0, size - file.offset))
+            if n == 0 { return .value(0) }
+            var read = false
+            guard UserSpace.write(address, UInt64(n), { output in
+                read = table.disk.readRun(i, size: size, at: file.offset, into: &output)
+            }) else { return .error(14) }
+            return read ? .value(UInt64(n)) : .error(5)
+        }) {
+            result = direct
+        } else { result = file.node.contents(copy) ?? .error(9) }
+        #else
+        result = file.node.contents(copy) ?? .error(9)
+        #endif
         if count != 0, case .value(let n) = result {
             file.node.accessed()
             if n != 0, let i = file.node.watchIndex { Table.access { $0.report(i, Inotify.access) } }

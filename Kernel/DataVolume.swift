@@ -27,6 +27,9 @@ struct DataVolume {
     static let extentBytes = slotBytes
     static let extentBase = 16 << 20
     static var capacity: Int { cacheBlocks * slotBytes }
+    static var maxFileSize: Int { blockCount * slotBytes }
+    // Avoid displacing libraries and databases for large sequential I/O.
+    static var streamThreshold: Int { min(128 << 20, capacity) }
     static let sectors: UInt64 = 3145728 // legacy
     static func supported(_ size: UInt64) -> Bool {
         size == sectors || ((4...64).contains(size >> 21) && size % (1 << 21) == 0)
@@ -160,8 +163,8 @@ struct DataVolume {
 
     private static func valid(kind: UInt8, mode: UInt64, size: UInt64, backing: Int) -> Bool {
         #if PACKAGES && XFCE
-        guard extents.contains(backing), size <= capacity,
-              size <= (extents.upperBound - backing) * slotBytes else { return false }
+        guard extents.contains(backing), size <= maxFileSize,
+              expanded || size <= (extents.upperBound - backing) * slotBytes else { return false }
         #else
         guard slots.contains(backing), size <= slotBytes else { return false }
         #endif
@@ -508,7 +511,7 @@ struct DataVolume {
                 let extent = record.littleWord(at: 48)
                 guard record[5] <= (Self.expanded ? 1 : 0), extent < Self.blockCount, size != 0 || extent == 0 else { return false }
                 if Self.expanded {
-                    guard size <= Self.capacity else { return false }
+                    guard size <= Self.maxFileSize else { return false }
                     let length = PackagePool.count(Int(size))
                     guard occupied.take(Int(extent), length, Self.blockCount) else { return false }
                     store.used += length
@@ -689,8 +692,111 @@ struct DataVolume {
         return ~digest == place.crc
     }
 
+    private var inactive: UInt64 { bank == 1 ? Self.secondBank : 1 }
+    var staged: Int? { store.staged }
+
+    // Read complete blocks for staged data so a subsequent short read or
+    // partial overwrite cannot conceal damage. Cold runs have already been
+    // authenticated in full by load(). Keep all DMA within the final sector.
+    private func readBlock(_ i: Int, _ block: Int, _ length: Int, _ data: inout Block) -> Bool {
+        let pending = staged == i
+        let first = pending ? 0 : Int(store.saved[i].first)
+        let source = Self.location(pending ? inactive : bank, first + block)
+        var part = data.mutableSpan._consumingExtracting(0..<((length + 511) & ~511))
+        guard VirtioBlock.read(source, into: &part) else { return false }
+        return !pending || Self.crc(part.span.extracting(0..<length)) == store.sums[block]
+    }
+
+    func readRun(_ i: Int, size: Int, at offset: Int, into output: inout MutableSpan<UInt8>) -> Bool {
+        guard offset >= 0, output.count <= size - offset else { return false }
+        var block = Block(repeating: 0)
+        var done = 0
+        while done < output.count {
+            let position = offset + done
+            let n = position / Self.slotBytes
+            let start = position % Self.slotBytes
+            let length = min(Self.slotBytes, size - n * Self.slotBytes)
+            guard readBlock(i, n, length, &block) else { return false }
+            let copy = min(length - start, output.count - done)
+            for j in 0..<copy { output[done + j] = block[start + j] }
+            done += copy
+        }
+        return true
+    }
+
+    private mutating func space(_ i: Int, _ delta: Int, _ files: inout Files) -> Bool {
+        if store.used + delta > Self.blockCount {
+            for j in active where j != i && files[j].size > 0 && files[j].reusable(j) { discard(j, &files) }
+        }
+        return store.used + delta <= Self.blockCount
+    }
+
+    // Build a complete private prefix once. Subsequent appends and random
+    // overwrites touch only affected blocks. On any device error the caller
+    // latches EIO and no part of this bank becomes the next generation.
+    mutating func stream(_ i: Int, size: Int, at offset: Int, input: Span<UInt8>,
+                         _ files: inout Files, _ bytes: borrowing Payload) -> UInt64? {
+        let old = files[i].size
+        let delta = PackagePool.count(size) - PackagePool.count(old)
+        guard Self.expanded, mounted, size > 0, size <= Self.maxFileSize,
+              offset >= 0, input.count <= size - offset, staged == nil || staged == i else { return 22 }
+        if files[i].pinned(i) { return 16 }
+        guard space(i, delta, &files) else { return 28 }
+        let initial = staged == nil
+        if initial {
+            let invalid = Sector(repeating: 0)
+            guard VirtioBlock.write(inactive, from: invalid.span), VirtioBlock.flush() else { return 5 }
+        }
+        let first = initial ? 0 : min(offset, old) / Self.slotBytes
+        let end = !initial && old == size ? offset + input.count : size
+        let cold = initial && files[i].extent < 0
+        var sourceDigest = UInt32.max
+        var buffer = Block(repeating: 0)
+        for n in first..<PackagePool.count(end) {
+            let base = n * Self.slotBytes
+            let length = min(Self.slotBytes, size - base)
+            let previous = min(Self.slotBytes, max(0, old - base))
+            let from = max(offset, base)
+            let to = min(offset + input.count, base + length)
+            if previous > 0 && (cold || from > base || to < base + min(previous, length)) {
+                if files[i].extent >= 0 {
+                    let origin = Self.offset(files[i].backing(i)) + base
+                    bytes.withBytes(origin..<(origin + previous)) { data in
+                        for j in 0..<previous { buffer[j] = data[j] }
+                    }
+                } else {
+                    guard readBlock(i, n, previous, &buffer) else { return 5 }
+                    if cold {
+                        sourceDigest = Self.fold(sourceDigest, UInt32(Self.crc(buffer.span.extracting(0..<previous))))
+                    }
+                }
+            }
+            if previous < length {
+                for j in previous..<length { buffer[j] = 0 }
+            }
+            if from < to {
+                for j in from..<to { buffer[j - base] = input[j - offset] }
+            }
+            let rounded = (length + 511) & ~511
+            for j in length..<rounded { buffer[j] = 0 }
+            store.sums[n] = UInt32(Self.crc(buffer.span.extracting(0..<length)))
+            guard VirtioBlock.write(Self.location(inactive, n),
+                                    from: buffer.span.extracting(0..<rounded)) else { return 5 }
+        }
+        if cold && size >= old && ~sourceDigest != store.saved[i].crc { return 5 }
+        if initial { pool.release(i, files[i].run) }
+        files[i].extent = -1
+        files[i].size = size
+        store.staged = i
+        store.overwritten = max(store.overwritten, PackagePool.count(size))
+        store.used += delta
+        changed(i)
+        return nil
+    }
+
     mutating func discard(_ i: Int, _ files: inout Files) {
         if Self.expanded {
+            if staged == i { store.staged = nil }
             store.used -= PackagePool.count(files[i].size)
             store.saved[i] = PackageStore.Place()
         }
@@ -703,14 +809,12 @@ struct DataVolume {
         if !Self.expanded { return pool.resize(i, size, &files, bytes) }
         let old = files[i].size
         let delta = PackagePool.count(size) - PackagePool.count(old)
-        if store.used + delta > Self.blockCount {
-            for j in active where j != i && files[j].size > 0 && files[j].reusable(j) { discard(j, &files) }
-            if store.used + delta > Self.blockCount { return 28 }
-        }
+        guard space(i, delta, &files) else { return 28 }
         if size == 0 {
             discard(i, &files)
             return nil
         }
+        guard staged != i, old <= Self.capacity, size <= Self.capacity else { return 28 }
         if files[i].extent < 0 {
             files[i].size = 0
             files[i].extent = 0
@@ -755,7 +859,27 @@ struct DataVolume {
         #if PACKAGES && XFCE
         let candidates = active
         let bit: UInt8 = start == 1 ? 1 : 2
-        if Self.expanded && !store.plan(entries, candidates, Self.blockCount) { return false }
+        if Self.expanded {
+            guard store.plan(entries, candidates, Self.blockCount) else { return false }
+            for i in candidates where PackageStore.live(entries[i]) {
+                let item = entries[i]
+                if staged == i {
+                    guard store.saved[i].planned == 0 else { return false }
+                    var sum = UInt32.max
+                    for b in 0..<PackagePool.count(item.size) { sum = Self.fold(sum, store.sums[b]) }
+                    store.saved[i].crc = ~sum
+                    store.saved[i].mirrored = false
+                } else {
+                    // Prefix writes can destroy a mirror even after a
+                    // truncate or unlink frees the staging reservation.
+                    if store.saved[i].first < store.overwritten {
+                        store.saved[i].mirrored = false
+                        for b in item.run { pool.blocks[b].banks &= ~bit }
+                    }
+                    if item.name.count == 0, !transfer(i, item.size, caching: -1, bytes, to: start) { return false }
+                }
+            }
+        }
         var directoryLength = 512
         #else
         let candidates = Self.slots
@@ -835,7 +959,7 @@ struct DataVolume {
             if item.size == 0 { continue }
             #if PACKAGES && XFCE
             if item.extent < 0 {
-                guard transfer(i, item.size, caching: -1, bytes, to: start) else { return false }
+                if staged != i, !transfer(i, item.size, caching: -1, bytes, to: start) { return false }
                 record.storeWord(UInt64(store.saved[i].crc), at: offset + 40)
                 continue
             }
@@ -932,7 +1056,9 @@ struct DataVolume {
         // even when the final header write fails.
         let flushed: UInt8 = start == 1 ? 1 : 2
         #if XFCE
-        for i in candidates where entries[i].name.count > 0 {
+        store.staged = nil
+        store.overwritten = 0
+        for i in candidates where entries[i].name.count > 0 || (Self.expanded && PackageStore.live(entries[i])) {
             if Self.expanded {
                 store.saved[i].first = store.saved[i].planned
                 store.saved[i].count = UInt32(PackagePool.count(entries[i].size))

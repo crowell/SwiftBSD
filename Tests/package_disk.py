@@ -149,6 +149,7 @@ def test_large(root, pool):
             if pool is not None:
                 subprocess.run([pool, path], check=True)
                 subprocess.run([pool, path, "--link"], check=True)
+                subprocess.run([pool, path, "--stream"], check=True)
             test_hardlinks(path, b"SBSDBNK7", 131040, pool)
         if gib == 64:
             test_pool(path, b"SBSDBNK7", 131040)

@@ -273,10 +273,91 @@ struct PackagePoolTests {
         print("Desktop shared storage, directory index, dirty block and rollback tests passed")
     }
 
+    // Use the same 4 GiB v7 volume with a reduced cache on the host.
+    static func streaming() {
+        precondition(Filesystem.mountData())
+        var fs = Filesystem()
+        func call(_ nr: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0) -> ResultCode? {
+            fs.call(UserFrame(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: nr))
+        }
+        func path(_ value: String) -> UInt64 {
+            let name = Array(value.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...name.count, with: name)
+            return 1
+        }
+        func read(_ at: UInt64, _ expected: [UInt8]) {
+            precondition(call(475, 4, 128, UInt64(expected.count), at) == .value(UInt64(expected.count)))
+            precondition(Array(UserSpace.memory[128..<(128 + expected.count)]) == expected)
+        }
+        // Warm both copies of a cached neighbour, including the very
+        // first disk block. The next stage must not trust its mirror.
+        UserSpace.memory[64] = 0x19
+        precondition(call(5, path("/data/other"), 0x202, 0o600) == .value(3))
+        precondition(call(4, 3, 64, 1) == .value(1))
+        precondition(call(95, 3) == .value(0))
+        precondition(call(5, path("/data/large"), 0x202, 0o600) == .value(4))
+        precondition(call(95, 4) == .value(0))
+        let edge = UInt64(DataVolume.capacity)
+        let last = edge + 128
+        precondition(call(480, 4, UInt64(DataVolume.maxFileSize + 1)) == .error(27))
+        UserSpace.memory[64] = 0x67
+        precondition(call(4, 4, 64, 1) == .value(1))
+        UserSpace.memory[65] = 0x52
+        precondition(call(476, 4, 64, 2, edge - 1) == .value(2))
+        precondition(fs.packageFile(4) == nil)
+        read(0, [0x67, 0])
+        read(edge - 2, [0, 0x67, 0x52])
+        precondition(call(480, 4, last) == .value(0))
+        precondition(call(5, path("/data/large"), 0xa) == .value(5))
+        VirtioBlock.transferred = 0
+        precondition(call(4, 5, 65, 1) == .value(1))
+        precondition(VirtioBlock.transferred == 512)
+        read(last - 1, [0, 0x52])
+        precondition(call(95, 4) == .value(0))
+        read(edge - 1, [0x67, 0x52])
+        read(last, [0x52])
+        // Restore using a new driver's state, never the producing cache.
+        var cold = DataVolume()
+        var files = DataVolume.Files(repeating: TemporaryFile())
+        var bytes = PackagePayload()
+        precondition(cold.mount(&files, &bytes))
+        precondition(files[36].extent < 0 && files[36].size == last + 1)
+        var out = [UInt8](repeating: 0, count: 2)
+        var span = out.mutableSpan
+        precondition(cold.readRun(36, size: Int(last + 1), at: Int(edge - 1), into: &span))
+        precondition(out == [0x67, 0x52])
+        precondition(cold.resize(35, 1, &files, bytes) == nil)
+        precondition(bytes[DataVolume.offset(files[35].backing(35))] == 0x19)
+
+        // Shrink and re-extend through a partial sector. No discarded
+        // tail may become visible, even before fsync.
+        precondition(call(480, 4, edge) == .value(0))
+        precondition(call(480, 4, last + 1) == .value(0))
+        read(edge - 1, [0x67, 0])
+        read(last, [0])
+        precondition(call(95, 4) == .value(0))
+        let base = UInt64(DataVolume.records + 2)
+        VirtioBlock.writes[base + edge / 512]![0] ^= 1
+        // A corrupt newest direct payload must select the previous bank.
+        cold = DataVolume()
+        precondition(cold.mount(&files, &bytes))
+        var again = out.mutableSpan
+        precondition(cold.readRun(36, size: Int(last + 1), at: Int(edge - 1), into: &again))
+        precondition(out == [0x67, 0x52])
+        precondition(call(480, 4, 0) == .value(0))
+        precondition(call(3, 4, 128, 1) == .value(0))
+        VirtioBlock.failFlush = true
+        VirtioBlock.transferred = 0
+        precondition(call(480, 4, last) == .error(5))
+        precondition(VirtioBlock.transferred == 512 && Filesystem.dataFailed)
+        print("v7 direct I/O, append, truncate, cold restore and CRC fallback passed")
+    }
+
     static func main() throws {
         let path = URL(fileURLWithPath: CommandLine.arguments[1])
         VirtioBlock.fixture = try Data(contentsOf: path, options: .alwaysMapped)
-        if DataVolume.expanded { expanded() }
+        if CommandLine.arguments.last == "--stream" { streaming() }
+        else if DataVolume.expanded { expanded() }
         else { legacy() }
     }
 }

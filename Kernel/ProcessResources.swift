@@ -163,7 +163,7 @@ struct ProcessResources {
         case 0: return UInt64(Int64.max) // no CPU-time cap
         #if XFCE
         #if PACKAGES
-        case 1: return UInt64(DataVolume.capacity)
+        case 1: return UInt64(DataVolume.maxFileSize)
         case 5, 6: return UInt64(FrameAllocator.capacity) << 12
         case 10: return 1024 << 20
         #else

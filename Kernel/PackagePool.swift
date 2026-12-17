@@ -157,8 +157,30 @@ struct PackageStore {
         var planned: UInt32 = 0
         var mirrored = false
     }
+    #if hasFeature(Embedded)
     var saved = InlineArray<131072, Place>(repeating: Place())
+    #else
+    // The host test constructs additional cold drivers on the same stack.
+    var saved = [Place](repeating: Place(), count: 131072)
+    #endif
     var used = 0
+
+    // One writer owns a growing prefix of the older bank until the next
+    // durability barrier. Switching large writers first seals that bank.
+    // Small cached writes can continue in parallel without any extra I/O.
+    var staged: Int?
+    var overwritten = 0
+    #if hasFeature(Embedded)
+    var sums = InlineArray<524288, UInt32>(repeating: 0)
+    #else
+    var sums = [UInt32](repeating: 0, count: 524288)
+    #endif
+
+    // Open, unlinked cold files still need a copy across a bank switch.
+    // Their private ranges never appear in a published directory.
+    static func live(_ file: TemporaryFile) -> Bool {
+        file.size > 0 && (file.name.count > 0 || (file.extent < 0 && file.opens > 0))
+    }
 
     struct Space {
         private var bits = InlineArray<8192, UInt64>(repeating: 0)
@@ -188,16 +210,22 @@ struct PackageStore {
         // all installed files to move. A compact rewrite to the inactive
         // bank is always possible when the sum of live allocations fits.
         var space = Space()
-        for i in active where files[i].name.count > 0 && files[i].size != 0 {
+        var prefix = 0
+        if let i = staged, Self.live(files[i]) {
+            prefix = PackagePool.count(files[i].size)
+            guard space.take(0, prefix, limit) else { return false }
+            saved[i].planned = 0
+        }
+        for i in active where staged != i && Self.live(files[i]) {
             let n = PackagePool.count(files[i].size)
             let start = saved[i].first
             saved[i].planned = saved[i].count >= n && space.take(Int(start), n, limit) ? start : .max
         }
-        for i in active where files[i].name.count > 0 && files[i].size != 0 && saved[i].planned == .max {
+        for i in active where Self.live(files[i]) && saved[i].planned == .max {
             let n = PackagePool.count(files[i].size)
             guard let start = space.allocate(n, limit) else {
-                var pos = 0
-                for j in active where files[j].name.count > 0 {
+                var pos = prefix
+                for j in active where staged != j && Self.live(files[j]) {
                     saved[j].planned = UInt32(pos)
                     pos += PackagePool.count(files[j].size)
                 }
