@@ -1453,8 +1453,12 @@ struct Filesystem {
                     table.names.remove(index, table.volume.span)
                     if let replacing { table.removeName(replacing) }
                     let result = body(&table.volume)
+                    if let replacing { table.promoteLink(replacing) }
                     if table.volume[index].name.count > 0 { table.insertName(index) }
-                    else { table.firstVacant = min(table.firstVacant, index) }
+                    else {
+                        table.firstVacant = min(table.firstVacant, index)
+                        table.promoteLink(index)
+                    }
                     return result
                 }
                 #endif
@@ -1568,6 +1572,23 @@ struct Filesystem {
         mutating func removeName(_ i: Int) {
             names.remove(i, volume.span)
             firstVacant = min(firstVacant, i)
+        }
+
+        // The canonical inode owns the payload, handles and open descriptors.
+        // When its last direct name disappears, move one surviving name onto
+        // the inode. Every on-disk alias then refers to a named regular file.
+        mutating func promoteLink(_ inode: Int) {
+            guard volume[inode].name.count == 0 && volume[inode].aliases > 0 else { return }
+            for j in disk.active where volume[j].linked == inode {
+                removeName(j)
+                volume[inode].name = volume[j].name
+                volume[inode].parent = volume[j].parent
+                volume[inode].aliases -= 1
+                volume[j] = TemporaryFile()
+                insertName(inode)
+                return
+            }
+            preconditionFailure()
         }
 
         mutating func reserve(_ index: Int, _ length: Int) -> UInt64? {
@@ -2868,7 +2889,11 @@ struct Filesystem {
         case .missing(let dir, let name, let whiteout):
             guard Node.dir(dir).mount == entry.mount else { return .error(18) }
             guard case .temporary(let i) = entry else { return .error(entry.mount == 1 ? 30 : 45) }
+            #if PACKAGES && XFCE
+            if Table.onDisk(i) && entry.isSymlink { return .error(45) }
+            #else
             guard !Table.onDisk(i) else { return .error(45) }
+            #endif
             // Preserve the existing owner-only hard link policy.
             if let error = Table.withVolume({ volume -> UInt64? in
                 guard volume[i].links > 0 else { return 2 }

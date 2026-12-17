@@ -40,7 +40,7 @@ def generation(disk, start, layout=DATA):
     disk.seek(start * 512)
     header = disk.read(512)
     tag, gen, crc, check = struct.unpack_from("<8sQQQ", header)
-    pooled = layout == DESKTOP and tag in (b"SBSDBNK4", b"SBSDBNK5")
+    pooled = layout == DESKTOP and tag in (b"SBSDBNK4", b"SBSDBNK5", b"SBSDBNK6")
     if (not pooled and tag != layout.magic) or not gen or zlib.crc32(header[:24]) != check:
         return 0
     slots = count = layout.slots
@@ -53,6 +53,7 @@ def generation(disk, start, layout=DATA):
     if len(directory) != count * 512 or zlib.crc32(directory) != crc:
         return 0
     parents, dirs, names, extents = {}, set(), set(), set()
+    regular, links = set(), set()
     for slot in range(count):
         record = directory[slot * 512:(slot + 1) * 512]
         length, parent, kind = record[:3]
@@ -91,7 +92,13 @@ def generation(disk, start, layout=DATA):
             extents.add(extent)
             capacity = 16 << 20
             payload = layout.slots * layout.slot_bytes + (extent - 1) * capacity
-        if (kind > 2 or mode > (0o1777 if kind == 1 else 0o777)
+        if kind == 3:
+            if tag != b"SBSDBNK6" or mode or size:
+                return 0
+            links.add(struct.unpack_from("<Q", record, 56)[0])
+        if kind == 0:
+            regular.add(32 + slot)
+        if (kind > 3 or mode > (0o1777 if kind == 1 else 0o777)
                 or max(uid, gid) >= 0xffffffff or size > capacity or (kind == 1 and size)
                 or (kind == 2 and (layout == DATA or not 1 <= size <= 1023))
                 or name in (b".", b"..") or b"/" in name or b"\0" in name
@@ -118,6 +125,8 @@ def generation(disk, start, layout=DATA):
                 size -= n
             if digest != crc:
                 return 0
+    if not links.issubset(regular):
+        return 0
     for parent in parents.values():
         path = set()
         while parent and isinstance(parent, int):

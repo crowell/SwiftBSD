@@ -111,6 +111,25 @@ struct PackagePoolTests {
         precondition(call(5, guestPath("/data/cache/f257")) == .value(6))
         precondition(call(3, 6, 66, 1) == .value(1) && UserSpace.memory[66] == 73)
         for fd: UInt64 in 4...6 { precondition(call(6, fd) == .value(0)) }
+        // Hard links are directory names for a single inode. Losing its
+        // first name must not release a live file or serialize a dead ID.
+        let a = guestPath("/data/f50")
+        let b = guestPath("/data/hard-a", 128)
+        let c = guestPath("/data/hard-b", 256)
+        precondition(call(5, a, 2) == .value(4))
+        precondition(call(4, 4, 64, 1) == .value(1))
+        precondition(call(9, a, b) == .value(0))
+        precondition(call(9, b, c) == .value(0))
+        precondition(call(10, a) == .value(0))
+        precondition(call(95, 4) == .value(0))
+        disk = DataVolume()
+        precondition(disk.mount(&files, &bytes))
+        precondition(files[50].aliases == 1 && files[50].size == 1)
+        precondition(files[50].name.count == 6)
+        precondition(files[513].linked == 50 || files[514].linked == 50)
+        precondition(call(10, b) == .value(0))
+        precondition(call(128, c, a) == .value(0))
+        precondition(call(6, 4) == .value(0))
         // Fill the free slot left by replacement, then reach the last
         // disk slot. An unlinked descriptor keeps its slot until close.
         for i in 512..<DataVolume.slots.upperBound {

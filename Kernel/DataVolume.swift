@@ -17,7 +17,8 @@ struct DataVolume {
     private typealias Directory = InlineArray<65536, UInt8>
     static let slots = 32..<8224
     private static let identity = "SwiftBSD Data v3"
-    private static let magic = "SBSDBNK5"
+    private static let magic = "SBSDBNK6"
+    private static let pooledMagic = "SBSDBNK5"
     private static let smallMagic = "SBSDBNK4"
     private static let legacyMagic = "SBSDBNK3"
     private static let legacyCount = 320
@@ -137,6 +138,9 @@ struct DataVolume {
         case 0: mode <= 0o777
         case 1: mode <= 0o1777 && size == 0
         case 2: links && mode <= 0o777 && (1...1023).contains(size)
+        #if PACKAGES && XFCE
+        case 3: mode == 0 && size == 0
+        #endif
         default: false
         }
     }
@@ -179,6 +183,7 @@ struct DataVolume {
         else {
             if tag.equals(smallMagic) { records = 2048 }
             else if tag.equals(magic) { records = slots.count }
+            else if tag.equals(pooledMagic) { records = slots.count }
             else { return (0, 0, 0) }
             guard count > 0 && count <= records else { return (0, 0, 0) }
         }
@@ -419,6 +424,11 @@ struct DataVolume {
             files[i].name = name
             files[i].parent = parentIndex
             #if PACKAGES && XFCE
+            if record[2] == 3 {
+                let target = record.littleWord(at: 56)
+                guard records == slots.count, target >= slots.lowerBound, target < slots.lowerBound + count else { return false }
+                files[i].linked = Int(target)
+            }
             seen.insert(i, files.span)
             #endif
             files[i].isDirectory = record[2] == 1
@@ -480,6 +490,13 @@ struct DataVolume {
         #endif
         // Reject orphans and loops before exposing any entry to path lookup.
         for i in slots where files[i].name.count > 0 {
+            #if PACKAGES && XFCE
+            if let target = files[i].linked {
+                guard files[target].name.count > 0 && files[target].linked == nil &&
+                      !files[target].isDirectory && !files[target].isSymlink else { return false }
+                files[target].aliases += 1
+            }
+            #endif
             var parent = files[i].parent
             var remaining = slots.count
             while parent != -4 {
@@ -519,7 +536,7 @@ struct DataVolume {
         for i in candidates where entries[i].name.count > 0 {
             let item = entries[i]
             let backing = item.backing(i)
-            let kind: UInt8 = item.isDirectory ? 1 : item.isSymlink ? 2 : 0
+            let kind: UInt8 = item.isDirectory ? 1 : item.isSymlink ? 2 : item.linked != nil ? 3 : 0
             guard item.attributes.uid < UInt32.max, item.attributes.gid < UInt32.max,
                   (1...255).contains(item.name.count), !(item.isDirectory && item.isSymlink),
                   item.size >= 0, Self.valid(kind: kind, mode: item.attributes.mode, size: UInt64(item.size), backing: backing)
@@ -535,6 +552,13 @@ struct DataVolume {
             directory[offset] = UInt8(item.name.count)
             #if PACKAGES && XFCE
             directoryLength = absolute + 512
+            if let target = item.linked {
+                guard Self.slots.contains(target), entries[target].name.count > 0,
+                      entries[target].linked == nil, !entries[target].isDirectory,
+                      !entries[target].isSymlink else { return false }
+                var fields = directory.mutableSpan
+                fields.storeWord(UInt64(target), at: offset + 56)
+            }
             if item.size > 0 {
                 var fields = directory.mutableSpan
                 fields.storeWord(UInt64(item.extent), at: offset + 48)

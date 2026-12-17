@@ -149,6 +149,10 @@ pkg -vv | tail -30
 pkg update -f
 echo STOCK-UPDATE-PASS
 date
+pkg -o REPO_AUTOUPDATE=false install -y libdeflate
+test "$(stat -f %i /usr/local/bin/libdeflate-gzip)" = "$(stat -f %i /usr/local/bin/libdeflate-gunzip)"
+test "$(stat -f %l /usr/local/bin/libdeflate-gzip)" = 2
+echo STOCK-HARDLINK-PASS
 pkg -o REPO_AUTOUPDATE=false install -y neovim vim
 pkg info -e neovim
 pkg info -e vim
@@ -238,7 +242,7 @@ def main():
         # pkg may exit successfully even if a script failed to run.
         if any(message in output for message in (b"pkg:", b"pkg-static:", b"ldconfig:")):
             raise RuntimeError(f"Unexpected pkg diagnostic, see {log}")
-        markers = ((b"STOCK-UPDATE-PASS", b"STOCK-INSTALL-PASS", b"STOCK-HEADLESS-PASS", b"STOCK-EDITOR-PASS")
+        markers = ((b"STOCK-UPDATE-PASS", b"STOCK-HARDLINK-PASS", b"STOCK-INSTALL-PASS", b"STOCK-HEADLESS-PASS", b"STOCK-EDITOR-PASS")
                    if online else (b"pkgmap probe passed", b"PKG-ADD-PASS", b"PKG-REPO-PASS", b"PKG-JQ-PASS"))
         for marker in markers:
             if marker not in lines:
