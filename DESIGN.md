@@ -156,6 +156,27 @@ and pointer packets through `/dev/sysmouse`. Its Unix socket lives under
 `/tmp/.X11-unix`. The [Xorg tests](Tools/desktop/README.md)
 exercise real FreeBSD packages on a dedicated single-user image.
 
+The ARM64 Xfce kernel has a separate build profile. Its 640 MiB frame pool
+starts at `0x48000000` and ends at the 256 MiB supervisor alias at
+`0x70000000`. It adds an mmap arena at `[0x0a200000, 0x10000000)` while
+keeping the stack, signal trampoline and privileged device mappings in
+place. The HVF link selects GICv3 and the virtual timer interrupt on PPI 27.
+A polled virtio entropy queue supplies randomness when RNDR is unavailable.
+
+A thread gets its own trap frame, TLS pointer, signal mask and wait state.
+The scheduler rotates runnable threads inside each process while sharing
+its page tables, descriptors and credentials. It has 64 extra thread contexts.
+The implemented libthr subset includes private waits and wakes, mutex and
+reader/writer lock operations, creation and exit. Process-shared locks,
+robust mutexes and full directed signal semantics are incomplete.
+The local transport supports FreeBSD credential messages for D-Bus. It
+does not transfer file descriptors. Temporary regular files support hard
+links for ICE authority locks.
+
+The resource limits below describe the ordinary profiles. Xfce has 48
+descriptors per process, 384 shared open descriptions, 64 pipe pairs and
+128 temporary entries of up to 128 KiB each.
+
 | Resource | Current ceiling |
 | --- | --- |
 | Processes | 17 slots, including init and unreaped children |

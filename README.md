@@ -77,12 +77,22 @@ See [memory layout and fault handling](DESIGN.md#memory-layout).
 
 ## FreeBSD graphics
 
-[Stock FreeBSD Xorg and Xfce probes](Tools/desktop/README.md) run the
-packaged X server, `scfb`, `xdpyinfo` and `xeyes` on a separate image
-for each CPU. A full Xfce session remains a work in progress. The Xfce
-configuration utilities start, while GLib thread creation and other
-session dependencies still need kernel and userland support. The X server
-uses local stream sockets with TCP disabled. The X11 test has no NIC.
+On an Apple silicon Mac with standalone Cocoa-enabled QEMU, run
+
+```sh
+make xfce ACCEL=hvf
+```
+
+This opens a local QEMU window and starts the stock FreeBSD Xfce session
+on the ARM64 Swift kernel. The panel launches Mousepad, Thunar and Settings.
+Press Enter in the launching terminal to shut down. The first boot downloads
+and verifies the package set. Later boots reuse the local image.
+
+This experimental desktop runs as root from single-user init. It has no NIC
+and uses volatile storage. Files you save under `/tmp` disappear at shutdown.
+HVF accelerates the guest CPU. Xorg draws to a software framebuffer.
+See [Xfce and Xorg](Tools/desktop/README.md) for the automated input test,
+boot details and limitations. The smaller Xorg tests run on both CPUs.
 
 The `desktop` targets provide a separate built-in graphical console for
 testing storage, input and the shell. Connect to the QEMU VNC endpoint at
@@ -94,6 +104,7 @@ Notes, **F3** for System or **F4** for the night palette. After login,
 
 | Profile | ARM64 virt | x86_64 BIOS | x86_64 UEFI |
 | --- | --- | --- | --- |
+| FreeBSD Xfce on Apple silicon | `make xfce ACCEL=hvf` | — | — |
 | Built-in graphical console, storage, IPv4 | `make desktop` | `make desktop-x86_64` | `make desktop-uefi` |
 | Serial, storage, IPv4 | `make system` | `make system-x86_64` | `make system-uefi` |
 | Serial, isolated login | `make multi-user` | `make multi-user-x86_64` | `make multi-user-uefi` |

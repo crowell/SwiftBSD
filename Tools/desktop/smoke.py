@@ -222,12 +222,12 @@ def xfce(console, directory, args):
     console.run(". /usr/local/etc/swiftbsd-xfce.sh")
 
     def windows(*markers):
-        until = min(session.deadline, time.monotonic() + 15)
+        until = min(session.deadline, time.monotonic() + (90 if args.accel == "tcg" else 20))
         while time.monotonic() < until:
             tree = console.run("xwininfo -root -tree", quiet=True)
             if all(marker in tree for marker in markers):
                 return
-            time.sleep(0.2)
+            time.sleep(0.8 if args.accel == "tcg" else 0.2)
         session.capture()
         session.shot.replace(directory / "xfce-failed.ppm")
         raise TimeoutError(f"missing Xfce windows {markers!r}")
@@ -314,7 +314,7 @@ def smoke(args, directory, work):
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
-        session.deadline = time.monotonic() + 120
+        session.deadline = time.monotonic() + (300 if args.xfce and args.accel == "tcg" else 120)
         console = Console(session, reader, sender)
         try:
             console.until(b"RETURN for /bin/sh")

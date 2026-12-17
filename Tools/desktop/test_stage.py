@@ -30,6 +30,17 @@ class Probe(unittest.TestCase):
         with self.assertRaises(ValueError):
             repository.closure(rows, ["missing"], False)
 
+    def test_desktop_selection_is_separate(self):
+        for path in ("bin/xfdesktop", "bin/Thunar", "bin/mousepad", "bin/iceauth",
+                     "share/themes/Default/xfwm4/themerc", "share/fonts/dejavu/DejaVuSans.ttf",
+                     "lib/xfce4/panel/plugins/liblauncher.so"):
+            self.assertFalse(stage.selected("/usr/local/" + path))
+            self.assertTrue(stage.selected("/usr/local/" + path, desktop=True))
+        for path in ("/etc/machine-id", "/usr/local/etc/swiftbsd-xfce.sh", "/usr/local/sbin/pkg"):
+            self.assertFalse(stage.selected(path, desktop=True))
+        self.assertTrue(set(repository.ROOTS) < set(repository.DESKTOP))
+        self.assertEqual(len(repository.DESKTOP), len(set(repository.DESKTOP)))
+
     def test_member_filter(self):
         item = tarfile.TarInfo("./usr")
         item.type = tarfile.DIRTYPE

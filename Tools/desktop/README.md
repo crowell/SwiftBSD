@@ -1,8 +1,68 @@
-# Stock FreeBSD Xorg and Xfce probes
+# FreeBSD Xfce on SwiftBSD
 
-These tools run FreeBSD 15 binaries under the Swift kernel in QEMU. The graphical test starts Xorg with the FreeBSD `scfb` driver, connects `xdpyinfo`, sets a background with `xsetroot` and verifies both eyes of `xeyes` in a real 1024×768 framebuffer capture. The Xfce checks currently reach the `xfconf-query` and `xfconfd` command lines. A complete Xfce session remains unfinished.
+From the repository root on Apple silicon, use the project's Swift toolchain
+and a standalone QEMU build with HVF, Cocoa, ramfb, virtio-rng and QMP.
+The package tools need Python 3.9+, curl, OpenSSL and zstd.
 
-## Run from the project root
+```sh
+make xfce ACCEL=hvf
+```
+
+QEMU opens a native 1024×768 window. The **SwiftBSD** menu and the three
+icons beside it launch Text Editor (Mousepad), File Manager (Thunar) and
+Settings. Press Enter in the terminal or close the QEMU window to stop.
+This profile uses one ARM64 vCPU, 2 GiB of guest RAM, GICv3 and the host
+CPU model. No VNC or network listener is needed. The UTM framework-only
+fallback lacks a standalone Cocoa display. To use software emulation with
+the same ARM64 userland, run `make xfce ACCEL=tcg`. This uses GICv2 and
+allows more time for the session to start.
+
+The guest runs the Swift kernel, FreeBSD 15.2 `/sbin/init` in single-user
+mode and the FreeBSD shell. The host starts the packaged Xorg server and
+sources [session.sh](session.sh) in that shell. The script creates a
+temporary home, MIME and font settings, GTK caches and a panel layout.
+It starts the private D-Bus session and Xfconf service before launching
+`xfce4-session`. Xfce starts its window manager, settings daemon, panel,
+Thunar and desktop. The drivers use `/dev/fb0`, `/dev/ttyv0` and
+`/dev/sysmouse`. CPU execution is hardware accelerated under HVF. The
+framebuffer is software rendered with compositing off.
+
+**Use this image only for experiments.** The session runs as root and bypasses
+multiuser rc and login. FreeBSD base and packages are read-only. The guest
+has no network card or persistent data disk. Files saved in `/tmp` are lost
+on shutdown. The menu includes a small set of applications. File monitoring,
+thumbnail services, power management, session saving and some settings are
+unavailable. The kernel has a 17-process limit and partial libthr support.
+D-Bus and GTK may report missing services or file monitors on the guest serial
+console. Use the terminal or window close button to stop the VM.
+
+### Verify a cold boot
+
+```sh
+make smoke-xfce ACCEL=hvf
+```
+
+The headless test checks Xorg, the window manager property, actual session
+processes and rendered panel and wallpaper pixels. It clicks the panel to
+open Mousepad, types through QEMU's keyboard, checks the modified document
+title and opens Thunar and Settings. Interactive boots skip the injected
+input. Screenshots go to `.build/xfce/aarch64/xfce.ppm` and
+`.build/xfce/aarch64/xfce-input.ppm`.
+
+The desktop cache uses `desktop-selection.json` and `xfce.img`. Its package
+selection is separate from the smaller X11 probe. The tested ARM64 catalogue
+provided 137 packages (98.3 MiB compressed) for this selection. To rebuild
+from cached, authenticated packages, use
+
+```sh
+python3 Tools/desktop/stage.py arm64 --image --xfce --offline
+```
+
+## Smaller Xorg tests on ARM64 and x86_64
+
+The graphical probe starts Xorg with the FreeBSD `scfb` driver, connects
+`xdpyinfo`, sets a background with `xsetroot` and verifies both eyes of
+`xeyes` in the framebuffer.
 
 Use the project's Swift toolchain, Python 3.9+, curl, OpenSSL, zstd and QEMU with ramfb and QMP. The commands below assume the normal project setup. Each `verify` target obtains the corresponding pinned FreeBSD 15.2-RELEASE base archive. Skip it if the archive is already cached.
 
@@ -29,11 +89,11 @@ The second command opens unauthenticated VNC on `127.0.0.1` port 5901, accessibl
 
 The stock `mouse` driver reads FreeBSD SysMouse packets from `/dev/sysmouse`. The stock `kbd` driver receives raw scan codes from the virtual console. Its termios setup still reports an unsupported ioctl. The current seat supports a left button and a US keyboard. There is no window manager in this test.
 
-Without `--x11` or `--hold`, the test runs just the version commands in the ordinary single-user kernel built by `make .build/base.elf` or `make -f Arch/x86_64/Makefile .build/x86_64/Full.img`. This profile has no network device. Both profiles accept `--qemu PATH`, `--kernel PATH` and `--diagnose`. Diagnostics print the actual output and status of `xfce4-session`, `xfwm4` and `xfce4-panel` separately from the required checks. On the X11 builds, all three programs reach GLib but fail to create a Pango fontconfig thread. The session also warns about a missing D-Bus machine ID.
+Without `--xfce`, `--x11` or `--hold`, the test runs just the version commands in the ordinary single-user kernel built by `make .build/base.elf` or `make -f Arch/x86_64/Makefile .build/x86_64/Full.img`. This profile has no network device. Both profiles accept `--qemu PATH`, `--kernel PATH` and `--diagnose`. Diagnostics print the actual output and status of `xfce4-session`, `xfwm4` and `xfce4-panel` separately from the required checks. On the smaller X11 builds, all three programs reach GLib but fail to create a Pango fontconfig thread. The session also warns about a missing D-Bus machine ID.
 
 ## Package provenance and repeatability
 
-`stage.py` without `--image` fetches only the signed quarterly catalogue and records a plan. With `--image` it downloads the probe packages, verifies the release archive again and writes a separate `probe.img` under `.build/xfce/<abi>/`. The regular base images remain untouched. No package scripts run. Package members are copied directly into the guest image without a host installation or extracted package tree.
+`stage.py` without `--image` fetches only the signed quarterly catalogue and records a plan. With `--image` alone it downloads the probe packages, verifies the release archive again and writes a separate `probe.img` under `.build/xfce/<abi>/`. The regular base images remain untouched. No package scripts run. Package members are copied directly into the guest image without a host installation or extracted package tree.
 
 The tool accepts a single [FreeBSD release key fingerprint](https://cgit.freebsd.org/src/tree/share/keys/pkg/trusted/pkg.freebsd.org.2013102301?h=releng/15.2), checks the RSA signature over the catalogue's hex SHA-256 per [FreeBSD's bootstrap verifier](https://cgit.freebsd.org/src/tree/usr.sbin/pkg/rsa.c?h=releng/15.2), and requires exact sizes and [pkg BLAKE2 checksums](https://github.com/freebsd/pkg/blob/master/libpkg/pkg_checksum.c) from the signed index. A signing key or package format change requires review. Signatures authenticate content without guaranteeing freshness. Quarterly repositories change, and old package URLs may disappear.
 
@@ -47,4 +107,4 @@ python3 Tools/desktop/stage.py x86_64 --offline --image \
     --catalog-sha256 1254cebeff25e636ff2bc838c5ac0841344b08f07b13b9f85a8ba6462616a21e
 ```
 
-The two tested catalogues contained 282 packages in the transitive dependency graph for `xfce`, `xorg-server`, `xf86-video-scfb` and `xinit`. Their estimated unpacked sizes were 3546 MiB on arm64 and 3614 MiB on x86_64. The current image must fit under 1 GiB including FreeBSD base. The probe follows declared shared-library dependencies for a smaller set of roots and stages selected executables, libraries, XKB data and configuration from 112 packages per architecture. Downloads were 71.7 and 76.4 MiB respectively, plus the catalogues. Fonts, themes, services and other runtime data needed for a [complete FreeBSD Xfce installation](https://docs.freebsd.org/en/books/handbook/desktop/) are outside this subset.
+The two tested catalogues contained 282 packages in the transitive dependency graph for `xfce`, `xorg-server`, `xf86-video-scfb` and `xinit`. Their estimated unpacked sizes were 3546 MiB on arm64 and 3614 MiB on x86_64. The current image must fit under 1 GiB including FreeBSD base. The probe follows declared shared-library dependencies for a smaller set of roots and stages selected executables, libraries, XKB data and configuration from 112 packages per architecture. Downloads were 71.7 and 76.4 MiB respectively, plus the catalogues. Fonts, themes, services and other runtime data needed for a [complete FreeBSD Xfce installation](https://docs.freebsd.org/en/books/handbook/desktop/) are outside this smaller probe subset.
