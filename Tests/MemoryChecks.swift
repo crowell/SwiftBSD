@@ -55,6 +55,12 @@ enum MemoryChecks {
         guard UserSpace.inheritZero(data, page), !UserSpace.inheritZero(base, page),
               !UserSpace.inheritZero(code, page), UserSpace.change(data, page, 0),
               UserSpace.clone(into: 1) else { Console.failure("VM clone") }
+        // Parent copyout must split the alias as well as the user PTE.
+        guard UserSpace.write(extra, 1, { $0[0] = 0x33 }),
+              !UserSpace.splitWrite(code), !UserSpace.splitWrite(data),
+              !UserSpace.splitWrite(extra), !UserSpace.splitWrite(.max),
+              UserSpace.availableFrames == initial - 6
+        else { Console.failure("VM parent copyout") }
         UserSpace.activate(1)
         guard UserSpace.occupied(base), !UserSpace.accessible(base, 1),
               UserSpace.availableFrames == initial - 6, !UserSpace.accessible(data, 1),
@@ -63,9 +69,32 @@ enum MemoryChecks {
               UserSpace.read(code, 1, { $0[0] }) == 0x41
         else { Console.failure("VM child") }
 
+        // A read-only page can still be shared when mprotect restores
+        // write access. Simulate the retry path for a user-mode fault.
+        guard UserSpace.change(extra, page, 1), UserSpace.clone(into: 2),
+              !UserSpace.write(extra, 1, { $0[0] = 0xff }),
+              !UserSpace.splitWrite(extra), UserSpace.change(extra, page, 3),
+              UserSpace.write(extra + 27, 0, { _ in }),
+              UserSpace.splitWrite(extra + 27), !UserSpace.splitWrite(extra),
+              UserSpace.read(extra, 1, { $0[0] }) == 0x22,
+              UserSpace.write(extra, 1, { $0[0] = 0x44 }),
+              UserSpace.availableFrames == initial - 9
+        else { Console.failure("VM restored write") }
+        UserSpace.activate(2)
+        guard UserSpace.read(extra, 1, { $0[0] }) == 0x22,
+              !UserSpace.accessible(extra, 1, writing: true),
+              UserSpace.change(extra, page, 3),
+              !UserSpace.splitWrite(extra), UserSpace.write(extra, 1, { $0[0] = 0x55 })
+        else { Console.failure("VM grandchild") }
+        UserSpace.activate(1)
+        UserSpace.destroy(2)
+        guard UserSpace.read(extra, 1, { $0[0] }) == 0x44,
+              UserSpace.availableFrames == initial - 6
+        else { Console.failure("VM child copyout") }
         UserSpace.activate(0)
         UserSpace.destroy(1)
-        guard UserSpace.change(data, page, 3), UserSpace.read(data, 1, { $0[0] }) == 0x74,
+        guard UserSpace.read(extra, 1, { $0[0] }) == 0x33,
+              UserSpace.change(data, page, 3), UserSpace.read(data, 1, { $0[0] }) == 0x74,
               UserSpace.change(base, size, nil), UserSpace.availableFrames == initial,
               place(size) == base else { Console.failure("VM cleanup") }
         Console.write("VM checks passed\n")

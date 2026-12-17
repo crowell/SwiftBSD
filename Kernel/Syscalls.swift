@@ -297,6 +297,14 @@ struct Process {
         let syscall = esr >> 26 == 0x15 && esr & 0xffff == 0
         #endif
         guard syscall else {
+            #if arch(x86_64)
+            let writeFault = esr == 0x8000_0000_0000_070e // user write to present page
+            #else
+            // EL0 L3 permission fault on a store, not cache maintenance,
+            // a stage-1 table walk or an abort with invalid FAR.
+            let writeFault = (esr >> 26) & 0x3f == 0x24 && esr & 0x7ff == 0x4f
+            #endif
+            if writeFault && UserSpace.splitWrite(r.far) { return 0 }
             if isChild {
                 #if arch(x86_64)
                 switch esr & 255 {

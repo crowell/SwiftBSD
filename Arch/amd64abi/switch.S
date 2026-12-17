@@ -252,6 +252,31 @@ exceptions:
 .endr
 fault:
     cld
+    // #PF from a user write may resume at the faulting instruction.
+    // Save all registers before decoding its error code or reading CR2.
+    cmpq $14, (%rsp)
+    jne fatal_fault
+    cmpq $0x23, 24(%rsp)
+    jne fatal_fault
+    cmpq $0x1b, 48(%rsp)
+    jne fatal_fault
+    save_general
+    movq %rcx, 104(%rax)
+    movq %r11, 112(%rax)
+    movq %cr2, %rdx
+    movq %rdx, FAR(%rax)
+    movq 16(%rsp), %rcx
+    movq %rcx, PC(%rax)
+    movq 32(%rsp), %rcx
+    movq %rcx, FLAGS(%rax)
+    movq 40(%rsp), %rdx
+    movq 8(%rsp), %r8
+    shlq $8, %r8
+    orq $14, %r8
+    btsq $63, %r8
+    movq kernel_sp(%rip), %rsp
+    jmp save_context
+fatal_fault:
     movq 8(%rsp), %rdi
     shlq $8, %rdi
     orq (%rsp), %rdi
@@ -261,6 +286,7 @@ fault:
     cmpq $14, (%rsp)
     jne 1f
     movq %cr2, %rdx
+    btsq $62, %rdi       // incomplete frame, never retry this #PF
 1:  testb $3, 24(%rsp)
     jz kernel_exception
     movq current_frame(%rip), %rax

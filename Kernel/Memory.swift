@@ -19,9 +19,9 @@ private enum RAM {
 
     // Physical frame addresses are disjoint from the active user pool.
     static func copy(from source: UInt64, to destination: UInt64, count: UInt64) {
-        let src = unsafe UnsafePointer<UInt8>(bitPattern: UInt(source))!
-        let dst = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(destination))!
-        unsafe dst.update(from: src, count: Int(count))
+        let src = unsafe UnsafeRawPointer(bitPattern: UInt(source))!
+        let dst = unsafe UnsafeMutableRawPointer(bitPattern: UInt(destination))!
+        unsafe dst.copyMemory(from: src, byteCount: Int(count))
     }
 
     static func copy(_ bytes: Span<UInt8>, to destination: UInt64) {
@@ -29,8 +29,8 @@ private enum RAM {
         // Source length comes from the bounded span. The caller validates
         // that its destination fits in the supervisor alias of user RAM.
         bytes.withUnsafeBufferPointer { source in
-            let target = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(destination))!
-            unsafe target.update(from: source.baseAddress!, count: bytes.count)
+            let target = unsafe UnsafeMutableRawPointer(bitPattern: UInt(destination))!
+            unsafe target.copyMemory(from: source.baseAddress!, byteCount: bytes.count)
         }
     }
 
@@ -263,13 +263,14 @@ enum UserSpace {
         return pool + UInt64(index) * page
     }
 
-    private static func bind(_ slot: UInt64, _ pa: UInt64, _ prot: UInt64) {
+    private static func bind(_ slot: UInt64, _ pa: UInt64, _ prot: UInt64, inherit: UInt64 = 0) {
         #if arch(x86_64)
         let bits = nx | 3
         #else
         let bits = normal | pxn | uxn | 3
         #endif
-        RAM.set(slot + tableBytes, pa | bits | (prot == 5 ? UserPage.executable : 0))
+        let policy = (inherit & UserPage.zeroOnFork) | (prot == 5 ? UserPage.executable : 0)
+        RAM.set(slot + tableBytes, pa | bits | policy)
         RAM.set(slot, prot == 0 ? UserPage.inaccessible : entry(pa, prot))
     }
 
@@ -297,15 +298,34 @@ enum UserSpace {
 
     static func destroy(_ index: Int) { discard(base(index)) }
 
+    // Only the user PTE carries this bit. It records logical write
+    // permission while hardware protects a shared frame from both views.
+    private static let copyOnWrite = UserPage.guardEntry << 1
+
+    private static func readProtected(_ bits: UInt64) -> UInt64 {
+        #if arch(x86_64)
+        bits & ~2
+        #else
+        bits | readOnly
+        #endif
+    }
+
+    private static func frameIndex(_ pa: UInt64) -> Int {
+        precondition(pa >= pool && pa < alias && pa & mask == 0)
+        return Int((pa - pool) / page)
+    }
+
     static func clone(into index: Int) -> Bool {
         let source = leaves
         let target = base(index)
         precondition(source != target)
+        // Reserve one private page for every shared mapping. Fork can fail
+        // for lack of memory, but a later write can always split its page.
         guard resident() <= free else { return false }
         for i in 0..<(end / page) {
             let from = source + i * 8
             let to = target + i * 8
-            let bits = RAM.get(from)
+            var bits = RAM.get(from)
             guard bits != 0 else { continue }
             precondition(RAM.get(to) == 0)
             if bits == UserPage.guardEntry {
@@ -313,15 +333,50 @@ enum UserSpace {
                 continue
             }
             let old = RAM.get(from + tableBytes)
-            let pa = acquire()
-            if old & UserPage.zeroOnFork != 0 { RAM.zero(pa, page) }
-            else { RAM.copy(from: old & addressMask, to: pa, count: page) }
-            #if arch(arm64)
-            if old & UserPage.executable != 0 { clean_code(pa, page) }
-            #endif
-            RAM.set(to + tableBytes, (old & ~addressMask) | pa)
-            RAM.set(to, bits == UserPage.inaccessible ? bits : (bits & ~addressMask) | pa)
+            if old & UserPage.zeroOnFork != 0 {
+                let pa = acquire()
+                RAM.zero(pa, page)
+                let prot: UInt64 = bits == UserPage.inaccessible ? 0 :
+                    (permits(bits, writing: true) || bits & copyOnWrite != 0 ? 3 : 1)
+                bind(to, pa, prot, inherit: old)
+                continue
+            }
+            unsafe frames.retain(frameIndex(old & addressMask))
+            if permits(bits, writing: true) {
+                bits = readProtected(bits) | copyOnWrite
+                RAM.set(from, bits)
+            }
+            let backing = readProtected(old)
+            RAM.set(from + tableBytes, backing)
+            RAM.set(to + tableBytes, backing)
+            RAM.set(to, bits)
         }
+        flush_tlb()
+        return true
+    }
+
+    // Retry a store only for a present, logically writable COW page.
+    static func splitWrite(_ address: UInt64) -> Bool {
+        guard address < end else { return false }
+        let leaf = slot(address)
+        let bits = RAM.get(leaf)
+        guard bits & copyOnWrite != 0, permits(bits, writing: false) else { return false }
+        let old = RAM.get(leaf + tableBytes)
+        precondition(old & UserPage.executable == 0)
+        var pa = old & addressMask
+        let index = frameIndex(pa)
+        if unsafe frames.shared(index) {
+            // The old page stays pinned by at least one other mapping.
+            unsafe frames.release(index)
+            let fresh = acquire()
+            RAM.copy(from: pa, to: fresh, count: page)
+            pa = fresh
+        }
+        RAM.set(leaf, 0)
+        RAM.set(leaf + tableBytes, 0)
+        flush_tlb()
+        bind(leaf, pa, 3, inherit: old)
+        flush_tlb()
         return true
     }
 
@@ -488,8 +543,19 @@ enum UserSpace {
             va = address
             while va < limit {
                 if RAM.get(slot(va)) != UserPage.guardEntry {
-                    let pa = RAM.get(slot(va) + tableBytes) & addressMask
-                    RAM.set(slot(va), prot == 0 ? UserPage.inaccessible : entry(pa, prot))
+                    let backing = RAM.get(slot(va) + tableBytes)
+                    let pa = backing & addressMask
+                    if prot == 3 {
+                        // A read-only mapping may have been shared at fork.
+                        // Restore both writable views immediately if exclusive.
+                        if unsafe frames.shared(frameIndex(pa)) {
+                            RAM.set(slot(va), entry(pa, 1) | copyOnWrite)
+                        } else {
+                            bind(slot(va), pa, prot, inherit: backing)
+                        }
+                    } else {
+                        RAM.set(slot(va), prot == 0 ? UserPage.inaccessible : entry(pa, prot))
+                    }
                 }
                 va += page
             }
@@ -500,11 +566,11 @@ enum UserSpace {
 
     static func accessible(_ va: UInt64, _ count: UInt64, writing: Bool = false) -> Bool {
         guard va < end, count <= end - va else { return false }
-        var current = va & ~mask
+        var current = va
         while current < va + count {
             let pte = RAM.get(slot(current))
-            if !permits(pte, writing: writing) { return false }
-            current += page
+            if !permits(pte, writing: writing && pte & copyOnWrite == 0) { return false }
+            current = (current & ~mask) + page
         }
         return true
     }
@@ -552,6 +618,13 @@ enum UserSpace {
 
     static func write(_ va: UInt64, _ count: UInt64, _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
         guard accessible(va, count, writing: true) else { return false }
+        // Kernel copyout bypasses the user's PTE. Validate the whole
+        // range first, then privatize every page before lending the span.
+        var current = va
+        while current < va + count {
+            if RAM.get(slot(current)) & copyOnWrite != 0 && !splitWrite(current) { return false }
+            current = (current & ~mask) + page
+        }
         RAM.edit(alias + va, Int(count), body)
         return true
     }

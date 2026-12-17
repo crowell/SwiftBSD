@@ -18,6 +18,44 @@ struct FrameAllocatorTests {
         precondition(allocated.count == FrameAllocator.capacity)
         for index in allocated { pool.release(index) }
         precondition(pool.free == FrameAllocator.capacity)
-        print("Physical frame allocation, exhaustion and reuse tests passed")
+        reservations(&pool)
+        print("Physical frame allocation, sharing, exhaustion and reuse tests passed")
+    }
+
+    static func reservations(_ pool: inout FrameAllocator) {
+        let capacity = FrameAllocator.capacity
+        let original = pool.take()!
+        precondition(!pool.shared(original))
+        for owners in 2...17 {
+            pool.retain(original)
+            precondition(pool.shared(original) && pool.free == capacity - owners)
+        }
+
+        // Consume all unreserved memory. The 16 physical frames left are
+        // available only after the respective shared mappings are released.
+        var live = Set([original])
+        while let frame = pool.take() { precondition(live.insert(frame).inserted) }
+        precondition(pool.free == 0 && live.count == capacity - 16)
+        for remaining in stride(from: 16, through: 1, by: -1) {
+            pool.release(original)
+            precondition(pool.free == 1 && pool.shared(original) == (remaining > 1))
+            let privateFrame = pool.take()!
+            precondition(live.insert(privateFrame).inserted)
+            precondition(!pool.shared(privateFrame) && pool.free == 0 && pool.take() == nil)
+        }
+        precondition(live.count == capacity)
+        // Only the final release can recycle the original frame.
+        pool.release(original)
+        precondition(pool.take() == original && !pool.shared(original))
+        for frame in live { pool.release(frame) }
+        precondition(pool.free == capacity)
+
+        // A child exiting without a write drops a reservation, not a frame.
+        let page = pool.take()!
+        pool.retain(page)
+        pool.release(page)
+        precondition(!pool.shared(page) && pool.free == capacity - 1)
+        pool.release(page)
+        precondition(pool.free == capacity)
     }
 }

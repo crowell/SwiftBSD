@@ -1,26 +1,43 @@
-// 256 MiB of physical frames, tracked independently from any process. Bits
-// set in the bitmap denote free pages. Never store links in user memory.
+// 256 MiB of physical frames. Set bits denote frames with no owners. Keep
+// all ownership metadata outside user memory and modify it on one CPU.
 struct FrameAllocator {
     static let capacity = 65536
     private var available = InlineArray<1024, UInt64>(repeating: .max)
+    private var owners = InlineArray<65536, UInt8>(repeating: 0)
     private var cursor = 0
+
+    // One charge per mapping. Each owner after the first reserves a future
+    // private frame, so ordinary allocations cannot exhaust a COW writer's
+    // budget. A split releases one share immediately before taking a frame.
     private(set) var free = capacity
 
     mutating func take() -> Int? {
         guard free != 0 else { return nil }
         while available[cursor] == 0 { cursor = (cursor + 1) % available.count }
         let bit = available[cursor].trailingZeroBitCount
+        let index = cursor * 64 + bit
         available[cursor] &= ~(1 << bit)
+        owners[index] = 1
         free -= 1
-        return cursor * 64 + bit
+        return index
     }
 
+    // Clone preflights the complete child's budget before retaining pages.
+    // Each physical page has at most one owner per process, with 17 slots.
+    mutating func retain(_ index: Int) {
+        precondition(free > 0 && owners[index] > 0 && owners[index] < 17)
+        owners[index] += 1
+        free -= 1
+    }
+
+    func shared(_ index: Int) -> Bool { owners[index] > 1 }
+
     mutating func release(_ index: Int) {
-        precondition(index >= 0 && index < Self.capacity)
-        let word = index / 64
-        let bit: UInt64 = 1 << (index % 64)
-        precondition(available[word] & bit == 0)
-        available[word] |= bit
+        precondition(owners[index] > 0)
+        owners[index] -= 1
         free += 1
+        if owners[index] == 0 {
+            available[index / 64] |= 1 << (index % 64)
+        }
     }
 }
