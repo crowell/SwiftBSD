@@ -353,7 +353,10 @@ system-uefi desktop-uefi smoke-system-uefi smoke-desktop-uefi system-image-uefi 
 .PHONY: test-desktop
 test-desktop: .build/test-DisplayNotes
 	$<
-test: test-desktop
+test: test-desktop test-system-mouse
+.PHONY: test-system-mouse
+test-system-mouse: .build/test-SystemMouse
+	$<
 
 .PHONY: check-notes
 check-notes: override DATA_DISK = @DISK@

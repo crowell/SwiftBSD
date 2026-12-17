@@ -429,7 +429,7 @@ struct Filesystem {
             case .usrShare: _ = entry("misc", .dir(.usrMisc))
             case .dev:
                 #if GRAPHICS && FRAMEBUFFER
-                if Framebuffer.available && (!entry("fb0", .framebuffer) || !entry("ttyv0", .video)) { return }
+                if Framebuffer.available && (!entry("fb0", .framebuffer) || !entry("ttyv0", .video) || !entry("sysmouse", .mouse)) { return }
                 #endif
                 guard entry("console", .console), entry("null", .null), entry("random", .random),
                       entry("tty", .tty), entry("ttyu0", .console), entry("urandom", .random) else { return }
@@ -473,7 +473,7 @@ struct Filesystem {
     private enum Node: Equatable {
         case dir(Directory), motd, binary, console, null, tty, zero, random
         #if GRAPHICS && FRAMEBUFFER
-        case framebuffer, video
+        case framebuffer, video, mouse
         #endif
         case world(Int, Bool), temporary(Int), base(Int)
         #if NETWORK
@@ -530,6 +530,7 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer: 39
             case .video: 40
+            case .mouse: 41
             #endif
             case .random: 38
             case .world(let index, _): UInt64(64 + index)
@@ -562,7 +563,7 @@ struct Filesystem {
         var mount: UInt64 {
             switch self {
             #if GRAPHICS && FRAMEBUFFER
-            case .framebuffer, .video: 2
+            case .framebuffer, .video, .mouse: 2
             #endif
             case .dir(.dev), .console, .null, .tty, .zero, .random: 2
             case .dir(.data): 4
@@ -585,7 +586,7 @@ struct Filesystem {
         var device: Bool {
             switch self {
             #if GRAPHICS && FRAMEBUFFER
-            case .framebuffer, .video: true
+            case .framebuffer, .video, .mouse: true
             #endif
             case .console, .null, .tty, .zero, .random: true
             default: false
@@ -613,7 +614,7 @@ struct Filesystem {
             case .binary, .world(_, true): 0o100555
             case .motd, .world(_, false): 0o100444
             #if GRAPHICS && FRAMEBUFFER
-            case .framebuffer, .video: 0o020600
+            case .framebuffer, .video, .mouse: 0o020600
             #endif
             case .console: Table.access { 0o020000 | $0.terminal.mode }
             case .null, .tty, .zero: 0o020666
@@ -663,7 +664,7 @@ struct Filesystem {
             }
             if self == .dir(.data) || self == .dir(.run) || self == .dir(.msgs) || self == .dir(.log) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
             #if GRAPHICS && FRAMEBUFFER
-            if self == .framebuffer || self == .video {
+            if self == .framebuffer || self == .video || self == .mouse {
                 return requested & 1 != 0 || (requested != 0 && uid != 0) ? 13 : nil
             }
             #endif
@@ -985,6 +986,7 @@ struct Filesystem {
                 #endif
                 #if GRAPHICS && FRAMEBUFFER
                 case .video: Framebuffer.vtClose(slot)
+                case .mouse: Framebuffer.mouseClose(slot)
                 #endif
                 #if NETWORK && LOCAL_SOCKETS
                 case .local(let i, _, _):
@@ -1602,6 +1604,9 @@ struct Filesystem {
         // A failed create or truncate must not consume a descriptor.
         guard Table.access({ $0.commitPending() }) else { return .error(5) }
         #endif
+        #if GRAPHICS && FRAMEBUFFER
+        if entry == .mouse && !Framebuffer.mouseOpen(slot) { return .error(16) }
+        #endif
         install(entry, flags: flags, at: target, slot: slot)
         return .value(UInt64(target))
     }
@@ -1742,7 +1747,8 @@ struct Filesystem {
         #endif
         #if GRAPHICS && FRAMEBUFFER
         case .framebuffer: return events & 0x41 // read returns EOF
-        case .video: return Framebuffer.poll() ? events & 0x41 : 0
+        case .video: return Framebuffer.ready(mouse: false) ? events & 0x41 : 0
+        case .mouse: return Framebuffer.ready(mouse: true) ? events & 0x41 : 0
         #endif
         #if NETWORK && LOCAL_SOCKETS
         case .local(let i, _, _): return Table.access { $0.local.poll(i, events) }
@@ -1808,7 +1814,7 @@ struct Filesystem {
             }
         #endif
         #if GRAPHICS && FRAMEBUFFER
-        case .video: return r.x8 == 3
+        case .video, .mouse: return r.x8 == 3
         #endif
         #if NETWORK && LOCAL_SOCKETS
         case .local:
@@ -2114,7 +2120,7 @@ struct Filesystem {
                 }
                 #if GRAPHICS && FRAMEBUFFER
                 // Like fbd(4), pixels are accessed via mmap, not write(2).
-                if file.node == .framebuffer || file.node == .video { return .error(45) }
+                if file.node == .framebuffer || file.node == .video || file.node == .mouse { return .error(45) }
                 #endif
                 if file.node == .console { return nil } // UART output is handled by the platform
                 var target = file
@@ -2153,11 +2159,12 @@ struct Filesystem {
                 return .value(UInt64(next))
             case 54:
                 #if GRAPHICS && FRAMEBUFFER
-                if file.node == .framebuffer || file.node == .video {
+                if file.node == .framebuffer || file.node == .video || file.node == .mouse {
                     guard uid == 0 else { return .error(13) }
                     if r.x1 == 0x4004_667a { return Framebuffer.number(r.x2, file.node == .video ? 4 : 0) }
                     if r.x1 != 0x8004_667e {
                         if file.node == .framebuffer { return Framebuffer.ioctl(r.x1, r.x2) }
+                        if file.node == .mouse { return Framebuffer.mouseIoctl(r.x1, r.x2) }
                         return Framebuffer.vtIoctl(r.x1, r.x2, slot: handle.slot, writable: file.flags & 3 != 0)
                     }
                 }
@@ -2213,9 +2220,9 @@ struct Filesystem {
                 if r.x8 == 3 {
                     #if GRAPHICS && FRAMEBUFFER
                     if file.node == .framebuffer { return .value(0) }
-                    if file.node == .video {
+                    if file.node == .video || file.node == .mouse {
                         guard uid == 0 else { return .error(13) }
-                        return Framebuffer.read(r.x1, r.x2)
+                        return Framebuffer.read(r.x1, r.x2, mouse: file.node == .mouse)
                     }
                     #endif
                     if case .channel(let i, _, _) = file.node { return Pipes.read(i, r.x1, r.x2) }
