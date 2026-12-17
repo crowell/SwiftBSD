@@ -342,9 +342,57 @@ struct DataVolume {
         }
     }
 
-    static func localParent(_ index: Int) -> Int? {
+    // pw(8) and pwd_mkdb(8) write regular sibling files and atomically
+    // rename them. Only these names, ownership and modes may shadow /etc.
+    enum Account {
+        case group, master, passwd, pwd, spwd
+
+        init?(_ name: Span<UInt8>, temporary: Bool) {
+            if !temporary {
+                if name.equals("group") { self = .group }
+                else if name.equals("master.passwd") { self = .master }
+                else if name.equals("passwd") { self = .passwd }
+                else if name.equals("pwd.db") { self = .pwd }
+                else if name.equals("spwd.db") { self = .spwd }
+                else { return nil }
+                return
+            }
+            if name.equals("pwd.db.tmp") { self = .pwd; return }
+            if name.equals("spwd.db.tmp") { self = .spwd; return }
+            let start: Int
+            if name.count == 12 && name.extracting(0..<6).equals("group.") {
+                self = .group
+                start = 6
+            } else if (name.count == 9 || name.count == 14) && name.extracting(0..<3).equals("pw.") {
+                if name.count == 14 {
+                    guard name.extracting(9..<14).equals(".orig") else { return nil }
+                    self = .passwd
+                } else { self = .master }
+                start = 3
+            } else { return nil }
+            for i in start..<(start + 6) {
+                switch name[i] {
+                case 48...57, 65...90, 97...122: break
+                default: return nil
+                }
+            }
+        }
+
+        var mode: UInt64 { self == .master || self == .spwd ? 0o600 : 0o644 }
+
+        func accepts(_ file: FilePermissions) -> Bool {
+            file.uid == 0 && file.gid == 0 && file.mode & ~mode == 0
+        }
+    }
+
+    static func accountParent(_ parent: Int) -> Bool {
+        parent <= -7 && BaseImage.path(-7 - parent, { $0.equals("/etc") }) == true
+    }
+
+    static func localParent(_ index: Int, accounts: Bool = false) -> Int? {
         let allowed = BaseImage.path(index) { path in
-            path.count >= 10 && path.count <= 128 &&
+            if accounts && path.equals("/etc") { return true }
+            return path.count >= 10 && path.count <= 128 &&
             path.extracting(0..<10).equals("/usr/local") && (path.count == 10 || path[10] == 47)
         }
         return allowed == true ? -7 - index : nil
@@ -353,13 +401,23 @@ struct DataVolume {
 
     // A package hook may append to the guest's list of login shells.
     // Permit precisely this existing regular file, never a directory or
-    // symlink. All other overlays remain confined to new /usr/local names.
+    // symlink. Desktop account updates have their own narrow rules.
     private static func overlayParent(_ parent: Int, child: Span<UInt8>, kind: UInt8) -> Int? {
         if kind == 0, child.equals("shells"), BaseImage.path(parent, { $0.equals("/etc") }) == true,
            let index = BaseImage.lookup(parent, child), BaseImage.stat(index)?.mode == 0o100644 {
             return -7 - parent
         }
         #if XFCE
+        if accountParent(-7 - parent) {
+            guard kind == 0 else { return nil }
+            if let account = Account(child, temporary: false) {
+                guard let id = BaseImage.lookup(parent, child),
+                      BaseImage.stat(id)?.mode == 0o100000 | account.mode else { return nil }
+            } else {
+                guard Account(child, temporary: true) != nil, BaseImage.lookup(parent, child) == nil else { return nil }
+            }
+            return -7 - parent
+        }
         return localParent(parent)
         #else
         return nil
@@ -461,6 +519,15 @@ struct DataVolume {
                       let ref = Self.restoreParent(record.extracting(384..<(384 + pathLength)),
                                               child: record.extracting(64..<(64 + length)),
                                               kind: record[2]) else { return false }
+                #if XFCE
+                if Self.accountParent(ref) {
+                    let leaf = name.bytes.span.extracting(0..<length)
+                    if !leaf.equals("shells") {
+                        guard let account = Account(leaf, temporary: false) ?? Account(leaf, temporary: true),
+                              account.accepts(FilePermissions(uid: uid, gid: gid, mode: mode)) else { return false }
+                    }
+                }
+                #endif
                 parentIndex = ref
             } else {
                 guard parent == 0 || Self.slots.contains(parent) else { return false }
@@ -556,7 +623,8 @@ struct DataVolume {
             #if PACKAGES && XFCE
             if let target = files[i].linked {
                 guard files[target].name.count > 0 && files[target].linked == nil &&
-                      !files[target].isDirectory && !files[target].isSymlink else { return false }
+                      !files[target].isDirectory && !files[target].isSymlink &&
+                      !Self.accountParent(files[target].parent) else { return false }
                 files[target].aliases += 1
             }
             #endif

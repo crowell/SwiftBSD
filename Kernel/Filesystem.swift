@@ -383,6 +383,17 @@ struct Filesystem {
             return temporaryParent
         }
 
+        #if PACKAGES && XFCE
+        // Lookups and readdir see the same merged directory. Unlike
+        // /usr/local, /etc is never a general-purpose writable parent.
+        var mergedParent: Int? {
+            if case .base(let index) = self, Filesystem.dataMounted {
+                return DataVolume.localParent(index, accounts: true)
+            }
+            return nil
+        }
+        #endif
+
         static func temporary(_ index: Int) -> Directory {
             #if PACKAGES
             if index <= -7 { return .base(-7 - index) }
@@ -511,7 +522,7 @@ struct Filesystem {
             if self == .root && name.equals("data") && Filesystem.dataMounted { return .dir(.data) }
             if let index = baseIndex {
                 #if PACKAGES && XFCE
-                if let parent = writableParent, let item = Table.access({ $0.diskChild(parent, name) }) {
+                if let parent = mergedParent, let item = Table.access({ $0.diskChild(parent, name) }) {
                     return item
                 }
                 #endif
@@ -544,7 +555,7 @@ struct Filesystem {
             if let index = baseIndex {
                 var more = true
                 #if PACKAGES && XFCE
-                let overlay = writableParent
+                let overlay = mergedParent
                 #endif
                 BaseImage.visit(index) { name, child in
                     #if PACKAGES && XFCE
@@ -555,7 +566,7 @@ struct Filesystem {
                     return more
                 }
                 #if PACKAGES && XFCE
-                if more, let parent = writableParent {
+                if more, let parent = mergedParent {
                     for i in Table.access({ $0.disk.active }) {
                         let item = Table.withVolume { volume -> (TemporaryFile.Name, Node)? in
                             guard volume[i].parent == parent && volume[i].name.count > 0 else { return nil }
@@ -794,7 +805,7 @@ struct Filesystem {
             case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random, .memoryDisk: 2
             case .dir(.data): 4
             #if PACKAGES && XFCE
-            case .dir(.base(let index)): Filesystem.dataMounted && DataVolume.localParent(index) != nil ? 4 : 1
+            case .dir(.base(let index)): Filesystem.dataMounted && DataVolume.localParent(index, accounts: true) != nil ? 4 : 1
             #endif
             case .dir(.scratch(let i)), .temporary(let i): Table.onDisk(i) ? 4 : Table.withVolume { $0[i].device }
             case .dir(.tmp), .dir(.run), .dir(.log), .dir(.msgs), .dir(.varTmp): 3
@@ -1377,7 +1388,8 @@ struct Filesystem {
             let parent = -7 - dir
             var free: Int?
             for i in DataVolume.slots {
-                if volume[i].parent == parent {
+                if volume[i].parent == parent,
+                   volume[i].name.bytes.span.extracting(0..<volume[i].name.count).equals("shells") {
                     shellList = (image, i)
                     return
                 }
@@ -2871,8 +2883,22 @@ struct Filesystem {
     }
 
     private func create(in dir: Directory, name: TemporaryFile.Name, mode: UInt64,
-                        uid: UInt64, directory: Bool, replacing whiteout: Int? = nil) -> Lookup {
-        guard let parent = dir.writableParent else { return .error(30) }
+                        uid: UInt64, directory: Bool, replacing whiteout: Int? = nil,
+                        regular: Bool = false) -> Lookup {
+        let parent: Int
+        if let writable = dir.writableParent { parent = writable }
+        else {
+            #if PACKAGES && XFCE
+            guard regular, let candidate = dir.mergedParent,
+                  let account = DataVolume.Account(name.bytes.span.extracting(0..<name.count), temporary: true)
+            else { return .error(30) }
+            guard account.accepts(FilePermissions(uid: uid, gid: groups.effective, mode: mode & ~mask & 0o777))
+            else { return .error(13) }
+            parent = candidate
+            #else
+            return .error(30)
+            #endif
+        }
         guard uid < UInt32.max && groups.effective < UInt32.max else { return .error(22) }
         if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
         return Table.access { table in
@@ -2982,7 +3008,9 @@ struct Filesystem {
             guard Node.dir(dir).mount == entry.mount else { return .error(18) }
             guard case .temporary(let i) = entry else { return .error(entry.mount == 1 ? 30 : 45) }
             #if PACKAGES && XFCE
-            if Table.onDisk(i) && entry.isSymlink { return .error(45) }
+            if Table.onDisk(i) && (entry.isSymlink || Table.withVolume({ DataVolume.accountParent($0[i].parent) })) {
+                return .error(45)
+            }
             #else
             guard !Table.onDisk(i) else { return .error(45) }
             #endif
@@ -3059,8 +3087,15 @@ struct Filesystem {
     // Removing an entry requires write and search on its parent. On a
     // sticky directory only root, the directory owner or the entry owner
     // may remove it. The file's own write bit does not control unlink.
-    private func removalError(_ index: Int, uid: UInt64) -> UInt64? {
+    private func removalError(_ index: Int, uid: UInt64, replacing: Bool = false) -> UInt64? {
         if Self.protectsMount(index) { return 16 }
+        #if PACKAGES && XFCE
+        if !replacing && Table.withVolume({ files in
+            let file = files[index]
+            return DataVolume.accountParent(file.parent) &&
+                DataVolume.Account(file.name.bytes.span.extracting(0..<file.name.count), temporary: true) == nil
+        }) { return 30 }
+        #endif
         #if MAC_BIBA
         if !groups.biba.effective.dominates(Node.temporary(index).biba) { return 13 }
         #endif
@@ -3173,7 +3208,7 @@ struct Filesystem {
                 // it with rename(2). Existing open base descriptors retain
                 // their immutable image. Unlink reveals the base name again.
                 guard !exchange, Table.onDisk(index), let info = BaseImage.stat(image),
-                      let overlay = DataVolume.localParent(info.parent) else { return .error(30) }
+                      let overlay = DataVolume.localParent(info.parent, accounts: true) else { return .error(30) }
                 guard from.directory == nil else { return .error(20) }
                 if let e = Node.dir(.base(info.parent)).access(3, uid: uid, groups: groups) { return .error(e) }
                 guard let leaf = BaseImage.path(image, { path -> TemporaryFile.Name in
@@ -3193,11 +3228,23 @@ struct Filesystem {
                 if from.directory == nil && entry.directory != nil { return .error(21) }
                 if from.directory != nil && entry.directory == nil { return .error(20) }
             }
-            if let e = removalError(old, uid: uid) { return .error(e) }
+            if let e = removalError(old, uid: uid, replacing: true) { return .error(e) }
             if !exchange && entry.directory != nil && !Self.empty(old) { return .error(66) }
             (parent, name) = Table.withVolume { ($0[old].parent, $0[old].name) }
             replaced = old
         }
+        #if PACKAGES && XFCE
+        if Table.withVolume({ files in
+            let item = files[index]
+            if !DataVolume.accountParent(parent) && !DataVolume.accountParent(item.parent) { return false }
+            guard uid == 0, !exchange, parent == item.parent, !item.isDirectory, !item.isSymlink,
+                  item.linked == nil, item.aliases == 0,
+                  let source = DataVolume.Account(item.name.bytes.span.extracting(0..<item.name.count), temporary: true),
+                  let account = DataVolume.Account(name.bytes.span.extracting(0..<name.count), temporary: false),
+                  source == account, account.accepts(item.attributes) else { return true }
+            return false
+        }) { return .error(30) }
+        #endif
         guard Table.onDisk(parent) == Table.onDisk(index) else { return .error(18) } // EXDEV
         if !Table.onDisk(index) && from.mount != Node.dir(.temporary(parent)).mount { return .error(18) }
         if from.directory != nil, let e = moveError(index, to: parent, uid: uid) { return .error(e) }
@@ -3508,7 +3555,8 @@ struct Filesystem {
         case .missing(let dir, let name, let whiteout):
             guard flags & 0x200 != 0 else { return .error(2) }
             guard flags & 0x20000 == 0 else { return .error(20) }
-            switch create(in: dir, name: name, mode: mode, uid: uid, directory: false, replacing: whiteout) {
+            switch create(in: dir, name: name, mode: mode, uid: uid, directory: false,
+                          replacing: whiteout, regular: true) {
             case .found(let item): entry = item
             case .error(let e): return .error(e)
             default: return .error(2)
@@ -4734,6 +4782,15 @@ struct Filesystem {
             attributes.mode = value & mask
         }
         if let i = entry.temporaryIndex {
+            #if PACKAGES && XFCE
+            if Table.withVolume({ files in
+                let file = files[i]
+                guard DataVolume.accountParent(file.parent) else { return false }
+                let leaf = file.name.bytes.span.extracting(0..<file.name.count)
+                return (DataVolume.Account(leaf, temporary: false) ??
+                        DataVolume.Account(leaf, temporary: true))?.accepts(attributes) == false
+            }) { return .error(1) }
+            #endif
             Table.edit(i) { $0[i].attributes = attributes }
             Table.access { $0.report(i, Inotify.attrib) }
         } else if let i = entry.watchIndex, i < 0 {

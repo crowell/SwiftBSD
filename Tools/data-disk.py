@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import os
+import re
 import stat
 import struct
 import tempfile
@@ -52,6 +53,16 @@ POOL_SLOTS = 8192
 LARGE_SLOTS = 131040  # slots 32..131071, including directories
 DIRECTORIES = (b"bin", b"lib", b"libexec", b"share", b"man", b"include", b"pkgdb", b"cache",
                b"repo", b"local", b"sbin", b"etc")
+
+
+def account_mode(name):
+    """Match the FreeBSD pw(8) and pwd_mkdb(8) names in DataVolume.Account."""
+    if name in (b"master.passwd", b"spwd.db", b"spwd.db.tmp") or re.fullmatch(rb"pw\.[a-zA-Z0-9]{6}", name):
+        return 0o600
+    if name in (b"group", b"passwd", b"pwd.db", b"pwd.db.tmp") or re.fullmatch(
+            rb"(group\.[a-zA-Z0-9]{6}|pw\.[a-zA-Z0-9]{6}\.orig)", name):
+        return 0o644
+    return None
 
 
 def desktop_format(gib):
@@ -113,17 +124,20 @@ def generation(disk, start, layout=DATA, *, copy_to=None):
                 parent |= record[5] << 16
             elif pooled and record[5]:
                 return 0
+        mode, uid, gid, size, crc = struct.unpack_from("<5Q", record, 8)
         if layout != DATA:
             n = record[3]
             if n:
                 path = bytes(record[384:384 + n])
                 local = layout.desktop and (path == b"/usr/local" or path.startswith(b"/usr/local/"))
                 shells = path == b"/etc" and name == b"shells" and kind == 0
-                if (parent or n > 128 or not (local or shells)
+                account = account_mode(name) if layout.desktop and path == b"/etc" else None
+                if account is not None and (kind or uid or gid or mode & ~account):
+                    return 0
+                if (parent or n > 128 or not (local or shells or account is not None)
                         or b"\0" in path or any(c in (b"", b".", b"..") for c in path[1:].split(b"/"))):
                     return 0
                 parent = path
-        mode, uid, gid, size, crc = struct.unpack_from("<5Q", record, 8)
         capacity = layout.slot_bytes
         payload = slot * capacity
         if pooled:
@@ -147,7 +161,7 @@ def generation(disk, start, layout=DATA, *, copy_to=None):
             if tag not in (b"SBSDBNK6", b"SBSDBNK7") or mode or size:
                 return 0
             links.add(struct.unpack_from("<Q", record, 56)[0])
-        if kind == 0:
+        if kind == 0 and parent != b"/etc":
             regular.add(32 + slot)
         if (kind > 3 or mode > (0o1777 if kind == 1 else 0o777)
                 or max(uid, gid) >= 0xffffffff or size > capacity or (kind == 1 and size)
