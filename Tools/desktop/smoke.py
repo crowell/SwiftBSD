@@ -36,7 +36,9 @@ def command(args, directory, serial):
                                    else ("base.elf" if arm else "Full.img"))
     if args.accel == "hvf" and not args.kernel:
         kernel = out / "x11-hvf.elf"
-    volume = directory / "probe.img"
+    if args.xfce and not args.kernel:
+        kernel = out / ("xfce-hvf.elf" if args.accel == "hvf" else "xfce.elf")
+    volume = directory / ("xfce.img" if args.xfce else "probe.img")
     for path in (kernel, volume):
         if not path.is_file() or "," in str(path):
             raise ValueError(f"missing or unsupported path: {path}")
@@ -44,6 +46,8 @@ def command(args, directory, serial):
              "-no-reboot", "-monitor", "none", "-qmp", "stdio", "-serial", "pipe:" + str(serial)]
     if not args.hold or args.vnc is not None:
         flags += ["-display", "none"]
+    elif args.xfce and sys.platform == "darwin":
+        flags += ["-display", "cocoa", "-name", "SwiftBSD Xfce"]
     if args.vnc is not None:
         flags += ["-vnc", f"127.0.0.1:{args.vnc}"]
     address = "0x80000000" if arm else "0x40000000"
@@ -95,7 +99,7 @@ class Console:
 
         return True
 
-    def run(self, line, expected=b"", diagnostic=False):
+    def run(self, line, expected=b"", diagnostic=False, quiet=False):
         start = len(self.log)
         self.send(line)
         self.send("echo result=$?")
@@ -106,8 +110,9 @@ class Console:
             print(result.decode("utf-8", "replace"))
         elif b"\nresult=0\n" not in result or expected not in result:
             raise RuntimeError(f"guest command failed: {line}")
-        else:
+        elif not quiet:
             print("PASS", line)
+        return result
 
 
 def input_events(console, directory, before):
@@ -171,6 +176,9 @@ EOF""")
     console.send("server=$!")
     console.until(b"scfb: SaveScreen done\n")
     console.run("xdpyinfo", b"1024x768 pixels")
+    if args.xfce:
+        xfce(console, directory, args)
+        return
     console.run("xsetroot -solid '#237b96'")
     console.send("xeyes -geometry 420x220+300+240 &")
     console.send("eyes=$!")
@@ -204,6 +212,86 @@ EOF""")
         console.session.deadline = time.monotonic() + 120
     console.run("kill $eyes")
     console.run("kill $server && wait $server", b"Server terminated successfully")
+
+
+def xfce(console, directory, args):
+    """Exercise the stock session manager. No test input during an interactive boot."""
+    session = console.session
+    if args.accel == "hvf" and b"Timer preemption online" not in console.log:
+        raise RuntimeError("GICv3 virtual timer did not initialize")
+    console.run(". /usr/local/etc/swiftbsd-xfce.sh")
+
+    def windows(*markers):
+        until = min(session.deadline, time.monotonic() + 15)
+        while time.monotonic() < until:
+            tree = console.run("xwininfo -root -tree", quiet=True)
+            if all(marker in tree for marker in markers):
+                return
+            time.sleep(0.2)
+        session.capture()
+        session.shot.replace(directory / "xfce-failed.ppm")
+        raise TimeoutError(f"missing Xfce windows {markers!r}")
+
+    windows(b'"Desktop": ("xfdesktop" "Xfdesktop")  1024x768', b'"Xfce4-panel")  1024x')
+    console.run("xprop -root _NET_SUPPORTING_WM_CHECK", b"(WINDOW): window id # 0x")
+    processes = console.run("ps -ax")
+    for name in (b"xfce4-session", b"xfsettingsd", b"xfwm4", b"xfce4-panel", b"xfdesktop", b"Thunar"):
+        if b"[" + name + b"]" not in processes:
+            raise RuntimeError(f"missing session component {name!r}")
+
+    # Check both the panel and the blue Xfce wallpaper in QEMU's scan-out.
+    while time.monotonic() < session.deadline:
+        frame = session.capture()
+        def pixel(x, y):
+            start = (1024 * y + x) * 3
+            return frame[start:start + 3]
+        if (max(pixel(700, 12)) < 120 and
+                all(pixel(x, y)[2] > pixel(x, y)[0] + 35
+                    for x in (150, 850) for y in (200, 600))):
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("Xfce did not paint its panel and wallpaper")
+    session.shot.replace(directory / "xfce.ppm")
+    print("PASS SwiftBSD arm64 Xfce desktop on", args.accel, flush=True)
+    if args.hold:
+        print("Close the QEMU window or press Enter in this terminal to stop.", flush=True)
+        # Continue draining the serial FIFO while the user interacts with
+        # the graphical desktop. A full FIFO can otherwise stall QEMU.
+        watch = [console.reader]
+        if sys.stdin.isatty():
+            watch.append(sys.stdin)
+        while session.guest.poll() is None:
+            ready = select.select(watch, [], [], 0.25)[0]
+            if console.reader in ready:
+                data = os.read(console.reader, 65536)
+                if b"FAIL " in data or b"Fatal server error:" in data:
+                    raise RuntimeError(data[-500:].decode("utf-8", "replace"))
+            if sys.stdin in ready:
+                sys.stdin.readline()
+                session.deadline = time.monotonic() + 30
+                return
+        return
+
+    # Click the text-editor launcher and verify the window manager sees
+    # Mousepad's transition to an unsaved document after a real keystroke.
+    session.pointer(114, 16, False)
+    time.sleep(0.35)
+    session.click(114, 16)
+    windows(b'"Untitled 1 - Mousepad"')
+    session.pointer(600, 450, False)
+    time.sleep(0.3)
+    session.type("swiftbsd")
+    windows(b'"*Untitled 1 - Mousepad"')
+    session.capture()
+    session.shot.replace(directory / "xfce-input.ppm")
+    print("PASS Xfce panel click and keyboard input in Mousepad")
+    for x, title in ((148, b'"tmp - Thunar"'), (185, b'"Settings": ("xfce4-settings-manager"')):
+        session.pointer(x, 16, False)
+        time.sleep(0.15)
+        session.click(x, 16)
+        windows(title)
+    print("PASS Thunar and Settings launch from the Xfce panel")
 
 
 def diagnose(console):
@@ -240,6 +328,10 @@ def smoke(args, directory, work):
                 graphics(console, directory, args)
             elif args.diagnose:
                 diagnose(console)
+            if guest.poll() is not None and args.hold and args.xfce:
+                if guest.returncode:
+                    raise RuntimeError("QEMU stopped with an error")
+                return
             console.send("/sbin/reboot -pq")
             console.until(b"System halted")
             if guest.wait(timeout=10):
@@ -254,6 +346,7 @@ def main():
     parser.add_argument("arch", choices=repository.ABI)
     parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--x11", action="store_true", help="start Xorg and verify real client pixels")
+    parser.add_argument("--xfce", action="store_true", help="start the FreeBSD Xfce session on arm64")
     parser.add_argument("--diagnose", action="store_true", help="also print unscored Xfce session failures")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
     parser.add_argument("--vnc", type=int, metavar="NUMBER", help="with --hold, use loopback-only VNC")
@@ -262,7 +355,9 @@ def main():
     args = parser.parse_args()
     if args.vnc is not None and (not args.hold or not 0 <= args.vnc <= 99):
         parser.error("--vnc requires --hold and a display number between 0 and 99")
-    if args.hold:
+    if args.xfce and args.arch != "arm64":
+        parser.error("the Xfce session currently requires arm64")
+    if args.hold or args.xfce:
         args.x11 = True
     if args.accel == "hvf" and (args.arch != "arm64" or not args.x11):
         parser.error("HVF needs --x11 on arm64")

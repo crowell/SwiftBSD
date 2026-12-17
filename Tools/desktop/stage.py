@@ -47,7 +47,7 @@ def selected(path, desktop=False):
         if name in {"bin/" + program for program in DESKTOP_BIN} or name.startswith((
                 "lib/xorg/modules/input/", "lib/xfce4/", "lib/gdk-pixbuf-2.0/",
                 "etc/xdg/", "share/xfce4/", "share/xfwm4/", "share/themes/Default/xfwm4/",
-                "share/glib-2.0/schemas/", "share/applications/", "share/desktop-directories/",
+                "share/glib-2.0/schemas/", "share/gtksourceview-4/", "share/applications/", "share/desktop-directories/",
                 "share/backgrounds/xfce/", "share/fonts/dejavu/", "share/dbus-1/services/",
                 "share/icons/hicolor/", "share/icons/Adwaita/")):
             return True
@@ -124,15 +124,26 @@ def image(abi, directory, rows, output, desktop=False):
                     if selected(item.name, desktop) and not item.isdir():
                         append_member(nodes, output, archive, item, machine, desktop)
     if desktop:
-        data = (secrets.token_hex(16) + "\n").encode("ascii")
-        entry = tarfile.TarInfo("./etc/machine-id")
-        entry.mode = 0o444
-        entry.size = len(data)
-        if b"/etc/machine-id" in nodes:
-            raise ValueError("release already provides machine-id")
-        nodes[b"/etc/machine-id"] = BASE["Node"](entry, output.tell(), len(data))
-        output.write(data)
-    for path in REQUIRED:
+        files = {
+            "/etc/machine-id": (secrets.token_hex(16) + "\n").encode("ascii"),
+            "/usr/local/etc/swiftbsd-xfce.sh": Path(__file__).with_name("session.sh").read_bytes(),
+        }
+        for path, data in files.items():
+            key = path.encode("ascii")
+            if key in nodes or len(data) > 65536:
+                raise ValueError(f"conflicting or excessive desktop configuration: {path}")
+            entry = tarfile.TarInfo("." + path)
+            entry.mode = 0o444
+            entry.size = len(data)
+            output.write(bytes(-output.tell() % 4096))
+            nodes[key] = BASE["Node"](entry, output.tell(), len(data))
+            output.write(data)
+    required = REQUIRED.copy()
+    if desktop:
+        required.update("/usr/local/bin/" + name for name in (
+            "xfdesktop", "xfsettingsd", "iceauth", "mousepad", "Thunar", "xfce4-settings-manager",
+            "glib-compile-schemas", "gdk-pixbuf-query-loaders", "xprop", "xwininfo"))
+    for path in required:
         if path.encode() not in nodes:
             raise ValueError(f"missing probe file: {path}")
     return BASE["finish"](machine, nodes, output)
