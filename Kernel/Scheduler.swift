@@ -14,6 +14,13 @@ struct Scheduler {
         var retry = false
         var firstRun = false
         var execed = false
+        var stopped = false
+        var jobEvent: UInt16?
+
+        mutating func stop(_ signal: UInt16) {
+            stopped = true
+            jobEvent = (signal << 8) | 0x7f
+        }
         var timeout: UInt64?
 
         func record(running: Bool) -> ProcessInfo.Record {
@@ -27,7 +34,7 @@ struct Scheduler {
             return ids.groups.withSupplementary { groups in
                 process.info.record(pid: process.pid, ppid: process.ppid, uid: process.uid,
                                     group: process.group, session: process.session,
-                                    tty: process.fs.controllingTTY, state: status,
+                                    tty: process.fs.controllingTTY, state: stopped ? .stopped : status,
                                     nice: process.resources.nice, loginClass: process.resources.loginClass.span,
                                     realUID: ids.realUID, savedUID: ids.savedUID, gid: ids.groups.effective,
                                     realGID: ids.realGID, savedGID: ids.savedGID, groups: groups)
@@ -81,7 +88,18 @@ struct Scheduler {
             guard requested == -1 || requested == child.process.pid ||
                   (requested == 0 && group == task.process.group) ||
                   (requested < -1 && -requested == group) else { continue }
-            guard case .zombie(let status) = child.state else { live = true; continue }
+            live = true
+            let status: UInt16
+            let reap: Bool
+            if case .zombie(let code) = child.state {
+                status = code
+                reap = true
+            } else if let event = child.jobEvent, r.x2 & (child.stopped ? 2 : 4) != 0 {
+                status = event
+                reap = false
+            } else {
+                continue
+            }
             if r.x1 != 0 && !UserSpace.write(r.x1, 4, { bytes in
                 bytes.update(repeating: 0)
                 bytes[0] = UInt8(truncatingIfNeeded: status)
@@ -90,7 +108,8 @@ struct Scheduler {
             if r.x3 != 0 && !UserSpace.write(r.x3, 144, { $0.update(repeating: 0) }) {
                 return .error(14)
             }
-            slots[i] = nil
+            if reap { slots[i] = nil }
+            else { slots[i]?.jobEvent = nil }
             return .value(child.process.pid)
         }
         if !live { return .error(10) }
@@ -148,6 +167,13 @@ struct Scheduler {
         slots[index] = target
     }
 
+    private mutating func notifyJobParent(_ pid: UInt64) {
+        guard pid > 0 else { return }
+        let i = Int(pid) - 1
+        if slots[i]?.process.signals.wantsJobEvents == true { post(20, to: i) }
+        if case .waiting = slots[i]?.state { slots[i]?.state = .ready }
+    }
+
     private mutating func kill(_ r: UserFrame, _ process: inout Process) -> ResultCode {
         let id = Int64(Int32(truncatingIfNeeded: r.x0))
         let signal = r.x1 & 0xffff_ffff
@@ -170,8 +196,27 @@ struct Scheduler {
         for i in 0..<slots.count {
             guard let target = slots[i]?.process, matches(target) else { continue }
             if process.uid != 0 && target.uid != process.uid { denied = true; continue }
-            post(signal, to: i)
             matched = true
+            if case .zombie = slots[i]?.state { continue }
+            var changed = false
+            if slots[i]?.process.signals.takeStop(signal) == true {
+                if slots[i]?.stopped == false {
+                    slots[i]?.stop(UInt16(signal))
+                    changed = true
+                }
+            } else {
+                if slots[i]?.stopped == true && (signal == 19 || signal == 9) {
+                    slots[i]?.stopped = false
+                    changed = signal == 19
+                    slots[i]?.jobEvent = changed ? 19 : nil
+                }
+                post(signal, to: i)
+            }
+            if changed {
+                if target.ppid == process.pid {
+                    if process.signals.wantsJobEvents { process.signals.post(20) }
+                } else { notifyJobParent(target.ppid) }
+            }
         }
         return matched ? .value(0) : .error(denied ? 1 : 3)
     }
@@ -196,7 +241,12 @@ struct Scheduler {
         }
         for _ in 0..<task.process.resources.sliceBudget {
             if !task.retry, let signal = task.process.signals.deliver(&task.frame) {
-                finish(&task, signal)
+                if SignalState.stops(UInt64(signal)) {
+                    task.stop(signal)
+                    notifyJobParent(task.process.ppid)
+                } else {
+                    finish(&task, signal)
+                }
                 return
             }
             if !task.retry, let signal = Process.trap(&task.frame, isChild: task.process.pid != root + 1) {
@@ -302,7 +352,7 @@ struct Scheduler {
             var pendingIO = false
             for distance in 1...slots.count {
                 let i = (previous + distance) % slots.count
-                guard let state = slots[i]?.state else { continue }
+                guard let state = slots[i]?.state, slots[i]?.stopped == false else { continue }
                 switch state {
                 case .ready: return i
                 case .io:
@@ -352,7 +402,8 @@ struct Scheduler {
                     slots[i]?.process.fs.onExit()
                     UserSpace.destroy(i)
                 }
-                return UInt64(status >> 8)
+                let signal = status & 0x7f
+                return signal == 0 ? UInt64(status >> 8) : 128 + UInt64(signal)
             }
             slots[active] = task
             active = next(after: active)

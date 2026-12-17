@@ -34,7 +34,28 @@ struct SignalState {
         (pending.lo & ~block.lo) != 0 || (pending.hi & ~block.hi) != 0
     }
 
+    static func stops(_ signal: UInt64) -> Bool {
+        signal == 17 || signal == 18 || signal == 21 || signal == 22
+    }
+
+    var wantsJobEvents: Bool { actions[19].flags & 8 == 0 } // !SA_NOCLDSTOP
+
+    // A default stop must leave any interrupted sleep or I/O intact.
+    // If blocked or caught, let the usual signal delivery path handle it.
+    mutating func takeStop(_ signal: UInt64) -> Bool {
+        guard Self.stops(signal), actions[Int(signal - 1)].handler == 0,
+              block.lo & (1 << (signal - 1)) == 0 else { return false }
+        remove(19)
+        remove(signal)
+        return true
+    }
+
     mutating func post(_ signal: UInt64) {
+        if signal == 19 {
+            remove(17); remove(18); remove(21); remove(22)
+        } else if Self.stops(signal) {
+            remove(19)
+        }
         guard signal > 0, signal <= 128, !ignored(signal) else { return }
         if signal <= 64 { pending.lo |= 1 << (signal - 1) }
         else { pending.hi |= 1 << (signal - 65) }
@@ -54,8 +75,8 @@ struct SignalState {
         return nil
     }
 
-    // Called before returning to user mode. Return a terminating signal
-    // when the default action is fatal or a handler cannot be installed.
+    // Called before returning to user mode. Return a stopping or terminating signal
+    // when the default action applies or a handler cannot be installed.
     mutating func deliver(_ r: inout UserFrame) -> UInt16? {
         while ready {
             let lo = pending.lo & ~block.lo

@@ -5,7 +5,7 @@ struct ProcessInfo {
     typealias Rows = InlineArray<17, Record?>
     fileprivate typealias Command = InlineArray<20, UInt8> // COMMLEN + NUL
     enum State: Equatable {
-        case running, runnable, sleeping
+        case running, runnable, sleeping, stopped
         case zombie(UInt16) // wait status, including signal bits
     }
 
@@ -73,6 +73,7 @@ struct ProcessInfo {
             switch state {
             case .running, .runnable: put(388, 2, 1) // SRUN
             case .sleeping: put(388, 3, 1) // SSLEEP
+            case .stopped: put(388, 4, 1) // SSTOP
             case .zombie(let status):
                 put(304, UInt64(status), 2) // ki_xstat
                 put(388, 5, 1) // SZOMB

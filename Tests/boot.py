@@ -24,6 +24,11 @@ commands += (b"trap 'echo caught-USR1' USR1; kill -USR1 $$; echo resumed=$?\n"
              b'/bin/sleep 0.01 && echo slept=$?\n')
 commands += (b'/bin/mkdir -p /tmp/a/b && cd /tmp/a/b && /bin/pwd\n'
              b'cd / && /bin/rmdir /tmp/a/b /tmp/a && echo cleaned=$?\n')
+if init:
+    # A foreground child stops itself. The parent must observe WUNTRACED,
+    # regain the terminal, and resume the child in the foreground.
+    commands += (b"/bin/sh -c 'kill -STOP $$; echo foreground-ok'\njobs\nfg\necho fg-exit=$?\n"
+                 b"/bin/sleep 30 & bg=$!; kill -STOP $bg; kill -KILL $bg; wait $bg; echo stop-kill=$?\n")
 if world:
     # FreeBSD ships no /etc/motd in base.txz. Keep this boot free of custom
     # files in /etc and exercise programs absent from the compact image.
@@ -88,6 +93,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             required = [b"pid=3 parent=2", b"System halted",
                         b"uid=0(root) gid=0(wheel) groups=0(wheel),5(operator)"]
             records = [b"1 0 init", b"2 1 login", b"3 2 sh", b"4 3 ps"]
+        required += [b"foreground-ok", b"fg-exit=0", b"stop-kill=137"]
         for record in records:
             if record.split() not in rows:
                 sys.exit("Missing process " + repr(record))

@@ -173,6 +173,10 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64 + 1088 + 72) == (5 << 32 | 17))
         precondition(UserSpace.word(64 + 1088 + 304) & 0xffff == 0x2a00)
         precondition(UserSpace.word(64 + 1088 + 388) & 255 == 5)
+        rows[7]?.state = .stopped
+        precondition(query(1, 5) == .value(0))
+        precondition(UserSpace.word(64 + 388) & 255 == 4)
+        UserSpace.put(32, 2 * 1088)
         rows[12]?.ppid = 1 // Reparented before init collects it.
         precondition(query(1, 17) == .value(0) && UserSpace.word(64 + 72) == (1 << 32 | 17))
         precondition(name(0) == "sleep")
