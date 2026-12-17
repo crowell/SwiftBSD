@@ -82,9 +82,12 @@ when the reported free count reaches zero. The handler invalidates the
 affected user and supervisor translations and retries the instruction
 within the current scheduling budget. A timer interrupt still preempts it.
 
-Full images map complete, aligned, executable pages directly from the
+Full images map complete, aligned, read-only data and code pages directly from the
 read-only release volume. This lets processes share the same physical
-code for libc and the dynamic linker, including across successive execs.
+pages of libc and the dynamic linker, including across successive execs.
+A write upgrade on private read-only data preflights the full range before
+replacing any direct mappings with writable copies. An inherited-zero child
+receives zero backing even when its parent maps read-only release data.
 Partial pages and memory beyond the end of a segment use zero-padded
 private frames. This prevents a mapping from exposing neighboring data.
 A guard reserves virtual space without taking a frame.

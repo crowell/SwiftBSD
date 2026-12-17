@@ -138,8 +138,31 @@ enum MemoryChecks {
               UserSpace.write(tail, 1, { $0[0] = 0 }), file[0] == 0x7f
         else { Console.failure("VM private image copies") }
 
-        // exec replaces both private copies. Count pages of the real ELF
-        // independently, charging partial RX pages at both segment edges.
+        // Whole read-only data pages use the immutable release directly.
+        // Granting write access must detach the page before either alias
+        // becomes writable, leaving other processes and the release intact.
+        guard UserSpace.change(base, 2 * page, nil),
+              UserSpace.installMapping(base, 2 * page, 1, file, replacing: false),
+              UserSpace.availableFrames == initial,
+              !UserSpace.change(base, page, 5), !UserSpace.write(base, 1, { _ in }),
+              UserSpace.inheritZero(tail, page), UserSpace.clone(into: 1),
+              UserSpace.availableFrames == initial - 1 else { Console.failure("VM data charge") }
+        UserSpace.activate(1)
+        guard UserSpace.read(tail, page, { bytes in
+                  for i in 0..<bytes.count where bytes[i] != 0 { return false }
+                  return true
+              }) == true, UserSpace.change(base, page, 0), UserSpace.change(base, page, 3),
+              UserSpace.availableFrames == initial - 2,
+              UserSpace.write(base, 1, { $0[0] = 42 }), file[0] == 0x7f
+        else { Console.failure("VM private data promotion") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.availableFrames == initial, UserSpace.read(base, 1, { $0[0] }) == 0x7f,
+              UserSpace.read(tail, 1, { $0[0] }) == file[Int(page)]
+        else { Console.failure("VM parent data") }
+
+        // Count private ELF pages independently, including the partial
+        // pages at both edges of each read-only or executable segment.
         guard let image = ELFImage.parse(file, machine: Platform.machine), UserSpace.load(image, file)
         else { Console.failure("VM ELF load") }
         var charged = (2 << 20) / Int(page) + 1 // stack and trampoline
@@ -147,7 +170,7 @@ enum MemoryChecks {
             guard let s = image.segment(at: i, in: file), s.memorySize > 0 else { continue }
             var va = s.address & ~(page - 1)
             while va < s.address + s.memorySize {
-                if s.flags != 5 || va < s.address || va + page > s.address + s.fileSize { charged += 1 }
+                if s.flags == 6 || va < s.address || va + page > s.address + s.fileSize { charged += 1 }
                 va += page
             }
         }

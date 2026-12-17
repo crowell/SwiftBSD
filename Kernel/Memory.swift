@@ -307,7 +307,7 @@ enum UserSpace {
         let policy = (inherit & UserPage.zeroOnFork) | (prot == 5 ? UserPage.executable : 0)
         let backing = pa | bits | policy
         let permanent = pa == zeroPage || pa >= Platform.imageStart
-        precondition(!permanent || (pa == zeroPage ? prot != 5 : prot == 5))
+        precondition(!permanent || (pa == zeroPage ? prot != 5 : (prot == 1 || prot == 5)))
         RAM.set(slot + tableBytes, permanent ? readProtected(backing) : backing)
         if pa == zeroPage && prot == 3 { RAM.set(slot, entry(pa, 1) | copyOnWrite) }
         else { RAM.set(slot, prot == 0 ? UserPage.inaccessible : entry(pa, prot)) }
@@ -353,10 +353,13 @@ enum UserSpace {
         RAM.set(slot + tableBytes, 0)
     }
 
-    private static func committedPages() -> Int {
+    private static func committedPages(forFork: Bool = false) -> Int {
         var count = 0
         let table = leaves + tableBytes
-        for i in 0..<(end / page) where charged(RAM.get(table + i * 8)) { count += 1 }
+        for i in 0..<(end / page) {
+            let old = RAM.get(table + i * 8)
+            if charged(old) || (forFork && old & UserPage.zeroOnFork != 0) { count += 1 }
+        }
         return count
     }
 
@@ -390,7 +393,7 @@ enum UserSpace {
         precondition(source != target)
         // Reserve one private page for every shared mapping. Fork can fail
         // for lack of memory, but a later write can always split its page.
-        guard committedPages() <= free else { return false }
+        guard committedPages(forFork: true) <= free else { return false }
         for i in 0..<(end / page) {
             let from = source + i * 8
             let to = target + i * 8
@@ -402,6 +405,13 @@ enum UserSpace {
                 continue
             }
             let old = RAM.get(from + tableBytes)
+            // INHERIT_ZERO on an immutable data page still needs private
+            // backing in the child. Its charge was included in the preflight.
+            if old & addressMask >= Platform.imageStart && old & UserPage.zeroOnFork != 0 {
+                unsafe frames.reserveZero()
+                bind(to, zeroPage, bits == UserPage.inaccessible ? 0 : 1, inherit: old)
+                continue
+            }
             if old & addressMask == zeroPage || !charged(old) {
                 if old & addressMask == zeroPage { unsafe frames.reserveZero() }
                 RAM.set(to + tableBytes, old)
@@ -458,9 +468,9 @@ enum UserSpace {
         return true
     }
 
-    // Only whole RX pages inside the validated file span qualify.
+    // Only whole R or RX pages inside the validated file span qualify.
     // Partial pages and BSS stay private and zero padded.
-    private struct TextPages {
+    private struct ImagePages {
         let first: UInt64
         let limit: UInt64
         let physical: UInt64
@@ -468,7 +478,7 @@ enum UserSpace {
 
         init?(_ va: UInt64, _ prot: UInt64, _ bytes: Span<UInt8>) {
             #if FULL_BASE
-            guard prot == 5, bytes.count >= page else { return nil }
+            guard prot == 1 || prot == 5, bytes.count >= page else { return nil }
             first = (va + mask) & ~mask
             limit = (va + UInt64(bytes.count)) & ~mask
             guard first < limit else { return nil }
@@ -486,20 +496,20 @@ enum UserSpace {
     }
 
     private static func mapBytes(_ va: UInt64, _ limit: UInt64, _ prot: UInt64,
-                                 _ data: Span<UInt8>, text: TextPages?) {
-        if let text {
-            map(va & ~mask, text.first, prot)
-            map(text.limit, limit, prot)
-            var address = text.first
-            while address < text.limit {
+                                 _ data: Span<UInt8>, direct: ImagePages?) {
+        if let direct {
+            map(va & ~mask, direct.first, prot)
+            map(direct.limit, limit, prot)
+            var address = direct.first
+            while address < direct.limit {
                 let leaf = slot(address)
-                let pa = text.physical + (address - text.first)
-                bind(leaf, pa, 5)
+                let pa = direct.physical + (address - direct.first)
+                bind(leaf, pa, prot)
                 address += page
             }
             flush_tlb()
-            RAM.copy(data.extracting(0..<Int(text.first - va)), to: alias + va)
-            RAM.copy(data.extracting(Int(text.limit - va)..<data.count), to: alias + text.limit)
+            RAM.copy(data.extracting(0..<Int(direct.first - va)), to: alias + va)
+            RAM.copy(data.extracting(Int(direct.limit - va)..<data.count), to: alias + direct.limit)
         } else {
             map(va & ~mask, limit, prot)
             flush_tlb()
@@ -524,10 +534,10 @@ enum UserSpace {
                   segment.flags == 4 || segment.flags == 5 || segment.flags == 6 else { return nil }
             previous = (limit + mask) & ~mask
             count += Int((previous - (va & ~mask)) / page)
-            if segment.flags == 5 {
+            if segment.flags == 4 || segment.flags == 5 {
                 let start = Int(segment.offset)
                 let data = bytes.extracting(start..<(start + Int(segment.fileSize)))
-                count -= TextPages(va, 5, data)?.count ?? 0
+                count -= ImagePages(va, segment.flags == 5 ? 5 : 1, data)?.count ?? 0
             }
         }
         return count
@@ -570,7 +580,7 @@ enum UserSpace {
             let prot = 1 | (UInt64(segment.flags) & 2) | (UInt64(segment.flags) & 1) << 2
             let start = Int(segment.offset)
             let data = bytes.extracting(start..<(start + Int(segment.fileSize)))
-            mapBytes(va, limit, prot, data, text: TextPages(va, prot, data))
+            mapBytes(va, limit, prot, data, direct: ImagePages(va, prot, data))
         }
     }
 
@@ -653,9 +663,9 @@ enum UserSpace {
         let pages = Int((limit - address) / page)
         if let data {
             let bytes = data.extracting(0..<min(Int(limit - address), data.count))
-            let text = TextPages(address, prot, bytes)
-            guard pages - (text?.count ?? 0) <= free else { return false }
-            mapBytes(address, limit, prot, bytes, text: text)
+            let direct = ImagePages(address, prot, bytes)
+            guard pages - (direct?.count ?? 0) <= free else { return false }
+            mapBytes(address, limit, prot, bytes, direct: direct)
             if prot == 5 { sync_code() }
         } else {
             guard pages <= free else { return false }
@@ -677,17 +687,22 @@ enum UserSpace {
         #endif
         var va = address
         if let prot {
+            var copies = 0
             while va < limit {
                 let bits = RAM.get(slot(va))
                 guard bits != 0 else { return false }
-                #if GRAPHICS && FRAMEBUFFER
                 let backing = RAM.get(slot(va) + tableBytes)
+                if prot == 3 && backing & addressMask >= Platform.imageStart {
+                    copies += 1
+                    guard copies <= free else { return false }
+                }
+                #if GRAPHICS && FRAMEBUFFER
                 if backing & video != 0 && (prot == 5 || (prot == 3 && backing & videoWrite == 0)) {
                     return false
                 }
                 #endif
                 // FreeBSD vm_map_protect skips regular guard entries.
-                if bits != UserPage.guardEntry && !UserPage.allows(prot, alias: RAM.get(slot(va) + tableBytes)) {
+                if bits != UserPage.guardEntry && !UserPage.allows(prot, alias: backing) {
                     return false
                 }
                 va += page
@@ -696,7 +711,15 @@ enum UserSpace {
         va = address
         while va < limit {
             if prot == nil { release(slot(va)) }
-            else if RAM.get(slot(va)) != UserPage.guardEntry { RAM.set(slot(va), 0) }
+            else if RAM.get(slot(va)) != UserPage.guardEntry {
+                RAM.set(slot(va), 0)
+                // Break the supervisor mapping too before changing its PA.
+                if prot == 3 {
+                    let backing = slot(va) + tableBytes
+                    let old = RAM.get(backing)
+                    if old & addressMask >= Platform.imageStart { RAM.set(backing, old & ~UInt64(1)) }
+                }
+            }
             va += page
         }
         flush_tlb()
@@ -716,7 +739,11 @@ enum UserSpace {
                     if prot == 3 {
                         // A read-only mapping may have been shared at fork.
                         // Restore both writable views immediately if exclusive.
-                        if unsafe pa == zeroPage || frames.shared(frameIndex(pa)) {
+                        if pa >= Platform.imageStart {
+                            let fresh = acquire()
+                            RAM.copy(from: pa, to: fresh, count: page)
+                            bind(slot(va), fresh, prot, inherit: backing)
+                        } else if unsafe pa == zeroPage || frames.shared(frameIndex(pa)) {
                             RAM.set(slot(va), entry(pa, 1) | copyOnWrite)
                         } else {
                             bind(slot(va), pa, prot, inherit: backing)
