@@ -12,6 +12,7 @@ import time
 
 
 # Fixed guest program names, source files and serial success markers.
+RCTL = (("rctl", "Tests/rctl.c"),)
 THREADS = (("pthread", "Tests/threads.c"),)
 IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"), ("socketat", "Tests/socketat.c"))
 ABI = tuple((p.stem, str(p)) for p in sorted(Path(__file__).with_name("abi").glob("*.c")))
@@ -36,7 +37,7 @@ def build(clang, archive, image, probes=THREADS):
         subprocess.run(["tar", "-xJf", "-", "-C", root, "./usr/include", "./usr/lib",
                         "./lib", "./libexec"], stdin=source, check=True)
         for name, path in probes:
-            links = ["-pthread"] if name in ("pthread", "altstack", "exterr", "sigwait") else []
+            links = ["-pthread"] if name in ("pthread", "altstack", "exterr", "sigwait", "rctl") else []
             if name == "mqueue": links = ["-lrt"]
             # fexecve this same probe after chroot without an ELF interpreter.
             mode = ["-static", "-Wl,-s"] if name == "chroot" else ["-fPIE", "-pie"]
@@ -98,6 +99,16 @@ def run(argv, probes=THREADS):
         for path in LINK_TARGETS:
             commands.extend([f"LD_TRACE_LOADED_OBJECTS=1 {path} -?", f"echo linked-{path}=$?"])
             expected.append(f"linked-{path}=0".encode())
+    if probes is RCTL:
+        # Target the shell to check rules set and read by separate rctl(8)
+        # processes, including inheritance by subsequently forked commands.
+        commands.extend(["/usr/bin/rctl -a process:$$:nthr:deny=2",
+                         "echo rctl-add=$?", "/usr/bin/rctl -l process:$$",
+                         "echo rctl-list=$?", "/usr/bin/rctl -u process:$$",
+                         "echo rctl-usage=$?", "/usr/bin/rctl -r process:$$",
+                         "echo rctl-remove=$?"])
+        expected.extend([b"rctl-add=0", b"rctl-list=0", b"rctl-usage=0",
+                         b"nthr=1", b"rctl-remove=0"])
     commands.append("/sbin/reboot -pq")
     script = ("\n".join(commands) + "\n").encode("ascii")
     output = bytearray()
@@ -134,6 +145,9 @@ def run(argv, probes=THREADS):
                 guest.kill()
     lines = output.splitlines()
     missing = [marker.decode() for marker in expected if marker not in lines]
+    if probes is RCTL and not any(line.startswith(b"process:") and
+                                  line.endswith(b":nthr:deny=2") for line in lines):
+        raise SystemExit("Missing thread limit in rctl output")
     if probes is ABI:
         listing = output.replace(b"\r", b"").partition(b"/sbin/kldstat -v\n")[2]
         verbose, _, rest = listing.partition(b"\nkldstat-status=0\n")
@@ -149,7 +163,7 @@ def run(argv, probes=THREADS):
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     action, _, suite = command.partition("-")
-    probes = {"": THREADS, "ipc": IPC, "abi": ABI}.get(suite)
+    probes = {"": THREADS, "ipc": IPC, "abi": ABI, "rctl": RCTL}.get(suite)
     if not probes or any(not name.isascii() or not name.isalnum() for name, _ in probes):
         raise SystemExit("Expected a known nonempty suite with alphanumeric probe names")
     if len(sys.argv) == 5 and action == "build":
@@ -157,4 +171,4 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 3 and action == "run":
         run(sys.argv[2:], probes)
     else:
-        raise SystemExit("usage: threads.py build[-ipc|-abi] CLANG BASE.txz TEST.img | run[-ipc|-abi] QEMU [flags...]")
+        raise SystemExit("usage: threads.py build[-ipc|-abi|-rctl] CLANG BASE.txz TEST.img | run[-ipc|-abi|-rctl] QEMU [flags...]")

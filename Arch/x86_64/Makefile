@@ -227,6 +227,15 @@ gaps-xfce: $(OUT)/XfceGaps.img $(XFCE_IMAGE) $(MACHINE)
 	python3 -u Tools/desktop/smoke.py x86_64 --system --kernel $< --qemu "$(QEMU_X86)"
 	python3 -B Tools/abi/gaps.py .build/xfce/amd64/session.log
 
+.PHONY: smoke-rctl
+$(OUT)/rctl.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DRACCT -emit-object $(KERNEL) -o $@
+$(OUT)/Control.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/rctl.o
+$(OUT)/rctl.img: Tests/threads.py Tests/rctl.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build-rctl $(CLANG) $(OUT)/base.txz $@
+smoke-rctl: $(OUT)/Control.img $(OUT)/rctl.img $(MACHINE)
+	python3 Tests/threads.py run-rctl $(X86_DEVICES) $(X86_VOLUME) -nic none
+
 .PHONY: observe-abi
 $(OUT)/observe.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DABI_OBSERVE -emit-object $(KERNEL) -o $@

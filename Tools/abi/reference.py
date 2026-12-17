@@ -99,7 +99,7 @@ def select_probes(cpu, volumes, only):
     # testing a subset. Renamed volumes must still contain one complete suite.
     producer = runpy.run_path(str(ROOT / "Tests/threads.py"))
     suites = {key.lower() + ".img": {name for name, _ in producer[key]}
-              for key in ("ABI", "THREADS", "IPC")}
+              for key in ("ABI", "THREADS", "IPC", "RCTL")}
     probes = {}
     for volume in volumes:
         extra = programs(volume, cpu)
@@ -168,7 +168,7 @@ def command(cpu, qemu, firmware, disk, payload_path, accel):
     return argv
 
 
-def run(cpu, argv, log):
+def run(cpu, argv, log, *, racct=False):
     deadline = time.monotonic() + 300
     buf = bytearray()
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -193,8 +193,13 @@ def run(cpu, argv, log):
             guest.stdin.flush()
         try:
             until(b"Autoboot in")
-            guest.stdin.write(b"2")
+            guest.stdin.write(b"3" if racct else b"2")
             guest.stdin.flush()
+            if racct:
+                until(b"OK ")
+                send("set kern.racct.enable=1")
+                until(b"OK ")
+                send("boot -s")
             until(b"RETURN for /bin/sh:")
             if b"188a89823921 GENERIC " + cpu.encode() not in buf:
                 raise RuntimeError(f"expected FreeBSD 15.2 RELEASE GENERIC {cpu}, see {log}")
@@ -242,6 +247,7 @@ def main():
     parser.add_argument("--also", type=Path, action="append", default=[],
                         help="include probes from an additional SwiftBSD volume")
     parser.add_argument("--only", nargs="+", default=[], help="run just these probe names")
+    parser.add_argument("--racct", action="store_true", help="enable kern.racct.enable at boot")
     parser.add_argument("--fetch", action="store_true", help="allow verified mini-memstick download")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
     parser.add_argument("--qemu")
@@ -252,7 +258,7 @@ def main():
     if not qemu:
         parser.error("Install the matching QEMU emulator")
     firmware = args.firmware or Path(qemu).resolve().parents[1] / "share/qemu"
-    image = args.image or (BUILD if arm else BUILD / "x86_64") / "abi.img"
+    image = args.image or (BUILD if arm else BUILD / "x86_64") / ("rctl.img" if args.racct else "abi.img")
     probes = select_probes(args.cpu, [image, *args.also], args.only)
     if args.only:
         print(f"Explicit reference subset: {', '.join(sorted(probes))}", flush=True)
@@ -265,7 +271,7 @@ def main():
         argv = command(args.cpu, qemu, firmware, disk, path, args.accel)
         log = CACHE / (args.cpu + ".log")
         print(f"Booting FreeBSD {args.cpu} with {len(probes)} probes, log {log}", flush=True)
-        return 0 if results(args.cpu, run(args.cpu, argv, log), probes) else 1
+        return 0 if results(args.cpu, run(args.cpu, argv, log, racct=args.racct), probes) else 1
 
 
 if __name__ == "__main__":

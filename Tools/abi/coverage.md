@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 376 | 8 | 30 |
-| native | arm64 | 414 | 373 | 8 | 33 |
+| native | amd64 | 414 | 381 | 8 | 25 |
+| native | arm64 | 414 | 378 | 8 | 28 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -356,11 +356,11 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 522 | `pselect` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 523 | `getloginclass` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 524 | `setloginclass` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
-| 525 | `rctl_get_racct` | absent | absent | — |
-| 526 | `rctl_get_rules` | absent | absent | — |
-| 527 | `rctl_get_limits` | absent | absent | — |
-| 528 | `rctl_add_rule` | absent | absent | — |
-| 529 | `rctl_remove_rule` | absent | absent | — |
+| 525 | `rctl_get_racct` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 526 | `rctl_get_rules` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 527 | `rctl_get_limits` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 528 | `rctl_add_rule` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 529 | `rctl_remove_rule` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 530 | `posix_fallocate` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 531 | `posix_fadvise` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 532 | `wait6` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |

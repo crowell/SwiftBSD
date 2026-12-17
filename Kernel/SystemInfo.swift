@@ -416,6 +416,7 @@ struct SystemInfo {
         case ifoff = 0x0400_0401_0402
         case ifoffEnabled = 0x0400_0401_0402_0400, ifoffLoop = 0x0400_0401_0402_0401
         case ifoffOther = 0x0400_0401_0402_0402, ifoffBPF = 0x0400_0401_0402_0403
+        case racct = 0x0001_0406_0400
         case devctlQueue = 0x0006_0401_0400
         #if NETWORK
         case inet = 0x0001_0405_0400
@@ -496,6 +497,7 @@ struct SystemInfo {
             case .osreldate: body("kern.osreldate")
             case .ident: body("kern.ident")
             case .build: body("kern.build_id")
+            case .racct: body("kern.racct.enable")
             case .devname: body("kern.devname")
             case .pidMax: body("kern.pid_max")
             case .machine: body("hw.machine")
@@ -594,6 +596,7 @@ struct SystemInfo {
             if Key.osreldate.withName({ name.equals($0) }) { return .osreldate }
             if Key.ident.withName({ name.equals($0) }) { return .ident }
             if Key.build.withName({ name.equals($0) }) { return .build }
+            if Key.racct.withName({ name.equals($0) }) { return .racct }
             if Key.devname.withName({ name.equals($0) }) { return .devname }
             if Key.pidMax.withName({ name.equals($0) }) { return .pidMax }
             if Key.machine.withName({ name.equals($0) }) { return .machine }
@@ -628,7 +631,7 @@ struct SystemInfo {
                  .dropSynFin, .broadcastEcho, .dropRedirect, .logRedirect, .forward,
                  .sourceRoute, .acceptSource, .arpProxy: body(2, "I")
             #endif
-            case .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
+            case .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
                  .pidMax, .osreldate, .maxProc, .maxFiles,
                  .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
             default: body(3, "A")
@@ -768,6 +771,12 @@ struct SystemInfo {
             let result = reply(min(space, 256)) { complete = random(&$0) }
             return complete ? result : .error(5)
         case .console: return string("ttyu0,/ttyu0,")
+        case .racct:
+            #if RACCT
+            return number(1)
+            #else
+            return number(0)
+            #endif
         case .jailed: return number(jailHost.isEmpty ? 0 : 1)
         case .jailName, .jailHostname: return string("256")
         case .jailPath: return string("1024")

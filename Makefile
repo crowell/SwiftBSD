@@ -512,6 +512,21 @@ check-stack: .build/xfce-system.o
 	python3 -B Tools/check-stack.py --objdump $(SWIFTBIN)llvm-objdump $< .build/x86_64/xfce-system.o
 
 # Keep the syscall survey out of release and ordinary benchmark images.
+.PHONY: smoke-rctl smoke-rctl-x86_64 check-rctl
+.build/rctl.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DRACCT -emit-object $(KERNEL) -o $@
+.build/rctl.elf: .build/rctl.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+.build/rctl.img: Tests/threads.py Tests/rctl.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+	python3 Tests/threads.py build-rctl $(CLANG) .build/base.txz $@
+smoke-rctl: .build/rctl.elf .build/rctl.img $(QEMU_DEP)
+	python3 Tests/threads.py run-rctl $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none
+smoke-rctl-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-rctl
+check-rctl: smoke-rctl smoke-rctl-x86_64
+	python3 -B Tools/abi/reference.py arm64 --racct $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 --racct $(REFERENCE_FLAGS)
+
 .PHONY: observe-abi observe-abi-arm64 observe-abi-amd64
 .build/observe.o: $(KERNEL) Arch/platform.h Makefile | .build
 	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DABI_OBSERVE -emit-object $(KERNEL) -o $@

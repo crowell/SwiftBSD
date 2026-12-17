@@ -65,6 +65,9 @@ struct Scheduler {
         var processWait: Filesystem.ProcessHold?
         var timerRead: Int?
         var sending: SendFile?
+        #if RACCT
+        var threadLimit: UInt64?
+        #endif
         var peers = 0
         var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
@@ -302,6 +305,9 @@ struct Scheduler {
                 updated = fs
             }
             var child = Task(process: parent.process, frame: parent.frame)
+            #if RACCT
+            child.threadLimit = parent.threadLimit
+            #endif
             child.attachments = parent.attachments
             if spawning {
                 // No page or SysV attachment references are duplicated.
@@ -885,6 +891,10 @@ struct Scheduler {
                 result = jails.call(r, process: &task.process, attachable: attachable)
                 if let jid = jails.removing { terminateJail(jid) }
                 wakeIO()
+            #if RACCT
+            case 525...529:
+                result = resourceControl(r, task: &task)
+            #endif
             case 45, 335:
                 let tid = task.tid
                 result = task.userTrace.call(r, process: task.process, tid: tid, name: task.threadName)
@@ -1784,6 +1794,9 @@ extension Scheduler {
     #endif
 
     private mutating func startThread(_ task: inout Task) -> ResultCode {
+        #if RACCT
+        if let limit = task.threadLimit, UInt64(task.peers + 1) >= limit { return .error(67) }
+        #endif
         guard nextID < 0x8000_0000 else { return .error(35) }
         for i in 0..<threads.count where threads[i] == nil {
             let id = nextID
@@ -2283,3 +2296,68 @@ extension Scheduler {
         }
     }
 }
+
+#if RACCT
+extension Scheduler {
+    // The running task is temporarily absent from slots. Read and update
+    // process rules here so fork, exec, exit and PID reuse stay serialized.
+    private mutating func resourceControl(_ r: UserFrame, task: inout Task) -> ResultCode {
+        guard task.process.uid == 0 && task.process.jid == 0 else { return .error(1) }
+        guard r.x1 > 0 else { return .error(22) }
+        guard r.x1 <= 4096 else { return .error(7) }
+        guard let filter = UserSpace.string(r.x0, limit: r.x1, tooLong: ResourceFilter(error: 63),
+                                           { ResourceFilter.parse($0) }) else { return .error(14) }
+        if let e = filter.error { return .error(e) }
+        if (r.x8 == 526 || r.x8 == 527) && r.x3 > 16 * 1024 * 1024 { return .error(7) }
+
+        var reply = ResourceReply()
+        if let pid = filter.pid {
+            guard pid > 0 && pid <= UInt64(slots.count) else { return .error(3) }
+            let i = Int(pid) - 1
+            if pid == task.process.pid {
+                return Self.resourceAction(r, filter: filter, target: &task, reply: &reply)
+            }
+            guard slots[i] != nil else { return .error(3) }
+            if case .zombie = slots[i]?.state { return .error(3) }
+            return Self.resourceAction(r, filter: filter, target: &slots[i]!, reply: &reply)
+        }
+
+        // A subjectless query enumerates every matching rule. Restrict
+        // wildcard removal to explicitly selected processes for now.
+        guard r.x8 == 526 else { return .error(r.x8 == 529 ? 45 : 22) }
+        for i in 0..<slots.count {
+            let pid = UInt64(i + 1)
+            if case .zombie = slots[i]?.state { continue }
+            let limit = pid == task.process.pid ? task.threadLimit : slots[i]?.threadLimit
+            if let limit, filter.matches(limit) { reply.rule(pid, limit) }
+        }
+        return reply.write(r)
+    }
+
+    private static func resourceAction(_ r: UserFrame, filter: ResourceFilter, target: inout Task,
+                                       reply: inout ResourceReply) -> ResultCode {
+        switch r.x8 {
+        case 525:
+            let hz = SystemInfo.frequency
+            guard hz > 0 else { return .error(5) }
+            let cpu = (target.processUsage.user &+ target.processUsage.system) / hz
+            let wall = (clock_ticks() &- target.started) / hz
+            reply.usage(cpu, wall, memory: target.process.memory, threads: target.peers + 1)
+        case 526, 527:
+            if let limit = target.threadLimit, r.x8 == 527 || filter.matches(limit) {
+                reply.rule(target.process.pid, limit)
+            }
+        case 528:
+            guard filter.denyThreads, let amount = filter.amount else { return .error(22) }
+            target.threadLimit = amount
+            return .value(0)
+        case 529:
+            guard let limit = target.threadLimit, filter.matches(limit) else { return .error(3) }
+            target.threadLimit = nil
+            return .value(0)
+        default: return .error(78)
+        }
+        return reply.write(r)
+    }
+}
+#endif
