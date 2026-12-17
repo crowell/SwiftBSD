@@ -176,6 +176,10 @@ def pack(source, output, site=None):
     nodes = payloads(source, output)
     if site is not None:
         add_site(nodes, output, site)
+    return finish(machine, nodes, output)
+
+
+def finish(machine, nodes, output):
     indices = index_nodes(nodes)
     output.write(bytes(-output.tell() % 8))
     table = output.tell()
