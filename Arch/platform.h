@@ -17,3 +17,7 @@ word guest_size(void);
 word writable_start(void);
 word run_user(UserFrame *frame);
 word cpu_random(void);
+unsigned char uart_read(void);
+#ifdef __x86_64__
+void initialize_user(void);
+#endif

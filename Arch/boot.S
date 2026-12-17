@@ -152,3 +152,11 @@ cpu_random:
     b.ne 1b
     mov x0, xzr
 2:  ret
+
+.global uart_read
+uart_read:
+    mov x1, #0x09000000
+1:  ldr w2, [x1, #24]
+    tbnz w2, #4, 1b
+    ldrb w0, [x1]
+    ret

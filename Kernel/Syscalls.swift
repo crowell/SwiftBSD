@@ -57,6 +57,28 @@ struct Process {
 
     mutating func dispatch(_ r: UserFrame) -> ResultCode {
         switch r.x8 {
+        case 3 where r.x0 == 0:
+            if r.x2 == 0 { return .value(0) }
+            var count = 0
+            let ok = UserSpace.write(r.x1, min(r.x2, 1024)) { bytes in
+                while count < bytes.count {
+                    let input = uart_read()
+                    if input == 4 { break }
+                    if input == 8 || input == 127 {
+                        if count > 0 {
+                            count -= 1
+                            Console.write("\u{8} \u{8}")
+                        }
+                        continue
+                    }
+                    let byte: UInt8 = input == 13 ? 10 : input
+                    bytes[count] = byte
+                    count += 1
+                    uart_write(byte)
+                    if byte == 10 { break }
+                }
+            }
+            return ok ? .value(UInt64(count)) : .error(14)
         case 4, 121:  // write, writev
             guard r.x0 == 1 || r.x0 == 2 else { return .error(9) }
             return r.x8 == 4 ? output(r.x1, r.x2) : writev(r.x1, r.x2)

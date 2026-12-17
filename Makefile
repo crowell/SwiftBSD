@@ -9,11 +9,12 @@ QFLAGS = -machine virt -cpu max -accel tcg -smp 1 -m 512M -nographic -monitor no
 SAFE = -swift-version 6 -strict-memory-safety -warnings-as-errors -parse-as-library
 SWIFTFLAGS = $(SAFE) -target aarch64-none-none-elf -enable-experimental-feature Embedded \
     -wmo -Osize -no-allocations -Xllvm -mattr=+strict-align -module-cache-path .build/cache \
-    -import-objc-header Arch/arm64.h -module-name SwiftBSD
+    -import-objc-header Arch/platform.h -module-name SwiftBSD
 KERNEL = $(wildcard Kernel/*.swift)
-OBJS = .build/boot.o .build/switch.o .build/kernel.o .build/guest.o
+OBJS = .build/boot.o .build/switch.o .build/guest.o
+QEMU_DEP = $(if $(filter .build/utm-qemu,$(QEMU)),$(QEMU))
 UTM = /Applications/UTM.app/Contents/Frameworks
-.PHONY: all run verify clean test
+.PHONY: all run verify clean test shell smoke
 all: .build/kernel.elf
 
 .build:
@@ -28,16 +29,25 @@ verify: | .build
 .build/%.o: Arch/%.S | .build
 	$(CLANG) -target aarch64-none-none-elf -c $< -o $@
 
-.build/kernel.o: $(KERNEL) Arch/arm64.h Makefile | .build
+.build/kernel.o: $(KERNEL) Arch/platform.h Makefile | .build
 	$(SWIFTC) $(SWIFTFLAGS) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 
-.build/kernel.elf: Arch/kernel.ld $(OBJS)
-	$(LD_LLD) -T $< --gc-sections -o $@ $(OBJS)
+.build/shell.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DINTERACTIVE $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+
+.build/%.elf: .build/%.o Arch/kernel.ld $(OBJS)
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(OBJS) $<
 
 .build/utm-qemu: Tools/utm-qemu.c | .build
 	clang -Wall -Wextra -Werror $< -F$(UTM) -Wl,-rpath,$(UTM) -framework qemu-aarch64-softmmu -o $@
 
-run: .build/kernel.elf $(if $(filter .build/utm-qemu,$(QEMU)),$(QEMU))
+smoke: .build/shell.elf $(QEMU_DEP)
+	python3 Tests/boot.py $(QEMU) $(QFLAGS) -kernel $<
+
+shell: .build/shell.elf $(QEMU_DEP)
+	$(QEMU) $(QFLAGS) -kernel $<
+
+run: .build/kernel.elf $(QEMU_DEP)
 	$(QEMU) $(QFLAGS) -kernel $<
 
 clean:

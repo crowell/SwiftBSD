@@ -91,13 +91,26 @@ struct ELFTests {
         inferred.put(code + 48, 1)
         inferred.put(code + 8, 271)
         precondition(ELFImage.parse(inferred.span)?.entry == image.entry)
+        var amd64 = bytes
+        amd64.put(18, 62, width: 2)
+        amd64.put(24, 0x40012f) // single-byte instruction at end of text
+        precondition(ELFImage.parse(amd64.span, machine: 62)?.entry == 0x40012f)
+        precondition(ELFImage.parse(amd64.span) == nil)
+        precondition(ELFImage.parse(bytes.span, machine: 62) == nil)
+        amd64.put(24, 0x400130)
+        precondition(ELFImage.parse(amd64.span, machine: 62) == nil)
+        amd64.put(18, 3, width: 2)
+        amd64.put(24, 0x400114)
+        precondition(ELFImage.parse(amd64.span, machine: 3) == nil)
         print("ELF parser tests passed")
 
-        if let path = CommandLine.arguments.dropFirst().first {
+        // Optional positional arguments: arm64 image, then amd64 image.
+        for (path, machine) in zip(CommandLine.arguments.dropFirst(), [UInt16(183), 62]) {
             let binary = Array(try Data(contentsOf: URL(fileURLWithPath: path)))
-            guard let real = ELFImage.parse(binary.span) else {
+            guard let real = ELFImage.parse(binary.span, machine: machine) else {
                 fatalError("unsupported static FreeBSD image at \(path)")
             }
+            precondition(ELFImage.parse(binary.span, machine: machine == 62 ? 183 : 62) == nil)
             let loads = (0..<real.phnum).compactMap { real.segment(at: $0, in: binary.span) }
             precondition(!loads.isEmpty)
             print("FreeBSD image: \(loads.count) segments, entry 0x\(String(real.entry, radix: 16))")

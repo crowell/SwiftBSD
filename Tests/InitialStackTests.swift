@@ -22,7 +22,11 @@ struct InitialStackTests {
         func build(_ first: StaticString?, _ second: StaticString?, at address: UInt64 = 0x7fff_f000) -> UInt64? {
             var span = bytes.mutableSpan
             return InitialStack.make(&span, base: address, image: image,
-                              program: "/rescue/sh", argument: first, second: second)
+                                     program: "/rescue/sh", argument: first, second: second)
+        }
+        func build(_ arguments: borrowing ExecArguments) -> UInt64? {
+            var span = bytes.mutableSpan
+            return InitialStack.make(&span, base: base, image: image, arguments: arguments)
         }
         func word(_ address: UInt64) -> UInt64 {
             let offset = Int(address - base)
@@ -32,18 +36,20 @@ struct InitialStackTests {
             let bytes = bytes[Int(address - base)...]
             return String(decoding: bytes[..<bytes.firstIndex(of: 0)!], as: UTF8.self)
         }
-        func check(_ first: StaticString?, _ second: StaticString?, _ expected: [String]) {
-            let sp = build(first, second)!
+        func check(_ sp: UInt64, _ expected: [String], env: [String] = ["PATH=/rescue"]) {
             precondition(sp % 16 == 0 && word(sp) == expected.count)
             let argv = sp + 8
             for (index, value) in expected.enumerated() {
                 precondition(string(word(argv + 8 * UInt64(index))) == value)
             }
             let envp = argv + 8 * UInt64(expected.count + 1)
-            precondition(word(envp - 8) == 0 && string(word(envp)) == "PATH=/rescue")
-            precondition(word(envp + 8) == 0)
+            precondition(word(envp - 8) == 0)
+            for (index, value) in env.enumerated() {
+                precondition(string(word(envp + 8 * UInt64(index))) == value)
+            }
             var aux = [UInt64: UInt64]()
-            var p = envp + 16
+            var p = envp + 8 * UInt64(env.count + 1)
+            precondition(word(p - 8) == 0)
             while word(p) != 0 {
                 precondition(aux.updateValue(word(p + 8), forKey: word(p)) == nil)
                 p += 16
@@ -54,16 +60,50 @@ struct InitialStackTests {
             precondition(aux[15] == word(argv) && aux[16] == nil && aux[17] == nil)
             precondition(aux[18] == 1502000 && aux[19] == 1 && aux[27] == 0)
             precondition(word(aux[20]!) == 4096 && aux[21] == 8)
-            precondition(aux[28] == word(sp) && aux[29] == argv && aux[30] == 1 && aux[31] == envp)
+            precondition(aux[28] == word(sp) && aux[29] == argv && aux[30] == UInt64(env.count) && aux[31] == envp)
             let ps = aux[32]!
             precondition(ps == base + 4096 - 32 && word(ps) == argv && word(ps + 8) == word(sp))
-            precondition(word(ps + 16) == envp && word(ps + 24) == 1)
+            precondition(word(ps + 16) == envp && word(ps + 24) == env.count)
             precondition(aux[35] == base + 4096 && aux[36] == 2 * 1024 * 1024)
         }
-        check("-c", "echo æ", ["/rescue/sh", "-c", "echo æ"])
-        check("", nil, ["/rescue/sh", ""])
-        check(nil, "test", ["/rescue/sh", "test"])
-        check(nil, nil, ["/rescue/sh"])
+        check(build("-c", "echo æ")!, ["/rescue/sh", "-c", "echo æ"])
+        check(build("", nil)!, ["/rescue/sh", ""])
+        check(build(nil, "test")!, ["/rescue/sh", "test"])
+        check(build(nil, nil)!, ["/rescue/sh"])
+
+        let empty = [UInt8]()
+        var args = ExecArguments()
+        precondition(build(args) == nil)
+        precondition(!args.append(empty.span, environment: true))
+        let argv = ["/rescue/echo", "", "æ"] + (1...20).map { String($0) }
+        let env = ["PATH=/rescue", "", "TERM=vt100"]
+        for value in argv {
+            precondition(args.append(Array(value.utf8).span, environment: false))
+        }
+        precondition(!args.append([1, 2, 0, 3].span, environment: true))
+        for value in env {
+            precondition(args.append(Array(value.utf8).span, environment: true))
+        }
+        precondition(!args.append(empty.span, environment: false))
+        check(build(args)!, argv, env: env)
+
+        // One argument, no environment, last NUL directly below ps_strings.
+        var full = ExecArguments()
+        let payload = [UInt8](repeating: 120, count: 3383)
+        precondition(!full.append((payload + [120]).span, environment: false))
+        precondition(full.append(payload.span, environment: false))
+        precondition(!full.append(empty.span, environment: true))
+        check(build(full)!, [String(decoding: payload, as: UTF8.self)], env: [])
+        precondition(bytes[4096 - 33] == 0)
+
+        // Each empty string still needs a pointer and a terminator.
+        var many = ExecArguments()
+        for _ in 0..<376 {
+            precondition(many.append(empty.span, environment: false))
+        }
+        precondition(!many.append(empty.span, environment: false))
+        check(build(many)!, [String](repeating: "", count: 376), env: [])
+
         precondition(build("x\0y", nil) == nil)
         precondition(build(nil, nil, at: base + 8) == nil)
         precondition(build(nil, nil, at: UInt64.max - 4095) == nil)

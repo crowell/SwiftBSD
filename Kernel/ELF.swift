@@ -1,4 +1,4 @@
-// Static FreeBSD/AArch64 executables only. Decoding bytes individually also
+// Static FreeBSD ELF64 executables only. Decoding bytes individually also
 // handles images in unaligned boot buffers without binding them as C structs.
 private extension Span where Element == UInt8 {
     func elf16(_ i: Int) -> UInt16 {
@@ -52,11 +52,19 @@ struct ELFImage {
         return ELFSegment(bytes, at: tableOffset + index * 56)
     }
 
-    static func parse(_ bytes: Span<UInt8>) -> ELFImage? {
+    static func parse(_ bytes: Span<UInt8>, machine: UInt16 = 183) -> ELFImage? {
+        // AArch64 instructions are fixed-width and aligned. An amd64 entry
+        // can start on any byte of an executable mapping.
+        let instruction: UInt64
+        switch machine {
+        case 183: instruction = 4 // EM_AARCH64
+        case 62: instruction = 1  // EM_X86_64
+        default: return nil
+        }
         guard bytes.count >= 64,
               bytes.elf32(0) == 0x464c457f,             // ELF magic
               bytes[4] == 2, bytes[5] == 1, bytes[6] == 1, bytes[7] == 9,
-              bytes.elf16(16) == 2, bytes.elf16(18) == 183, // ET_EXEC, EM_AARCH64
+              bytes.elf16(16) == 2, bytes.elf16(18) == machine, // ET_EXEC
               bytes.elf32(20) == 1,
               bytes.elf16(52) == 64, bytes.elf16(54) == 56 else { return nil }
 
@@ -64,7 +72,7 @@ struct ELFImage {
         let offset = bytes.elf64(32)
         let count = Int(bytes.elf16(56))
         let size = UInt64(count * 56)
-        guard entry & 3 == 0, count > 0, count != 0xffff,
+        guard entry & (instruction - 1) == 0, count > 0, count != 0xffff,
               offset >= 64, offset & 7 == 0,
               offset <= UInt64(bytes.count), size <= UInt64(bytes.count) - offset else { return nil }
 
@@ -80,8 +88,8 @@ struct ELFImage {
                 if load.memorySize == 0 { continue }
                 guard load.address >= end else { return nil }
                 end = load.address + load.memorySize
-                if load.flags & 1 != 0, entry >= load.address, load.fileSize >= 4,
-                   entry - load.address <= load.fileSize - 4 {
+                if load.flags & 1 != 0, entry >= load.address, load.fileSize >= instruction,
+                   entry - load.address <= load.fileSize - instruction {
                     hasEntry = true
                 }
                 // AT_PHDR must point at the actual file bytes mapped by a

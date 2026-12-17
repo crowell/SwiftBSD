@@ -24,5 +24,8 @@ func kernelMain() {
     Console.write("MMU online\n")
     launch("/rescue/echo", "hello", "SwiftBSD")
     launch("/rescue/sh", "-c", "echo FreeBSD shell; echo $((6 * 7)); pwd")
+    #if INTERACTIVE
+    launch("/rescue/sh", "-i", "+m")
+    #endif
     power_off()
 }

@@ -32,3 +32,7 @@ address space with a fixed physical backing region and a small syscall subset.
 No scheduler, persistent storage, networking, dynamic linker support, signal
 delivery or Capsicum yet. Unsupported calls return errors. The stack protector
 sentinel is diagnostic only. Do not rely on this kernel for isolation.
+
+Use `make shell` for an interactive serial shell (built-ins only at this
+stage), then type `exit` to shut down. `make smoke` checks the user-mode
+programs and sends an arithmetic command to the live shell over serial.
