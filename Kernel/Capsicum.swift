@@ -12,6 +12,9 @@ struct Capability {
     // immutable lists in a shared bank, so fork never copies a 2 KiB list.
     private var ioctls: UInt8 = 0
 
+    // pdfork and pdopenpid require explicit PD_PTRACE_CAP opt-in.
+    mutating func removeTraceRight() { second &= ~(1 << 24) }
+
     var restricted: Bool {
         first != Self.primary || second != Self.secondary || ioctls != 0 || fcntls != 0x78
     }
@@ -173,13 +176,14 @@ extension Filesystem {
              458...461, 463...466, 475...478, 480, 489...492, 494...497, 499...503,
              515...520, 522, 523, 530, 531, 533...537, 541, 542, 545...547, 550...552,
              554, 556, 559, 560, 563, 568, 569, 573, 575, 577...581, 583...587, 589,
-             591...595, 600...602:
+             591...595, 600...602, 605:
             return true
         case 28: // sendmsg: no explicit destination
             return UserSpace.read(r.x1, 8, { data in
                 for i in 0..<8 where data[i] != 0 { return false }
                 return true
             }) == true
+        case 26: return UInt32(truncatingIfNeeded: r.x0) == 0 // PT_TRACE_ME
         case 37, 456: return UInt32(truncatingIfNeeded: r.x0) == pid
         case 97: return UInt32(truncatingIfNeeded: r.x0) == 2 // IPv4 only
         case 133: return r.x4 == 0

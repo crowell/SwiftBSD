@@ -3986,6 +3986,10 @@ struct Filesystem {
                 $0.closedProcesses &= ~(1 << index)
             }
             install(.process(index), flags: (flags & 2 != 0 ? Self.closeOnExec : 0) | 2, at: fd, slot: slot)
+            if flags & 8 == 0 {
+                descriptors[fd]?.capability.removeTraceRight()
+                hasLimits = true
+            }
             Table.access { $0.files[slot]?.processDaemon = flags & 1 != 0 }
             return .value(UInt64(address == nil ? fd : index + 1))
         }

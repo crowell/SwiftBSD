@@ -148,7 +148,7 @@ struct WaitRequest {
     }
 
     func report(_ child: borrowing Process, code: UInt16, exited: Bool, exitValue: UInt32,
-                total: ResourceUsage, children: ResourceUsage) -> ResultCode {
+                total: ResourceUsage, children: ResourceUsage, trapped: Bool = false) -> ResultCode {
         let pid = child.pid, uid = child.uid
         if status != 0 && !UserSpace.write(status, 4, { $0.put(0, UInt64(code), width: 4) }) {
             return .error(14)
@@ -162,7 +162,7 @@ struct WaitRequest {
             let reason: UInt64
             let detail: UInt64
             if !exited {
-                reason = code == 19 ? 6 : 5 // CLD_CONTINUED or CLD_STOPPED
+                reason = trapped ? 4 : (code == 19 ? 6 : 5) // CLD_TRAPPED, CLD_CONTINUED, CLD_STOPPED
                 detail = code == 19 ? 19 : UInt64(code >> 8)
             } else if code & 127 != 0 {
                 reason = 2 // CLD_KILLED

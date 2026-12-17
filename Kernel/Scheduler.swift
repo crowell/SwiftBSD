@@ -148,6 +148,10 @@ struct Scheduler {
         var desktopSession = false
         #endif
         var jobEvent: UInt16?
+        // nil means untraced. A zero event mask still requests signal stops.
+        var traceMask: UInt64?
+        var traced: Bool { traceMask != nil }
+        var waitEventMask: UInt32 { stopped ? (traced ? 32 : 2) : 4 }
         var alarm = IntervalTimer()
         var barrier = MemoryBarrier()
         var setID: UInt64 = 1
@@ -159,6 +163,9 @@ struct Scheduler {
         mutating func procctl(_ r: UserFrame) -> ResultCode {
             guard r.x0 & 0xffff_ffff == 0, r.x1 == 0 || r.x1 == process.pid else { return .error(22) }
             switch r.x2 & 0xffff_ffff {
+            case 8: // PROC_TRACE_STATUS for this process
+                return UserSpace.write(r.x3, 4) { $0.put(0, traced ? process.ppid : 0, width: 4) }
+                    ? .value(0) : .error(14)
             case 11, 21: // PROC_PDEATHSIG_CTL and PROC_WXMAP_CTL
                 guard let n = UserSpace.read(r.x3, 4, { b in
                     UInt64(b[0]) | UInt64(b[1]) << 8 | UInt64(b[2]) << 16 | UInt64(b[3]) << 24
@@ -214,7 +221,7 @@ struct Scheduler {
                                     thread: .init(pid: process.pid, tid: tid, name: threadName,
                                                   priority: process.resources.normalPriority,
                                                   runnable: status == .runnable || status == .running),
-                                    threadCount: peers + 1, jid: process.jid)
+                                    threadCount: peers + 1, jid: process.jid, traced: traced)
             }
         }
     }
@@ -283,7 +290,6 @@ struct Scheduler {
         }
         if descriptor {
             guard flags & ~15 == 0 else { return .error(22) }
-            guard flags & 8 == 0 else { return .error(45) } // no PD_PTRACE_CAP support
         }
         var count: UInt64 = 1
         for i in 0..<slots.count where slots[i]?.process.uid == parent.process.uid { count += 1 }
@@ -394,7 +400,7 @@ struct Scheduler {
                 total.add(child.children)
             } else {
                 live = (child.process.pid, child.process.uid)
-                guard let event = child.jobEvent, request.options & (child.stopped ? 2 : 4) != 0 else { continue }
+                guard let event = child.jobEvent, request.options & child.waitEventMask != 0 else { continue }
                 status = event
                 exited = false
             }
@@ -407,7 +413,8 @@ struct Scheduler {
                 } else { slots[i]?.jobEvent = nil }
             }
             return request.report(child.process, code: status, exited: exited,
-                                  exitValue: child.exitValue, total: total, children: child.children)
+                                  exitValue: child.exitValue, total: total, children: child.children,
+                                  trapped: child.traced && child.stopped)
         }
         guard let live else { return .error(10) }
         return request.noEvent(pid: live.pid, uid: live.uid)
@@ -579,6 +586,8 @@ struct Scheduler {
     // must let the target run to take the fatal signal, without a continue event.
     private mutating func resumeJob(_ signal: UInt64, _ i: Int) -> Bool {
         guard signal == 19 || signal == 9, slots[i]?.stopped == true else { return false }
+        // SIGCONT cannot substitute for PT_CONTINUE on a trace stop.
+        if signal == 19 && slots[i]?.traced == true { return false }
         slots[i]?.stopped = false
         slots[i]?.jobEvent = signal == 19 ? 19 : nil
         return signal == 19
@@ -753,6 +762,7 @@ struct Scheduler {
         saveMap(task)
         UserSpace.destroy(Int(pid) - 1)
         detachMap(&task)
+        task.traceMask = nil
         task.state = .zombie(status)
         if task.waitByPID && task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
         for i in 0..<slots.count {
@@ -760,6 +770,12 @@ struct Scheduler {
                 slots[i]?.process.ppid = UInt64(root + 1)
                 if case .zombie = slots[i]?.state { continue }
                 slots[i]?.waitByPID = true
+                if slots[i]?.traced == true {
+                    // FreeBSD defaults kern.kill_on_debugger_exit to one.
+                    slots[i]?.traceMask = nil
+                    _ = sendToSlot(9, i)
+                    continue
+                }
                 if let signal = slots[i]?.deathSignal, signal != 0, sendToSlot(signal, i) == true {
                     notifyJobParent(UInt64(root + 1))
                 }
@@ -820,8 +836,8 @@ struct Scheduler {
                 wakeIO()
             }
             if task.extended.deferredClear && !task.extended.clear() { task.process.signals.post(11) }
-            if !task.retry, let signal = task.process.signals.deliver(&task.frame) {
-                if SignalState.stops(UInt64(signal)) {
+            if !task.retry, let signal = task.process.signals.deliver(&task.frame, traced: task.traced) {
+                if SignalState.stops(UInt64(signal)) || (task.traced && signal != 9) {
                     task.stop(signal)
                     if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
                     notifyJobParent(task.process.ppid)
@@ -887,10 +903,12 @@ struct Scheduler {
                 continue
             }
             switch r.x8 {
+            case 26, 605:
+                result = cooperativeTrace(r, task: &task)
             case 515...517, 533...537:
                 result = task.process.fs.capabilityCall(r)
             case 338, 436, 506, 507, 508, 597, 598:
-                let attachable = task.peers == 0 && task.borrowedVM == nil && !aio.pending
+                let attachable = !task.traced && task.peers == 0 && task.borrowedVM == nil && !aio.pending
                 result = jails.call(r, process: &task.process, attachable: attachable)
                 if let jid = jails.removing { terminateJail(jid) }
                 wakeIO()
@@ -1194,6 +1212,12 @@ struct Scheduler {
                     task.execed = true
                     terminalEvents(&task)
                     wakeIO()
+                    if task.traceMask == 1 { // PTRACE_EXEC
+                        task.stop(5)
+                        if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
+                        notifyJobParent(task.process.ppid)
+                        return
+                    }
                 }
                 continue
             case 544: result = task.procctl(r)
@@ -1541,7 +1565,6 @@ extension Scheduler {
         let flags = r.x1 & 0xffff_ffff
         if opening {
             guard flags & ~11 == 0 else { return .error(22) }
-            guard flags & 8 == 0 else { return .error(45) }
             pid = r.x0 & 0xffff_ffff
         } else {
             guard r.x2 & 0xffff_ffff == 0 else { return .error(22) }
@@ -1799,6 +1822,7 @@ extension Scheduler {
     #endif
 
     private mutating func startThread(_ task: inout Task) -> ResultCode {
+        guard !task.traced else { return .error(45) } // only single-thread trace stops
         #if RACCT
         if let limit = task.threadLimit, UInt64(task.peers + 1) >= limit { return .error(67) }
         #endif
@@ -2244,7 +2268,8 @@ extension Scheduler {
                 exited = true
                 total.add(target.children)
             } else if let value = target.jobEvent,
-                      request.options & (target.stopped ? 2 : 4) != 0 {
+                      request.options & target.waitEventMask != 0,
+                      !target.traced || target.process.ppid == task.process.pid {
                 code = value
                 exited = false
                 if request.options & 8 == 0 { slots[index]?.jobEvent = nil }
@@ -2252,7 +2277,8 @@ extension Scheduler {
                 return Self.sleepForProcess(index, request.options, &task)
             }
             let reply = request.report(target.process, code: code, exited: exited,
-                                       exitValue: target.exitValue, total: total, children: target.children)
+                                       exitValue: target.exitValue, total: total, children: target.children,
+                                       trapped: target.traced && target.stopped)
             if case .error = reply { return reply }
             return .value(0)
         }
@@ -2366,3 +2392,80 @@ extension Scheduler {
     }
 }
 #endif
+
+// Cooperative ptrace(2) and pdptrace(2). A child opts in, its own parent
+// consumes a wait event, then the parent may inspect thread IDs or resume.
+// No external attach, signal injection, register or memory operations.
+extension Scheduler {
+    private mutating func cooperativeTrace(_ r: UserFrame, task: inout Task) -> ResultCode {
+        let request = r.x0 & 0xffff_ffff
+        let descriptor = r.x8 == 605
+        if request == 0 { // PT_TRACE_ME always names the caller
+            guard !task.traced else { return .error(16) }
+            let parent = task.process.ppid
+            guard parent > UInt64(root + 1), parent <= UInt64(slots.count),
+                  let owner = slots.span[Int(parent - 1)], owner.process.jid == task.process.jid,
+                  owner.process.credentials.canDebug(task.process.credentials) else { return .error(1) }
+            guard task.peers == 0, task.borrowedVM == nil, task.waitByPID else { return .error(45) }
+            task.traceMask = 1 // PTRACE_DEFAULT = PTRACE_EXEC
+            return .value(0)
+        }
+
+        let pid: UInt64
+        if descriptor {
+            // Check the actual descriptor every time, including dup and SCM_RIGHTS.
+            // The descriptor pins the process slot even after PID-based reaping.
+            guard let rights = task.process.fs.capability(r.x1) else { return .error(9) }
+            guard rights.allows(0, 1 << 24) else { return .error(93) }
+            let lookup = task.process.fs.processID(r.x1, forWait: true)
+            guard case .value(let number) = lookup else { return lookup }
+            pid = number
+        } else {
+            pid = r.x1 & 0xffff_ffff
+        }
+        if pid == task.process.pid { return .error(request == 10 ? 22 : 1) }
+        guard pid > 0, pid <= UInt64(slots.count) else { return .error(3) }
+        let index = Int(pid - 1)
+        guard let child = slots.span[index], child.process.jid == task.process.jid,
+              !descriptor || child.hasDescriptor else { return .error(3) }
+        if case .zombie = child.state { return .error(3) }
+        let lwp = r.x2 & 0xffff_ffff
+        if descriptor && lwp != 0xffff_ffff && lwp != child.tid { return .error(3) }
+        guard task.process.credentials.canDebug(child.process.credentials) else { return .error(1) }
+        guard let mask = child.traceMask else { return .error(1) }
+        // WNOWAIT leaves jobEvent pending. A plain job stop does not confer
+        // any inspection rights, even on a parent with a process descriptor.
+        guard child.process.ppid == task.process.pid, child.stopped, child.jobEvent == nil else {
+            return .error(16)
+        }
+        let address = descriptor ? r.x3 : r.x2
+        let data = (descriptor ? r.x4 : r.x3) & 0xffff_ffff
+        switch request {
+        case 7, 11: // PT_CONTINUE, PT_DETACH
+            guard data <= 128 else { return .error(22) }
+            guard data == 0, request == 11 || address == 1 else { return .error(45) }
+            if request == 11 { slots[index]?.traceMask = nil }
+            slots[index]?.stopped = false
+            return .value(0)
+        case 14: // PT_GETNUMLWPS
+            return .value(UInt64(child.peers + 1))
+        case 15: // PT_GETLWPLIST
+            guard data > 0 && data <= Int32.max else { return .error(22) }
+            let tid = child.tid
+            return UserSpace.write(address, 4) { $0.put(0, tid, width: 4) } ? .value(1) : .error(14)
+        case 25: // PT_GET_EVENT_MASK
+            guard data == 4 else { return .error(22) }
+            return UserSpace.write(address, 4) { $0.put(0, mask, width: 4) } ? .value(0) : .error(14)
+        case 26: // PT_SET_EVENT_MASK
+            guard data == 4 else { return .error(22) }
+            guard let events = UserSpace.read(address, 4, { bytes in
+                UInt64(bytes[0]) | UInt64(bytes[1]) << 8 | UInt64(bytes[2]) << 16 | UInt64(bytes[3]) << 24
+            }) else { return .error(14) }
+            guard events & ~0x3f == 0 else { return .error(22) }
+            guard events <= 1 else { return .error(45) }
+            slots[index]?.traceMask = events
+            return .value(0)
+        default: return .error(45)
+        }
+    }
+}

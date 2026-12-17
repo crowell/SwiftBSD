@@ -174,7 +174,7 @@ struct SignalState {
 
     // Called before returning to user mode. Return a stopping or terminating signal
     // when the default action applies or a handler cannot be installed.
-    mutating func deliver(_ r: inout UserFrame) -> UInt16? {
+    mutating func deliver(_ r: inout UserFrame, traced: Bool = false) -> UInt16? {
         while ready {
             let lo = all.lo & ~block.lo
             // Check the word only with a deliverable signal and with this
@@ -194,6 +194,9 @@ struct SignalState {
             let signal = UInt64(next != 0 ? next.trailingZeroBitCount + 1 :
                                (all.hi & ~block.hi).trailingZeroBitCount + 65)
             let notice = take(signal)
+            // A cooperative trace stop consumes this delivery. The supported
+            // PT_CONTINUE and PT_DETACH requests both suppress the signal.
+            if traced && signal != 9 { return UInt16(signal) }
             if ignored(signal) { continue }
             let index = Int(signal - 1)
             let action = actions[index]

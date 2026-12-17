@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 385 | 11 | 18 |
-| native | arm64 | 414 | 382 | 11 | 21 |
+| native | amd64 | 414 | 387 | 11 | 16 |
+| native | arm64 | 414 | 384 | 11 | 19 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -41,7 +41,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 23 | `setuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 24 | `getuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 25 | `geteuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
-| 26 | `ptrace` | absent | absent | — |
+| 26 | `ptrace` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 27 | `recvmsg` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 28 | `sendmsg` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 29 | `recvfrom` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -433,7 +433,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 602 | `renameat2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 603 | `pdopenpid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 604 | `pddupfd` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 605 | `pdptrace` | absent | absent | — |
+| 605 | `pdptrace` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 
 ## Compatibility calls
 

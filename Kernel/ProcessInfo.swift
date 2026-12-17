@@ -24,6 +24,7 @@ struct ProcessInfo {
         var state: State
         var thread: Thread
         let threadCount: Int
+        let traced: Bool
         fileprivate let command: Command
         fileprivate let nice: Int32
         fileprivate let loginClass: InlineArray<18, UInt8>
@@ -78,7 +79,8 @@ struct ProcessInfo {
             put(184, savedGID)
             put(188, UInt64(groupCount), 2)
             for i in 0..<groupCount { put(192 + 4 * i, UInt64(groups[i])) }
-            put(368, 0x10000000 | (tty == nil ? 0 : 2) | (jid == 0 ? 0 : 0x01000000)) // P_INMEM, P_CONTROLT, P_JAILED
+            // P_INMEM, P_CONTROLT, P_JAILED, P_TRACED
+            put(368, 0x10000000 | (tty == nil ? 0 : 2) | (jid == 0 ? 0 : 0x01000000) | (traced ? 0x800 : 0))
             put(376, (pid == session ? 2 : 0) | (tty == nil ? 0 : 1)) // KI_SLEADER, KI_CTTY
             switch state {
             case .running, .runnable: put(388, 2, 1) // SRUN
@@ -162,7 +164,7 @@ struct ProcessInfo {
                 tty: Terminal? = nil, state: State, nice: Int32 = 0, loginClass: Span<UInt8> = .init(),
                 realUID: UInt64? = nil, savedUID: UInt64? = nil, gid: UInt64? = nil,
                 realGID: UInt64? = nil, savedGID: UInt64? = nil, groups: Span<UInt32> = .init(),
-                thread: Thread? = nil, threadCount: Int = 1, jid: UInt64 = 0) -> Record {
+                thread: Thread? = nil, threadCount: Int = 1, jid: UInt64 = 0, traced: Bool = false) -> Record {
         var login = InlineArray<18, UInt8>(repeating: 0)
         for i in 0..<min(loginClass.count, login.count - 1) {
             if loginClass[i] == 0 { break }
@@ -176,7 +178,7 @@ struct ProcessInfo {
         for i in 0..<copied { ids[i + 1] = groups[i] }
         let active = thread ?? Thread(pid: pid, tid: 100000 + pid, name: nil, priority: 83, runnable: true)
         return Record(pid: pid, ppid: ppid, uid: uid, jid: jid, group: group, session: session,
-                      tty: tty, state: state, thread: active, threadCount: threadCount,
+                      tty: tty, state: state, thread: active, threadCount: threadCount, traced: traced,
                       command: name, nice: nice, loginClass: login,
                       realUID: realUID ?? uid, savedUID: savedUID ?? uid,
                       realGID: realGID ?? effective, savedGID: savedGID ?? effective,
