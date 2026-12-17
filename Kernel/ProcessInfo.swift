@@ -2,7 +2,7 @@
 // is copied at exec time. No kernel pointers or Swift layouts cross the ABI.
 struct ProcessInfo {
     typealias Terminal = (device: UInt64, foreground: UInt64)
-    typealias Rows = InlineArray<17, Record?>
+    typealias Rows = ProcessSlots<Record?>
     fileprivate typealias Command = InlineArray<20, UInt8> // COMMLEN + NUL
     enum State: Equatable {
         case running, runnable, sleeping, stopped

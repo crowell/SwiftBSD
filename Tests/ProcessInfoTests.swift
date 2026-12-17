@@ -21,7 +21,7 @@ extension MutableSpan where Element == UInt8 {
 
 // Bounded host-side guest memory, large enough for a full process table.
 enum UserSpace {
-    static let limit: UInt64 = 20 << 10
+    static let limit: UInt64 = 36 << 10
     private static let page = Mutex([UInt8](repeating: 0xaa, count: Int(limit)))
     static func read<T>(_ va: UInt64, _ n: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         guard va > 0, va < limit, n <= limit - va else { return nil }
@@ -204,15 +204,16 @@ struct ProcessInfoTests {
         precondition(query() == .error(14))
 
         request = UserFrame()
+        let count = UInt64(rows.count)
         for i in 0..<rows.count {
             rows[i] = info.record(pid: UInt64(i + 1), ppid: UInt64(i), uid: 0, group: 0, session: 0,
-                                  state: i == 16 ? .running : .sleeping)
+                                  state: i == rows.count - 1 ? .running : .sleeping)
         }
-        precondition(query() == .value(0) && UserSpace.word(32) == 17 * 1088)
+        precondition(query() == .value(0) && UserSpace.word(32) == count * 1088)
         request.x2 = 64
-        precondition(query() == .value(0) && UserSpace.word(32) == 17 * 1088)
-        precondition(UserSpace.word(64 + 16 * 1088 + 72) == (16 << 32 | 17))
-        precondition(UserSpace.word(64 + 17 * 1088) == 0xaaaa_aaaa_aaaa_aaaa)
+        precondition(query() == .value(0) && UserSpace.word(32) == count * 1088)
+        precondition(UserSpace.word(64 + (count - 1) * 1088 + 72) == ((count - 1) << 32 | count))
+        precondition(UserSpace.word(64 + count * 1088) == 0xaaaa_aaaa_aaaa_aaaa)
         print("Process sysctl tests passed")
     }
 }

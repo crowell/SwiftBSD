@@ -200,7 +200,7 @@ enum UserSpace {
     // Each process owns two sets of leaf tables. User mode sees the requested
     // protections. The supervisor alias is always NX and never user accessible.
     // The upper levels, kernel and direct physical mapping remain resident.
-    static let pidMax: UInt64 = 17
+    static let pidMax = ProcessCapacity.count
     private static let poolEnd = pool + UInt64(FrameAllocator.capacity) * page
     #if arch(x86_64)
     // Place this virtual view in its own PDPT slot, between the read-only
@@ -212,6 +212,11 @@ enum UserSpace {
     #endif
     private static let tableBytes = end / block * page
     private static let tables = root + (2 << 20)
+    // The first 17 slots fit below virtio DMA. Leave [root+20, root+32)
+    // MiB for DMA and [root+32, root+33) for UEFI bootstrap page tables.
+    // Additional pairs end just before the firmware map at root+48 MiB.
+    private static let firstSlots: UInt64 = 17
+    private static let extraTables = root + (33 << 20)
     private static let current = root + (1 << 20)
     // A dedicated page between the current-root word and the leaf
     // tables. Neither the user nor its supervisor alias can write it.
@@ -229,11 +234,14 @@ enum UserSpace {
 
     private static func initializeTables() {
         #if VIRTIO
-        precondition(tables + 2 * tableBytes * pidMax <= VirtioDMA.storage)
+        precondition(tables + 2 * tableBytes * firstSlots <= VirtioDMA.storage)
+        precondition(VirtioDMA.entropy + (4 << 20) <= extraTables)
         #endif
+        precondition(extraTables + 2 * tableBytes * (pidMax - firstSlots) <= root + (48 << 20))
+        precondition(root + (48 << 20) <= pool)
         precondition(poolEnd <= Platform.imageStart)
         precondition(alias + end <= Platform.imageStart || alias >= Platform.imageStart + (1 << 30))
-        RAM.zero(tables, 2 * tableBytes * pidMax)
+        for i in 0..<Int(pidMax) { RAM.zero(base(i), 2 * tableBytes) }
         RAM.zero(zeroPage, page)
         RAM.set(current, 0)
         activate(0)
@@ -241,7 +249,9 @@ enum UserSpace {
 
     private static func base(_ index: Int) -> UInt64 {
         precondition(index >= 0 && index < pidMax)
-        return tables + UInt64(index) * 2 * tableBytes
+        let i = UInt64(index)
+        if i >= firstSlots { return extraTables + (i - firstSlots) * 2 * tableBytes }
+        return tables + i * 2 * tableBytes
     }
 
     static func activate(_ index: Int) {

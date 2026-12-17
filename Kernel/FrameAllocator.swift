@@ -46,9 +46,9 @@ struct FrameAllocator {
     }
 
     // Clone preflights the complete child's budget before retaining pages.
-    // Each physical page has at most one owner per process, with 17 slots.
+    // Each physical page has at most one owner per process.
     mutating func retain(_ index: Int) {
-        precondition(free > 0 && owners[index] > 0 && owners[index] < 17)
+        precondition(free > 0 && owners[index] > 0 && owners[index] < ProcessCapacity.count)
         owners[index] += 1
         free -= 1
     }

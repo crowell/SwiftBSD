@@ -2,6 +2,36 @@
 // Run immediately after UserSpace.initialize(), before the first executable.
 // These checks use the guest's real leaf tables, physical frames and MMU.
 enum MemoryChecks {
+    #if XFCE
+    static func run() {
+        let initial = UserSpace.availableFrames
+        let page = UserSpace.end - 4096
+        // The final leaf exercises the end of each table, including both
+        // sides of the reserved DMA region and the last PID.
+        guard UserSpace.pidMax == 32, ProcessResources().processLimit == 32,
+              UserSpace.populate(page, 4096, 3),
+              UserSpace.write(page, 1, { $0[0] = 0xaa }) else { Console.failure("VM slot setup") }
+        for i in 1..<32 {
+            guard UserSpace.clone(into: i) else { Console.failure("VM slot clone") }
+        }
+        for i in 0..<32 {
+            UserSpace.activate(i)
+            guard UserSpace.availableFrames == initial - 32,
+                  UserSpace.read(page, 1, { $0[0] }) == 0xaa,
+                  UserSpace.write(page, 1, { $0[0] = UInt8(i) })
+            else { Console.failure("VM slot split") }
+        }
+        for i in 0..<32 {
+            UserSpace.activate(i)
+            guard UserSpace.read(page, 1, { $0[0] }) == UInt8(i)
+            else { Console.failure("VM slot isolation") }
+        }
+        UserSpace.activate(0)
+        for i in 0..<32 { UserSpace.destroy(i) }
+        guard UserSpace.availableFrames == initial else { Console.failure("VM slot cleanup") }
+        Console.write("VM checked 32 process slots\nVM checks passed\n")
+    }
+    #else
     static func run() {
         let page: UInt64 = 4096
         let base = AnonymousMemory.lowerBound
@@ -106,6 +136,7 @@ enum MemoryChecks {
         #endif
         Console.write("VM checks passed\n")
     }
+    #endif
 
     #if FULL_BASE
     private static func text(_ file: Span<UInt8>, base: UInt64, page: UInt64, initial: Int) {

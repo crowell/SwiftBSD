@@ -93,7 +93,7 @@ struct Scheduler {
         }
     }
 
-    private var slots = InlineArray<17, Task?>(repeating: nil)
+    private var slots = ProcessSlots<Task?>(repeating: nil)
     private var root = 0
     private var uuids = SystemInfo.UUIDGenerator()
 

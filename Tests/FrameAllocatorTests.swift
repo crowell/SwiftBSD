@@ -34,17 +34,18 @@ struct FrameAllocatorTests {
         let capacity = FrameAllocator.capacity
         let original = pool.take()!
         precondition(!pool.shared(original))
-        for owners in 2...17 {
+        let slots = Int(ProcessCapacity.count)
+        for owners in 2...slots {
             pool.retain(original)
             precondition(pool.shared(original) && pool.free == capacity - owners)
         }
 
-        // Consume all unreserved memory. The 16 physical frames left are
+        // Consume all unreserved memory. The remaining physical frames are
         // available only after the respective shared mappings are released.
         var live = Set([original])
         while let frame = pool.take() { precondition(live.insert(frame).inserted) }
-        precondition(pool.free == 0 && live.count == capacity - 16)
-        for remaining in stride(from: 16, through: 1, by: -1) {
+        precondition(pool.free == 0 && live.count == capacity - (slots - 1))
+        for remaining in stride(from: slots - 1, through: 1, by: -1) {
             pool.release(original)
             precondition(pool.free == 1 && pool.shared(original) == (remaining > 1))
             let privateFrame = pool.take()!
