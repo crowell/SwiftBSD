@@ -100,6 +100,8 @@ def payload(path, probes):
     script = ["#!/bin/sh", "ulimit -c 0", "cd /tmp || exit 2", "export STOCK_FREEBSD_TEST=1"]
     if "ksem" in probes:
         script.append("kldload -n sem")
+    if "mqueue" in probes:
+        script.append("kldload -n mqueuefs")
     with tarfile.open(path, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         def add(name, contents):
             entry = tarfile.TarInfo(name)

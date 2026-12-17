@@ -2,7 +2,7 @@
 // count in place of the sender credentials. Only the kernel sets the code.
 struct SignalNotice {
     static let user: UInt32 = 0x10001, queued: UInt32 = 0x10002, lwp: UInt32 = 0x10007
-    static let timer: UInt32 = 0x10003
+    static let timer: UInt32 = 0x10003, message: UInt32 = 0x10005
     var code: UInt32 = 0
     fileprivate var number: UInt32 = 0
     private var source: UInt32 = 0
@@ -14,6 +14,12 @@ struct SignalNotice {
         self.code = code
         source = UInt32(truncatingIfNeeded: process.pid)
         detail = UInt32(truncatingIfNeeded: process.credentials.realUID)
+        self.value = value
+    }
+
+    init(mqd: UInt32, value: UInt64) {
+        code = Self.message
+        source = mqd
         self.value = value
     }
 
@@ -30,8 +36,9 @@ struct SignalNotice {
 
     var timerID: UInt32? { code == Self.timer ? source : nil }
     var timerInfo: UInt64 { code == Self.timer ? UInt64(source) | UInt64(detail) << 32 : 0 }
+    var reason: UInt64 { code == Self.message ? UInt64(source) : timerInfo }
     var uid: UInt32 { code == Self.timer ? 0 : detail }
-    var origin: UInt64 { code == Self.timer ? UInt64(code) : UInt64(code) | UInt64(source) << 32 }
+    var origin: UInt64 { code == Self.timer || code == Self.message ? UInt64(code) : UInt64(code) | UInt64(source) << 32 }
 
     func store(_ signo: UInt64, at address: UInt64) -> Bool {
         UserSpace.write(address, 80) { bytes in
@@ -40,7 +47,7 @@ struct SignalNotice {
             bytes.storeWord(origin, at: 8)
             bytes.storeWord(UInt64(uid), at: 16)
             bytes.storeWord(value, at: 32)
-            bytes.storeWord(timerInfo, at: 40)
+            bytes.storeWord(reason, at: 40)
         }
     }
 }

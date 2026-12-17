@@ -37,6 +37,7 @@ def build(clang, archive, image, probes=THREADS):
                         "./lib", "./libexec"], stdin=source, check=True)
         for name, path in probes:
             links = ["-pthread"] if name in ("pthread", "altstack", "exterr", "sigwait") else []
+            if name == "mqueue": links = ["-lrt"]
             subprocess.run([clang, f"--target={cpu}-unknown-freebsd15.2", f"--sysroot={root}",
                             "-fuse-ld=lld", *links, "-fPIE", "-pie", "-Wall", "-Werror",
                             path, "-o", root / (name + "-probe")], check=True)

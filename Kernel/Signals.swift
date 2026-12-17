@@ -188,7 +188,7 @@ struct SignalState {
                                       maskLo: old.lo, maskHi: old.hi, trampoline: UserSpace.trampoline,
                                       stack: stack, alternateTop: switchStack ? stack.base + stack.size : nil,
                                       origin: notice.origin, uid: UInt64(notice.uid), value: notice.value,
-                                      timer: notice.timerInfo)
+                                      timer: notice.reason)
             else { return 11 }
             if action.flags & 4 != 0 { actions[index] = Action() }
             block.lo |= action.mask.lo

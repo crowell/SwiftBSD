@@ -555,6 +555,7 @@ struct Filesystem {
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
         case process(Int) // scheduler slot pinned by this open description
+        case mq(Int)
         case kqueue(Int)
         case ksem(Int)
         case notify(Int, uid: UInt32, gid: UInt32)
@@ -634,7 +635,7 @@ struct Filesystem {
             #endif
             case .pty(let i, let master): UInt64((master ? 72 : 64) + i)
             case .kqueue(let i): UInt64(1024 + i)
-            case .process, .ksem: 0
+            case .process, .ksem, .mq: 0
             case .notify(let i, _, _): UInt64(1536 + i)
             case .event(let i, _): UInt64(2048 + i)
             case .timer(let i): Table.access { $0.timers[i]!.inode }
@@ -674,7 +675,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
             #endif
-            case .channel, .process, .kqueue, .ksem, .event, .timer, .notify: 5
+            case .channel, .process, .mq, .kqueue, .ksem, .event, .timer, .notify: 5
             default: 1
             }
         }
@@ -699,6 +700,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             if case .local = self { return true }
             #endif
+            if case .mq = self { return true }
             if case .process = self { return true }
             if case .kqueue = self { return true }
             if case .ksem = self { return true }
@@ -732,6 +734,7 @@ struct Filesystem {
             #endif
             case .pty: 0o020600
             case .kqueue, .timer: 0
+            case .mq(let i): PosixMQ.access { 0o010000 | $0.permissions(i).mode }
             case .process(let i): Table.access { $0.processes[i]?.mode ?? 0 }
             case .ksem(let i): Table.access { 0o100000 | $0.semaphores.attributes(i).mode }
             case .notify: 0o100400
@@ -834,6 +837,7 @@ struct Filesystem {
         }
 
         func stat(_ address: UInt64) -> ResultCode {
+            if case .mq(let i) = self { return PosixMQ.access { $0.stat(i, address) } }
             if case .process(let i) = self {
                 guard let description = Table.access({ $0.processes[i] }) else { return .error(9) }
                 return description.stat(address)
@@ -1330,6 +1334,7 @@ struct Filesystem {
                     if let inode = table.local.close(i) { table.volume[inode].opens -= 1 }
                 #endif
                 case .pty(let i, let master): Pseudoterminal.withPair(i) { $0.close(master: master) }
+                case .mq(let i): PosixMQ.access { $0.close(i) }
                 case .process(let i):
                     table.closedProcesses |= 1 << i
                     if table.processes[i]?.daemon == false { table.killProcesses |= 1 << i }
@@ -1438,6 +1443,9 @@ struct Filesystem {
     private var queueFDs = 0
     private mutating func close(_ fd: Int) {
         guard let handle = descriptors[fd] else { return }
+        if notifyingPID != 0, case .mq(let i) = node(fd) {
+            PosixMQ.access { $0.deregister(i, pid: notifyingPID, fd: fd) }
+        }
         if queueFDs > 0 {
             if case .kqueue = node(fd) { queueFDs -= 1 }
             for i in 0..<descriptors.count {
@@ -1451,6 +1459,7 @@ struct Filesystem {
     // A newly copied process initially owns no references. Claim exactly
     // the descriptors inherited by the child, skipping FD_CLOFORK aliases.
     mutating func onFork() {
+        notifyingPID = 0
         if case .scratch(let i) = cwd { Table.withVolume { $0[i].opens += 1 } }
         for fd in 0..<descriptors.count {
             guard let handle = descriptors[fd] else { continue }
@@ -2576,6 +2585,56 @@ struct Filesystem {
         }
     }
 
+    // Notification ownership belongs to the process and the registering
+    // descriptor. Neither an inherited alias nor another fd cancels it.
+    private var notifyingPID: UInt64 = 0
+
+    static func cancelMQ(_ tid: UInt64) {
+        if let slot = PosixMQ.access({ $0.cancel(tid) }) { Table.release(slot) }
+    }
+
+    mutating func messageQueue(_ r: UserFrame, pid: UInt64, tid: UInt64, uid: UInt64,
+                               retry: Bool, timeoutError: UInt64?) -> PosixMQ.Outcome {
+        if retry {
+            let (result, slot) = PosixMQ.access { $0.retry(r, tid: tid, expired: timeoutError != nil) }
+            if let slot { Table.release(slot) }
+            return result
+        }
+        if r.x8 == 462 {
+            return .done(PosixMQ.access { $0.named(r, mask: mask, uid: uid, groups: groups) })
+        }
+        if r.x8 == 457 {
+            for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+                guard let slot = Table.available() else { return .done(.error(23)) }
+                let found = PosixMQ.access { $0.named(r, mask: mask, uid: uid, groups: groups) }
+                guard case .value(let index) = found else { return .done(found) }
+                install(.mq(Int(index)), flags: Self.closeOnExec | UInt32(r.x1 & 7), at: fd, slot: slot)
+                return .done(.value(UInt64(fd)))
+            }
+            return .done(.error(24))
+        }
+        let fd = Int(Int32(truncatingIfNeeded: r.x0))
+        guard fd >= 0 && fd < descriptors.count, let slot = descriptors[fd]?.slot,
+              let file = Table.file(slot), case .mq(let i) = file.node else { return .done(.error(9)) }
+        if r.x8 == 458 {
+            if r.x1 != 0 {
+                guard let flags = UserSpace.read(r.x1, 64, { Self.fileWord($0, 0) }) else { return .done(.error(14)) }
+                guard flags & ~4 == 0 else { return .done(.error(22)) }
+                Table.access { $0.files[slot]?.flags = (file.flags & ~4) | UInt32(flags) }
+            }
+            return .done(PosixMQ.access { $0.attributes(i, r.x2, flags: file.flags) })
+        }
+        if r.x8 == 461 {
+            notifyingPID = pid
+            return PosixMQ.access { $0.notify(i, address: r.x1, pid: pid, fd: fd) }
+        }
+        let result = PosixMQ.access {
+            $0.start(i, slot: slot, flags: file.flags, tid: tid, request: r, timeoutError: timeoutError)
+        }
+        if case .sleep = result { Table.retain(slot) }
+        return result
+    }
+
     private mutating func specialDescriptor(_ r: UserFrame, uid: UInt64) -> ResultCode {
         let kind = UInt32(truncatingIfNeeded: r.x0)
         if kind == 2 { // SPECIALFD_INOTIFY
@@ -2805,6 +2864,12 @@ struct Filesystem {
             let data = writing ? UInt64.max - 1 - file.counter : file.counter
             return Kqueue.Status(data: data, ready: data > 0, revision: file.eventRevision)
         }
+        if case .mq(let i) = file.node {
+            return PosixMQ.access {
+                let ready = $0.readiness(i, events: writing ? 4 : 1) != 0
+                return Kqueue.Status(data: 0, ready: ready, revision: $0.revision)
+            }
+        }
         if case .process = file.node { return nil }
         if case .kqueue = file.node { return nil } // no recursion into the queue bank
         if case .ksem = file.node { return nil }
@@ -2862,6 +2927,7 @@ struct Filesystem {
         case .event(let index, _):
             guard let count = Table.file(index)?.counter else { return 0x20 }
             return events & ((count > 0 ? 0x41 : 0) | (count < UInt64.max - 1 ? 4 : 0))
+        case .mq(let i): return PosixMQ.access { $0.readiness(i, events: events) }
         case .process(let index):
             return Table.access { $0.processes[index]?.exited == true ? 0x10 : 0 }
         case .timer(let index):
@@ -2992,6 +3058,9 @@ struct Filesystem {
         if case .local = entry { return .error(22) }
         #endif
         if case .channel = entry { return .error(22) }
+        if case .mq(let i) = entry {
+            return PosixMQ.access { $0.change(i, r, uid: uid, groups: groups) }
+        }
         if case .ksem(let i) = entry {
             return Table.access { $0.semaphores.change(i, r, uid: uid, groups: groups) }
         }
@@ -3539,7 +3608,7 @@ struct Filesystem {
                 if r.x8 == 54 && r.x1 != 0x8004_667e { return .error(25) }
             }
             switch file.node {
-            case .ksem, .process:
+            case .ksem, .process, .mq:
                 switch r.x8 {
                 case 3, 4, 120, 121: return .error(45)
                 case 54: return .error(25)
@@ -3821,7 +3890,7 @@ extension Filesystem {
         guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
               let file = Table.file(descriptor.slot) else { return .error(9) }
         switch file.node {
-        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process: break
+        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process, .mq: break
         case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
         default: return .error(45)
         }

@@ -6,7 +6,7 @@ struct Scheduler {
     private enum State {
         case ready, io, waiting, suspended, timer(UInt64), zombie(UInt16)
         case umtx, parked, semaphore(Int), signalWait, message
-        case sysv(UInt64)
+        case sysv(UInt64), mq(UInt64)
     }
 
     // Only the current register set is installed in Task. Other threads
@@ -454,6 +454,22 @@ struct Scheduler {
         return accepted
     }
 
+    private mutating func notifyQueue(_ event: PosixMQ.Notice, current task: inout Task) {
+        let notice = SignalNotice(mqd: UInt32(event.fd), value: event.value)
+        let i = Int(event.pid) - 1
+        if event.pid == task.process.pid {
+            if let tid = event.tid {
+                _ = send(event.signal, to: tid, in: &task, from: task.tid, notice: notice)
+            } else { postProcess(event.signal, to: &task.process, notice: notice) }
+        } else if let tid = event.tid {
+            guard var target = slots[i] else { return }
+            _ = send(event.signal, to: tid, in: &target, from: task.tid, notice: notice)
+            slots[i] = target
+        } else {
+            post(event.signal, to: i, notice: notice)
+        }
+    }
+
     private mutating func notifyJobParent(_ pid: UInt64) {
         guard pid > 0 else { return }
         let i = Int(pid) - 1
@@ -734,6 +750,39 @@ struct Scheduler {
                     return
                 }
                 result = reply
+            case 457...462:
+                let tid = task.tid
+                var timeoutError: UInt64?
+                if retrying {
+                    if let end = task.timeout, clock_ticks() >= end { timeoutError = 60 }
+                } else if (r.x8 == 459 || r.x8 == 460) && r.x4 != 0 {
+                    // FreeBSD copies the optional absolute CLOCK_REALTIME
+                    // deadline up front but checks its value only on sleep.
+                    var sleep = r
+                    sleep.x8 = 244
+                    sleep.x0 = 0
+                    sleep.x1 = 1
+                    sleep.x2 = r.x4
+                    let error = SystemInfo.sleepError(sleep) { task.timeout = $0; return 1 }
+                    if error == 14 { result = .error(error); break }
+                    if error != 0 { timeoutError = error }
+                    else if task.timeout == nil { timeoutError = 60 }
+                }
+                let pid = task.process.pid, uid = task.process.uid
+                let outcome = task.process.fs.messageQueue(r, pid: pid, tid: tid, uid: uid,
+                                                            retry: retrying, timeoutError: timeoutError)
+                switch outcome {
+                case .sleep(let version):
+                    task.state = .mq(version)
+                    task.retry = true
+                    return
+                case .done(let value): result = value
+                case .changed(let value, let notice):
+                    if let notice { notifyQueue(notice, current: &task) }
+                    wakeIO()
+                    result = value
+                }
+                task.timeout = nil
             case 400...408, 441:
                 var deadline: UInt64?
                 if r.x8 == 441 && r.x1 != 0 {
@@ -1245,6 +1294,9 @@ extension Scheduler {
     private mutating func discardThreads(_ task: inout Task) {
         guard task.peers > 0 else { return }
         for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+            if let t = threads[i], t.retry && (t.frame.x8 == 459 || t.frame.x8 == 460) {
+                Filesystem.cancelMQ(t.tid)
+            }
             if let tid = threads[i]?.tid { Filesystem.systemV { $0.cancel(tid) } }
             if let slot = threads[i]?.timerRead { Filesystem.releaseTimer(slot) }
             if let index = threads[i]?.processWait { Filesystem.releaseProcess(index) }
@@ -1271,6 +1323,10 @@ extension Scheduler {
                                _ inputReady: inout Bool?) {
         let deadline: UInt64
         switch thread.state {
+        case .mq(let version):
+            if PosixMQ.access({ $0.revision }) != version { thread.state = .ready; return }
+            guard let end = thread.timeout else { return }
+            deadline = end
         case .sysv(let version):
             if Filesystem.systemV({ $0.revision }) != version { thread.state = .ready }
             return
@@ -1309,7 +1365,7 @@ extension Scheduler {
     private static func clockFailure(_ thread: inout Thread) {
         switch thread.state {
         case .timer: break
-        case .io, .umtx, .parked, .semaphore, .signalWait:
+        case .io, .umtx, .parked, .semaphore, .signalWait, .mq:
             guard thread.timeout != nil else { return }
             if case .io = thread.state, let mask = thread.saved {
                 thread.mask = mask
@@ -1528,7 +1584,10 @@ extension Scheduler {
     // UMTX waiter accounting must finish in the owner's address space.
     private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4) {
         switch thread.state {
-        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore, .signalWait, .message, .sysv:
+        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore, .signalWait, .message, .sysv, .mq:
+            if thread.retry && (thread.frame.x8 == 459 || thread.frame.x8 == 460) {
+                Filesystem.cancelMQ(thread.tid)
+            }
             if thread.retry && (thread.frame.x8 == 222 || thread.frame.x8 == 169) {
                 Filesystem.systemV { $0.cancel(thread.tid) }
             }

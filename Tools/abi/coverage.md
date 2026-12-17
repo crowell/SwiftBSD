@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 274 | 4 | 136 |
-| native | arm64 | 414 | 271 | 4 | 139 |
+| native | amd64 | 414 | 280 | 4 | 130 |
+| native | arm64 | 414 | 277 | 4 | 133 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -299,12 +299,12 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 454 | `_umtx_op` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 455 | `thr_new` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 456 | `sigqueue` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 457 | `kmq_open` | absent | absent | — |
-| 458 | `kmq_setattr` | absent | absent | — |
-| 459 | `kmq_timedreceive` | absent | absent | — |
-| 460 | `kmq_timedsend` | absent | absent | — |
-| 461 | `kmq_notify` | absent | absent | — |
-| 462 | `kmq_unlink` | absent | absent | — |
+| 457 | `kmq_open` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 458 | `kmq_setattr` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 459 | `kmq_timedreceive` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 460 | `kmq_timedsend` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 461 | `kmq_notify` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 462 | `kmq_unlink` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 463 | `abort2` | absent | absent | — |
 | 464 | `thr_set_name` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 465 | `aio_fsync` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
