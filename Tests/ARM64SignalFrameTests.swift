@@ -59,7 +59,7 @@ struct ARM64SignalFrameTests {
             64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95
         )
-        r.pstate = 0xd000_0000
+        r.pstate = 0xd000_0800 // interrupted BLR has a pending BTYPE check
         r.sp = 16000
         r.pc = 4400
         r.tls = 0xbadface
@@ -70,6 +70,7 @@ struct ARM64SignalFrameTests {
             SignalFrame.deliver(&r, handler: 4500, signal: 30, maskLo: 50, maskHi: 73, trampoline: 4700)
         }
         precondition(deliver())
+        precondition(r.pstate == 0xd000_0000) // handler starts without an inherited branch
         let frame: UInt64 = 16000 - 1056
         let uc = frame + 80
         precondition(r.x0 == 30 && r.x1 == frame && r.sp == frame && r.x2 == uc && r.x8 == 4500 && r.pc == 4700)
@@ -78,7 +79,7 @@ struct ARM64SignalFrameTests {
         precondition(get(uc) == 50 && get(uc + 8) == 73)
         for i in 0..<31 { precondition(get(uc + 16 + UInt64(i * 8)) == UInt64(i + 1)) }
         for i in 0..<64 { precondition(get(uc + 288 + UInt64(i * 8)) == UInt64(i + 32)) }
-        precondition(get(uc + 264) == 16000 && get(uc + 272) == 4400 && get(uc + 280) == 0xd000_0000)
+        precondition(get(uc + 264) == 16000 && get(uc + 272) == 4400 && get(uc + 280) == 0xd000_0800)
         precondition(get(uc + 800) == 0x0700_0000_e000_0000 && get(uc + 808) == 1 && get(uc + 816) == 1)
         precondition(get(uc + 824) == 15992 && get(15992) == 0x0000_0008_a5a5_a5a5)
         precondition(get(uc + 920) == 4 && get(uc + 928) == 0)
@@ -128,7 +129,7 @@ struct ARM64SignalFrameTests {
             r.vectors.60, r.vectors.61, r.vectors.62, r.vectors.63
         ]
         for i in registers.indices { precondition(registers[i] == UInt64(i + 1)) }
-        precondition(r.pc == 4400 && r.sp == 16000 && r.pstate == 0xd000_0000 && r.tls == 0xabc && r.far == 0)
+        precondition(r.pc == 4400 && r.sp == 16000 && r.pstate == 0xd000_0800 && r.tls == 0xabc && r.far == 0)
         precondition(r.fpcr == 0x0700_0000 && r.fpsr == 0xe000_0000)
 
         // A handler may edit the machine context before sigreturn.

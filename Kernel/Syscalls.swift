@@ -478,7 +478,7 @@ struct Process {
                 }
                 #else
                 switch esr >> 26 {
-                case 0: return .signal(4)
+                case 0, 0x0d: return .signal(4) // undefined instruction or BTI exception
                 case 0x3c: return .signal(5)
                 case 0x22, 0x26: return .signal(10) // SIGBUS
                 default: return .signal(11)
@@ -516,7 +516,22 @@ struct Process {
     }
 }
 
-#if arch(x86_64)
+#if arch(arm64)
+extension Process {
+    static func sysarch(_ r: inout UserFrame) -> ResultCode {
+        switch UInt32(truncatingIfNeeded: r.x0) {
+        case 0x100: // ARM64_GUARD_PAGE
+            guard let range = UserSpace.read(r.x1, 16, {
+                ($0.littleWord(at: 0), $0.littleWord(at: 8))
+            }) else { return .error(14) }
+            return UserSpace.guardBranches(range.0, range.1)
+        case 0x200: // ARM64_GET_SVE_VL: CPACR_EL1.ZEN is disabled, no saved SVE state.
+            return .error(22)
+        default: return .error(22)
+        }
+    }
+}
+#elseif arch(x86_64)
 extension Process {
     static func sysarch(_ r: inout UserFrame) -> ResultCode {
         switch r.x0 {

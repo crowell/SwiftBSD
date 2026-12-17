@@ -12,7 +12,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
 | native | amd64 | 414 | 350 | 1 | 63 |
-| native | arm64 | 414 | 346 | 1 | 67 |
+| native | arm64 | 414 | 347 | 1 | 66 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -120,7 +120,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 155 | `nfssvc` | absent | absent | — |
 | 160 | `lgetfh` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 161 | `getfh` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 165 | `sysarch` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
+| 165 | `sysarch` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 166 | `rtprio` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 169 | `semsys` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
 | 170 | `msgsys` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |

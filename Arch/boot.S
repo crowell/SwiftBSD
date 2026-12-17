@@ -60,6 +60,14 @@ power_off:
 1:  wfi
     b 1b
 
+.global arm64_has_bti
+arm64_has_bti:
+    mrs x0, id_aa64pfr1_el1
+    and x0, x0, #15         // ID_AA64PFR1_EL1.BT
+    cmp x0, #1
+    cset x0, eq
+    ret
+
 .global enable_mmu
 enable_mmu:
     // 39-bit TTBR0, 4 KiB granule, inner shareable WBWA, no TTBR1.

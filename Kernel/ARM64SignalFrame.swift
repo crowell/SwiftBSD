@@ -9,6 +9,11 @@ enum SignalFrame {
     private static let stackBytes: UInt64 = 1056 // frame + pad + ARM64_CTX_END
     private static let endContext: UInt64 = 0x0000_0008_a5a5_a5a5
     private static let nzcv: UInt64 = 0xf000_0000
+    #if hasFeature(Embedded)
+    private static let savedState = nzcv | (arm64_has_bti() != 0 ? 0xc00 : 0)
+    #else
+    private static let savedState = nzcv | 0xc00
+    #endif
 
     // The C frame exposes vectors as a tuple. Visit the named fields in ABI
     // order in both directions, keeping TLS, FAR and all padding private.
@@ -52,7 +57,7 @@ enum SignalFrame {
         bytes.storeWord(maskHi, at: base + 8)
         registers(&r, fp: true) { bytes.storeWord($0, at: base + $1) }
         if clearReturn { bytes.storeWord(0, at: base + 16) } // x0
-        let state = r.pstate & nzcv
+        let state = r.pstate & savedState
         bytes.storeWord(clearReturn ? state & ~(1 << 29) : state, at: base + 280)
         bytes.storeWord((r.fpsr & 0xffff_ffff) | (r.fpcr << 32), at: base + 800)
         bytes.storeWord(1, at: base + 808) // PCB_FP_STARTED
@@ -116,7 +121,7 @@ enum SignalFrame {
             let extra = bytes.littleWord(at: 824)
             // Validate the whole context before changing any live register.
             // EL0t only. The switch stub independently masks SPSR_EL1.
-            guard pstate & ~nzcv == 0, flags <= 1,
+            guard pstate & ~savedState == 0, flags <= 1,
                   sp >= 16, sp & 15 == 0, UserSpace.accessible(sp - 16, 16, writing: true),
                   pc & 3 == 0, UserSpace.executable(pc) else { return nil }
             let packed = bytes.littleWord(at: 800)
@@ -129,7 +134,7 @@ enum SignalFrame {
                 guard UserSpace.read(extra, 8, { $0.littleWord(at: 0) }) == endContext else { return nil }
             }
             registers(&r, fp: flags == 1) { $0 = bytes.littleWord(at: $1) }
-            r.pstate = pstate & nzcv
+            r.pstate = pstate & savedState
             if flags == 1 {
                 r.fpsr = packed & 0xffff_ffff
                 r.fpcr = packed >> 32

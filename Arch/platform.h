@@ -14,6 +14,7 @@ void flush_tlb(void);
 void flush_page(word user, word alias);
 #ifdef __aarch64__
 void clean_code(word address, word length);
+word arm64_has_bti(void);
 #endif
 void sync_code(void);
 void memory_fence(void);

@@ -271,6 +271,68 @@ enum UserSpace {
     private static let addressMask: UInt64 = 0xffff_f000
     private static var leaves: UInt64 { RAM.get(current) }
 
+    #if arch(arm64)
+    // ARM64_GUARD_PAGE is a property of a virtual range, independent of
+    // its backing frame and current protection. Keep a per-process bitmap
+    // before the leaf tables, including unmapped and inaccessible pages.
+    private static let guardedPage: UInt64 = 1 << 50 // ATTR_S1_GP
+    private static let guardBytes = end / page / 8
+    private static let guardMaps = zeroPage + page
+    private static var guardMap: UInt64 { RAM.get(current + 8) }
+
+    private static func guardBase(_ index: Int) -> UInt64 {
+        precondition(index >= 0 && index < pidMax)
+        return guardMaps + UInt64(index) * guardBytes
+    }
+
+    private static func guardWord(_ va: UInt64) -> (UInt64, UInt64) {
+        precondition(va < end)
+        let i = va / page
+        return (guardMap + i / 64 * 8, UInt64(1) << (i & 63))
+    }
+
+    private static func clearGuard(_ va: UInt64) {
+        let (word, bit) = guardWord(va)
+        let bits = RAM.get(word)
+        if bits & bit != 0 { RAM.set(word, bits & ~bit) }
+    }
+
+    static func guardBranches(_ address: UInt64, _ count: UInt64) -> ResultCode {
+        if count == 0 { return .value(0) }
+        guard address < end, count <= end - address else { return .error(22) }
+        // As in FreeBSD pmap_bti_set(), validate even on CPUs without BTI.
+        guard arm64_has_bti() != 0 else { return .value(0) }
+        let limit = (address + count + mask) & ~mask
+        var va = address & ~mask
+        while va < limit {
+            let (word, bit) = guardWord(va)
+            RAM.set(word, RAM.get(word) | bit)
+            let leaf = slot(va), bits = RAM.get(leaf)
+            if permits(bits, writing: false) && bits & uxn == 0 {
+                RAM.set(leaf, bits | guardedPage)
+            }
+            va += page
+        }
+        flush_tlb()
+        return .value(0)
+    }
+    #endif
+
+    private static func mappedEntry(_ leaf: UInt64, _ pa: UInt64, _ prot: UInt64) -> UInt64 {
+        if prot == 0 { return UserPage.inaccessible }
+        let bits = entry(pa, prot)
+        #if arch(arm64)
+        if prot & 4 != 0 {
+            // Cloning copies executable PTEs directly. Only active mappings
+            // can receive execute permission through bind or mprotect.
+            precondition(leaf >= leaves && leaf - leaves < tableBytes)
+            let (word, bit) = guardWord((leaf - leaves) / 8 * page)
+            if RAM.get(word) & bit != 0 { return bits | guardedPage }
+        }
+        #endif
+        return bits
+    }
+
     // Only the kernel's serialized address-space operations allocate frames.
     // IRQ handlers do not call into the VM, and no operation here yields.
     nonisolated(unsafe) private static var frames = FrameAllocator()
@@ -290,6 +352,10 @@ enum UserSpace {
         precondition(alias + end <= Platform.imageStart || alias >= Platform.imageStart + (1 << 30))
         for i in 0..<Int(pidMax) { RAM.zero(base(i), 2 * tableBytes) }
         RAM.zero(zeroPage, page)
+        #if arch(arm64)
+        precondition(guardMaps + pidMax * guardBytes <= tables)
+        RAM.zero(guardMaps, pidMax * guardBytes)
+        #endif
         RAM.set(current, 0)
         activate(0)
     }
@@ -334,6 +400,9 @@ enum UserSpace {
             RAM.set(kernelDirectory + i * 8, (table + tableBytes) | 3)
         }
         RAM.set(current, next)
+        #if arch(arm64)
+        RAM.set(current + 8, guardBase(index))
+        #endif
         flush_tlb()
         sync_code()
     }
@@ -378,7 +447,7 @@ enum UserSpace {
         precondition(!permanent || (pa == zeroPage ? prot != 5 : (prot == 1 || prot == 5)))
         RAM.set(slot + tableBytes, permanent ? readProtected(backing) : backing)
         if pa == zeroPage && prot == 3 { RAM.set(slot, entry(pa, 1) | copyOnWrite) }
-        else { RAM.set(slot, prot == 0 ? UserPage.inaccessible : entry(pa, prot)) }
+        else { RAM.set(slot, mappedEntry(slot, pa, prot)) }
     }
 
     // This software bit lives in the supervisor alias only. Valid entries
@@ -578,6 +647,9 @@ enum UserSpace {
         // Only reached for a live, complete attachment. Ordinary munmap
         // cannot punch holes in it or replace it with private mappings.
         for i in 0..<(length / page) {
+            #if arch(arm64)
+            clearGuard(address + i * page)
+            #endif
             let leaf = slot(address + i * page)
             precondition(RAM.get(leaf + tableBytes) & (external | 1) == (external | 1))
             release(leaf)
@@ -642,7 +714,12 @@ enum UserSpace {
         if table == leaves { flush_tlb() }
     }
 
-    static func destroy(_ index: Int) { discard(base(index)) }
+    static func destroy(_ index: Int) {
+        discard(base(index))
+        #if arch(arm64)
+        RAM.zero(guardBase(index), guardBytes)
+        #endif
+    }
 
     // Only the user PTE carries this bit. It records logical write
     // permission while hardware protects a shared frame from both views.
@@ -668,6 +745,9 @@ enum UserSpace {
         // Reserve one private page for every shared mapping. Fork can fail
         // for lack of memory, but a later write can always split its page.
         guard committedPages(forFork: true) <= free else { return false }
+        #if arch(arm64)
+        RAM.copy(from: guardMap, to: guardBase(index), count: guardBytes)
+        #endif
         for i in 0..<(end / page) {
             let from = source + i * 8
             let to = target + i * 8
@@ -883,6 +963,9 @@ enum UserSpace {
         }
         guard needed <= free || needed <= free + committedPages() else { return nil }
         discard(leaves)
+        #if arch(arm64)
+        RAM.zero(guardMap, guardBytes)
+        #endif
         #if arch(x86_64)
         install(image, bytes, dataBase: memory.dataBase)
         #else
@@ -1281,6 +1364,9 @@ enum UserSpace {
         va = address
         while va < limit {
             if prot == nil {
+                #if arch(arm64)
+                clearGuard(va)
+                #endif
                 let bits = RAM.get(slot(va))
                 if bits != 0 {
                     removed(bits != UserPage.guardEntry)
@@ -1321,7 +1407,7 @@ enum UserSpace {
                         }
                     } else {
                         let marker = RAM.get(slot(va)) & sharedReadOnly
-                        RAM.set(slot(va), marker | (prot == 0 ? UserPage.inaccessible : entry(pa, prot)))
+                        RAM.set(slot(va), marker | mappedEntry(slot(va), pa, prot))
                     }
                     if locked { wire(va) }
                 }

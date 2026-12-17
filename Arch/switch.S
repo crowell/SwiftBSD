@@ -80,7 +80,11 @@ resume_user:
     msr sp_el0, x0
     msr elr_el1, x1
     ldp x0, x1, [x30, #264]
-    and x0, x0, #0xf0000000   // only NZCV from the guest, always EL0t
+    // An IRQ can interrupt an indirect branch before its target runs.
+    // Retain BTYPE as well as NZCV. EL0t and DAIF stay kernel-controlled.
+    and x2, x0, #0xc00
+    and x0, x0, #0xf0000000
+    orr x0, x0, x2
     orr x0, x0, x3            // FIQ and IRQ masks from quantum_start
     msr spsr_el1, x0
     msr tpidr_el0, x1

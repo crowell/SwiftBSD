@@ -1145,10 +1145,8 @@ struct Scheduler {
                 else { armed &= ~bit }
             case 82, 207, 310:
                 result = groupCall(r, &task.process)
-            #if arch(x86_64)
             case 165:
                 result = Process.sysarch(&task.frame)
-            #endif
             case 202:
                 result = processInfo(r, current: task) ?? task.process.dispatch(r)
             case 560: // kevent, consume changes only on the initial syscall

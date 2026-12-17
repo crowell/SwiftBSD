@@ -87,6 +87,11 @@ def run(argv, probes=THREADS):
     # Exercise real PT_INTERP placement for the six largest release ELF
     # layouts. Trace library resolution without starting any RPC services.
     if probes is ABI:
+        # The portable probe permits CPUs without BTI. QEMU's AArch64
+        # max CPU must enforce it even before rtld sees HWCAP2_BTI.
+        if any(a.startswith("virt,") for a in argv) and any(
+                a == "-cpu" and b == "max" for a, b in zip(argv, argv[1:])):
+            expected.append(b"guarded branch enforcement 1, SVE vector bytes 0")
         commands.extend(["/sbin/kldstat -v", "echo kldstat-status=$?",
                          "/sbin/kldstat -m swiftbsd/pty", "echo modstat-status=$?"])
         expected.extend([b"kldstat-status=0", b"modstat-status=0"])
