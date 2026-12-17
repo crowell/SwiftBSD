@@ -155,7 +155,10 @@ struct Process {
             guardAllocated = true
             return .value(r.x0)
         }
-        let options = flags & ~0x60000  // NOCORE, PREFAULT_READ
+        // libthr requests anonymous read/write stacks and protects
+        // their low guard page separately with mprotect.
+        let mode = flags & ~0x60000  // NOCORE, PREFAULT_READ
+        let options: UInt64 = mode == 0x400 && prot == 3 ? 0x1002 : mode
         var memory = anon
         #if GRAPHICS && FRAMEBUFFER
         if let access = fs.framebufferMode(fd, uid: uid) {
@@ -227,7 +230,7 @@ struct Process {
         }
         if let result = signals.call(r) { return result }
         #if NETWORK && LOCAL_SOCKETS
-        if let result = fs.localCall(r, uid: uid, pid: pid) { return result }
+        if let result = fs.localCall(r, uid: uid, pid: pid, realUID: credentials.realUID, realGID: credentials.realGID) { return result }
         #endif
         if let result = fs.call(r, uid: uid, mayYield: true) { return result }
         if let result = Mounts.call(r, fs: fs, uid: uid) { return result }

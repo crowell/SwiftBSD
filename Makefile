@@ -371,3 +371,18 @@ check-notes: .build/desktop.elf .build/site.img $(QEMU_DEP)
 test-storage: .build/test-Storage
 	$<
 test: test-storage
+
+.build/time-hvf.o: Arch/time.S | .build
+	$(CLANG) -target aarch64-none-none-elf -DGICV3 -c $< -o $@
+
+.build/x11-hvf.elf: .build/x11.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+
+.build/xfce.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
+	$(SWIFTC) $(SWIFTFLAGS) $(X11_FLAGS) -DXFCE $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+
+.build/xfce-hvf.elf: .build/xfce.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+
+.build/xfce.elf: .build/xfce.o $(ARM_OBJS) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)

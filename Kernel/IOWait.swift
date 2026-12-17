@@ -50,6 +50,11 @@ enum IOWait {
     }
 
     private static func scanSelect(_ r: UserFrame, fs: inout Filesystem, expired: Bool) -> ResultCode? {
+        #if XFCE
+        let capacity = 48
+        #else
+        let capacity = 19
+        #endif
         let nfds = Int(Int32(truncatingIfNeeded: r.x0))
         guard (0...1024).contains(nfds) else { return .error(22) }
         if nfds == 0 { return expired ? .value(0) : nil }
@@ -58,12 +63,12 @@ enum IOWait {
         var output = InlineArray<3, UInt64>(repeating: 0)
         let bytes = UInt64((nfds + 63) / 64 * 8)
         for i in 0..<3 where addresses[i] != 0 {
-            // All 19 descriptors fit in the first LP64 fd_mask. Higher
+            // All descriptors fit in the first LP64 fd_mask. Higher
             // requested bits are invalid, while bits past nfds are ignored.
             guard let input = UserSpace.read(addresses[i], bytes, { data in
                 var selected: UInt64 = 0
                 for fd in 0..<nfds where data[fd / 8] & (1 << (fd % 8)) != 0 {
-                    if fd >= 19 { return UInt64.max }
+                    if fd >= capacity { return UInt64.max }
                     selected |= 1 << fd
                 }
                 return selected
@@ -74,7 +79,7 @@ enum IOWait {
         // sys/kern/sys_generic.c, select's three poll masks.
         let events: InlineArray<3, UInt16> = [0x58, 0x1c, 0x88]
         var total: UInt64 = 0
-        for fd in 0..<min(nfds, 19) {
+        for fd in 0..<min(nfds, capacity) {
             let bit: UInt64 = 1 << fd
             var requested: UInt16 = 0
             for i in 0..<3 where masks[i] & bit != 0 { requested |= events[i] }

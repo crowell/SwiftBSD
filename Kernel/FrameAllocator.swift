@@ -1,9 +1,17 @@
-// 256 MiB of physical frames. Set bits denote frames with no owners. Keep
+// Set bits denote frames with no owners. Keep
 // all ownership metadata outside user memory and modify it on one CPU.
 struct FrameAllocator {
+    #if XFCE
+    // 640 MiB from 0x48000000 up to the 256 MiB supervisor alias
+    // immediately below the read-only base image at 0x80000000.
+    static let capacity = 163840
+    private var available = InlineArray<2560, UInt64>(repeating: .max)
+    private var owners = InlineArray<163840, UInt8>(repeating: 0)
+    #else
     static let capacity = 65536
     private var available = InlineArray<1024, UInt64>(repeating: .max)
     private var owners = InlineArray<65536, UInt8>(repeating: 0)
+    #endif
     private var cursor = 0
 
     // One charge per mapping. Each owner after the first reserves a future

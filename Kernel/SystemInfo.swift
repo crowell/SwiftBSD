@@ -433,7 +433,11 @@ struct SystemInfo {
         case .rootMountHold: return string("")
         case .localBase: return string("/usr/local")
         case .secureLevel: return number(0xffff_ffff) // -1, securelevels disabled
+        #if XFCE
+        case .maxFD: return number(48)
+        #else
         case .maxFD: return number(19)
+        #endif
         case .maxProc, .maxUserProc: return number(UserSpace.pidMax)
         case .maxFiles: return number(128)
         // _SC_PHYS_PAGES is the total number of managed frames across

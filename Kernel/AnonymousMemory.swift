@@ -25,7 +25,12 @@ enum UserPage {
 // than maintaining a second allocation bitmap that could diverge on fork.
 struct AnonymousMemory {
     static let lowerBound: UInt64 = 0x0200_0000
+    #if XFCE
+    static let highStart: UInt64 = 0x0a20_0000
+    static let upperBound: UInt64 = 0x1000_0000
+    #else
     static let upperBound: UInt64 = 0x0700_0000
+    #endif
     private var next = lowerBound
     private(set) var error: UInt64 = 0
 
@@ -58,6 +63,12 @@ struct AnonymousMemory {
         func find(from first: UInt64, through limit: UInt64) -> UInt64? {
             var start = (first + mask) & ~mask
             while start <= limit {
+                #if XFCE
+                if start < Self.highStart && start + size > UserSpace.trampoline {
+                    start = (Self.highStart + mask) & ~mask
+                    continue
+                }
+                #endif
                 var page = start
                 while page < start + size && !UserSpace.occupied(page) { page += 4096 }
                 if page == start + size { return start }

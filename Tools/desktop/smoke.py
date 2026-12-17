@@ -34,11 +34,13 @@ def command(args, directory, serial):
     qemu = args.qemu or shutil.which(executable) or out / "utm-qemu"
     kernel = args.kernel or out / (("x11.elf" if arm else "X11.img") if args.x11
                                    else ("base.elf" if arm else "Full.img"))
+    if args.accel == "hvf" and not args.kernel:
+        kernel = out / "x11-hvf.elf"
     volume = directory / "probe.img"
     for path in (kernel, volume):
         if not path.is_file() or "," in str(path):
             raise ValueError(f"missing or unsupported path: {path}")
-    flags = [qemu, "-accel", "tcg", "-smp", "1", "-m", "2G",
+    flags = [qemu, "-accel", args.accel, "-smp", "1", "-m", "2G",
              "-no-reboot", "-monitor", "none", "-qmp", "stdio", "-serial", "pipe:" + str(serial)]
     if not args.hold or args.vnc is not None:
         flags += ["-display", "none"]
@@ -47,7 +49,11 @@ def command(args, directory, serial):
     address = "0x80000000" if arm else "0x40000000"
     flags += ["-device", f"loader,file={volume},addr={address},force-raw=on"]
     if arm:
-        flags += ["-machine", "virt,gic-version=2", "-cpu", "max", "-kernel", kernel]
+        if args.accel == "hvf":
+            flags += ["-machine", "virt,gic-version=3", "-cpu", "host", "-kernel", kernel,
+                      "-device", "virtio-rng-device"]
+        else:
+            flags += ["-machine", "virt,gic-version=2", "-cpu", "max", "-kernel", kernel]
     else:
         flags += ["-machine", "pc", "-cpu", "max,-avx,-fsgsbase",
                   "-drive", f"file={kernel},format=raw,if=ide,snapshot=on"]
@@ -246,6 +252,7 @@ def smoke(args, directory, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=repository.ABI)
+    parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--x11", action="store_true", help="start Xorg and verify real client pixels")
     parser.add_argument("--diagnose", action="store_true", help="also print unscored Xfce session failures")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
@@ -257,6 +264,8 @@ def main():
         parser.error("--vnc requires --hold and a display number between 0 and 99")
     if args.hold:
         args.x11 = True
+    if args.accel == "hvf" and (args.arch != "arm64" or not args.x11):
+        parser.error("HVF needs --x11 on arm64")
     directory = BUILD / "xfce" / repository.ABI[args.arch]
     if directory.resolve() != directory or not directory.is_dir():
         parser.error("run stage.py --image first in a non-symlink build tree")

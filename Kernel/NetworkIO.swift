@@ -54,10 +54,10 @@ struct NetworkIO {
     private(set) var name: UInt64 = 0
     private(set) var nameLength: UInt64 = 0
     private(set) var header: UInt64 = 0
-    private var control: UInt64 = 0
-    private var controlLength: UInt64 = 0
+    private(set) var control: UInt64 = 0
+    private(set) var controlLength: UInt64 = 0
 
-    mutating func load(_ r: UserFrame, receiving: Bool) -> UInt64? {
+    mutating func load(_ r: UserFrame, receiving: Bool, local: Bool = false) -> UInt64? {
         var pointer = r.x1
         var entries = r.x2 & 0xffff_ffff
         if r.x8 == 27 || r.x8 == 28 { // recvmsg, sendmsg
@@ -71,7 +71,18 @@ struct NetworkIO {
                 control = bytes.field(32, 8)
                 controlLength = bytes.field(40)
             }) != nil else { return 14 }
-            if !receiving && controlLength > 0 { return 45 }
+            if !receiving && controlLength > 0 {
+                #if XFCE
+                // The only supported local control is one FreeBSD SCM_CREDS.
+                // Discard user-provided identity data. The kernel supplies it.
+                guard local, (100...104).contains(controlLength),
+                      UserSpace.read(control, controlLength, {
+                          $0.field(0) == 100 && $0.field(4) == 0xffff && $0.field(8) == 3
+                      }) == true else { return 45 }
+                #else
+                return 45
+                #endif
+            }
         } else if r.x8 != 121 && r.x8 != 120 { // read, write, recvfrom, sendto
             if r.x8 == 29 || r.x8 == 133 {
                 flags = r.x3 & 0xffff_ffff

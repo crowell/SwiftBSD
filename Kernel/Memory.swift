@@ -98,9 +98,10 @@ enum UserSpace {
     private static let low = root + 4096
     private static let high = low + 4096
     private static let scratch = high + 4096
-    private static let end: UInt64 = 0x0800_0000
-    static let trampoline = AnonymousMemory.upperBound
-    private static let stack = end - (2 << 20)
+    private static let stackTop: UInt64 = 0x0800_0000
+    static let trampoline: UInt64 = 0x0700_0000
+    private static let stack = stackTop - (2 << 20)
+    private static let end = max(stackTop, AnonymousMemory.upperBound)
     private static let block: UInt64 = 2 << 20
     private static let page: UInt64 = 4096
     private static let mask = page - 1
@@ -115,7 +116,7 @@ enum UserSpace {
         RAM.set(root, low | 7)
         RAM.set(low, high | 7)
         let start: UInt64 = 0x1000_0000
-        for i in (start / block)..<((pool + 2 * end) / block) {
+        for i in (start / block)..<(alias / block) {
             let pa = i * block
             var pte = pa | 0x81  // supervisor, 2 MiB
             if pa >= writable_start() { pte |= 2 }
@@ -171,7 +172,7 @@ enum UserSpace {
         RAM.set(low + 8 * (0x0800_0000 / block), 0x0800_0000 | 0x405 | pxn | uxn)
         RAM.set(low + 8 * (0x0900_0000 / block), 0x0900_0000 | 0x405 | pxn | uxn)
         let start: UInt64 = 0x4000_0000
-        for i in 0..<((pool + 2 * end - start) / block) {
+        for i in 0..<((alias - start) / block) {
             let pa = start + i * block
             var pte = pa | normal | 1 | uxn
             if pa < writable_start() { pte |= readOnly }
@@ -198,7 +199,7 @@ enum UserSpace {
     // protections. The supervisor alias is always NX and never user accessible.
     // The upper levels, kernel and direct physical mapping remain resident.
     static let pidMax: UInt64 = 17
-    private static let alias = pool + 2 * end
+    private static let alias = pool + UInt64(FrameAllocator.capacity) * page
     private static let tableBytes = end / block * page
     private static let tables = root + (2 << 20)
     private static let current = root + (1 << 20)
@@ -241,10 +242,21 @@ enum UserSpace {
         let flags: UInt64 = 3
         #endif
         // Break before make. Invalidate both views before changing the PAs.
+        #if XFCE
+        // Preserve the EL1-only GIC, UART, RTC and virtio block mappings.
+        // There are no user PTEs or supervisor aliases for this gap.
+        RAM.zero(userDirectory, stackTop / block * 8)
+        RAM.zero(userDirectory + AnonymousMemory.highStart / block * 8,
+                 (end - AnonymousMemory.highStart) / block * 8)
+        #else
         RAM.zero(userDirectory, end / block * 8)
+        #endif
         RAM.zero(kernelDirectory, end / block * 8)
         flush_tlb()
         for i in 0..<(end / block) {
+            #if XFCE
+            if i >= stackTop / block && i < AnonymousMemory.highStart / block { continue }
+            #endif
             let table = next + i * page
             RAM.set(userDirectory + i * 8, table | flags)
             RAM.set(kernelDirectory + i * 8, (table + tableBytes) | 3)
@@ -259,6 +271,9 @@ enum UserSpace {
     // AnonymousMemory only queries page-aligned addresses within the arena.
     static func occupied(_ va: UInt64) -> Bool {
         precondition(va >= AnonymousMemory.lowerBound && va < AnonymousMemory.upperBound)
+        #if XFCE
+        if va >= trampoline && va < AnonymousMemory.highStart { return true }
+        #endif
         return RAM.get(slot(va)) != 0
     }
 
@@ -508,7 +523,7 @@ enum UserSpace {
         guard let pages = required(image, bytes, linker: false) else { return false }
         let codeSize = trampoline_length()
         guard codeSize > 0, codeSize <= page else { return false }
-        var needed = pages + Int((end - stack) / page) + 1
+        var needed = pages + Int((stackTop - stack) / page) + 1
         if let linker {
             guard let library, let extra = required(linker, library, linker: true) else { return false }
             needed += extra
@@ -518,10 +533,10 @@ enum UserSpace {
         install(image, bytes)
         if let linker, let library { install(linker, library) }
         // Only the argument block needs eager writable kernel access.
-        precondition(InitialStack.maximumBytes <= end - stack && InitialStack.maximumBytes % Int(page) == 0)
-        let args = end - UInt64(InitialStack.maximumBytes)
+        precondition(InitialStack.maximumBytes <= stackTop - stack && InitialStack.maximumBytes % Int(page) == 0)
+        let args = stackTop - UInt64(InitialStack.maximumBytes)
         mapZero(stack, args, 3)
-        map(args, end, 3)
+        map(args, stackTop, 3)
         map(trampoline, trampoline + page, 5)
         flush_tlb()
         RAM.copy(from: trampoline_address(), to: alias + trampoline, count: codeSize)
@@ -569,7 +584,7 @@ enum UserSpace {
 
     static func prepare(_ executable: Executable, _ path: StaticString, _ arg: StaticString?,
                         _ second: StaticString?) -> UInt64? {
-        let base = end - UInt64(InitialStack.maximumBytes)
+        let base = stackTop - UInt64(InitialStack.maximumBytes)
         return RAM.edit(alias + base, InitialStack.maximumBytes) { bytes in
             InitialStack.make(&bytes, base: base, image: executable.image, canary: executable.canary,
                               program: path, argument: arg, second: second)
@@ -577,7 +592,7 @@ enum UserSpace {
     }
 
     static func prepare(_ executable: Executable, _ args: ExecArguments) -> UInt64? {
-        let base = end - UInt64(InitialStack.maximumBytes)
+        let base = stackTop - UInt64(InitialStack.maximumBytes)
         return RAM.edit(alias + base, InitialStack.maximumBytes) { bytes in
             InitialStack.make(&bytes, base: base, image: executable.image, canary: executable.canary, arguments: args)
         }
@@ -589,6 +604,9 @@ enum UserSpace {
         guard address >= AnonymousMemory.lowerBound, address < AnonymousMemory.upperBound,
               address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address else { return nil }
         let limit = (address + count + mask) & ~mask
+        #if XFCE
+        if address < AnonymousMemory.highStart && limit > trampoline { return nil }
+        #endif
         var va = address
         while va < limit {
             guard RAM.get(slot(va)) == (replacing ? UserPage.guardEntry : 0) else { return nil }
@@ -639,6 +657,9 @@ enum UserSpace {
               address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
               prot == nil || prot == 0 || prot == 1 || prot == 3 || prot == 5 else { return false }
         let limit = (address + count + mask) & ~mask
+        #if XFCE
+        if address < AnonymousMemory.highStart && limit > trampoline { return false }
+        #endif
         var va = address
         if let prot {
             while va < limit {
@@ -716,6 +737,9 @@ enum UserSpace {
         guard va >= AnonymousMemory.lowerBound, va < AnonymousMemory.upperBound,
               va & mask == 0, count > 0, count <= AnonymousMemory.upperBound - va,
               accessible(va, count) else { return false }
+        #if XFCE
+        if va < AnonymousMemory.highStart && va + count > trampoline { return false }
+        #endif
         var address = va
         while address < va + count {
             guard RAM.get(slot(address) + tableBytes) & UserPage.executable == 0 else { return false }

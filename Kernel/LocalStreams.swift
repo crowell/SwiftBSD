@@ -61,7 +61,11 @@ struct LocalPeer {
     private var supplementary = InlineArray<15, UInt32>(repeating: 0)
     private var count = 0
 
-    init(uid: UInt64, pid: UInt64, groups: borrowing GroupSet) {
+    private let realUID, realGID: UInt64
+
+    init(uid: UInt64, pid: UInt64, groups: borrowing GroupSet, realUID: UInt64 = 0, realGID: UInt64 = 0) {
+        self.realUID = realUID
+        self.realGID = realGID
         self.uid = uid
         self.pid = pid
         self.group = groups.effective
@@ -70,6 +74,22 @@ struct LocalPeer {
             for i in 0..<count { supplementary[i] = ids[i] }
         }
     }
+
+    #if XFCE
+    func message(_ data: inout MutableSpan<UInt8>) {
+        data.update(repeating: 0)
+        data.storeLocal(0, 100)
+        data.storeLocal(4, 0xffff)
+        data.storeLocal(8, 3)
+        data.storeLocal(16, pid)
+        data.storeLocal(20, realUID)
+        data.storeLocal(24, uid)
+        data.storeLocal(28, realGID)
+        data.storeLocal(32, UInt64(count + 1))
+        data.storeLocal(36, group)
+        for i in 0..<count { data.storeLocal(40 + 4 * i, UInt64(supplementary[i])) }
+    }
+    #endif
 
     func write(_ data: inout MutableSpan<UInt8>) {
         data.update(repeating: 0)
@@ -90,6 +110,9 @@ struct LocalStreams {
         var bound: Int?
         var local = LocalAddress()
         var remote = LocalAddress()
+        #if XFCE
+        var control: LocalPeer?
+        #endif
         var peer: LocalPeer?
         var listener: LocalPeer?
         var endpoint: Int?
@@ -98,7 +121,11 @@ struct LocalStreams {
         var waiting = 0
         var noSignal = false
     }
+    #if XFCE
+    private var streams = InlineArray<80, Stream>(repeating: Stream())
+    #else
     private var streams = InlineArray<32, Stream>(repeating: Stream())
+    #endif
 
     mutating func open() -> Int? {
         for i in 0..<streams.count where !streams[i].used {
@@ -221,7 +248,7 @@ struct LocalStreams {
         return UserSpace.write(r.x4, 4) { $0.storeLocal(0, n) } ? .value(0) : .error(14)
     }
 
-    mutating func call(_ index: Int, _ r: UserFrame) -> ResultCode {
+    mutating func call(_ index: Int, _ r: UserFrame, sender: LocalPeer? = nil) -> ResultCode {
         switch r.x8 {
         case 105, 118: return option(index, r)
         case 31, 32:
@@ -237,13 +264,27 @@ struct LocalStreams {
         if r.x8 == 134 { return Pipes.shutdown(endpoint, UInt32(truncatingIfNeeded: r.x1)) }
         let receiving = r.x8 == 3 || r.x8 == 27 || r.x8 == 29 || r.x8 == 120
         var io = NetworkIO()
-        if let error = io.load(r, receiving: receiving) { return .error(error) }
+        if let error = io.load(r, receiving: receiving, local: true) { return .error(error) }
         if !receiving {
             guard io.name == 0 else { return .error(56) }
             guard io.flags & ~0x20080 == 0 else { return .error(45) } // NOSIGNAL | DONTWAIT
+            #if XFCE
+            if io.controlLength != 0 {
+                guard let sender, io.size != 0 else { return .error(22) }
+                // Attach to the first byte of an empty receive queue.
+                let target = endpoint ^ 1
+                guard Pipes.count(target) == 0 else { return .error(35) }
+                for i in 0..<streams.count where streams[i].used && streams[i].endpoint == target {
+                    let sent = Pipes.send(endpoint, io)
+                    if case .value(let n) = sent, n > 0 { streams[i].control = sender }
+                    return sent
+                }
+                return .error(32)
+            }
+            #endif
             return Pipes.send(endpoint, io)
         }
-        // No ancillary messages are generated. CMSG_CLOEXEC is harmless.
+        // CMSG_CLOEXEC is harmless because no descriptors are passed.
         guard io.flags & ~0x40082 == 0 else { return .error(45) }
         if io.size == 0 { return .value(0) }
         let n = min(io.size, Pipes.count(endpoint))
@@ -253,7 +294,21 @@ struct LocalStreams {
             if io.name == 0 && !UserSpace.write(io.header + 8, 4, { $0.update(repeating: 0) }) { return .error(14) }
             guard UserSpace.write(io.header + 40, 8, { $0.update(repeating: 0) }) else { return .error(14) }
         }
+        #if XFCE
+        if let cred = streams[index].control, n > 0, io.header != 0 {
+            let length = io.control == 0 ? 0 : min(104, io.controlLength)
+            if length != 0 && !UserSpace.write(io.control, length, { cred.message(&$0) }) { return .error(14) }
+            guard UserSpace.write(io.header + 40, 8, {
+                $0.storeLocal(0, length)
+                $0.storeLocal(4, length < 100 ? 0x20 : 0)
+            }) else { return .error(14) }
+        }
+        let result = Pipes.receive(endpoint, io, Int(n))
+        if case .value(let size) = result, size > 0, io.flags & 2 == 0 { streams[index].control = nil }
+        return result
+        #else
         return Pipes.receive(endpoint, io, Int(n))
+        #endif
     }
 }
 #endif
