@@ -65,11 +65,15 @@ class Runner(unittest.TestCase):
         console.session.deadline = float("inf")
         console.started = 0
         console.run.return_value = b"12 1 xfce4-terminal\n13 12 sh\n"
-        console.session.capture.side_effect = [browser, terminal, browser + terminal]
+        empty = (browser + terminal).ljust(1024 * 768 * 3, b"\0")
+        prompt = bytearray(empty)
+        start = (460 * 1024 + 410) * 3
+        prompt[start:start + 90] = b"\xff" * 90
+        console.session.capture.side_effect = [browser, terminal, empty, bytes(prompt)]
         with patch.object(session, "windows"), contextlib.redirect_stdout(io.StringIO()):
             session.open_desktop_apps(console, self.root)
-        self.assertEqual(console.session.capture.call_count, 3)
-        self.assertEqual(console.until.call_count, 2)
+        self.assertEqual(console.session.capture.call_count, 4)
+        self.assertEqual(console.until.call_count, 3)
         console.session.shot.replace.assert_called_once_with(self.root / "xfce-desktop.ppm")
 
     def test_interactive_data_disk(self):

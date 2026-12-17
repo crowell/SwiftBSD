@@ -269,11 +269,15 @@ def exercise(c, directory):
 
 
 def apps_painted(frame):
-    # Dillo's heading and page background remain visible behind VTE. The
-    # dark wallpaper and black text alone cannot fill a terminal-sized area.
-    return (frame.count(b"\x14\x47\x63") > 40000 and
-            frame.count(b"\xf1\xf6\xfa") > 100000 and
-            frame.count(b"\0\0\0") > 100000)
+    # Dillo's heading and page background remain visible behind VTE. A
+    # black rectangle can precede GTK's first redraw under emulation.
+    # Check for light glyphs on black in the first text row as well.
+    if (frame.count(b"\x14\x47\x63") <= 40000 or
+            frame.count(b"\xf1\xf6\xfa") <= 100000 or
+            frame.count(b"\0\0\0") <= 100000):
+        return False
+    line = b"".join(frame[(y * 1024 + 405) * 3:(y * 1024 + 610) * 3] for y in range(460, 479))
+    return line.count(b"\0\0\0") > 2000 and line.count(b"\xff\xff\xff") > 12
 
 
 def open_desktop_apps(c, directory, interactive=False):
