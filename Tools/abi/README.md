@@ -1,0 +1,70 @@
+# FreeBSD syscall audit
+
+Use Python 3.9+ and a local FreeBSD source tree. Run these commands from the
+SwiftBSD root. No network, FreeBSD build, source-tree writes or guest boot are
+needed. Git is only required for revision lookup and pinning.
+
+```sh
+src=/path/to/freebsd-src
+python3 -B Tools/abi/test_audit.py
+python3 -B Tools/abi/audit.py "$src" --check
+python3 -B Tools/abi/audit.py "$src" --ref release/15.2.0 --expect release --check
+python3 -B Tools/abi/audit.py "$src" --ref HEAD --json > /tmp/swiftbsd-abi.json
+```
+
+The default input is the working tree, including local edits. Use a commit ID
+with `--ref` for reproducible input. Every run checks `sys/sys/syscall.h` against
+`sys/kern/syscalls.master`, including numeric definitions, compatibility prefixes,
+alias targets and SYS_MAXSYSCALL. It reports both differences from the guest
+release and differences from the reviewed upstream revision. Run `--check`
+after each upstream update. Exit 1 indicates drift from the chosen expectation
+(default `current`) or a routed slot requiring ABI review. Exit 2 means an
+input, parser or consistency error. Without `--check`, differences are informational.
+
+## Reading the report
+
+The JSON contains every slot, evidence locations by CPU and per-class totals.
+For example, list native gaps for arm64 using jq if installed.
+
+```sh
+jq -r '.slots[] | select(.group == "native" and .status.arm64 == "absent") |
+  [.number, .name] | @tsv' /tmp/swiftbsd-abi.json
+```
+
+* Native includes STD, NOSTD (optional modules) and both SYSMUX entries.
+  Legacy includes all COMPAT generations, even those hidden from syscall.h.
+  Reserved, obsolete, unimplemented and NODEF slots are excluded from both totals.
+* Partial means a matching Swift dispatch site exists. The scanner combines
+  optional profiles and checks architecture guards, including amd64 sysarch.
+  A given image may contain fewer routes. The reported guard expressions
+  describe the source sites and may omit requirements at their callers.
+* Rejected records reviewed denial-only paths in `DENIALS`. Absent means
+  no route was found by the scanner. Review means a route cannot safely be
+  associated with the release ABI. A changed slot never inherits coverage.
+* The scanner follows selected `switch r.x8` statements and the syscall
+  multiplexers in `DISPATCH`. Update these lists and tests when dispatch
+  moves or the Swift switch style changes. Review new branches for unconditional
+  errors. No route certifies correct behavior. Test argument passing, errors,
+  pointer validation, struct layouts, flags and concurrency in both guests.
+
+## Refreshing the baseline
+
+Use reviewed commit IDs from `baseline.json` to regenerate the existing
+snapshot or substitute a new revision after inspecting the reported changes.
+Keep the guest pin until the actual userland changes.
+
+```sh
+python3 -B Tools/abi/audit.py "$src" --release-ref 188a89823921121b43c933fdee8060a1775d8dab \
+    --ref b88a355f2f3deff6bcc9275ced4d7268ea4718eb --pin /tmp/abi-candidate.json
+diff -u Tools/abi/baseline.json /tmp/abi-candidate.json
+```
+
+The output must be a new file. Review differences before replacing the checked-in
+baseline and re-running both checks. Pinning stores slot-indexed arrays of
+`[flags, name, declaration]` for the release and only differing rows and length
+for CURRENT. A declaration is the first 128 bits of SHA-256 over whitespace-normalized
+tokens of the annotated pseudo-prototype. Placeholder rows have no digest.
+Renumbering changes the affected slots. Argument names, SAL annotations and
+generator flags can trigger review even when binary layouts are unchanged.
+Audit event tags, typedef expansions, structure definitions, calling conventions,
+ioctl numbers, sysctl nodes and freebsd32 are outside this check.
