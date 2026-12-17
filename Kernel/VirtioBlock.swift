@@ -63,7 +63,15 @@ enum VirtioBlock {
             else { return fail("invalid request") }
             queue.notify(device)
             let started = clock_ticks()
-            let limit = min(SystemInfo.frequency, 16_000_000_000) * 5
+            // An expanded snapshot can dirty several GiB of host data.
+            // A host flush or delayed allocation on a sparse copy can
+            // exceed five seconds under load. Bound the wait even then.
+            #if PACKAGES && XFCE
+            let seconds: UInt64 = capacity > expectedSectors ? 30 : 5
+            #else
+            let seconds: UInt64 = 5
+            #endif
+            let limit = min(SystemInfo.frequency, 16_000_000_000) * seconds
             // Under HVF ten million polls can finish before a host flush
             // completes. Use elapsed ticks for the deadline. Keep a separate
             // bounded fallback only when the hardware clock stops advancing.
@@ -89,6 +97,10 @@ enum VirtioBlock {
                 }
                 virtio_pause()
             }
+            Console.write("virtio-blk: command "); Console.hex(command.rawValue)
+            Console.write(" sector "); Console.hex(sector)
+            Console.write(" elapsed ticks "); Console.hex(clock_ticks() &- started)
+            Console.write("\n")
             return fail("request timed out")
         }
     }
