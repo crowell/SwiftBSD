@@ -136,9 +136,9 @@ class RoutingTests(unittest.TestCase):
         routed = audit.dispatch(audit.HERE.parents[1] / "Kernel")
         slots, _, alerts = audit.inventory(release, release, routed)
         self.assertFalse(alerts)
-        self.assertEqual(slots[165]["status"], {"amd64": "partial", "arm64": "absent"})
+        self.assertEqual(slots[17]["status"], {"amd64": "partial", "arm64": "absent"})
         for arch in audit.ARCHES:
-            for number in (0, 1, 3, 59, 79, 198, 340, 454, 477):
+            for number in (0, 1, 3, 59, 79, 165, 198, 340, 454, 477):
                 self.assertEqual(slots[number]["status"][arch], "partial")
             for number in audit.DENIALS:
                 self.assertEqual(slots[number]["status"][arch], "rejected")

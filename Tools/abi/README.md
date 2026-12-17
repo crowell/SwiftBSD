@@ -35,7 +35,7 @@ jq -r '.slots[] | select(.group == "native" and .status.arm64 == "absent") |
   Legacy includes all COMPAT generations, even those hidden from syscall.h.
   Reserved, obsolete, unimplemented and NODEF slots are excluded from both totals.
 * Partial means a matching Swift dispatch site exists. The scanner combines
-  optional profiles and checks architecture guards, including amd64 sysarch.
+  optional profiles and checks architecture guards, including amd64 `break`.
   A given image may contain fewer routes. The reported guard expressions
   describe the source sites and may omit requirements at their callers.
 * Rejected records reviewed denial-only paths in `DENIALS`. Absent means
