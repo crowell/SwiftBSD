@@ -1141,11 +1141,11 @@ struct Scheduler {
                 if case .error(4) = check { task.process.signals.post(2) }
                 task.timeout = nil
                 result = check
-            case 122, 140, 233:
+            case 122, 140, 176, 233:
                 let previous = SystemInfo.wall
                 result = task.process.dispatch(r)
-                if previous != SystemInfo.wall {
-                    clockChanged(from: previous, step: r.x8 != 140)
+                if !previous.sameMapping(as: SystemInfo.wall) {
+                    clockChanged(from: previous, step: r.x8 == 122 || r.x8 == 233)
                 }
             case 240, 244:
                 var deadline: UInt64?

@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 347 | 1 | 66 |
-| native | arm64 | 414 | 343 | 1 | 70 |
+| native | amd64 | 414 | 349 | 1 | 64 |
+| native | arm64 | 414 | 345 | 1 | 68 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -126,7 +126,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 170 | `msgsys` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
 | 171 | `shmsys` | absent | absent | — |
 | 175 | `setfib` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 176 | `ntp_adjtime` | absent | absent | — |
+| 176 | `ntp_adjtime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 181 | `setgid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 182 | `setegid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 183 | `seteuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
@@ -164,7 +164,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 243 | `ffclock_getestimate` | absent | absent | — |
 | 244 | `clock_nanosleep` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 247 | `clock_getcpuclockid2` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 248 | `ntp_gettime` | absent | absent | — |
+| 248 | `ntp_gettime` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 250 | `minherit` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 251 | `rfork` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 253 | `issetugid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |

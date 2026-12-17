@@ -31,38 +31,67 @@ struct SystemInfo {
         }
     }
 
-    struct WallClock: Sendable, Equatable {
+    struct WallClock: Sendable {
         var base: Stamp? = clock.epoch.map { Stamp(seconds: $0, nanos: 0) }
         var correction: Int64 = 0
         var start: UInt64 = 0
 
-        // Integrate FreeBSD's adjtime rates in constant time. Beyond one
-        // second the rate is 5 ms/s, then 500 us/s for the final second.
-        private func progress(_ now: UInt64) -> (Int64, Int64) {
-            guard correction != 0, now > start else { return (0, 0) }
-            let amount = correction.magnitude
-            let fast = (amount - min(amount, 1_000_000) + 4999) / 5000
+        var ntp = NTP()
+
+        // An updated NTP uncertainty bound or status alone leaves every
+        // pending absolute deadline intact.
+        func sameMapping(as other: WallClock) -> Bool {
+            base == other.base && correction == other.correction &&
+            start == other.start && ntp.rate == other.ntp.rate
+        }
+
+        private func elapsed(_ now: UInt64) -> (UInt64, UInt64) {
             let t = now - clock.ticks, origin = start - clock.ticks
             let a = (t % frequency) * 1_000_000_000 / frequency
             let b = (origin % frequency) * 1_000_000_000 / frequency
             let seconds = t / frequency - origin / frequency - (a < b ? 1 : 0)
+            return (seconds, (a + 1_000_000_000 - b) % 1_000_000_000)
+        }
+
+        // Integrate FreeBSD's adjtime rates in constant time. Beyond one
+        // second the rate is 5 ms/s, then 500 us/s for the final second.
+        // Return whole microseconds and the rest in 1/2000 ns units so
+        // adjtime and NTP can share a single sub-nanosecond rounding.
+        private func progress(_ seconds: UInt64, _ nanos: UInt64) -> (Int64, Int64) {
+            guard correction != 0 else { return (0, 0) }
+            let amount = correction.magnitude
+            let fast = (amount - min(amount, 1_000_000) + 4999) / 5000
             let fastPart = min(seconds, fast) * 5000
             let slow = seconds - min(seconds, fast)
             if slow >= (amount - fastPart + 499) / 500 { return (correction, 0) }
-            // Keep sub-microsecond progress so a negative slew doesn't
-            // step backwards at each microsecond boundary.
-            let fraction = ((a + 1_000_000_000 - b) % 1_000_000_000) / (seconds < fast ? 200 : 2000)
-            let done = fastPart + slow * 500 + fraction / 1000
+            let fraction = nanos * (seconds < fast ? 10 : 1)
+            let done = fastPart + slow * 500 + fraction / 2_000_000
             if done >= amount { return (correction, 0) }
-            let remainder = Int64(fraction % 1000)
+            let remainder = Int64(fraction % 2_000_000)
             return correction < 0 ? (-Int64(done), -remainder) : (Int64(done), remainder)
         }
 
-        func applied(_ now: UInt64) -> Int64 { progress(now).0 }
+        func applied(_ now: UInt64) -> Int64 {
+            guard correction != 0, now > start else { return 0 }
+            let (seconds, nanos) = elapsed(now)
+            return progress(seconds, nanos).0
+        }
 
         func adjusted(_ stamp: Stamp, at now: UInt64) -> Stamp {
-            let (micros, remainder) = progress(now)
-            return stamp.shifted(micros, remainder)
+            guard (correction != 0 || ntp.rate != 0), now > start else { return stamp }
+            let (seconds, nanos) = elapsed(now)
+            let (micros, remainder) = progress(seconds, nanos)
+            if ntp.rate == 0 { return stamp.shifted(micros, remainder / 2000) }
+            // Frequency is in 1/65536 ppm. Split whole seconds before
+            // multiplying, keeping each term in Int64 even at 1000 Hz and
+            // the maximum 500 ppm. Round the two rates together so a pair
+            // of negative slews cannot subtract 2 ns on a single 1 ns tick.
+            let whole = Int64(seconds), rate = ntp.rate
+            let scaled = whole % 65536 * rate
+            let drift = whole / 65536 * rate + scaled / 65536
+            let units = scaled % 65536 * 1_000_000_000 + Int64(nanos) * rate + remainder * 32_768_000
+            let ns = (units - (units < 0 ? 65_535_999_999 : 0)) / 65_536_000_000
+            return stamp.shifted(micros).shifted(drift).shifted(ns / 1000, ns % 1000)
         }
 
         func at(_ now: UInt64) -> Stamp? {
@@ -120,7 +149,7 @@ struct SystemInfo {
         let fraction = (part + 999_999_999) / 1_000_000_000
         guard fraction <= UInt64.max - now, whole <= (UInt64.max - now - fraction) / frequency else { return nil }
         let duration = whole * frequency + fraction
-        if source.applied(now) == source.correction { return now + duration }
+        if source.ntp.rate == 0 && source.applied(now) == source.correction { return now + duration }
         var low = now, high = now + duration
         high += min(UInt64.max - high, duration / 100 + frequency / 1000)
         while low < high {
@@ -129,6 +158,8 @@ struct SystemInfo {
             if sample.seconds < seconds || (sample.seconds == seconds && sample.nanos < nanos) { low = mid + 1 }
             else { high = mid }
         }
+        guard let sample = source.at(high),
+              sample.seconds > seconds || sample.seconds == seconds && sample.nanos >= nanos else { return nil }
         return high
     }
 
@@ -706,6 +737,7 @@ struct SystemInfo {
         case 116, 232, 234: return time(r)
         case 122, 233: return setTime(r, uid: uid)
         case 140: return adjust(r, uid: uid)
+        case 176, 248: return networkTime(r, uid: uid)
         case 202, 570: return sysctl(r, uid: uid)
         case 240, 244:
             let error = sleepError(r)
@@ -713,5 +745,100 @@ struct SystemInfo {
             return error == 0 || r.x8 == 244 ? .value(error) : .error(error)
         default: return nil
         }
+    }
+}
+
+// FreeBSD 15.2 sys/timex.h, LP64. Only a privileged guest can declare
+// synchronization. Until then the kernel reports STA_UNSYNC and TIME_ERROR.
+extension SystemInfo {
+    struct NTP: Sendable {
+        var status: UInt64 = 0x40
+        var rate: Int64 = 0
+        var maximum: Int64 = 500_000
+        var estimated: UInt64 = 500_000
+        var updated: UInt64 = 0
+        var tai: UInt64 = 0
+
+        var state: UInt64 { status & 0x40 == 0 ? 0 : 5 }
+
+        func maxError(_ uptime: UInt64) -> UInt64 {
+            // FreeBSD increments time_maxerror by MAXFREQ / 1000 per
+            // second. Uptime is bounded by UInt64.max / 1000 ticks.
+            let drift = Int64((uptime - min(uptime, updated)) * 500)
+            let (value, overflow) = maximum.addingReportingOverflow(drift)
+            return UInt64(bitPattern: overflow ? .max : value)
+        }
+    }
+
+    private static func networkTime(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        let query = r.x8 == 248
+        var value = wall
+        var modes: UInt64 = 0
+        var ntp = value.ntp
+        if !query {
+            guard let error = UserSpace.read(r.x0, 136, { bytes -> UInt64 in
+                modes = bytes.littleWord(at: 0) & 0xffff_ffff
+                if modes != 0 && uid != 0 { return 1 }
+                // No PLL/FLL phase discipline, alternate clock or PPS source.
+                // Reject the entire request before publishing any changes.
+                guard modes & ~0x309e == 0 else { return 45 }
+                if modes & 0x10 != 0 { // MOD_STATUS, preserve read-only bits
+                    let bits = bytes.littleWord(at: 40) & 0xffff_00ff
+                    guard bits & ~0x40 == 0 else { return 45 }
+                    ntp.status = ntp.status & 0xff00 | bits
+                }
+                if modes & 0x2000 != 0 { ntp.status |= 0x2000 } // MOD_NANO
+                if modes & 0x1000 != 0 { ntp.status &= ~0x2000 } // MOD_MICRO
+                if modes & 2 != 0 { // MOD_FREQUENCY, clamp at +/-500 ppm
+                    let rate = Int64(bitPattern: bytes.littleWord(at: 16))
+                    ntp.rate = min(32_768_000, max(-32_768_000, rate))
+                }
+                if modes & 4 != 0 { ntp.maximum = Int64(bitPattern: bytes.littleWord(at: 24)) }
+                if modes & 8 != 0 { ntp.estimated = bytes.littleWord(at: 32) }
+                if modes & 0x80 != 0 { // MOD_TAI uses timex.constant
+                    let tai = bytes.littleWord(at: 48)
+                    if tai > 0 && tai <= Int64.max { ntp.tai = tai }
+                }
+                return 0
+            }) else { return .error(14) }
+            if error != 0 { return .error(error) }
+        }
+        let now = clock_ticks()
+        guard let stamp = value.at(now) else { return .error(5) }
+        let uptime = (now - clock.ticks) / frequency
+        if modes != 0 {
+            if modes & 4 != 0 { ntp.updated = uptime }
+            if value.ntp.rate != ntp.rate {
+                // Preserve both the current wall instant and queued adjtime.
+                value.correction -= value.applied(now)
+                value.rebase(at: now, to: stamp)
+            }
+            value.ntp = ntp
+            wall = value
+        }
+        let ok = UserSpace.write(r.x0, query ? 48 : 136) { bytes in
+            bytes.update(repeating: 0)
+            func put(_ offset: Int, _ word: UInt64) {
+                for i in 0..<8 { bytes[offset + i] = UInt8(truncatingIfNeeded: word >> (8 * i)) }
+            }
+            if query {
+                put(0, stamp.seconds)
+                put(8, stamp.nanos)
+                put(16, ntp.maxError(uptime))
+                put(24, ntp.estimated)
+                put(32, ntp.tai)
+                put(40, ntp.state)
+            } else {
+                put(0, modes)
+                put(16, UInt64(bitPattern: ntp.rate))
+                put(24, ntp.maxError(uptime))
+                put(32, ntp.estimated)
+                put(40, ntp.status)
+                let resolution = (1_000_000_000 + frequency - 1) / frequency
+                put(56, ntp.status & 0x2000 != 0 ? resolution : resolution / 1000)
+                put(64, 500_000 * (65536 / 1000)) // MAXFREQ * SCALE_PPM
+            }
+        }
+        return ok ? .value(ntp.state) : .error(14)
     }
 }

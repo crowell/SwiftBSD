@@ -199,6 +199,73 @@ struct SystemInfoTests {
         precondition(SystemInfo.monotonicTicks == uptime + 202_000_000)
     }
 
+    private static func networkTime() {
+        let tx: UInt64 = 1024, out: UInt64 = 1280
+        func adjust(_ modes: UInt64, uid: UInt64 = 0) -> ResultCode? {
+            UserSpace.put(tx, modes)
+            return SystemInfo.call(.init(x0: tx, x8: 176), uid: uid)
+        }
+        func read() -> ResultCode? {
+            SystemInfo.call(.init(x0: out, x8: 248), uid: 1001)
+        }
+        precondition(SystemInfo.call(.init(x0: 4096 - 135, x8: 176)) == .error(14))
+        precondition(SystemInfo.call(.init(x0: 4096 - 47, x8: 248)) == .error(14))
+        precondition(adjust(0, uid: 1001) == .value(5) && UserSpace.word(tx + 40) == 0x40)
+        precondition(adjust(2, uid: 1001) == .error(1))
+        let begin = clock_ticks(), sample = SystemInfo.realtime!
+        precondition(read() == .value(5) && UserSpace.word(out) == sample.seconds)
+        precondition(UserSpace.word(out + 8) == sample.nanos && UserSpace.word(out + 40) == 5)
+        precondition(UserSpace.word(out + 24) == 500_000)
+
+        // The complete request is rejected if any unsupported control is set.
+        UserSpace.put(tx + 32, 50)
+        for unsupported: UInt64 in [1, 32, 64, 0x4000, 0x8000] {
+            precondition(adjust(8 | unsupported) == .error(45))
+        }
+        UserSpace.put(tx + 40, 1)
+        precondition(adjust(8 | 16) == .error(45) && read() == .value(5))
+        precondition(UserSpace.word(out + 24) == 500_000)
+        UserSpace.put(tx + 16, UInt64(Int64.max))
+        UserSpace.put(tx + 24, 100)
+        UserSpace.put(tx + 40, 0)
+        UserSpace.put(tx + 48, 37)
+        precondition(adjust(0x209e) == .value(0))
+        precondition(UserSpace.word(tx + 16) == 32_768_000 && UserSpace.word(tx + 40) == 0x2000)
+        precondition(UserSpace.word(tx + 56) == 1000 && UserSpace.word(tx + 64) == 32_500_000)
+        precondition(read() == .value(0) && UserSpace.word(out + 32) == 37)
+        precondition(UserSpace.word(out + 24) == 50 && UserSpace.word(out + 16) == 100)
+        precondition(SystemInfo.realtimeDeadline(sample.seconds + 2, 1_000_000) == begin + 2_000_000)
+        counter.withLock { $0 += 2_000_000 }
+        precondition(read() == .value(0) && UserSpace.word(out + 16) == 1100)
+        precondition(UserSpace.word(out) == sample.seconds + 2 && UserSpace.word(out + 8) == 1_000_000)
+
+        // Reverse the frequency while a 500 us/s adjtime is pending. They
+        // cancel exactly, without losing the queued slew or stepping time.
+        UserSpace.put(256, 0)
+        UserSpace.put(264, 20_000)
+        precondition(SystemInfo.call(.init(x0: 256, x8: 140)) == .value(0))
+        counter.withLock { $0 += 1_000_000 }
+        UserSpace.put(tx + 16, UInt64(bitPattern: Int64.min))
+        precondition(adjust(2) == .value(0))
+        precondition(SystemInfo.realtime!.nanos == 2_000_000)
+        precondition(SystemInfo.wall.correction == 19_500)
+        precondition(SystemInfo.realtimeDeadline(sample.seconds + 5, 2_000_000) == begin + 5_000_000)
+        counter.withLock { $0 += 2_000_000 }
+        precondition(SystemInfo.realtime!.nanos == 2_000_000)
+        UserSpace.put(264, 0)
+        precondition(SystemInfo.call(.init(x0: 256, x8: 140)) == .value(0))
+        precondition(SystemInfo.realtimeDeadline(sample.seconds + 7, 1_000_000) == begin + 7_000_000)
+        counter.withLock { $0 += 2_000_000 }
+        precondition(SystemInfo.realtime!.nanos == 1_000_000)
+        UserSpace.put(tx + 16, 32767)
+        UserSpace.put(tx + 24, UInt64(Int64.max))
+        precondition(adjust(6) == .value(0))
+        counter.withLock { $0 += 65_536_000_000 }
+        precondition(read() == .value(0) && UserSpace.word(out + 8) == 33_767_000)
+        precondition(UserSpace.word(out + 16) == UInt64(Int64.max))
+        precondition(SystemInfo.wall.at(.max) != nil)
+    }
+
     static func main() {
         precondition(SystemInfo.unixSeconds(0x0219_7001_0100_0000) == 0)
         precondition(SystemInfo.unixSeconds(0x0220_0002_2900_0000) == 951782400)
@@ -323,6 +390,7 @@ struct SystemInfoTests {
         precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(128) == 0x030201)
         startupQueries()
         wallTime(&generator)
+        networkTime()
         print("System information and clock tests passed")
     }
 }
