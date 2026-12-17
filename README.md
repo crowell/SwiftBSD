@@ -30,7 +30,46 @@ persists. The guest runs as root, and system mode can reach the host network.
 Use trusted content only. This is an experimental OS. See the
 [compatibility report and roadmap](COMPATIBILITY.md) before relying on it.
 
-## Install FreeBSD packages in a persistent guest
+## Install from Xfce Terminal
+
+```sh
+python3 Tools/run.py --packages --online --apps --fetch
+```
+
+Add `--bootstrap-swift` on first setup if needed. On Apple silicon this
+boots ARM64 with HVF. Add `--arch x86_64` for Intel emulation. The 3 GiB
+guest runs FreeBSD rc, starts Xfce and opens Terminal and Dillo.
+In the guest terminal try
+
+```sh
+pkg install -y zip jq
+echo '[21,21]' | jq -M add
+pkg check -s -a
+```
+
+Press Return **in the host terminal** for an orderly shutdown. Launch
+again to reuse the installed files and package database on
+`.local/xfce-pkg-arm64.raw` or `.local/xfce-pkg-x86_64.raw`. Add `--smoke`
+for a headless install, execution, reboot and removal test on a disposable disk.
+
+With `--online`, the host verifies a fresh signed FreeBSD 15 quarterly
+catalogue at startup. A guest shell wrapper requests exact names and their
+dependencies through an ephemeral loopback HTTP service. The host fetches
+archives over HTTPS and checks them against the signed catalogue before
+serving them. FreeBSD pkg-static handles the transaction inside the guest.
+This trusts the host and local transport. Only `pkg install` selects a live
+subset. Other repository operations, including search and update, see the
+staged subset. Omit `--online` to use only staged packages. Add
+`--include zip --fetch` to stage an extra package.
+
+Use small, trusted packages. Scripts run as root. The desktop image is
+read-only and its preinstalled files cannot be replaced. The writable
+overlay supports 320 persistent entries, including directories and the
+package database. Large packages, upgrades and packages needing unsupported
+filesystem features or services can fail. The experimental guest is
+unsuitable for running untrusted software.
+
+## Install FreeBSD packages in a serial guest
 
 After the compiler setup below, use the serial package profile. It boots the
 FreeBSD release through init, rc and login. The first build uses curl,

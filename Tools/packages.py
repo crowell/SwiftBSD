@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import io
-import json
 from pathlib import Path
 import runpy
 import subprocess
@@ -16,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / ".build"
 sys.path.insert(0, str(ROOT / "Tools/desktop"))
 import repository
+import quarterly
 
 BASE = runpy.run_path(str(ROOT / "Tools/pack-base.py"))
 DEFAULTS = ("pkg", "tree", "sl", "unzip", "jq")
@@ -104,8 +104,9 @@ def add_repository(nodes, output, files, rows, machine, test=None):
         put("/usr/local", b"/data/local", 0o777, tarfile.SYMTYPE)
     else:
         put("/usr/local/sbin", mode=0o755, kind=tarfile.DIRTYPE)
-        for path in ("/usr/local/sbin/pkg-static", "/usr/local/sbin/pkg", "/usr/local/bin/pkg"):
+        for path in ("/usr/local/sbin/pkg-static", "/usr/local/sbin/pkg"):
             put(path, b"/packages/pkg-static", 0o777, tarfile.SYMTYPE)
+        put("/usr/local/bin/pkg", (ROOT / "Tools/desktop/pkg.sh").read_bytes(), 0o755)
         put("/usr/local/etc/pkg.conf", b"/packages/pkg.conf", 0o777, tarfile.SYMTYPE)
     for path in ("/packages", "/packages/repos"):
         put(path, mode=0o755, kind=tarfile.DIRTYPE)
@@ -129,21 +130,8 @@ def add_repository(nodes, output, files, rows, machine, test=None):
     put("/packages/repos/Local.conf", b'Local: { url: "file:///packages", enabled: true }\n')
     # Publish only authenticated rows. The guest reads the small
     # subset from the immutable image via pkg's normal file backend.
-    def catalogue(name, member, data):
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w:gz") as package:
-            info = tarfile.TarInfo(member)
-            info.size = len(data)
-            package.addfile(info, io.BytesIO(data))
-        put("/packages/" + name + ".pkg", archive.getvalue())
-
-    def encode(value):
-        return json.dumps(value, separators=(",", ":")).encode()
-
-    catalogue("data", "data", encode(dict(groups=[], expired_packages=[], packages=rows)))
-    catalogue("packagesite", "packagesite.yaml", b"".join(encode(r) + b"\n" for r in rows))
-    # Keep compression memory below the guest's per-process limit.
-    put("/packages/meta.conf", b'version = 2; packing_format = "tgz";\n')
+    for name, data in quarterly.metadata(rows).items():
+        put("/packages/" + name, data)
     sample = io.BytesIO()
     with zipfile.ZipFile(sample, "w") as fixture:
         fixture.writestr(zipfile.ZipInfo("sample.txt"), b"swiftbsd", zipfile.ZIP_DEFLATED)

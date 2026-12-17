@@ -60,6 +60,13 @@ class Runner(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             run.parse(["--include", "jq"])
 
+    def test_quarterly_requires_package_profile(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run.parse(["--online", "--system"])
+        for flags in ([], ["--online"]):
+            args = run.parse(["--packages", "--apps", *flags])
+            self.assertEqual("--online" in run.boot(args, "qemu", "make")[1], bool(flags))
+
     def test_apps_with_and_without_a_window(self):
         for options in (["--apps"], ["--apps", "--system", "--smoke"]):
             args = run.parse(options)

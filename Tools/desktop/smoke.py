@@ -76,7 +76,7 @@ def command(args, directory, serial, http=None):
                         *(["--desktop"] if args.packages else []), disk], check=True)
         nic = "virtio-net-device" if arm else "virtio-net-pci,disable-modern=on,addr=0x06"
         block = "virtio-blk-device" if arm else "virtio-blk-pci,disable-modern=on,addr=0x05"
-        net = "user,id=net0" + ("" if args.hold else ",restrict=on")
+        net = "user,id=net0" + ("" if args.hold or args.online else ",restrict=on")
         if http is not None:
             # Only this guest destination may reach our ephemeral loopback server.
             net += f",guestfwd=tcp:10.0.2.100:8080-tcp:127.0.0.1:{http.server_port}"
@@ -247,6 +247,14 @@ def graphics(console, directory, args, http=None):
             console.run("echo '[21,21]' | jq -M add", b"\n42\n")
             console.run("tree /usr/local/bin | grep xfce4-terminal")
             console.run("pkg delete -y tree && pkg autoremove -y")
+            if args.online:
+                # zip is absent from the staged package set. Run pkg in a
+                # real terminal child after Xfce and its D-Bus session start.
+                console.send("""xfce4-terminal --disable-server -x /bin/sh -c 'pkg install -y zip > /tmp/zip-install 2>&1; echo $? >/tmp/zip-status' &""")
+                console.run("i=0; while ! test -s /tmp/zip-status && test $i -lt 90; do sleep 1; i=$((i+1)); done")
+                console.run('cat /tmp/zip-install && test "$(cat /tmp/zip-status)" = 0')
+                console.run("echo quarterly >/tmp/msg && zip -jq /tmp/msg.zip /tmp/msg && tar -xOf /tmp/msg.zip msg", b"\nquarterly\n")
+                console.run("pkg info -e zip && pkg check -s -a && pkg delete -y zip")
             console.run("sync")
         if http is not None:
             check_http(console, directory, http)
@@ -305,6 +313,9 @@ def smoke(args, directory, work):
         if args.http:
             from session import local_server
             http = local_server(stack)
+        if args.online and not args.reopen:
+            from quarterly import serve
+            repo, url = serve(stack, repository.ABI[args.arch], directory)
         argv = command(args, directory, work / "uart", http)
         started = time.monotonic()
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
@@ -344,6 +355,8 @@ def smoke(args, directory, work):
                 return
             if args.accel == "hvf" and b"Timer preemption online" not in console.log:
                 raise RuntimeError("GICv3 virtual timer did not initialize")
+            if args.online:
+                console.send("export SWIFTBSD_QUARTERLY=" + url)
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
             console.send("export PATH=/usr/local/bin:/usr/local/libexec:/bin:/usr/bin:/sbin:/usr/sbin")
             for line, prefix in CHECKS:
@@ -352,6 +365,8 @@ def smoke(args, directory, work):
                 graphics(console, directory, args, http)
             elif args.diagnose:
                 diagnose(console)
+            if args.online and not args.hold and not {"tree", "jq", "oniguruma", "zip"} <= repo.served:
+                raise RuntimeError("guest did not retrieve every archive from quarterly")
             if args.hold and guest.poll() is not None:
                 if guest.returncode:
                     raise RuntimeError("QEMU stopped with an error")
@@ -386,6 +401,7 @@ def main():
                         help="with --system, test Dillo against a temporary HTTP server on host loopback")
     parser.add_argument("--data-disk", type=Path, default=PROJECT / ".local/data.raw",
                         help="persistent data disk for interactive --system boots")
+    parser.add_argument("--online", action="store_true")
     parser.add_argument("--packages", action="store_true", help="use the Xfce package image and v3 disk")
     parser.add_argument("--apps", action="store_true", help="open Dillo and Xfce Terminal together")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
@@ -397,6 +413,8 @@ def main():
         args.system = True
         if args.data_disk == PROJECT / ".local/data.raw":
             args.data_disk = PROJECT / ".local" / f"xfce-pkg-{args.arch}.raw"
+    if args.online and not args.packages:
+        parser.error("--online requires --packages")
     if args.http and (not args.system or args.hold or args.apps):
         parser.error("--http requires a headless --system boot without --apps")
     if args.vnc is not None and (not args.hold or not 0 <= args.vnc <= 99):

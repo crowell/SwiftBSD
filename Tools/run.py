@@ -33,6 +33,8 @@ def parse(argv):
                       help="boot rc, log in as root and enable IPv4 and persistent /data")
     mode.add_argument("--packages", action="store_true",
                       help="boot Xfce with pkg and a dedicated persistent disk")
+    parser.add_argument("--online", action="store_true",
+                        help="enable on-demand authenticated quarterly package downloads with --packages")
     parser.add_argument("--include", action="append", default=[], metavar="NAME",
                         help="stage another FreeBSD package and dependencies with --packages")
     parser.add_argument("--data-disk", metavar="PATH",
@@ -55,6 +57,8 @@ def parse(argv):
     args = parser.parse_args(argv)
     apple = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
     args.arch = args.arch or ("arm64" if apple else "x86_64")
+    if args.online and not args.packages:
+        parser.error("--online requires --packages")
     if args.include and not args.packages:
         parser.error("--include requires --packages")
     if args.packages:
@@ -164,7 +168,7 @@ def volume(args):
     sources = [TOOLS / "pack-base.py", *(TOOLS / "desktop" / name for name in
                 ("stage.py", "repository.py", "panel.sh"))]
     if args.packages:
-        sources.append(TOOLS / "packages.py")
+        sources += [TOOLS / "packages.py", TOOLS / "desktop/pkg.sh", TOOLS / "desktop/quarterly.py"]
     sources += [ROOT / "Config" / name for name in stage.BASE["SITE_FILES"]]
     if archive.is_file():
         sources.append(archive)
@@ -219,6 +223,8 @@ def boot(args, qemu, make):
               "--system" if args.system else "--xfce", "--accel", args.accel, "--qemu", qemu]
     if args.packages:
         launch.append("--packages")
+        if args.online:
+            launch.append("--online")
     if args.apps:
         launch.append("--apps")
     if not args.smoke:
