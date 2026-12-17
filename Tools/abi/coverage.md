@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 253 | 4 | 157 |
-| native | arm64 | 414 | 250 | 4 | 160 |
+| native | amd64 | 414 | 268 | 4 | 142 |
+| native | arm64 | 414 | 265 | 4 | 145 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -169,9 +169,9 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 251 | `rfork` | absent | absent | — |
 | 253 | `issetugid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 254 | `lchown` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 255 | `aio_read` | absent | absent | — |
-| 256 | `aio_write` | absent | absent | — |
-| 257 | `lio_listio` | absent | absent | — |
+| 255 | `aio_read` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 256 | `aio_write` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 257 | `lio_listio` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 274 | `lchmod` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 276 | `lutimes` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 289 | `preadv` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -190,10 +190,10 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 310 | `getsid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 311 | `setresuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 312 | `setresgid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
-| 314 | `aio_return` | absent | absent | — |
-| 315 | `aio_suspend` | absent | absent | — |
-| 316 | `aio_cancel` | absent | absent | — |
-| 317 | `aio_error` | absent | absent | — |
+| 314 | `aio_return` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 315 | `aio_suspend` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 316 | `aio_cancel` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 317 | `aio_error` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 321 | `yield` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 324 | `mlockall` | absent | absent | — |
 | 325 | `munlockall` | absent | absent | — |
@@ -227,7 +227,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 356 | `extattr_set_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 357 | `extattr_get_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 358 | `extattr_delete_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 359 | `aio_waitcomplete` | absent | absent | — |
+| 359 | `aio_waitcomplete` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 360 | `getresuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 361 | `getresgid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 362 | `kqueue` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -307,7 +307,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 462 | `kmq_unlink` | absent | absent | — |
 | 463 | `abort2` | absent | absent | — |
 | 464 | `thr_set_name` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 465 | `aio_fsync` | absent | absent | — |
+| 465 | `aio_fsync` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 466 | `rtprio_thread` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 471 | `sctp_peeloff` | absent | absent | — |
 | 472 | `sctp_generic_sendmsg` | absent | absent | — |
@@ -350,9 +350,9 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 515 | `__cap_rights_get` | absent | absent | — |
 | 516 | `cap_enter` | absent | absent | — |
 | 517 | `cap_getmode` | absent | absent | — |
-| 518 | `pdfork` | absent | absent | — |
-| 519 | `pdkill` | absent | absent | — |
-| 520 | `pdgetpid` | absent | absent | — |
+| 518 | `pdfork` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 519 | `pdkill` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 520 | `pdgetpid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 522 | `pselect` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 523 | `getloginclass` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 524 | `setloginclass` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
@@ -407,8 +407,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 575 | `close_range` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 576 | `rpctls_syscall` | absent | absent | — |
 | 577 | `__specialfd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 578 | `aio_writev` | absent | absent | — |
-| 579 | `aio_readv` | absent | absent | — |
+| 578 | `aio_writev` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 579 | `aio_readv` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 580 | `fspacectl` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 581 | `sched_getcpu` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 582 | `swapoff` | absent | absent | — |
@@ -429,7 +429,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 597 | `jail_attach_jd` | absent | absent | — |
 | 598 | `jail_remove_jd` | absent | absent | — |
 | 600 | `pdrfork` | absent | absent | — |
-| 601 | `pdwait` | absent | absent | — |
+| 601 | `pdwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 602 | `renameat2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 603 | `pdopenpid` | absent | absent | — |
 | 604 | `pddupfd` | absent | absent | — |

@@ -530,6 +530,7 @@ struct FSTests {
         semaphores()
         sysvSemaphores()
         extendedAttributes()
+        asynchronousIO()
         advisoryLocks()
         fileOperations()
         copyRange()
@@ -540,6 +541,115 @@ struct FSTests {
         timestamps()
         try fullFilesystem()
         print("Filesystem tests passed")
+    }
+
+    static func asynchronousIO() {
+        var fs = Filesystem()
+        var aio = AsyncIO()
+        defer { aio.discard(); fs.onExit() }
+        var end: UInt64?
+        var now: UInt64 = 20
+        func file(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: n))
+        }
+        func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> ResultCode? {
+            let r = UserFrame(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: n)
+            let result = aio.call(r, fs: fs, deadline: &end, now: now, hz: 1000)
+            if result != nil { end = nil }
+            return result
+        }
+        func put(_ at: Int, _ n: UInt64) {
+            for i in 0..<8 { UserSpace.memory[at + i] = UInt8(truncatingIfNeeded: n >> (8 * i)) }
+        }
+        func block(_ at: Int, _ fd: UInt64 = 4, data: UInt64 = 256, count: UInt64 = 4) {
+            for i in 0..<160 { UserSpace.memory[at + i] = 0 }
+            put(at, fd)
+            put(at + 16, data)
+            put(at + 24, count)
+        }
+        func path(_ name: String) -> UInt64 {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+            return 1
+        }
+        let word = UserSpace.word
+        precondition(call(315, 0) == .error(35))
+        precondition(file(5, path("/tmp/aio"), 0xa02, 0o600) == .value(3))
+        precondition(file(41, 3) == .value(4))
+        precondition(file(10, 1) == .value(0))
+        put(256, 0x44434241)
+        block(512, 3)
+        precondition(call(256, 512) == .value(0) && aio.pending)
+        precondition(call(256, 512) == .error(22))
+        precondition(call(317, 512) == .value(36) && word(576, 8) == 36)
+        precondition(call(314, 512) == .error(22))
+        // Replacing the descriptor or control block cannot retarget the I/O.
+        precondition(file(6, 3) == .value(0))
+        precondition(file(5, path("/tmp/other"), 0xa02, 0o600) == .value(3))
+        put(512 + 16, 0)
+        aio.service()
+        precondition(!aio.pending && call(317, 512) == .value(0))
+        precondition(file(3, 3, 320, 4) == .value(0))
+        precondition(file(3, 4, 320, 4) == .value(4) && word(320, 4) == 0x44434241)
+        precondition(call(359, 8190) == .error(14))
+        precondition(call(359, 400) == .value(4) && word(400, 8) == 512)
+        precondition(word(568, 8) == 4 && word(576, 8) == 0)
+        precondition(call(314, 512) == .error(22))
+
+        // Capture the iovecs at submission, and exercise LIO_FOFFSET.
+        block(512, data: 320, count: 2)
+        put(560, 0x45)
+        put(320, 258); put(328, 2); put(336, 256); put(344, 2)
+        put(416, 512); put(424, 0)
+        precondition(call(257, 0, 416, 2) == .value(0))
+        put(320, 0)
+        precondition(call(315, 416, 2) == .value(0))
+        precondition(call(314, 512) == .value(4))
+        precondition(file(478, 4, 0, 1) == .value(8))
+        precondition(file(478, 4, 4) == .value(4))
+        precondition(file(3, 4, 320, 4) == .value(4) && word(320, 4) == 0x42414443)
+
+        block(512, data: 8191)
+        precondition(call(255, 512) == .value(0))
+        aio.service()
+        precondition(call(317, 512) == .value(14) && call(314, 512) == .error(14))
+        block(512, 99)
+        precondition(call(255, 512) == .error(9) && call(317, 512) == .value(9))
+        block(512)
+        put(592, 3)
+        precondition(call(255, 512) == .error(45))
+        put(592, 0); put(520, .max)
+        precondition(call(255, 512) == .error(22))
+        precondition(call(465, 0, 512) == .error(22))
+        precondition(call(316, 99) == .error(9))
+        precondition(call(315, 8191, 2) == .error(14))
+        precondition(call(257, 0, 416, 17) == .error(22))
+
+        // Two finite retries use a single absolute deadline.
+        put(448, 0); put(456, 5_000_000)
+        precondition(call(359, 400, 448) == nil && end == 25)
+        now = 24
+        precondition(call(359, 400, 448) == nil && end == 25)
+        now = 25
+        precondition(call(359, 400, 448) == .error(35) && word(400, 8) == 0)
+        put(456, 1_000_000_000)
+        precondition(call(359, 400, 448) == .error(22))
+
+        // Canceled requests are terminal completions and still require reaping.
+        for i in 0..<17 {
+            let key = 512 + 160 * i
+            block(key)
+            precondition(call(256, UInt64(key)) == (i < 16 ? .value(0) : .error(35)))
+        }
+        precondition(call(316, 4, 512) == .value(1))
+        precondition(call(317, 512) == .value(85))
+        precondition(call(314, 512) == .error(85))
+        precondition(call(316, 4) == .value(1) && call(316, 4) == .value(3))
+        precondition(file(6, 4) == .value(0))
+        precondition(file(10, path("/tmp/other")) == .value(0) && file(6, 3) == .value(0))
+        precondition(fs.temporaryUsage.used == 1)
+        aio.discard()
+        precondition(fs.temporaryUsage.used == 0)
     }
 
     static func extendedAttributes() {

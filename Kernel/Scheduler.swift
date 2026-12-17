@@ -21,6 +21,7 @@ struct Scheduler {
         var mask: SignalState.Mask
         var alternate = SignalState.AlternateStack()
         var saved: SignalState.Mask?
+        var processWait: Int?
         var timerRead: Int?
         var pending = PendingSignals()
         var eventWait = Kqueue.Wait()
@@ -49,6 +50,7 @@ struct Scheduler {
         var threadName: ProcessInfo.Command?
         var tid: UInt64 { threadID ?? (100000 + process.pid) }
         var cursor = 0
+        var processWait: Int?
         var timerRead: Int?
         var peers = 0
         var eventWait = Kqueue.Wait()
@@ -64,7 +66,7 @@ struct Scheduler {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
                        alternate: process.signals.alternate, saved: process.signals.saved,
-                       timerRead: timerRead,
+                       processWait: processWait, timerRead: timerRead,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
                        name: threadName, priority: process.resources.normalPriority,
                        messageWait: messageWait,
@@ -82,6 +84,7 @@ struct Scheduler {
                 process.signals.block = newValue.mask
                 process.signals.alternate = newValue.alternate
                 process.signals.saved = newValue.saved
+                processWait = newValue.processWait
                 timerRead = newValue.timerRead
                 process.signals.pending = newValue.pending
                 eventWait = newValue.eventWait
@@ -115,6 +118,10 @@ struct Scheduler {
             return source.copyOut(r.x1) ? .value(0) : .error(14)
         }
 
+        // FreeBSD 15.2 keeps distinct zombie references for PID-based
+        // waits and process descriptors. Neither can release the other.
+        var waitByPID = true
+        var hasDescriptor = false
         var execed = false
         var stopped = false
         #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
@@ -212,13 +219,33 @@ struct Scheduler {
         }
     }
 
-    private mutating func fork(_ parent: Task) -> ResultCode {
+    private mutating func fork(_ parent: inout Task) -> ResultCode {
+        let descriptor = parent.frame.x8 == 518
+        let flags = parent.frame.x1 & 0xffff_ffff
+        if descriptor {
+            guard flags & ~15 == 0 else { return .error(22) }
+            guard flags & 8 == 0 else { return .error(45) } // no PD_PTRACE_CAP support
+        }
         var count: UInt64 = 1
         for i in 0..<slots.count where slots[i]?.process.uid == parent.process.uid { count += 1 }
         guard count < parent.process.resources.processLimit else { return .error(35) }
         let pid = parent.process.pid
         for i in (root + 1)..<slots.count where slots[i] == nil && i + 1 != pid {
             guard UserSpace.clone(into: i) else { return .error(12) }
+            // Copy out after cloning the address space, before acquiring
+            // any inherited references. Install in the parent only.
+            var updated: Filesystem?
+            if descriptor {
+                let ids = parent.process.credentials
+                var fs = parent.process.fs
+                let result = fs.installProcess(i, uid: ids.realUID, gid: ids.realGID,
+                                               flags: flags, address: parent.frame.x0)
+                if case .error = result {
+                    UserSpace.destroy(i)
+                    return result
+                }
+                updated = fs
+            }
             var child = Task(process: parent.process, frame: parent.frame)
             child.attachments = parent.attachments
             sharedMemory.inherit(parent.attachments)
@@ -229,6 +256,11 @@ struct Scheduler {
             child.process.memory.peak = child.process.memory.resident
             child.process.ppid = pid
             child.process.pid = UInt64(i + 1)
+            if let updated {
+                parent.process.fs = updated
+                child.hasDescriptor = true
+                child.waitByPID = flags & 4 == 0 // PD_NOWAITPID
+            }
             child.process.fs.onFork()
             child.process.signals.onFork()
             ResultCode.value(0).apply(to: &child.frame)
@@ -276,7 +308,7 @@ struct Scheduler {
         guard let request = WaitRequest(task.frame, group: task.process.group) else { return .error(22) }
         var live: (pid: UInt64, uid: UInt64)?
         for i in 0..<slots.count {
-            guard let child = slots[i], child.process.ppid == task.process.pid,
+            guard let child = slots[i], child.waitByPID, child.process.ppid == task.process.pid,
                   request.matches(child.process) else { continue }
             let status: UInt16
             let exited: Bool
@@ -298,7 +330,8 @@ struct Scheduler {
             if request.options & 8 == 0 {
                 if exited {
                     task.children.add(total)
-                    slots[i] = nil
+                    if child.hasDescriptor { slots[i]?.waitByPID = false }
+                    else { slots[i] = nil }
                 } else { slots[i]?.jobEvent = nil }
             }
             return request.report(child.process, code: status, exited: exited,
@@ -445,6 +478,7 @@ struct Scheduler {
             }
             guard post(signal, to: i, notice: notice) else { return nil }
         }
+        if changed && slots[i]?.hasDescriptor == true { wakeProcessWaiters(i) }
         return changed
     }
 
@@ -497,6 +531,7 @@ struct Scheduler {
                 if slots[i]?.process.signals.takeStop(event.signal) == true {
                     if slots[i]?.stopped == false, let parent = slots[i]?.process.ppid {
                         slots[i]?.stop(UInt16(event.signal))
+                        if slots[i]?.hasDescriptor == true { wakeProcessWaiters(i) }
                         notifyJobParent(parent)
                     }
                 } else {
@@ -524,11 +559,12 @@ struct Scheduler {
         UserSpace.destroy(Int(pid) - 1)
         sharedMemory.discard(&task.attachments)
         task.state = .zombie(status)
-        if task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
+        if task.waitByPID && task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
         for i in 0..<slots.count {
             if slots[i]?.process.ppid == pid {
                 slots[i]?.process.ppid = UInt64(root + 1)
                 if case .zombie = slots[i]?.state { continue }
+                slots[i]?.waitByPID = true
                 if let signal = slots[i]?.deathSignal, signal != 0, sendToSlot(signal, i) == true {
                     notifyJobParent(UInt64(root + 1))
                 }
@@ -538,7 +574,7 @@ struct Scheduler {
         wakeIO()
     }
 
-    private mutating func runSlice(_ task: inout Task) {
+    private mutating func runSlice(_ task: inout Task, aio: inout AsyncIO) {
         // Count only time in this slice. A sleeping task never receives
         // another process's ticks. The trap interval includes the switch
         // stub, everything else in the slice is charged to system time.
@@ -573,6 +609,7 @@ struct Scheduler {
             if !task.retry, let signal = task.process.signals.deliver(&task.frame) {
                 if SignalState.stops(UInt64(signal)) {
                     task.stop(signal)
+                    if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
                     notifyJobParent(task.process.ppid)
                 } else {
                     finish(&task, signal)
@@ -589,7 +626,9 @@ struct Scheduler {
                 task.threadUsage.user &+= since &- before
                 switch trap {
                 case .syscall: break
-                case .preempt: return
+                case .preempt:
+                    if aio.pending { aio.service(); wakeIO() }
+                    return
                 case .retry:
                     task.threadUsage.faults &+= 1
                     task.processUsage.faults &+= 1
@@ -605,13 +644,31 @@ struct Scheduler {
             task.retry = false
             let r = task.frame
             let result: ResultCode
+            // Submit returns to user mode first. On the next entry, give
+            // aio_cancel and aio_error a chance to observe pending work.
+            if aio.pending && r.x8 != 316 && r.x8 != 317 {
+                aio.service()
+                wakeIO()
+            }
             switch r.x8 {
+            case 255...257, 314...317, 359, 465, 578, 579:
+                let reply = aio.call(r, fs: task.process.fs, deadline: &task.timeout,
+                                          now: clock_ticks(), hz: SystemInfo.frequency)
+                if r.x8 == 316 || r.x8 == 317 { aio.service() }
+                guard let reply else {
+                    task.state = .io
+                    task.retry = true
+                    return
+                }
+                task.timeout = nil
+                wakeIO()
+                result = reply
             case 1:
                 task.exitValue = UInt32(truncatingIfNeeded: r.x0)
                 finish(&task, UInt16(r.x0 & 255) << 8)
                 return
-            case 2, 66:
-                result = fork(task)
+            case 2, 66, 518:
+                result = fork(&task)
             #if arch(x86_64)
             case 229: // freebsd7_shmctl
                 fallthrough
@@ -647,6 +704,19 @@ struct Scheduler {
                 result = status
             case 484...488, 561, 562: result = cpuSet(r, &task)
             case 584: result = task.barrier.call(r)
+            case 519, 520:
+                result = descriptorOperation(r, &task)
+            case 601:
+                guard let reply = descriptorWait(r, &task) else {
+                    task.state = .waiting
+                    task.retry = true
+                    return
+                }
+                if let index = task.processWait {
+                    Filesystem.releaseProcess(index)
+                    task.processWait = nil
+                }
+                result = reply
             case 592: result = task.extended.control(r)
             case 392: result = uuids.generate(r.x0, count: r.x1 & 0xffff_ffff)
             #if arch(x86_64)
@@ -798,6 +868,7 @@ struct Scheduler {
                     task.extended = ExtendedError()
                     task.enforceOnExec = false
                     task.barrier = MemoryBarrier()
+                    aio.discard()
                     task.execed = true
                     terminalEvents(&task)
                     wakeIO()
@@ -1021,12 +1092,16 @@ struct Scheduler {
     mutating func run(_ process: Process, pc: UInt64, stack: UInt64) -> UInt64 {
         root = Int(process.pid) - 1
         var active = root
+        // One queue per process, shared by its threads. Keep these outside
+        // Task so fork never copies file references or inherits completions.
+        var queues = ProcessSlots<AsyncIO>(repeating: AsyncIO())
         slots[active] = Task(process: process, frame: Process.entry(pc: pc, stack: stack))
         while true {
             UserSpace.activate(active)
             var task = slots[active]!
             slots[active] = nil
-            runSlice(&task)
+            runSlice(&task, aio: &queues[active])
+            if case .zombie = task.state { queues[active].discard() }
             #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
             if task.desktopSession && task.process.uid != 0 {
                 task.desktopSession = false
@@ -1035,6 +1110,7 @@ struct Scheduler {
             #endif
             if case .zombie(let status) = task.state, active == root {
                 for i in 0..<slots.count where slots[i] != nil {
+                    queues[i].discard()
                     slots[i]?.process.fs.onExit()
                     UserSpace.destroy(i)
                 }
@@ -1042,7 +1118,14 @@ struct Scheduler {
                 let signal = status & 0x7f
                 return signal == 0 ? UInt64(status >> 8) : 128 + UInt64(signal)
             }
+            if task.hasDescriptor {
+                let exited: Bool
+                if case .zombie = task.state { exited = true } else { exited = false }
+                Filesystem.updateProcess(active, uid: task.process.credentials.realUID,
+                                         gid: task.process.credentials.realGID, exited: exited)
+            }
             slots[active] = task
+            closeProcesses()
             didWakeIO = false
             active = next(after: active)
         }
@@ -1055,6 +1138,7 @@ extension Scheduler {
         for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
             if let tid = threads[i]?.tid { Filesystem.systemV { $0.cancel(tid) } }
             if let slot = threads[i]?.timerRead { Filesystem.releaseTimer(slot) }
+            if let index = threads[i]?.processWait { Filesystem.releaseProcess(index) }
             if case .semaphore(let index) = threads[i]?.state {
                 Filesystem.finishSemaphoreWait(index, acquired: false)
             }
@@ -1341,6 +1425,10 @@ extension Scheduler {
             }
             thread.messageWait = nil
             thread.waitingSignals = nil
+            if let index = thread.processWait {
+                Filesystem.releaseProcess(index)
+                thread.processWait = nil
+            }
             if let slot = thread.timerRead {
                 Filesystem.releaseTimer(slot)
                 thread.timerRead = nil
@@ -1518,6 +1606,120 @@ extension Scheduler {
                 }
             }
             return .value(0)
+        }
+    }
+}
+
+// FreeBSD process descriptors. A live open description pins the scheduler
+// slot, including after waitpid, so a stale fd can never target a reused PID.
+extension Scheduler {
+    private mutating func descriptorOperation(_ r: UserFrame, _ task: inout Task) -> ResultCode {
+        let signal = r.x1 & 0xffff_ffff
+        if r.x8 == 519 && signal > 128 { return .error(22) }
+        let result = task.process.fs.processID(r.x0)
+        guard case .value(let pid) = result else { return result }
+        if r.x8 == 520 {
+            return UserSpace.write(r.x1, 4) { $0.put(0, pid, width: 4) } ? .value(0) : .error(14)
+        }
+        if pid == task.process.pid {
+            if signal != 0 { postProcess(signal, to: &task.process) }
+            return .value(0)
+        }
+        let index = Int(pid) - 1
+        guard let target = slots[index], target.hasDescriptor else { return .error(3) }
+        let caller = task.process.credentials
+        let ids = target.process.credentials
+        guard task.process.uid == 0 || task.process.uid == ids.realUID || task.process.uid == ids.savedUID ||
+              caller.realUID == ids.realUID || caller.realUID == ids.savedUID ||
+              (signal == 19 && task.process.session == target.process.session) else { return .error(1) }
+        if signal == 0 { return .value(0) }
+        if case .zombie = target.state { return .value(0) }
+        guard let changed = sendToSlot(signal, index) else { return .error(35) }
+        if changed && target.waitByPID {
+            if target.process.ppid == task.process.pid {
+                if task.process.signals.wantsJobEvents { postProcess(20, to: &task.process) }
+            } else { notifyJobParent(target.process.ppid) }
+        }
+        return .value(0)
+    }
+
+    private mutating func descriptorWait(_ r: UserFrame, _ task: inout Task) -> ResultCode? {
+        // pdwait uses wait6's option validation and result structures but
+        // has no PID selector. Success returns zero, including repeat reads.
+        var frame = r
+        frame.x8 = 532
+        frame.x0 = 0
+        frame.x1 = 1
+        frame.x2 = r.x1
+        frame.x3 = r.x2
+        frame.x4 = r.x3
+        frame.x5 = r.x4
+        guard let request = WaitRequest(frame, group: task.process.group) else { return .error(22) }
+        let index: Int
+        if let held = task.processWait {
+            index = held
+        } else {
+            let result = task.process.fs.processID(r.x0, forWait: true)
+            guard case .value(let pid) = result else { return result }
+            index = Int(pid) - 1
+        }
+        if let target = slots[index] {
+            let code: UInt16
+            let exited: Bool
+            var total = target.usage
+            if case .zombie(let value) = target.state {
+                guard request.options & 16 != 0 else { return .error(3) }
+                code = value
+                exited = true
+                total.add(target.children)
+            } else if let value = target.jobEvent,
+                      request.options & (target.stopped ? 2 : 4) != 0 {
+                code = value
+                exited = false
+                if request.options & 8 == 0 { slots[index]?.jobEvent = nil }
+            } else {
+                return Self.sleepForProcess(index, request.options, &task)
+            }
+            let reply = request.report(target.process, code: code, exited: exited,
+                                       exitValue: target.exitValue, total: total, children: target.children)
+            if case .error = reply { return reply }
+            return .value(0)
+        }
+        // A descriptor can be returned to its own process via SCM_RIGHTS.
+        guard index + 1 == task.process.pid else { return .error(3) }
+        return Self.sleepForProcess(index, request.options, &task)
+    }
+
+    private static func sleepForProcess(_ index: Int, _ options: UInt32, _ task: inout Task) -> ResultCode? {
+        guard options & 1 == 0 else { return .error(35) }
+        if task.processWait == nil {
+            Filesystem.retainProcess(index)
+            task.processWait = index
+        }
+        return nil
+    }
+
+    private mutating func wakeProcessWaiters(_ index: Int) {
+        for i in 0..<slots.count where slots[i]?.processWait == index { slots[i]?.state = .ready }
+        if peerCount > 0 {
+            for i in 0..<threads.count where threads[i]?.processWait == index { threads[i]?.state = .ready }
+        }
+    }
+
+    private mutating func closeProcesses() {
+        while let event = Filesystem.takeProcessClose() {
+            let i = event.index
+            guard slots[i]?.hasDescriptor == true else { continue }
+            slots[i]?.hasDescriptor = false
+            if case .zombie = slots[i]?.state {
+                if slots[i]?.waitByPID == false { slots[i] = nil }
+                continue
+            }
+            if slots[i]?.waitByPID == false {
+                slots[i]?.process.ppid = UInt64(root + 1)
+                slots[i]?.waitByPID = true
+            }
+            if event.kill { _ = sendToSlot(9, i) }
         }
     }
 }

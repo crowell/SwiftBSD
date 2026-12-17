@@ -554,6 +554,7 @@ struct Filesystem {
         case local(Int, uid: UInt32, gid: UInt32)
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
+        case process(Int) // scheduler slot pinned by this open description
         case kqueue(Int)
         case ksem(Int)
         case notify(Int, uid: UInt32, gid: UInt32)
@@ -633,7 +634,7 @@ struct Filesystem {
             #endif
             case .pty(let i, let master): UInt64((master ? 72 : 64) + i)
             case .kqueue(let i): UInt64(1024 + i)
-            case .ksem: 0
+            case .process, .ksem: 0
             case .notify(let i, _, _): UInt64(1536 + i)
             case .event(let i, _): UInt64(2048 + i)
             case .timer(let i): Table.access { $0.timers[i]!.inode }
@@ -673,7 +674,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
             #endif
-            case .channel, .kqueue, .ksem, .event, .timer, .notify: 5
+            case .channel, .process, .kqueue, .ksem, .event, .timer, .notify: 5
             default: 1
             }
         }
@@ -698,6 +699,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             if case .local = self { return true }
             #endif
+            if case .process = self { return true }
             if case .kqueue = self { return true }
             if case .ksem = self { return true }
             if case .event = self { return true }
@@ -730,6 +732,7 @@ struct Filesystem {
             #endif
             case .pty: 0o020600
             case .kqueue, .timer: 0
+            case .process(let i): Table.access { $0.processes[i]?.mode ?? 0 }
             case .ksem(let i): Table.access { 0o100000 | $0.semaphores.attributes(i).mode }
             case .notify: 0o100400
             case .event: 0o010000
@@ -831,6 +834,10 @@ struct Filesystem {
         }
 
         func stat(_ address: UInt64) -> ResultCode {
+            if case .process(let i) = self {
+                guard let description = Table.access({ $0.processes[i] }) else { return .error(9) }
+                return description.stat(address)
+            }
             if case .timer(let i) = self {
                 return Table.access { $0.timers[i]!.stat(address, links: $0.files[i]!.references) }
             }
@@ -966,6 +973,28 @@ struct Filesystem {
         let slot: Int
         var closeOnExec: Bool
         var closeOnFork = false
+    }
+
+    private struct ProcessDescription {
+        let slot: Int
+        let daemon: Bool
+        let start = FileTime.now ?? FileTime()
+        var uid: UInt64, gid: UInt64
+        var exited = false
+        var mode: UInt64 { exited ? 0o100000 : 0o100700 }
+
+        func stat(_ address: UInt64) -> ResultCode {
+            UserSpace.write(address, 224) { b in
+                b.update(repeating: 0)
+                b.put(24, mode, width: 2)
+                b.put(28, uid, width: 4)
+                b.put(32, gid, width: 4)
+                start.store(&b, at: 48)
+                start.store(&b, at: 64)
+                start.store(&b, at: 80)
+                start.store(&b, at: 96)
+            } ? .value(0) : .error(14)
+        }
     }
 
     private struct Table {
@@ -1127,6 +1156,11 @@ struct Filesystem {
         typealias Slots<Element> = InlineArray<128, Element>
         #endif
         var files = Slots<File?>(repeating: nil)
+        // One pdfork description per process, independent of descriptor
+        // aliases. Defer last-close events until the task table is intact.
+        var processes = InlineArray<64, ProcessDescription?>(repeating: nil)
+        var closedProcesses: UInt64 = 0
+        var killProcesses: UInt64 = 0
         var timers = Slots<TimerFD?>(repeating: nil)
         var nextTimerInode: UInt64 = 2560
 
@@ -1296,6 +1330,10 @@ struct Filesystem {
                     if let inode = table.local.close(i) { table.volume[inode].opens -= 1 }
                 #endif
                 case .pty(let i, let master): Pseudoterminal.withPair(i) { $0.close(master: master) }
+                case .process(let i):
+                    table.closedProcesses |= 1 << i
+                    if table.processes[i]?.daemon == false { table.killProcesses |= 1 << i }
+                    table.processes[i] = nil
                 case .kqueue(let i): Kqueue.release(i)
                 case .ksem(let i): table.semaphores.close(i)
                 case .timer(let i): table.timers[i] = nil
@@ -2207,20 +2245,79 @@ struct Filesystem {
         return .value(UInt64(target))
     }
 
+    private static func writeBytes(_ index: Int, _ address: UInt64,
+                                   _ count: UInt64, _ position: Int) -> ResultCode {
+        if count == 0 { return .value(0) }
+        guard count <= Int.max else { return .error(22) }
+        let capacity = Table.capacity(index)
+        guard position < capacity else { return .error(27) }
+        let length = min(count, UInt64(capacity - position))
+        return UserSpace.read(address, length) { data in
+            Table.write(index, data, at: position)
+        } ?? .error(14)
+    }
+
+    // Pin an open description rather than a descriptor number. LIO_NOP
+    // and aio_cancel only need to check whether a descriptor exists.
+    func retainAIO(_ fd: Int, operation: UInt32) -> ResultCode {
+        guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot) else { return .error(9) }
+        if operation == 0 { return .value(0) }
+        if operation & 1 != 0 && file.flags & 3 == 0 { return .error(9) }
+        if operation & 2 != 0 && file.flags & 3 == 1 { return .error(9) }
+        guard !file.node.stream, file.node.mode & 0o170000 == 0o100000 else { return .error(45) }
+        Table.retain(handle.slot)
+        return .value(UInt64(handle.slot))
+    }
+
+    static func releaseAIO(_ slot: Int) { Table.release(slot) }
+
+    static func performAIO(_ job: borrowing AsyncIO.Request) -> ResultCode {
+        let slot = job.slot
+        guard var file = Table.file(slot) else { return .error(9) }
+        if job.operation & 8 != 0 { // LIO_SYNC or LIO_DSYNC
+            #if STORAGE
+            if file.node.mount == 4 && !sync() { return .error(5) }
+            #endif
+            return .value(0)
+        }
+        let writing = job.operation & 1 != 0
+        let shared = job.operation & 0x40 != 0
+        if !shared { file.offset = Int(job.offset) }
+        if writing && file.flags & 8 != 0 { file.offset = Int(file.node.size) }
+        var total: UInt64 = 0
+        var error: UInt64?
+        for i in 0..<job.count where job.vectors[i].length != 0 {
+            let v = job.vectors[i]
+            let result: ResultCode
+            if writing {
+                guard let index = file.node.temporaryIndex else { return .error(9) }
+                result = writeBytes(index, v.address, v.length, file.offset)
+            } else {
+                result = read(file, into: v.address, count: v.length)
+            }
+            if case .error(let e) = result { error = e; break }
+            if case .value(let n) = result {
+                total += n
+                file.offset += Int(n)
+                if n < v.length { break }
+            }
+        }
+        #if STORAGE
+        guard Table.access({ $0.commitPending() }) else { return .error(5) }
+        #endif
+        if shared && total > 0 { Table.access { $0.files[slot]?.offset = file.offset } }
+        if let error { return .error(error) }
+        return .value(total)
+    }
+
     private static func write(_ file: File, _ r: UserFrame) -> (ResultCode, Int) {
         guard case .temporary(let index) = file.node else { return (.error(9), file.offset) }
         // FreeBSD vn_write applies IO_APPEND even to pwrite[v]. A
         // positioned write still leaves the open description offset alone.
         let start = file.flags & 8 != 0 ? Int(file.node.size) : file.offset
         func transfer(_ address: UInt64, _ count: UInt64, _ position: Int) -> ResultCode {
-            if count == 0 { return .value(0) }
-            guard count <= Int.max else { return .error(22) }
-            let capacity = Table.capacity(index)
-            guard position < capacity else { return .error(27) }
-            let length = min(count, UInt64(capacity - position))
-            return UserSpace.read(address, length) { data in
-                Table.write(index, data, at: position)
-            } ?? .error(14)
+            writeBytes(index, address, count, position)
         }
         let result = r.x8 == 121 || r.x8 == 290
             ? vectors(r, start: start, transfer) : transfer(r.x1, r.x2, start)
@@ -2622,6 +2719,59 @@ struct Filesystem {
         return .value(8)
     }
 
+    // The child has already inherited its table and cannot inherit this
+    // descriptor. Publish only after the parent-side copyout succeeds.
+    mutating func installProcess(_ index: Int, uid: UInt64, gid: UInt64, flags: UInt64,
+                                 address: UInt64) -> ResultCode {
+        guard index >= 0 && index < 64 else { return .error(35) }
+        for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+            guard let slot = Table.available() else { return .error(23) }
+            guard UserSpace.write(address, 4, { $0.put(0, UInt64(fd), width: 4) }) else { return .error(14) }
+            Table.access {
+                $0.processes[index] = ProcessDescription(slot: slot, daemon: flags & 1 != 0, uid: uid, gid: gid)
+            }
+            install(.process(index), flags: (flags & 2 != 0 ? Self.closeOnExec : 0) | 2, at: fd, slot: slot)
+            return .value(UInt64(index + 1))
+        }
+        return .error(24)
+    }
+
+    func processID(_ descriptor: UInt64, forWait: Bool = false) -> ResultCode {
+        guard let n = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return .error(9) }
+        guard case .process(let i) = n else { return .error(forWait ? 22 : 9) }
+        return .value(UInt64(i + 1))
+    }
+
+    static func updateProcess(_ index: Int, uid: UInt64, gid: UInt64, exited: Bool) {
+        Table.access {
+            $0.processes[index]?.uid = uid
+            $0.processes[index]?.gid = gid
+            $0.processes[index]?.exited = exited
+        }
+    }
+
+    // pdwait takes its own reference across sleeps, so another thread can
+    // close or replace the original fd without changing the wait target.
+    static func retainProcess(_ index: Int) {
+        if let slot = Table.access({ $0.processes[index]?.slot }) { Table.retain(slot) }
+    }
+
+    static func releaseProcess(_ index: Int) {
+        if let slot = Table.access({ $0.processes[index]?.slot }) { Table.release(slot) }
+    }
+
+    static func takeProcessClose() -> (index: Int, kill: Bool)? {
+        Table.access { table in
+            guard table.closedProcesses != 0 else { return nil }
+            let i = table.closedProcesses.trailingZeroBitCount
+            let bit: UInt64 = 1 << i
+            let kill = table.killProcesses & bit != 0
+            table.closedProcesses &= ~bit
+            table.killProcesses &= ~bit
+            return (i, kill)
+        }
+    }
+
     private mutating func newQueue(_ flags: UInt64, uid: UInt64) -> ResultCode {
         guard flags & ~1 == 0 else { return .error(22) } // KQUEUE_CLOEXEC
         for fd in 0..<descriptorLimit where descriptors[fd] == nil {
@@ -2655,6 +2805,7 @@ struct Filesystem {
             let data = writing ? UInt64.max - 1 - file.counter : file.counter
             return Kqueue.Status(data: data, ready: data > 0, revision: file.eventRevision)
         }
+        if case .process = file.node { return nil }
         if case .kqueue = file.node { return nil } // no recursion into the queue bank
         if case .ksem = file.node { return nil }
         if case .channel(let index, _, _) = file.node {
@@ -2711,6 +2862,8 @@ struct Filesystem {
         case .event(let index, _):
             guard let count = Table.file(index)?.counter else { return 0x20 }
             return events & ((count > 0 ? 0x41 : 0) | (count < UInt64.max - 1 ? 4 : 0))
+        case .process(let index):
+            return Table.access { $0.processes[index]?.exited == true ? 0x10 : 0 }
         case .timer(let index):
             return events & 0x41 != 0 && timerSample(index).count != 0 ? events & 0x41 : 0
         case .kqueue(let index):
@@ -3385,13 +3538,15 @@ struct Filesystem {
                 if r.x8 == 3 || r.x8 == 120 { return Self.timerRead(slot, r) }
                 if r.x8 == 54 && r.x1 != 0x8004_667e { return .error(25) }
             }
-            if case .ksem = file.node {
+            switch file.node {
+            case .ksem, .process:
                 switch r.x8 {
                 case 3, 4, 120, 121: return .error(45)
                 case 54: return .error(25)
                 case 480: return .error(22)
                 default: break
                 }
+            default: break
             }
             if case .event(let index, let semaphore) = file.node,
                r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 {
@@ -3666,7 +3821,7 @@ extension Filesystem {
         guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
               let file = Table.file(descriptor.slot) else { return .error(9) }
         switch file.node {
-        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer: break
+        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process: break
         case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
         default: return .error(45)
         }
