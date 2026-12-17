@@ -4,6 +4,7 @@ import Foundation
 // memory helpers. Test against the actual packed FreeBSD image.
 enum ResultCode: Equatable { case value(UInt64), error(UInt64) }
 struct UserFrame {
+    var x6: UInt64 = 0, x15: UInt64 = 0
     var x0, x1, x2, x3, x4, x5, x8: UInt64
 }
 enum Platform {

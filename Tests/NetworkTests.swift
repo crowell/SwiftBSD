@@ -1,6 +1,7 @@
 // The actual packet decoders, timers and socket ABI run with a memory-backed
 // driver and one page of mock user memory. Only the guest uses the live NIC.
 struct UserFrame {
+    var x6: UInt64 = 0, x15: UInt64 = 0
     var x0: UInt64 = 0, x1: UInt64 = 0, x2: UInt64 = 0
     var x3: UInt64 = 0, x4: UInt64 = 0, x5: UInt64 = 0, x8: UInt64 = 0
 }
@@ -64,13 +65,14 @@ struct NetworkTests {
         frames()
         datagrams()
         tcp()
+        sctp()
         timeout()
         interfacePolicy()
         loopback()
         #if INTERFACES
         InterfacesTests.run()
         #endif
-        print("IPv4, ICMP, UDP, TCP and FreeBSD socket tests passed")
+        print("IPv4, ICMP, UDP, TCP, local SCTP and FreeBSD socket tests passed")
     }
 
     static func frames() {
@@ -109,6 +111,68 @@ struct NetworkTests {
         wire.bytes[46] = 0x60
         wire.finish(from: guest, to: router, proto: 6)
         precondition(wire.validateIPv4() == nil) // incomplete TCP options
+    }
+
+    static func sctp() {
+        var net = NetworkStack()
+        func call(_ i: Int, _ frame: UserFrame) -> ResultCode {
+            net.call(frame, index: i, nonblocking: true)
+        }
+        let put = UserSpace.put
+        precondition(net.open(type: 5, protocolNumber: 132, uid: 42) == .value(0))
+        precondition(net.open(type: 5, protocolNumber: 132, uid: 42) == .value(1))
+        put(16, 0x0100_007f_1027_0210) // 127.0.0.1:10000
+        put(24, 0)
+        precondition(call(0, UserFrame(x1: 16, x2: 16, x8: 104)) == .value(0))
+        precondition(call(0, UserFrame(x1: 4, x8: 106)) == .value(0))
+        let send = UserFrame(x1: 96, x2: 8, x3: 16, x4: 16, x8: 472)
+        var invalid = send
+        invalid.x5 = .max
+        precondition(call(1, invalid) == .error(14))
+        invalid = send
+        invalid.x1 = .max
+        precondition(call(1, invalid) == .error(14))
+        invalid = send
+        invalid.x2 = 4097
+        precondition(call(1, invalid) == .error(40))
+        invalid = send
+        invalid.x3 = 32
+        put(32, 0x0202_000a_1027_0210) // wire destination is unsupported
+        precondition(call(1, invalid) == .error(45))
+        MACInterface.active = MACInterface(loopback: 0)
+        precondition(call(1, send) == .error(1))
+        MACInterface.active = nil
+        precondition(net.sctp.nextID == 3 && net.sctp.first(0) == nil)
+        for i in 0..<16 {
+            put(96, UInt64(i + 1))
+            precondition(call(1, send) == .value(8))
+        }
+        precondition(call(1, send) == .error(35))
+        precondition(net.sctp.poll(0, 5, eof: false) == 1)
+        put(48, 160)
+        put(56, 8)
+        var receive = UserFrame(x1: 48, x2: 1, x5: .max, x8: 474)
+        precondition(call(0, receive) == .error(14) && net.sctp.available(0) == 8)
+        receive.x5 = 256
+        precondition(call(0, receive) == .value(8) && UserSpace.get(160) == 1)
+        precondition(net.sctp.poll(0, 5, eof: false) == 5)
+        let id = UserSpace.get(256 + 28, 4)
+        precondition(call(0, UserFrame(x1: id, x8: 471)) == .value(2))
+        precondition(net.sctp.first(0) == nil)
+        net.release(0)
+        // Fill the first freed slot. It must be the last record delivered.
+        put(96, 17)
+        precondition(call(1, send) == .value(8))
+        net.release(1)
+        for i in 2...17 {
+            precondition(call(2, receive) == .value(8) && UserSpace.get(160) == UInt64(i))
+            precondition(UserSpace.get(256 + 2, 2) == UInt64(i - 1))
+        }
+        precondition(call(2, receive) == .value(0))
+        net.release(2)
+        precondition(net.open(type: 5, protocolNumber: 132, uid: 42) == .value(0))
+        precondition(call(0, UserFrame(x1: id, x8: 471)) == .error(2))
+        net.release(0)
     }
 
     static func datagrams() {

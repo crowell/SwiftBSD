@@ -13,6 +13,7 @@ import time
 
 # Fixed guest program names, source files and serial success markers.
 FFCLOCK = (("ffclock", "Tests/abi/ffclock.c"),)
+SCTP = (("sctp", "Tests/sctp.c"),)
 RCTL = (("rctl", "Tests/rctl.c"),)
 THREADS = (("pthread", "Tests/threads.c"),)
 IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"), ("socketat", "Tests/socketat.c"))
@@ -167,7 +168,7 @@ def run(argv, probes=THREADS):
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     action, _, suite = command.partition("-")
-    probes = {"": THREADS, "ipc": IPC, "abi": ABI, "rctl": RCTL, "ffclock": FFCLOCK}.get(suite)
+    probes = {"": THREADS, "ipc": IPC, "abi": ABI, "rctl": RCTL, "ffclock": FFCLOCK, "sctp": SCTP}.get(suite)
     if not probes or any(not name.isascii() or not name.isalnum() for name, _ in probes):
         raise SystemExit("Expected a known nonempty suite with alphanumeric probe names")
     if len(sys.argv) == 5 and action == "build":
@@ -175,4 +176,4 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 3 and action == "run":
         run(sys.argv[2:], probes)
     else:
-        raise SystemExit("usage: threads.py build[-ipc|-abi|-rctl] CLANG BASE.txz TEST.img | run[-ipc|-abi|-rctl|-ffclock] QEMU [flags...]")
+        raise SystemExit("usage: threads.py build[-ipc|-abi|-rctl|-sctp] CLANG BASE.txz TEST.img | run[-ipc|-abi|-rctl|-ffclock|-sctp] QEMU [flags...]")

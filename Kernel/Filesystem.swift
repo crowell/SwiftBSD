@@ -4326,9 +4326,10 @@ struct Filesystem {
         #endif
         case .inet:
             switch r.x8 {
+            case 472...474: return r.sctpBlocking
             case 29, 133: return r.x3 & 0x80 == 0
             case 27, 28: return r.x2 & 0x80 == 0
-            case 3, 4, 30, 98, 121, 541: return true
+            case 3, 4, 30, 98, 120, 121, 541: return true
             default: return false
             }
         #endif
@@ -4725,7 +4726,7 @@ struct Filesystem {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         #if NETWORK
         switch r.x8 {
-        case 3, 4, 27...32, 54, 98, 104...106, 118, 121, 133, 134, 541:
+        case 3, 4, 27...32, 54, 98, 104...106, 118, 120, 121, 133, 134, 471...474, 541:
             if fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                let file = Table.file(handle.slot) {
                 #if INTERFACES
@@ -4739,8 +4740,8 @@ struct Filesystem {
                 }
                 #endif
                 if r.x8 != 54, case .inet(let i, _, _) = file.node {
-                    if r.x8 == 30 || r.x8 == 541 {
-                        let options = r.x8 == 30 ? (file.flags & 4 == 0 ? 0 : UInt64(0x2000_0000)) : r.x3 & 0xffff_ffff
+                    if r.x8 == 30 || r.x8 == 541 || r.x8 == 471 {
+                        let options = r.x8 != 541 ? (file.flags & 4 == 0 ? 0 : UInt64(0x2000_0000)) : r.x3 & 0xffff_ffff
                         guard options & ~0x7000_0000 == 0 else { return .error(22) }
                         // Check both capacities before removing an incoming connection.
                         var target: Int?
@@ -4757,7 +4758,13 @@ struct Filesystem {
                     }
                     return Network.call(r, index: i, nonblocking: file.flags & 4 != 0)
                 }
-            }
+                if r.x8 >= 471 && r.x8 <= 474 {
+                    if case .channel(let index, _, _) = file.node, Pipes.socketInfo(index) != nil {
+                        return .error(45)
+                    }
+                    return .error(38)
+                }
+            } else if r.x8 >= 471 && r.x8 <= 474 { return .error(9) }
         default: break
         }
         #endif

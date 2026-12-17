@@ -31,6 +31,10 @@ struct NetworkSocket {
     var retryAt: UInt64 = 0
     var attempts = 0
 
+    var sctpPeeled = false
+    var sctpEvents = false
+    var sctpNoDelay = false
+    var sctpReceiveInfo = false
     var tcp = TCP.idle
     var loopPeer: Int?
     var pending = InlineArray<4, Int>(repeating: 0)

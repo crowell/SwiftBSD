@@ -235,6 +235,13 @@ $(OUT)/FeedForward.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-gue
 smoke-ffclock: $(OUT)/FeedForward.img $(OUT)/abi.img $(MACHINE)
 	python3 Tests/threads.py run-ffclock $(X86_DEVICES) $(X86_VOLUME) -nic none
 
+.PHONY: smoke-sctp
+$(OUT)/sctp.img: Tests/threads.py Tests/sctp.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build-sctp $(CLANG) $(OUT)/base.txz $@
+smoke-sctp: override NET = -netdev user,id=net0,restrict=on
+smoke-sctp: $(OUT)/Net.img $(OUT)/sctp.img $(MACHINE)
+	python3 Tests/threads.py run-sctp $(X86_DEVICES) $(X86_VOLUME) $(X86_NET)
+
 .PHONY: smoke-rctl
 $(OUT)/rctl.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DRACCT -emit-object $(KERNEL) -o $@

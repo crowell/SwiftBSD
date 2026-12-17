@@ -99,7 +99,7 @@ def select_probes(cpu, volumes, only):
     # testing a subset. Renamed volumes must still contain one complete suite.
     producer = runpy.run_path(str(ROOT / "Tests/threads.py"))
     suites = {key.lower() + ".img": {name for name, _ in producer[key]}
-              for key in ("ABI", "THREADS", "IPC", "RCTL")}
+              for key in ("ABI", "THREADS", "IPC", "RCTL", "SCTP")}
     probes = {}
     for volume in volumes:
         extra = programs(volume, cpu)
@@ -125,6 +125,8 @@ def select_probes(cpu, volumes, only):
 def payload(path, probes):
     # Read-only, unpartitioned tar disk. No network or shared host directories.
     script = ["#!/bin/sh", "ulimit -c 0", "cd /tmp || exit 2", "export STOCK_FREEBSD_TEST=1"]
+    if "sctp" in probes:
+        script.extend(["ifconfig lo0 127.0.0.1 up", "kldload -n sctp", "sleep 1"])
     if "ksem" in probes:
         script.append("kldload -n sem")
     if "mqueue" in probes:

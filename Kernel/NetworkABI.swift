@@ -83,9 +83,10 @@ extension NetworkStack {
     }
 
     mutating func call(_ r: UserFrame, index: Int, nonblocking: Bool) -> ResultCode {
+        if sockets[index].proto == 132 { return callSCTP(r, index: index) }
         guard available(index) else { return .error(50) }
         switch r.x8 {
-        case 3, 27, 29:
+        case 3, 27, 29, 120:
             let result = sockets[index].receive(r)
             updateLocalWindow(index)
             return result

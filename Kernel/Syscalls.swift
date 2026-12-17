@@ -508,8 +508,24 @@ struct Process {
             r.x4 = r.x5
             #if arch(arm64)
             r.x5 = r.x6
+            #if NETWORK
+            if r.x8 >= 472 && r.x8 <= 474 { r.x6 = r.x7 }
+            #endif
             #else
             r.x5 = UserSpace.read(r.sp &+ 8, 8) { $0.littleWord(at: 0) } ?? 0
+            #if NETWORK
+            // x6 stores callee-saved RBX. Keep the seventh argument in
+            // the unused amd64 frame slot x15, including across IO retries.
+            if r.x8 >= 472 && r.x8 <= 474 {
+                r.x15 = UserSpace.read(r.sp &+ 16, 8) { $0.littleWord(at: 0) } ?? .max
+            }
+            #endif
+            #endif
+        } else {
+            #if NETWORK && arch(x86_64)
+            if r.x8 >= 472 && r.x8 <= 474 {
+                r.x15 = UserSpace.read(r.sp &+ 8, 8) { $0.littleWord(at: 0) } ?? .max
+            }
             #endif
         }
         #if TRACE

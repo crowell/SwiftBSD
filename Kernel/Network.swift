@@ -37,9 +37,16 @@ enum Network {
 
     static func release(_ index: Int) { access { $0.release(index) } }
     static func poll(_ index: Int, _ events: UInt16) -> UInt16 {
-        access { $0.available(index) ? $0.sockets[index].poll(events) : 8 }
+        access { stack in
+            if stack.sockets[index].proto == 132 {
+                return stack.sctp.poll(index, events, eof: stack.sockets[index].finReceived)
+            }
+            return stack.available(index) ? stack.sockets[index].poll(events) : 8
+        }
     }
-    static func count(_ index: Int) -> UInt64 { access { UInt64($0.sockets[index].available) } }
+    static func count(_ index: Int) -> UInt64 {
+        access { UInt64($0.sockets[index].proto == 132 ? $0.sctp.available(index) : $0.sockets[index].available) }
+    }
     static func call(_ r: UserFrame, index: Int, nonblocking: Bool) -> ResultCode {
         access { $0.call(r, index: index, nonblocking: nonblocking) }
     }
@@ -52,6 +59,7 @@ struct NetworkStack {
         var expires: UInt64 = 0
     }
     var driver = NetworkDriver()
+    var sctp = LocalSCTP()
     var sockets = InlineArray<8, NetworkSocket>(repeating: NetworkSocket())
     private var neighbors = InlineArray<8, Neighbor>(repeating: Neighbor())
     private var cursor = 0
@@ -74,9 +82,11 @@ struct NetworkStack {
     }
 
     mutating func open(type: UInt64, protocolNumber proto: UInt64, uid: UInt64) -> ResultCode {
-        guard driver.online || (Self.offlineTCP && type == 1) else { return .error(50) }
+        guard driver.online || (Self.offlineTCP && type == 1) || (type == 5 && proto == 132)
+        else { return .error(50) }
         let protocolID: UInt8
         switch type {
+        case 5 where proto == 132: protocolID = 132
         case 1 where proto == 0 || proto == 6: protocolID = 6
         case 2 where proto == 0 || proto == 17: protocolID = 17
         case 3 where proto == 1:
@@ -94,6 +104,10 @@ struct NetworkStack {
     }
 
     mutating func release(_ index: Int) {
+        if sockets[index].proto == 132 {
+            closeSCTP(index)
+            return
+        }
         if sockets[index].tcp == .listening || sockets[index].tcp == .loopback {
             closeLocal(index)
             return
@@ -212,6 +226,7 @@ struct NetworkStack {
             changed = true
         }
         for i in 0..<sockets.count where sockets[i].proto != 0 {
+            if sockets[i].proto == 132 { continue }
             if sockets[i].tcp == .listening || sockets[i].tcp == .loopback { continue }
             if sockets[i].writeClosed { sockets[i].finishWrite() }
             // An outstanding packet or retransmission may predate a

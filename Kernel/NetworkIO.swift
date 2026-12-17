@@ -1,7 +1,7 @@
 #if NETWORK
 // FreeBSD LP64 uses little-endian socklen_t/int fields but big-endian
 // addresses and ports. Decode explicitly instead of aliasing user structs.
-private extension Span where Element == UInt8 {
+extension Span where Element == UInt8 {
     func field(_ offset: Int, _ n: Int = 4) -> UInt64 {
         var result: UInt64 = 0
         for i in 0..<n { result |= UInt64(self[offset + i]) << (i * 8) }
@@ -9,7 +9,7 @@ private extension Span where Element == UInt8 {
     }
 }
 
-private extension MutableSpan where Element == UInt8 {
+extension MutableSpan where Element == UInt8 {
     mutating func field(_ offset: Int, _ value: UInt64, _ n: Int = 4) {
         for i in 0..<n { self[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
@@ -184,6 +184,7 @@ extension NetworkSocket {
         case (0xffff, 0x1001): value = proto == 6 ? 1460 : proto == 17 ? 1472 : 1480
         case (0xffff, 0x1002): value = UInt64(bytes.count)
         case (0xffff, 0x1007): value = error
+        case (0xffff, 0x1008) where proto == 132: value = sctpPeeled ? 1 : 5
         case (0xffff, 0x1008): value = proto == 6 ? 1 : proto == 17 ? 2 : 3
         case (0xffff, 0x1016): value = UInt64(proto)
         case (0xffff, 0x1017): value = monotonic ? 3 : 0

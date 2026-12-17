@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 391 | 10 | 13 |
-| native | arm64 | 414 | 388 | 10 | 16 |
+| native | amd64 | 414 | 395 | 10 | 9 |
+| native | arm64 | 414 | 392 | 10 | 12 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -309,10 +309,10 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 464 | `thr_set_name` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 465 | `aio_fsync` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 466 | `rtprio_thread` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 471 | `sctp_peeloff` | absent | absent | — |
-| 472 | `sctp_generic_sendmsg` | absent | absent | — |
-| 473 | `sctp_generic_sendmsg_iov` | absent | absent | — |
-| 474 | `sctp_generic_recvmsg` | absent | absent | — |
+| 471 | `sctp_peeloff` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 472 | `sctp_generic_sendmsg` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 473 | `sctp_generic_sendmsg_iov` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 474 | `sctp_generic_recvmsg` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 475 | `pread` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 476 | `pwrite` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 477 | `mmap` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |

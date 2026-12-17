@@ -175,7 +175,7 @@ extension Filesystem {
              255...257, 289, 290, 311, 312, 314...317, 321, 324, 325, 331...333, 335,
              340, 341, 343, 345, 346, 349, 350, 352, 354, 359...362, 371...373, 384...386,
              388, 392, 393, 416, 417, 421, 422, 429...433, 437, 442, 443, 454, 455,
-             458...461, 463...466, 475...478, 480, 489...492, 494...497, 499...503,
+             458...461, 463...466, 471, 474...478, 480, 489...492, 494...497, 499...503,
              515...520, 522, 523, 530, 531, 533...537, 541, 542, 545...547, 550...552,
              554, 556, 559, 560, 563, 568, 569, 573, 575, 577...581, 583...587, 589,
              591...595, 600...602, 605:
@@ -189,6 +189,7 @@ extension Filesystem {
         case 37, 456: return UInt32(truncatingIfNeeded: r.x0) == pid
         case 97: return UInt32(truncatingIfNeeded: r.x0) == 2 // IPv4 only
         case 133: return r.x4 == 0
+        case 472, 473: return UInt32(truncatingIfNeeded: r.x4) == 0
         case 202: // permit scalar OS/hardware identity queries, never process listings
             guard r.x4 == 0, r.x1 == 2 else { return false }
             return UserSpace.read(r.x0, 8, { data in
@@ -232,6 +233,9 @@ extension Filesystem {
             }) else { return .error(14) }
             return need(fd, destination ? (1 << 31) | 2 : 2)
         case 133: return need(fd, r.x4 == 0 ? 2 : (1 << 31) | 2)
+        case 471: return need(fd, 1 << 36) // CAP_PEELOFF
+        case 472, 473: return need(fd, UInt32(truncatingIfNeeded: r.x4) == 0 ? 2 : (1 << 31) | 2)
+        case 474: return need(fd, 1)
         case 13: return need(fd, 0x800)
         case 30, 541: return need(fd, 1 << 29)
         case 31: return need(fd, 1 << 32)

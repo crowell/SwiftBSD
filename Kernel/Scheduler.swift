@@ -1359,7 +1359,7 @@ struct Scheduler {
                 case 4, 6, 56, 90, 92, 121, 575:
                     terminalEvents(&task)
                     wakeIO()
-                case 3, 27...30, 98, 120, 131, 133, 134, 539, 541, 587: wakeIO()
+                case 3, 27...30, 98, 120, 131, 133, 134, 471...474, 539, 541, 587: wakeIO()
                 default: break
                 }
             }

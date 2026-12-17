@@ -526,6 +526,18 @@ check-ffclock: smoke-ffclock smoke-ffclock-x86_64
 	python3 -B Tools/abi/reference.py arm64 $(REFERENCE_FLAGS) --only ffclock
 	python3 -B Tools/abi/reference.py amd64 $(REFERENCE_FLAGS) --only ffclock
 
+.PHONY: check-sctp smoke-sctp smoke-sctp-x86_64
+.build/sctp.img: Tests/threads.py Tests/sctp.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+	python3 Tests/threads.py build-sctp $(CLANG) .build/base.txz $@
+smoke-sctp: override NET = -netdev user,id=net0,restrict=on
+smoke-sctp: .build/net.elf .build/sctp.img $(QEMU_DEP)
+	python3 Tests/threads.py run-sctp $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET)
+smoke-sctp-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-sctp
+check-sctp: smoke-sctp smoke-sctp-x86_64
+	python3 -B Tools/abi/reference.py arm64 --image .build/sctp.img $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 --image .build/x86_64/sctp.img $(REFERENCE_FLAGS)
+
 .PHONY: smoke-rctl smoke-rctl-x86_64 check-rctl
 .build/rctl.o: $(KERNEL) Arch/platform.h Makefile | .build
 	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DRACCT -emit-object $(KERNEL) -o $@
