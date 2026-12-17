@@ -1,13 +1,20 @@
-// The scheduler runs one child synchronously. Each child owns a snapshot of
-// its suspended ancestors. No kernel pointers or Swift layouts cross the ABI.
+// The scheduler owns process identity and lifetime. Only the executable name
+// is copied at exec time. No kernel pointers or Swift layouts cross the ABI.
 struct ProcessInfo {
     typealias Terminal = (device: UInt64, foreground: UInt64)
-    private typealias Command = InlineArray<20, UInt8> // COMMLEN + NUL
-    private struct Record {
-        var pid: UInt64 = 0, ppid: UInt64 = 0, uid: UInt64 = 0
-        var group: UInt64 = 0, session: UInt64 = 0
+    typealias Rows = InlineArray<17, Record?>
+    fileprivate typealias Command = InlineArray<20, UInt8> // COMMLEN + NUL
+    enum State: Equatable {
+        case running, runnable, sleeping
+        case zombie(UInt16) // wait status, including signal bits
+    }
+
+    struct Record {
+        var pid: UInt64, ppid: UInt64, uid: UInt64
+        var group: UInt64, session: UInt64
         var tty: Terminal?
-        var command = Command(repeating: 0)
+        var state: State
+        fileprivate let command: Command
 
         func matches(_ selector: UInt64, _ argument: UInt64) -> Bool {
             switch selector {
@@ -25,7 +32,7 @@ struct ProcessInfo {
         // FreeBSD 15.2 sys/user.h, struct kinfo_proc on LP64 arm64 and amd64.
         // Untracked accounting, signal detail and padding stay zero.
         static let size = 1088
-        func encode(_ bytes: inout MutableSpan<UInt8>, at base: Int, sleeping: Bool) {
+        func encode(_ bytes: inout MutableSpan<UInt8>, at base: Int, running: Record?) {
             func put(_ index: Int, _ value: UInt64, _ width: Int = 4) {
                 for i in 0..<width where base + index + i < bytes.count {
                     bytes[base + index + i] = UInt8(truncatingIfNeeded: value >> (i * 8))
@@ -35,22 +42,37 @@ struct ProcessInfo {
             put(72, pid)
             put(76, ppid)
             put(80, group)
-            put(84, tty?.foreground ?? 0)
+            // A child can change its session's foreground group after fork.
+            if let tty {
+                var foreground = tty.foreground
+                if let live = running?.tty, running?.session == session, live.device == tty.device {
+                    foreground = live.foreground
+                }
+                put(84, foreground)
+                put(92, session) // ki_tsid
+            }
             put(88, session)
-            if tty != nil { put(92, session) } // ki_tsid
             put(100, tty?.device ?? .max) // ki_tdev_freebsd11
             for i in 0..<5 { put(168 + i * 4, uid) }
             put(188, 1, 2)     // one credential group
             put(192, uid)
             put(368, 0x10000000 | (tty == nil ? 0 : 2)) // P_INMEM, P_CONTROLT
             put(376, (pid == session ? 2 : 0) | (tty == nil ? 0 : 1)) // KI_SLEADER, KI_CTTY
-            put(388, sleeping ? 3 : 2, 1) // SSLEEP, SRUN
-            if sleeping { put(392, .max, 1) } // NOCPU_OLD
+            switch state {
+            case .running, .runnable: put(388, 2, 1) // SRUN
+            case .sleeping: put(388, 3, 1) // SSLEEP
+            case .zombie(let status):
+                put(304, UInt64(status), 2) // ki_xstat
+                put(388, 5, 1) // SZOMB
+            }
             for i in 0..<command.count where base + 447 + i < bytes.count {
                 bytes[base + 447 + i] = command[i]
             }
             put(560, tty?.device ?? .max, 8) // ki_tdev or NODEV
-            if sleeping { put(568, .max) } // NOCPU
+            if state != .running {
+                put(392, .max, 1) // NOCPU_OLD
+                put(568, .max) // NOCPU
+            }
             put(596, 1)        // ki_numthreads
             put(600, pid)      // thr_self
             put(1072, 1)       // PS_INMEM
@@ -58,8 +80,6 @@ struct ProcessInfo {
     }
 
     private var name = Command(repeating: 0)
-    private var parents = InlineArray<2, Record>(repeating: Record())
-    private var depth = 0
 
     mutating func rename(_ path: Span<UInt8>) {
         var start = 0
@@ -68,16 +88,13 @@ struct ProcessInfo {
         for i in 0..<min(name.count - 1, path.count - start) { name[i] = path[start + i] }
     }
 
-    mutating func pushParent(pid: UInt64, ppid: UInt64, uid: UInt64, group: UInt64,
-                             session: UInt64, tty: Terminal? = nil) {
-        precondition(depth < parents.count) // UserSpace.maximumDepth
-        parents[depth] = Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session,
-                                tty: tty, command: name)
-        depth += 1
+    func record(pid: UInt64, ppid: UInt64, uid: UInt64, group: UInt64, session: UInt64,
+                tty: Terminal? = nil, state: State) -> Record {
+        Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session,
+               tty: tty, state: state, command: name)
     }
 
-    func call(_ r: UserFrame, pid: UInt64, ppid: UInt64, uid: UInt64,
-              group: UInt64, session: UInt64, tty: Terminal? = nil) -> ResultCode? {
+    static func call(_ r: UserFrame, rows: Span<Record?>) -> ResultCode? {
         guard r.x8 == 202 else { return nil } // __sysctl
         let n = r.x1 & 0xffff_ffff
         guard n == 3 || n == 4 else { return nil }
@@ -95,16 +112,12 @@ struct ProcessInfo {
         default: return .error(2)
         }
         guard r.x4 == 0 else { return .error(1) } // read-only
-        let current = Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session,
-                             tty: tty, command: name)
-        var matches = InlineArray<3, Int>(repeating: 0)
+        var running: Record?
         var count = 0
-        for i in 0...depth {
-            let record = i == depth ? current : parents[i]
-            if record.matches(selector, mib.2) {
-                matches[count] = i
-                count += 1
-            }
+        for i in 0..<rows.count {
+            guard let record = rows[i] else { continue }
+            if record.state == .running { running = record }
+            if record.matches(selector, mib.2) { count += 1 }
         }
         if selector == 1 && count == 0 { return .error(3) } // ESRCH
         let size = UInt64(count * Record.size)
@@ -114,14 +127,38 @@ struct ProcessInfo {
             written = min(capacity, size)
             if written > 0 && !UserSpace.write(r.x2, written, { bytes in
                 bytes.update(repeating: 0)
-                for i in 0..<count where i * Record.size < bytes.count {
-                    let index = matches[i]
-                    let record = index == depth ? current : parents[index]
-                    record.encode(&bytes, at: i * Record.size, sleeping: index != depth)
+                var base = 0
+                for i in 0..<rows.count {
+                    if base >= bytes.count { break }
+                    guard let record = rows[i], record.matches(selector, mib.2) else { continue }
+                    record.encode(&bytes, at: base, running: running)
+                    base += Record.size
                 }
             }) { return .error(14) }
         }
         guard UserSpace.write(r.x3, 8, { $0.storeWord(written, at: 0) }) else { return .error(14) }
         return written == size ? .value(0) : .error(12) // partial copy, ENOMEM
+    }
+
+    // Adapter for the synchronous fork path until the scheduler populates Rows.
+    private var parents = InlineArray<2, Record?>(repeating: nil)
+    private var depth = 0
+
+    mutating func pushParent(pid: UInt64, ppid: UInt64, uid: UInt64, group: UInt64,
+                             session: UInt64, tty: Terminal? = nil) {
+        precondition(depth < parents.count)
+        parents[depth] = record(pid: pid, ppid: ppid, uid: uid, group: group,
+                                session: session, tty: tty, state: .sleeping)
+        depth += 1
+    }
+
+    func call(_ r: UserFrame, pid: UInt64, ppid: UInt64, uid: UInt64,
+              group: UInt64, session: UInt64, tty: Terminal? = nil) -> ResultCode? {
+        guard r.x8 == 202 else { return nil }
+        var rows = InlineArray<3, Record?>(repeating: nil)
+        for i in 0..<depth { rows[i] = parents[i] }
+        rows[depth] = record(pid: pid, ppid: ppid, uid: uid, group: group,
+                             session: session, tty: tty, state: .running)
+        return Self.call(r, rows: rows.span)
     }
 }

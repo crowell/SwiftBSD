@@ -86,8 +86,8 @@ def run(args, arch, directory):
     if len(rescue) < 8192 or pos < 0 or image.find(rescue, pos + 1) >= 0:
         raise ValueError(f"expected one copy of {source}/rescue in {original}")
     image[pos:pos + len(rescue)] = bytes(len(rescue))
-    # Supervisor-only physical alias of the probe's RW page in Memory.swift.
-    supervisor = (0x48000000 if arm else 0x18000000) + RW
+    # Supervisor-only virtual alias of the probe's RW page in Memory.swift.
+    supervisor = (0x58000000 if arm else 0x28000000) + RW
     for mode, target in [("READ_KERNEL", supervisor), ("WRITE_KERNEL", supervisor),
                          ("WRITE_TEXT", RX), ("EXEC_DATA", RW)]:
         elf, pc = fixture(args, directory, arch, mode, supervisor, target)

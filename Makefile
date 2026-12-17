@@ -60,9 +60,10 @@ clean:
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
 .build/test-InitialStack: Kernel/ELF.swift
 
-test: .build/test-Pipe .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
+test: .build/test-FrameAllocator .build/test-Pipe .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
 	.build/test-AnonymousMemory
 	.build/test-Pipe
+	.build/test-FrameAllocator
 	.build/test-SystemInfo
 	.build/test-ProcessInfo
 	.build/test-ELF .build/rescue

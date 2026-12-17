@@ -1,5 +1,5 @@
-// One address space, one core. User pages have a fixed, supervisor-only
-// physical alias. Never dereference addresses supplied by the guest directly.
+// One core. The active address space has a fixed, supervisor-only
+// virtual alias. Never dereference addresses supplied by the guest directly.
 private enum RAM {
     // Only trusted boot regions, validated image offsets and translated user
     // ranges reach these helpers. Spans cannot escape their synchronous use.
@@ -17,7 +17,7 @@ private enum RAM {
         return body(&span)
     }
 
-    // Boot image and snapshot ranges are disjoint from the active user pool.
+    // Physical frame addresses are disjoint from the active user pool.
     static func copy(from source: UInt64, to destination: UInt64, count: UInt64) {
         let src = unsafe UnsafePointer<UInt8>(bitPattern: UInt(source))!
         let dst = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(destination))!
@@ -78,7 +78,7 @@ enum UserSpace {
     #endif
     private static let low = root + 4096
     private static let high = low + 4096
-    private static let leaves = high + 4096
+    private static let scratch = high + 4096
     private static let end: UInt64 = 0x0800_0000
     private static let stack = end - (2 << 20)
     private static let block: UInt64 = 2 << 20
@@ -92,12 +92,9 @@ enum UserSpace {
     static func initialize() {
         // PML4 -> PDPT -> PD. The shared upper levels allow user access,
         // with actual permissions checked by the final page or block.
-        RAM.zero(root, leaves - root + (end / block) * page)
+        RAM.zero(root, scratch - root)
         RAM.set(root, low | 7)
         RAM.set(low, high | 7)
-        for i in 0..<(end / block) {
-            RAM.set(high + i * 8, (leaves + i * page) | 7)
-        }
         let start: UInt64 = 0x1000_0000
         for i in (start / block)..<((pool + 2 * end) / block) {
             let pa = i * block
@@ -109,18 +106,19 @@ enum UserSpace {
         // The local APIC sits in PDPT slot 3. Only its 4 KiB register page
         // is visible, supervisor-only, NX, PCD + PWT (UC in the default PAT).
         let apic: UInt64 = 0xfee0_0000
-        let directory = leaves + (end / block) * page
+        let directory = scratch
         let table = directory + page
         RAM.zero(directory, 2 * page)
         RAM.set(low + 3 * 8, directory | 3)
         RAM.set(directory + ((apic / block) & 511) * 8, table | 3)
         RAM.set(table, apic | nx | 0x1b)
         enable_mmu(root)
+        initializeTables()
         initialize_user()
     }
 
-    private static func entry(_ va: UInt64, _ prot: UInt64) -> UInt64 {
-        (pool + va) | 5 | (prot & 2) | (prot & 4 == 0 ? nx : 0)
+    private static func entry(_ pa: UInt64, _ prot: UInt64) -> UInt64 {
+        pa | 5 | (prot & 2) | (prot & 4 == 0 ? nx : 0)
     }
 
     private static func permits(_ pte: UInt64, writing: Bool) -> Bool {
@@ -135,12 +133,9 @@ enum UserSpace {
     private static let reserved: UInt64 = 1 << 55 // software bit for PROT_NONE
 
     static func initialize() {
-        RAM.zero(root, leaves - root + (end / block) * page)
+        RAM.zero(root, scratch - root)
         RAM.set(root, low | 3)
         RAM.set(root + 8, high | 3)
-        for i in 0..<(end / block) {
-            RAM.set(low + i * 8, (leaves + i * page) | 3)
-        }
         // Only the validated PL011 device block is visible below kernel RAM.
         RAM.set(low + 8 * (0x0800_0000 / block), 0x0800_0000 | 0x405 | pxn | uxn)
         RAM.set(low + 8 * (0x0900_0000 / block), 0x0900_0000 | 0x405 | pxn | uxn)
@@ -153,10 +148,11 @@ enum UserSpace {
             RAM.set(high + 8 * i, pte)
         }
         enable_mmu(root)
+        initializeTables()
     }
 
-    private static func entry(_ va: UInt64, _ prot: UInt64) -> UInt64 {
-        var bits = (pool + va) | normal | pxn | user | 3
+    private static func entry(_ pa: UInt64, _ prot: UInt64) -> UInt64 {
+        var bits = pa | normal | pxn | user | 3
         if prot & 4 == 0 { bits |= uxn }
         if prot & 2 == 0 { bits |= readOnly }
         return bits
@@ -167,74 +163,202 @@ enum UserSpace {
     }
     #endif
 
-    private static func slot(_ va: UInt64) -> UInt64 { leaves + va / page * 8 }
+    // Each process owns two sets of leaf tables. User mode sees the requested
+    // protections. The supervisor alias is always NX and never user accessible.
+    // The upper levels, kernel and direct physical mapping remain resident.
+    static let pidMax: UInt64 = 17
+    private static let alias = pool + 2 * end
+    private static let tableBytes = end / block * page
+    private static let tables = root + (2 << 20)
+    private static let current = root + (1 << 20)
+    private static let addressMask: UInt64 = 0xffff_f000
+    private static var leaves: UInt64 { RAM.get(current) }
 
-    private static func map(_ start: UInt64, _ limit: UInt64, _ prot: UInt64) {
-        var va = start
-        while va < limit {
-            RAM.set(slot(va), prot == 0 ? reserved : entry(va, prot))
-            va += page
-        }
+    // Only the kernel's serialized address-space operations allocate frames.
+    // IRQ handlers do not call into the VM, and no operation here yields.
+    nonisolated(unsafe) private static var frames = FrameAllocator()
+    private static var free: Int { unsafe frames.free }
+
+    private static func initializeTables() {
+        RAM.zero(tables, 2 * tableBytes * pidMax)
+        RAM.set(current, 0)
+        activate(0)
     }
 
-    // Restore the original executable for each program. The full range of
-    // every page is zeroed first, including the tails outside file data.
-    static func load(_ image: ELFImage, _ bytes: Span<UInt8>) -> Bool {
-        RAM.zero(leaves, end / block * page)
+    private static func base(_ index: Int) -> UInt64 {
+        precondition(index >= 0 && index < pidMax)
+        return tables + UInt64(index) * 2 * tableBytes
+    }
+
+    static func activate(_ index: Int) {
+        let next = base(index)
+        if leaves == next { return }
+        #if arch(x86_64)
+        let userDirectory = high
+        let kernelDirectory = high + 8 * (alias / block)
+        let flags: UInt64 = 7
+        #else
+        let userDirectory = low
+        let kernelDirectory = high + 8 * ((alias / block) & 511)
+        let flags: UInt64 = 3
+        #endif
+        // Break before make. Invalidate both views before changing the PAs.
+        RAM.zero(userDirectory, end / block * 8)
+        RAM.zero(kernelDirectory, end / block * 8)
         flush_tlb()
-        guard install(image, bytes) else { return false }
-        RAM.zero(pool + stack, end - stack)
+        for i in 0..<(end / block) {
+            let table = next + i * page
+            RAM.set(userDirectory + i * 8, table | flags)
+            RAM.set(kernelDirectory + i * 8, (table + tableBytes) | 3)
+        }
+        RAM.set(current, next)
+        flush_tlb()
+        sync_code()
+    }
+
+    private static func slot(_ va: UInt64) -> UInt64 { leaves + va / page * 8 }
+
+    private static func acquire() -> UInt64 {
+        // Callers check the entire operation's budget before touching PTEs.
+        guard let index = unsafe frames.take() else { preconditionFailure() }
+        return pool + UInt64(index) * page
+    }
+
+    private static func bind(_ slot: UInt64, _ pa: UInt64, _ prot: UInt64) {
+        #if arch(x86_64)
+        let bits = nx | 3
+        #else
+        let bits = normal | pxn | uxn | 3
+        #endif
+        RAM.set(slot + tableBytes, pa | bits)
+        RAM.set(slot, prot == 0 ? reserved : entry(pa, prot))
+    }
+
+    private static func release(_ slot: UInt64) {
+        let pa = RAM.get(slot + tableBytes) & addressMask
+        if pa == 0 { return }
+        precondition(pa >= pool && pa < alias)
+        unsafe frames.release(Int((pa - pool) / page))
+        RAM.set(slot, 0)
+        RAM.set(slot + tableBytes, 0)
+    }
+
+    private static func resident() -> Int {
+        var count = 0
+        let table = leaves
+        for i in 0..<(end / page) where RAM.get(table + i * 8) != 0 { count += 1 }
+        return count
+    }
+
+    private static func discard(_ table: UInt64) {
+        for i in 0..<(end / page) where RAM.get(table + i * 8) != 0 { release(table + i * 8) }
+        if table == leaves { flush_tlb() }
+    }
+
+    static func destroy(_ index: Int) { discard(base(index)) }
+
+    static func clone(into index: Int) -> Bool {
+        let source = leaves
+        let target = base(index)
+        precondition(source != target)
+        guard resident() <= free else { return false }
+        for i in 0..<(end / page) {
+            let from = source + i * 8
+            let to = target + i * 8
+            let bits = RAM.get(from)
+            guard bits != 0 else { continue }
+            precondition(RAM.get(to) == 0)
+            let old = RAM.get(from + tableBytes)
+            let pa = acquire()
+            RAM.copy(from: old & addressMask, to: pa, count: page)
+            RAM.set(to + tableBytes, (old & ~addressMask) | pa)
+            RAM.set(to, bits == reserved ? reserved : (bits & ~addressMask) | pa)
+        }
+        return true
+    }
+
+    // Count and validate every page before discarding the old process image.
+    // The linker occupies a separate range above all main executable segments.
+    private static func required(_ image: ELFImage, _ bytes: Span<UInt8>, linker: Bool) -> Int? {
+        var previous = linker ? ELFImage.linkerBase : page
+        let ceiling = image.interpreted ? ELFImage.linkerBase : AnonymousMemory.lowerBound
+        var count = 0
+        for i in 0..<image.phnum {
+            guard let segment = image.segment(at: i, in: bytes), segment.memorySize > 0 else { continue }
+            let va = segment.address + image.base
+            let limit = va + segment.memorySize
+            guard va >= previous, limit <= ceiling,
+                  segment.flags == 4 || segment.flags == 5 || segment.flags == 6 else { return nil }
+            previous = (limit + mask) & ~mask
+            count += Int((previous - (va & ~mask)) / page)
+        }
+        return count
+    }
+
+    static func load(_ image: ELFImage, _ bytes: Span<UInt8>,
+                     linker: ELFImage? = nil, library: Span<UInt8>? = nil) -> Bool {
+        guard let pages = required(image, bytes, linker: false) else { return false }
+        var needed = pages + Int((end - stack) / page)
+        if let linker {
+            guard let library, let extra = required(linker, library, linker: true) else { return false }
+            needed += extra
+        }
+        guard needed <= free || needed <= free + resident() else { return false }
+        discard(leaves)
+        install(image, bytes)
+        if let linker, let library { install(linker, library) }
         map(stack, end, 3)
         flush_tlb()
         sync_code()
         return true
     }
 
-    static func install(_ image: ELFImage, _ bytes: Span<UInt8>) -> Bool {
+    private static func install(_ image: ELFImage, _ bytes: Span<UInt8>) {
         for i in 0..<image.phnum {
             guard let segment = image.segment(at: i, in: bytes), segment.memorySize > 0 else { continue }
             let va = segment.address + image.base
-            let limit = va + segment.memorySize  // parser checked arithmetic
-            guard va >= page, limit <= AnonymousMemory.lowerBound,
-                  segment.flags == 4 || segment.flags == 5 || segment.flags == 6 else { return false }
-            let lo = va & ~mask
-            let hi = (limit + mask) & ~mask
-            guard RAM.get(slot(lo)) == 0 else { return false }
-            RAM.zero(pool + lo, hi - lo)
-            let count = Int(segment.fileSize)
-            let start = Int(segment.offset)
-            RAM.copy(bytes.extracting(start..<(start + count)), to: pool + va)
-            // Translate ELF PF_X/PF_W/PF_R to FreeBSD PROT_*.
+            let limit = (va + segment.memorySize + mask) & ~mask
             let prot = 1 | (UInt64(segment.flags) & 2) | (UInt64(segment.flags) & 1) << 2
-            map(lo, hi, prot)
+            map(va & ~mask, limit, prot)
+            flush_tlb()
+            let start = Int(segment.offset)
+            RAM.copy(bytes.extracting(start..<(start + Int(segment.fileSize))), to: alias + va)
         }
-        flush_tlb()
-        sync_code()
-        return true
+    }
+
+    private static func map(_ start: UInt64, _ limit: UInt64, _ prot: UInt64) {
+        var va = start
+        while va < limit {
+            let pa = acquire()
+            RAM.zero(pa, page)
+            bind(slot(va), pa, prot)
+            va += page
+        }
     }
 
     static func prepare(_ image: ELFImage, _ path: StaticString, _ arg: StaticString?,
                         _ second: StaticString?) -> UInt64? {
-        RAM.edit(pool + end - page, Int(page)) { bytes in
+        RAM.edit(alias + end - page, Int(page)) { bytes in
             InitialStack.make(&bytes, base: end - page, image: image,
                               program: path, argument: arg, second: second)
         }
     }
 
     static func prepare(_ image: ELFImage, _ args: ExecArguments) -> UInt64? {
-        RAM.edit(pool + end - page, Int(page)) { bytes in
+        RAM.edit(alias + end - page, Int(page)) { bytes in
             InitialStack.make(&bytes, base: end - page, image: image, arguments: args)
         }
     }
 
     // Only called with a fresh reservation from AnonymousMemory.
-    static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) {
+    static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) -> Bool {
         precondition(address >= AnonymousMemory.lowerBound && address < AnonymousMemory.upperBound)
         precondition(count <= AnonymousMemory.upperBound - address)
         let size = (count + mask) & ~mask
-        RAM.zero(pool + address, size)
+        guard size / page <= free else { return false }
         map(address, address + size, prot)
         flush_tlb()
+        return true
     }
 
     // rtld first reserves an address interval with MAP_GUARD, then
@@ -250,12 +374,21 @@ enum UserSpace {
             guard RAM.get(slot(va)) == (replacing ? reserved : 0) else { return false }
             va += page
         }
-        RAM.zero(pool + address, size)
-        if let data {
-            RAM.copy(data.extracting(0..<min(Int(size), data.count)), to: pool + address)
+        if replacing {
+            va = address
+            while va < address + size {
+                let pa = RAM.get(slot(va) + tableBytes) & addressMask
+                RAM.zero(pa, page)
+                RAM.set(slot(va), entry(pa, prot))
+                va += page
+            }
+        } else {
+            guard populate(address, size, prot) else { return false }
         }
-        map(address, address + size, prot)
         flush_tlb()
+        if let data {
+            RAM.copy(data.extracting(0..<min(Int(size), data.count)), to: alias + address)
+        }
         if prot == 5 { sync_code() }
         return true
     }
@@ -271,10 +404,19 @@ enum UserSpace {
             if RAM.get(slot(va)) == 0 { return false }
             va += page
         }
-        RAM.zero(slot(address), (limit - address) / page * 8)
+        va = address
+        while va < limit {
+            if prot == nil { release(slot(va)) } else { RAM.set(slot(va), 0) }
+            va += page
+        }
         flush_tlb()
         if let prot {
-            map(address, limit, prot)
+            va = address
+            while va < limit {
+                let pa = RAM.get(slot(va) + tableBytes) & addressMask
+                RAM.set(slot(va), prot == 0 ? reserved : entry(pa, prot))
+                va += page
+            }
             flush_tlb()
         }
         return true
@@ -291,55 +433,14 @@ enum UserSpace {
         return true
     }
 
-    // Each sleeping parent has a 64 MiB snapshot slot. Its first 256 KiB
-    // contains the page descriptors. The remainder packs only mapped pages.
-    private static let snapshotSize: UInt64 = 64 << 20
-    static let maximumDepth: UInt64 = 2
-    static let pidMax: UInt64 = 17
-
-    static func saveParent(depth: UInt64) -> Bool {
-        guard depth < maximumDepth else { return false }
-        let base = pool + end + depth * snapshotSize
-        let tableBytes = end / block * page
-        RAM.copy(from: leaves, to: base, count: tableBytes)
-        var offset = tableBytes
-        var va: UInt64 = 0
-        while va < end {
-            if RAM.get(slot(va)) != 0 {
-                guard offset < snapshotSize else { return false }
-                RAM.copy(from: pool + va, to: base + offset, count: page)
-                offset += page
-            }
-            va += page
-        }
-        return true
-    }
-
-    static func restoreParent(depth: UInt64) {
-        precondition(depth < maximumDepth)
-        let base = pool + end + depth * snapshotSize
-        let tableBytes = end / block * page
-        RAM.zero(leaves, tableBytes)
-        flush_tlb()
-        RAM.copy(from: base, to: leaves, count: tableBytes)
-        var offset = tableBytes
-        var va: UInt64 = 0
-        while va < end {
-            if RAM.get(slot(va)) != 0 {
-                precondition(offset < snapshotSize)
-                RAM.copy(from: base + offset, to: pool + va, count: page)
-                offset += page
-            }
-            va += page
-        }
-        flush_tlb()
-        sync_code()
-    }
-
     static func clearOnFork(_ va: UInt64, _ count: UInt64) {
         precondition(va >= AnonymousMemory.lowerBound && va < AnonymousMemory.upperBound)
         precondition(count <= AnonymousMemory.upperBound - va)
-        RAM.zero(pool + va, (count + mask) & ~mask)
+        var address = va
+        while address < va + count {
+            if RAM.get(slot(address)) != 0 { RAM.zero(alias + address, page) }
+            address += page
+        }
     }
 
     static func string<T>(_ va: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
@@ -359,12 +460,12 @@ enum UserSpace {
 
     static func read<T>(_ va: UInt64, _ count: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         guard accessible(va, count) else { return nil }
-        return RAM.read(pool + va, Int(count), body)
+        return RAM.read(alias + va, Int(count), body)
     }
 
     static func write(_ va: UInt64, _ count: UInt64, _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
         guard accessible(va, count, writing: true) else { return false }
-        RAM.edit(pool + va, Int(count), body)
+        RAM.edit(alias + va, Int(count), body)
         return true
     }
 }

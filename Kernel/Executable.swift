@@ -12,7 +12,7 @@ struct Executable {
         }
         return World.withFile("/libexec/ld-elf.so.1") { linker -> Executable? in
             guard let rtld = ELFImage.parse(linker, machine: Platform.machine, linker: true),
-                  UserSpace.load(image, bytes), UserSpace.install(rtld, linker) else { return nil }
+                  UserSpace.load(image, bytes, linker: rtld, library: linker) else { return nil }
             return Executable(image: image, start: rtld.entry)
         } ?? nil
     }

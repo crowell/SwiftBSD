@@ -19,16 +19,17 @@ extension MutableSpan where Element == UInt8 {
     }
 }
 
-// One host-side guest page, with address zero and out-of-bounds spans invalid.
+// Bounded host-side guest memory, large enough for a full process table.
 enum UserSpace {
-    private static let page = Mutex([UInt8](repeating: 0xaa, count: 4096))
+    static let limit: UInt64 = 20 << 10
+    private static let page = Mutex([UInt8](repeating: 0xaa, count: Int(limit)))
     static func read<T>(_ va: UInt64, _ n: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
-        guard va > 0, va < 4096, n <= 4096 - va else { return nil }
+        guard va > 0, va < limit, n <= limit - va else { return nil }
         let copy = page.withLock { $0 }
         return body(copy.span.extracting(Int(va)..<Int(va + n)))
     }
     static func write(_ va: UInt64, _ n: UInt64, _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
-        guard va > 0, va < 4096, n <= 4096 - va else { return false }
+        guard va > 0, va < limit, n <= limit - va else { return false }
         page.withLock { memory in
             let range = Int(va)..<Int(va + n)
             var part = Array(memory[range])
@@ -48,16 +49,20 @@ enum UserSpace {
 struct ProcessInfoTests {
     static func main() {
         var info = ProcessInfo()
+        var rows = ProcessInfo.Rows(repeating: nil)
         info.rename(Array("/sbin/init".utf8).span)
-        info.pushParent(pid: 1, ppid: 0, uid: 0, group: 0, session: 0)
+        rows[0] = info.record(pid: 1, ppid: 0, uid: 0, group: 0, session: 0, state: .sleeping)
         info.rename(Array("/bin/sh".utf8).span)
-        info.pushParent(pid: 2, ppid: 1, uid: 1000, group: 2, session: 2, tty: (34, 2))
+        rows[2] = info.record(pid: 2, ppid: 1, uid: 1000, group: 2, session: 2,
+                              tty: (34, 2), state: .sleeping)
         info.rename(Array("/bin/ps".utf8).span)
+        rows[16] = info.record(pid: 3, ppid: 2, uid: 1000, group: 3, session: 2,
+                               tty: (34, 3), state: .running)
         var request = UserFrame()
         func query(_ selector: UInt64 = 8, _ argument: UInt64? = nil) -> ResultCode? {
             request.x1 = argument == nil ? 3 : 4
             UserSpace.put(16, selector | (argument ?? 0) << 32)
-            return info.call(request, pid: 3, ppid: 2, uid: 1000, group: 2, session: 2, tty: (34, 2))
+            return ProcessInfo.call(request, rows: rows.span)
         }
         func name(_ row: UInt64) -> String {
             UserSpace.read(64 + row * 1088 + 447, 20) { bytes in
@@ -81,7 +86,7 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64 + 2 * 1088 + 72) == (2 << 32 | 3))
         precondition(UserSpace.word(64 + 1088 + 168) == (1000 << 32 | 1000))
         precondition(UserSpace.word(64 + 560) == .max) // init has no controlling tty
-        precondition(UserSpace.word(64 + 1088 + 80) == (2 << 32 | 2))
+        precondition(UserSpace.word(64 + 1088 + 80) == (3 << 32 | 2)) // foreground changed
         precondition(UserSpace.word(64 + 1088 + 88) == (2 << 32 | 2))
         precondition(UserSpace.word(64 + 1088 + 100) == 34)
         precondition(UserSpace.word(64 + 1088 + 368) == 0x10000002)
@@ -92,13 +97,14 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64 + 2 * 1088 + 388) & 255 == 2)
         precondition(UserSpace.word(64 + 2 * 1088 + 596) == (3 << 32 | 1))
         precondition(UserSpace.word(64 + 3 * 1088) == 0xaaaa_aaaa_aaaa_aaaa)
-        precondition(query(2, 2) == .value(0) && UserSpace.word(32) == 2176)
         precondition(query(3, 2) == .value(0) && UserSpace.word(32) == 2176)
         precondition(query(4, 34) == .value(0) && UserSpace.word(32) == 2176)
         for selector: UInt64 in [5, 6, 10, 11, 5 | 16] {
             precondition(query(selector, 1000) == .value(0) && UserSpace.word(32) == 2176)
         }
         precondition(name(0) == "sh" && name(1) == "ps")
+        precondition(query(2, 2) == .value(0) && UserSpace.word(32) == 1088)
+        precondition(UserSpace.word(64 + 80) == (3 << 32 | 2)) // even when ps is filtered
         precondition(query(1, 2) == .value(0) && UserSpace.word(32) == 1088)
         precondition(name(0) == "sh")
         precondition(query(1, 4) == .error(3))
@@ -108,20 +114,49 @@ struct ProcessInfoTests {
         precondition(query(4, 35) == .value(0) && UserSpace.word(32) == 0)
         precondition(query(2, 9) == .value(0) && UserSpace.word(32) == 0)
 
+        // A suspended sibling and an unreaped child in slots unrelated to PID.
+        info.rename(Array("/bin/sleep".utf8).span)
+        rows[7] = info.record(pid: 5, ppid: 2, uid: 1000, group: 5, session: 5,
+                              tty: (34, 5), state: .runnable)
+        rows[12] = info.record(pid: 17, ppid: 5, uid: 1000, group: 5, session: 5,
+                               state: .zombie(0x2a00))
+        UserSpace.put(32, 2 * 1088)
+        precondition(query(3, 5) == .value(0) && UserSpace.word(32) == 2 * 1088)
+        precondition(UserSpace.word(64 + 80) == (5 << 32 | 5)) // different session
+        precondition(UserSpace.word(64 + 388) & 255 == 2)
+        precondition(UserSpace.word(64 + 568) == 0xffff_ffff) // runnable, off CPU
+        precondition(UserSpace.word(64 + 1088 + 72) == (5 << 32 | 17))
+        precondition(UserSpace.word(64 + 1088 + 304) & 0xffff == 0x2a00)
+        precondition(UserSpace.word(64 + 1088 + 388) & 255 == 5)
+        rows[12] = nil
+        precondition(query(1, 17) == .error(3)) // reaped
+
         info.rename(Array("/bin/abcdefghijklmnopqrstuv".utf8).span)
+        rows[16] = info.record(pid: 3, ppid: 2, uid: 1000, group: 3, session: 2, state: .running)
         UserSpace.put(32, 1088)
         precondition(query(1, 3) == .value(0) && name(0) == "abcdefghijklmnopqrs")
         UserSpace.put(32, 449)
         UserSpace.put(64 + 449, .max)
         precondition(query(0) == .error(12) && UserSpace.word(32) == 449)
         precondition(UserSpace.word(64 + 449) == .max)
-        request.x2 = 4095
+        request.x2 = UserSpace.limit - 1
         precondition(query() == .error(14))
         request.x4 = 8
         precondition(query() == .error(1))
         request.x4 = 0
         request.x0 = .max
         precondition(query() == .error(14))
+
+        request = UserFrame()
+        for i in 0..<rows.count {
+            rows[i] = info.record(pid: UInt64(i + 1), ppid: UInt64(i), uid: 0, group: 0, session: 0,
+                                  state: i == 16 ? .running : .sleeping)
+        }
+        precondition(query() == .value(0) && UserSpace.word(32) == 17 * 1088)
+        request.x2 = 64
+        precondition(query() == .value(0) && UserSpace.word(32) == 17 * 1088)
+        precondition(UserSpace.word(64 + 16 * 1088 + 72) == (16 << 32 | 17))
+        precondition(UserSpace.word(64 + 17 * 1088) == 0xaaaa_aaaa_aaaa_aaaa)
         print("Process sysctl tests passed")
     }
 }

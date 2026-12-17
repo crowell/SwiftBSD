@@ -91,7 +91,7 @@ struct Process {
     }
 
     private mutating func fork(_ frame: UserFrame) -> ResultCode {
-        guard depth < UserSpace.maximumDepth else { return .error(35) }
+        guard depth < 2 else { return .error(35) }
         var slot = 0
         while slot < children.count && children[slot] != nil { slot += 1 }
         guard slot < children.count else { return .error(35) }
@@ -99,7 +99,7 @@ struct Process {
         child.info.pushParent(pid: pid, ppid: ppid, uid: uid, group: group, session: session, tty: fs.controllingTTY)
         child.ppid = pid
         // Give each active parent a disjoint PID range, including zombies.
-        child.pid = 2 + depth + UInt64(2 * slot)
+        child.pid = 2 + depth + (uid == 0 ? 0 : 1) + UInt64(2 * slot)
         child.depth += 1
         child.children = .init(repeating: nil)
         var registers = frame
@@ -109,12 +109,14 @@ struct Process {
         #else
         registers.x1 = 1
         #endif
-        guard UserSpace.saveParent(depth: depth) else { return .error(12) }
+        guard UserSpace.clone(into: Int(depth + 1)) else { return .error(12) }
+        UserSpace.activate(Int(depth + 1))
         if let (va, size) = inheritZero { UserSpace.clearOnFork(va, size) }
         child.fs.onFork()
         let status = child.resume(&registers, isChild: true)
         child.fs.onExit()
-        UserSpace.restoreParent(depth: depth)
+        UserSpace.activate(Int(depth))
+        UserSpace.destroy(Int(depth + 1))
         children[slot] = Zombie(pid: child.pid, group: child.group, status: status)
         return .value(child.pid)
     }
@@ -150,7 +152,7 @@ struct Process {
     init(path: StaticString, asInit: Bool = false) {
         pid = asInit ? 1 : 2
         ppid = asInit ? 0 : 1
-        depth = asInit ? 0 : 1
+        depth = 0
         uid = asInit ? 0 : 1000
         if !asInit { session = 2; group = 2 }
         path.withUTF8Buffer { buffer in
@@ -197,12 +199,14 @@ struct Process {
             return .value(r.x0)
         }
         let options = flags & ~0x60000  // NOCORE, PREFAULT_READ
+        var memory = anon
         if options & 0x2000 != 0 { // MAP_GUARD
             guard prot == 0, options & 0x00ff_ffff == 0x2000,
-                  let va = anon.allocate(hint: r.x0, length: r.x1, protection: 0,
+                  let va = memory.allocate(hint: r.x0, length: r.x1, protection: 0,
                                          flags: (options & 0xff00_0000) | 0x1002,
                                          descriptor: fd, offset: r.x5) else { return .error(22) }
-            UserSpace.populate(va, r.x1, 0)
+            guard UserSpace.populate(va, r.x1, 0) else { return .error(12) }
+            anon = memory
             return .value(va)
         }
         if options == 0x1012 { // fixed anonymous BSS on top of MAP_GUARD
@@ -213,7 +217,6 @@ struct Process {
         }
         if options == 2 || options == 0x12 { // MAP_PRIVATE, optionally MAP_FIXED
             let fixed = options == 0x12
-            var memory = anon
             let result = fs.withContents(fd) { bytes -> ResultCode in
                 guard r.x5 < UInt64(bytes.count), r.x5 & 4095 == 0 else { return .error(22) }
                 let address: UInt64
@@ -233,10 +236,11 @@ struct Process {
             if case .value = result { anon = memory }
             return result
         }
-        guard let va = anon.allocate(hint: r.x0, length: r.x1, protection: prot,
+        guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
                                      flags: options, descriptor: fd, offset: r.x5)
         else { return .error(22) }
-        UserSpace.populate(va, r.x1, prot)
+        guard UserSpace.populate(va, r.x1, prot) else { return .error(12) }
+        anon = memory
         return .value(va)
     }
 
