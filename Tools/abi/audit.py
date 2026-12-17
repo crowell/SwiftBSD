@@ -23,9 +23,9 @@ DISPATCH = {
 # No success path even for valid inputs. Keep explicit denials and fallback
 # errors separate from routes with potentially useful behavior.
 DENIALS = {
-    # SwiftBSD has no quota backend, whiteout entries or configurable
+    # SwiftBSD has no quota backend or configurable
     # attribute backing store. These routes perform VFS validation only.
-    148: "quotactl", 205: "undelete", 355: "extattrctl",
+    148: "quotactl", 355: "extattrctl",
     # FreeBSD GENERIC has no policies. These perform the ABI checks and
     # reject the operation until an applicable policy is available.
     385: "__mac_set_proc", 386: "__mac_get_fd", 387: "__mac_get_file",

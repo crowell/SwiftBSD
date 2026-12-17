@@ -297,6 +297,8 @@ struct TemporaryFile {
     var isDirectory = false
     var isSymlink = false
     var isFIFO = false
+    // A whiteout consumes a name slot, with no addressable file behind it.
+    var isWhiteout = false
     var fifoQueue: Int?
     var fifoOwner: UInt32 = 0
     var name = Name()
@@ -718,7 +720,9 @@ struct Filesystem {
             #endif
             case .random: 38
             case .world(let index, _): UInt64(64 + index)
-            case .temporary(let index): UInt64(512 + Table.withVolume { $0[index].linked ?? index })
+            case .temporary(let index): Table.withVolume {
+                $0[index].isWhiteout ? 1 : UInt64(512 + ($0[index].linked ?? index))
+            }
             #if NETWORK
             case .inet(let i, _, _): UInt64(384 + i)
             #if INTERFACES
@@ -858,6 +862,7 @@ struct Filesystem {
                 let i = volume[index].linked ?? index
                 if volume[i].isSymlink { return 0o120000 | volume[i].attributes.mode }
                 if volume[i].isFIFO { return 0o010000 | volume[i].attributes.mode }
+                if volume[i].isWhiteout { return 0o160000 } // DT_WHT in getdirentries
                 #if NETWORK && LOCAL_SOCKETS
                 let type: UInt64 = volume[i].socket ? 0o140000 : 0o100000
                 #else
@@ -2045,7 +2050,9 @@ struct Filesystem {
 
     private enum Lookup {
         case found(Node)
-        case missing(Directory, TemporaryFile.Name)
+        // A hidden whiteout is absent for lookup. Creation can still
+        // replace its slot, and undelete can remove that specific name.
+        case missing(Directory, TemporaryFile.Name, whiteout: Int? = nil)
         case error(UInt64)
     }
 
@@ -2166,9 +2173,16 @@ struct Filesystem {
                     return .error(2)
                 }
                 let child = Self.mounted(raw)
-                if !changingName || i < path.count, case .temporary(let slot) = child,
-                   let inode = Table.withVolume({ $0[slot].linked }) {
-                    match = .temporary(inode)
+                if case .temporary(let slot) = child {
+                    let (hidden, linked) = Table.withVolume { ($0[slot].isWhiteout, $0[slot].linked) }
+                    if hidden {
+                        if i == path.count || (mkdir && next == path.count) {
+                            return .missing(dir, TemporaryFile.Name(name), whiteout: slot)
+                        }
+                        return .error(2)
+                    }
+                    if !changingName || i < path.count, let linked { match = .temporary(linked) }
+                    else { match = child }
                 } else { match = child }
             }
             if match.isSymlink, i < path.count || (follow && !changingName && !mkdir) {
@@ -2276,7 +2290,7 @@ struct Filesystem {
         guard inode - 512 < UInt64(count) else { return nil }
         let i = Int(inode - 512)
         guard !Table.onDisk(i), Table.withVolume({
-            $0[i].handleGeneration == generation && $0[i].linked == nil && $0[i].links > 0
+            !$0[i].isWhiteout && $0[i].handleGeneration == generation && $0[i].linked == nil && $0[i].links > 0
         }) else { return nil }
         if Table.withVolume({ $0[i].isDirectory }) {
             return visible(.scratch(i)) ? .dir(.scratch(i)) : nil
@@ -2644,12 +2658,15 @@ struct Filesystem {
     }
 
     private func create(in dir: Directory, name: TemporaryFile.Name, mode: UInt64,
-                        uid: UInt64, directory: Bool) -> Lookup {
+                        uid: UInt64, directory: Bool, replacing whiteout: Int? = nil) -> Lookup {
         guard let parent = dir.writableParent else { return .error(30) }
         guard uid < UInt32.max && groups.effective < UInt32.max else { return .error(22) }
         if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
         return Table.access { table in
             let disk = Table.onDisk(parent)
+            // All fallible permission checks are complete. A whiteout
+            // cannot be open, mapped or linked, so it guarantees space.
+            if let whiteout { table.volume[whiteout] = TemporaryFile() }
             for i in 0..<table.volume.count where Table.onDisk(i) == disk &&
                 table.volume[i].reusable(i) {
                 table.changed(i)
@@ -2732,7 +2749,7 @@ struct Filesystem {
         switch lookup(path, at: destination, uid: uid, follow: false) {
         case .found: return .error(17)
         case .error(let e): return .error(e)
-        case .missing(let dir, let name):
+        case .missing(let dir, let name, let whiteout):
             guard Node.dir(dir).mount == entry.mount else { return .error(18) }
             guard case .temporary(let i) = entry else { return .error(entry.mount == 1 ? 30 : 45) }
             guard !Table.onDisk(i) else { return .error(45) }
@@ -2744,7 +2761,7 @@ struct Filesystem {
                 #endif
                 return uid == 0 || uid == volume[i].attributes.uid ? nil : 1
             }) { return .error(error) }
-            switch create(in: dir, name: name, mode: 0, uid: uid, directory: false) {
+            switch create(in: dir, name: name, mode: 0, uid: uid, directory: false, replacing: whiteout) {
             case .error(let e): return .error(e)
             case .found(.temporary(let new)):
                 Table.access { table in
@@ -2767,7 +2784,7 @@ struct Filesystem {
             switch lookup(path, at: fd, uid: uid, follow: false) {
             case .found: return .error(17)
             case .error(let error): return .error(error)
-            case .missing(let dir, let name):
+            case .missing(let dir, let name, let whiteout):
                 #if PACKAGES
                 if target.isEmpty { return .error(22) }
                 #else
@@ -2775,7 +2792,7 @@ struct Filesystem {
                     return .error(45) // Data v1 stores only regular files and directories.
                 }
                 #endif
-                switch create(in: dir, name: name, mode: 0o777, uid: uid, directory: false) {
+                switch create(in: dir, name: name, mode: 0o777, uid: uid, directory: false, replacing: whiteout) {
                 case .error(let error): return .error(error)
                 case .found(.temporary(let i)):
                     return Table.access { table in
@@ -2880,12 +2897,13 @@ struct Filesystem {
         var replaced: Int?
         switch target {
         case .error(let e): return .error(e)
-        case .missing(let dir, let newName):
+        case .missing(let dir, let newName, let whiteout):
             if exchange { return .error(2) }
             guard let destination = dir.writableParent else { return .error(30) }
             if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
             parent = destination
             name = newName
+            replaced = whiteout
         case .found(let entry):
             if flags == 1 { return .error(17) } // AT_RENAME_NOREPLACE, even for the same vnode
             guard let old = entry.temporaryIndex else { return .error(30) }
@@ -3204,10 +3222,10 @@ struct Filesystem {
         }
         switch resolved {
         case .error(let e): return .error(e)
-        case .missing(let dir, let name):
+        case .missing(let dir, let name, let whiteout):
             guard flags & 0x200 != 0 else { return .error(2) }
             guard flags & 0x20000 == 0 else { return .error(20) }
-            switch create(in: dir, name: name, mode: mode, uid: uid, directory: false) {
+            switch create(in: dir, name: name, mode: mode, uid: uid, directory: false, replacing: whiteout) {
             case .found(let item): entry = item
             case .error(let e): return .error(e)
             default: return .error(2)
@@ -3630,12 +3648,19 @@ struct Filesystem {
         return .value(0)
     }
 
-    // FreeBSD kern_undelete uses DELETE | DOWHITEOUT. Only an actual
-    // whiteout may be removed. Our ordinary tmpfs and data entries are
-    // never whiteouts, including names previously removed by unlink.
+    // FreeBSD kern_undelete uses DELETE | DOWHITEOUT. A tmpfs
+    // whiteout has no owner vnode. Check write/search on its parent.
     private func undelete(_ path: UInt64, uid: UInt64) -> ResultCode {
         switch lookup(path, uid: uid, changingName: true, follow: false) {
-        case .missing: return .error(2)
+        case .missing(let dir, _, let hidden):
+            guard let i = hidden else { return .error(2) }
+            if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
+            Table.withVolume { volume in
+                let parent = volume[i].parent
+                if parent >= 0, let now = FileTime.now { volume[parent].times.touch(now) }
+                volume[i] = TemporaryFile()
+            }
+            return .value(0)
         case .error(16): return .error(21) // slash-only DELETE has no leaf (EISDIR)
         case .error(let e): return .error(e)
         case .found(let entry):
@@ -4875,19 +4900,24 @@ struct Filesystem {
             if r.x8 == 559 {
                 switch mode & 0o170000 {
                 case 0o010000 where r.x3 == 0: break
-                case 0o020000, 0o060000, 0o160000: return .error(uid == 0 ? 45 : 1)
+                case 0o160000:
+                    guard uid == 0 else { return .error(1) } // PRIV_VFS_MKNOD_WHT
+                case 0o020000, 0o060000: return .error(uid == 0 ? 45 : 1)
                 default: return .error(22)
                 }
             }
             switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, follow: false) {
             case .found: return .error(17)
             case .error(let error): return .error(error)
-            case .missing(let dir, let name):
-                if let parent = dir.temporaryParent, Table.onDisk(parent) { return .error(45) }
-                switch create(in: dir, name: name, mode: mode, uid: uid, directory: false) {
+            case .missing(let dir, let name, let whiteout):
+                if let parent = dir.writableParent, Table.onDisk(parent) { return .error(45) }
+                switch create(in: dir, name: name, mode: mode, uid: uid, directory: false, replacing: whiteout) {
                 case .error(let error): return .error(error)
                 case .found(.temporary(let index)):
-                    Table.withVolume { $0[index].isFIFO = true }
+                    Table.withVolume {
+                        if r.x8 == 559 && mode & 0o170000 == 0o160000 { $0[index].isWhiteout = true }
+                        else { $0[index].isFIFO = true }
+                    }
                     return .value(0)
                 default: return .error(5)
                 }
@@ -4897,8 +4927,8 @@ struct Filesystem {
             switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, mkdir: true) {
             case .found: return .error(17)
             case .error(let e): return .error(e)
-            case .missing(let dir, let name):
-                switch create(in: dir, name: name, mode: at ? r.x2 : r.x1, uid: uid, directory: true) {
+            case .missing(let dir, let name, let whiteout):
+                switch create(in: dir, name: name, mode: at ? r.x2 : r.x1, uid: uid, directory: true, replacing: whiteout) {
                 case .error(let e): return .error(e)
                 case .found: return .value(0)
                 default: return .error(2)
@@ -5355,12 +5385,12 @@ extension Filesystem {
             if let error = node.access(2, uid: uid, groups: groups) { return .error(error) }
             let who = LocalPeer(uid: uid, pid: pid, groups: groups)
             return Table.access { $0.local.connect(index, inode: inode, credentials: who) }
-        case .missing(let directory, let name):
+        case .missing(let directory, let name, let whiteout):
             guard binding else { return .error(2) }
             // The persistent disk format stores regular files and directories only.
             guard let parent = directory.temporaryParent else { return .error(30) }
             guard !Table.onDisk(parent) else { return .error(45) }
-            switch create(in: directory, name: name, mode: 0o777, uid: uid, directory: false) {
+            switch create(in: directory, name: name, mode: 0o777, uid: uid, directory: false, replacing: whiteout) {
             case .found(.temporary(let inode)):
                 Table.access { table in
                     table.volume[inode].socket = true

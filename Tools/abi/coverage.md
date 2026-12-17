@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 390 | 11 | 13 |
-| native | arm64 | 414 | 387 | 11 | 16 |
+| native | amd64 | 414 | 391 | 10 | 13 |
+| native | arm64 | 414 | 388 | 10 | 16 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -138,7 +138,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 202 | `__sysctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 203 | `mlock` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 204 | `munlock` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 205 | `undelete` | rejected | rejected | [Filesystem](../../Kernel/Filesystem.swift) |
+| 205 | `undelete` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 206 | `futimes` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 207 | `getpgid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 209 | `poll` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift), [Scheduler](../../Kernel/Scheduler.swift) |
