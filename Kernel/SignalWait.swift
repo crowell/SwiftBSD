@@ -1,21 +1,37 @@
-// FreeBSD 15.2 LP64 siginfo_t. Only a kernel-selected origin, the caller's
-// PID and real UID, and the opaque sigval cross the process boundary.
+// FreeBSD 15.2 LP64 siginfo_t. Timer notices carry a timer ID and overrun
+// count in place of the sender credentials. Only the kernel sets the code.
 struct SignalNotice {
     static let user: UInt32 = 0x10001, queued: UInt32 = 0x10002, lwp: UInt32 = 0x10007
+    static let timer: UInt32 = 0x10003
     var code: UInt32 = 0
-    var pid: UInt32 = 0
-    var uid: UInt32 = 0
+    fileprivate var number: UInt32 = 0
+    private var source: UInt32 = 0
+    private var detail: UInt32 = 0
     var value: UInt64 = 0
 
     init() {}
     init(_ code: UInt32, from process: borrowing Process, value: UInt64 = 0) {
         self.code = code
-        pid = UInt32(truncatingIfNeeded: process.pid)
-        uid = UInt32(truncatingIfNeeded: process.credentials.realUID)
+        source = UInt32(truncatingIfNeeded: process.pid)
+        detail = UInt32(truncatingIfNeeded: process.credentials.realUID)
         self.value = value
     }
 
-    var origin: UInt64 { UInt64(code) | UInt64(pid) << 32 }
+    init(timer: UInt32, value: UInt64, count: UInt64) {
+        code = Self.timer
+        source = timer
+        self.value = value
+        overrun(count - 1)
+    }
+
+    fileprivate mutating func overrun(_ extra: UInt64) {
+        detail += UInt32(min(extra, UInt64(Int32.max) - UInt64(detail)))
+    }
+
+    var timerID: UInt32? { code == Self.timer ? source : nil }
+    var timerInfo: UInt64 { code == Self.timer ? UInt64(source) | UInt64(detail) << 32 : 0 }
+    var uid: UInt32 { code == Self.timer ? 0 : detail }
+    var origin: UInt64 { code == Self.timer ? UInt64(code) : UInt64(code) | UInt64(source) << 32 }
 
     func store(_ signo: UInt64, at address: UInt64) -> Bool {
         UserSpace.write(address, 80) { bytes in
@@ -24,6 +40,7 @@ struct SignalNotice {
             bytes.storeWord(origin, at: 8)
             bytes.storeWord(UInt64(uid), at: 16)
             bytes.storeWord(value, at: 32)
+            bytes.storeWord(timerInfo, at: 40)
         }
     }
 }
@@ -33,11 +50,9 @@ struct SignalNotice {
 // Like FreeBSD sigqueue_add, ordinary signals can fall back to a coalesced
 // bit on exhaustion. An explicit sigqueue must report EAGAIN instead.
 struct PendingSignals {
-    private struct Entry {
-        var number: UInt32 = 0
-        var notice = SignalNotice()
-    }
-    private var entries = InlineArray<32, Entry>(repeating: Entry())
+    // Each process owns at most 29 distinct POSIX timer notifications.
+    // Keep space for these even when all 32 ordinary entries are occupied.
+    private var entries = InlineArray<61, SignalNotice>(repeating: SignalNotice())
     private var count = 0
     private var coalesced = SignalState.Mask()
     private(set) var mask = SignalState.Mask()
@@ -45,8 +60,9 @@ struct PendingSignals {
     mutating func add(_ signal: UInt64, _ notice: SignalNotice) -> Bool {
         if notice.code == 0 || signal == 9 || signal == 17 {
             coalesced.insert(signal)
-        } else if count < entries.count {
-            entries[count] = Entry(number: UInt32(signal), notice: notice)
+        } else if count < 32 || (notice.timerID != nil && count < entries.count) {
+            entries[count] = notice
+            entries[count].number = UInt32(signal)
             count += 1
         } else if notice.code == SignalNotice.queued {
             return false
@@ -67,7 +83,7 @@ struct PendingSignals {
         mask.remove(signal)
         for i in 0..<count {
             if entries[i].number == signal {
-                if item == nil { item = entries[i].notice; continue }
+                if item == nil { item = entries[i]; continue }
                 mask.insert(signal)
             }
             if write != i { entries[write] = entries[i] }
@@ -87,6 +103,25 @@ struct PendingSignals {
             write += 1
         }
         count = write
+    }
+
+    // Each timer can have just one queued notification. Deleting it must
+    // leave other timers and ordinary signals of the same number untouched.
+    mutating func updateTimer(_ id: UInt32, extra: UInt64?) -> Bool {
+        for i in 0..<count where entries[i].timerID == id {
+            if let extra { entries[i].overrun(extra) }
+            else {
+                let signal = UInt64(entries[i].number)
+                count -= 1
+                for j in i..<count { entries[j] = entries[j + 1] }
+                if !coalesced.contains(signal) {
+                    mask.remove(signal)
+                    for j in 0..<count where entries[j].number == signal { mask.insert(signal) }
+                }
+            }
+            return true
+        }
+        return false
     }
 }
 

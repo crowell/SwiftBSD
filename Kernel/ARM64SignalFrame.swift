@@ -74,7 +74,7 @@ enum SignalFrame {
                         maskLo: UInt64, maskHi: UInt64, trampoline: UInt64,
                         stack: (base: UInt64, size: UInt64, flags: UInt64) = (0, 0, 4),
                         alternateTop: UInt64? = nil, origin: UInt64 = 0,
-                        uid: UInt64 = 0, value: UInt64 = 0) -> Bool {
+                        uid: UInt64 = 0, value: UInt64 = 0, timer: UInt64 = 0) -> Bool {
         let top = (alternateTop ?? r.sp) & ~UInt64(15)
         guard signal > 0, signal <= 128, top >= stackBytes, r.sp & 15 == 0,
               handler & 3 == 0, trampoline & 3 == 0,
@@ -87,6 +87,7 @@ enum SignalFrame {
             bytes.storeWord(origin, at: 8) // si_code and si_pid
             bytes.storeWord(uid, at: 16)
             bytes.storeWord(value, at: 32)
+            bytes.storeWord(timer, at: 40)
             encode(&r, in: &bytes, at: infoSize, maskLo: maskLo, maskHi: maskHi,
                    onStack: stack.flags == 1, clearReturn: false)
             bytes.storeWord(top - 8, at: infoSize + 824) // mc_ptr

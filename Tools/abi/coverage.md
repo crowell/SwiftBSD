@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 268 | 4 | 142 |
-| native | arm64 | 414 | 265 | 4 | 145 |
+| native | amd64 | 414 | 274 | 4 | 136 |
+| native | arm64 | 414 | 271 | 4 | 139 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -150,20 +150,20 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 228 | `shmat` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 230 | `shmdt` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 231 | `shmget` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 232 | `clock_gettime` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |
+| 232 | `clock_gettime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 233 | `clock_settime` | rejected | rejected | [SystemInfo](../../Kernel/SystemInfo.swift) |
-| 234 | `clock_getres` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |
-| 235 | `ktimer_create` | absent | absent | — |
-| 236 | `ktimer_delete` | absent | absent | — |
-| 237 | `ktimer_settime` | absent | absent | — |
-| 238 | `ktimer_gettime` | absent | absent | — |
-| 239 | `ktimer_getoverrun` | absent | absent | — |
+| 234 | `clock_getres` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
+| 235 | `ktimer_create` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 236 | `ktimer_delete` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 237 | `ktimer_settime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 238 | `ktimer_gettime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 239 | `ktimer_getoverrun` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 240 | `nanosleep` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 241 | `ffclock_getcounter` | absent | absent | — |
 | 242 | `ffclock_setestimate` | absent | absent | — |
 | 243 | `ffclock_getestimate` | absent | absent | — |
 | 244 | `clock_nanosleep` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
-| 247 | `clock_getcpuclockid2` | absent | absent | — |
+| 247 | `clock_getcpuclockid2` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 248 | `ntp_gettime` | absent | absent | — |
 | 250 | `minherit` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 251 | `rfork` | absent | absent | — |

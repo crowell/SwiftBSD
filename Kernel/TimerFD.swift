@@ -1,6 +1,6 @@
 // FreeBSD 15.2 sys/kern/sys_timerfd.c. Preserve nanoseconds even on a
 // slower hardware counter. Only a scheduler deadline rounds up to ticks.
-private extension FileTime {
+extension FileTime {
     var zero: Bool { seconds == 0 && nanos == 0 }
     var valid: Bool { seconds <= Int64.max && nanos < 1_000_000_000 }
 

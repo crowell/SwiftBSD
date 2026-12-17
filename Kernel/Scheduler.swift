@@ -875,10 +875,22 @@ struct Scheduler {
                 }
                 continue
             case 544: result = task.procctl(r)
+            case 232, 234, 247:
+                result = cpuClock(r, current: task) ?? task.process.dispatch(r)
+            case 235...239:
+                result = task.process.signals.timers.call(r)
+                if r.x8 == 236, case .value = result {
+                    let id = UInt32(truncatingIfNeeded: r.x0)
+                    if !task.process.signals.updateTimer(id, extra: nil) {
+                        _ = updatePeerTimer(task.process.pid, id, extra: nil)
+                    }
+                }
+                if task.process.signals.timers.active != 0 { armed |= 1 << (task.process.pid - 1) }
             case 83, 86:
                 result = task.alarm.call(r, now: clock_ticks(), hz: SystemInfo.frequency)
                 let bit: UInt64 = 1 << (task.process.pid - 1)
-                if task.alarm.deadline != nil { armed |= bit } else { armed &= ~bit }
+                if task.alarm.deadline != nil || task.process.signals.timers.active != 0 { armed |= bit }
+                else { armed &= ~bit }
             case 82, 207, 310:
                 result = groupCall(r, &task.process)
             #if arch(x86_64)
@@ -1017,8 +1029,16 @@ struct Scheduler {
                 let bit: UInt64 = 1 << i
                 pending &= ~bit
                 if slots[i]?.alarm.expire(now) == true { post(14, to: i) }
+                var ids = slots[i]?.process.signals.timers.active ?? 0
+                while ids != 0 {
+                    let id = ids.trailingZeroBitCount
+                    ids &= ids - 1
+                    if let event = slots[i]?.process.signals.timers.expire(id, ticks: now, earliest: &earliest) {
+                        postTimer(event, to: i)
+                    }
+                }
                 if let due = slots[i]?.alarm.deadline { earliest = min(earliest ?? due, due) }
-                else { armed &= ~bit }
+                else if slots[i]?.process.signals.timers.active == 0 { armed &= ~bit }
             }
             // A ready check does not consume UART input. Share its result
             // across all sleepers until the next scan or user-mode entry.
@@ -1133,6 +1153,95 @@ struct Scheduler {
 }
 
 extension Scheduler {
+    // The owning thread may have moved between the process slot and the
+    // suspended peer pool since the notification was queued.
+    private mutating func updatePeerTimer(_ pid: UInt64, _ id: UInt32, extra: UInt64?) -> Bool {
+        guard peerCount > 0 else { return false }
+        for j in 0..<threads.count where threads[j]?.pid == pid {
+            if threads[j]?.pending.updateTimer(id, extra: extra) == true { return true }
+        }
+        return false
+    }
+
+    private mutating func postTimer(_ event: PosixTimers.Event, to i: Int) {
+        guard let pid = slots[i]?.process.pid else { return }
+        if slots[i]?.process.signals.updateTimer(event.id, extra: event.count) == true { return }
+        if updatePeerTimer(pid, event.id, extra: event.count) { return }
+        let signal = UInt64(event.signal)
+        let notice = SignalNotice(timer: event.id, value: event.value, count: event.count)
+        if let tid = event.target {
+            if slots[i]?.tid == UInt64(tid) {
+                var target = slots[i]!
+                target.process.signals.post(signal, notice: notice)
+                var t = target.thread
+                Self.notify(&t, using: target.process.signals)
+                target.thread = t
+                slots[i] = target
+                return
+            }
+            for j in 0..<threads.count where threads[j]?.pid == pid && threads[j]?.tid == UInt64(tid) {
+                _ = Self.postPeer(signal, to: &threads[j]!, using: &slots[i]!.process.signals, notice: notice)
+                return
+            }
+            slots[i]?.process.signals.timers.disarm(event.id)
+        } else if sendToSlot(signal, i, notice: notice) == true {
+            notifyJobParent(slots[i]!.process.ppid)
+        }
+    }
+
+    // FreeBSD encodes process clocks as 0xc0000000 | pid and LWP clocks
+    // as 0x80000000 | tid. Only peers of the calling process are visible.
+    private func cpuClock(_ r: UserFrame, current: borrowing Task) -> ResultCode? {
+        let id = r.x0 & 0xffff_ffff
+        if r.x8 == 247 {
+            let clock: UInt64
+            switch r.x1 & 0xffff_ffff {
+            case 0:
+                let pid = id == 0 ? current.process.pid : id
+                if pid != current.process.pid {
+                    guard pid <= slots.count, slots[Int(pid) - 1] != nil else { return .error(3) }
+                }
+                clock = 0xc000_0000 | pid
+            case 1:
+                clock = 0x8000_0000 | (id == 0 ? current.tid : id)
+            default: return .error(22)
+            }
+            return UserSpace.write(r.x2, 4) { $0.put(0, clock, width: 4) } ? .value(0) : .error(14)
+        }
+        guard id == 1 || id == 2 || id == 14 || id == 15 || id >= 0x8000_0000 else { return nil }
+        let hz = SystemInfo.frequency
+        guard (1000...16_000_000_000).contains(hz) else { return .error(5) }
+        let time: FileTime
+        if r.x8 == 234 {
+            if r.x1 == 0 { return .value(0) }
+            time = FileTime(nanos: id <= 2 ? 1_000_000 : 1_000_000_000 / hz + 1)
+        } else {
+            let key = id & 0x3fff_ffff
+            let use: ResourceUsage
+            if id <= 2 || id == 15 { use = current.processUsage }
+            else if id == 14 { use = current.threadUsage }
+            else if id & 0x4000_0000 != 0 {
+                if key == current.process.pid { use = current.processUsage }
+                else {
+                    guard key > 0, key <= slots.count, let other = slots[Int(key) - 1] else { return .error(22) }
+                    use = other.processUsage
+                }
+            } else if key == current.tid { use = current.threadUsage }
+            else {
+                var peer: ResourceUsage?
+                for i in 0..<threads.count where threads[i]?.pid == current.process.pid && threads[i]?.tid == key {
+                    peer = threads[i]?.threadUsage
+                }
+                guard let peer else { return .error(22) }
+                use = peer
+            }
+            let ticks = id == 1 ? use.user : use.user &+ use.system
+            let fraction = (ticks % hz) * 1_000_000_000 / hz
+            time = FileTime(seconds: ticks / hz, nanos: id <= 2 ? fraction / 1000 * 1000 : fraction)
+        }
+        return UserSpace.write(r.x1, 16) { time.store(&$0, at: 0) } ? .value(0) : .error(14)
+    }
+
     private mutating func discardThreads(_ task: inout Task) {
         guard task.peers > 0 else { return }
         for i in 0..<threads.count where threads[i]?.pid == task.process.pid {

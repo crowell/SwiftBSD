@@ -73,6 +73,7 @@ struct SignalState {
     private var actions = InlineArray<128, Action>(repeating: Action())
     var block = Mask()
     var pending = PendingSignals()
+    var timers = PosixTimers()
     // Unlike a pthread_kill notification, a process signal blocked by
     // every thread remains available to the first thread to unblock it.
     private var shared = PendingSignals()
@@ -88,8 +89,13 @@ struct SignalState {
     }
 
     mutating func take(_ signal: UInt64) -> SignalNotice {
-        if pending.mask.contains(signal) { return pending.take(signal) }
-        return shared.take(signal)
+        let notice = pending.mask.contains(signal) ? pending.take(signal) : shared.take(signal)
+        if let id = notice.timerID { timers.accept(id, overrun: notice.timerInfo >> 32) }
+        return notice
+    }
+
+    mutating func updateTimer(_ id: UInt32, extra: UInt64?) -> Bool {
+        pending.updateTimer(id, extra: extra) || shared.updateTimer(id, extra: extra)
     }
     var saved: Mask?
 
@@ -142,6 +148,7 @@ struct SignalState {
     mutating func onFork() {
         pending = PendingSignals()
         shared = PendingSignals()
+        timers = PosixTimers()
         saved = nil
     }
 
@@ -180,7 +187,8 @@ struct SignalState {
             guard SignalFrame.deliver(&r, handler: action.handler, signal: signal,
                                       maskLo: old.lo, maskHi: old.hi, trampoline: UserSpace.trampoline,
                                       stack: stack, alternateTop: switchStack ? stack.base + stack.size : nil,
-                                      origin: notice.origin, uid: UInt64(notice.uid), value: notice.value)
+                                      origin: notice.origin, uid: UInt64(notice.uid), value: notice.value,
+                                      timer: notice.timerInfo)
             else { return 11 }
             if action.flags & 4 != 0 { actions[index] = Action() }
             block.lo |= action.mask.lo
@@ -211,6 +219,10 @@ struct SignalState {
     }
 
     mutating func onExec() {
+        if timers.allocated {
+            for id in 3..<32 { _ = updateTimer(UInt32(id), extra: nil) }
+            timers = PosixTimers()
+        }
         alternate = AlternateStack()
         for i in 0..<actions.count where actions[i].handler != 1 { actions[i] = Action() }
     }
