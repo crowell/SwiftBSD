@@ -111,6 +111,22 @@ struct PackagePoolTests {
         precondition(call(5, guestPath("/data/cache/f257")) == .value(6))
         precondition(call(3, 6, 66, 1) == .value(1) && UserSpace.memory[66] == 73)
         for fd: UInt64 in 4...6 { precondition(call(6, fd) == .value(0)) }
+        // Fill the free slot left by replacement, then reach the last
+        // disk slot. An unlinked descriptor keeps its slot until close.
+        for i in 512..<DataVolume.slots.upperBound {
+            let name = guestPath("/data/full\(i)")
+            precondition(call(5, name, 0x202, 0o600) == .value(4))
+            precondition(call(6, 4) == .value(0))
+        }
+        let extra = guestPath("/data/extra", 128)
+        precondition(call(5, extra, 0x202, 0o600) == .error(28))
+        let old = guestPath("/data/f36")
+        precondition(call(5, old) == .value(4))
+        precondition(call(10, old) == .value(0))
+        precondition(call(5, extra, 0x202, 0o600) == .error(28))
+        precondition(call(6, 4) == .value(0))
+        precondition(call(5, extra, 0x202, 0o600) == .value(4))
+        precondition(call(33, old) == .error(2) && call(6, 4) == .value(0))
         print("Desktop shared storage, directory index, dirty block and rollback tests passed")
     }
 }
