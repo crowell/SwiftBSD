@@ -254,6 +254,21 @@ and reduced the largest fixed frame in each system desktop kernel by
 The final ARM64 median was 50 ms above its paired baseline. Small timing
 differences need more samples. These measurements stop at serial login.
 
+After the live repository, storage and IPC changes, a 12-boot TCG run
+showed median increases of 30 ms on ARM64 and 80 ms on x86_64. Each cell
+covers three interleaved boots to serial login on a fresh disk.
+
+| Target | Before at `c9a3d16` | After at `a455320` |
+| --- | ---: | ---: |
+| ARM64 virt | 2.59 s (2.59–2.63 s) | 2.62 s (2.61–2.62 s) |
+| x86_64 BIOS | 3.56 s (3.56–3.58 s) | 3.64 s (3.62–3.68 s) |
+
+In separate online package runs at `a588c6a`, Xfce became visible
+3.65 s after QEMU launch on ARM64 with HVF and 42.23 s on x86_64 with
+TCG. Refreshing the quarterly catalogue then took 4.23 s and 47.99 s
+respectively. These are single observations and include network time
+for the refresh. Image preparation and package installation are excluded.
+
 The original kernel copied every resident page at each fork during rc.
 The kernel now shares those pages until first write, reuses
 immutable executable pages, and avoids clearing untouched stacks and heaps.
