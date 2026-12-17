@@ -85,8 +85,9 @@ struct PackagePool {
     private func find(_ count: Int, for index: Int, growing: Bool) -> Int? {
         var run = 0
         var largest = 0, start = 0
-        for i in 0..<blocks.count {
-            if blocks[i].owner != 0 && blocks[i].owner != index {
+        let entries = blocks.span
+        for i in 0..<entries.count {
+            if entries[i].owner != 0 && entries[i].owner != index {
                 run = 0
                 continue
             }

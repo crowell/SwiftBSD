@@ -410,6 +410,9 @@ struct DataVolume {
     mutating func commit(_ files: borrowing Files, _ bytes: borrowing Payload) -> Bool {
         if !dirty { return true }
         guard mounted, generation < UInt64.max else { return false }
+        // Indexing a borrowed InlineArray directly can copy the complete
+        // file table on every access under Embedded Swift. Take one span.
+        let entries = files.span
         let start: UInt64 = bank == 1 ? Self.secondBank : 1
         var header = Sector(repeating: 0)
         // Invalidate the older bank first. The active bank is never modified.
@@ -424,8 +427,8 @@ struct DataVolume {
         let candidates = Self.slots
         let directoryLength = directory.count
         #endif
-        for i in candidates where files[i].name.count > 0 {
-            let item = files[i]
+        for i in candidates where entries[i].name.count > 0 {
+            let item = entries[i]
             let backing = item.backing(i)
             let kind: UInt8 = item.isDirectory ? 1 : item.isSymlink ? 2 : 0
             guard item.attributes.uid < UInt32.max, item.attributes.gid < UInt32.max,
@@ -563,14 +566,14 @@ struct DataVolume {
         // even when the final header write fails.
         let flushed: UInt8 = start == 1 ? 1 : 2
         #if XFCE
-        for i in candidates where files[i].name.count > 0 {
-            for b in files[i].run { pool.blocks[b].banks |= flushed }
+        for i in candidates where entries[i].name.count > 0 {
+            for b in entries[i].run { pool.blocks[b].banks |= flushed }
         }
         #else
         for i in Self.slots {
             let n = i - Self.slots.lowerBound
-            let size = files[i].size
-            if files[i].name.count == 0 || size == 0 { copies[n].banks = 0 }
+            let size = entries[i].size
+            if entries[i].name.count == 0 || size == 0 { copies[n].banks = 0 }
             else { copies[n].banks |= flushed }
         }
         #endif
