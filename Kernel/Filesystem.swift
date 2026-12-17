@@ -1209,8 +1209,8 @@ struct Filesystem {
     }
 
     private struct Descriptor {
-        var capability = Capability()
         let slot: Int
+        var capability = Capability()
         var closeOnExec: Bool
         var closeOnFork = false
     }
@@ -2021,7 +2021,7 @@ struct Filesystem {
             Table.retain(handle.slot)
             if case .kqueue = node(source) { queueFDs += 1 }
             if hasLimits { Table.access { $0.commandLists.retain(handle.capability) } }
-            descriptors[i] = Descriptor(capability: handle.capability, slot: handle.slot,
+            descriptors[i] = Descriptor(slot: handle.slot, capability: handle.capability,
                                         closeOnExec: cloexec, closeOnFork: clofork)
             return .value(UInt64(i))
         }

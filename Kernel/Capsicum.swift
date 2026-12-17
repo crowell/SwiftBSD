@@ -6,7 +6,9 @@ struct Capability {
     private static let primary: UInt64 = (1 << 44) - 1
     private static let secondary: UInt64 = (1 << 25) - 1
     private var first = primary
-    private var second = secondary
+    // Only 25 bits of the second ABI word are rights. Keep the tag at
+    // the copyin/copyout boundary so a descriptor can fit in 24 bytes.
+    private var second = UInt32(secondary)
     private var fcntls: UInt8 = 0x78
     // Zero means unrestricted. One means no ioctl. Other values index
     // immutable lists in a shared bank, so fork never copies a 2 KiB list.
@@ -20,7 +22,7 @@ struct Capability {
     }
 
     func allows(_ a: UInt64, _ b: UInt64 = 0) -> Bool {
-        first & a == a && second & b == b
+        first & a == a && UInt64(second) & b == b
     }
 
     struct Lists {
@@ -64,7 +66,7 @@ struct Capability {
                 guard valid else { return .error(9) }
                 return UserSpace.write(r.x2, 16) {
                     $0.put(0, rights.first | Capability.firstTag)
-                    $0.put(8, rights.second | Capability.secondTag)
+                    $0.put(8, UInt64(rights.second) | Capability.secondTag)
                 } ? .value(0) : .error(14)
             case 533:
                 guard let version = UserSpace.read(r.x1, 8, { $0[7] >> 6 }) else { return .error(14) }
@@ -76,7 +78,7 @@ struct Capability {
                 guard valid else { return .error(9) }
                 guard rights.allows(a & Capability.primary, b & Capability.secondary) else { return .error(93) }
                 rights.first = a & Capability.primary
-                rights.second = b & Capability.secondary
+                rights.second = UInt32(b & Capability.secondary)
                 if !rights.allows(0x8000) { rights.fcntls = 0 }
                 if !rights.allows(0, 0x80) {
                     release(rights)
