@@ -1,0 +1,54 @@
+# Override SWIFTC, CLANG, LD_LLD and QEMU to use installed tools.
+SWIFTBIN := $(if $(wildcard .tools/swift/usr/bin/swiftc),.tools/swift/usr/bin/,)
+SWIFTC ?= $(SWIFTBIN)swiftc
+HOST_SWIFTC ?= swiftc
+CLANG ?= $(SWIFTBIN)clang
+LD_LLD ?= $(SWIFTBIN)ld.lld
+QEMU ?= $(if $(shell command -v qemu-system-aarch64),qemu-system-aarch64,.build/utm-qemu)
+QFLAGS = -machine virt -cpu max -accel tcg -smp 1 -m 512M -nographic -monitor none -nic none
+SAFE = -swift-version 6 -strict-memory-safety -warnings-as-errors -parse-as-library
+SWIFTFLAGS = $(SAFE) -target aarch64-none-none-elf -enable-experimental-feature Embedded \
+    -wmo -Osize -no-allocations -Xllvm -mattr=+strict-align -module-cache-path .build/cache \
+    -import-objc-header Arch/arm64.h -module-name SwiftBSD
+KERNEL = $(wildcard Kernel/*.swift)
+OBJS = .build/boot.o .build/switch.o .build/kernel.o .build/guest.o
+UTM = /Applications/UTM.app/Contents/Frameworks
+.PHONY: all run verify clean test
+all: .build/kernel.elf
+
+.build:
+	mkdir -p $@
+
+verify: | .build
+	Tools/fetch-rescue.sh
+
+.build/guest.o: Arch/guest.S .build/rescue
+.build/rescue: Tools/fetch-rescue.sh | .build
+	Tools/fetch-rescue.sh
+.build/%.o: Arch/%.S | .build
+	$(CLANG) -target aarch64-none-none-elf -c $< -o $@
+
+.build/kernel.o: $(KERNEL) Arch/arm64.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+
+.build/kernel.elf: Arch/kernel.ld $(OBJS)
+	$(LD_LLD) -T $< --gc-sections -o $@ $(OBJS)
+
+.build/utm-qemu: Tools/utm-qemu.c | .build
+	clang -Wall -Wextra -Werror $< -F$(UTM) -Wl,-rpath,$(UTM) -framework qemu-aarch64-softmmu -o $@
+
+run: .build/kernel.elf $(if $(filter .build/utm-qemu,$(QEMU)),$(QEMU))
+	$(QEMU) $(QFLAGS) -kernel $<
+
+clean:
+	rm -rf .build
+
+.build/test-%: Tests/%Tests.swift Kernel/%.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
+.build/test-InitialStack: Kernel/ELF.swift
+
+test: .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
+	.build/test-AnonymousMemory
+	.build/test-ELF .build/rescue
+	.build/test-InitialStack
+	.build/test-DeviceTree

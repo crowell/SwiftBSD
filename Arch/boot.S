@@ -1,0 +1,154 @@
+// Entry contract: QEMU virt, AArch64, one core, non-secure EL1, MMU off.
+.section .text.boot,"ax",@progbits
+.global _start
+_start:
+    msr daifset, #15
+    msr spsel, #1
+    ldr x0, =stack_top
+    mov sp, x0
+    ldr x0, =vectors
+    msr vbar_el1, x0
+    mov x0, #(3 << 20)
+    msr cpacr_el1, x0
+    isb
+    ldr x0, =bss_start
+    ldr x1, =bss_end
+1:  cmp x0, x1
+    b.hs 2f
+    stp xzr, xzr, [x0], #16
+    b 1b
+2:  bl kernel_main
+    b power_off
+
+.text
+.global guest_address, guest_size, writable_start
+guest_address:
+    ldr x0, =guest_begin
+    ret
+guest_size:
+    ldr x0, =guest_end
+    ldr x1, =guest_begin
+    sub x0, x0, x1
+    ret
+writable_start:
+    ldr x0, =data_start
+    ret
+
+.global uart_write
+uart_write:
+    mov x1, #0x09000000
+1:  ldr w2, [x1, #24]
+    tbnz w2, #5, 1b
+    str w0, [x1]
+    ret
+
+.global power_off
+power_off:
+    ldr x0, =0x84000008    // PSCI SYSTEM_OFF
+    hvc #0
+1:  wfi
+    b 1b
+
+.global enable_mmu
+enable_mmu:
+    // 39-bit TTBR0, 4 KiB granule, inner shareable WBWA, no TTBR1.
+    // 32-bit physical addresses. MAIR 0 = normal WBWA, 1 = device nGnRnE.
+    dsb sy
+    msr ttbr0_el1, x0
+    mov x0, #0xff
+    msr mair_el1, x0
+    ldr x0, =0x803519
+    msr tcr_el1, x0
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    mrs x0, sctlr_el1
+    orr x0, x0, #1
+    orr x0, x0, #4
+    orr x0, x0, #0x1000
+    orr x0, x0, #0x80000  // WXN
+    msr sctlr_el1, x0
+    isb
+    ret
+
+.global flush_tlb, sync_code
+flush_tlb:
+    dsb ishst
+    tlbi vmalle1
+    dsb ish
+    isb
+    ret
+sync_code:
+    dsb ish
+    ic iallu
+    dsb ish
+    isb
+    ret
+
+// Freestanding intrinsics emitted by the optimizer. Only ordinary RAM.
+.global memcpy, memmove, memset, bzero
+memmove:
+    cmp x0, x1
+    b.ls memcpy
+    cbz x2, 2f
+1:  sub x2, x2, #1
+    ldrb w3, [x1, x2]
+    strb w3, [x0, x2]
+    cbnz x2, 1b
+2:  ret
+memcpy:
+    mov x3, x0
+1:  cmp x2, #16
+    b.lo 2f
+    ldr q0, [x1], #16
+    str q0, [x3], #16
+    sub x2, x2, #16
+    b 1b
+2:  cbz x2, 4f
+3:  ldrb w4, [x1], #1
+    strb w4, [x3], #1
+    subs x2, x2, #1
+    b.ne 3b
+4:  ret
+bzero:
+    mov x2, x1
+    mov w1, wzr
+memset:
+    mov x3, x0
+    dup v0.16b, w1
+1:  cmp x2, #16
+    b.lo 2f
+    str q0, [x3], #16
+    sub x2, x2, #16
+    b 1b
+2:  cbz x2, 4f
+3:  strb w1, [x3], #1
+    subs x2, x2, #1
+    b.ne 3b
+4:  ret
+
+// Diagnostic stack protector sentinel, not a source of entropy.
+.global __stack_chk_fail
+__stack_chk_fail:
+    brk #1
+    b power_off
+.section .rodata
+.balign 8
+.global __stack_chk_guard
+__stack_chk_guard:
+    .quad 0x43a6d281f70a0d00
+
+.text
+.global cpu_random
+cpu_random:
+    mrs x0, id_aa64isar0_el1
+    lsr x0, x0, #60
+    cbz x0, 2f
+    mov x1, #16
+1:  mrs x0, S3_3_C2_C4_0 // RNDR
+    b.ne 2f
+    subs x1, x1, #1
+    b.ne 1b
+    mov x0, xzr
+2:  ret

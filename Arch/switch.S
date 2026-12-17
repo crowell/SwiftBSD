@@ -1,0 +1,122 @@
+// UserFrame layout in arm64.h. Only the synchronous EL0 vector can return.
+// Save all user GPR and FP state, never expose kernel registers to EL0.
+.text
+.balign 2048
+.global vectors
+vectors:
+.rept 8
+    b fatal_vector
+    .balign 128
+.endr
+    b return_to_kernel
+    .balign 128
+.rept 7
+    b fatal_vector
+    .balign 128
+.endr
+fatal_vector:
+    mrs x0, esr_el1
+    mrs x1, elr_el1
+    mrs x2, far_el1
+    bl kernel_fault
+    b power_off
+
+.macro gp op
+    \op x0, x1, [x30, #0]
+    \op x2, x3, [x30, #16]
+    \op x4, x5, [x30, #32]
+    \op x6, x7, [x30, #48]
+    \op x8, x9, [x30, #64]
+    \op x10, x11, [x30, #80]
+    \op x12, x13, [x30, #96]
+    \op x14, x15, [x30, #112]
+    \op x16, x17, [x30, #128]
+    \op x18, x19, [x30, #144]
+    \op x20, x21, [x30, #160]
+    \op x22, x23, [x30, #176]
+    \op x24, x25, [x30, #192]
+    \op x26, x27, [x30, #208]
+    \op x28, x29, [x30, #224]
+.endm
+.macro simd op
+    \op q0, q1, [x30, #304]
+    \op q2, q3, [x30, #336]
+    \op q4, q5, [x30, #368]
+    \op q6, q7, [x30, #400]
+    \op q8, q9, [x30, #432]
+    \op q10, q11, [x30, #464]
+    \op q12, q13, [x30, #496]
+    \op q14, q15, [x30, #528]
+    \op q16, q17, [x30, #560]
+    \op q18, q19, [x30, #592]
+    \op q20, q21, [x30, #624]
+    \op q22, q23, [x30, #656]
+    \op q24, q25, [x30, #688]
+    \op q26, q27, [x30, #720]
+    \op q28, q29, [x30, #752]
+    \op q30, q31, [x30, #784]
+.endm
+
+.global run_user
+run_user:
+    sub sp, sp, #192
+    stp x0, x30, [sp]
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    stp x27, x28, [sp, #80]
+    stp x29, x18, [sp, #96]
+    stp d8, d9, [sp, #112]
+    stp d10, d11, [sp, #128]
+    stp d12, d13, [sp, #144]
+    stp d14, d15, [sp, #160]
+    mov x30, x0
+    ldp x0, x1, [x30, #248]
+    msr sp_el0, x0
+    msr elr_el1, x1
+    ldp x0, x1, [x30, #264]
+    and x0, x0, #0xf0000000   // condition flags only; always return to EL0t
+    msr spsr_el1, x0
+    msr tpidr_el0, x1
+    ldp x0, x1, [x30, #280]
+    msr fpcr, x0
+    msr fpsr, x1
+    simd ldp
+    gp ldp
+    ldr x30, [x30, #240]
+    eret
+
+return_to_kernel:
+    str x30, [sp, #176]
+    ldr x30, [sp]
+    gp stp
+    simd stp
+    ldr x0, [sp, #176]
+    mrs x1, sp_el0
+    stp x0, x1, [x30, #240]
+    mrs x0, elr_el1
+    mrs x1, spsr_el1
+    stp x0, x1, [x30, #256]
+    mrs x0, tpidr_el0
+    mrs x1, fpcr
+    stp x0, x1, [x30, #272]
+    mrs x0, fpsr
+    mrs x1, far_el1
+    stp x0, x1, [x30, #288]
+    msr fpcr, xzr
+    msr fpsr, xzr
+    ldr x30, [sp, #8]
+    ldp x19, x20, [sp, #16]
+    ldp x21, x22, [sp, #32]
+    ldp x23, x24, [sp, #48]
+    ldp x25, x26, [sp, #64]
+    ldp x27, x28, [sp, #80]
+    ldp x29, x18, [sp, #96]
+    ldp d8, d9, [sp, #112]
+    ldp d10, d11, [sp, #128]
+    ldp d12, d13, [sp, #144]
+    ldp d14, d15, [sp, #160]
+    add sp, sp, #192
+    mrs x0, esr_el1
+    ret
