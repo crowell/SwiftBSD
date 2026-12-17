@@ -986,12 +986,25 @@ enum UserSpace {
         #endif
     }
 
+    // Non-anonymous RX mappings cannot gain write access through
+    // mprotect. This includes copied pages of installed shared libraries.
+    // Anonymous runtime code can switch back to RW and still needs COW.
+    private static func immutableText(_ backing: UInt64) -> Bool {
+        backing & (UserPage.executable | anonymous | external | heap | UserPage.zeroOnFork) == UserPage.executable
+    }
+
     private static func committedPages(forFork: Bool = false) -> Int {
         var count = 0
         let table = leaves + tableBytes
         for i in 0..<pageCount(leaves) {
             let old = RAM.get(table + i * 8)
-            if charged(old) || (forFork && (old & UserPage.zeroOnFork != 0 || onSwap(old & addressMask))) { count += 1 }
+            if charged(old) && immutableText(old) {
+                // Fork needs no reserve. Exec can only reclaim text if
+                // this process still owns the final physical reference.
+                if !forFork, unsafe !frames.shared(frameIndex(old & addressMask)) { count += 1 }
+            } else if charged(old) || (forFork && (old & UserPage.zeroOnFork != 0 || onSwap(old & addressMask))) {
+                count += 1
+            }
         }
         return count
     }
@@ -1037,8 +1050,8 @@ enum UserSpace {
         let source = leaves
         let target = base(index)
         precondition(source != target)
-        // Reserve one private page for every shared mapping. Fork can fail
-        // for lack of memory, but a later write can always split its page.
+        // Reserve one private page per COW mapping. Fork can fail for
+        // lack of memory, but a later write can always split its page.
         guard committedPages(forFork: true) <= free else { return false }
         #if arch(arm64)
         RAM.copy(from: guardMap, to: guardBase(index), count: guardBytes)
@@ -1099,7 +1112,12 @@ enum UserSpace {
                 bind(to, fresh, 3, inherit: old)
                 continue
             }
-            unsafe frames.retain(frameIndex(old & addressMask))
+            if immutableText(old) {
+                precondition(!permits(bits, writing: true) && bits & copyOnWrite == 0)
+                unsafe frames.retainText(frameIndex(old & addressMask))
+            } else {
+                unsafe frames.retain(frameIndex(old & addressMask))
+            }
             if permits(bits, writing: true) {
                 bits = readProtected(bits) | copyOnWrite
                 RAM.set(from, bits)

@@ -6,6 +6,7 @@ enum MemoryChecks {
     static func run() {
         let initial = UserSpace.availableFrames
         swap(base: AnonymousMemory.highStart, initial: initial)
+        text(base: AnonymousMemory.highStart, initial: initial)
         #if PACKAGES
         let first = AnonymousMemory.highStart
         let length: UInt64 = 192 << 20
@@ -86,7 +87,7 @@ enum MemoryChecks {
               UserSpace.change(extra, page, nil), place(1) == extra,
               UserSpace.populate(extra, page, 0), UserSpace.availableFrames == initial - 2,
               !UserSpace.accessible(extra, 1), !UserSpace.splitWrite(extra),
-              UserSpace.clone(into: 1), UserSpace.availableFrames == initial - 4
+              UserSpace.clone(into: 1), UserSpace.availableFrames == initial - 3
         else { Console.failure("VM uncommitted fork") }
         UserSpace.destroy(1)
         guard UserSpace.installMapping(extra, page, 3, nil, replacing: true),
@@ -123,11 +124,11 @@ enum MemoryChecks {
         guard UserSpace.write(extra, 1, { $0[0] = 0x33 }),
               !UserSpace.splitWrite(code), !UserSpace.splitWrite(data),
               !UserSpace.splitWrite(extra), !UserSpace.splitWrite(.max),
-              UserSpace.availableFrames == initial - 6
+              UserSpace.availableFrames == initial - 5
         else { Console.failure("VM parent copyout") }
         UserSpace.activate(1)
         guard UserSpace.occupied(base), !UserSpace.accessible(base, 1),
-              UserSpace.availableFrames == initial - 6, !UserSpace.accessible(data, 1),
+              UserSpace.availableFrames == initial - 5, !UserSpace.accessible(data, 1),
               UserSpace.change(data, page, 3), UserSpace.read(data, 1, { $0[0] }) == 0,
               UserSpace.read(extra, 1, { $0[0] }) == 0x22, !UserSpace.change(code, page, 3),
               UserSpace.read(code, 1, { $0[0] }) == 0x41
@@ -142,7 +143,7 @@ enum MemoryChecks {
               UserSpace.splitWrite(extra + 27), !UserSpace.splitWrite(extra),
               UserSpace.read(extra, 1, { $0[0] }) == 0x22,
               UserSpace.write(extra, 1, { $0[0] = 0x44 }),
-              UserSpace.availableFrames == initial - 9
+              UserSpace.availableFrames == initial - 7
         else { Console.failure("VM restored write") }
         UserSpace.activate(2)
         guard UserSpace.read(extra, 1, { $0[0] }) == 0x22,
@@ -153,7 +154,7 @@ enum MemoryChecks {
         UserSpace.activate(1)
         UserSpace.destroy(2)
         guard UserSpace.read(extra, 1, { $0[0] }) == 0x44,
-              UserSpace.availableFrames == initial - 6
+              UserSpace.availableFrames == initial - 5
         else { Console.failure("VM child copyout") }
         UserSpace.activate(0)
         UserSpace.destroy(1)
@@ -187,7 +188,7 @@ enum MemoryChecks {
               UserSpace.installMapping(base, 2 * page, 5, prefix, replacing: true),
               UserSpace.availableFrames == initial - 1,
               UserSpace.change(base, page, 0), UserSpace.clone(into: 1),
-              UserSpace.availableFrames == initial - 2 else { Console.failure("VM text charge") }
+              UserSpace.availableFrames == initial - 1 else { Console.failure("VM text charge") }
         UserSpace.activate(1)
         guard !UserSpace.accessible(base, 1), !UserSpace.change(base, page, 3),
               UserSpace.change(base, page, 5), !UserSpace.inheritZero(base, page),
@@ -337,6 +338,30 @@ enum MemoryChecks {
               usage.data == 0, usage.virtual == 0, usage.resident == 0,
               UserSpace.availableFrames == initial, UserSpace.lockedBytes == 0
         else { Console.failure("VM heap shrink") }
+    }
+    #endif
+
+    #if XFCE
+    // Inherit one file-backed and one anonymous executable page. Only
+    // the anonymous page may regain write access. Drop the parent first.
+    private static func text(base: UInt64, initial: Int) {
+        let page: UInt64 = 4096
+        let code: InlineArray<2, UInt8> = [0x41, 0x09]
+        guard UserSpace.installMapping(base, page, 5, code.span, replacing: false),
+              UserSpace.populate(base + page, page, 3),
+              UserSpace.change(base + page, page, 5),
+              UserSpace.clone(into: 1), UserSpace.availableFrames == initial - 3,
+              !UserSpace.change(base, page, 3), UserSpace.change(base, 2 * page, nil),
+              UserSpace.availableFrames == initial - 2
+        else { Console.failure("VM text debit") }
+        UserSpace.activate(1)
+        guard UserSpace.read(base, 1, { $0[0] }) == 0x41,
+              !UserSpace.change(base, page, 3), UserSpace.change(base + page, page, 3),
+              UserSpace.write(base + page, 1, { $0[0] = 0x55 })
+        else { Console.failure("VM text permissions") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.availableFrames == initial else { Console.failure("VM text release") }
     }
     #endif
 

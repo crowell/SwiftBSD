@@ -20,9 +20,11 @@ struct FrameAllocator {
     private var owners = Owners(repeating: 0)
     private var cursor = 0
 
-    // One charge per mapping. Each owner after the first reserves a future
-    // private frame, so ordinary allocations cannot exhaust a COW writer's
-    // budget. A split releases one share immediately before taking a frame.
+    // Each potentially writable owner reserves a future private frame.
+    // A split releases one share immediately before taking a frame.
+    // Immutable text can only be read or executed and costs one frame
+    // across all owners. ProcessCapacity bounds the count to 32.
+    private static let text: UInt8 = 0x80
     private(set) var free = capacity
 
     // Untouched anonymous pages read from one permanent zero page outside
@@ -60,10 +62,23 @@ struct FrameAllocator {
         free -= 1
     }
 
+    mutating func retainText(_ index: Int) {
+        let count = owners[index] & ~Self.text
+        precondition(count > 0 && count < ProcessCapacity.count)
+        precondition(count == 1 || owners[index] & Self.text != 0)
+        owners[index] = Self.text | (count + 1)
+    }
+
     func shared(_ index: Int) -> Bool { owners[index] > 1 }
 
     mutating func release(_ index: Int) {
         precondition(owners[index] > 0)
+        if owners[index] & Self.text != 0 {
+            let count = owners[index] & ~Self.text
+            precondition(count >= 2)
+            owners[index] = count == 2 ? 1 : owners[index] - 1
+            return
+        }
         owners[index] -= 1
         free += 1
         if owners[index] == 0 {
