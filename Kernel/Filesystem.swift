@@ -1409,6 +1409,34 @@ struct Filesystem {
         line.foreground = nil
     }
 
+    // KCMP_FILE compares open descriptions, KCMP_FILEOBJ compares the
+    // underlying kernel objects. Expose only relative order, never pointers.
+    func compareFile(_ first: UInt64, with other: borrowing Filesystem,
+                     _ second: UInt64, object: Bool) -> ResultCode {
+        let a = Int(first & 0xffff_ffff), b = Int(second & 0xffff_ffff)
+        guard a < descriptors.count, b < other.descriptors.count,
+              let x = descriptors[a]?.slot, let y = other.descriptors[b]?.slot else { return .error(9) }
+        if x == y { return .value(0) }
+        if !object { return .value(x < y ? 1 : 2) }
+        guard let l = node(a), let r = other.node(b) else { return .error(9) }
+        if l == r { return .value(0) }
+        if l.mount != 5 && r.mount != 5 {
+            if l.mount != r.mount { return .value(l.mount < r.mount ? 1 : 2) }
+            let left = l.inode, right = r.inode
+            return .value(left == right ? 0 : (left < right ? 1 : 2))
+        }
+        if l.mount != r.mount { return .value(3) } // unlike object types
+        switch (l, r) {
+        case (.ksem(let a), .ksem(let b)), (.mq(let a), .mq(let b)),
+             (.process(let a), .process(let b)): return .value(a < b ? 1 : 2)
+        case (.channel, .channel), (.timer, .timer), (.event, .event),
+             (.kqueue, .kqueue), (.notify, .notify): return .value(x < y ? 1 : 2)
+        default:
+            if l.stream && r.stream { return .error(45) }
+            return .value(3)
+        }
+    }
+
     private func node(_ fd: Int) -> Node? {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd] else { return nil }
         return Table.file(handle.slot)?.node

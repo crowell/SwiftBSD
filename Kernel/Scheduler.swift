@@ -498,6 +498,58 @@ struct Scheduler {
         return changed
     }
 
+    private mutating func compare(_ r: UserFrame, caller: borrowing Process) -> ResultCode {
+        let a = r.x0 & 0xffff_ffff, b = r.x1 & 0xffff_ffff
+        for i in 0..<2 {
+            let pid = i == 0 ? a : b
+            if pid == caller.pid { continue }
+            guard pid > 0, pid <= slots.count else { return .error(3) }
+            let index = Int(pid - 1)
+            guard let target = slots.span[index] else { return .error(3) }
+            if case .zombie = target.state { return .error(3) }
+            guard caller.credentials.canDebug(target.process.credentials) else { return .error(1) }
+        }
+        switch r.x2 & 0xffff_ffff {
+        case 100, 101:
+            let left = a == caller.pid ? caller.fs : slots.span[Int(a - 1)]!.process.fs
+            let right = b == caller.pid ? caller.fs : slots.span[Int(b - 1)]!.process.fs
+            return left.compareFile(r.x3, with: right, r.x4, object: r.x2 & 0xffff_ffff == 101)
+        case 102...104:
+            // Every supported fork makes distinct descriptor, signal and VM
+            // tables. Threads of a process share all three.
+            return .value(a == b ? 0 : (a < b ? 1 : 2))
+        default: return .error(22)
+        }
+    }
+
+    // Like kern_abort2, never return to the caller. A malformed request
+    // kills the process. Keep terminal control sequences out of serial logs.
+    private static func abortSignal(_ r: UserFrame, pid: UInt64) -> UInt16 {
+        let count = r.x1 & 0xffff_ffff
+        Console.write("abort2 pid=")
+        Console.hex(pid)
+        defer { Console.write("\n") }
+        guard count <= 16 else { return 9 }
+        if count != 0 && !UserSpace.accessible(r.x2, count * 8) { return 9 }
+        if r.x0 != 0 {
+            Console.write(" ")
+            guard UserSpace.string(r.x0, limit: 128, { text in
+                for i in 0..<text.count { uart_write((32...126).contains(text[i]) ? text[i] : 63) }
+                return true
+            }) == true else { return 9 }
+        }
+        if count != 0 {
+            guard UserSpace.read(r.x2, count * 8, { args in
+                for i in 0..<Int(count) {
+                    Console.write(" ")
+                    Console.hex(args.littleWord(at: 8 * i))
+                }
+                return true
+            }) == true else { return 9 }
+        }
+        return 6
+    }
+
     private mutating func kill(_ r: UserFrame, _ process: inout Process) -> ResultCode {
         let id = Int64(Int32(truncatingIfNeeded: r.x0))
         let signal = r.x1 & 0xffff_ffff
@@ -873,6 +925,11 @@ struct Scheduler {
                 let notice = SignalNotice(SignalNotice.queued, from: task.process, value: r.x2)
                 result = send(signal, to: UInt64(id), in: &task, from: task.tid, notice: notice)
             case 37, 456: result = kill(r, &task.process)
+            case 463:
+                let signal = Self.abortSignal(r, pid: task.process.pid)
+                finish(&task, signal)
+                return
+            case 588: result = compare(r, caller: task.process)
             case 345, 346, 429: // sigtimedwait, sigwaitinfo, sigwait
                 guard let outcome = task.process.signals.wait(r, set: &task.waitingSignals,
                                                               deadline: &task.timeout) else {

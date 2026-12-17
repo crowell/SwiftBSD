@@ -105,6 +105,20 @@ struct Credentials {
     var realGID: UInt64 { group.real }
     var savedGID: UInt64 { group.saved }
 
+    // Cross-process p_candebug for one prison without MAC or ptrace.
+    // A descriptor acquired before a credential change is not sufficient.
+    // Callers allow the current process separately, as FreeBSD does.
+    func canDebug(_ target: borrowing Credentials) -> Bool {
+        if uid == 0 { return true }
+        guard !target.changed, uid == target.uid, uid == target.realUID, uid == target.savedUID,
+              groups.contains(target.groups.effective), groups.contains(target.realGID),
+              groups.contains(target.savedGID) else { return false }
+        return target.groups.withSupplementary { list in
+            for gid in list where !groups.contains(UInt64(gid)) { return false }
+            return true
+        }
+    }
+
     init(_ id: UInt64) {
         user = Identity(id)
         group = Identity(id)

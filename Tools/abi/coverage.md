@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 280 | 4 | 130 |
-| native | arm64 | 414 | 277 | 4 | 133 |
+| native | amd64 | 414 | 282 | 4 | 128 |
+| native | arm64 | 414 | 279 | 4 | 131 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -305,7 +305,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 460 | `kmq_timedsend` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 461 | `kmq_notify` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 462 | `kmq_unlink` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 463 | `abort2` | absent | absent | — |
+| 463 | `abort2` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 464 | `thr_set_name` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 465 | `aio_fsync` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 466 | `rtprio_thread` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -417,7 +417,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 585 | `timerfd_create` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 586 | `timerfd_gettime` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 587 | `timerfd_settime` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 588 | `kcmp` | absent | absent | — |
+| 588 | `kcmp` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 589 | `getrlimitusage` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 590 | `fchroot` | absent | absent | — |
 | 591 | `setcred` | absent | absent | — |
