@@ -64,6 +64,14 @@ extension Span where Element == UInt8 {
 }
 @main
 struct FSTests {
+    static func expectExecError(_ fs: Filesystem, _ path: UInt64, _ expected: UInt64, uid: UInt64 = 0) {
+        let result = fs.executableResult(path, uid: uid) { _ -> Bool in
+            preconditionFailure("Image loader invoked for a rejected executable")
+        }
+        guard case .error(let actual) = result else { preconditionFailure("Expected exec error") }
+        precondition(actual == expected)
+    }
+
     static func main() throws {
         let archive = URL(fileURLWithPath: CommandLine.arguments[1])
         Platform.world = Array(try Data(contentsOf: archive))
@@ -85,6 +93,15 @@ struct FSTests {
         let atcwd: UInt64 = 0xffff_ff9c
         precondition(call(42, 0) == nil && call(3, 0) == .value(0) && call(4, 1) == nil)
         precondition(!Filesystem.executable(path("/rescue")) && !Filesystem.executable(path("/etc/motd")))
+        expectExecError(fs, path("/rescue"), 13)
+        expectExecError(fs, path("/etc/motd"), 13)
+        expectExecError(fs, path("/dev/console"), 13)
+        expectExecError(fs, path("/bin/no-such-program"), 2)
+        expectExecError(fs, path("/bin/sh/child"), 20)
+        expectExecError(fs, path(String(repeating: "x", count: 256)), 63)
+        expectExecError(fs, .max, 14)
+        let failedLoad = fs.executableResult(path("/bin/sh")) { _ -> UInt64? in nil }
+        guard case .value(nil) = failedLoad else { preconditionFailure("Loader error lost") }
         for name in ["ls", "cat", "echo", "pwd", "test", "sh"] {
             precondition(Filesystem.executable(path("/etc/..//rescue/./" + name)))
         }
@@ -233,6 +250,8 @@ struct FSTests {
         precondition(call(5, path("/tmp/not/a"), 0x201) == .error(2))
         precondition(call(5, path("/tmp/a/"), 0x201) == .error(20))
         precondition(call(4, 3, path("abcdef"), 6) == .value(6))
+        precondition(call(124, 3, 0o755) == .value(0))
+        expectExecError(fs, path("/tmp/a"), 13) // writable noexec mount, even as root
         precondition(call(4, 3, 0, 1) == .error(14))
         precondition(call(478, 3, 0, 1) == .value(6))
         precondition(call(480, 3, 2) == .value(0) && call(3, 3, 3000, 4) == .value(0))
@@ -515,7 +534,7 @@ struct FSTests {
         precondition(call(496, 3, path("forbidden"), 0o777) == .error(13))
         precondition(call(15, path("/tmp/a"), 0o777) == .error(1))
         precondition(call(124, 3, 0o777) == .error(1))
-        precondition(fs.withExecutable(path("/tmp/a/renamed/../../../bin/sh"), uid: user) { $0.count } == nil)
+        expectExecError(fs, path("/tmp/a/renamed/../../../bin/sh"), 13, uid: user)
         precondition(call(137, path("/tmp/a")) == .error(1)) // sticky /tmp
         user = 1000
         precondition(call(124, 4, 0o111) == .value(0))
@@ -609,13 +628,13 @@ struct FSTests {
     // cannot be exercised by the pinned distribution image alone.
     static func linkFixture() -> Data {
         var children: [(String, String?)] = [
-            ("absolute", "/tmp"), ("cycle", "cycle"), ("dev", nil),
+            ("absolute", "/tmp"), ("cycle", "cycle"), ("dev", nil), ("empty", nil),
             ("long", String(repeating: "x", count: 1022)), ("relative", "tmp"), ("tmp", nil)
         ]
         for i in 0...32 { children.append(("link\(i)", i == 32 ? "tmp" : "link\(i + 1)")) }
         children.sort { $0.0 < $1.0 }
         let count = children.count + 1
-        let table = 2048
+        let table = 4096
         let strings = table + count * 48
         var bytes = [UInt8](repeating: 0, count: strings)
         func put(_ offset: Int, _ value: Int, width: Int = 4) {
@@ -638,7 +657,11 @@ struct FSTests {
             put(record + 28, bytes.count)
             put(record + 32, path.count, width: 2)
             put(record + 34, path.count - 1, width: 2)
-            if let target {
+            if name == "empty" {
+                put(record + 8, 0o100755)
+                put(record + 20, 1)
+                put(record + 36, table) // page-aligned, zero bytes
+            } else if let target {
                 put(record + 36, payload)
                 put(record + 44, target.utf8.count)
                 for byte in target.utf8 { bytes[payload] = byte; payload += 1 }
@@ -675,6 +698,8 @@ struct FSTests {
 
         Platform.base = linkFixture()
         precondition(BaseImage.active && !fs.canExecute(path("/bin/sh")))
+        expectExecError(fs, path("/cycle"), 62)
+        expectExecError(fs, path("/empty"), 8)
         precondition(call(33, path("/cycle")) == .error(62))
         precondition(call(33, path("/long/suffix")) == .error(63))
         precondition(call(33, path("/link0")) == .error(62))
@@ -744,6 +769,11 @@ struct FSTests {
         precondition(call(326, 3000, 1024) == .value(0) && text(3000) == "/usr/include/sys")
         precondition(fs.canExecute(path("../../bin/tar")))
         precondition(!fs.canExecute(path("/etc/passwd")))
+        expectExecError(fs, path("/etc/passwd"), 13)
+        expectExecError(fs, path("/root/not-present"), 13, uid: 1000)
+        expectExecError(fs, path("/sbin/shutdown"), 13, uid: 1000)
+        fs.groups.insert(0)
+        precondition(fs.withExecutable(path("/sbin/shutdown"), uid: 1000) { $0.count > 0 } == true)
         precondition(fs.withExecutable(path("/rescue/echo")) { $0.count > 1_000_000 } == true)
         precondition(call(552, atcwd, path("/rescue/echo"), 4000) == .value(0))
         let rescue = word(4008, 8)

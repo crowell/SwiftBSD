@@ -67,7 +67,7 @@ struct Process {
         guard UserSpace.string(r.x0, { path in updated.rename(path); return true }) == true
         else { return .error(14) }
         var errno: UInt64 = 8
-        let loaded = fs.withExecutable(r.x0, uid: uid) { bytes -> UserFrame? in
+        let loaded = fs.executableResult(r.x0, uid: uid) { bytes -> UserFrame? in
             guard let error = UserSpace.string(r.x0, { path in
                 args.stageScript(bytes, path: path) ?? args.stageExecPath(path)
             })
@@ -78,9 +78,11 @@ struct Process {
                   let sp = UserSpace.prepare(executable, args) else { return nil }
             return Self.entry(pc: executable.start, stack: sp)
         }
-        guard let loaded else { return .error(2) }
-        guard let registers = loaded else { return .error(errno) }
-        r = registers
+        switch loaded {
+        case .error(let code): return .error(code)
+        case .value(nil): return .error(errno)
+        case .value(let registers?): r = registers
+        }
         info = updated
         anon = AnonymousMemory()
         inheritZero = nil

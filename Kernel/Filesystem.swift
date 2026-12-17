@@ -1148,16 +1148,34 @@ struct Filesystem {
         return file.node.contents(body)
     }
 
-    func withExecutable<T>(_ path: UInt64, uid: UInt64 = 0, _ body: (Span<UInt8>) -> T) -> T? {
-        guard case .found(let entry) = lookup(path, uid: uid) else { return nil }
-        // Only immutable, verified world programs can become process images.
-        switch entry {
-        case .base:
-            guard entry.mode & 0o170000 == 0o100000, entry.access(1, uid: uid, groups: groups) == nil else { return nil }
-            return entry.contents(body)
-        case .binary, .world(_, true): return entry.contents(body)
-        default: return nil
+    enum ExecutableResult<Value> {
+        case value(Value)
+        case error(UInt64)
+    }
+
+    // Keep pathname errors distinct from failures after entering the image
+    // loader. Follow FreeBSD exec_check_permissions before exposing bytes.
+    func executableResult<T>(_ path: UInt64, uid: UInt64 = 0,
+                             _ body: (Span<UInt8>) -> T) -> ExecutableResult<T> {
+        let entry: Node
+        switch lookup(path, uid: uid) {
+        case .missing: return .error(2) // ENOENT
+        case .error(let error): return .error(error)
+        case .found(let node): entry = node
         }
+        let mode = entry.mode
+        guard entry.mount == 1, mode & 0o170000 == 0o100000, mode & 0o111 != 0 else {
+            return .error(13) // EACCES, including noexec and non-regular files
+        }
+        guard entry.size != 0 else { return .error(8) } // ENOEXEC
+        if let error = entry.access(1, uid: uid, groups: groups) { return .error(error) }
+        guard let value = entry.contents(body) else { return .error(5) }
+        return .value(value)
+    }
+
+    func withExecutable<T>(_ path: UInt64, uid: UInt64 = 0, _ body: (Span<UInt8>) -> T) -> T? {
+        guard case .value(let value) = executableResult(path, uid: uid, body) else { return nil }
+        return value
     }
 
     private mutating func open(_ path: UInt64, at fd: Int, flags: UInt32, mode: UInt64,
