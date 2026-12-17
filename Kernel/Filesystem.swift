@@ -5668,7 +5668,7 @@ extension Filesystem {
     }
 
     private func detach(_ path: UInt64, flags: UInt64) -> ResultCode {
-        guard flags & 0xffff_ffff & ~0x0c00_0000 == 0 else { return .error(45) }
+        guard flags & 0xffff_ffff & ~0x0c08_0000 == 0 else { return .error(45) }
         let lookupResult: Lookup
         if flags & 0x0800_0000 != 0 {
             lookupResult = UserSpace.string(path, limit: 1024, tooLong: Lookup.error(63)) {
@@ -5678,10 +5678,15 @@ extension Filesystem {
             lookupResult = lookup(path, uid: 0)
         }
         switch lookupResult {
+        // kern_unmount compares the mount list even if namei failed.
+        // A missing path and a non-mount both give EINVAL. A stale
+        // MNT_BYFSID request still reports ENOENT.
+        case .error(2) where flags & 0x0800_0000 == 0: return .error(22)
         case .error(let e): return .error(e)
-        case .missing: return .error(2)
+        case .missing: return .error(22)
         case .found(let node):
             guard case .dir(.scratch(let root)) = node else { return .error(22) }
+            guard flags & 0x80000 == 0 else { return .error(45) } // MNT_FORCE
             return Table.access { table in
                 for k in 0..<table.mounts.count where table.mounts.span[k]?.index == root {
                     let id = table.mounts[k]!.id

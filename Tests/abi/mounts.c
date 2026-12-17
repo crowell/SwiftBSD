@@ -86,6 +86,9 @@ main(void)
     CHECK(stat(other, &st) == 0 && st.st_size == 3);
     CHECK(statfs(dir, &view) == 0 && !memcmp(&initial.f_fsid, &view.f_fsid, sizeof(fsid_t)));
     ERROR(unmount(dir, 0), EINVAL);
+    // init(8) uses MNT_FORCE to clean up a possibly absent reroot mount.
+    ERROR(unmount(file, MNT_FORCE), EINVAL);
+    ERROR(unmount(file, 0), EINVAL);
 
     CHECK(nmount(opts, 8, MNT_RDONLY) == 0);
     CHECK(statfs(dir, &view) == 0 && (view.f_flags & MNT_RDONLY));
