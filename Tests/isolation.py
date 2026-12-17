@@ -90,7 +90,7 @@ def run(args, arch, directory):
         raise ValueError(f"expected one copy of {source}/rescue in {original}")
     image[pos:pos + len(rescue)] = bytes(len(rescue))
     # Supervisor-only virtual alias of the probe's RW page in Memory.swift.
-    supervisor = (0x58000000 if arm else 0x28000000) + RW
+    supervisor = (0x58000000 if arm else 0x80000000) + RW
     modes = [("READ_KERNEL", supervisor), ("WRITE_KERNEL", supervisor),
              ("WRITE_TEXT", RX), ("EXEC_DATA", RW)]
     modes.extend([("COW", 0), ("PREEMPT", 0), ("SOCKETPAIR", 0)])
