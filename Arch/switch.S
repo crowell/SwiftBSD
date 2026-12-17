@@ -81,7 +81,7 @@ resume_user:
     msr elr_el1, x1
     ldp x0, x1, [x30, #264]
     and x0, x0, #0xf0000000   // only NZCV from the guest, always EL0t
-    orr x0, x0, x3            // IRQ mask from quantum_start
+    orr x0, x0, x3            // FIQ and IRQ masks from quantum_start
     msr spsr_el1, x0
     msr tpidr_el0, x1
     ldp x0, x1, [x30, #280]

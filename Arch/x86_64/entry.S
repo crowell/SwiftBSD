@@ -118,18 +118,83 @@ cpu_random:
 2:  xor %eax, %eax              // Unsupported or hardware not ready
 3:  ret
 
+// Return the classic CPUID feature bits only for QEMU TCG. A hypervisor
+// bit alone does not identify a machine or its emulated devices.
+// Clobbers RAX, RCX, RDX and RSI.
+.global x86_tcg_features
+x86_tcg_features:
+    push %rbx
+    mov $1, %eax
+    cpuid
+    test %ecx, %ecx
+    jns 1f
+    mov %edx, %esi
+    mov $0x40000000, %eax
+    cpuid
+    cmp $0x54474354, %ebx        // "TCGTCGTCGTCG"
+    jne 1f
+    cmp $0x43544743, %ecx
+    jne 1f
+    cmp $0x47435447, %edx
+    jne 1f
+    mov %esi, %eax
+    pop %rbx
+    ret
+1:  xor %eax, %eax
+    pop %rbx
+    ret
+
 .global power_off
 power_off:
     cli
-    mov $1, %eax
-    cpuid
-    test %ecx, %ecx             // QEMU pc exposes CPUID hypervisor bit
-    jns 1f
-    mov $0x604, %dx             // QEMU i440fx ACPI PM1_CNT, S5
+    call x86_tcg_features
+    test %eax, %eax
+    jz 1f
+    // Only the known PIIX4 / ICH9 PM controllers with PMBASE 0x600.
+    // Even under TCG the firmware may assign a different base.
+    mov $0x80000b00, %edi        // 00:01.3
+    call read_pm_config
+    cmp $0x71138086, %eax
+    jne 2f
+    or $0x80, %edi               // PIIX4 PMREGMISC.IOSE
+    call read_pm_config
+    test $1, %al
+    jz 1f
+    sub $0x40, %edi
+    jmp 3f
+2:
+    mov $0x8000f800, %edi        // 00:1f.0
+    call read_pm_config
+    cmp $0x29188086, %eax
+    jne 1f
+    or $0x44, %edi               // ICH9 ACPI_CNTL.ACPI_EN
+    call read_pm_config
+    test $0x80, %al
+    jz 1f
+    sub $4, %edi
+3:  call read_pm_config
+    cmp $0x601, %eax             // PMBASE at 0x40, bit 0 indicates I/O
+    jne 1f
+    mov $0x604, %dx              // ACPI PM1_CNT, S5
     mov $0x2000, %ax
     outw %ax, %dx
 1:  hlt                         // Physical PC: halt
     jmp 1b
+
+// Read a single PCI configuration dword, preserving the address latch.
+read_pm_config:
+    mov $0xcf8, %dx
+    inl %dx, %eax
+    mov %eax, %ecx
+    mov %edi, %eax
+    outl %eax, %dx
+    mov $0xcfc, %dx
+    inl %dx, %eax
+    xchg %eax, %ecx
+    mov $0xcf8, %dx
+    outl %eax, %dx
+    mov %ecx, %eax
+    ret
 
 // Freestanding compiler intrinsics, SysV ABI. Leave DF clear.
 .global memcpy, memmove, memset, bzero

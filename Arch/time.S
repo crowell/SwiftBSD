@@ -31,6 +31,8 @@ clock_rtc:
     tbnz w6, #27, busy
     tst w6, #0xffff
     b.ne busy
+    ldr w6, [x4, #0x300]      // GICD_ISACTIVER0
+    tbnz w6, #27, busy
     ldr w6, [x4, #4]          // GICD_TYPER.ITLinesNumber
     and w6, w6, #31
     add x7, x4, #0x100
@@ -139,7 +141,7 @@ enable_preemption:
 // IRQs are masked in EL1. Only take an interrupt across ERET into EL0.
 .global quantum_start, quantum_end
 quantum_start:
-    mov x3, #0x80              // SPSR.I unless we own the interrupt
+    mov x3, #0xc0              // mask FIQ and IRQ unless we own the timer
     ldr x1, =quantum
     ldr x1, [x1]
     cbz x1, 1f
@@ -147,7 +149,7 @@ quantum_start:
     mov x2, #1
     msr cntv_ctl_el0, x2
     isb
-    mov x3, xzr
+    mov x3, #0x40              // no FIQ handler
 1:  ret
 
 // X0 is zero for a synchronous exception or -1 for an IRQ. Return 1 to
