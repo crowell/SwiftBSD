@@ -663,6 +663,7 @@ struct FSTests {
         localSockets()
         temporaryDirectories()
         pathCalls()
+        rootChanges()
         terminalOwnership()
         timestamps()
         try fullFilesystem()
@@ -1501,6 +1502,50 @@ struct FSTests {
         precondition(call(568, 4, path("leaf"), 6, 0x2000) == .value(0))
         precondition(call(568, 3, path("pathdir"), 5) == .value(0))
         precondition(call(568, 3, path("other"), 4, 0x800) == .value(0))
+    }
+
+    static func rootChanges() {
+        func call(_ fs: inout Filesystem, _ n: UInt64, _ name: String, _ b: UInt64 = 0) -> ResultCode? {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+            return fs.call(.init(x0: 1, x1: b, x2: 0, x3: 0, x4: 0, x5: 0, x8: n))
+        }
+        var parent = Filesystem()
+        defer { parent.onExit() }
+        var child = parent
+        child.onFork()
+        precondition(call(&child, 61, "/usr") == .value(0))
+        precondition(call(&child, 12, "/bin") == .value(0))
+        precondition(child.call(.init(x0: 512, x1: 64, x2: 0, x3: 0, x4: 0, x5: 0, x8: 326)) == .value(0))
+        precondition(UserSpace.text(512) == "/bin")
+        for name in ["/bin/sh", "/libexec/ld-elf.so.1"] {
+            let global = Filesystem.Interpreter(name.utf8Span.span, in: parent, uid: 0)
+            let local = Filesystem.Interpreter(name.utf8Span.span, in: child, uid: 0)
+            guard case .value(true) = global.contents({ !$0.isEmpty }),
+                  case .error(2) = local.contents({ !$0.isEmpty }) else { preconditionFailure() }
+        }
+        child.onExit()
+
+        // A detached root cannot be recycled underneath an inherited
+        // namespace. Repetition also checks that exit releases both pins.
+        for _ in 0..<40 {
+            precondition(call(&parent, 136, "/tmp/held", 0o755) == .value(0))
+            child = parent
+            child.onFork(empty: true)
+            precondition(call(&child, 61, "/tmp/held") == .value(0))
+            precondition(call(&child, 137, "///") == .error(16))
+            var peer = child
+            peer.onFork()
+            child.onExit()
+            peer.onExec()
+            precondition(call(&parent, 137, "/tmp/held") == .value(0))
+            precondition(call(&parent, 136, "/tmp/held", 0o755) == .value(0))
+            precondition(call(&parent, 136, "/tmp/held/fresh", 0o755) == .value(0))
+            precondition(call(&peer, 33, "/fresh") == .error(2))
+            peer.onExit()
+            precondition(call(&parent, 137, "/tmp/held/fresh") == .value(0))
+            precondition(call(&parent, 137, "/tmp/held") == .value(0))
+        }
     }
 
     static func temporaryDirectories() {

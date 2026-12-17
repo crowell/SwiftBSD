@@ -61,12 +61,29 @@ struct Process {
         }
     }
 
-    private static func loadImage(_ bytes: Span<UInt8>, _ args: borrowing ExecArguments,
-                                  directLinker: Bool, footprint: inout MemoryUsage) -> UserFrame? {
-        guard let executable = Executable.load(bytes, shellScript: args.shellScript, directLinker: directLinker),
-              let sp = UserSpace.prepare(executable, args) else { return nil }
-        footprint = executable.memory
-        return entry(pc: executable.start, stack: sp)
+    private struct Interpreters {
+        let shell, linker: Filesystem.Interpreter
+
+        func loadImage(_ bytes: Span<UInt8>, _ args: borrowing ExecArguments, directLinker: Bool,
+                       footprint: inout MemoryUsage, errno: inout UInt64) -> UserFrame? {
+            let script = args.shellScript
+            func load(_ image: Span<UInt8>) -> Executable? {
+                Executable.loadELF(image, directLinker: !script && directLinker) { body in
+                    switch linker.contents(body) {
+                    case .value(let loaded): return loaded
+                    case .error(let error): errno = error; return nil
+                    }
+                }
+            }
+            let result = script ? shell.contents(load) : .value(load(bytes))
+            switch result {
+            case .error(let error): errno = error; return nil
+            case .value(let image):
+                guard let executable = image, let sp = UserSpace.prepare(executable, args) else { return nil }
+                footprint = executable.memory
+                return Process.entry(pc: executable.start, stack: sp)
+            }
+        }
     }
 
     mutating func exec(_ r: inout UserFrame) -> ResultCode? {
@@ -78,6 +95,8 @@ struct Process {
         var updated = info
         var footprint = MemoryUsage()
         var errno: UInt64 = 8
+        let interpreters = Interpreters(shell: .init("/bin/sh".utf8Span.span, in: fs, uid: uid),
+                                         linker: .init("/libexec/ld-elf.so.1".utf8Span.span, in: fs, uid: uid))
         let loaded: Filesystem.ExecutableResult<UserFrame?>
         if r.x8 == 492 {
             loaded = fs.descriptorExecutable(r.x0, uid: uid) { path, bytes in
@@ -87,8 +106,8 @@ struct Process {
                 if let error = args.stageExecPath(path) { errno = error; return nil }
                 if path.isEmpty { updated.rename("rescue".utf8Span.span) }
                 else { updated.rename(path) }
-                return Self.loadImage(bytes, args, directLinker: path.equals("/libexec/ld-elf.so.1"),
-                                      footprint: &footprint)
+                return interpreters.loadImage(bytes, args, directLinker: path.equals("/libexec/ld-elf.so.1"),
+                                              footprint: &footprint, errno: &errno)
             }
         } else {
             var directLinker = false
@@ -102,7 +121,8 @@ struct Process {
                 }) else { errno = 14; return nil }
                 if let error { errno = error; return nil }
                 if args.shellScript { updated.rename("/bin/sh".utf8Span.span) }
-                return Self.loadImage(bytes, args, directLinker: directLinker, footprint: &footprint)
+                return interpreters.loadImage(bytes, args, directLinker: directLinker,
+                                              footprint: &footprint, errno: &errno)
             }
         }
         switch loaded {

@@ -398,6 +398,15 @@ struct Filesystem {
             }
         }
 
+        func fixedPath<T>(_ body: (Span<UInt8>) -> T) -> T? {
+            if let index = baseIndex { return BaseImage.path(index, body) }
+            return withStaticPath { body($0.utf8Span.span) }
+        }
+
+        func pin(_ delta: Int) {
+            if case .scratch(let i) = self { Table.withVolume { $0[i].opens += delta } }
+        }
+
         // Replace only the mount points. Every other name, including
         // /rescue, comes directly from the active base image.
         private func imageChild(_ name: Span<UInt8>, index: Int) -> Node? {
@@ -1521,6 +1530,10 @@ struct Filesystem {
     #endif
     private var mask: UInt64 = 0o022
     private var cwd: Directory = .root
+    // FreeBSD pwd_rdir and pwd_jdir. The first chroot also establishes
+    // a persistent upper boundary for ".." after subsequent root changes.
+    private var root: Directory = .root
+    private var firstRoot: Directory?
     private var line = SerialLine()
     private var serialGeneration: UInt64 = 0
 
@@ -1660,7 +1673,9 @@ struct Filesystem {
     mutating func onFork(empty: Bool = false) {
         notifyingPID = 0
         recordOwner = 0
-        if case .scratch(let i) = cwd { Table.withVolume { $0[i].opens += 1 } }
+        cwd.pin(1)
+        root.pin(1)
+        firstRoot?.pin(1)
         if empty {
             // No child references have been acquired. Dropping these
             // copies must not close any descriptor owned by the parent.
@@ -1681,6 +1696,10 @@ struct Filesystem {
 
     mutating func onExit() {
         setWorkingDirectory(.root)
+        root.pin(-1)
+        firstRoot?.pin(-1)
+        root = .root
+        firstRoot = nil
         for fd in 0..<descriptors.count { close(fd) }
     }
 
@@ -1826,7 +1845,7 @@ struct Filesystem {
         var current = Node.dir(cwd)
         if !source.isEmpty && source[0] == 47 {
             if beneath { return .error(93) } // ENOTCAPABLE
-            current = .dir(.root)
+            current = .dir(root)
         } else if fd != -100 { // AT_FDCWD
             guard let dir = node(fd) else { return .error(9) }
             current = dir
@@ -1858,7 +1877,8 @@ struct Filesystem {
                     if name.equals(".") { return .error(22) }
                     if name.equals("..") { return .error(22) }
                 }
-                guard let child = dir.child(name) else {
+                let boundary = name.equals("..") && (dir == root || dir == firstRoot)
+                guard let child = boundary ? current : dir.child(name) else {
                     if i == path.count || (mkdir && next == path.count) {
                         return .missing(dir, TemporaryFile.Name(name))
                     }
@@ -1886,7 +1906,7 @@ struct Filesystem {
                 // Relative targets start at the containing directory.
                 if path.bytes[0] == 47 {
                     if beneath { return .error(93) }
-                    current = .dir(.root)
+                    current = .dir(root)
                 }
                 i = 0
             } else {
@@ -1898,6 +1918,9 @@ struct Filesystem {
                 current = match
             }
         }
+        // A slash-only path denotes the root itself, never a name in
+        // its physical parent. This also covers a trailing symlink to /.
+        if changingName && current.directory == root { return .error(16) }
         return .found(current)
     }
 
@@ -1915,9 +1938,11 @@ struct Filesystem {
         guard inode >= 1024, inode - 1024 < UInt64(BaseImage.count) else { return nil }
         let index = Int(inode - 1024)
         return BaseImage.path(index) { path -> Node? in
-            guard case .found(let entry) = resolve(path, uid: uid, follow: false),
-                  entry.mount == 1, entry.baseIndex == index, entry.inode == inode else { return nil }
-            return entry
+            visiblePath(path) { name in
+                guard case .found(let entry) = resolve(name, uid: uid, follow: false),
+                      entry.mount == 1, entry.baseIndex == index, entry.inode == inode else { return nil }
+                return entry
+            }
         } ?? nil
     }
 
@@ -2074,11 +2099,38 @@ struct Filesystem {
     }
 
     private mutating func setWorkingDirectory(_ dir: Directory) {
-        Table.withVolume { volume in
-            if case .scratch(let i) = cwd { volume[i].opens -= 1 }
-            if case .scratch(let i) = dir { volume[i].opens += 1 }
-        }
+        cwd.pin(-1)
+        dir.pin(1)
         cwd = dir
+    }
+
+    private mutating func changeRoot(_ entry: Node, uid: UInt64) -> ResultCode {
+        guard uid == 0 else { return .error(1) }
+        guard let dir = entry.directory else { return .error(20) }
+        if let e = entry.access(1, uid: uid, groups: groups) { return .error(e) }
+        // kern.chroot_allow_open_directories = 1. As in FreeBSD, neither
+        // cwd nor any open descriptor is implicitly changed by chroot.
+        if root != .root {
+            for fd in 0..<descriptors.count where node(fd)?.directory != nil { return .error(1) }
+        }
+        if firstRoot == nil { firstRoot = dir; dir.pin(1) }
+        root.pin(-1)
+        dir.pin(1)
+        root = dir
+        return .value(0)
+    }
+
+    // Return the namespace-relative name. FreeBSD fullpath also stops at
+    // the global root for a retained cwd or fd outside the current root.
+    private func visiblePath<T>(_ path: Span<UInt8>, _ body: (Span<UInt8>) -> T) -> T {
+        if root == .root { return body(path) }
+        let offset = root.fixedPath { prefix in
+            guard path.count >= prefix.count else { return 0 }
+            for i in 0..<prefix.count where prefix[i] != path[i] { return 0 }
+            return path.count == prefix.count || path[prefix.count] == 47 ? prefix.count : 0
+        } ?? 0
+        if offset == path.count { return body("/".utf8Span.span) }
+        return body(path.extracting(offset..<path.count))
     }
 
     private func realpath(_ r: UserFrame, fd: Int, uid: UInt64) -> ResultCode {
@@ -2107,7 +2159,7 @@ struct Filesystem {
     private func copyPath(_ directory: Directory, leaf: TemporaryFile.Name = .init(),
                           address: UInt64, capacity: UInt64, short: UInt64) -> ResultCode {
         func copy(_ name: Span<UInt8>) -> ResultCode {
-            let slash = leaf.count > 0 && directory != .root
+            let slash = leaf.count > 0 && name.count > 1
             let start = name.count + (slash ? 1 : 0)
             let size = UInt64(start + leaf.count + 1)
             guard capacity >= size else { return .error(short) }
@@ -2118,14 +2170,14 @@ struct Filesystem {
                 output[start + leaf.count] = 0
             } ? .value(0) : .error(14)
         }
-        if let index = directory.baseIndex { return BaseImage.path(index, copy) ?? .error(5) }
-        if let result = directory.withStaticPath({ copy($0.utf8Span.span) }) { return result }
+        if directory == root { return copy("/".utf8Span.span) }
+        if let result = directory.fixedPath({ visiblePath($0, copy) }) { return result }
         // Build backwards in a fixed buffer. Follow the current parent
         // chain so renaming an ancestor is reflected in descendants' cwd.
         var buffer = InlineArray<1024, UInt8>(repeating: 0)
         var start = buffer.count
         var dir = directory
-        while case .scratch(let index) = dir {
+        while dir != root, case .scratch(let index) = dir {
             let name = Table.withVolume { $0[index].name }
             guard name.count > 0 else { return .error(2) }
             guard name.count + 1 <= start else { return .error(63) }
@@ -2134,6 +2186,7 @@ struct Filesystem {
             for i in 0..<name.count { buffer[start + 1 + i] = name.bytes[i] }
             dir = dir.parent
         }
+        if dir == root { return copy(buffer.span.extracting(start..<buffer.count)) }
         let fits = dir.withStaticPath { root in
             let prefix = root.utf8Span.span
             guard start > prefix.count else { return false }
@@ -2142,7 +2195,7 @@ struct Filesystem {
             return true
         }
         guard fits == true else { return .error(63) }
-        return copy(buffer.span.extracting(start..<buffer.count))
+        return visiblePath(buffer.span.extracting(start..<buffer.count), copy)
     }
 
     private func create(in dir: Directory, name: TemporaryFile.Name, mode: UInt64,
@@ -2420,6 +2473,33 @@ struct Filesystem {
         return .value(value)
     }
 
+    // Resolve before borrowing a main executable's contents. Only immutable
+    // files can be pinned this way. A missing interpreter matters only when
+    // the program requests it, so static fexecve still works after chroot.
+    struct Interpreter {
+        private let source: ExecutableResult<Node>
+
+        init(_ name: Span<UInt8>, in fs: borrowing Filesystem, uid: UInt64) {
+            switch fs.resolve(name, uid: uid) {
+            case .error(let error): source = .error(error)
+            case .missing: source = .error(2)
+            case .found(let node):
+                if let error = fs.executionError(node, uid: uid) { source = .error(error) }
+                else if node.mount != 1 { source = .error(13) }
+                else { source = .value(node) }
+            }
+        }
+
+        func contents<T>(_ body: (Span<UInt8>) -> T) -> ExecutableResult<T> {
+            switch source {
+            case .error(let error): return .error(error)
+            case .value(let node):
+                guard let value = node.contents(body) else { return .error(5) }
+                return .value(value)
+            }
+        }
+    }
+
     private func executionError(_ entry: Node, uid: UInt64) -> UInt64? {
         let mode = entry.mode
         guard entry.mount == 1, mode & 0o170000 == 0o100000, mode & 0o111 != 0 else {
@@ -2442,9 +2522,11 @@ struct Filesystem {
         let result: T?
         switch entry {
         case .base(let index):
-            result = BaseImage.path(index) { path in entry.contents { body(path, $0) } } ?? nil
+            result = BaseImage.path(index) { path in
+                visiblePath(path) { name in entry.contents { body(name, $0) } }
+            } ?? nil
         case .world(let index, _):
-            result = World.withEntry(index, body)
+            result = World.withEntry(index) { path, bytes in visiblePath(path) { body($0, bytes) } }
         case .binary:
             // Multiple rescue aliases share a single immutable vnode.
             result = entry.contents { body(Span(), $0) }
@@ -4047,14 +4129,15 @@ struct Filesystem {
             }
         case 56: return revoke(r.x0, uid: uid)
         case 551: return node(fd)?.stat(r.x1) ?? .error(9)
-        case 12, 13, 33, 58, 376, 489, 500, 552: // chdir, access, readlink and *at
+        case 12, 13, 33, 58, 61, 376, 489, 500, 552, 590: // chdir, chroot, access, readlink and *at
             let at = r.x8 == 489 || r.x8 == 500 || r.x8 == 552
             let flags = r.x8 == 489 || r.x8 == 552 ? UInt32(truncatingIfNeeded: r.x3) : 0
             let allowed: UInt32 = r.x8 == 489 ? 0x4300 : 0x4200
             guard flags & ~allowed == 0 else { return .error(22) }
             let result: Lookup
-            if r.x8 == 13 {
+            if r.x8 == 13 || r.x8 == 590 {
                 guard let entry = node(fd) else { return .error(9) }
+                if r.x8 == 590 && entry.mount == 5 { return .error(22) }
                 result = .found(entry)
             } else {
                 let follow = r.x8 != 58 && r.x8 != 500 && flags & 0x200 == 0
@@ -4066,6 +4149,7 @@ struct Filesystem {
             case .error(let e): return .error(e)
             case .found(let entry):
                 switch r.x8 {
+                case 61, 590: return changeRoot(entry, uid: uid)
                 case 12, 13:
                     guard let dir = entry.directory else { return .error(20) }
                     if let e = entry.access(1, uid: uid, groups: groups) { return .error(e) }

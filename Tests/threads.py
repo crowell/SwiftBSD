@@ -38,8 +38,10 @@ def build(clang, archive, image, probes=THREADS):
         for name, path in probes:
             links = ["-pthread"] if name in ("pthread", "altstack", "exterr", "sigwait") else []
             if name == "mqueue": links = ["-lrt"]
+            # fexecve this same probe after chroot without an ELF interpreter.
+            mode = ["-static", "-Wl,-s"] if name == "chroot" else ["-fPIE", "-pie"]
             subprocess.run([clang, f"--target={cpu}-unknown-freebsd15.2", f"--sysroot={root}",
-                            "-fuse-ld=lld", *links, "-fPIE", "-pie", "-Wall", "-Werror",
+                            "-fuse-ld=lld", *links, *mode, "-Wall", "-Werror",
                             path, "-o", root / (name + "-probe")], check=True)
         source.seek(0)
         with (root / "test.img").open("wb") as output:

@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 322 | 1 | 91 |
-| native | arm64 | 414 | 318 | 1 | 95 |
+| native | amd64 | 414 | 324 | 1 | 89 |
+| native | arm64 | 414 | 320 | 1 | 93 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -70,7 +70,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 58 | `readlink` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 59 | `execve` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 60 | `umask` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 61 | `chroot` | absent | absent | — |
+| 61 | `chroot` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 65 | `msync` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 66 | `vfork` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 73 | `munmap` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
@@ -419,7 +419,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 587 | `timerfd_settime` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 588 | `kcmp` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 589 | `getrlimitusage` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 590 | `fchroot` | absent | absent | — |
+| 590 | `fchroot` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 591 | `setcred` | absent | absent | — |
 | 592 | `exterrctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 593 | `inotify_add_watch_at` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |

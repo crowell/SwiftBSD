@@ -6,25 +6,26 @@ struct Executable {
     let canary: StackCanary
     let memory: MemoryUsage
 
-    static func load(_ bytes: Span<UInt8>, shellScript: Bool = false, directLinker: Bool = false) -> Executable? {
-        if shellScript {
-            return World.withFile("/bin/sh") { loadELF($0) } ?? nil
-        }
-        return loadELF(bytes, directLinker: directLinker)
+    // Boot has no process filesystem yet. User execs supply the linker
+    // resolved by their own filesystem, never a fallback to the boot image.
+    static func load(_ bytes: Span<UInt8>, shellScript: Bool = false) -> Executable? {
+        if shellScript { return World.withFile("/bin/sh") { load($0) } ?? nil }
+        return loadELF(bytes, directLinker: false) { World.withFile("/libexec/ld-elf.so.1", $0) ?? nil }
     }
 
-    private static func loadELF(_ bytes: Span<UInt8>, directLinker: Bool = false) -> Executable? {
+    static func loadELF(_ bytes: Span<UInt8>, directLinker: Bool,
+                        lookup: ((Span<UInt8>) -> Executable?) -> Executable?) -> Executable? {
         guard let image = ELFImage.parse(bytes, machine: Platform.machine, linker: directLinker),
               let canary = StackCanary(using: cpu_random) else { return nil }
         if !image.interpreted {
             guard let memory = UserSpace.loadWithUsage(image, bytes) else { return nil }
             return Executable(image: image, start: image.entry, canary: canary, memory: memory)
         }
-        return World.withFile("/libexec/ld-elf.so.1") { linker -> Executable? in
+        return lookup { linker -> Executable? in
             guard let rtld = ELFImage.parse(linker, machine: Platform.machine, linker: true,
                                             highLinker: image.interpreterBase == ELFImage.highLinkerBase),
                   let memory = UserSpace.loadWithUsage(image, bytes, linker: rtld, library: linker) else { return nil }
             return Executable(image: image, start: rtld.entry, canary: canary, memory: memory)
-        } ?? nil
+        }
     }
 }

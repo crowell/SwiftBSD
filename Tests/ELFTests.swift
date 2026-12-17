@@ -163,6 +163,14 @@ struct ELFTests {
         let linker = World.withFile("/libexec/ld-elf.so.1") {
             ELFImage.parse($0, machine: machine, linker: true)
         }!!
+        // A missing interpreter in a changed root must not fall back to
+        // the boot image or replace the existing user mappings.
+        let before = UserSpace.loads.withLock { $0 }
+        var requested = false
+        let denied = World.withFile("/bin/sh") { bytes in
+            Executable.loadELF(bytes, directLinker: false) { _ in requested = true; return nil } == nil
+        }
+        precondition(denied == true && requested && UserSpace.loads.withLock { $0 } == before)
         var programs = 0
         var scripts = Set<String>()
         for i in 0..<World.count {
