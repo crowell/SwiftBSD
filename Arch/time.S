@@ -13,7 +13,36 @@ clock_rtc:
     ldr w0, [x0]
     ret
 
-// QEMU virt GICv2, one CPU. WFI wakes on an asserted IRQ even though
+// QEMU virt GICv2, one CPU. Do not enable the distributor while another
+// source can fire. SGIs may be permanently enabled, so check their pending
+// bits. The GICD_TYPER field limits this scan to 31 additional banks.
+.macro require_idle_gic
+    ldr w6, [x4]
+    cbnz w6, busy
+    ldr w6, [x5]
+    cbnz w6, busy
+    ldr w6, [x5, #0x14]       // GICC_RPR
+    cmp w6, #255
+    b.ne busy
+    ldr w6, [x4, #0x100]      // GICD_ISENABLER0
+    tst w6, #0xffff0000
+    b.ne busy
+    ldr w6, [x4, #0x200]      // GICD_ISPENDR0
+    tbnz w6, #27, busy
+    tst w6, #0xffff
+    b.ne busy
+    ldr w6, [x4, #4]          // GICD_TYPER.ITLinesNumber
+    and w6, w6, #31
+    add x7, x4, #0x100
+1:  cbz w6, 2f
+    ldr w8, [x7, x6, lsl #2]
+    cbnz w8, busy
+    sub w6, w6, #1
+    b 1b
+2:
+.endm
+
+// WFI wakes on an asserted IRQ even though
 // DAIF.I prevents taking the exception. Never unmask interrupts here.
 // Only borrow the virtual timer and PPI 27 when both interfaces are idle.
 .global clock_wait
@@ -28,14 +57,7 @@ clock_wait:
     mrs x3, cntv_cval_el0
     mov x4, #0x08000000       // GICD
     add x5, x4, #0x10000      // GICC
-    ldr w6, [x4]
-    cbnz w6, busy
-    ldr w6, [x5]
-    cbnz w6, busy
-    ldr w6, [x4, #0x100]      // GICD_ISENABLER0
-    tbnz w6, #27, busy
-    ldr w6, [x4, #0x200]      // GICD_ISPENDR0
-    tbnz w6, #27, busy
+    require_idle_gic
 
     ldr w7, [x5, #4]          // GICC_PMR
     ldrb w8, [x4, #0x41b]     // GICD_IPRIORITYR for PPI 27
@@ -81,6 +103,17 @@ busy:
 // checking that firmware left the timer and both interfaces idle.
 .global enable_preemption
 enable_preemption:
+    // Trap EL0 timer programming and DAIF changes even on fallback.
+    // Preserve the platform's counter-read permissions.
+    mrs x2, cntkctl_el1
+    bic x2, x2, #0x300          // EL0VTEN and EL0PTEN
+    msr cntkctl_el1, x2
+    mrs x2, sctlr_el1
+    bic x2, x2, #0x200          // UMA
+    msr sctlr_el1, x2
+    isb
+    mrs x2, daif
+    tbz x2, #7, busy
     mrs x0, cntv_ctl_el0
     tbnz x0, #0, busy
     mrs x1, cntfrq_el0
@@ -89,15 +122,7 @@ enable_preemption:
     cbz x1, busy
     mov x4, #0x08000000
     add x5, x4, #0x10000
-    ldr w6, [x4]
-    cbnz w6, busy
-    ldr w6, [x5]
-    cbnz w6, busy
-    ldr w6, [x4, #0x100]
-    lsr w6, w6, #16
-    cbnz w6, busy
-    ldr w6, [x4, #0x200]
-    tbnz w6, #27, busy
+    require_idle_gic
     strb wzr, [x4, #0x41b]
     mov w6, #0x80
     str w6, [x5, #4]
@@ -114,6 +139,7 @@ enable_preemption:
 // IRQs are masked in EL1. Only take an interrupt across ERET into EL0.
 .global quantum_start, quantum_end
 quantum_start:
+    mov x3, #0x80              // SPSR.I unless we own the interrupt
     ldr x1, =quantum
     ldr x1, [x1]
     cbz x1, 1f
@@ -121,16 +147,23 @@ quantum_start:
     mov x2, #1
     msr cntv_ctl_el0, x2
     isb
+    mov x3, xzr
 1:  ret
 
+// X0 is zero for a synchronous exception or -1 for an IRQ. Return 1 to
+// retry the saved context when no timer interrupt was actually claimed.
 quantum_end:
     ldr x1, =quantum
     ldr x1, [x1]
-    cbz x1, 2f
+    cbz x1, no_timer
     mov x4, #0x08000000
     add x5, x4, #0x10000
     cbz x0, 1f
-    ldr w6, [x5, #12]         // GICC_IAR
+    ldr w6, [x5, #24]         // GICC_HPPIR does not acknowledge the IRQ
+    and w6, w6, #1023
+    cmp w6, #27
+    b.ne 1f
+    ldr w6, [x5, #12]         // GICC_IAR, retain the complete EOI token
 1:  msr cntv_ctl_el0, xzr
     isb
     mov w7, #(1 << 27)
@@ -138,11 +171,28 @@ quantum_end:
     dsb sy
     cbz x0, 2f
     and w7, w6, #1023
-    cmp w7, #1020
-    b.hs 2f
+    cmp w7, #27
+    b.ne other_irq
     str w6, [x5, #16]         // GICC_EOIR
     dsb sy
 2:  ret
+
+other_irq:
+    cmp w7, #1020
+    b.hs no_timer             // spurious, no EOI
+    // Unexpected source. Stop borrowing the interfaces, leave foreign
+    // pending state alone and fall back to cooperative scheduling.
+    str wzr, [x5]
+    str wzr, [x4]
+    mov w7, #(1 << 27)
+    str w7, [x4, #0x180]
+    dsb sy
+    ldr x1, =quantum
+    str xzr, [x1]
+no_timer:
+    cmp x0, #0
+    cset x0, ne
+    ret
 
 idle_timer:
     msr cntv_cval_el0, x0

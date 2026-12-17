@@ -76,13 +76,33 @@ enable_mmu:
     isb
     ret
 
-.global flush_tlb, sync_code
+.global flush_tlb, clean_code, sync_code
 flush_tlb:
     dsb ishst
     tlbi vmalle1
     dsb ish
     isb
     ret
+
+// Clean just the newly written executable lines to the point of unification.
+// The caller supplies a mapped supervisor range. One subsequent sync_code
+// completes all cleans before invalidating the instruction cache, including
+// user aliases. CTR_EL0.IDC allows that first barrier to suffice by itself.
+clean_code:
+    cbz x1, 2f
+    mrs x2, ctr_el0
+    tbnz x2, #28, 2f
+    ubfx x2, x2, #16, #4     // DminLine in log2(words)
+    mov x3, #4
+    lsl x3, x3, x2
+    add x1, x0, x1           // exclusive end, within the 32-bit RAM map
+    sub x2, x3, #1
+    bic x0, x0, x2
+1:  dc cvau, x0
+    add x0, x0, x3
+    cmp x0, x1
+    b.lo 1b
+2:  ret
 sync_code:
     dsb ish
     ic iallu

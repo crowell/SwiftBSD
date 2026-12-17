@@ -73,13 +73,15 @@ run_user:
     stp d10, d11, [sp, #128]
     stp d12, d13, [sp, #144]
     stp d14, d15, [sp, #160]
+resume_user:
     bl quantum_start
     ldr x30, [sp]
     ldp x0, x1, [x30, #248]
     msr sp_el0, x0
     msr elr_el1, x1
     ldp x0, x1, [x30, #264]
-    and x0, x0, #0xf0000000   // condition flags only; always return to EL0t
+    and x0, x0, #0xf0000000   // only NZCV from the guest, always EL0t
+    orr x0, x0, x3            // IRQ mask from quantum_start
     msr spsr_el1, x0
     msr tpidr_el0, x1
     ldp x0, x1, [x30, #280]
@@ -118,6 +120,8 @@ save_frame:
     msr fpsr, xzr
     ldr x0, [sp, #184]
     bl quantum_end
+    cmp x0, #1
+    b.eq resume_user          // spurious or unsupported IRQ, no syscall
     ldr x30, [sp, #8]
     ldp x19, x20, [sp, #16]
     ldp x21, x22, [sp, #32]

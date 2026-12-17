@@ -12,7 +12,6 @@ struct Scheduler {
         var frame: UserFrame
         var state = State.ready
         var retry = false
-        var firstRun = false
         var execed = false
         var stopped = false
         var jobEvent: UInt16?
@@ -64,7 +63,6 @@ struct Scheduler {
             child.process.pid = UInt64(i + 1)
             child.process.fs.onFork()
             child.process.signals.onFork()
-            child.firstRun = true
             ResultCode.value(0).apply(to: &child.frame)
             #if arch(x86_64)
             child.frame.x2 = 1
@@ -235,10 +233,6 @@ struct Scheduler {
     }
 
     private mutating func runSlice(_ task: inout Task) {
-        if task.firstRun {
-            task.firstRun = false
-            if let (va, size) = task.process.inheritZero { UserSpace.clearOnFork(va, size) }
-        }
         for _ in 0..<task.process.resources.sliceBudget {
             if !task.retry, let signal = task.process.signals.deliver(&task.frame) {
                 if SignalState.stops(UInt64(signal)) {

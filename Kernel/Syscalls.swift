@@ -42,7 +42,6 @@ struct Process {
     var ppid: UInt64
     var info = ProcessInfo()
     var fs = Filesystem()
-    var inheritZero: (UInt64, UInt64)?
 
     private func collect(_ vector: UInt64, environment: Bool,
                          into args: inout ExecArguments) -> UInt64? {
@@ -85,7 +84,6 @@ struct Process {
         }
         info = updated
         anon = AnonymousMemory()
-        inheritZero = nil
         guardAllocated = false
         fs.onExec()
         signals.onExec()
@@ -154,11 +152,10 @@ struct Process {
         let options = flags & ~0x60000  // NOCORE, PREFAULT_READ
         var memory = anon
         if options & 0x2000 != 0 { // MAP_GUARD
-            guard prot == 0, options & 0x00ff_ffff == 0x2000,
-                  let va = memory.allocate(hint: r.x0, length: r.x1, protection: 0,
-                                         flags: (options & 0xff00_0000) | 0x1002,
-                                         descriptor: fd, offset: r.x5) else { return .error(22) }
-            guard UserSpace.populate(va, r.x1, 0) else { return .error(12) }
+            guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
+                                           flags: flags, descriptor: fd, offset: r.x5)
+            else { return .error(memory.error) }
+            guard UserSpace.reserveGuard(va, r.x1) else { return .error(12) }
             anon = memory
             return .value(va)
         }
@@ -179,7 +176,7 @@ struct Process {
                 } else {
                     guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: 0,
                                                    flags: 0x1002, descriptor: .max, offset: 0)
-                    else { return .error(12) }
+                    else { return .error(memory.error) }
                     address = va
                 }
                 let source = bytes.extracting(Int(r.x5)..<bytes.count)
@@ -192,7 +189,7 @@ struct Process {
         }
         guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
                                      flags: options, descriptor: fd, offset: r.x5)
-        else { return .error(22) }
+        else { return .error(memory.error) }
         guard UserSpace.populate(va, r.x1, prot) else { return .error(12) }
         anon = memory
         return .value(va)
@@ -251,12 +248,7 @@ struct Process {
             } ? .value(0) : .error(14)
         case 477: return mmap(r)
         case 250: // minherit(INHERIT_ZERO) for libc arc4random state
-            guard r.x2 == 3, r.x0 >= AnonymousMemory.lowerBound,
-                  r.x0 < AnonymousMemory.upperBound, r.x0 & 4095 == 0,
-                  r.x1 > 0, r.x1 <= AnonymousMemory.upperBound - r.x0,
-                  UserSpace.accessible(r.x0, r.x1) else { return .error(22) }
-            guard inheritZero == nil else { return .error(12) }
-            inheritZero = (r.x0, r.x1)
+            guard r.x2 == 3, UserSpace.inheritZero(r.x0, r.x1) else { return .error(22) }
             return .value(0)
         case 563: // getrandom
             guard r.x2 == 0 else { return .error(22) }

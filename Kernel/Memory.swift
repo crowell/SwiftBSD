@@ -105,7 +105,6 @@ enum UserSpace {
     private static let mask = page - 1
 
     #if arch(x86_64)
-    private static let reserved: UInt64 = 1 << 9
     private static let nx: UInt64 = 1 << 63
 
     static func initialize() {
@@ -156,7 +155,6 @@ enum UserSpace {
     private static let readOnly: UInt64 = 1 << 7
     private static let user: UInt64 = 1 << 6
     private static let normal: UInt64 = 0x700  // AF, inner shareable
-    private static let reserved: UInt64 = 1 << 55 // software bit for PROT_NONE
 
     static func initialize() {
         RAM.zero(root, scratch - root)
@@ -247,6 +245,12 @@ enum UserSpace {
 
     private static func slot(_ va: UInt64) -> UInt64 { leaves + va / page * 8 }
 
+    // AnonymousMemory only queries page-aligned addresses within the arena.
+    static func occupied(_ va: UInt64) -> Bool {
+        precondition(va >= AnonymousMemory.lowerBound && va < AnonymousMemory.upperBound)
+        return RAM.get(slot(va)) != 0
+    }
+
     private static func acquire() -> UInt64 {
         // Callers check the entire operation's budget before touching PTEs.
         guard let index = unsafe frames.take() else { preconditionFailure() }
@@ -259,22 +263,23 @@ enum UserSpace {
         #else
         let bits = normal | pxn | uxn | 3
         #endif
-        RAM.set(slot + tableBytes, pa | bits)
-        RAM.set(slot, prot == 0 ? reserved : entry(pa, prot))
+        RAM.set(slot + tableBytes, pa | bits | (prot == 5 ? UserPage.executable : 0))
+        RAM.set(slot, prot == 0 ? UserPage.inaccessible : entry(pa, prot))
     }
 
     private static func release(_ slot: UInt64) {
         let pa = RAM.get(slot + tableBytes) & addressMask
-        if pa == 0 { return }
-        precondition(pa >= pool && pa < alias)
-        unsafe frames.release(Int((pa - pool) / page))
+        if pa != 0 {
+            precondition(pa >= pool && pa < alias)
+            unsafe frames.release(Int((pa - pool) / page))
+        }
         RAM.set(slot, 0)
         RAM.set(slot + tableBytes, 0)
     }
 
     private static func resident() -> Int {
         var count = 0
-        let table = leaves
+        let table = leaves + tableBytes // guards have no backing frame
         for i in 0..<(end / page) where RAM.get(table + i * 8) != 0 { count += 1 }
         return count
     }
@@ -297,11 +302,19 @@ enum UserSpace {
             let bits = RAM.get(from)
             guard bits != 0 else { continue }
             precondition(RAM.get(to) == 0)
+            if bits == UserPage.guardEntry {
+                RAM.set(to, bits)
+                continue
+            }
             let old = RAM.get(from + tableBytes)
             let pa = acquire()
-            RAM.copy(from: old & addressMask, to: pa, count: page)
+            if old & UserPage.zeroOnFork != 0 { RAM.zero(pa, page) }
+            else { RAM.copy(from: old & addressMask, to: pa, count: page) }
+            #if arch(arm64)
+            if old & UserPage.executable != 0 { clean_code(pa, page) }
+            #endif
             RAM.set(to + tableBytes, (old & ~addressMask) | pa)
-            RAM.set(to, bits == reserved ? reserved : (bits & ~addressMask) | pa)
+            RAM.set(to, bits == UserPage.inaccessible ? bits : (bits & ~addressMask) | pa)
         }
         return true
     }
@@ -342,6 +355,9 @@ enum UserSpace {
         map(trampoline, trampoline + page, 5)
         flush_tlb()
         RAM.copy(from: trampoline_address(), to: alias + trampoline, count: codeSize)
+        #if arch(arm64)
+        clean_code(alias + trampoline, page)
+        #endif
         sync_code()
         return true
     }
@@ -356,6 +372,9 @@ enum UserSpace {
             flush_tlb()
             let start = Int(segment.offset)
             RAM.copy(bytes.extracting(start..<(start + Int(segment.fileSize))), to: alias + va)
+            #if arch(arm64)
+            if prot == 5 { clean_code(alias + (va & ~mask), limit - (va & ~mask)) }
+            #endif
         }
     }
 
@@ -383,46 +402,52 @@ enum UserSpace {
         }
     }
 
-    // Only called with a fresh reservation from AnonymousMemory.
-    static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) -> Bool {
-        precondition(address >= AnonymousMemory.lowerBound && address < AnonymousMemory.upperBound)
-        precondition(count <= AnonymousMemory.upperBound - address)
-        let size = (count + mask) & ~mask
-        guard size / page <= free else { return false }
-        map(address, address + size, prot)
-        flush_tlb()
+    // Validate every page before changing any descriptor. Only MAP_GUARD
+    // permits an overlay, even if an ordinary mapping currently has PROT_NONE.
+    private static func mappingLimit(_ address: UInt64, _ count: UInt64, replacing: Bool) -> UInt64? {
+        guard address >= AnonymousMemory.lowerBound, address < AnonymousMemory.upperBound,
+              address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address else { return nil }
+        let limit = (address + count + mask) & ~mask
+        var va = address
+        while va < limit {
+            guard RAM.get(slot(va)) == (replacing ? UserPage.guardEntry : 0) else { return nil }
+            va += page
+        }
+        return limit
+    }
+
+    static func reserveGuard(_ address: UInt64, _ count: UInt64) -> Bool {
+        guard let limit = mappingLimit(address, count, replacing: false) else { return false }
+        var va = address
+        while va < limit {
+            RAM.set(slot(va), UserPage.guardEntry)
+            va += page
+        }
         return true
+    }
+
+    static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) -> Bool {
+        installMapping(address, count, prot, nil, replacing: false)
     }
 
     // rtld first reserves an address interval with MAP_GUARD, then
     // overlays private file segments and zero-filled BSS using MAP_FIXED.
     static func installMapping(_ address: UInt64, _ count: UInt64, _ prot: UInt64,
                                _ data: Span<UInt8>?, replacing: Bool) -> Bool {
-        guard address >= AnonymousMemory.lowerBound, address < AnonymousMemory.upperBound,
-              address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
-              prot == 1 || prot == 3 || (prot == 5 && data != nil) else { return false }
-        let size = (count + mask) & ~mask
-        var va = address
-        while va < address + size {
-            guard RAM.get(slot(va)) == (replacing ? reserved : 0) else { return false }
-            va += page
-        }
-        if replacing {
-            va = address
-            while va < address + size {
-                let pa = RAM.get(slot(va) + tableBytes) & addressMask
-                RAM.zero(pa, page)
-                RAM.set(slot(va), entry(pa, prot))
-                va += page
-            }
-        } else {
-            guard populate(address, size, prot) else { return false }
-        }
+        guard UserPage.allows(prot, alias: 0) || (prot == 5 && data != nil),
+              let limit = mappingLimit(address, count, replacing: replacing),
+              (limit - address) / page <= free else { return false }
+        map(address, limit, prot)
         flush_tlb()
         if let data {
-            RAM.copy(data.extracting(0..<min(Int(size), data.count)), to: alias + address)
+            RAM.copy(data.extracting(0..<min(Int(limit - address), data.count)), to: alias + address)
         }
-        if prot == 5 { sync_code() }
+        if prot == 5 {
+            #if arch(arm64)
+            clean_code(alias + address, limit - address)
+            #endif
+            sync_code()
+        }
         return true
     }
 
@@ -430,24 +455,34 @@ enum UserSpace {
         guard address >= page, address < AnonymousMemory.upperBound,
               address >= AnonymousMemory.lowerBound || prot == 1,
               address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
-              prot == nil || prot == 0 || prot == 1 || prot == 3 else { return false }
+              prot == nil || prot == 0 || prot == 1 || prot == 3 || prot == 5 else { return false }
         let limit = (address + count + mask) & ~mask
         var va = address
-        while va < limit {
-            if RAM.get(slot(va)) == 0 { return false }
-            va += page
+        if let prot {
+            while va < limit {
+                let bits = RAM.get(slot(va))
+                guard bits != 0 else { return false }
+                // FreeBSD vm_map_protect skips regular guard entries.
+                if bits != UserPage.guardEntry && !UserPage.allows(prot, alias: RAM.get(slot(va) + tableBytes)) {
+                    return false
+                }
+                va += page
+            }
         }
         va = address
         while va < limit {
-            if prot == nil { release(slot(va)) } else { RAM.set(slot(va), 0) }
+            if prot == nil { release(slot(va)) }
+            else if RAM.get(slot(va)) != UserPage.guardEntry { RAM.set(slot(va), 0) }
             va += page
         }
         flush_tlb()
         if let prot {
             va = address
             while va < limit {
-                let pa = RAM.get(slot(va) + tableBytes) & addressMask
-                RAM.set(slot(va), prot == 0 ? reserved : entry(pa, prot))
+                if RAM.get(slot(va)) != UserPage.guardEntry {
+                    let pa = RAM.get(slot(va) + tableBytes) & addressMask
+                    RAM.set(slot(va), prot == 0 ? UserPage.inaccessible : entry(pa, prot))
+                }
                 va += page
             }
             flush_tlb()
@@ -466,14 +501,24 @@ enum UserSpace {
         return true
     }
 
-    static func clearOnFork(_ va: UInt64, _ count: UInt64) {
-        precondition(va >= AnonymousMemory.lowerBound && va < AnonymousMemory.upperBound)
-        precondition(count <= AnonymousMemory.upperBound - va)
+    // Keep INHERIT_ZERO with its mapping. A subsequent munmap drops the
+    // flag, so a new mapping at the same virtual address inherits normally.
+    static func inheritZero(_ va: UInt64, _ count: UInt64) -> Bool {
+        guard va >= AnonymousMemory.lowerBound, va < AnonymousMemory.upperBound,
+              va & mask == 0, count > 0, count <= AnonymousMemory.upperBound - va,
+              accessible(va, count) else { return false }
         var address = va
         while address < va + count {
-            if RAM.get(slot(address)) != 0 { RAM.zero(alias + address, page) }
+            guard RAM.get(slot(address) + tableBytes) & UserPage.executable == 0 else { return false }
             address += page
         }
+        address = va
+        while address < va + count {
+            let backing = slot(address) + tableBytes
+            RAM.set(backing, RAM.get(backing) | UserPage.zeroOnFork)
+            address += page
+        }
+        return true
     }
 
     static func string<T>(_ va: UInt64, _ body: (Span<UInt8>) -> T) -> T? {

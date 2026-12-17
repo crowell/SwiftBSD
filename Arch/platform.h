@@ -11,6 +11,9 @@ void uart_write(unsigned char byte);
 void power_off(void) __attribute__((noreturn));
 void enable_mmu(word table);
 void flush_tlb(void);
+#ifdef __aarch64__
+void clean_code(word address, word length);
+#endif
 void sync_code(void);
 word guest_address(void);
 word guest_size(void);
