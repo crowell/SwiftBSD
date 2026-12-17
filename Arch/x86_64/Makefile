@@ -142,8 +142,10 @@ $(OUT)/display.o: Arch/display.S | $(OUT)
 $(OUT)/net.o: PROFILE = $(NET_FLAGS)
 $(OUT)/system.o: PROFILE = $(SYSTEM_FLAGS)
 $(OUT)/desktop.o: PROFILE = $(SYSTEM_FLAGS) -DGRAPHICS
-$(OUT)/net.o $(OUT)/system.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
+$(OUT)/x11.o: PROFILE = $(X11_FLAGS)
+$(OUT)/x11.o $(OUT)/net.o $(OUT)/system.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+$(OUT)/X11.elf: $(DEVICE_OBJS) $(OUT)/x11.o $(OUT)/display.o
 $(OUT)/Desktop.elf: $(DEVICE_OBJS) $(OUT)/desktop.o $(OUT)/display.o
 $(OUT)/System.elf: $(DEVICE_OBJS) $(OUT)/system.o
 $(OUT)/Net.elf: $(DEVICE_OBJS) $(OUT)/net.o

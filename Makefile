@@ -287,10 +287,11 @@ ARM_SCREEN = $(SCREEN) -device virtio-keyboard-device -device virtio-tablet-devi
 .build/net.o: PROFILE = $(NET_FLAGS)
 .build/system.o: PROFILE = $(SYSTEM_FLAGS)
 .build/desktop.o: PROFILE = $(SYSTEM_FLAGS) -DGRAPHICS
-.build/desktop.o .build/net.o .build/system.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
+.build/x11.o: PROFILE = $(X11_FLAGS)
+.build/x11.o .build/desktop.o .build/net.o .build/system.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
 	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
-.build/desktop.elf: .build/display.o
-.build/desktop.elf .build/system.elf .build/net.elf: .build/%.elf: .build/%.o $(ARM_OBJS) Arch/kernel.ld
+.build/x11.elf .build/desktop.elf: .build/display.o
+.build/x11.elf .build/desktop.elf .build/system.elf .build/net.elf: .build/%.elf: .build/%.o $(ARM_OBJS) Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
 
 .PHONY: system desktop smoke-desktop smoke-network smoke-system network
