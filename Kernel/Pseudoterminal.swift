@@ -41,6 +41,7 @@ struct Pseudoterminal {
     private struct Pool {
         var pairs = InlineArray<8, Pseudoterminal>(repeating: Pseudoterminal())
         var generation: UInt64 = 0
+        var pending: UInt8 = 0
     }
     #if hasFeature(Embedded)
     nonisolated(unsafe) private static var pool = Pool()
@@ -55,9 +56,42 @@ struct Pseudoterminal {
         #endif
     }
     static func withPair<T>(_ i: Int, _ body: (inout Self) -> T) -> T {
-        access { body(&$0.pairs[i]) }
+        access { pool in
+            let result = body(&pool.pairs[i])
+            if pool.pairs[i].signals != 0 { pool.pending |= 1 << i }
+            return result
+        }
     }
 
+    // Queue signals while the open file is borrowed, then deliver after
+    // releasing the file and terminal tables. One bitmap per pair coalesces
+    // repeated standard signals. No scheduler callback can re-enter a borrow.
+    struct Event {
+        let terminal: Handle
+        let group: UInt64
+        let signal: UInt64
+    }
+
+    static func nextEvent() -> Event? {
+        access { pool in
+            while pool.pending != 0 {
+                let i = pool.pending.trailingZeroBitCount
+                guard let group = pool.pairs[i].foreground, pool.pairs[i].signals != 0 else {
+                    pool.pending &= ~(1 << i)
+                    pool.pairs[i].signals = 0
+                    continue
+                }
+                let number = pool.pairs[i].signals.trailingZeroBitCount
+                pool.pairs[i].signals &= ~(1 << number)
+                if pool.pairs[i].signals == 0 { pool.pending &= ~(1 << i) }
+                let handle = Handle(index: i, generation: pool.pairs[i].generation)
+                return Event(terminal: handle, group: group, signal: UInt64(number))
+            }
+            return nil
+        }
+    }
+
+    private var signals: UInt32 = 0
     private var masterOpen = false
     private var slaveOpens = 0
     private var hadSlave = false
@@ -108,6 +142,7 @@ struct Pseudoterminal {
     }
     mutating func close(master: Bool) {
         if master {
+            if foreground != nil { signals |= 1 << 1 } // SIGHUP on the last master close
             masterOpen = false
             complete = input.count
             input.revision &+= 1
@@ -178,6 +213,23 @@ struct Pseudoterminal {
             if iflag & 0x100 != 0 { ch = 10 }
         } else if ch == 10 && iflag & 0x40 != 0 { ch = 13 }
         let echo = lflag & 8 != 0
+        if lflag & 0x80 != 0 && (matches(ch, 8) || matches(ch, 9) || matches(ch, 10)) {
+            let signal = matches(ch, 8) ? 2 : (matches(ch, 9) ? 3 : 18)
+            if foreground != nil { signals |= 1 << signal }
+            if lflag & 0x8000_0000 == 0 {
+                input.truncate(0)
+                complete = 0
+                eofPending = false
+                if signal != 18 { output.truncate(0) }
+            }
+            if echo {
+                if lflag & 0x40 != 0 && ch < 32 && output.free >= 2 {
+                    output.push(94)
+                    output.push(ch + 64)
+                } else { _ = emit(ch) }
+            }
+            return true
+        }
         if canonical && matches(ch, 0) {
             if complete == input.count { eofPending = true }
             complete = input.count
@@ -252,6 +304,7 @@ struct Pseudoterminal {
         case 0x4008_7468: return value(winsize, 8)
         case 0x8008_7467:
             guard let size = UserSpace.read(address, 8, { word($0, 0, 8) }) else { return .error(14) }
+            if size != winsize && foreground != nil { signals |= 1 << 28 } // SIGWINCH
             winsize = size
             return .value(0)
         case 0x8004_7470 where master:

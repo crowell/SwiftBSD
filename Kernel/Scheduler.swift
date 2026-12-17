@@ -294,6 +294,28 @@ struct Scheduler {
         return matched ? .value(0) : .error(denied ? 1 : 3)
     }
 
+    private mutating func terminalEvents(_ current: inout Task) {
+        while let event = Pseudoterminal.nextEvent() {
+            // A reused PID or a terminal slot recycled by another session
+            // must never identify a target by process-group number alone.
+            if current.process.group == event.group && current.process.fs.controls(event.terminal) {
+                postProcess(event.signal, to: &current.process)
+            }
+            for i in 0..<slots.count where slots[i]?.process.group == event.group {
+                guard slots[i]?.process.fs.controls(event.terminal) == true else { continue }
+                if case .zombie = slots[i]?.state { continue }
+                if slots[i]?.process.signals.takeStop(event.signal) == true {
+                    if slots[i]?.stopped == false, let parent = slots[i]?.process.ppid {
+                        slots[i]?.stop(UInt16(event.signal))
+                        notifyJobParent(parent)
+                    }
+                } else {
+                    post(event.signal, to: i)
+                }
+            }
+        }
+    }
+
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
         #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
         if task.desktopSession { Display.rootSession(false) }
@@ -305,6 +327,7 @@ struct Scheduler {
             }
         }
         task.process.fs.onExit()
+        terminalEvents(&task)
         let pid = task.process.pid
         UserSpace.destroy(Int(pid) - 1)
         task.state = .zombie(status)
@@ -447,6 +470,7 @@ struct Scheduler {
                     task.threadID = nil
                     task.wakePending = false
                     task.execed = true
+                    terminalEvents(&task)
                     wakeIO()
                 }
                 continue
@@ -505,7 +529,7 @@ struct Scheduler {
                     return
                 }
                 result = error == 0 || r.x8 == 244 ? .value(error) : .error(error)
-            case 331: // sched_yield
+            case 321, 331: // yield, sched_yield
                 ResultCode.value(0).apply(to: &task.frame)
                 return
             default:
@@ -526,7 +550,10 @@ struct Scheduler {
                     return
                 }
                 switch r.x8 {
-                case 3, 4, 6, 27...30, 90, 92, 98, 120, 121, 133, 134, 541, 575: wakeIO()
+                case 4, 6, 54, 90, 92, 121, 575:
+                    terminalEvents(&task)
+                    wakeIO()
+                case 3, 27...30, 98, 120, 133, 134, 541: wakeIO()
                 default: break
                 }
             }

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,13 +53,20 @@ expect(int fd, const void *data, size_t length)
 }
 
 static int
-shell(int master, int slave)
+foreground(int master, int slave)
 {
     CHECK(close(master) == 0);
     CHECK(setsid() == getpid());
     CHECK(ioctl(slave, TIOCSCTTY, NULL) == 0);
     CHECK(tcsetpgrp(slave, getpgrp()) == 0);
     CHECK(tcgetpgrp(slave) == getpgrp());
+    return 0;
+}
+
+static int
+shell(int master, int slave)
+{
+    CHECK(foreground(master, slave) == 0);
     for (int fd = 0; fd <= 2; ++fd)
         CHECK(dup2(slave, fd) == fd);
     if (slave > 2)
@@ -70,8 +78,8 @@ shell(int master, int slave)
     return 1;
 }
 
-int
-main(void)
+static int
+open_pair(int *master_fd, int *slave_fd)
 {
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     CHECK(master >= 0);
@@ -81,6 +89,97 @@ main(void)
     CHECK(name != NULL && strncmp(name, "/dev/pts/", 9) == 0 && name[9] != '\0');
     int slave = open(name, O_RDWR | O_NOCTTY);
     CHECK(slave >= 0);
+    *master_fd = master;
+    *slave_fd = slave;
+    return 0;
+}
+
+static volatile sig_atomic_t caught;
+
+static void
+record(int signo)
+{
+    caught = signo;
+}
+
+static int
+receive_signals(int master, int slave, int notify)
+{
+    const int signals[] = { SIGWINCH, SIGINT, SIGHUP };
+    const char acknowledgements[] = "WIH";
+    struct sigaction action = { .sa_handler = record };
+    sigset_t blocked, empty;
+    sigemptyset(&action.sa_mask);
+    sigemptyset(&blocked);
+    sigemptyset(&empty);
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
+        CHECK(sigaddset(&blocked, signals[i]) == 0);
+        CHECK(sigaction(signals[i], &action, NULL) == 0);
+    }
+    // Block before advertising readiness. A signal sent before sigsuspend
+    // must stay pending until the atomic mask change below.
+    CHECK(sigprocmask(SIG_BLOCK, &blocked, NULL) == 0);
+    CHECK(foreground(master, slave) == 0);
+    struct termios modes;
+    CHECK(tcgetattr(slave, &modes) == 0);
+    modes.c_lflag |= ISIG;
+    modes.c_cc[VINTR] = 3;
+    CHECK(tcsetattr(slave, TCSANOW, &modes) == 0);
+    CHECK(write(notify, "R", 1) == 1);
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
+        caught = 0;
+        while (!caught)
+            CHECK(sigsuspend(&empty) == -1 && errno == EINTR);
+        CHECK(caught == signals[i]);
+        CHECK(write(notify, &acknowledgements[i], 1) == 1);
+    }
+    return 0;
+}
+
+static int
+generate_signals(int master, int notify)
+{
+    struct winsize size = { .ws_row = 39, .ws_col = 113 };
+    CHECK(expect(notify, "R", 1));
+    CHECK(ioctl(master, TIOCSWINSZ, &size) == 0);
+    CHECK(expect(notify, "W", 1));
+    // Neither an unchanged size nor closing one alias should signal.
+    CHECK(ioctl(master, TIOCSWINSZ, &size) == 0);
+    int alias = dup(master);
+    CHECK(alias >= 0 && close(master) == 0);
+    CHECK(write(alias, "\003", 1) == 1);
+    CHECK(expect(notify, "I", 1));
+    CHECK(close(alias) == 0);
+    CHECK(expect(notify, "H", 1));
+    return 0;
+}
+
+static int
+signal_test(void)
+{
+    int master, slave, notify[2], status;
+    CHECK(open_pair(&master, &slave) == 0 && pipe(notify) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        close(notify[0]);
+        _exit(receive_signals(master, slave, notify[1]));
+    }
+    close(notify[1]);
+    close(slave);
+    int result = generate_signals(master, notify[0]);
+    if (result != 0)
+        kill(child, SIGKILL);
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(close(notify[0]) == 0);
+    return result;
+}
+
+int
+main(void)
+{
+    int master, slave;
+    CHECK(open_pair(&master, &slave) == 0);
     struct winsize size = { .ws_row = 31, .ws_col = 103 }, actual = {0};
     CHECK(ioctl(master, TIOCSWINSZ, &size) == 0);
     CHECK(ioctl(slave, TIOCGWINSZ, &actual) == 0);
@@ -120,6 +219,7 @@ main(void)
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     CHECK(close(master) == 0);
+    CHECK(signal_test() == 0);
     puts("pty probe passed");
     return 0;
 }

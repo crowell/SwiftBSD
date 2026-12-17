@@ -1146,6 +1146,7 @@ struct Filesystem {
     }
 
     private var pty: Pseudoterminal.Handle?
+    func controls(_ terminal: Pseudoterminal.Handle) -> Bool { pty == terminal }
     var controllingTTY: (device: UInt64, foreground: UInt64)? {
         if let pty {
             guard Pseudoterminal.active(pty),
@@ -1774,6 +1775,7 @@ struct Filesystem {
             if node == .tty, let pty {
                 guard Pseudoterminal.active(pty) else { return .error(6) }
                 entry = .pty(pty.index, master: false)
+                if let e = entry.access(requested, uid: uid, groups: groups) { return .error(e) }
             } else {
                 if node == .tty && line.foreground == nil { return .error(6) }
                 entry = node == .tty ? .console : node
