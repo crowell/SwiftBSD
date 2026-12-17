@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -59,6 +60,80 @@ class Runner(unittest.TestCase):
             self.assertIn(str(self.root / ".local" / f"xfce-repo-{arch}.raw"), launch)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             run.parse(["--include", "jq"])
+
+    def test_package_disk_size_options(self):
+        for flags, expected in (([], "16"), (["--local"], None), (["--include", "jq"], None),
+                                (["--smoke"], "16"), (["--smoke", "--online", "--disk-gib", "4"], "4"),
+                                (["--local", "--disk-gib", "5"], "5"), (["--disk-gib", "64"], "64")):
+            args = run.parse(["--packages", *flags])
+            launch = run.boot(args, "qemu", "make")[1]
+            size = launch[launch.index("--disk-gib") + 1] if "--disk-gib" in launch else None
+            self.assertEqual(size, expected)
+        for flags in (["--system", "--disk-gib", "16"], ["--packages", "--disk-gib", "3"],
+                      ["--packages", "--disk-gib", "65"], ["--packages", "--disk-gib", "5.5"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                run.parse(flags)
+
+    def test_default_disk_migration(self):
+        old = self.root / ".local/xfce-repo-arm64.raw"
+        new = self.root / ".local/xfce-repo-arm64.v7.raw"
+        subprocess.run([sys.executable, run.smoke.DISK_TOOL, "--desktop", old], check=True)
+        before = old.stat().st_mtime_ns
+        args = run.parse(["--packages", "--disk-gib", "5"])
+        self.assertEqual(args.expand_from, old)
+        self.assertEqual(args.data_disk, new)
+        self.assertFalse(new.exists())
+        run.smoke.expand_package_disk(args)
+        self.assertEqual(old.stat().st_size, 1536 << 20)
+        self.assertEqual(old.stat().st_mtime_ns, before)
+        self.assertEqual(new.stat().st_size, 5 << 30)
+        with new.open("rb") as image:
+            self.assertEqual(image.read(16), b"SwiftBSD Data v7")
+        for archive in (False, True):
+            if archive:
+                old.rename(old.with_suffix(".saved"))
+            args = run.parse(["--packages"])
+            self.assertIsNone(args.expand_from)
+            self.assertEqual(args.data_disk, new)
+            self.assertIn(str(new), run.boot(args, "qemu", "make")[1])
+
+    def test_custom_and_local_disks_do_not_migrate(self):
+        local = self.root / ".local/xfce-pkg-arm64.raw"
+        explicit = self.root / ".local/xfce-repo-arm64.raw"
+        for path, flags in ((local, ["--local"]), (explicit, ["--data-disk", str(explicit), "--disk-gib", "7"])):
+            subprocess.run([sys.executable, run.smoke.DISK_TOOL, "--desktop", path], check=True)
+            before = path.stat().st_mtime_ns
+            args = run.parse(["--packages", *flags])
+            self.assertIsNone(args.expand_from)
+            args.hold = True
+            self.assertEqual(run.smoke.prepare_disk(args, self.root / "uart"), path)
+            self.assertEqual(path.stat().st_mtime_ns, before)
+            self.assertFalse(path.with_suffix(".v7.raw").exists())
+        new = explicit.with_suffix(".v7.raw")
+        new.symlink_to(self.root / "missing")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run.parse(["--packages"])
+        self.assertEqual(run.parse(["--packages", "--data-disk", str(explicit)]).data_disk, explicit)
+
+    def test_smoke_uses_disposable_v7(self):
+        disks = []
+
+        def guest(args, directory, work):
+            disk = run.smoke.prepare_disk(args, work / "uart")
+            self.assertEqual(disk.stat().st_size, 16 << 30)
+            self.assertEqual(disk.parent, work)
+            disks.append((disk, disk.stat().st_mtime_ns))
+            for pipe in ("uart.in", "uart.out"):
+                (work / pipe).touch()
+
+        launch = run.boot(run.parse(["--packages", "--smoke", "--accel", "tcg"]), "qemu", "make")[1]
+        with patch.object(sys, "argv", launch[2:]), patch.object(run.smoke, "PROJECT", self.root), \
+             patch.object(run.smoke, "BUILD", self.root / ".build"), patch.object(run.smoke, "smoke", guest):
+            run.smoke.main()
+        self.assertEqual(len(disks), 2)
+        self.assertEqual(disks[0], disks[1])
+        self.assertFalse(disks[0][0].exists())
+        self.assertFalse((self.root / ".local").exists())
 
     def test_quarterly_requires_package_profile(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

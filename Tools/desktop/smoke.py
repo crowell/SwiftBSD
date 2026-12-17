@@ -27,6 +27,64 @@ CHECKS = (
 )
 
 
+DISK_TOOL = PROJECT / "Tools" / "data-disk.py"
+
+
+def disk_option(parser):
+    parser.add_argument("--disk-gib", type=int, metavar="N",
+                        help="new package disk size in GiB (4-64, default 16 for online and smoke boots)")
+
+
+def package_disk_defaults(parser, args, project, hold):
+    """Resolve a default package image without creating it during preflight."""
+    args.expand_from = None
+    if args.disk_gib is not None and (not args.packages or not 4 <= args.disk_gib <= 64):
+        parser.error("--disk-gib requires --packages and a whole number from 4 through 64")
+    if not args.packages:
+        return
+    if args.disk_gib is None and (args.online or not hold):
+        args.disk_gib = 16
+    if not hold or args.data_disk is not None:
+        return
+    profile = "repo" if args.online else "pkg"
+    original = project / ".local" / f"xfce-{profile}-{args.arch}.raw"
+    expanded = original.with_suffix(".v7.raw")
+    if original.parent.is_symlink() or original.is_symlink() or expanded.is_symlink():
+        parser.error("refusing a linked default package disk or .local directory")
+    # Keep using the copy even if the original was subsequently archived.
+    if expanded.exists():
+        if not expanded.is_file() or expanded.stat().st_size < (4 << 30):
+            parser.error(f"invalid expanded package disk at {expanded}")
+        args.data_disk = expanded
+    elif args.disk_gib and original.is_file() and original.stat().st_size == (1536 << 20):
+        args.data_disk = expanded
+        args.expand_from = original
+    else:
+        args.data_disk = original
+
+
+def expand_package_disk(args):
+    if args.expand_from:
+        print(f"Copying package snapshots to {args.data_disk} ({args.disk_gib} GiB). "
+              f"Keeping {args.expand_from} unchanged. Stop any other VM using it.", flush=True)
+        subprocess.run([sys.executable, DISK_TOOL, "--desktop", "--size-gib", str(args.disk_gib),
+                        "--expand-to", args.data_disk, args.expand_from], check=True)
+
+
+def prepare_disk(args, serial):
+    disk = args.data_disk if args.hold else serial.parent / "smoke.raw"
+    if "," in str(disk):
+        raise ValueError("QEMU data disk paths cannot contain commas")
+    options = ["--desktop"] if args.packages else []
+    if args.disk_gib:
+        options += ["--size-gib", str(args.disk_gib)]
+        if args.hold and disk.is_file() and disk.stat().st_size != (args.disk_gib << 30):
+            print(f"Reusing {disk} at its existing size. --disk-gib only sizes new disks. "
+                  "Use Tools/data-disk.py --expand-to to make a larger copy.", flush=True)
+    subprocess.run([sys.executable, DISK_TOOL, *options, disk], check=True)
+    return disk
+
+
 def command(args, directory, serial, http=None):
     arm = args.arch == "arm64"
     out = BUILD if arm else BUILD / "x86_64"
@@ -69,11 +127,7 @@ def command(args, directory, serial, http=None):
         return flags + ["-nic", "none"]
     flags += ["-device", "ramfb"]
     if args.system:
-        disk = args.data_disk if args.hold else serial.parent / "smoke.raw"
-        if "," in str(disk):
-            raise ValueError("QEMU data disk paths cannot contain commas")
-        subprocess.run([sys.executable, PROJECT / "Tools" / "data-disk.py",
-                        *(["--desktop"] if args.packages else []), disk], check=True)
+        disk = prepare_disk(args, serial)
         nic = "virtio-net-device" if arm else "virtio-net-pci,disable-modern=on,addr=0x06"
         block = "virtio-blk-device" if arm else "virtio-blk-pci,disable-modern=on,addr=0x05"
         net = "user,id=net0" + ("" if args.hold or args.online else ",restrict=on")
@@ -483,7 +537,8 @@ def main():
     parser.add_argument("--system", action="store_true", help="boot multiuser rc with virtio storage and IPv4")
     parser.add_argument("--http", action="store_true",
                         help="with --system, test Dillo against a temporary HTTP server on host loopback")
-    parser.add_argument("--data-disk", type=Path, default=PROJECT / ".local/data.raw",
+    disk_option(parser)
+    parser.add_argument("--data-disk", type=Path,
                         help="persistent data disk for interactive --system boots")
     parser.add_argument("--online", action="store_true")
     parser.add_argument("--packages", action="store_true", help="use the Xfce package image and persistent disk")
@@ -495,9 +550,9 @@ def main():
     args = parser.parse_args()
     if args.packages:
         args.system = True
-        if args.data_disk == PROJECT / ".local/data.raw":
-            profile = "repo" if args.online else "pkg"
-            args.data_disk = PROJECT / ".local" / f"xfce-{profile}-{args.arch}.raw"
+    package_disk_defaults(parser, args, PROJECT, args.hold)
+    if args.data_disk is None:
+        args.data_disk = PROJECT / ".local/data.raw"
     if args.online and not args.packages:
         parser.error("--online requires --packages")
     if args.http and (not args.system or args.hold or args.apps):
@@ -515,6 +570,7 @@ def main():
     directory = BUILD / "xfce" / repository.ABI[args.arch]
     if directory.resolve() != directory or not directory.is_dir():
         parser.error("run stage.py --image first in a non-symlink build tree")
+    expand_package_disk(args)
     with tempfile.TemporaryDirectory(dir=directory) as work:
         args.reopen = False
         smoke(args, directory, Path(work))
@@ -523,7 +579,7 @@ def main():
                 (Path(work) / pipe).unlink()
             args.reopen = True
             smoke(args, directory, Path(work))
-            subprocess.run([sys.executable, PROJECT / "Tools" / "data-disk.py",
+            subprocess.run([sys.executable, DISK_TOOL,
                             "--check", "--desktop", Path(work) / "smoke.raw"], check=True)
 
 

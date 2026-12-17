@@ -1,4 +1,6 @@
-"""Check all three disk formats, then pass the serial images to Swift driver tests."""
+"""Check all disk formats, then pass the serial images to Swift driver tests."""
+import fcntl
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -40,6 +42,137 @@ def publish(disk, table, target, kind=2):
     disk.flush()
 
 
+def verify_copy(path, old_offset, slot, body, gen, label):
+    """A legacy snapshot must keep its slot and use the new block CRC scheme."""
+    target = path.with_name(label + "-expanded.raw")
+    before = path.stat().st_mtime_ns
+    tool(path, "--desktop", "--expand-to", target, "--size-gib", "4")
+    assert path.stat().st_mtime_ns == before
+    assert target.stat().st_size == 4 << 30
+    assert f"usable generation {gen}" in tool(target, "--desktop", "--check")
+    bank = (2 << 30) + 512
+    with target.open("r+b") as copy:
+        copy.seek(bank)
+        assert copy.read(8) == b"SBSDBNK7"
+        copy.seek(bank + (1 + slot) * 512)
+        record = copy.read(512)
+        size, checksum, first = struct.unpack_from("<3Q", record, 32)
+        assert size == len(body) and not record[5] and first * 65536 == old_offset
+        expected = 0
+        for start in range(0, size, 65536):
+            block_crc = zlib.crc32(body[start:start + 65536])
+            expected = zlib.crc32(struct.pack("<I", block_crc), expected)
+        assert checksum == expected
+        copy.seek(bank + 131041 * 512 + first * 65536)
+        assert copy.read(size) == body
+        # The older valid bank also survived the migration.
+        copy.seek(-1, 1)
+        copy.write(bytes([body[-1] ^ 1]))
+    assert "usable generation 1" in tool(target, "--desktop", "--check")
+
+
+def test_hardlinks(path, version, slots):
+    """Check all bits of parent IDs and a hard link to the last possible slot."""
+    bank = path.stat().st_size // 2 + 512
+    table = bytearray(slots * 512)
+    last = slots + 31
+    # Fill v7 with more than 65536 live names, including the last two indices.
+    for i in range(1, slots - 2):
+        name = str(i).encode()
+        struct.pack_into("<BBB5xQ", table, i * 512, len(name), 0, 0, 0o600)
+        table[i * 512 + 64:i * 512 + 64 + len(name)] = name
+    parent = last - 1
+    struct.pack_into("<BBB5xQ48x3s", table, (slots - 2) * 512, 3, 0, 1, 0o755, b"dir")
+    struct.pack_into("<BBBxH2xQ48x4s", table, (slots - 1) * 512,
+                     4, parent & 255, 0, parent >> 8, 0o644, b"file")
+    struct.pack_into("<BBB53xQ4s", table, 0, 4, 0, 3, last, b"link")
+
+    def write():
+        header = struct.pack("<8sQQ", version, 7, (slots << 32) | zlib.crc32(table))
+        with path.open("r+b") as disk:
+            disk.seek(bank)
+            disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
+            disk.write(table)
+
+    for target in (last + 1, 32, parent, last):
+        struct.pack_into("<Q", table, 56, target)
+        write()
+        expected = 7 if target == last else 1
+        assert f"usable generation {expected}" in tool(path, "--desktop", "--check")
+    new = path.with_name(version.decode() + "-links.raw")
+    tool(path, "--desktop", "--expand-to", new)
+    assert new.stat().st_size == 16 << 30
+    assert "usable generation 7" in tool(new, "--desktop", "--check")
+    with new.open("rb") as copy:
+        copy.seek((8 << 30) + 1024)
+        assert copy.read(len(table)) == table
+    # V7 uses only bit zero of byte 5. Earlier pooled formats reserve it.
+    table[5] = 2 if version == b"SBSDBNK7" else 1
+    write()
+    assert "usable generation 1" in tool(path, "--desktop", "--check")
+    table[5] = 0
+    # A parent cycle invalidates the candidate even with a correct CRC.
+    table[(slots - 2) * 512 + 1] = parent & 255
+    struct.pack_into("<H", table, (slots - 2) * 512 + 4, parent >> 8)
+    write()
+    assert "usable generation 1" in tool(path, "--desktop", "--check")
+    rescued = path.with_name(version.decode() + "-rescued.raw")
+    tool(path, "--expand-to", rescued)
+    assert "usable generation 1" in tool(rescued, "--desktop", "--check")
+    with rescued.open("rb") as copy:
+        copy.seek((8 << 30) + 512)
+        assert copy.read(512) == bytes(512)
+
+
+def test_large(root):
+    for invalid in ("-1", "0", "3", "4.5", "65", "18446744073709551615"):
+        path = Path(root, "invalid.raw")
+        tool(path, "--desktop", "--size-gib", invalid, ok=False)
+        assert not path.exists()
+    for gib in (4, 5, 64):
+        path = Path(root, f"large-{gib}.raw")
+        tool(path, "--desktop", "--size-gib", str(gib))
+        size = gib << 30
+        assert path.stat().st_size == size and path.stat().st_blocks * 512 < 1 << 20
+        with path.open("rb") as image:
+            assert image.read(512) == b"SwiftBSD Data v7" + struct.pack("<Q", size // 512) + bytes(488)
+            tag, gen, payload, _ = struct.unpack("<8sQQQ", image.read(32))
+            assert (tag, gen, payload >> 32) == (b"SBSDBNK7", 1, 3)
+        modified = path.stat().st_mtime_ns
+        tool(path, "--desktop", "--size-gib", "16")
+        assert path.stat().st_size == size and path.stat().st_mtime_ns == modified
+        tool(path, "--desktop", "--check")
+        tool(path, "--packages", "--check", ok=False)
+        if gib == 4:
+            test_hardlinks(path, b"SBSDBNK7", 131040)
+        if gib == 64:
+            test_pool(path, b"SBSDBNK7", 131040)
+            tool(path, "--expand-to", Path(root, "shrink.raw"), "--size-gib", "4", ok=False)
+    # Refuse unsafe paths and leave every source and destination alone.
+    old = Path(root, "large-5.raw")
+    alias = Path(root, "alias.raw")
+    new = Path(root, "new.raw")
+    tool(old, "--expand-to", old, ok=False)
+    alias.symlink_to(old.name)
+    tool(alias, "--expand-to", new, ok=False)
+    tool(old, "--expand-to", alias, ok=False)
+    alias.unlink()
+    os.link(old, alias)
+    tool(old, "--expand-to", new, ok=False)
+    alias.unlink()
+    with old.open("r+b") as disk:
+        fcntl.lockf(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        tool(old, "--expand-to", new, ok=False)
+        fcntl.lockf(disk, fcntl.LOCK_UN)
+        disk.truncate(6 << 30)
+        tool(old, "--desktop", "--check", ok=False)
+        disk.truncate(5 << 30)
+        disk.seek(512)
+        disk.write(bytes(512))
+    tool(old, "--expand-to", new, ok=False)
+    assert not new.exists() and not list(Path(root).glob(".swiftbsd-*"))
+
+
 def test_extents(path):
     # Keep the untouched, pre-extension generation as a fallback. Construct
     # a valid second snapshot using the final large-file extent, then
@@ -68,6 +201,7 @@ def test_extents(path):
             disk.flush()
             expected = 2 if valid else 1
             assert f"usable generation {expected}" in tool(path, "--check", "--desktop")
+        verify_copy(path, payload - bank - 321 * 512, 318, body, 2, "legacy")
         # Damage only the last byte of the valid extent.
         disk.seek(payload + len(body) - 1)
         disk.write(b"\0")
@@ -78,8 +212,8 @@ def test_extents(path):
 def test_pool(path, magic, limit):
     # Reserve the full directory but checksum just its populated prefix.
     # Exercise the last record and the last two blocks across a short tail.
-    bank = (768 << 20) + 512
-    capacity = 11776
+    bank = path.stat().st_size // 2 + 512
+    capacity = (path.stat().st_size // 1024 - 131042) // 128 if magic == b"SBSDBNK7" else 11776
     data = bytes(range(256)) * 256
     digest = zlib.crc32(struct.pack("<II", zlib.crc32(data), zlib.crc32(b"x")))
     payload = bank + (limit + 1) * 512 + (capacity - 2) * 65536
@@ -101,6 +235,8 @@ def test_pool(path, magic, limit):
             disk.flush()
             expected = 3 if valid else 1
             assert f"usable generation {expected}" in tool(path, "--desktop", "--check")
+        if magic != b"SBSDBNK7":
+            verify_copy(path, (capacity - 2) * 65536, limit - 1, data + b"x", 3, magic.decode())
         disk.seek(payload + len(data))
         disk.write(b"y")
         disk.flush()
@@ -129,6 +265,7 @@ def test_shell_list(path, desktop):
 
 def test(driver, pool=None):
     with tempfile.TemporaryDirectory(dir=".build") as root:
+        test_large(root)
         test_shell_list(Path(root, "shells-v2.raw"), False)
         test_shell_list(Path(root, "shells-v3.raw"), True)
         v1, v2 = (Path(root, f"v{n}.raw") for n in (1, 2))
@@ -142,6 +279,8 @@ def test(driver, pool=None):
         test_extents(v3)
         test_pool(v3, b"SBSDBNK4", 2048)
         test_pool(v3, b"SBSDBNK5", 8192)
+        test_pool(v3, b"SBSDBNK6", 8192)
+        test_hardlinks(v3, b"SBSDBNK6", 8192)
         with v3.open("r+b") as disk:
             disk.seek((768 << 20) + 512)
             disk.write(bytes(512))

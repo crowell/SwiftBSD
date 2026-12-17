@@ -60,6 +60,47 @@ private enum RAM {
     }
 }
 
+#if PACKAGES && XFCE && hasFeature(Embedded)
+// The filesystem table is the sole owner. The v7 window follows the
+// resident blocks. Legacy media use an otherwise unused range below
+// the DMA area in the dedicated desktop page-table layout.
+@safe
+struct PackageInodes {
+    private let buffer: UnsafeMutableBufferPointer<TemporaryFile>
+    var count: Int { unsafe buffer.count }
+    init(repeating file: TemporaryFile) {
+        #if arch(x86_64)
+        let legacy: UInt64 = 0x1460_0000
+        #else
+        let legacy: UInt64 = 0x4460_0000
+        #endif
+        let expanded = DataVolume.expanded
+        let start = expanded ? PackagePayload.base + UInt64(PackagePayload.size) : legacy
+        let end = expanded ? PackagePayload.end : legacy + (10 << 20)
+        let n = DataVolume.fileCount
+        precondition(n * MemoryLayout<TemporaryFile>.stride <= end - start)
+        let p = unsafe UnsafeMutablePointer<TemporaryFile>(bitPattern: UInt(start))!
+        unsafe p.initialize(repeating: file, count: n)
+        unsafe buffer = UnsafeMutableBufferPointer(start: p, count: n)
+    }
+    var span: View { View(storage: self) }
+    struct View {
+        fileprivate let storage: PackageInodes
+        subscript(_ i: Int) -> TemporaryFile { storage[i] }
+    }
+    subscript(_ i: Int) -> TemporaryFile {
+        get {
+            precondition(i >= 0 && i < count)
+            return unsafe buffer[i]
+        }
+        set {
+            precondition(i >= 0 && i < count)
+            unsafe buffer[i] = newValue
+        }
+    }
+}
+#endif
+
 #if PACKAGES
 // Each package profile reserves a separate, page-aligned RAM window
 // for tmpfs and disk payloads. No file can alias the allocator, page
@@ -74,8 +115,9 @@ struct PackagePayload {
     #else
     static let base: UInt64 = 0xc000_0000
     #endif
-    static let size = DataVolume.extentBase + DataVolume.extents.count * DataVolume.extentBytes
-    typealias Views<T> = InlineArray<20096, T>
+    static var size: Int { DataVolume.extentBase + DataVolume.capacity }
+    static let end = base + (752 << 20)
+    typealias Views<T> = InlineArray<11904, T>
     static func offset(_ index: Int) -> Int {
         if DataVolume.extents.contains(index) {
             return DataVolume.offset(index)
@@ -124,8 +166,8 @@ struct PackagePayload {
     static func offset(_ index: Int) -> Int {
         DataVolume.slots.contains(index) ? DataVolume.offset(index) : index << 16
     }
-    #endif
     static let end = base + UInt64(size)
+    #endif
 
     subscript(_ offset: Int) -> UInt8 {
         get {
@@ -705,11 +747,20 @@ enum UserSpace {
     }
     private nonisolated(unsafe) static var views = FileViews()
 
+    private static func viewIndex(_ index: Int) -> Int {
+        #if XFCE
+        // Disk mappings reference resident cache blocks, never inode numbers.
+        return index < 32 ? index : index - DataVolume.slots.count
+        #else
+        return index
+        #endif
+    }
     static func fileBusy(_ index: Int) -> Bool {
-        unsafe views.pages[index] != 0
+        unsafe views.pages[viewIndex(index)] != 0
     }
 
     static func needsFileSync(_ index: Int) -> Bool {
+        let index = viewIndex(index)
         let changed = unsafe views.modified[index] || views.writers[index] > 0
         unsafe views.modified[index] = false
         return changed
@@ -719,10 +770,11 @@ enum UserSpace {
         let pa = backing & addressMask
         guard pa >= PackagePayload.base, pa < PackagePayload.end else { return false }
         let offset = Int(pa - PackagePayload.base)
-        let i = PackagePayload.index(at: offset)
+        let file = PackagePayload.index(at: offset)
+        let i = viewIndex(file)
         let delta = adding ? 1 : -1
         unsafe views.pages[i] += delta
-        if (DataVolume.slots.contains(i) || i >= DataVolume.fileCount) && readProtected(backing) != backing {
+        if (DataVolume.slots.contains(file) || file >= DataVolume.fileCount) && readProtected(backing) != backing {
             unsafe views.writers[i] += delta
             unsafe views.modified[i] = true
         }

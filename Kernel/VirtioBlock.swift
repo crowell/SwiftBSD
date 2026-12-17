@@ -27,7 +27,11 @@ enum VirtioBlock {
                   device.features & 0x20 == 0 else { return fail("no writable device with flush support") }
             var size: UInt64 = 0
             for i in 0..<8 { size |= UInt64(device.configByte(UInt32(i))) << (i * 8) }
+            #if PACKAGES && XFCE
+            guard DataVolume.supported(size) else { return fail("wrong desktop disk capacity") }
+            #else
             guard size == expectedSectors else { return fail("wrong disk capacity") }
+            #endif
             guard queue.setup(device, index: 0, dma: VirtioDMA.storage), device.start() else {
                 return fail("queue setup failed")
             }

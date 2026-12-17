@@ -16,6 +16,7 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS / "desktop"))
 import stage
+import smoke
 
 
 class Problem(Exception):
@@ -40,8 +41,9 @@ def parse(argv):
                         help="use only staged packages and the offline package disk")
     parser.add_argument("--include", action="append", default=[], metavar="NAME",
                         help="stage another FreeBSD package and dependencies with --packages")
+    smoke.disk_option(parser)
     parser.add_argument("--data-disk", metavar="PATH",
-                        help="interactive --system disk (default DATA_DISK or .local/data.raw)")
+                        help="interactive --system or --packages disk, never automatically expanded")
     parser.add_argument("--doctor", action="store_true",
                         help="check prerequisites only, never install, download, build or boot")
     parser.add_argument("--apps", action="store_true",
@@ -78,10 +80,9 @@ def parse(argv):
         parser.error("--bootstrap-swift is for macOS. Install an Embedded Swift ELF toolchain.")
     if args.data_disk is not None and (not args.system or args.smoke):
         parser.error("--data-disk requires an interactive --system boot.")
+    smoke.package_disk_defaults(parser, args, ROOT, not args.smoke)
     if args.system and not args.smoke:
-        profile = "repo" if args.online else "pkg"
-        default = f".local/xfce-{profile}-{args.arch}.raw" if args.packages else os.getenv("DATA_DISK", ".local/data.raw")
-        path = args.data_disk if args.data_disk is not None else default
+        path = str(args.data_disk) if args.data_disk is not None else os.getenv("DATA_DISK", ".local/data.raw")
         if not path or "," in path:
             raise Problem("Use a nonempty data disk path without commas.")
         # As with Make, relative paths start at the checkout. Use an absolute
@@ -232,6 +233,8 @@ def boot(args, qemu, make):
               "--system" if args.system else "--xfce", "--accel", args.accel, "--qemu", qemu]
     if args.packages:
         launch.append("--packages")
+        if args.disk_gib:
+            launch.extend(["--disk-gib", str(args.disk_gib)])
         if args.online:
             launch.append("--online")
     if args.apps:
@@ -312,6 +315,7 @@ def main(argv=None):
         print("pkg      " + ("FreeBSD quarterly via guest HTTPS" if args.online else
                              "Local staged subset only. Use --online for FreeBSD quarterly."), flush=True)
     subprocess.run(build, cwd=ROOT, check=True)
+    smoke.expand_package_disk(args)
     if args.smoke:
         print("Testing the desktop and guest input. No persistent disk will be used.", flush=True)
     elif args.system:

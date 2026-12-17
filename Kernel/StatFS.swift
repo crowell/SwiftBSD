@@ -76,7 +76,7 @@ enum Mounts {
                 let flags: UInt64 = 0x100c
                 #endif
                 #if PACKAGES && XFCE
-                let blocks = DataVolume.extents.count
+                let blocks = DataVolume.blockCount
                 let unused = UInt64(blocks - Filesystem.usedBlocks)
                 #else
                 let blocks = usage.capacity

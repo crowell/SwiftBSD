@@ -2,6 +2,10 @@
 // transport as v2. Materialize only the prefix this fixture accesses.
 import Foundation
 
+extension Array where Element == TemporaryFile {
+    init(repeating file: TemporaryFile) { self.init(repeating: file, count: DataVolume.fileCount) }
+}
+
 final class PackagePayload {
     private var data = [UInt8](repeating: 0xe5, count: 40 << 20)
 
@@ -73,7 +77,7 @@ struct PackagePoolTests {
         precondition(files[35].size == size && bytes[base] == 73 && bytes[base + 1] == 0)
         precondition(bytes[base + Int(size) - 1] == 81)
         // Corruption of the newest payload must restore the older copy.
-        let block: UInt64 = DataVolume.sectors / 2 + 2 + UInt64(DataVolume.slots.count)
+        let block: UInt64 = DataVolume.sectors / 2 + 2 + UInt64(DataVolume.records)
         VirtioBlock.writes[block]![0] ^= 1
         disk = DataVolume()
         precondition(disk.mount(&files, &bytes) && bytes[base] == 81)
@@ -132,7 +136,7 @@ struct PackagePoolTests {
         precondition(call(6, 4) == .value(0))
         // Fill the free slot left by replacement, then reach the last
         // disk slot. An unlinked descriptor keeps its slot until close.
-        for i in 512..<DataVolume.slots.upperBound {
+        for i in 512..<(32 + DataVolume.records) {
             let name = guestPath("/data/full\(i)")
             precondition(call(5, name, 0x202, 0o600) == .value(4))
             precondition(call(6, 4) == .value(0))
