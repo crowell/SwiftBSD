@@ -21,7 +21,7 @@ PROGRAMS = {
     "/usr/bin/grep", "/usr/bin/uname", "/sbin/init", "/libexec/ld-elf.so.1",
 }
 DATA = {
-    "/etc/group", "/etc/passwd", "/etc/ttys", "/etc/shells", "/etc/login.conf",
+    "/etc/pwd.db", "/etc/nsswitch.conf", "/etc/group", "/etc/passwd", "/etc/ttys", "/etc/shells", "/etc/login.conf",
     "/usr/share/misc/termcap", "/usr/share/misc/termcap.db",
 }
 LIMIT = 20 << 20

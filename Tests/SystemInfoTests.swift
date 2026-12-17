@@ -9,9 +9,11 @@ struct UserFrame {
 enum ResultCode: Equatable { case value(UInt64), error(UInt64) }
 
 private let counter = Mutex<UInt64>(50_000)
+private let canWait = Mutex(true)
 func clock_ticks() -> UInt64 { counter.withLock { $0 } }
 func clock_frequency() -> UInt64 { 1_000_000 }
 func clock_wait(_ deadline: UInt64) -> UInt64 {
+    guard canWait.withLock({ $0 }) else { return 0 }
     counter.withLock { $0 = deadline }
     return 1
 }
@@ -38,7 +40,7 @@ extension Span where Element == UInt8 {
 }
 
 enum UserSpace {
-    static let maximumDepth: UInt64 = 2
+    static let pidMax: UInt64 = 17
     private static let page = Mutex([UInt8](repeating: 0, count: 4096))
     static func read<T>(_ va: UInt64, _ count: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         guard va > 0, va < 4096, count <= 4096 - va else { return nil }
@@ -102,6 +104,9 @@ struct SystemInfoTests {
         precondition(SystemInfo.call(r) == .error(22))
         UserSpace.put(264, 1)
         precondition(SystemInfo.call(r) == .value(0) && clock_ticks() == 2_175_001)
+        canWait.withLock { $0 = false }
+        precondition(SystemInfo.call(r) == .error(45)) // timer unavailable
+        canWait.withLock { $0 = true }
         r = UserFrame(x0: 4, x1: 1, x2: 256, x8: 244)
         precondition(SystemInfo.call(r) == .value(0)) // past absolute deadline
         UserSpace.put(256, UInt64(Int64.max))
@@ -141,7 +146,7 @@ struct SystemInfoTests {
             for i in pidName.indices { b[i] = pidName[i] }
         })
         precondition(SystemInfo.call(r) == .value(0))
-        precondition(UserSpace.word(128) & 0xffff_ffff == 3)
+        precondition(UserSpace.word(128) & 0xffff_ffff == 17)
         r.x1 -= 1
         precondition(SystemInfo.call(r) == .error(2))
         r.x0 = .max

@@ -295,6 +295,7 @@ enum UserSpace {
     // contains the page descriptors. The remainder packs only mapped pages.
     private static let snapshotSize: UInt64 = 64 << 20
     static let maximumDepth: UInt64 = 2
+    static let pidMax: UInt64 = 17
 
     static func saveParent(depth: UInt64) -> Bool {
         guard depth < maximumDepth else { return false }

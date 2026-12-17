@@ -215,7 +215,7 @@ struct SystemInfo {
         case .hostname: return string("swiftbsd")
         case .ident: return string("SwiftBSD")
         case .build: return string("SwiftBSD-15.2")
-        case .pidMax: return number(UserSpace.maximumDepth + 1)
+        case .pidMax: return number(UserSpace.pidMax)
         case .osreldate: return number(1502000)
         case .boottime:
             guard let epoch = clock.epoch else { return .error(5) }

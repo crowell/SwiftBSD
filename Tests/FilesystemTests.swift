@@ -95,10 +95,10 @@ struct FSTests {
         precondition(call(554, 3, 8200, 32, 3500) == .error(14))
         precondition(call(554, 3, 3000, 64, 3500) == .value(64))
         precondition(word(3500, 8) == 0 && word(3008, 8) == 32 && text(3024) == "." && text(3056) == "..")
-        precondition(call(554, 3, 3000, 4096, 3500) == .value(256))
+        precondition(call(554, 3, 3000, 4096, 3500) == .value(288))
         precondition(word(3500, 8) == 64 && word(3064, 8) == 3 && word(3016, 2) == 32 && word(3018, 1) == 4)
         precondition(word(3020, 2) == 3 && text(3024) == "bin" && text(3056) == "dev")
-        precondition(call(554, 3, 3000, 4096, 3500) == .value(0) && word(3500, 8) == 320)
+        precondition(call(554, 3, 3000, 4096, 3500) == .value(0) && word(3500, 8) == 352)
         precondition(call(499, 3, path("etc"), 0x20000) == .value(4))
         precondition(call(499, 4, path("motd"), 0) == .value(5))
         precondition(call(551, 5, 4000) == .value(0))
@@ -213,6 +213,111 @@ struct FSTests {
         fs.onExec()
         precondition(call(3, 10, 3000, 1) == .error(9))
         precondition(call(3, 4, 3000, 1) == .value(1) && word(3000, 1) == 108)
+
+        // Shared /tmp, umask, offsets, zero filling and lifetime through
+        // unlink, fork, and close-on-exec. The freed name may be reused
+        // immediately without changing the old description's contents.
+        fs.onExit()
+        fs = Filesystem()
+        precondition(call(60, 0o027) == .value(0o022))
+        precondition(call(5, path("/tmp/a"), 0x602, 0o666) == .value(3))
+        precondition(call(551, 3, 4000) == .value(0) && word(4024, 2) == 0o100640)
+        precondition(call(5, path("/tmp/a"), 0xa01) == .error(17))
+        precondition(call(5, path("/etc/a"), 0x201) == .error(30))
+        precondition(call(5, path("/tmp/not/a"), 0x201) == .error(2))
+        precondition(call(5, path("/tmp/a/"), 0x201) == .error(20))
+        precondition(call(4, 3, path("abcdef"), 6) == .value(6))
+        precondition(call(4, 3, 0, 1) == .error(14))
+        precondition(call(478, 3, 0, 1) == .value(6))
+        precondition(call(480, 3, 2) == .value(0) && call(3, 3, 3000, 4) == .value(0))
+        precondition(call(4, 3, path("g"), 1) == .value(1))
+        precondition(call(475, 3, 3000, 16, 0) == .value(7) && word(3000, 7) == 0x67000000006261)
+        precondition(call(478, 3, .max, 2) == .value(6))
+        precondition(call(478, 3, UInt64(Int.max), 1) == .error(22))
+        precondition(call(478, 3, 0, 1) == .value(6))
+        precondition(call(5, path("/tmp/a"), 9) == .value(4))
+        precondition(call(4, 4, path("h"), 1) == .value(1))
+        precondition(call(3, 3, 3000, 2) == .value(2) && word(3000, 2) == 0x6867)
+        precondition(call(6, 4) == .value(0))
+        var child = fs
+        child.onFork()
+        precondition(call(10, path("/tmp/a")) == .value(0))
+        precondition(call(551, 3, 4000) == .value(0) && word(4016, 8) == 0)
+        precondition(call(6, 3) == .value(0) && call(5, path("/tmp/a")) == .error(2))
+        precondition(call(499, atcwd, path("/tmp/a"), 0x100202, 0o600) == .value(3))
+        precondition(child.call(.init(x0: 3, x1: 3000, x2: 2, x3: 6, x4: 0, x5: 0, x8: 475)) == .value(2))
+        precondition(word(3000, 2) == 0x6867)
+        child.onExit()
+        precondition(call(3, 3, 3000, 2) == .value(0))
+        precondition(call(478, 3, 4095, 0) == .value(4095))
+        precondition(call(4, 3, path("AB"), 2) == .value(1))
+        precondition(call(4, 3, 1, 1) == .error(27))
+        precondition(call(480, 3, .max) == .error(22) && call(480, 3, 4097) == .error(27))
+        precondition(call(475, 3, 3000, 4, 4092) == .value(4) && word(3000, 4) == 0x41000000)
+        fs.onExec()
+        precondition(call(6, 3) == .error(9))
+        precondition(call(5, path("/tmp"), 0x20000) == .value(3))
+        precondition(call(503, 3, path("a")) == .value(0))
+        for i in 0..<8 {
+            precondition(call(499, 3, path("file\(i)"), 0x201, 0o600) == .value(4))
+            precondition(call(6, 4) == .value(0))
+        }
+        precondition(call(499, 3, path("extra"), 0x201, 0o600) == .error(28))
+        precondition(call(554, 3, 3000, 4096) == .value(320))
+        precondition(text(3088) == "file0")
+        for i in 0..<8 { precondition(call(503, 3, path("file\(i)")) == .value(0)) }
+        precondition(call(6, 3) == .value(0))
+
+        // pipe2 must install both descriptors or neither. Repeated bad
+        // copyout must not consume descriptors or exhaust the pipe table.
+        precondition(call(542, 3000, 2) == .error(22))
+        for _ in 0..<8 { precondition(call(542, 8190, 0) == .error(14)) }
+        for i in 3...17 { precondition(call(41, 0) == .value(UInt64(i))) }
+        precondition(call(542, 3000, 0) == .error(24))
+        precondition(call(41, 0) == .value(18))
+        precondition(call(575, 3, .max) == .value(0))
+
+        // Both FreeBSD endpoints are readable and writable. F_GETFD is
+        // per descriptor, while duplicates share their open description.
+        precondition(call(542, 3000, 0x100004) == .value(0))
+        precondition(word(3000, 4) == 3 && word(3004, 4) == 4)
+        precondition(call(92, 3, 1) == .value(1) && call(92, 4, 3) == .value(6))
+        precondition(call(41, 3) == .value(5) && call(92, 5, 1) == .value(0))
+        precondition(call(92, 5, 4, 2) == .value(0) && call(92, 3, 3) == .value(2))
+        precondition(call(478, 3, 0, 0) == .error(29))
+        precondition(call(4, 4, path("data"), 4) == .value(4))
+        precondition(call(54, 5, 0x4004667f, 3000) == .value(0) && word(3000, 4) == 4)
+        precondition(call(551, 3, 4000) == .value(0))
+        precondition(word(4024, 2) == 0o010000 && word(4016, 8) == 0 && word(4112, 8) == 4)
+        precondition(call(3, 5, 3000, 2) == .value(2) && word(3000, 2) == 0x6164)
+        precondition(call(4, 3, path("ok"), 2) == .value(2))
+        precondition(call(3, 4, 3000, 2) == .value(2) && word(3000, 2) == 0x6b6f)
+        fs.onExec()
+        precondition(call(3, 3, 3000, 1) == .error(9) && call(4, 4, 3000, 1) == .error(9))
+        precondition(call(3, 5, 3000, 4) == .value(2) && word(3000, 2) == 0x6174)
+        precondition(call(3, 5, 3000, 4) == .value(0) && call(4, 5, 3000, 1) == .error(32))
+        precondition(call(6, 5) == .value(0))
+
+        // Keep the writer alive across parent close. A CLOFORK descriptor
+        // is dropped only in the child, while its ordinary dup survives.
+        precondition(call(542, 3000, 0x8000004) == .value(0))
+        precondition(call(92, 3, 1) == .value(4) && call(92, 4, 1) == .value(4))
+        precondition(call(90, 4, 8) == .value(8))
+        child = fs
+        child.onFork()
+        func childCall(_ number: UInt64, _ fd: UInt64, _ address: UInt64, _ count: UInt64) -> ResultCode? {
+            child.call(.init(x0: fd, x1: address, x2: count, x3: 0, x4: 0, x5: 0, x8: number))
+        }
+        precondition(childCall(4, 4, 1, 1) == .error(9))
+        precondition(childCall(3, 3, 1, 1) == .error(9))
+        precondition(call(6, 4) == .value(0) && call(6, 8) == .value(0))
+        precondition(call(3, 3, 3000, 8) == .error(35))
+        precondition(childCall(4, 8, path("hi"), 2) == .value(2))
+        child.onExit()
+        precondition(call(3, 3, 3000, 8) == .value(2) && word(3000, 2) == 0x6968)
+        precondition(call(3, 3, 3000, 8) == .value(0))
+        precondition(call(6, 3) == .value(0))
+        fs.onExit()
         print("Filesystem tests passed")
     }
 }

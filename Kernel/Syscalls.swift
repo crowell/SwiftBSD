@@ -39,11 +39,16 @@ extension Span where Element == UInt8 {
 }
 
 struct Process {
-    // The first scheduler is synchronous. One parent can have one child.
-    // It may wait for the resulting zombie or spawn again after reaping it.
+    private struct Zombie {
+        let pid: UInt64
+        let group: UInt64
+        let status: UInt64
+    }
+    private var children = InlineArray<8, Zombie?>(repeating: nil)
+    private var ppid: UInt64
+    private var depth: UInt64
     private var info = ProcessInfo()
     private var fs = Filesystem()
-    private var childStatus: UInt64?
     private var inheritZero: (UInt64, UInt64)?
 
     private func collect(_ vector: UInt64, environment: Bool,
@@ -86,10 +91,17 @@ struct Process {
     }
 
     private mutating func fork(_ frame: UserFrame) -> ResultCode {
-        guard pid <= UserSpace.maximumDepth, childStatus == nil else { return .error(35) } // EAGAIN
+        guard depth < UserSpace.maximumDepth else { return .error(35) }
+        var slot = 0
+        while slot < children.count && children[slot] != nil { slot += 1 }
+        guard slot < children.count else { return .error(35) }
         var child = self
-        child.info.pushParent(pid: pid, ppid: pid - 1, uid: uid, group: group, session: session)
-        child.pid = pid + 1
+        child.info.pushParent(pid: pid, ppid: ppid, uid: uid, group: group, session: session, tty: fs.controllingTTY)
+        child.ppid = pid
+        // Give each active parent a disjoint PID range, including zombies.
+        child.pid = 2 + depth + UInt64(2 * slot)
+        child.depth += 1
+        child.children = .init(repeating: nil)
         var registers = frame
         ResultCode.value(0).apply(to: &registers)
         #if arch(x86_64)
@@ -97,26 +109,35 @@ struct Process {
         #else
         registers.x1 = 1
         #endif
-        guard UserSpace.saveParent(depth: pid - 1) else { return .error(12) }
+        guard UserSpace.saveParent(depth: depth) else { return .error(12) }
         if let (va, size) = inheritZero { UserSpace.clearOnFork(va, size) }
-        childStatus = child.resume(&registers)
-        UserSpace.restoreParent(depth: pid - 1)
-        return .value(pid + 1)
+        child.fs.onFork()
+        let status = child.resume(&registers, isChild: true)
+        child.fs.onExit()
+        UserSpace.restoreParent(depth: depth)
+        children[slot] = Zombie(pid: child.pid, group: child.group, status: status)
+        return .value(child.pid)
     }
 
     private mutating func wait(_ r: UserFrame) -> ResultCode {
-        let requested = Int32(truncatingIfNeeded: r.x0)
-        guard let status = childStatus, requested == -1 || requested == 0 || requested == pid + 1
-        else { return .error(10) }
-        guard r.x3 == 0 else { return .error(78) } // rusage unsupported
-        if r.x1 != 0 {
-            guard UserSpace.write(r.x1, 4, { bytes in
-                bytes.update(repeating: 0)
-                bytes[1] = UInt8(status)
-            }) else { return .error(14) }
+        let requested = Int64(Int32(truncatingIfNeeded: r.x0))
+        guard r.x2 & 0xffff_fff8 == 0 else { return .error(22) }
+        for slot in 0..<children.count {
+            guard let child = children[slot] else { continue }
+            guard requested == -1 || requested == child.pid ||
+                  (requested == 0 && child.group == group) ||
+                  (requested < -1 && -requested == child.group) else { continue }
+            if r.x1 != 0 && !UserSpace.write(r.x1, 4, { bytes in
+                for i in 0..<4 { bytes[i] = UInt8(truncatingIfNeeded: child.status >> (i * 8)) }
+            }) { return .error(14) }
+            // No resource accounting yet. Return a zero-initialized LP64 rusage.
+            if r.x3 != 0 && !UserSpace.write(r.x3, 144, { $0.update(repeating: 0) }) {
+                return .error(14)
+            }
+            children[slot] = nil
+            return .value(child.pid)
         }
-        childStatus = nil
-        return .value(pid + 1)
+        return .error(10) // ECHILD
     }
 
     private var pid: UInt64
@@ -128,6 +149,8 @@ struct Process {
 
     init(path: StaticString, asInit: Bool = false) {
         pid = asInit ? 1 : 2
+        ppid = asInit ? 0 : 1
+        depth = asInit ? 0 : 1
         uid = asInit ? 0 : 1000
         if !asInit { session = 2; group = 2 }
         path.withUTF8Buffer { buffer in
@@ -219,8 +242,8 @@ struct Process {
 
     mutating func dispatch(_ r: UserFrame) -> ResultCode {
         if let result = signals.call(r) { return result }
-        if let result = fs.call(r) { return result }
-        if let result = info.call(r, pid: pid, ppid: pid - 1, uid: uid, group: group, session: session) {
+        if let result = fs.call(r, uid: uid) { return result }
+        if let result = info.call(r, pid: pid, ppid: ppid, uid: uid, group: group, session: session, tty: fs.controllingTTY) {
             return result
         }
         if let result = SystemInfo.call(r) { return result }
@@ -236,7 +259,7 @@ struct Process {
             power_off()
         case 20: return .value(pid)
         case 81: return .value(group)
-        case 39: return .value(pid - 1)
+        case 39: return .value(ppid)
         case 24, 25, 43, 47: return .value(uid)
         case 147:
             if group == pid { return .error(1) }
@@ -282,7 +305,7 @@ struct Process {
             case 0: limit = UInt64(Int64.max)
             case 3: limit = 2 << 20
             case 4: limit = 0
-            case 7: limit = UserSpace.maximumDepth + 1
+            case 7: limit = UserSpace.pidMax
             case 8: limit = 19
             case 10: limit = 128 << 20
             default: return .error(22)
@@ -331,7 +354,9 @@ struct Process {
 
     mutating func run(pc: UInt64, stack: UInt64) -> UInt64 {
         var r = Self.entry(pc: pc, stack: stack)
-        return resume(&r)
+        let status = resume(&r, isChild: false)
+        fs.onExit()
+        return status >> 8
     }
 
     static func entry(pc: UInt64, stack: UInt64) -> UserFrame {
@@ -347,7 +372,7 @@ struct Process {
         return r
     }
 
-    private mutating func resume(_ r: inout UserFrame) -> UInt64 {
+    private mutating func resume(_ r: inout UserFrame, isChild: Bool) -> UInt64 {
         while true {
             // Assembly saves and restores the complete frame synchronously.
             let esr = unsafe run_user(&r)
@@ -357,6 +382,23 @@ struct Process {
             let syscall = esr >> 26 == 0x15 && esr & 0xffff == 0
             #endif
             guard syscall else {
+                if isChild {
+                    #if arch(x86_64)
+                    switch esr & 255 {
+                    case 0, 16, 19: return 8  // SIGFPE
+                    case 6: return 4          // SIGILL
+                    case 1, 3: return 5       // SIGTRAP
+                    default: return 11        // SIGSEGV
+                    }
+                    #else
+                    switch esr >> 26 {
+                    case 0: return 4
+                    case 0x3c: return 5
+                    case 0x22, 0x26: return 10 // SIGBUS
+                    default: return 11
+                    }
+                    #endif
+                }
                 Console.write("FAIL user fault ")
                 Console.fault(esr, r.pc, r.far)
             }
@@ -384,7 +426,7 @@ struct Process {
             Console.write(" "); Console.hex(r.x5)
             Console.write("\n")
             #endif
-            if r.x8 == 1 { return r.x0 & 255 }
+            if r.x8 == 1 { return (r.x0 & 255) << 8 }
             if r.x8 == 2 || r.x8 == 66 {
                 let result = fork(r)
                 result.apply(to: &r)

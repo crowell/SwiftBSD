@@ -51,18 +51,21 @@ struct ProcessInfoTests {
         info.rename(Array("/sbin/init".utf8).span)
         info.pushParent(pid: 1, ppid: 0, uid: 0, group: 0, session: 0)
         info.rename(Array("/bin/sh".utf8).span)
-        info.pushParent(pid: 2, ppid: 1, uid: 1000, group: 2, session: 2)
+        info.pushParent(pid: 2, ppid: 1, uid: 1000, group: 2, session: 2, tty: (34, 2))
         info.rename(Array("/bin/ps".utf8).span)
         var request = UserFrame()
         func query(_ selector: UInt64 = 8, _ argument: UInt64? = nil) -> ResultCode? {
             request.x1 = argument == nil ? 3 : 4
             UserSpace.put(16, selector | (argument ?? 0) << 32)
-            return info.call(request, pid: 3, ppid: 2, uid: 1000, group: 2, session: 2)
+            return info.call(request, pid: 3, ppid: 2, uid: 1000, group: 2, session: 2, tty: (34, 2))
         }
         func name(_ row: UInt64) -> String {
             UserSpace.read(64 + row * 1088 + 447, 20) { bytes in
                 var result: [UInt8] = []
-                for i in 0..<20 { if bytes[i] == 0 { break }; result.append(bytes[i]) }
+                for i in 0..<20 {
+                    if bytes[i] == 0 { break }
+                    result.append(bytes[i])
+                }
                 return String(decoding: result, as: UTF8.self)
             }!
         }
@@ -76,16 +79,33 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64) == 1088 && UserSpace.word(72) == 0)
         precondition(UserSpace.word(64 + 1088 + 72) == (1 << 32 | 2))
         precondition(UserSpace.word(64 + 2 * 1088 + 72) == (2 << 32 | 3))
+        precondition(UserSpace.word(64 + 1088 + 168) == (1000 << 32 | 1000))
+        precondition(UserSpace.word(64 + 560) == .max) // init has no controlling tty
+        precondition(UserSpace.word(64 + 1088 + 80) == (2 << 32 | 2))
+        precondition(UserSpace.word(64 + 1088 + 88) == (2 << 32 | 2))
+        precondition(UserSpace.word(64 + 1088 + 100) == 34)
+        precondition(UserSpace.word(64 + 1088 + 368) == 0x10000002)
+        precondition(UserSpace.word(64 + 1088 + 376) == 3)
+        precondition(UserSpace.word(64 + 2 * 1088 + 376) == 1)
+        precondition(UserSpace.word(64 + 2 * 1088 + 560) == 34)
         precondition(UserSpace.word(64 + 1088 + 388) & 255 == 3)
         precondition(UserSpace.word(64 + 2 * 1088 + 388) & 255 == 2)
+        precondition(UserSpace.word(64 + 2 * 1088 + 596) == (3 << 32 | 1))
         precondition(UserSpace.word(64 + 3 * 1088) == 0xaaaa_aaaa_aaaa_aaaa)
-        precondition(query(5, 1000) == .value(0) && UserSpace.word(32) == 2176)
+        precondition(query(2, 2) == .value(0) && UserSpace.word(32) == 2176)
+        precondition(query(3, 2) == .value(0) && UserSpace.word(32) == 2176)
+        precondition(query(4, 34) == .value(0) && UserSpace.word(32) == 2176)
+        for selector: UInt64 in [5, 6, 10, 11, 5 | 16] {
+            precondition(query(selector, 1000) == .value(0) && UserSpace.word(32) == 2176)
+        }
         precondition(name(0) == "sh" && name(1) == "ps")
         precondition(query(1, 2) == .value(0) && UserSpace.word(32) == 1088)
         precondition(name(0) == "sh")
         precondition(query(1, 4) == .error(3))
         precondition(query(1) == .error(22))
         precondition(query(7, 2) == .error(2))
+        precondition(query(4) == .error(22))
+        precondition(query(4, 35) == .value(0) && UserSpace.word(32) == 0)
         precondition(query(2, 9) == .value(0) && UserSpace.word(32) == 0)
 
         info.rename(Array("/bin/abcdefghijklmnopqrstuv".utf8).span)

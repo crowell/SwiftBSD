@@ -1,10 +1,12 @@
 // The scheduler runs one child synchronously. Each child owns a snapshot of
 // its suspended ancestors. No kernel pointers or Swift layouts cross the ABI.
 struct ProcessInfo {
+    typealias Terminal = (device: UInt64, foreground: UInt64)
     private typealias Command = InlineArray<20, UInt8> // COMMLEN + NUL
     private struct Record {
         var pid: UInt64 = 0, ppid: UInt64 = 0, uid: UInt64 = 0
         var group: UInt64 = 0, session: UInt64 = 0
+        var tty: Terminal?
         var command = Command(repeating: 0)
 
         func matches(_ selector: UInt64, _ argument: UInt64) -> Bool {
@@ -13,6 +15,7 @@ struct ProcessInfo {
             case 1: return pid == argument      // PID
             case 2: return group == argument    // PGRP
             case 3: return session == argument  // SESSION
+            case 4: return tty?.device == argument // TTY
             // This kernel's effective, real and saved user and group IDs agree.
             case 5, 6, 10, 11: return uid == argument
             default: return false
@@ -32,19 +35,21 @@ struct ProcessInfo {
             put(72, pid)
             put(76, ppid)
             put(80, group)
-            put(84, .max)      // no foreground terminal group tracking
+            put(84, tty?.foreground ?? 0)
             put(88, session)
-            put(100, .max)     // ki_tdev_freebsd11
+            if tty != nil { put(92, session) } // ki_tsid
+            put(100, tty?.device ?? .max) // ki_tdev_freebsd11
             for i in 0..<5 { put(168 + i * 4, uid) }
             put(188, 1, 2)     // one credential group
             put(192, uid)
-            put(368, 0x10000000) // P_INMEM
-            if pid == session { put(376, 2) } // KI_SLEADER
+            put(368, 0x10000000 | (tty == nil ? 0 : 2)) // P_INMEM, P_CONTROLT
+            put(376, (pid == session ? 2 : 0) | (tty == nil ? 0 : 1)) // KI_SLEADER, KI_CTTY
             put(388, sleeping ? 3 : 2, 1) // SSLEEP, SRUN
+            if sleeping { put(392, .max, 1) } // NOCPU_OLD
             for i in 0..<command.count where base + 447 + i < bytes.count {
                 bytes[base + 447 + i] = command[i]
             }
-            put(560, .max, 8)  // NODEV
+            put(560, tty?.device ?? .max, 8) // ki_tdev or NODEV
             if sleeping { put(568, .max) } // NOCPU
             put(596, 1)        // ki_numthreads
             put(600, pid)      // thr_self
@@ -63,14 +68,16 @@ struct ProcessInfo {
         for i in 0..<min(name.count - 1, path.count - start) { name[i] = path[start + i] }
     }
 
-    mutating func pushParent(pid: UInt64, ppid: UInt64, uid: UInt64, group: UInt64, session: UInt64) {
+    mutating func pushParent(pid: UInt64, ppid: UInt64, uid: UInt64, group: UInt64,
+                             session: UInt64, tty: Terminal? = nil) {
         precondition(depth < parents.count) // UserSpace.maximumDepth
-        parents[depth] = Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session, command: name)
+        parents[depth] = Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session,
+                                tty: tty, command: name)
         depth += 1
     }
 
     func call(_ r: UserFrame, pid: UInt64, ppid: UInt64, uid: UInt64,
-              group: UInt64, session: UInt64) -> ResultCode? {
+              group: UInt64, session: UInt64, tty: Terminal? = nil) -> ResultCode? {
         guard r.x8 == 202 else { return nil } // __sysctl
         let n = r.x1 & 0xffff_ffff
         guard n == 3 || n == 4 else { return nil }
@@ -84,11 +91,12 @@ struct ProcessInfo {
         switch selector {
         case 0: guard n == 3 && mib.1 == 0 else { return .error(22) }
         case 8: break
-        case 1, 2, 3, 5, 6, 10, 11: guard n == 4 else { return .error(22) }
+        case 1, 2, 3, 4, 5, 6, 10, 11: guard n == 4 else { return .error(22) }
         default: return .error(2)
         }
         guard r.x4 == 0 else { return .error(1) } // read-only
-        let current = Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session, command: name)
+        let current = Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session,
+                             tty: tty, command: name)
         var matches = InlineArray<3, Int>(repeating: 0)
         var count = 0
         for i in 0...depth {

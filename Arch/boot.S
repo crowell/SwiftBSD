@@ -17,7 +17,11 @@ _start:
     b.hs 2f
     stp xzr, xzr, [x0], #16
     b 1b
-2:  bl kernel_main
+2:  bl cpu_random
+    cbz x0, 3f
+    ldr x1, =__stack_chk_guard
+    str x0, [x1]
+3:  bl kernel_main
     b power_off
 
 .text

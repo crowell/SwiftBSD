@@ -124,6 +124,20 @@ clock_rtc:
 9:
 .endm
 
+// A 256-entry temporary IDT followed by saved state, private to this wait.
+.set OLD_IDTR, 4096
+.set WAIT_IDTR, 4106
+.set OLD_SVR, 4116
+.set OLD_TIMER, 4120
+.set OLD_PIC1, 4124
+.set OLD_PIC2, 4125
+.set OLD_LINT0, 4128
+.set OLD_LINT1, 4132
+.set OLD_TPR, 4136
+.set OLD_DIVIDER, 4140
+.set OLD_COUNT, 4144
+.set WAIT_FRAME, 4160
+
 .global clock_wait
 clock_wait:
     push %rbx
@@ -131,15 +145,15 @@ clock_wait:
     push %r13
     push %r14
     push %r15
-    sub $4160, %rsp
+    sub $WAIT_FRAME, %rsp
     mov %rdi, %r12               // absolute TSC deadline
     xor %r11d, %r11d
     pushfq
     pop %rax
     test $0x200, %eax            // only enter with IF clear
     jnz wait_done
-    sidt 4096(%rsp)
-    cmpw $511, 4096(%rsp)        // initialized 32-vector exception table
+    sidt OLD_IDTR(%rsp)
+    cmpw $511, OLD_IDTR(%rsp)        // initialized 32-vector exception table
     jne wait_done
     mov $1, %eax
     cpuid
@@ -178,13 +192,13 @@ check_apic:
     lapic_read 0xf0              // software enabled
     test $0x100, %eax
     jz wait_done
-    mov %eax, 4116(%rsp)
+    mov %eax, OLD_SVR(%rsp)
     lapic_read 0x320             // only borrow a masked timer
     test $0x10000, %eax
     jz wait_done
     test $0x40000, %eax          // no outstanding TSC-deadline timer
     jnz wait_done
-    mov %eax, 4120(%rsp)
+    mov %eax, OLD_TIMER(%rsp)
     lapic_read 0xa0              // highest active priority must be below 15
     cmp $0xf0, %eax
     jae wait_done
@@ -199,7 +213,7 @@ check_apic:
 
     // Keep exceptions intact. Build private ring-0 interrupt gates for
     // the wait only, including a safe return for a spurious interrupt.
-    mov 4098(%rsp), %rsi
+    mov OLD_IDTR+2(%rsp), %rsi
     mov %rsp, %rdi
     mov $64, %ecx
     rep movsq
@@ -214,38 +228,38 @@ check_apic:
     movq $0, (%rdi)
     add $8, %rdi
     loop 1b
-    movw $4095, 4106(%rsp)
-    movq %rsp, 4108(%rsp)
-    lidt 4106(%rsp)
+    movw $4095, WAIT_IDTR(%rsp)
+    movq %rsp, WAIT_IDTR+2(%rsp)
+    lidt WAIT_IDTR(%rsp)
 
     // Block both PICs and LINT inputs. TPR blocks all priorities except
     // class 15. Use vector 254 for the timer and 255 for spurious IRQs.
     inb $0x21, %al
-    mov %al, 4124(%rsp)
+    mov %al, OLD_PIC1(%rsp)
     inb $0xa1, %al
-    mov %al, 4125(%rsp)
+    mov %al, OLD_PIC2(%rsp)
     mov $255, %al
     outb %al, $0x21
     outb %al, $0xa1
     lapic_read 0x350
-    mov %eax, 4128(%rsp)
+    mov %eax, OLD_LINT0(%rsp)
     or $0x10000, %eax
     lapic_write 0x350
     lapic_read 0x360
-    mov %eax, 4132(%rsp)
+    mov %eax, OLD_LINT1(%rsp)
     or $0x10000, %eax
     lapic_write 0x360
     lapic_read 0x80
-    mov %eax, 4136(%rsp)
+    mov %eax, OLD_TPR(%rsp)
     mov $0xe0, %eax
     lapic_write 0x80
-    mov 4116(%rsp), %eax
+    mov OLD_SVR(%rsp), %eax
     or $255, %eax
     lapic_write 0xf0
     lapic_read 0x3e0
-    mov %eax, 4140(%rsp)
+    mov %eax, OLD_DIVIDER(%rsp)
     lapic_read 0x380
-    mov %eax, 4144(%rsp)
+    mov %eax, OLD_COUNT(%rsp)
 
     // Measure timer ticks per TSC tick with delivery masked. Recheck the
     // deadline on each wake to tolerate rounding and split long periods.
@@ -315,28 +329,28 @@ elapsed:
 restore:
     xor %eax, %eax
     lapic_write 0x380
-    mov 4120(%rsp), %eax
+    mov OLD_TIMER(%rsp), %eax
     lapic_write 0x320
-    mov 4140(%rsp), %eax
+    mov OLD_DIVIDER(%rsp), %eax
     lapic_write 0x3e0
-    mov 4144(%rsp), %eax
+    mov OLD_COUNT(%rsp), %eax
     lapic_write 0x380
-    mov 4116(%rsp), %eax
+    mov OLD_SVR(%rsp), %eax
     lapic_write 0xf0
-    mov 4136(%rsp), %eax
+    mov OLD_TPR(%rsp), %eax
     lapic_write 0x80
-    mov 4132(%rsp), %eax
+    mov OLD_LINT1(%rsp), %eax
     lapic_write 0x360
-    mov 4128(%rsp), %eax
+    mov OLD_LINT0(%rsp), %eax
     lapic_write 0x350
-    mov 4125(%rsp), %al
+    mov OLD_PIC2(%rsp), %al
     outb %al, $0xa1
-    mov 4124(%rsp), %al
+    mov OLD_PIC1(%rsp), %al
     outb %al, $0x21
-    lidt 4096(%rsp)
+    lidt OLD_IDTR(%rsp)
 wait_done:
     mov %r11d, %eax
-    add $4160, %rsp
+    add $WAIT_FRAME, %rsp
     pop %r15
     pop %r14
     pop %r13

@@ -9,8 +9,13 @@ single_user = sys.argv[1] == "--init"
 argv = sys.argv[2:] if single_user else sys.argv[1:]
 commands = (b'echo "shell=$((13*7))"\n/rescue/echo external\n/bin/ls -1 /\n'
             b'/bin/cat /etc/motd\necho status=$?\n/usr/bin/uname -sr\n')
+commands += (b'/bin/echo piped | /usr/bin/tr a-z A-Z | /bin/cat\n'
+             b'echo first >/tmp/demo\necho second >>/tmp/demo\n'
+             b'/bin/cp /tmp/demo /tmp/copy && /bin/cat /tmp/copy\n'
+             b'/bin/rm /tmp/demo /tmp/copy && echo removed=$?\n'
+             b'/bin/sleep 0.01 && echo slept=$?\n')
 if single_user:
-    commands = b'\necho "pid=$$ parent=$PPID"\n' + commands + b'/bin/ps -axo pid,ppid,comm\n/sbin/reboot -pq\n'
+    commands = b'\necho "pid=$$ parent=$PPID"\n' + commands + b'/usr/bin/id\n/bin/ps -axo pid,ppid,comm\n/sbin/reboot -pq\n'
 else:
     commands += b'exit 0\n'
 
@@ -47,7 +52,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     if status or not sent:
         sys.exit("Unexpected guest exit")
     if single_user:
-        required = [b"pid=2 parent=1", b"System halted"]
+        required = [b"pid=2 parent=1", b"System halted", b"uid=0(root) gid=0(wheel) groups=0(wheel)"]
         rows = [line.split() for line in lines]
         for record in [b"1 0 init", b"2 1 sh", b"3 2 ps"]:
             if record.split() not in rows:
@@ -57,7 +62,8 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             sys.exit("Unexpected user exit status")
         required = [b"hello SwiftBSD", b"FreeBSD shell", b"42", b"/"]
     required += [b"shell=91", b"external", b"etc", b"rescue", b"Welcome to SwiftBSD.",
-                 b"status=0", b"FreeBSD 15.2-RELEASE"]
+                 b"status=0", b"FreeBSD 15.2-RELEASE", b"PIPED", b"first", b"second",
+                 b"removed=0", b"slept=0"]
     for expected in required:
         if expected not in lines:
             sys.exit("Missing guest output " + repr(expected))

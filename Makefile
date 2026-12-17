@@ -60,8 +60,9 @@ clean:
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
 .build/test-InitialStack: Kernel/ELF.swift
 
-test: .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
+test: .build/test-Pipe .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
 	.build/test-AnonymousMemory
+	.build/test-Pipe
 	.build/test-SystemInfo
 	.build/test-ProcessInfo
 	.build/test-ELF .build/rescue
@@ -83,7 +84,7 @@ shell-x86_64:
 smoke-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke
 
-.build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/World.swift | .build
+.build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/World.swift Kernel/Pipe.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 
 .PHONY: uefi run-uefi shell-uefi smoke-uefi
@@ -120,3 +121,19 @@ single-user-uefi:
 	$(MAKE) -f Arch/uefi/Makefile single-user
 smoke-init-uefi:
 	$(MAKE) -f Arch/uefi/Makefile smoke-init
+
+.build/test-Pipe: Tests/PipeTests.swift Kernel/Pipe.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
+
+# Submakes share x86_64 artifacts, so finish each boot before the next.
+.PHONY: check
+check:
+	$(MAKE) test
+	$(MAKE) smoke
+	$(MAKE) smoke-init
+	$(MAKE) isolation
+	$(MAKE) smoke-x86_64
+	$(MAKE) smoke-init-x86_64
+	$(MAKE) isolation-x86_64
+	$(MAKE) smoke-uefi
+	$(MAKE) smoke-init-uefi
