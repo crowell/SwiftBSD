@@ -147,14 +147,15 @@ struct SystemInfo {
         return wait(deadline) == 0 ? 45 : 0
     }
 
-    // A two-component MIB packed as group << 16 | leaf. The final three
-    // KERN leaves are local dynamic IDs for sysctlbyname(3).
+    // A two-component MIB packed as group << 16 | leaf. Dynamic leaves
+    // have local identifiers for sysctlbyname(3).
     private enum Key: UInt64 {
         case ostype = 0x10001, release = 0x10002, version = 0x10004, hostname = 0x1000a
         case boottime = 0x10015, osreldate = 0x10018, ident = 0x10400, build = 0x10401
         case maxProc = 0x10006, maxFiles = 0x10007, argMax = 0x10008, groups = 0x10012
         case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
+        case availPages = 0x60400
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
 
         func withName<T>(_ body: (String) -> T) -> T {
@@ -174,6 +175,7 @@ struct SystemInfo {
             case .pidMax: body("kern.pid_max")
             case .machine: body("hw.machine")
             case .ncpu: body("hw.ncpu")
+            case .availPages: body("hw.availpages")
             case .pagesize: body("hw.pagesize")
             case .arch: body("hw.machine_arch")
             case .maxProc: body("kern.maxproc")
@@ -187,6 +189,7 @@ struct SystemInfo {
         }
 
         static func named(_ name: Span<UInt8>) -> Key? {
+            if name.equals("hw.availpages") { return .availPages }
             if name.equals("kern.arandom") { return .random }
             if name.equals("kern.console") { return .console }
             if name.equals("kern.securelevel") { return .secureLevel }
@@ -216,6 +219,7 @@ struct SystemInfo {
 
         func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
             switch self {
+            case .availPages: body(7, "L")
             case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
             case .secureLevel, .ncpu, .pagesize, .pidMax, .osreldate, .maxProc, .maxFiles,
@@ -308,6 +312,9 @@ struct SystemInfo {
         case .maxFD: return number(19)
         case .maxProc, .maxUserProc: return number(UserSpace.pidMax)
         case .maxFiles: return number(128)
+        // _SC_PHYS_PAGES is the total number of managed frames across
+        // processes, independent of current use and reserved boot memory.
+        case .availPages: return number(UInt64(FrameAllocator.capacity), 8)
         case .argMax: return number(3328)
         case .groups: return number(64)
         case .byteOrder: return number(1234)

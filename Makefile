@@ -59,6 +59,7 @@ clean:
 .build/test-%: Tests/%Tests.swift Kernel/%.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
 .build/test-InitialStack: Kernel/ELF.swift
+.build/test-SystemInfo: Kernel/FrameAllocator.swift
 .build/test-ELF: Kernel/Executable.swift Kernel/World.swift Kernel/InitialStack.swift
 .build/test-ARM64SignalFrame: SIGNAL_FLAG = -DTEST_ARM64_SIGNAL
 .build/test-AMD64SignalFrame: SIGNAL_FLAG = -DTEST_AMD64_SIGNAL
@@ -216,3 +217,10 @@ check-login:
 	$(MAKE) smoke-login
 	$(MAKE) smoke-login-x86_64
 	$(MAKE) smoke-login-uefi
+
+.PHONY: check-all
+check-all:
+	$(MAKE) check
+	$(MAKE) check-world
+	$(MAKE) smoke-world-uefi
+	$(MAKE) check-login

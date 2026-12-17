@@ -154,6 +154,14 @@ struct SystemInfoTests {
         r = UserFrame(x0: 32, x1: r.x5, x2: 128, x3: 64, x8: 570)
         precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 4)
         precondition(UserSpace.word(128) & 0xffff_ffff == 4096)
+        let pageName = Array("hw.availpages".utf8)
+        r.x1 = UInt64(pageName.count)
+        UserSpace.put(64, 8)
+        precondition(UserSpace.write(32, r.x1) { b in
+            for i in pageName.indices { b[i] = pageName[i] }
+        })
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 8)
+        precondition(UserSpace.word(128) == UInt64(FrameAllocator.capacity))
         let pidName = Array("kern.pid_max".utf8)
         r.x1 = UInt64(pidName.count)
         precondition(UserSpace.write(32, r.x1) { b in
