@@ -15,6 +15,7 @@ extension MutableSpan where Element == UInt8 {
 
 // One read-only code page followed by two writable stack pages.
 enum UserSpace {
+    static func executable(_ va: UInt64) -> Bool { va >= 4096 && va < 8192 }
     private static let memory = Mutex([UInt8](repeating: 0xaa, count: 16384))
     static func accessible(_ va: UInt64, _ n: UInt64, writing: Bool = false) -> Bool {
         va >= (writing ? 8192 : 4096) && va < 16384 && n <= 16384 - va
@@ -92,12 +93,14 @@ struct ARM64SignalFrameTests {
         // must fail before any register is replaced.
         let invalid: [(UInt64, UInt64)] = [
             (280, 5), (280, 0x3c0), (280, .max), (272, 4097), (272, 0x4000_0000),
-            (264, 0), (264, 12345), (824, .max), (824, uc), (816, 5)
+            (264, 0), (264, 12345), (824, .max), (824, uc), (816, 5),
+            (272, 0x2000), (800, 0x8000_0000_0000_0000), (800, 0x4000), (808, 2)
         ]
         for (offset, forged) in invalid {
             let value = get(uc + offset)
             UserSpace.put(uc + offset, forged)
             precondition(SignalFrame.restore(&r, address: uc) == nil)
+            precondition(SignalFrame.restore(&r, address: uc, signal: false) == nil)
             precondition(r.x0 == 30 && r.sp == frame && r.pc == 4700)
             UserSpace.put(uc + offset, value)
         }
@@ -155,6 +158,24 @@ struct ARM64SignalFrameTests {
         precondition(!SignalFrame.deliver(&r, handler: 4500, signal: 30,
             maskLo: 0, maskHi: 0, trampoline: 4700, stack: (0x2800, 4096, 1)))
         precondition(r.sp == 0x2b00)
+        // Only the prefix before uc_link is required at the end of a page.
+        let address: UInt64 = 0x4000 - 896
+        r.sp = 0x3000
+        r.pc = 0x1300
+        r.pstate = 0xf000_0000
+        r.x0 = 99
+        r.x1 = 100
+        r.vectors.63 = 1234
+        precondition(!SignalFrame.capture(&r, address: address + 16, maskLo: 0, maskHi: 0, onStack: false))
+        precondition(SignalFrame.capture(&r, address: address, maskLo: 7, maskHi: 9, onStack: false))
+        precondition(r.x0 == 99 && get(address + 824) == 0)
+        r.tls = 0x1234
+        r.vectors.63 = 0
+        precondition(SignalFrame.restore(&r, address: address) == nil)
+        let masks = SignalFrame.restore(&r, address: address, signal: false)
+        precondition(masks?.0 == 7 && masks?.1 == 9)
+        precondition(r.x0 == 0 && r.x1 == 100 && r.pstate == 0xd000_0000)
+        precondition(r.tls == 0x1234 && r.vectors.63 == 1234)
         print("ARM64 signal frame tests passed")
     }
 }

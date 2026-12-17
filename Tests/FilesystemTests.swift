@@ -510,6 +510,7 @@ struct FSTests {
         precondition(call(542, 3000, 0) == .value(0))
         for i in owners.indices { owners[i].onExit() }
         fs.onExit()
+        advisoryLocks()
         fileOperations()
         localSockets()
         temporaryDirectories()
@@ -517,6 +518,48 @@ struct FSTests {
         timestamps()
         try fullFilesystem()
         print("Filesystem tests passed")
+    }
+
+    static func advisoryLocks() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        func frame(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> UserFrame {
+            .init(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: number)
+        }
+        func lock(_ fd: UInt64, _ how: UInt64) -> ResultCode? { fs.call(frame(131, fd, how)) }
+        let path = Array("/tmp/locks".utf8) + [0]
+        UserSpace.memory.replaceSubrange(1...path.count, with: path)
+        precondition(fs.call(frame(5, 1, 0x216, 0o600)) == .value(3)) // O_SHLOCK | O_NONBLOCK
+        precondition(fs.call(frame(5, 1, 0x10)) == .value(4))
+        precondition(lock(3, 0) == .error(9) && lock(0, 1) == .error(45))
+        precondition(lock(3, 6) == .error(35) && !fs.shouldBlock(frame(131, 3, 6)))
+        // A failed nonblocking upgrade keeps the shared lock. Sleeping for
+        // an upgrade drops it and uses LOCK_NB, independent of O_NONBLOCK.
+        precondition(lock(4, 6) == .error(35))
+        precondition(lock(3, 2) == .error(35) && fs.shouldBlock(frame(131, 3, 2)))
+        precondition(lock(4, 6) == .value(0))
+        let attempt = frame(499, 0xffff_ff9c, 1, 0x20)
+        precondition(fs.call(attempt) == .error(35) && fs.shouldBlock(attempt))
+        precondition(!fs.shouldBlock(frame(5, 1, 0x14)))
+        precondition(fs.call(frame(41, 4)) == .value(5))
+        var child = fs
+        child.onFork()
+        precondition(child.call(frame(131, 5, 8)) == .value(0))
+        precondition(lock(3, 6) == .value(0))
+        precondition(fs.call(frame(6, 3)) == .value(0))
+        precondition(lock(4, 5) == .error(35))
+        child.onExit()
+        precondition(lock(5, 6) == .value(0))
+        precondition(fs.call(frame(6, 5)) == .value(0))
+        precondition(fs.call(frame(5, 1, 0x14)) == .error(35))
+        precondition(fs.call(frame(6, 4)) == .value(0))
+        precondition(fs.call(frame(5, 1, 0x100020)) == .value(3)) // O_CLOEXEC | O_EXLOCK
+        fs.onExec()
+        precondition(fs.call(attempt) == .value(3))
+        // Reusing a name after unlink must not inherit the old inode's lock.
+        precondition(fs.call(frame(10, 1)) == .value(0))
+        precondition(fs.call(frame(5, 1, 0x226, 0o600)) == .value(4))
+        precondition(fs.call(frame(10, 1)) == .value(0))
     }
 
     static func fileOperations() {

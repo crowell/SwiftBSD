@@ -555,6 +555,7 @@ struct Filesystem {
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
         case kqueue(Int)
+        case event(Int, semaphore: Bool)
         case pty(Int, master: Bool)
 
         var baseIndex: Int? {
@@ -629,6 +630,7 @@ struct Filesystem {
             #endif
             case .pty(let i, let master): UInt64((master ? 72 : 64) + i)
             case .kqueue(let i): UInt64(1024 + i)
+            case .event(let i, _): UInt64(2048 + i)
             case .channel(let index, _, _): UInt64(256 + index)
             }
         }
@@ -663,7 +665,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
             #endif
-            case .channel, .kqueue: 5
+            case .channel, .kqueue, .event: 5
             default: 1
             }
         }
@@ -689,6 +691,7 @@ struct Filesystem {
             if case .local = self { return true }
             #endif
             if case .kqueue = self { return true }
+            if case .event = self { return true }
             if case .channel = self { return true }
             return device
         }
@@ -716,6 +719,7 @@ struct Filesystem {
             #endif
             case .pty: 0o020600
             case .kqueue: 0
+            case .event: 0o010000
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
             case .dir(.tmp), .dir(.varTmp): 0o041777
             case .dir(.run), .dir(.log), .dir(.msgs), .dir(.data): 0o040755
@@ -881,6 +885,7 @@ struct Filesystem {
             let times = temporaryIndex.map { index in Table.withVolume { $0[index].times } }
             return UserSpace.write(address, 224) { data in // sys/sys/stat.h
                 data.update(repeating: 0)
+                if case .event = self { data.put(24, mode, width: 2); return }
                 data.put(0, deviceID) // st_dev
                 data.put(8, inode)
                 data.put(16, info?.links ?? links)
@@ -901,6 +906,22 @@ struct Filesystem {
         }
     }
 
+    // flock(2) keys locks by vnode, with the open description as owner.
+    // Resolve identity before borrowing the table. A temporary node's inode
+    // lookup can itself borrow the volume to follow a hard link.
+    private struct AdvisoryLock {
+        let mount: UInt64
+        let inode: UInt64
+        let exclusive: Bool
+
+        init?(_ node: Node, exclusive: Bool) {
+            guard node.mode & 0o170000 == 0o100000 else { return nil }
+            self.mount = node.mount
+            self.inode = node.inode
+            self.exclusive = exclusive
+        }
+    }
+
     // A descriptor belongs to one process. Its open file description
     // (including offset and status flags) survives dup and fork by reference.
     private struct File {
@@ -908,6 +929,10 @@ struct Filesystem {
         var flags: UInt32
         var offset = 0
         var references = 1
+        var lock: AdvisoryLock?
+        // eventfd belongs to the shared open description across dup and fork.
+        var counter: UInt64 = 0
+        var eventRevision: UInt64 = 0
     }
 
     private struct Descriptor {
@@ -1116,6 +1141,18 @@ struct Filesystem {
             access { body(&$0.volume) }
         }
 
+        // A bounded scan avoids a second allocation or reference count.
+        // The last close drops the lock along with its owning File.
+        func conflicts(_ requested: AdvisoryLock, except slot: Int) -> Bool {
+            for i in 0..<files.count where i != slot {
+                if let held = files[i]?.lock, held.inode == requested.inode,
+                   held.mount == requested.mount, held.exclusive || requested.exclusive {
+                    return true
+                }
+            }
+            return false
+        }
+
         static func file(_ slot: Int) -> File? { access { $0.files[slot] } }
 
         static func available(after index: Int = -1) -> Int? {
@@ -1203,12 +1240,13 @@ struct Filesystem {
 
     // The caller checks descriptor and description capacity before any
     // operation that can create or truncate a file.
-    private mutating func install(_ node: Node, flags: UInt32, at fd: Int, slot: Int) {
+    private mutating func install(_ node: Node, flags: UInt32, at fd: Int, slot: Int,
+                                  lock: AdvisoryLock? = nil) {
         Table.access { table in
             if let i = node.temporaryIndex {
                 table.volume[i].opens += 1
             }
-            table.files[slot] = File(node: node, flags: flags & 15)
+            table.files[slot] = File(node: node, flags: flags & 15, lock: lock)
         }
         descriptors[fd] = Descriptor(slot: slot, closeOnExec: flags & Self.closeOnExec != 0,
                                      closeOnFork: flags & Self.closeOnFork != 0)
@@ -1861,11 +1899,34 @@ struct Filesystem {
         return value
     }
 
+    private func flock(_ fd: Int, _ how: UInt64) -> ResultCode {
+        guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot) else { return .error(9) }
+        guard let request = AdvisoryLock(file.node, exclusive: how & 2 != 0) else { return .error(45) }
+        let slot = handle.slot
+        return Table.access { table in
+            // sys_flock gives LOCK_UN precedence, then LOCK_EX, then LOCK_SH.
+            if how & 8 != 0 {
+                table.files[slot]?.lock = nil
+                return .value(0)
+            }
+            guard how & 3 != 0 else { return .error(9) }
+            if table.conflicts(request, except: slot) {
+                // FreeBSD lf_setlock drops a shared lock only when sleeping
+                // for an upgrade. A failed LOCK_NB preserves the old lock.
+                if request.exclusive && how & 4 == 0 { table.files[slot]?.lock = nil }
+                return .error(35)
+            }
+            table.files[slot]?.lock = request
+            return .value(0)
+        }
+    }
+
     private mutating func open(_ path: UInt64, at fd: Int, flags: UInt32, mode: UInt64,
                                uid: UInt64) -> ResultCode {
         // O_NONBLOCK, O_NOFOLLOW, O_CREAT, O_TRUNC, O_EXCL, O_APPEND,
-        // O_NOCTTY, O_DIRECTORY, O_CLOEXEC and O_VERIFY.
-        guard flags & 3 != 3, flags & ~0x0832_8f0f == 0 else { return .error(22) }
+        // O_NOCTTY, O_DIRECTORY, O_CLOEXEC, O_VERIFY, O_SHLOCK and O_EXLOCK.
+        guard flags & 3 != 3, flags & ~0x0832_8f3f == 0 else { return .error(22) }
         var free: Int?
         for i in 0..<descriptorLimit where descriptors[i] == nil { free = i; break }
         guard let target = free else { return .error(24) }
@@ -1901,6 +1962,14 @@ struct Filesystem {
                 entry = node == .tty ? .console : node
             }
         }
+        // Open holds the CPU until install. Test the lock before O_TRUNC
+        // so a failed acquisition neither changes the file nor leaks an fd.
+        var lock: AdvisoryLock?
+        if flags & 0x30 != 0 {
+            guard let request = AdvisoryLock(entry, exclusive: flags & 0x20 != 0) else { return .error(45) }
+            if Table.access({ $0.conflicts(request, except: slot) }) { return .error(35) }
+            lock = request
+        }
         if flags & 0x400 != 0, case .temporary(let i) = entry {
             _ = Table.resize(i, 0)
         }
@@ -1914,7 +1983,7 @@ struct Filesystem {
         if case .pty(let i, false) = entry {
             guard Pseudoterminal.withPair(i, { $0.openSlave() }) else { return .error(6) }
         }
-        install(entry, flags: flags, at: target, slot: slot)
+        install(entry, flags: flags, at: target, slot: slot, lock: lock)
         return .value(UInt64(target))
     }
 
@@ -2046,6 +2115,70 @@ struct Filesystem {
         return .value(UInt64(count))
     }
 
+    private mutating func specialDescriptor(_ r: UserFrame) -> ResultCode {
+        let kind = UInt32(truncatingIfNeeded: r.x0)
+        if kind == 2 { return .error(45) } // SPECIALFD_INOTIFY
+        guard kind == 1, r.x2 == 8 else { return .error(22) }
+        guard let request = UserSpace.read(r.x1, 8, { Self.fileWord($0, 0) }) else { return .error(14) }
+        let flags = UInt32(request >> 32)
+        guard flags & ~(Self.closeOnExec | 5) == 0 else { return .error(22) }
+        for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+            guard let slot = Table.available() else { return .error(23) }
+            install(.event(slot, semaphore: flags & 1 != 0), flags: (flags & ~1) | 2,
+                    at: fd, slot: slot)
+            Table.access { $0.files[slot]?.counter = request & 0xffff_ffff }
+            return .value(UInt64(fd))
+        }
+        return .error(24)
+    }
+
+    // eventfd transfers one native 64-bit word, even when split over iovecs.
+    // Stage the value outside the shared table, then commit in one step.
+    private static func eventIO(_ r: UserFrame, slot: Int, semaphore: Bool, count: UInt64) -> ResultCode {
+        let writing = r.x8 == 4 || r.x8 == 121
+        var value: UInt64 = writing ? 0 : (semaphore ? 1 : count)
+        struct Chunk {
+            var address: UInt64 = 0
+            var length: UInt64 = 0
+        }
+        var chunks = InlineArray<8, Chunk>(repeating: Chunk())
+        if r.x8 == 3 || r.x8 == 4 {
+            guard r.x2 >= 8 && r.x2 <= Int.max else { return .error(22) }
+            chunks[0] = Chunk(address: r.x1, length: 8)
+        } else {
+            // A short vector must fail before the first byte of copyout.
+            let moved = vectors(r, start: 0) { address, length, offset in
+                if offset == 8 { return .value(0) }
+                let n = min(length, UInt64(8 - offset))
+                chunks[offset] = Chunk(address: address, length: n)
+                return .value(n)
+            }
+            if case .error = moved { return moved }
+            guard case .value(8) = moved else { return .error(22) }
+        }
+        if !writing && count == 0 { return .error(35) }
+        for offset in 0..<8 where chunks[offset].length != 0 {
+            let part = chunks[offset]
+            if writing {
+                guard UserSpace.read(part.address, part.length, { bytes in
+                    for i in 0..<bytes.count { value |= UInt64(bytes[i]) << (8 * (offset + i)) }
+                    return true
+                }) == true else { return .error(14) }
+            } else {
+                guard UserSpace.write(part.address, part.length, { bytes in
+                    bytes.put(0, value >> (8 * offset), width: Int(part.length))
+                }) else { return .error(14) }
+            }
+        }
+        guard value != .max else { return .error(22) }
+        if writing && .max - count <= value { return .error(35) }
+        Table.access {
+            $0.files[slot]?.counter = writing ? count + value : count - value
+            $0.files[slot]?.eventRevision &+= 1
+        }
+        return .value(8)
+    }
+
     private mutating func newQueue(_ flags: UInt64) -> ResultCode {
         guard flags & ~1 == 0 else { return .error(22) } // KQUEUE_CLOEXEC
         for fd in 0..<descriptorLimit where descriptors[fd] == nil {
@@ -2062,6 +2195,10 @@ struct Filesystem {
               let file = Table.file(handle.slot) else { return nil }
         if case .pty(let i, let master) = file.node {
             return Pseudoterminal.withPair(i) { $0.status(master: master, writing: writing) }
+        }
+        if case .event = file.node {
+            let data = writing ? UInt64.max - 1 - file.counter : file.counter
+            return Kqueue.Status(data: data, ready: data > 0, revision: file.eventRevision)
         }
         if case .kqueue = file.node { return nil } // no recursion into the queue bank
         if case .channel(let index, _, _) = file.node {
@@ -2110,6 +2247,9 @@ struct Filesystem {
         #endif
         case .pty(let i, let master):
             return Pseudoterminal.withPair(i) { $0.poll(master: master, events: events) }
+        case .event(let index, _):
+            guard let count = Table.file(index)?.counter else { return 0x20 }
+            return events & ((count > 0 ? 0x41 : 0) | (count < UInt64.max - 1 ? 4 : 0))
         case .kqueue(let index):
             var timer = pollTimer
             let ready = Kqueue.readable(index, now: clock_ticks(), next: &timer) { eventStatus($0, writing: $1) }
@@ -2158,6 +2298,12 @@ struct Filesystem {
     // Called only after EAGAIN, before exposing it to userspace. The
     // scheduler retries the same syscall after restoring this process.
     func shouldBlock(_ r: UserFrame) -> Bool {
+        // flock uses LOCK_NB independently of the descriptor's O_NONBLOCK.
+        if r.x8 == 131 { return r.x1 & 4 == 0 }
+        if r.x8 == 5 || r.x8 == 499 {
+            let flags = r.x8 == 5 ? r.x1 : r.x2
+            return flags & 0x30 != 0 && flags & 4 == 0
+        }
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot), file.flags & 4 == 0 else { return false }
@@ -2187,6 +2333,7 @@ struct Filesystem {
             default: return false
             }
         #endif
+        case .event: return r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121
         case .pty: return r.x8 == 3 || r.x8 == 4 || r.x8 == 121
         case .console: return r.x8 == 3
         case .channel:
@@ -2472,6 +2619,7 @@ struct Filesystem {
                     flags: flags, at: available, slot: slot)
             return .value(UInt64(available))
         #endif
+        case 131: return flock(fd, r.x1)
         case 209: return poll(r)
         case 5: return open(r.x0, at: -100, flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
         case 499: return open(r.x1, at: fd, flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3, uid: uid)
@@ -2485,6 +2633,7 @@ struct Filesystem {
                 return .value(UInt64(i))
             }
             return .error(24)
+        case 577: return specialDescriptor(r)
         case 362: return newQueue(0)
         case 583: return newQueue(r.x0 & 0xffff_ffff)
         case 135: return socketpair(r, uid: uid)
@@ -2663,6 +2812,10 @@ struct Filesystem {
         case 3, 4, 6, 41, 54, 90, 92, 95, 120, 121, 289, 290, 475, 476, 478, 480, 550, 554:
             guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                   let file = Table.file(handle.slot) else { return .error(9) }
+            if case .event(let index, let semaphore) = file.node,
+               r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 {
+                return Self.eventIO(r, slot: index, semaphore: semaphore, count: file.counter)
+            }
             switch r.x8 {
             case 4, 121, 290, 476: // write, writev, pwritev, pwrite
                 guard file.flags & 3 != 0 else { return .error(9) }

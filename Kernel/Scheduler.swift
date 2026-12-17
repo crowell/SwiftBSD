@@ -459,8 +459,8 @@ struct Scheduler {
                     task.state = .suspended
                     return
                 }
-            case 417:
-                if let failure = task.process.signals.restore(&task.frame) { failure.apply(to: &task.frame) }
+            case 417, 421...423: // sigreturn, getcontext, setcontext, swapcontext
+                if let reply = task.process.signals.context(&task.frame) { reply.apply(to: &task.frame) }
                 continue
             case 59:
                 if let failure = task.process.exec(&task.frame) { failure.apply(to: &task.frame) }
@@ -565,7 +565,7 @@ struct Scheduler {
                 case 4, 6, 90, 92, 121, 575:
                     terminalEvents(&task)
                     wakeIO()
-                case 3, 27...30, 98, 120, 133, 134, 541: wakeIO()
+                case 3, 27...30, 98, 120, 131, 133, 134, 541: wakeIO()
                 default: break
                 }
             }

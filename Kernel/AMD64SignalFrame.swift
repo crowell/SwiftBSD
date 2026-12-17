@@ -4,6 +4,7 @@
 // Register offsets below are relative to ucontext_t, as passed to sigreturn.
 enum SignalFrame {
     private static let context = 16
+    static let copySize: UInt64 = 816 // offsetof(ucontext_t, uc_link)
     private static let contextSize = 880
     private static let info = context + contextSize
     private static let frameSize = UInt64(info + 80)
@@ -49,6 +50,40 @@ enum SignalFrame {
         word(&r.vectors.48); word(&r.vectors.49); word(&r.vectors.50); word(&r.vectors.51)
     }
 
+    private static func encode(_ r: inout UserFrame, in bytes: inout MutableSpan<UInt8>, at base: Int,
+                               maskLo: UInt64, maskHi: UInt64, onStack: Bool, clearReturn: Bool) {
+        bytes.storeWord(maskLo, at: base)
+        bytes.storeWord(maskHi, at: base + 8)
+        bytes.storeWord(onStack ? 1 : 0, at: base + 16) // mc_onstack
+        registers(&r, fp: r.fpcr != 0) { bytes.storeWord($0, at: base + $1) }
+        bytes.storeWord(0x001b_001b_0000_0003, at: base + 160) // DS, ES, HASSEGS | HASBASES
+        bytes.storeWord(r.pc, at: base + 176)
+        bytes.storeWord(0x23, at: base + 184) // user CS
+        if clearReturn {
+            bytes.storeWord(0, at: base + 40) // rdx
+            bytes.storeWord(0, at: base + 72) // rax
+        }
+        let state = r.pstate & userFlags | 2
+        bytes.storeWord(clearReturn ? state & ~1 : state, at: base + 192)
+        bytes.storeWord(r.sp, at: base + 200)
+        bytes.storeWord(0x1b, at: base + 208) // user SS
+        bytes.storeWord(800, at: base + 216)  // sizeof(mcontext_t)
+        bytes.storeWord(0x10002, at: base + 224) // _MC_FPFMT_XMM
+        bytes.storeWord(r.fpcr == 0 ? 0x20000 : 0x20002, at: base + 232)
+        bytes.storeWord(r.tls, at: base + 752) // mc_fsbase
+    }
+
+    // getcontext and swapcontext resume as successful calls. Leave uc_link
+    // and all following fields under the control of the userland caller.
+    static func capture(_ r: inout UserFrame, address: UInt64, maskLo: UInt64,
+                        maskHi: UInt64, onStack: Bool) -> Bool {
+        UserSpace.write(address, copySize) { bytes in
+            bytes.update(repeating: 0)
+            encode(&r, in: &bytes, at: 0, maskLo: maskLo, maskHi: maskHi,
+                   onStack: onStack, clearReturn: true)
+        }
+    }
+
     static func deliver(_ r: inout UserFrame, handler: UInt64, signal: UInt64,
                         maskLo: UInt64, maskHi: UInt64, trampoline: UInt64,
                         stack: (base: UInt64, size: UInt64, flags: UInt64) = (0, 0, 4),
@@ -58,7 +93,7 @@ enum SignalFrame {
         let top = alternateTop ?? r.sp
         let redZone: UInt64 = alternateTop == nil ? 128 : 0
         guard signal > 0, signal <= 128, top >= redZone + frameSize + 16,
-              UserSpace.accessible(handler, 1), UserSpace.accessible(trampoline, 1) else { return false }
+              UserSpace.executable(handler), UserSpace.executable(trampoline) else { return false }
         let frame = (top - redZone - frameSize) & ~UInt64(15)
         if (alternateTop != nil || stack.flags == 1) && frame - 8 < stack.base { return false }
         guard UserSpace.accessible(frame - 8, 8, writing: true),
@@ -66,20 +101,8 @@ enum SignalFrame {
             bytes.update(repeating: 0)
             bytes.storeWord(handler, at: 0)
             bytes.storeWord(signal, at: info) // si_signo, SI_NOINFO
-            bytes.storeWord(maskLo, at: context)
-            bytes.storeWord(maskHi, at: context + 8)
-            bytes.storeWord(stack.flags & 1, at: context + 16) // mc_onstack
-            registers(&r, fp: r.fpcr != 0) { bytes.storeWord($0, at: context + $1) }
-            bytes.storeWord(0x001b_001b_0000_0003, at: context + 160) // DS, ES, HASSEGS | HASBASES
-            bytes.storeWord(r.pc, at: context + 176)
-            bytes.storeWord(0x23, at: context + 184) // user CS
-            bytes.storeWord(r.pstate & userFlags | 2, at: context + 192)
-            bytes.storeWord(r.sp, at: context + 200)
-            bytes.storeWord(0x1b, at: context + 208) // user SS
-            bytes.storeWord(800, at: context + 216)  // sizeof(mcontext_t)
-            bytes.storeWord(0x10002, at: context + 224) // _MC_FPFMT_XMM
-            bytes.storeWord(r.fpcr == 0 ? 0x20000 : 0x20002, at: context + 232)
-            bytes.storeWord(r.tls, at: context + 752) // mc_fsbase
+            encode(&r, in: &bytes, at: context, maskLo: maskLo, maskHi: maskHi,
+                   onStack: stack.flags == 1, clearReturn: false)
             bytes.storeWord(stack.base, at: context + 824) // uc_stack
             bytes.storeWord(stack.size, at: context + 832)
             bytes.storeWord(stack.flags, at: context + 840)
@@ -95,22 +118,31 @@ enum SignalFrame {
         return true
     }
 
-    static func restore(_ r: inout UserFrame, address: UInt64) -> (UInt64, UInt64)? {
+    static func restore(_ r: inout UserFrame, address: UInt64, signal: Bool = true) -> (UInt64, UInt64)? {
         guard address & 15 == 0 else { return nil }
-        return UserSpace.read(address, UInt64(contextSize)) { bytes -> (UInt64, UInt64)? in
-            let flags = bytes.littleWord(at: 160) & 0xffff_ffff
+        return UserSpace.read(address, signal ? UInt64(contextSize) : copySize) { bytes -> (UInt64, UInt64)? in
+            let segments = bytes.littleWord(at: 160)
+            let flags = segments & 0xffff_ffff
             let pc = bytes.littleWord(at: 176)
             let state = bytes.littleWord(at: 192)
             let sp = bytes.littleWord(at: 200)
             let owned = bytes.littleWord(at: 232)
-            let tls = bytes.littleWord(at: 752)
+            let tls = flags & 2 != 0 ? bytes.littleWord(at: 752) : r.tls
+            // The switch stub installs fixed user data segments and null
+            // FS/GS selectors. Only FSBASE can vary with the calling thread.
+            if flags & 1 != 0 {
+                guard segments >> 32 == 0x001b_001b, bytes.littleWord(at: 144) >> 32 == 0
+                else { return nil }
+            }
             // Reject unsupported XSAVE state and privileged or noncanonical
             // returns before touching registers used by WRMSR and IRETQ.
             guard flags & ~3 == 0, bytes.littleWord(at: 216) == 800,
                   bytes.littleWord(at: 184) == 0x23, bytes.littleWord(at: 208) == 0x1b,
-                  state & ~userFlags == 2, UserSpace.accessible(pc, 1),
+                  state & ~userFlags == 2, UserSpace.executable(pc),
                   sp >= 8, UserSpace.accessible(sp - 8, 8, writing: true),
                   tls < UserSpace.end, bytes.littleWord(at: 760) == 0,
+                  bytes.littleWord(at: 768) == 0, bytes.littleWord(at: 776) == 0,
+                  bytes.littleWord(at: 784) == 0,
                   bytes.littleWord(at: 224) == 0x10002, (0x20000...0x20002).contains(owned)
             else { return nil }
 

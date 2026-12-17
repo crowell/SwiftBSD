@@ -16,6 +16,7 @@ extension MutableSpan where Element == UInt8 {
 
 // The first mapped page is read-only. Stack pages start filled with 0xa5.
 enum UserSpace {
+    static func executable(_ va: UInt64) -> Bool { va >= 4096 && va < 8192 }
     static let end: UInt64 = 0x1000_0000 // XFCE includes a high mmap arena
     private static let memory = Mutex([UInt8](repeating: 0xa5, count: 0x5000))
 
@@ -104,7 +105,9 @@ struct AMD64SignalFrameTests {
             (160, 4), (176, .max), (184, 8), (192, 0x3002), (192, 0x202),
             (200, 0), (200, 0x1800), (200, .max), (208, 16), (216, 0),
             (224, 1), (232, .max), (264, 0xffff_ffff_0001_0000),
-            (264, 0xffff_ffff_0000_1fc0), (752, UserSpace.end), (752, .max), (760, .max)
+            (264, 0xffff_ffff_0000_1fc0), (752, UserSpace.end), (752, .max), (760, .max),
+            (144, 1 << 32), (160, 0x0010_001b_0000_0003), (176, 0x2000),
+            (768, 1), (776, 1), (784, 1)
         ]
         r.x8 = 417
         r.x13 = 0
@@ -113,6 +116,7 @@ struct AMD64SignalFrameTests {
             let original = UserSpace.word(uc + offset)
             UserSpace.put(uc + offset, value)
             precondition(SignalFrame.restore(&r, address: uc) == nil)
+            precondition(SignalFrame.restore(&r, address: uc, signal: false) == nil)
             precondition(r.sp == frame && r.x8 == 417 && r.pc == 0x1800 && r.fpcr == 0)
             UserSpace.put(uc + offset, original)
         }
@@ -150,6 +154,28 @@ struct AMD64SignalFrameTests {
         precondition(!SignalFrame.deliver(&r, handler: 0x1400, signal: 30,
             maskLo: 0, maskHi: 0, trampoline: 0x1800, stack: (0x2800, 4096, 1)))
         precondition(r.sp == 0x2b00)
+        // Only the prefix before uc_link is required at the end of a page.
+        let address: UInt64 = 0x5000 - 816
+        r.sp = 0x3008
+        r.pc = 0x1300
+        r.pstate = 0x43
+        r.x8 = 421
+        r.x2 = 99
+        r.fpcr = 1
+        r.vectors.3 = 0xffbf_0000_1f80
+        r.vectors.51 = 1234
+        precondition(!SignalFrame.capture(&r, address: address + 16, maskLo: 0, maskHi: 0, onStack: true))
+        precondition(SignalFrame.capture(&r, address: address, maskLo: 7, maskHi: 9, onStack: true))
+        precondition(r.x8 == 421 && r.x2 == 99 && UserSpace.word(address + 16) == 1)
+        r.vectors.51 = 0
+        precondition(SignalFrame.restore(&r, address: address) == nil)
+        let resumed = SignalFrame.restore(&r, address: address, signal: false)
+        precondition(resumed?.0 == 7 && resumed?.1 == 9)
+        precondition(r.x8 == 0 && r.x2 == 0 && r.pstate == 0x42 && r.vectors.51 == 1234)
+        // A context without _MC_HASBASES must leave FSBASE unchanged.
+        UserSpace.put(address + 160, 0x001b_001b_0000_0001)
+        r.tls = 0x1234
+        precondition(SignalFrame.restore(&r, address: address, signal: false) != nil && r.tls == 0x1234)
         print("FreeBSD amd64 signal frame tests passed")
     }
 }

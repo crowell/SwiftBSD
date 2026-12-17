@@ -176,9 +176,21 @@ struct SignalState {
         return nil
     }
 
-    mutating func restore(_ r: inout UserFrame) -> ResultCode? {
-        let address = r.x0
-        guard let (lo, hi) = SignalFrame.restore(&r, address: address) else { return .error(22) }
+    // FreeBSD kern_context.c saves the outgoing context before reading the
+    // incoming one. A successful restore must not overwrite return registers.
+    mutating func context(_ r: inout UserFrame) -> ResultCode? {
+        let signal = r.x8 == 417
+        let address = r.x8 == 423 ? r.x1 : r.x0
+        guard r.x0 != 0, address != 0 else { return .error(signal ? 14 : 22) }
+        if r.x8 == 421 || r.x8 == 423 {
+            let output = r.x0
+            let onStack = alternate.snapshot(r.sp).flags == 1
+            guard SignalFrame.capture(&r, address: output, maskLo: block.lo, maskHi: block.hi, onStack: onStack)
+            else { return .error(14) }
+            if r.x8 == 421 { return .value(0) }
+        }
+        guard let (lo, hi) = SignalFrame.restore(&r, address: address, signal: signal)
+        else { return .error(UserSpace.accessible(address, SignalFrame.copySize) ? 22 : 14) }
         block = Mask(lo: lo & ~Mask.unmaskable, hi: hi)
         return nil
     }
