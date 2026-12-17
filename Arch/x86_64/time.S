@@ -136,16 +136,32 @@ clock_rtc:
 .set OLD_TPR, 4136
 .set OLD_DIVIDER, 4140
 .set OLD_COUNT, 4144
+.set CALIBRATE, 4148
 .set WAIT_FRAME, 4160
+
+// The timer probe and calibration are shared. If the kernel opts in and
+// this succeeds, permanently isolate the LAPIC timer from other interrupts
+// on this single TCG CPU. The timer stays stopped until ring 3 entry.
+.global enable_preemption
+enable_preemption:
+    mov $1, %eax
+    cmpl $0, x86_quantum_ticks(%rip)
+    jne 1f
+    mov $1, %esi
+    jmp timer_setup
+1:  ret
 
 .global clock_wait
 clock_wait:
+    xor %esi, %esi
+timer_setup:
     push %rbx
     push %r12
     push %r13
     push %r14
     push %r15
     sub $WAIT_FRAME, %rsp
+    mov %esi, CALIBRATE(%rsp)
     mov %rdi, %r12               // absolute TSC deadline
     xor %r11d, %r11d
     pushfq
@@ -202,8 +218,13 @@ check_apic:
     lapic_read 0xa0              // highest active priority must be below 15
     cmp $0xf0, %eax
     jae wait_done
-    lapic_read 0x270             // no class-15 IRQ pending
-    test $0xffff0000, %eax
+    lapic_read 0x270             // no unrelated class-15 IRQ pending
+    cmpl $0, x86_quantum_ticks(%rip)
+    je 1f
+    // A timer can expire just as SYSCALL masks IF. Its pending vector
+    // is safe to consume in the wait loop, which rechecks the deadline.
+    btr $30, %eax
+1:  test $0xffff0000, %eax
     jnz wait_done
     .irp offset,0x330,0x340,0x370
         lapic_read \offset       // thermal, performance, error LVT masked
@@ -261,9 +282,21 @@ check_apic:
     lapic_read 0x380
     mov %eax, OLD_COUNT(%rsp)
 
+    mov $500000, %r9d
+    cmpl $0, CALIBRATE(%rsp)
+    je 1f
+    call clock_frequency
+    xor %edx, %edx
+    mov $100, %ecx
+    div %rcx
+    test %rax, %rax
+    jz restore
+    mov %rax, %r12               // TSC ticks in a 10 ms quantum
+    mov $5000000, %r9d           // longer one-time sample reduces MMIO jitter
+
     // Measure timer ticks per TSC tick with delivery masked. Recheck the
     // deadline on each wake to tolerate rounding and split long periods.
-    mov $0x100fe, %eax
+1:  mov $0x100fe, %eax
     lapic_write 0x320
     mov $3, %eax                 // divide by 16
     lapic_write 0x3e0
@@ -275,7 +308,7 @@ check_apic:
 2:  pause
     call clock_ticks
     sub %r8, %rax
-    cmp $500000, %rax
+    cmp %r9, %rax
     jae 3f
     loop 2b
     jmp restore
@@ -289,6 +322,8 @@ check_apic:
     jae restore
     xor %eax, %eax
     lapic_write 0x380
+    cmpl $0, CALIBRATE(%rsp)
+    jne save_quantum
     mov $0xfe, %eax
     lapic_write 0x320
 arm_timer:
@@ -357,3 +392,47 @@ wait_done:
     pop %r12
     pop %rbx
     ret
+
+save_quantum:
+    mov %r12, %rax
+    mul %r14
+    div %r13                     // measured LAPIC ticks in 10 ms
+    cmp $1, %rax
+    jb restore
+    mov $-1, %ecx
+    cmp %rcx, %rax
+    ja restore
+    mov %r15, quantum_apic(%rip)
+    mov %eax, x86_quantum_ticks(%rip)
+    lidt OLD_IDTR(%rsp)
+    mov $1, %r11d
+    jmp wait_done
+
+// Internal switch.S helpers, called only after successful calibration with
+// IF clear and R15 saved. Clobber RAX, RCX, RDX and R15.
+.global x86_arm_quantum, x86_stop_quantum
+x86_arm_quantum:
+    mov quantum_apic(%rip), %r15
+    mov $0xfe, %eax
+    lapic_write 0x320
+    mov x86_quantum_ticks(%rip), %eax
+    lapic_write 0x380
+    ret
+x86_stop_quantum:
+    mov quantum_apic(%rip), %r15
+    mov $0x100fe, %eax
+    lapic_write 0x320
+    xor %eax, %eax
+    lapic_write 0x380
+    lapic_read 0x170
+    test $0x40000000, %eax       // EOI only the in-service timer
+    jz 1f
+    xor %eax, %eax
+    lapic_write 0xb0
+1:  ret
+
+.bss
+.balign 8
+quantum_apic: .zero 8
+.global x86_quantum_ticks
+x86_quantum_ticks: .zero 4

@@ -10,6 +10,18 @@
 .set VECTORS, 304
 .set FSBASE, 0xc0000100
 
+.macro gate ist
+    movq %rdx, %rax
+    movw %ax, (%rdi)
+    movw $8, 2(%rdi)
+    movw $(0x8e00 + \ist), 4(%rdi) // ring 0 interrupt gate
+    shrq $16, %rax
+    movw %ax, 6(%rdi)
+    shrq $16, %rax
+    movl %eax, 8(%rdi)
+    addq $16, %rdi
+.endm
+
 .text
 .global initialize_user
 initialize_user:
@@ -24,6 +36,8 @@ initialize_user:
     leaq fault_stack_top(%rip), %rax
     movq %rax, tss+4(%rip)       // RSP0
     movq %rax, tss+36(%rip)      // IST1, including faults during a transition
+    leaq timer_stack_top(%rip), %rax
+    movq %rax, tss+44(%rip)      // IST2, independent of the user stack and IST1
     movw $104, tss+102(%rip)     // no user I/O permission bitmap
     lgdt gdtr(%rip)
     movw $0x28, %ax
@@ -32,18 +46,19 @@ initialize_user:
     leaq idt(%rip), %rdi
     leaq exceptions(%rip), %rdx
     movl $32, %ecx
-1:  movq %rdx, %rax
-    movw %ax, (%rdi)
-    movw $8, 2(%rdi)
-    movw $0x8e01, 4(%rdi)       // ring 0 interrupt gate, IST1
-    shrq $16, %rax
-    movw %ax, 6(%rdi)
-    shrq $16, %rax
-    movl %eax, 8(%rdi)
+1:  gate 1
     addq $16, %rdx
-    addq $16, %rdi
     decl %ecx
     jnz 1b
+    leaq unexpected_irq(%rip), %rdx
+    movl $222, %ecx
+2:  gate 2
+    decl %ecx
+    jnz 2b
+    leaq timer_entry(%rip), %rdx
+    gate 2                       // 254, one-shot quantum
+    leaq spurious_irq(%rip), %rdx
+    gate 2                       // 255, no EOI
     lidt idtr(%rip)
 
     movl $0xc0000081, %ecx       // IA32_STAR: SYSCALL CS=8, SS=16
@@ -100,13 +115,19 @@ run_user:
     movl $FSBASE, %ecx
     wrmsr
 
-    // Always return through fixed ring 3 selectors with only arithmetic
-    // flags and DF under user control. External interrupts remain disabled.
+    // IF is under kernel control. Only the final IRETQ may enable it.
+    movl $2, %esi
+    cmpl $0, x86_quantum_ticks(%rip)
+    je 2f
+    lidt user_idtr(%rip)
+    call x86_arm_quantum
+    orl $0x200, %esi
+2:
     pushq $0x1b
     pushq SP(%rdi)
     movq FLAGS(%rdi), %rax
     andl $0x0cd5, %eax
-    orl $2, %eax
+    orl %esi, %eax
     pushq %rax
     pushq $0x23
     pushq PC(%rdi)
@@ -122,15 +143,12 @@ run_user:
     movq 80(%rdi), %r13
     movq 88(%rdi), %r14
     movq 96(%rdi), %r15
+    movq 104(%rdi), %rcx
+    movq 112(%rdi), %r11
     movq (%rdi), %rdi
-    xorl %ecx, %ecx             // SYSCALL clobbers RCX and R11
-    xorl %r11d, %r11d
     iretq
 
-syscall_entry:
-    // SYSCALL changes privilege but leaves RSP entirely user-controlled.
-    movq %rsp, user_sp(%rip)
-    movq kernel_sp(%rip), %rsp
+.macro save_general
     pushq %rax
     movq current_frame(%rip), %rax
     movq %rdi, (%rax)
@@ -146,11 +164,45 @@ syscall_entry:
     movq %r13, 80(%rax)
     movq %r14, 88(%rax)
     movq %r15, 96(%rax)
+.endm
+
+spurious_irq:
+    iretq
+unexpected_irq:
+    ud2                          // fail closed on the separate fault stack
+timer_entry:
+    cld                          // hardware already masked IF
+    cmpq $0x23, 8(%rsp)
+    jne unexpected_irq
+    cmpq $0x1b, 32(%rsp)
+    jne unexpected_irq
+    save_general
+    movq %rcx, 104(%rax)         // asynchronous trap preserves RCX and R11
+    movq %r11, 112(%rax)
+    movq (%rsp), %rcx
+    movq %rcx, PC(%rax)
+    movq 16(%rsp), %rcx
+    movq %rcx, FLAGS(%rax)
+    movq 24(%rsp), %rdx
+    movq kernel_sp(%rip), %rsp
+    movq $-1, %r8                // run_user returns UINT64_MAX on preemption
+    jmp save_context
+
+syscall_entry:
+    // SYSCALL masks IF but leaves RSP entirely user-controlled.
+    movq %rsp, user_sp(%rip)
+    movq kernel_sp(%rip), %rsp
+    save_general
+    movq $0, 104(%rax)           // SYSCALL clobbers RCX and R11
+    movq $0, 112(%rax)
     movq %rcx, PC(%rax)
     movq %r11, FLAGS(%rax)
     movq user_sp(%rip), %rdx
+    xorl %r8d, %r8d              // run_user returns 0 for a syscall
+save_context:
     movq %rdx, SP(%rax)
-    // Reject a noncanonical stack before it can fault in a ring 0 IRETQ.
+    // Reject noncanonical return addresses before they reach ring 0 IRETQ.
+    orq PC(%rax), %rdx
     shrq $47, %rdx
     jnz bad_stack
     fxsave64 user_fx(%rip)
@@ -159,11 +211,15 @@ syscall_entry:
     leaq user_fx(%rip), %rsi
     movl $64, %ecx
     rep movsq
-    xorl %r8d, %r8d             // run_user returns 0 for a syscall
     jmp resume_kernel
 bad_stack:
     movabsq $0x800000000000000c, %r8 // #SS
 resume_kernel:
+    cmpl $0, x86_quantum_ticks(%rip)
+    je 1f
+    call x86_stop_quantum
+    lidt idtr(%rip)
+1:
     fxrstor64 kernel_fx(%rip)
     movw $0x10, %ax
     movw %ax, %ds
@@ -171,6 +227,8 @@ resume_kernel:
     movl $FSBASE, %ecx
     xorl %edx, %edx
     xorl %eax, %eax
+    movw %ax, %fs
+    movw %ax, %gs
     wrmsr
     movq %r8, %rax
     popq %r15
@@ -229,6 +287,9 @@ gdtr:
 idtr:
     .word 32 * 16 - 1
     .quad idt
+user_idtr:
+    .word 256 * 16 - 1
+    .quad idt
 
 .bss
 .p2align 4
@@ -237,9 +298,11 @@ kernel_sp:     .zero 8
 user_sp:       .zero 8
 current_frame: .zero 8
 .p2align 4
-idt:           .zero 32 * 16
+idt:           .zero 256 * 16
 kernel_fx:     .zero 512
 user_fx:       .zero 512
 fault_stack:   .zero 16384
 fault_stack_top:
+timer_stack:   .zero 4096
+timer_stack_top:
 .section .note.GNU-stack,"",@progbits

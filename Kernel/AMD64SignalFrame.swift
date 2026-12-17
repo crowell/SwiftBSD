@@ -9,19 +9,21 @@ enum SignalFrame {
     private static let frameSize = UInt64(info + 80)
     private static let userFlags: UInt64 = 0x0cd5 // arithmetic flags and DF, as in switch.S
 
-    // Use the same register mapping for copyin and copyout. SYSCALL clobbers
-    // RCX and R11. FXSAVE64 bytes 416...511 are reserved or software-only.
+    // Use the same mapping for copyin and copyout. A timer can interrupt
+    // with live RCX and R11. FXSAVE64 bytes 416...511 are reserved or software-only.
     private static func registers(_ r: inout UserFrame, fp: Bool,
                                   _ visit: (inout UInt64, Int) -> Void) {
         visit(&r.x0, 24)  // rdi
         visit(&r.x1, 32)  // rsi
         visit(&r.x2, 40)  // rdx
+        visit(&r.x13, 48) // rcx
         visit(&r.x4, 56)  // r8
         visit(&r.x5, 64)  // r9
         visit(&r.x8, 72)  // rax
         visit(&r.x6, 80)  // rbx
         visit(&r.x7, 88)  // rbp
         visit(&r.x3, 96)  // r10
+        visit(&r.x14, 104) // r11
         visit(&r.x9, 112) // r12
         visit(&r.x10, 120)
         visit(&r.x11, 128)

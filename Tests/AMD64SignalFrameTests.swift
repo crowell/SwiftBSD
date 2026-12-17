@@ -68,6 +68,8 @@ struct AMD64SignalFrameTests {
         r.x3 = 20
         r.x8 = 25
         r.x12 = 29
+        r.x13 = 30 // RCX and R11 remain live across timer preemption
+        r.x14 = 31
         r.fpcr = 1
         r.vectors.0 = 0x37f
         r.vectors.3 = 0xffbf_0000_1f80
@@ -82,6 +84,7 @@ struct AMD64SignalFrameTests {
         precondition(UserSpace.word(frame) == 0x1400 && UserSpace.word(frame + 896) == 30)
         precondition(UserSpace.word(uc) == 5 && UserSpace.word(uc + 8) == 9)
         precondition(UserSpace.word(frame + 88) == 25 && UserSpace.word(frame + 112) == 20)
+        precondition(UserSpace.word(uc + 48) == 30 && UserSpace.word(uc + 104) == 31)
         precondition(UserSpace.word(frame + 192) == 0x1300 && UserSpace.word(frame + 216) == 0x41a8)
         precondition(UserSpace.word(frame + 256) == 0x37f && UserSpace.word(frame + 768) == 0x3000)
         precondition(UserSpace.word(frame + 672) == 0) // reserved FXSAVE bytes
@@ -103,6 +106,8 @@ struct AMD64SignalFrameTests {
             (264, 0xffff_ffff_0000_1fc0), (752, 0x0800_0000), (760, .max)
         ]
         r.x8 = 417
+        r.x13 = 0
+        r.x14 = 0
         for (offset, value) in invalid {
             let original = UserSpace.word(uc + offset)
             UserSpace.put(uc + offset, value)
@@ -118,6 +123,7 @@ struct AMD64SignalFrameTests {
         precondition(masks?.0 == 5 && masks?.1 == 9)
         precondition(r.pc == 0x1300 && r.sp == 0x41a8 && r.tls == 0x3000 && r.pstate == 0xcd7)
         precondition(r.x0 == 17 && r.x1 == 18 && r.x2 == 19 && r.x3 == 20 && r.x8 == 25 && r.x12 == 29)
+        precondition(r.x13 == 30 && r.x14 == 31)
         precondition(r.fpcr == 1 && r.vectors.3 == 0xffff_0000_1fc0)
         precondition(r.vectors.20 == 0x1234 && r.vectors.51 == 0x5678 && r.vectors.52 == 0)
         print("FreeBSD amd64 signal frame tests passed")
