@@ -1,7 +1,11 @@
 .section .guest,"a",@progbits
+#ifndef FULL_BASE
 .incbin ".build/x86_64/rescue"
+#endif
 .section .world,"a",@progbits
+#ifndef FULL_BASE
 .incbin ".build/x86_64/world.bin"
+#endif
 
 .text
 .global trampoline_address, trampoline_length

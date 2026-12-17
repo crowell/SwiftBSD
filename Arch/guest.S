@@ -2,10 +2,14 @@
 .balign 16
 .global guest_begin, guest_end
 guest_begin:
+#ifndef FULL_BASE
 .incbin ".build/rescue"
+#endif
 guest_end:
 .section .world,"a",@progbits
+#ifndef FULL_BASE
 .incbin ".build/world.bin"
+#endif
 
 .text
 .global trampoline_address, trampoline_length

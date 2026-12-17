@@ -86,3 +86,15 @@ smoke-init: $(OUT)/Init.img $(MACHINE)
 	python3 Tests/boot.py --init $(BOOT)
 isolation: $(OUT)/SwiftBSD.img $(MACHINE)
 	python3 Tests/isolation.py x86_64 --qemu $(QEMU_X86)
+
+.PHONY: world smoke-world
+$(OUT)/base.img: Tools/pack-base.py $(OUT)/rescue
+	python3 Tools/pack-base.py $(OUT)/base.txz $@
+$(OUT)/base-guest.o: $(ARCH)/guest.S | $(OUT)
+	$(CLANG) -target x86_64-none-none-elf -DFULL_BASE -c $< -o $@
+$(OUT)/base-kernel.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+$(OUT)/Full.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/base-kernel.o
+smoke-world: COMMAND = python3 Tests/boot.py --world
+world smoke-world: $(OUT)/Full.img $(OUT)/base.img $(MACHINE)
+	$(COMMAND) $(subst 768M,2G,$(BOOT)) -device loader,file=$(OUT)/base.img,addr=0x40000000,force-raw=on

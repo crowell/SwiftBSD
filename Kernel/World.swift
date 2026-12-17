@@ -65,6 +65,22 @@ enum World {
     }
 
     static func withFile<T>(_ path: String, _ body: (Span<UInt8>) -> T) -> T? {
-        withFile(path.utf8Span.span, body)
+        #if FULL_BASE
+        // Only kernel-owned absolute paths for init, the interpreter and
+        // /bin/sh enter here. The filesystem resolves user paths.
+        let bytes = path.utf8Span.span
+        var node = BaseImage.root
+        var start = 1
+        while start < bytes.count {
+            var end = start
+            while end < bytes.count && bytes[end] != 47 { end += 1 }
+            guard let child = BaseImage.lookup(node, bytes.extracting(start..<end)) else { return nil }
+            node = child
+            start = end + 1
+        }
+        return BaseImage.contents(node, body)
+        #else
+        return withFile(path.utf8Span.span, body)
+        #endif
     }
 }

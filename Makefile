@@ -92,7 +92,7 @@ shell-x86_64:
 smoke-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke
 
-.build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/World.swift Kernel/Pipe.swift | .build
+.build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 
 .PHONY: uefi run-uefi shell-uefi smoke-uefi
@@ -145,3 +145,35 @@ check:
 	$(MAKE) isolation-x86_64
 	$(MAKE) smoke-uefi
 	$(MAKE) smoke-init-uefi
+
+# A full release is too large for the firmware boot disks. Let the QEMU
+# loader place it in a separate region, without a second embedded userland.
+.PHONY: world world-x86_64 smoke-world smoke-world-x86_64
+.build/base.img: Tools/pack-base.py .build/rescue
+	python3 Tools/pack-base.py .build/base.txz $@
+
+.build/base-guest.o: Arch/guest.S | .build
+	$(CLANG) -target aarch64-none-none-elf -DFULL_BASE -c $< -o $@
+.build/base-kernel.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+.build/base.elf: .build/base-kernel.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+smoke-world: COMMAND = python3 Tests/boot.py --world
+world smoke-world: .build/base.elf .build/base.img $(QEMU_DEP)
+	$(COMMAND) $(QEMU) $(subst 512M,2G,$(QFLAGS)) -kernel $< \
+	    -device loader,file=.build/base.img,addr=0x80000000,force-raw=on
+world-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile world
+smoke-world-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-world
+
+.PHONY: check-world
+check-world:
+	$(MAKE) .build/base.img .build/world.bin .build/test-BaseImage .build/test-Filesystem .build/test-ELF
+	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/base.img .build/x86_64/world.bin
+	.build/test-BaseImage .build/base.img .build/x86_64/base.img
+	.build/test-ELF .build/x86_64/rescue .build/x86_64/world.bin
+	.build/test-Filesystem .build/world.bin .build/base.img
+	.build/test-Filesystem .build/x86_64/world.bin .build/x86_64/base.img
+	$(MAKE) smoke-world
+	$(MAKE) smoke-world-x86_64

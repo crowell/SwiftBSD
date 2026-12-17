@@ -137,6 +137,19 @@ struct SystemInfoTests {
             for i in name.indices { b[i] = name[i] }
         })
         precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(128) == 6 | (7 << 32))
+        // sysctl(8) requests type metadata and the printable MIB name.
+        r.x1 = 4
+        r.x4 = 0
+        UserSpace.put(8, 4 << 32)
+        UserSpace.put(16, 6 | 7 << 32)
+        UserSpace.put(64, 16)
+        UserSpace.put(128, 0)
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 6)
+        precondition(UserSpace.word(128) == 0x49_80000002)
+        UserSpace.put(8, 1 << 32)
+        UserSpace.put(64, 16)
+        precondition(SystemInfo.call(r) == .value(0))
+        precondition(UserSpace.read(128, 12) { $0.equals("hw.pagesize\0") } == true)
         r = UserFrame(x0: 32, x1: r.x5, x2: 128, x3: 64, x8: 570)
         precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 4)
         precondition(UserSpace.word(128) & 0xffff_ffff == 4096)

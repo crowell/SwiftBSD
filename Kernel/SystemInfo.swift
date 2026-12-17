@@ -136,39 +136,93 @@ struct SystemInfo {
     private enum Key: UInt64 {
         case ostype = 0x10001, release = 0x10002, version = 0x10004, hostname = 0x1000a
         case boottime = 0x10015, osreldate = 0x10018, ident = 0x10400, build = 0x10401
+        case maxProc = 0x10006, maxFiles = 0x10007, argMax = 0x10008, groups = 0x10012
+        case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
         case pidMax = 0x10402, devname = 0x10403
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
 
+        func withName<T>(_ body: (String) -> T) -> T {
+            switch self {
+            case .ostype: body("kern.ostype")
+            case .release: body("kern.osrelease")
+            case .version: body("kern.version")
+            case .hostname: body("kern.hostname")
+            case .boottime: body("kern.boottime")
+            case .osreldate: body("kern.osreldate")
+            case .ident: body("kern.ident")
+            case .build: body("kern.build_id")
+            case .devname: body("kern.devname")
+            case .pidMax: body("kern.pid_max")
+            case .machine: body("hw.machine")
+            case .ncpu: body("hw.ncpu")
+            case .pagesize: body("hw.pagesize")
+            case .arch: body("hw.machine_arch")
+            case .maxProc: body("kern.maxproc")
+            case .maxFiles: body("kern.maxfiles")
+            case .argMax: body("kern.argmax")
+            case .groups: body("kern.ngroups")
+            case .maxFD: body("kern.maxfilesperproc")
+            case .maxUserProc: body("kern.maxprocperuid")
+            case .byteOrder: body("hw.byteorder")
+            }
+        }
+
         static func named(_ name: Span<UInt8>) -> Key? {
-            if name.equals("kern.ostype") { return .ostype }
-            if name.equals("kern.osrelease") { return .release }
-            if name.equals("kern.version") { return .version }
-            if name.equals("kern.hostname") { return .hostname }
-            if name.equals("kern.boottime") { return .boottime }
-            if name.equals("kern.osreldate") { return .osreldate }
-            if name.equals("kern.ident") { return .ident }
-            if name.equals("kern.build_id") { return .build }
-            if name.equals("kern.devname") { return .devname }
-            if name.equals("kern.pid_max") { return .pidMax }
-            if name.equals("hw.machine") { return .machine }
-            if name.equals("hw.ncpu") { return .ncpu }
-            if name.equals("hw.pagesize") { return .pagesize }
-            if name.equals("hw.machine_arch") { return .arch }
+            if Key.ostype.withName({ name.equals($0) }) { return .ostype }
+            if Key.release.withName({ name.equals($0) }) { return .release }
+            if Key.version.withName({ name.equals($0) }) { return .version }
+            if Key.hostname.withName({ name.equals($0) }) { return .hostname }
+            if Key.boottime.withName({ name.equals($0) }) { return .boottime }
+            if Key.osreldate.withName({ name.equals($0) }) { return .osreldate }
+            if Key.ident.withName({ name.equals($0) }) { return .ident }
+            if Key.build.withName({ name.equals($0) }) { return .build }
+            if Key.devname.withName({ name.equals($0) }) { return .devname }
+            if Key.pidMax.withName({ name.equals($0) }) { return .pidMax }
+            if Key.machine.withName({ name.equals($0) }) { return .machine }
+            if Key.ncpu.withName({ name.equals($0) }) { return .ncpu }
+            if Key.pagesize.withName({ name.equals($0) }) { return .pagesize }
+            if Key.arch.withName({ name.equals($0) }) { return .arch }
+            if Key.maxProc.withName({ name.equals($0) }) { return .maxProc }
+            if Key.maxFiles.withName({ name.equals($0) }) { return .maxFiles }
+            if Key.argMax.withName({ name.equals($0) }) { return .argMax }
+            if Key.groups.withName({ name.equals($0) }) { return .groups }
+            if Key.maxFD.withName({ name.equals($0) }) { return .maxFD }
+            if Key.maxUserProc.withName({ name.equals($0) }) { return .maxUserProc }
+            if Key.byteOrder.withName({ name.equals($0) }) { return .byteOrder }
             return nil
+        }
+
+        func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
+            switch self {
+            case .boottime: body(5, "S,timeval")
+            case .ncpu, .pagesize, .pidMax, .osreldate, .maxProc, .maxFiles,
+                 .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
+            default: body(3, "A")
+            }
         }
     }
 
     private static func sysctl(_ r: UserFrame) -> ResultCode {
         var key: Key?
         var translate = false
+        var query: UInt64 = 0
         if r.x8 == 202 {
             let count = r.x1 & 0xffff_ffff
             guard count >= 2, count <= 24 else { return .error(22) }
             guard let mib = UserSpace.read(r.x0, count * 4, { $0.littleWord(at: 0) })
             else { return .error(14) }
-            guard count == 2, mib & 0xffff0000ffff0000 == 0 else { return .error(2) }
-            translate = mib == 3 << 32 // CTL_SYSCTL, CTL_SYSCTL_NAME2OID
-            key = Key(rawValue: (mib & 0xffff) << 16 | (mib >> 32))
+            let pair: UInt64
+            if count == 4 && (mib == 1 << 32 || mib == 4 << 32) {
+                query = mib >> 32  // CTL_SYSCTL_NAME or CTL_SYSCTL_OIDFMT
+                guard let id = UserSpace.read(r.x0, 16, { $0.littleWord(at: 8) }) else { return .error(14) }
+                pair = id
+            } else {
+                guard count == 2 else { return .error(2) }
+                translate = mib == 3 << 32 // CTL_SYSCTL_NAME2OID
+                pair = mib
+            }
+            guard pair & 0xffff0000ffff0000 == 0 else { return .error(2) }
+            key = Key(rawValue: (pair & 0xffff) << 16 | (pair >> 32))
         }
         if r.x8 == 570 || translate {
             let name = translate ? r.x4 : r.x0
@@ -185,12 +239,12 @@ struct SystemInfo {
 
         // Honor size queries and return a partial result with ENOMEM when
         // the caller's output buffer is short. No user pointers escape.
-        var space: UInt64 = 0
+        let space: UInt64
         if r.x3 != 0 {
             guard let size = UserSpace.read(r.x3, 8, { $0.littleWord(at: 0) })
             else { return .error(14) }
             space = size
-        }
+        } else { space = 0 }
         func reply(_ length: UInt64, _ fill: (inout MutableSpan<UInt8>) -> Void) -> ResultCode {
             let n = r.x2 == 0 ? length : min(length, space)
             if r.x2 != 0, n > 0, !UserSpace.write(r.x2, n, fill) { return .error(14) }
@@ -209,7 +263,25 @@ struct SystemInfo {
             }
         }
         if translate { return number((key.rawValue >> 16) | (key.rawValue & 0xffff) << 32, 8) }
+        if query == 1 { return key.withName(string) }
+        if query == 4 {
+            return key.withFormat { kind, format in
+                let name = format.utf8Span.span
+                return reply(UInt64(5 + name.count)) { bytes in
+                    bytes.update(repeating: 0)
+                    if !bytes.isEmpty { bytes[0] = kind }
+                    if bytes.count >= 4 { bytes[3] = 0x80 } // CTLFLAG_RD
+                    for i in 0..<name.count where i + 4 < bytes.count { bytes[i + 4] = name[i] }
+                }
+            }
+        }
         switch key {
+        case .maxFD: return number(19)
+        case .maxProc, .maxUserProc: return number(UserSpace.pidMax)
+        case .maxFiles: return number(128)
+        case .argMax: return number(3392)
+        case .groups: return number(1)
+        case .byteOrder: return number(1234)
         case .ostype: return string("FreeBSD")
         case .release: return string("15.2-RELEASE")
         case .version: return string("FreeBSD 15.2-RELEASE (SwiftBSD kernel)")

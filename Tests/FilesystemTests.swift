@@ -7,6 +7,8 @@ struct UserFrame {
     var x0, x1, x2, x3, x4, x5, x8: UInt64
 }
 enum Platform {
+    static var base = Data()
+    static func withBase<T>(_ body: (Span<UInt8>) -> T) -> T { body(base.span) }
     static var world: [UInt8] = []
     static var machine: UInt16 = 0
     static func withWorld<T>(_ body: (Span<UInt8>) -> T) -> T {

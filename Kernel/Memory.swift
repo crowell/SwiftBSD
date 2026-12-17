@@ -59,6 +59,24 @@ enum Platform {
 
     #endif
 
+    // Only full-base QEMU images arrange this 1 GiB, read-only region.
+    // Read a fixed-size prefix first. The image decoder validates its own
+    // magic, architecture, directory tables and each requested file range.
+    static func withBase<T>(_ body: (Span<UInt8>) -> T) -> T {
+        #if FULL_BASE
+        #if arch(x86_64)
+        let address: UInt64 = 0x4000_0000
+        #else
+        let address: UInt64 = 0x8000_0000
+        #endif
+        let size = Int(RAM.get(address + 8) & 0xffff_ffff)
+        guard size >= 24 && size <= 1 << 30 else { return body(Span()) }
+        return RAM.read(address, size, body)
+        #else
+        return body(Span())
+        #endif
+    }
+
     static func withWorld<T>(_ body: (Span<UInt8>) -> T) -> T {
         RAM.read(world_address(), Int(world_size()), body)
     }
@@ -113,6 +131,13 @@ enum UserSpace {
         RAM.set(low + 3 * 8, directory | 3)
         RAM.set(directory + ((apic / block) & 511) * 8, table | 3)
         RAM.set(table, apic | nx | 0x1b)
+        #if FULL_BASE
+        let volume = table + page
+        RAM.set(low + 8, volume | 1)
+        for i in 0..<UInt64(512) {
+            RAM.set(volume + i * 8, (0x4000_0000 + i * block) | 0x81 | nx)
+        }
+        #endif
         enable_mmu(root)
         initializeTables()
         initialize_user()
@@ -137,6 +162,9 @@ enum UserSpace {
         RAM.zero(root, scratch - root)
         RAM.set(root, low | 3)
         RAM.set(root + 8, high | 3)
+        #if FULL_BASE
+        RAM.set(root + 16, 0x8000_0000 | normal | 1 | pxn | uxn | readOnly)
+        #endif
         // Only the validated PL011 device block is visible below kernel RAM.
         RAM.set(low + 8 * (0x0800_0000 / block), 0x0800_0000 | 0x405 | pxn | uxn)
         RAM.set(low + 8 * (0x0900_0000 / block), 0x0900_0000 | 0x405 | pxn | uxn)

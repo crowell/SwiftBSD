@@ -5,7 +5,8 @@ import subprocess
 import sys
 import time
 
-single_user = sys.argv[1] == "--init"
+world = sys.argv[1] == "--world"
+single_user = world or sys.argv[1] == "--init"
 argv = sys.argv[2:] if single_user else sys.argv[1:]
 commands = (b'echo "shell=$((13*7))"\n/rescue/echo external\n/bin/ls -1 /\n'
             b'/bin/cat /etc/motd\necho status=$?\n/usr/bin/uname -sr\n')
@@ -20,6 +21,16 @@ commands += (b"trap 'echo caught-USR1' USR1; kill -USR1 $$; echo resumed=$?\n"
              b'/bin/cp /tmp/demo /tmp/copy && /bin/cat /tmp/copy\n'
              b'/bin/rm /tmp/demo /tmp/copy && echo removed=$?\n'
              b'/bin/sleep 0.01 && echo slept=$?\n')
+commands += (b'/bin/mkdir -p /tmp/a/b && cd /tmp/a/b && /bin/pwd\n'
+             b'cd / && /bin/rmdir /tmp/a/b /tmp/a && echo cleaned=$?\n')
+if world:
+    # FreeBSD ships no /etc/motd in base.txz. Keep this boot free of custom
+    # files in /etc and exercise programs absent from the compact image.
+    commands = commands.replace(b'/bin/cat /etc/motd', b'/bin/cat /etc/shells')
+    commands = commands.replace(b'/usr/bin/rot13 < /etc/motd', b'echo FreeBSD | /usr/bin/rot13')
+    commands += (b'/sbin/sysctl hw.pagesize\n/usr/bin/basename /usr/bin/full-tree\n'
+                 b'test -f /etc/rc.d/NETWORKING && test -f /usr/share/misc/termcap && '
+                 b'test -L /etc/termcap && echo base-ok\n')
 if single_user:
     commands = b'\necho "pid=$$ parent=$PPID"\n' + commands + b'/usr/bin/id\n/bin/ps -axo pid,ppid,comm\n/sbin/reboot -pq\n'
 else:
@@ -67,10 +78,15 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         if lines.count(b"exit=0x0") != 3:
             sys.exit("Unexpected user exit status")
         required = [b"hello SwiftBSD", b"FreeBSD shell", b"42", b"/"]
-    required += [b"shell=91", b"external", b"etc", b"rescue", b"Welcome to SwiftBSD.",
+    if world:
+        required += [b"FreeBSD base mounted read-only", b"hw.pagesize: 4096", b"full-tree",
+                     b"base-ok", b"SerrOFQ"]
+    else:
+        required += [b"Welcome to SwiftBSD.", b"Jrypbzr gb FjvsgOFQ."]
+    required += [b"shell=91", b"external", b"etc", b"rescue", b"/tmp/a/b", b"cleaned=0",
                  b"status=0", b"FreeBSD 15.2-RELEASE", b"PIPED", b"first", b"second",
                  b"removed=0", b"slept=0", b"caught-USR1", b"resumed=0", b"waited=0", b"killed=137",
-                 b"15.2-RELEASE", b"Jrypbzr gb FjvsgOFQ.", b"NESTED"]
+                 b"15.2-RELEASE", b"NESTED"]
     if b"40960" not in [line.strip() for line in lines]:
         sys.exit("Pipeline lost data crossing the 16 KiB pipe capacity")
     for expected in required:

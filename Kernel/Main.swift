@@ -26,11 +26,16 @@ func kernelMain() {
     Console.write("FDT RAM="); Console.hex(hardware.ramSize)
     Console.write(" PL011="); Console.hex(hardware.uartBase); Console.write("\n")
     #endif
-    UserSpace.initialize()
-    SystemInfo.start()
-    #if arch(arm64)
-    if enable_preemption() != 0 { Console.write("Timer preemption online\n") }
+    #if FULL_BASE && arch(arm64)
+    guard hardware.ramSize >= 2 << 30 else { Console.failure("full base needs 2 GiB") }
     #endif
+    UserSpace.initialize()
+    #if FULL_BASE
+    guard BaseImage.active else { Console.failure("missing or invalid base image") }
+    Console.write("FreeBSD base mounted read-only\n")
+    #endif
+    SystemInfo.start()
+    if enable_preemption() != 0 { Console.write("Timer preemption online\n") }
     Console.write("MMU online\n")
     #if SINGLE_USER
     guard World.withFile("/sbin/init", { bytes in
