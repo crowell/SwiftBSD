@@ -25,6 +25,13 @@ _start:
     b power_off
 
 .text
+.global kernel_image_size
+kernel_image_size:
+    ldr x0, =stack_top
+    ldr x1, =_start
+    sub x0, x0, x1
+    ret
+
 .global guest_address, guest_size, writable_start
 guest_address:
     ldr x0, =guest_begin

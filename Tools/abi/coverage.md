@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 339 | 1 | 74 |
-| native | arm64 | 414 | 335 | 1 | 78 |
+| native | amd64 | 414 | 347 | 1 | 66 |
+| native | arm64 | 414 | 343 | 1 | 70 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -177,16 +177,16 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 289 | `preadv` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 290 | `pwritev` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 298 | `fhopen` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 300 | `modnext` | absent | absent | — |
-| 301 | `modstat` | absent | absent | — |
-| 302 | `modfnext` | absent | absent | — |
-| 303 | `modfind` | absent | absent | — |
+| 300 | `modnext` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 301 | `modstat` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 302 | `modfnext` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 303 | `modfind` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 304 | `kldload` | absent | absent | — |
 | 305 | `kldunload` | absent | absent | — |
-| 306 | `kldfind` | absent | absent | — |
-| 307 | `kldnext` | absent | absent | — |
-| 308 | `kldstat` | absent | absent | — |
-| 309 | `kldfirstmod` | absent | absent | — |
+| 306 | `kldfind` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 307 | `kldnext` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 308 | `kldstat` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 309 | `kldfirstmod` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 310 | `getsid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 311 | `setresuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 312 | `setresgid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |

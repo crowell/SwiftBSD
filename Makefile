@@ -60,6 +60,7 @@ clean:
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
 .build/test-Filesystem .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/TimerFD.swift Kernel/SysVSemaphores.swift Kernel/PosixMQ.swift Kernel/PosixSHM.swift Kernel/ProcessSlots.swift Kernel/AccessControl.swift
 .build/test-UserMutex: Kernel/SystemInfo.swift Kernel/FrameAllocator.swift
+test: .build/test-KernelModules
 .build/test-ProcessInfo .build/test-ProcessResources .build/test-FrameAllocator .build/test-SystemInfo .build/test-UserMutex: Kernel/ProcessSlots.swift
 .build/test-InitialStack: Kernel/ELF.swift
 .build/test-SystemInfo: SAFE += -DNETWORK
@@ -86,6 +87,7 @@ test: .build/test-KernelEnvironment .build/test-IOWait .build/test-Credentials .
 	.build/test-ELF .build/rescue .build/world.bin
 	.build/test-InitialStack
 	.build/test-KernelEnvironment
+	.build/test-KernelModules
 	.build/test-DeviceTree
 	.build/test-Filesystem .build/world.bin
 

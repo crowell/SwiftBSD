@@ -97,6 +97,12 @@ sync_code:
     pop %rbx
     ret
 
+.global kernel_image_size
+kernel_image_size:
+    mov $stack_top, %eax
+    sub $_start, %eax
+    ret
+
 .global guest_address, guest_size, writable_start
 guest_address:
     mov $guest_begin, %eax

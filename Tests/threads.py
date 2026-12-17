@@ -87,6 +87,9 @@ def run(argv, probes=THREADS):
     # Exercise real PT_INTERP placement for the six largest release ELF
     # layouts. Trace library resolution without starting any RPC services.
     if probes is ABI:
+        commands.extend(["/sbin/kldstat -v", "echo kldstat-status=$?",
+                         "/sbin/kldstat -m swiftbsd/pty", "echo modstat-status=$?"])
+        expected.extend([b"kldstat-status=0", b"modstat-status=0"])
         for path in LINK_TARGETS:
             commands.extend([f"LD_TRACE_LOADED_OBJECTS=1 {path} -?", f"echo linked-{path}=$?"])
             expected.append(f"linked-{path}=0".encode())
@@ -127,6 +130,12 @@ def run(argv, probes=THREADS):
     lines = output.splitlines()
     missing = [marker.decode() for marker in expected if marker not in lines]
     if probes is ABI:
+        listing = output.replace(b"\r", b"").partition(b"/sbin/kldstat -v\n")[2]
+        verbose, _, rest = listing.partition(b"\nkldstat-status=0\n")
+        module = rest.partition(b"/sbin/kldstat -m swiftbsd/pty\n")[2].partition(b"\nmodstat-status=0\n")[0]
+        if (b"Contains modules:" not in verbose or b"swiftbsd/pty" not in verbose or
+                not any(line.split() == [b"1", b"1", b"swiftbsd/pty"] for line in module.splitlines())):
+            raise SystemExit("Missing kernel or built-in driver in kldstat output")
         verify_links(output)
     if code or not sent or missing:
         raise SystemExit(f"Guest checks failed (QEMU status {code}, missing {missing})")
