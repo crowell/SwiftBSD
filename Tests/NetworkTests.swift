@@ -65,6 +65,7 @@ struct NetworkTests {
         datagrams()
         tcp()
         timeout()
+        loopback()
         #if INTERFACES
         InterfacesTests.run()
         #endif
@@ -244,6 +245,102 @@ struct NetworkTests {
         net.release(0)
         _ = net.service(now: 500_000_007)
         precondition(net.driver.output.last?.bytes[47] == 0x11)
+    }
+
+    static func loopback() {
+        var net = NetworkStack()
+        precondition(net.driver.start())
+        func socket() -> Int {
+            guard case .value(let i) = net.open(type: 1, protocolNumber: 0, uid: 100) else {
+                fatalError("No stream slot")
+            }
+            return Int(i)
+        }
+        func call(_ index: Int, _ frame: UserFrame) -> ResultCode {
+            net.call(frame, index: index, nonblocking: true)
+        }
+        let listener = socket()
+        let first = socket()
+        let second = socket()
+        let bind = UserFrame(x1: 16, x2: 16, x8: 104)
+        let listen = UserFrame(x1: 1, x8: 106)
+        let connect = UserFrame(x1: 16, x2: 16, x8: 98)
+        let accept = UserFrame(x8: 30)
+        let write = UserFrame(x1: 1024, x2: 2048, x8: 4)
+        let read = UserFrame(x1: 2048, x2: 2048, x8: 3)
+
+        let external = socket()
+        UserSpace.put(16, 0x0f02_000a_394a_0210) // 10.0.2.15:19001
+        precondition(call(external, bind) == .value(0))
+        precondition(call(external, listen) == .error(49))
+        precondition(call(first, connect) == .error(61))
+        net.release(external)
+
+        UserSpace.put(16, 0x0100_007f_394a_0210) // 127.0.0.1:19001
+        precondition(call(listener, bind) == .value(0))
+        precondition(call(listener, accept) == .error(22))
+        precondition(call(listener, listen) == .value(0))
+        precondition(call(listener, accept) == .error(35))
+        precondition(call(first, connect) == .value(0))
+        precondition(call(second, connect) == .error(61)) // backlog is full
+        precondition(net.sockets[listener].poll(5) == 1)
+        precondition(call(listener, UserFrame(x3: 1, x8: 541)) == .error(22))
+        precondition(call(listener, UserFrame(x1: 64, x2: .max, x8: 30)) == .error(14))
+
+        // A short sockaddr receives the actual peer length. An EFAULT
+        // above never consumed the child or installed a descriptor.
+        UserSpace.put(32, 4)
+        UserSpace.put(64, .max)
+        let accept4 = UserFrame(x1: 64, x2: 32, x3: 0x3000_0000, x8: 541)
+        guard case .value(let accepted) = call(listener, accept4) else { fatalError("accept4") }
+        let child = Int(accepted)
+        precondition(UserSpace.get(32, 4) == 16 && UserSpace.get(64, 2) == 0x0210)
+        precondition(UserSpace.get(66, 2) == UInt16(net.sockets[first].local.port).byteSwapped)
+        precondition(UserSpace.get(68, 4) == 0xffff_ffff && net.sockets[listener].poll(5) == 0)
+        precondition(call(second, connect) == .value(0))
+        net.release(listener)
+        precondition(call(second, read) == .error(54)) // unaccepted child reset
+        net.release(second)
+
+        // Closing the listener leaves the accepted stream alive.
+        UserSpace.put(100, 512)
+        UserSpace.put(108, 8)
+        UserSpace.put(116, .max)
+        UserSpace.put(124, 8)
+        precondition(call(first, UserFrame(x1: 100, x2: 2, x8: 121)) == .error(14))
+        precondition(call(child, read) == .error(35))
+        for _ in 0..<8 { precondition(call(first, write) == .value(2048)) }
+        precondition(net.sockets[first].poll(4) == 0 && call(first, write) == .error(35))
+        precondition(call(child, read) == .value(2048) && net.sockets[first].poll(4) == 4)
+        precondition(call(first, write) == .value(2048)) // wrap into freed space
+        precondition(call(first, UserFrame(x1: 1, x8: 134)) == .value(0))
+        precondition(call(first, write) == .error(32))
+        for _ in 0..<8 { precondition(call(child, read) == .value(2048)) }
+        precondition(call(child, read) == .value(0))
+        precondition(call(child, write) == .value(2048))
+        net.release(child)
+        precondition(call(first, read) == .value(2048) && call(first, read) == .value(0))
+        net.release(first)
+
+        // Client close before accept must not expose its replacement slot.
+        let server = socket()
+        let old = socket()
+        precondition(call(server, bind) == .value(0) && call(server, listen) == .value(0))
+        precondition(call(old, connect) == .value(0) && call(old, write) == .value(2048))
+        net.release(old)
+        let replacement = socket()
+        precondition(replacement == old)
+        guard case .value(let pending) = call(server, accept) else { fatalError("accept") }
+        precondition(call(Int(pending), read) == .value(2048))
+        precondition(call(Int(pending), read) == .value(0))
+        precondition(call(Int(pending), write) == .error(32))
+        net.release(Int(pending))
+        precondition(net.sockets[replacement].tcp == .idle && net.sockets[replacement].used == 0)
+        net.release(replacement)
+        net.release(server)
+        for i in 0..<net.sockets.count { precondition(net.sockets[i].proto == 0) }
+        _ = net.service(now: 1)
+        precondition(net.driver.output.isEmpty)
     }
 
     static func timeout() {

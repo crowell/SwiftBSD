@@ -1,7 +1,7 @@
 #if NETWORK
 struct NetworkSocket {
     // A slot outlives its last descriptor only while draining queued output.
-    enum TCP: Equatable { case idle, connecting, connected, failed(UInt64) }
+    enum TCP: Equatable { case idle, listening, loopback, connecting, connected, failed(UInt64) }
     struct Datagram {
         var source = NetworkAddress()
         var size = 0
@@ -31,6 +31,10 @@ struct NetworkSocket {
     var attempts = 0
 
     var tcp = TCP.idle
+    var loopPeer: Int?
+    var pending = InlineArray<4, Int>(repeating: 0)
+    var pendingCount = 0
+    var backlog = 0
     var connectingCall = false
     var sendNext: UInt32 = 0
     var receiveNext: UInt32 = 0
@@ -43,12 +47,14 @@ struct NetworkSocket {
     var available: Int { proto == 6 ? used : queued == 0 ? 0 : messages[first].size }
     var readable: Bool { proto == 6 ? used != 0 : queued != 0 }
     var writable: Bool {
-        !writeClosed && outgoing.count == 0 && (proto != 6 || (tcp == .connected && window > 0))
+        !writeClosed && outgoing.count == 0 && (proto != 6 || (stream && window > 0))
     }
+    var stream: Bool { tcp == .connected || tcp == .loopback }
     var eof: Bool { readClosed || finReceived }
     var sourceIP: UInt64 { local.ip == 0 ? NetworkAddress.guest : local.ip }
 
     func poll(_ events: UInt16) -> UInt16 {
+        if tcp == .listening { return pendingCount > 0 ? events & 0x41 : 0 }
         var ready: UInt16 = error == 0 ? 0 : 8
         if eof || readable || error != 0 { ready |= events & 0x41 }
         if eof { ready |= events & 0x4000 }
@@ -77,7 +83,7 @@ struct NetworkSocket {
         if proto != 6 {
             first = (first + 1) % messages.count
             queued -= 1
-        } else if n > 0 {
+        } else if n > 0 && tcp == .connected {
             ackNeeded = true // advertise newly available receive space
         }
     }

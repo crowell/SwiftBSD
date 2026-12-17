@@ -77,6 +77,10 @@ struct NetworkStack {
     }
 
     mutating func release(_ index: Int) {
+        if sockets[index].tcp == .listening || sockets[index].tcp == .loopback {
+            closeLocal(index)
+            return
+        }
         if sockets[index].tcp == .connecting { sockets[index].proto = 0; return }
         sockets[index].detached = true
         sockets[index].finishWrite()
@@ -186,6 +190,7 @@ struct NetworkStack {
             changed = true
         }
         for i in 0..<sockets.count where sockets[i].proto != 0 {
+            if sockets[i].tcp == .listening || sockets[i].tcp == .loopback { continue }
             if sockets[i].writeClosed { sockets[i].finishWrite() }
             if sockets[i].ackNeeded, let mac = resolve(sockets[i].peer.hop, now: now) {
                 sockets[i].segment(&packet, flags: 0x10)

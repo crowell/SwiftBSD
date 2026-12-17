@@ -28,14 +28,15 @@ extension NetworkAddress {
         return nil
     }
 
-    func store(_ address: UInt64, length: UInt64) -> Bool {
+    func store(_ address: UInt64, length: UInt64, fullLength: Bool = false) -> Bool {
         guard let size = UserSpace.read(length, 4, { $0.field(0) }) else { return false }
         let n = min(16, size)
-        return UserSpace.write(address, n) { bytes in
+        let copied = n == 0 || UserSpace.write(address, n) { bytes in
             let bits = UInt64(0x0210) | (UInt64(UInt16(port).byteSwapped) << 16)
                 | (UInt64(UInt32(ip).byteSwapped) << 32)
             bytes.field(0, bits, bytes.count)
-        } && UserSpace.write(length, 4) { $0.field(0, n) }
+        }
+        return copied && UserSpace.write(length, 4) { $0.field(0, fullLength ? 16 : n) }
     }
 }
 
@@ -160,7 +161,7 @@ extension NetworkSocket {
             case (0, 4):
                 guard value > 0 && value <= 255 else { return .error(22) }
                 ttl = UInt8(value)
-            case (0xffff, 0x200) where proto == 17: reusePort = value != 0
+            case (0xffff, 0x200) where proto != 1: reusePort = value != 0
             case (0xffff, 0x400) where proto != 6: timestamp = value != 0
             case (0xffff, 0x1017) where proto != 6:
                 guard value == 3 || value == 0 else { return .error(22) }
@@ -172,8 +173,13 @@ extension NetworkSocket {
         let value: UInt64
         switch (level, name) {
         case (0, 4): value = UInt64(ttl)
-        case (0xffff, 0x200) where proto == 17: value = reusePort ? 1 : 0
+        case (0xffff, 0x200) where proto != 1: value = reusePort ? 1 : 0
+        case (0xffff, 2): value = tcp == .listening ? 1 : 0 // SO_ACCEPTCONN
+        case (0xffff, 0x1011) where tcp == .listening: value = UInt64(backlog)
+        case (0xffff, 0x1012) where tcp == .listening: value = UInt64(pendingCount)
+        case (0xffff, 0x1013) where tcp == .listening: value = 0
         case (0xffff, 0x400): value = timestamp ? 1 : 0
+        case (0xffff, 0x1001) where tcp == .loopback: value = UInt64(bytes.count)
         case (0xffff, 0x1001): value = proto == 6 ? 1460 : proto == 17 ? 1472 : 1480
         case (0xffff, 0x1002): value = UInt64(bytes.count)
         case (0xffff, 0x1007): value = error

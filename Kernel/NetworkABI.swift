@@ -7,7 +7,7 @@ extension NetworkStack {
         return false
     }
 
-    private mutating func bind(_ index: Int, _ local: NetworkAddress) -> UInt64? {
+    mutating func bind(_ index: Int, _ local: NetworkAddress) -> UInt64? {
         let proto = sockets[index].proto
         guard sockets[index].local == NetworkAddress() else { return 22 }
         guard local.ip == 0 || local.local else { return 49 }
@@ -39,6 +39,8 @@ extension NetworkStack {
         let proto = sockets[index].proto
         if r.x8 == 98 && proto == 6 {
             switch sockets[index].tcp {
+            case .listening: return .error(22)
+            case .loopback: return .error(56)
             case .connecting: return .error(nonblocking ? 37 : 35)
             case .connected:
                 guard sockets[index].connectingCall else { return .error(56) }
@@ -55,12 +57,12 @@ extension NetworkStack {
             return .value(0)
         }
         guard address.unicast, proto == 1 || address.port != 0 else { return .error(49) }
-        if proto == 6 && address.local { return .error(61) } // no listening sockets
         if sockets[index].local == NetworkAddress(), let error = bind(index, NetworkAddress()) {
             return .error(error)
         }
         let source = address.ip == NetworkAddress.loopback ? NetworkAddress.loopback : NetworkAddress.guest
         guard sockets[index].local.ip == 0 || sockets[index].local.ip == source else { return .error(49) }
+        if proto == 6 && address.local { return connectLocal(index, to: address) }
         let random = proto == 6 ? cpu_random() : 1
         guard random != 0 else { return .error(5) }
         sockets[index].local.ip = source
@@ -80,11 +82,26 @@ extension NetworkStack {
         guard driver.online else { return .error(50) }
         switch r.x8 {
         case 3, 27, 29:
-            return sockets[index].receive(r)
+            let result = sockets[index].receive(r)
+            updateLocalWindow(index)
+            return result
         case 4, 28, 121, 133:
             if sockets[index].proto == 17 && sockets[index].local.port == 0,
                let error = bind(index, NetworkAddress()) { return .error(error) }
-            return sockets[index].send(r)
+            var io = NetworkIO()
+            if let reason = io.load(r, receiving: false) { return .error(reason) }
+            if io.flags & ~0x20080 != 0 { return .error(45) } // NOSIGNAL, DONTWAIT
+            if sockets[index].error != 0 {
+                defer { sockets[index].error = 0 }
+                return .error(sockets[index].error)
+            }
+            guard !sockets[index].writeClosed else { return .error(32) }
+            if sockets[index].tcp == .loopback { return writeLocal(index, io: io) }
+            return sockets[index].send(io)
+        case 30, 541:
+            return accept(r, index: index)
+        case 106:
+            return listen(index, backlog: Int32(truncatingIfNeeded: r.x1))
         case 31, 32:
             let address = r.x8 == 31 ? sockets[index].peer : sockets[index].local
             if r.x8 == 31 && address.ip == 0 { return .error(57) }
@@ -101,8 +118,15 @@ extension NetworkStack {
                 sockets[index].readClosed = true
                 sockets[index].used = 0
                 sockets[index].queued = 0
+                updateLocalWindow(index)
             }
-            if how != 0 { sockets[index].finishWrite() }
+            if how != 0 {
+                sockets[index].finishWrite()
+                if let peer = sockets[index].loopPeer {
+                    sockets[index].finSent = true
+                    sockets[peer].finReceived = true
+                }
+            }
             return .value(0)
         default: return .error(45)
         }
@@ -110,13 +134,8 @@ extension NetworkStack {
 }
 
 private extension NetworkSocket {
-    mutating func send(_ r: UserFrame) -> ResultCode {
-        var io = NetworkIO()
-        if let reason = io.load(r, receiving: false) { return .error(reason) }
-        guard io.flags & ~0x20080 == 0 else { return .error(45) } // NOSIGNAL, DONTWAIT
-        if error != 0 { defer { error = 0 }; return .error(error) }
-        guard !writeClosed else { return .error(32) }
-        if proto == 6 && tcp != .connected { return .error(57) }
+    mutating func send(_ io: NetworkIO) -> ResultCode {
+        if proto == 6 && !stream { return .error(57) }
         var target = peer
         if io.name != 0 {
             guard peer.ip == 0 else { return .error(56) }
@@ -160,7 +179,7 @@ private extension NetworkSocket {
         if !readable {
             if error != 0 { defer { error = 0 }; return .error(error) }
             if eof { return .value(0) }
-            if proto == 6 && tcp != .connected { return .error(57) }
+            if proto == 6 && !stream { return .error(57) }
             return .error(35)
         }
         let n = min(available, Int(io.size))
