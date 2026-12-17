@@ -368,7 +368,10 @@ struct Scheduler {
             }
             // The UART is polled. Bound input latency while a timer is pending.
             if let deadline = earliest {
-                let until = pendingIO ? min(deadline, now &+ SystemInfo.frequency / 100) : deadline
+                // Also bound each cooperative TSC wait on machines without
+                // a usable APIC. Recheck the original deadline on every wake.
+                let slice = SystemInfo.frequency / (pendingIO ? 100 : 2)
+                let until = now + min(deadline - now, slice)
                 if clock_wait(until) == 0 {
                     for i in 0..<slots.count {
                         if case .timer = slots[i]?.state {

@@ -28,8 +28,7 @@ clock_frequency:
     mov %ebx, %eax
     mulq %rcx
     divq %rsi
-    pop %rbx
-    ret
+    jmp save_frequency
 pit:
     inb $0x61, %al
     mov %al, %bl
@@ -65,6 +64,8 @@ pit:
 3:  mov %bl, %al
     outb %al, $0x61
     mov %r8, %rax
+save_frequency:
+    mov %rax, tsc_hz(%rip)
     pop %rbx
     ret
 
@@ -167,24 +168,13 @@ timer_setup:
     pushfq
     pop %rax
     test $0x200, %eax            // only enter with IF clear
-    jnz wait_done
+    jnz wait_return
     sidt OLD_IDTR(%rsp)
     cmpw $511, OLD_IDTR(%rsp)        // initialized 32-vector exception table
     jne wait_done
-    mov $1, %eax
-    cpuid
-    test $0x80000000, %ecx
-    jz wait_done
-    and $0x10200, %edx           // APIC and PAT
-    cmp $0x10200, %edx
-    jne wait_done
-    mov $0x40000000, %eax
-    cpuid
-    cmp $0x54474354, %ebx        // "TCGTCGTCGTCG" only
-    jne wait_done
-    cmp $0x43544743, %ecx
-    jne wait_done
-    cmp $0x47435447, %edx
+    call x86_tcg_features
+    and $0x10200, %eax           // APIC and PAT
+    cmp $0x10200, %eax
     jne wait_done
     mov $0x1b, %ecx
     rdmsr
@@ -384,6 +374,38 @@ restore:
     outb %al, $0x21
     lidt OLD_IDTR(%rsp)
 wait_done:
+    // A cooperative CPU may have no usable LAPIC. With IF still clear
+    // and all hardware state restored, poll only a short real deadline.
+    // Never substitute this for successful timer preemption setup.
+    test %r11d, %r11d
+    jnz wait_return
+    cmpl $0, CALIBRATE(%rsp)
+    jne wait_return
+    call clock_ticks
+    mov %r12, %rcx
+    sub %rax, %rcx
+    jbe poll_elapsed
+    cmp tsc_hz(%rip), %rcx       // at most one calibrated second
+    ja wait_return
+    mov $100000000, %ecx         // independent bound for a slow counter
+1:  mov $256, %r9d               // emulators can repeat a sample
+    mov %rax, %r8
+2:  dec %ecx
+    jz wait_return
+    pause
+    call clock_ticks
+    cmp %r8, %rax
+    jb wait_return               // regressing TSC
+    ja 3f
+    dec %r9d
+    jnz 2b
+    jmp wait_return              // stalled TSC
+3:
+    cmp %r12, %rax
+    jb 1b
+poll_elapsed:
+    mov $1, %r11d
+wait_return:
     mov %r11d, %eax
     add $WAIT_FRAME, %rsp
     pop %r15
@@ -433,6 +455,7 @@ x86_stop_quantum:
 
 .bss
 .balign 8
+tsc_hz: .zero 8
 quantum_apic: .zero 8
 .global x86_quantum_ticks
 x86_quantum_ticks: .zero 4
