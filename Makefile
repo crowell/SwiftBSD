@@ -58,7 +58,7 @@ clean:
 
 .build/test-%: Tests/%Tests.swift Kernel/%.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
-.build/test-Filesystem .build/test-PackageDisk .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/TimerFD.swift Kernel/SysVSemaphores.swift Kernel/PosixMQ.swift Kernel/PosixSHM.swift Kernel/ProcessSlots.swift Kernel/AccessControl.swift Kernel/Capsicum.swift
+.build/test-Filesystem .build/test-PackageDisk .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/TimerFD.swift Kernel/SysVSemaphores.swift Kernel/PosixMQ.swift Kernel/PosixSHM.swift Kernel/ProcessSlots.swift Kernel/AccessControl.swift Kernel/Capsicum.swift Kernel/MountRequest.swift
 .build/test-Credentials .build/test-Filesystem .build/test-PackageDisk .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/MACLabel.swift
 .build/test-Network .build/test-LocalStreams .build/test-LocalStreams-XFCE .build/test-KernelModules .build/test-SystemInfo .build/test-UserMutex: Kernel/MACInterface.swift
 .build/test-UserMutex: Kernel/SystemInfo.swift Kernel/FrameAllocator.swift

@@ -251,6 +251,11 @@ struct TemporaryFile {
     }
 
     var parent = -1
+    var device: UInt64 = 3
+    var mountedRoot = false
+    var descriptorRoot = false
+    var baseRoot = false
+    var readOnly = false
     // A secondary directory entry pins the original slot, even after
     // its initial name is removed. Link chains are never created.
     var linked: Int?
@@ -372,7 +377,7 @@ struct Filesystem {
                 if let index = BaseImage.lookup(BaseImage.root, "var".utf8Span.span) {
                     .base(index)
                 } else { .root }
-            case .scratch(let i): .temporary(Table.withVolume { $0[i].parent })
+            case .scratch(let i): Table.withVolume { $0[i].baseRoot ? .root : .temporary($0[i].parent) }
             case .base(let index):
                 if let ancestor = BaseImage.stat(index)?.parent, ancestor != BaseImage.root {
                     .base(ancestor)
@@ -391,7 +396,7 @@ struct Filesystem {
                 return Table.withVolume { volume in
                     var n: UInt64 = 2
                     for i in 0..<volume.count where volume[i].parent == parent &&
-                          volume[i].isDirectory && volume[i].name.count > 0 { n += 1 }
+                          volume[i].isDirectory && !volume[i].mountedRoot && volume[i].name.count > 0 { n += 1 }
                     return n
                 }
             default: return 2
@@ -579,7 +584,8 @@ struct Filesystem {
                     // End the borrow before calling the visitor. For
                     // getdirentries it may query a child's permissions.
                     let item = Table.withVolume { volume -> (TemporaryFile.Name, Node)? in
-                        guard volume[i].name.count > 0, volume[i].parent == parentIndex else { return nil }
+                        guard volume[i].name.count > 0, !volume[i].mountedRoot,
+                              volume[i].parent == parentIndex else { return nil }
                         let node: Node = volume[i].isDirectory ? .dir(.scratch(i)) : .temporary(i)
                         return (volume[i].name, node)
                     }
@@ -725,6 +731,11 @@ struct Filesystem {
             }
         }
 
+        var mountReadOnly: Bool {
+            guard let i = temporaryIndex else { return false }
+            return Table.withVolume { $0[i].readOnly }
+        }
+
         var mount: UInt64 {
             switch self {
             #if GRAPHICS && FRAMEBUFFER
@@ -735,7 +746,7 @@ struct Filesystem {
             #if PACKAGES && XFCE
             case .dir(.base(let index)): Filesystem.dataMounted && DataVolume.localParent(index) != nil ? 4 : 1
             #endif
-            case .dir(.scratch(let i)), .temporary(let i): Table.onDisk(i) ? 4 : 3
+            case .dir(.scratch(let i)), .temporary(let i): Table.onDisk(i) ? 4 : Table.withVolume { $0[i].device }
             case .dir(.tmp), .dir(.run), .dir(.log), .dir(.msgs), .dir(.varTmp): 3
             #if NETWORK
             case .inet: 5
@@ -847,6 +858,7 @@ struct Filesystem {
         }
 
         func access(_ requested: UInt64, uid: UInt64, groups: borrowing GroupSet) -> UInt64? {
+            if requested & 2 != 0 && mountReadOnly { return 30 }
             #if STORAGE
             if requested & 2 != 0 && mount == 4 && Filesystem.dataFailed { return 30 }
             #endif
@@ -1225,6 +1237,10 @@ struct Filesystem {
     }
 
     private struct Table {
+        var mounts = InlineArray<8, Mounted?>(repeating: nil)
+        var live: UInt64 = 0
+        var nextMount: UInt64 = 6
+
         #if XFCE
         static let volatileCapacity = 131072
         #else
@@ -2061,6 +2077,7 @@ struct Filesystem {
     private func resolve(_ source: Span<UInt8>, at fd: Int = -100, allowEmpty: Bool = false,
                          uid: UInt64, mkdir: Bool = false, changingName: Bool = false,
                          follow: Bool = true, beneath: Bool = false,
+                         alias: (Int) -> Bool = { _ in false },
                          leaf: (Directory, Span<UInt8>) -> Void = { _, _ in }) -> Lookup {
         guard source.count < 1024 else { return .error(63) }
         if source.isEmpty && !allowEmpty { return .error(2) }
@@ -2113,12 +2130,27 @@ struct Filesystem {
                     if name.equals("..") { return .error(22) }
                 }
                 let boundary = name.equals("..") && (dir == root || dir == firstRoot)
-                guard let child = boundary ? current : dir.child(name) else {
+                if case .scratch(let index) = dir, Table.withVolume({ $0[index].descriptorRoot }),
+                   !name.equals("."), !name.equals("..") {
+                    guard !beneath && root == .root && firstRoot == nil else { return .error(93) }
+                    guard !changingName, !mkdir, i == path.count else { return .error(45) }
+                    var number = 0
+                    for j in 0..<name.count {
+                        guard (48...57).contains(name[j]) else { return .error(2) }
+                        number = number * 10 + Int(name[j] - 48)
+                        if number >= descriptors.count { return .error(9) }
+                    }
+                    guard let target = node(number) else { return .error(9) }
+                    guard alias(number) else { return .error(45) }
+                    return .found(target)
+                }
+                guard let raw = boundary ? current : dir.child(name) else {
                     if i == path.count || (mkdir && next == path.count) {
                         return .missing(dir, TemporaryFile.Name(name))
                     }
                     return .error(2)
                 }
+                let child = Self.mounted(raw)
                 if !changingName || i < path.count, case .temporary(let slot) = child,
                    let inode = Table.withVolume({ $0[slot].linked }) {
                     match = .temporary(inode)
@@ -2524,10 +2556,10 @@ struct Filesystem {
         var parent = Directory.root
         var name = TemporaryFile.Name()
         let resolved = UserSpace.string(r.x1, limit: 1024, tooLong: Lookup.error(63)) { path in
-            resolve(path, at: fd, uid: uid) { dir, component in
+            resolve(path, at: fd, uid: uid, leaf: { dir, component in
                 parent = dir
                 name = TemporaryFile.Name(component)
-            }
+            })
         }
         // Release the input borrow before writing to a possibly aliased buffer.
         switch resolved ?? .error(14) {
@@ -2597,6 +2629,10 @@ struct Filesystem {
                 if !disk { table.attributes.clear(i) }
                 table.volume[i].name = name
                 table.volume[i].parent = parent
+                if !disk && parent >= 0 {
+                    let device = table.volume[parent].device
+                    table.volume[i].device = device
+                }
                 table.volume[i].isDirectory = directory
                 var bits = mode & ~mask & (directory ? 0o1777 : 0o777)
                 if !disk {
@@ -2728,6 +2764,7 @@ struct Filesystem {
     // sticky directory only root, the directory owner or the entry owner
     // may remove it. The file's own write bit does not control unlink.
     private func removalError(_ index: Int, uid: UInt64) -> UInt64? {
+        if Self.protectsMount(index) { return 16 }
         let (parent, owner) = Table.withVolume { ($0[index].parent, $0[$0[index].linked ?? index].attributes.uid) }
         let dir = Node.dir(.temporary(parent))
         if let e = dir.access(3, uid: uid, groups: groups) { return e }
@@ -2823,6 +2860,7 @@ struct Filesystem {
             replaced = old
         }
         guard Table.onDisk(parent) == Table.onDisk(index) else { return .error(18) } // EXDEV
+        if !Table.onDisk(index) && from.mount != Node.dir(.temporary(parent)).mount { return .error(18) }
         if from.directory != nil, let e = moveError(index, to: parent, uid: uid) { return .error(e) }
         if exchange, let other = replaced {
             if Table.onDisk(index) { return .error(45) }
@@ -3109,7 +3147,17 @@ struct Filesystem {
         switch source {
         case .path(let path, let fd):
             let follow = flags & 0x100 == 0 && flags & 0xa00 != 0xa00
-            resolved = lookup(path, at: fd, uid: uid, follow: follow)
+            var sourceFD: Int?
+            resolved = UserSpace.string(path, limit: 1024, tooLong: Lookup.error(63)) { name in
+                resolve(name, at: fd, uid: uid, follow: follow, alias: { sourceFD = $0; return true })
+            } ?? .error(14)
+            if let sourceFD {
+                guard let handle = descriptors[sourceFD], let original = Table.file(handle.slot),
+                      flags & ~(3 | Self.closeOnExec | Self.closeOnFork) == 0,
+                      original.flags & 3 == 2 || original.flags & 3 == flags & 3 else { return .error(13) }
+                return duplicate(sourceFD, 0, fixed: false, cloexec: flags & Self.closeOnExec != 0,
+                                 clofork: flags & Self.closeOnFork != 0)
+            }
         case .handle(let address):
             resolved = handleLookup(address, uid: uid)
         }
@@ -3350,7 +3398,18 @@ struct Filesystem {
     // round the complete record up to an eight-byte boundary.
     private static func recordSize(_ nameLength: Int) -> Int { (24 + nameLength + 8) & ~7 }
 
-    private static func list(_ file: File, _ r: UserFrame) -> ResultCode {
+    private func visit(_ dir: Directory, _ add: (Span<UInt8>, Node) -> Bool) {
+        dir.visit(add)
+        if case .scratch(let i) = dir, Table.withVolume({ $0[i].descriptorRoot }) {
+            for fd in 0..<descriptors.count {
+                guard let child = node(fd) else { continue }
+                let name: InlineArray<2, UInt8> = [UInt8(48 + fd / 10), UInt8(48 + fd % 10)]
+                if !add(name.span.extracting((fd < 10 ? 1 : 0)..<2), child) { break }
+            }
+        }
+    }
+
+    private func list(_ file: File, _ r: UserFrame) -> ResultCode {
         guard let dir = file.node.directory else { return .error(20) }
         guard r.x2 <= Int.max else { return .error(22) }
         // Measure whole records before copying. A valid short read need not
@@ -3358,8 +3417,8 @@ struct Filesystem {
         func batch(_ emit: (Int, Int, Span<UInt8>, Node) -> Void) -> Int {
             var offset = 0
             var count = 0
-            dir.visit { name, child in
-                let length = recordSize(name.count)
+            visit(dir) { name, child in
+                let length = Self.recordSize(name.count)
                 offset += length
                 if offset <= file.offset { return true }
                 if count + length > Int(r.x2) { return false }
@@ -4236,6 +4295,7 @@ struct Filesystem {
         #if PACKAGES
         if entry.mount == 4 && Self.dataFailed { return .error(30) }
         #endif
+        if entry.mountReadOnly { return .error(30) }
         guard var attributes = entry.permissions else { return .error(30) }
         if r.x8 == 16 || r.x8 == 123 || r.x8 == 254 || r.x8 == 491 {
             let result = attributes.chown(value, at ? r.x3 : r.x2, user: uid, groups: groups)
@@ -4453,7 +4513,7 @@ struct Filesystem {
             }
             if skip { return .value(0) } // utimensat still checks path traversal
         }
-        if entry.mount == 1 { return .error(30) }
+        if entry.mount == 1 || entry.mountReadOnly { return .error(30) }
         if entry.mount == 5 { return .error(22) }
         #if STORAGE
         if entry.mount == 4 && Self.dataFailed { return .error(30) }
@@ -5080,7 +5140,7 @@ struct Filesystem {
                         return line.read(r.x1, r.x2, nonblocking: mayYield || file.flags & 4 != 0)
                     }
                 }
-                let result = r.x8 == 3 ? Self.read(file, into: r.x1, count: r.x2) : Self.list(file, r)
+                let result = r.x8 == 3 ? Self.read(file, into: r.x1, count: r.x2) : list(file, r)
                 if case .value(let bytes) = result { Table.access { $0.files[handle.slot]?.offset += Int(bytes) } }
                 return result
             }
@@ -5454,3 +5514,209 @@ extension Filesystem {
     }
 }
 #endif
+
+// Dynamically mounted trees allocate from the same bounded volatile
+// inode pool as /tmp. The covered directory and its children stay intact.
+extension Filesystem {
+    private struct Mounted {
+        let covered: Directory
+        let index: Int
+        let id: UInt64
+        let request: MountRequest
+    }
+
+    static var liveMounts: UInt64 { Table.access { $0.live } }
+
+    static func mountNumber(_ ordinal: UInt64) -> UInt64 {
+        Table.access { table in
+            var n: UInt64 = 0
+            for i in 0..<table.mounts.count {
+                guard let id = table.mounts.span[i]?.id else { continue }
+                if n == ordinal { return id }
+                n += 1
+            }
+            return 0
+        }
+    }
+
+    static func describeMount(_ id: UInt64, _ body: (Span<UInt8>, Bool, Bool) -> Void) -> Bool {
+        Table.access { table in
+            for i in 0..<table.mounts.count where table.mounts.span[i]?.id == id {
+                let request = table.mounts[i]!.request
+                body(request.path.span.extracting(0..<request.count), request.fdesc, request.readOnly)
+                return true
+            }
+            return false
+        }
+    }
+
+    private static func mounted(_ node: Node) -> Node {
+        guard let dir = node.directory else { return node }
+        return Table.access { table in
+            if table.live != 0 {
+                for i in 0..<table.mounts.count where table.mounts.span[i]?.covered == dir {
+                    return .dir(.scratch(table.mounts[i]!.index))
+                }
+            }
+            return node
+        }
+    }
+
+    private static func protectsMount(_ index: Int) -> Bool {
+        Table.access { table in
+            guard table.live != 0 else { return false }
+            if table.volume[index].mountedRoot { return true }
+            for i in 0..<table.mounts.count {
+                guard case .scratch(let point) = table.mounts.span[i]?.covered else { continue }
+                var ancestor = point
+                while ancestor >= 0 {
+                    if ancestor == index { return true }
+                    ancestor = table.volume[ancestor].parent
+                }
+            }
+            return false
+        }
+    }
+
+    // Only mount onto a canonical absolute path. This also keeps statfs
+    // names valid after unsuccessful attempts to move a mounted ancestor.
+    private static func canonical(_ path: Span<UInt8>, _ point: Directory) -> Bool {
+        var dir = point
+        var end = path.count
+        while case .scratch(let i) = dir {
+            let name = Table.withVolume { $0[i].name }
+            guard name.count > 0, name.count < end else { return false }
+            end -= name.count
+            for j in 0..<name.count where path[end + j] != name.bytes[j] { return false }
+            end -= 1
+            guard path[end] == 47 else { return false }
+            dir = dir.parent
+        }
+        return dir.fixedPath { prefix in
+            guard prefix.count == end else { return false }
+            for j in 0..<end where path[j] != prefix[j] { return false }
+            return true
+        } == true
+    }
+
+    // FreeBSD /sbin/umount prefers this form. Match both fsid words so
+    // that an old or mistyped identifier never unmounts another tree.
+    private static func fsidRoot(_ name: Span<UInt8>) -> Lookup {
+        guard name.count >= 8, name.extracting(0..<5).equals("FSID:") else { return .error(22) }
+        var split = 5
+        while split < name.count && name[split] != 58 { split += 1 }
+        guard split < name.count,
+              let id = MountRequest.number(name.extracting(5..<split), base: 10),
+              let type = MountRequest.number(name.extracting((split + 1)..<name.count), base: 10) else {
+            return .error(22)
+        }
+        return Table.access { table in
+            for k in 0..<table.mounts.count {
+                guard let tree = table.mounts.span[k], tree.id == id,
+                      type == (tree.request.fdesc ? 89 : 135) else { continue }
+                return .found(.dir(.scratch(tree.index)))
+            }
+            return .error(2)
+        }
+    }
+
+    private func detach(_ path: UInt64, flags: UInt64) -> ResultCode {
+        guard flags & 0xffff_ffff & ~0x0c00_0000 == 0 else { return .error(45) }
+        let lookupResult: Lookup
+        if flags & 0x0800_0000 != 0 {
+            lookupResult = UserSpace.string(path, limit: 1024, tooLong: Lookup.error(63)) {
+                Self.fsidRoot($0)
+            } ?? .error(14)
+        } else {
+            lookupResult = lookup(path, uid: 0)
+        }
+        switch lookupResult {
+        case .error(let e): return .error(e)
+        case .missing: return .error(2)
+        case .found(let node):
+            guard case .dir(.scratch(let root)) = node else { return .error(22) }
+            return Table.access { table in
+                for k in 0..<table.mounts.count where table.mounts.span[k]?.index == root {
+                    let id = table.mounts[k]!.id
+                    // Check the entire mount, including unlinked files and
+                    // references held by other processes, before discarding.
+                    for i in 0..<table.volume.count where table.volume[i].device == id {
+                        if table.volume[i].opens != 0 || table.notify.pins(i) { return .error(16) }
+                        #if PACKAGES
+                        if UserSpace.fileBusy(i) { return .error(16) }
+                        #endif
+                    }
+                    for i in 0..<table.volume.count where table.volume[i].device == id {
+                        table.attributes.clear(i)
+                        table.volume[i] = TemporaryFile()
+                    }
+                    table.mounts[k] = nil
+                    table.live -= 1
+                    return .value(0)
+                }
+                return .error(22)
+            }
+        }
+    }
+
+    func mountCall(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        guard uid == 0, root == .root, firstRoot == nil else { return .error(1) }
+        if r.x8 == 22 { return detach(r.x0, flags: r.x1) }
+        var request = MountRequest()
+        if let e = request.load(r) { return .error(e) }
+        let path = request.path.span.extracting(0..<request.count)
+        let node: Node
+        switch resolve(path, uid: uid) {
+        case .missing: return .error(2)
+        case .error(let e): return .error(e)
+        case .found(let found): node = found
+        }
+        guard let target = node.directory else { return .error(20) }
+        let parent: Int
+        let name: TemporaryFile.Name
+        let original: FilePermissions
+        let base: Bool
+        switch target {
+        case .scratch(let i):
+            guard node.mount == 3 else { return .error(45) }
+            let file = Table.withVolume { $0[i] }
+            guard file.opens == 0 else { return .error(16) }
+            (parent, name, original, base) = (file.parent, file.name, file.attributes, false)
+        case .base where path.equals("/mnt"):
+            parent = -1
+            name = TemporaryFile.Name("mnt".utf8Span.span)
+            original = FilePermissions(uid: 0, gid: 0, mode: node.mode & 0o1777)
+            base = true
+        default: return .error(45)
+        }
+        guard Self.canonical(path, target) else { return .error(22) }
+        return Table.access { table in
+            guard table.live < table.mounts.count, table.nextMount <= Int32.max else { return .error(28) }
+            for i in 0..<table.volume.count where !Table.onDisk(i) && table.volume[i].reusable(i) {
+                let id = table.nextMount
+                var file = TemporaryFile()
+                file.name = name
+                file.parent = parent
+                file.isDirectory = true
+                file.device = id
+                file.mountedRoot = true
+                file.baseRoot = base
+                file.descriptorRoot = request.fdesc
+                file.readOnly = request.readOnly || request.fdesc
+                file.attributes = FilePermissions(uid: request.uid ?? original.uid,
+                                                  gid: request.gid ?? original.gid,
+                                                  mode: request.fdesc ? 0o555 : request.mode ?? original.mode)
+                if let now = FileTime.now { file.times = FileTimes(access: now, modified: now, changed: now, birth: now) }
+                for k in 0..<table.mounts.count where table.mounts.span[k] == nil {
+                    table.mounts[k] = Mounted(covered: target, index: i, id: id, request: request)
+                    table.nextMount += 1
+                    table.live += 1
+                    table.attributes.clear(i)
+                    table.volume[i] = file
+                    return .value(0)
+                }
+            }
+            return .error(28)
+        }
+    }
+}

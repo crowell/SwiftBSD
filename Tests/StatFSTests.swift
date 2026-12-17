@@ -18,6 +18,9 @@ enum BaseImage {
     }
 }
 struct Filesystem {
+    static let liveMounts: UInt64 = 0
+    static func mountNumber(_ ordinal: UInt64) -> UInt64 { 0 }
+    static func describeMount(_ id: UInt64, _ body: (Span<UInt8>, Bool, Bool) -> Void) -> Bool { false }
     static let rootType: UInt64 = 143
     func mountID(handle: UInt64, uid: UInt64) -> ResultCode {
         guard handle != 0 else { return .error(14) }

@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 373 | 9 | 32 |
-| native | arm64 | 414 | 370 | 9 | 35 |
+| native | amd64 | 414 | 376 | 8 | 30 |
+| native | arm64 | 414 | 373 | 8 | 33 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -36,8 +36,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 16 | `chown` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 17 | `break` | partial | absent | [Syscalls](../../Kernel/Syscalls.swift) |
 | 20 | `getpid` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 21 | `mount` | absent | absent | — |
-| 22 | `unmount` | rejected | rejected | [Syscalls](../../Kernel/Syscalls.swift) |
+| 21 | `mount` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 22 | `unmount` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 23 | `setuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 24 | `getuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 25 | `geteuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
@@ -237,7 +237,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 374 | `__setugid` | absent | absent | — |
 | 376 | `eaccess` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 377 | `afs3_syscall` | absent | absent | — |
-| 378 | `nmount` | absent | absent | — |
+| 378 | `nmount` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 384 | `__mac_get_proc` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 385 | `__mac_set_proc` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
 | 386 | `__mac_get_fd` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |

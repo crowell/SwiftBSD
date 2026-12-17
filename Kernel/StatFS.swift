@@ -1,7 +1,7 @@
 // FreeBSD 15.2 sys/mount.h, LP64 struct statfs on arm64 and amd64.
 enum Mounts {
     private static let recordSize: UInt64 = 2344
-    private static var count: UInt64 {
+    private static var fixed: UInt64 {
         #if STORAGE
         Filesystem.dataMounted ? 4 : 3
         #else
@@ -81,6 +81,21 @@ enum Mounts {
                 return
             }
             #endif
+            if id >= 6 {
+                _ = Filesystem.describeMount(id) { path, fdesc, readOnly in
+                    let flags: UInt64 = readOnly ? 0x100d : 0x100c
+                    if fdesc {
+                        volume(89, "fdescfs", "fdescfs", "", flags: flags,
+                               block: 512, blocks: 2, free: 2, files: 0, available: 0)
+                    } else {
+                        volume(135, "tmpfs", "tmpfs", "", flags: flags,
+                               block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
+                               files: UInt64(usage.capacity + 1), available: free)
+                    }
+                    for j in 0..<path.count { data[start + 1320 + j] = path[j] }
+                }
+                return
+            }
             volume(135, "tmpfs", "tmpfs", "/tmp", flags: 0x0800100c,
                    block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
                    files: UInt64(usage.capacity + 1), available: free)
@@ -88,6 +103,7 @@ enum Mounts {
     }
 
     static func call(_ r: UserFrame, fs: borrowing Filesystem, uid: UInt64 = 0) -> ResultCode? {
+        let count = fixed + Filesystem.liveMounts
         let first, records, address: UInt64
         switch r.x8 {
         case 555, 556, 558: // statfs, fstatfs, fhstatfs
@@ -98,7 +114,7 @@ enum Mounts {
             default: mount = fs.mountID(handle: r.x0, uid: uid)
             }
             guard case .value(let id) = mount else { return mount }
-            guard id > 0, id <= count else { return .error(9) }
+            guard id > 0, id <= fixed || id >= 6 else { return .error(9) }
             first = id
             records = 1
             address = r.x1
@@ -124,7 +140,9 @@ enum Mounts {
                 #else
                 let current = usage
                 #endif
-                encode(first + i, usage: current, into: &bytes, at: Int(i * recordSize))
+                let ordinal = first + i
+                let id = r.x8 == 557 && ordinal > fixed ? Filesystem.mountNumber(ordinal - fixed - 1) : ordinal
+                encode(id, usage: current, into: &bytes, at: Int(i * recordSize))
             }
         }) else { return .error(14) }
         return .value(r.x8 == 557 ? records : 0)

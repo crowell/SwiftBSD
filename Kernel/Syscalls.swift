@@ -402,7 +402,7 @@ struct Process {
             return UserSpace.write(r.x0, 5) {
                 $0[0] = 114; $0[1] = 111; $0[2] = 111; $0[3] = 116; $0[4] = 0
             } ? .value(0) : .error(14)
-        case 22: return .error(22) // no unmountable filesystems
+        case 21, 22, 378: return fs.mountCall(r, uid: uid)
         case 54: return .error(25)     // ENOTTY
         case 65: return UserSpace.queryMapping(r.x0, r.x1, flags: r.x2, vector: nil)
         case 75: return UserSpace.advise(r.x0, r.x1, behavior: r.x2 & 0xffff_ffff)
@@ -439,7 +439,7 @@ struct Process {
             let ok = UserSpace.write(r.x0, r.x1) { complete = SystemInfo.random(&$0) }
             if !complete { return .error(5) }
             return ok ? .value(r.x1) : .error(14)
-        default: return .error(78)  // ENOSYS, including unavailable Capsicum
+        default: return .error(78)  // ENOSYS
         }
     }
 

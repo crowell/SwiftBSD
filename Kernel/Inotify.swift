@@ -12,8 +12,7 @@ struct Inotify {
     private static let ignored: UInt32 = 0x8000, overflow: UInt32 = 0x4000
 
     static func valid(_ mask: UInt32) -> Bool {
-        // No unmount requests. Volatile roots have fixed lifetimes.
-        mask & 0xfff != 0 && mask & ~0xb700_0fff == 0 &&
+        mask & 0xfff != 0 && mask & ~0xb700_2fff == 0 &&
             mask & (add | createOnly) != (add | createOnly)
     }
 
@@ -55,6 +54,11 @@ struct Inotify {
         private(set) var count = 0
         private(set) var bytes: UInt64 = 0
         private(set) var revision: UInt64 = 0
+
+        fileprivate func pins(_ node: Int) -> Bool {
+            for i in 0..<watches.count where watches.span[i]?.node == node { return true }
+            return false
+        }
 
         mutating func watch(_ node: Int, _ mask: UInt32) -> ResultCode {
             var empty: Int?
@@ -154,6 +158,12 @@ struct Inotify {
             return i
         }
         return nil
+    }
+
+    func pins(_ node: Int) -> Bool {
+        if active == 0 { return false }
+        for i in 0..<queues.count where queues.span[i].active && queues.span[i].pins(node) { return true }
+        return false
     }
 
     mutating func close(_ i: Int) {
