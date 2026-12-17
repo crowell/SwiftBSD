@@ -25,6 +25,11 @@ _start:
     b power_off
 
 .text
+.global kernel_identity
+kernel_identity:
+    ldr x0, =osreldate
+    ret
+
 .global kernel_image_size
 kernel_image_size:
     ldr x0, =stack_top
@@ -190,6 +195,7 @@ __stack_chk_fail:
     brk #1
     b power_off
 .section .rodata
+#include "identity.inc"
 .balign 8
 .global __stack_chk_guard
 __stack_chk_guard:

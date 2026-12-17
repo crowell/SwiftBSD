@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 384 | 8 | 22 |
-| native | arm64 | 414 | 381 | 8 | 25 |
+| native | amd64 | 414 | 385 | 8 | 21 |
+| native | arm64 | 414 | 382 | 8 | 24 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -207,7 +207,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 333 | `sched_get_priority_min` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 334 | `sched_rr_get_interval` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 335 | `utrace` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 337 | `kldsym` | absent | absent | — |
+| 337 | `kldsym` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 338 | `jail` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 339 | `nnpfs_syscall` | absent | absent | — |
 | 340 | `sigprocmask` | partial | partial | [Signals](../../Kernel/Signals.swift) |

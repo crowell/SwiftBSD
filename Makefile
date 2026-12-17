@@ -29,6 +29,7 @@ verify: | .build
 
 .build/rescue: Tools/fetch-rescue.sh | .build
 	Tools/fetch-rescue.sh
+.build/boot.o: Arch/identity.inc
 .build/%.o: Arch/%.S | .build
 	$(CLANG) -target aarch64-none-none-elf -c $< -o $@
 

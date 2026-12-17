@@ -22,6 +22,7 @@ word guest_address(void);
 word guest_size(void);
 word writable_start(void);
 word kernel_image_size(void);
+word kernel_identity(void);
 word run_user(UserFrame *frame);
 #ifdef __aarch64__
 word native_random(void) __asm__("cpu_random");

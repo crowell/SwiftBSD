@@ -38,6 +38,7 @@ $(OUT)/world.bin: Tools/pack-world.py $(OUT)/rescue
 $(OUT)/rescue: Tools/fetch-rescue.sh | $(OUT)
 	Tools/fetch-rescue.sh amd64
 $(OUT)/guest.o: $(OUT)/world.bin $(OUT)/rescue
+$(OUT)/entry.o: Arch/identity.inc
 $(OUT)/%.o: $(ARCH)/%.S | $(OUT)
 	$(CLANG) -target x86_64-none-none-elf -c $< -o $@
 $(OUT)/switch.o $(OUT)/sigtramp.o: $(OUT)/%.o: Arch/amd64abi/%.S | $(OUT)

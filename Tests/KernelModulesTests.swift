@@ -1,10 +1,16 @@
 import Synchronization
 
 enum ResultCode: Equatable { case value(UInt64), error(UInt64) }
-struct UserFrame { let x0, x1, x8: UInt64 }
+struct UserFrame { let x0, x1, x8: UInt64; var x2: UInt64 = 0 }
+func kernel_identity() -> UInt64 { 0x1000000 }
 func kernel_image_size() -> UInt64 { 0x1245678 }
 
 extension Span where Element == UInt8 {
+    func littleWord(at offset: Int) -> UInt64 {
+        var n: UInt64 = 0
+        for i in 0..<8 { n |= UInt64(self[offset + i]) << (8 * i) }
+        return n
+    }
     func equals(_ text: String) -> Bool {
         let bytes = text.utf8Span.span
         guard count == bytes.count else { return false }

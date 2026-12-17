@@ -115,9 +115,35 @@ enum KernelModules {
         return ok ? .value(0) : .error(14)
     }
 
+    // Only identity data from Arch/identity.inc are exported. Never expose
+    // code, writable kernel memory, or symbols to an unprivileged caller.
+    private static func symbol(_ address: UInt64, file: Int, cmd: UInt64, uid: UInt64) -> ResultCode {
+        guard let input = UserSpace.read(address, 32, { data in
+            (data.littleWord(at: 0) & 0xffff_ffff, data.littleWord(at: 8))
+        }) else { return .error(14) }
+        guard input.0 == 32, cmd & 0xffff_ffff == 1 else { return .error(22) }
+        guard uid == 0 else { return .error(1) }
+        return UserSpace.string(input.1, limit: 1024, tooLong: ResultCode.error(63)) { name in
+            guard file == 0 || file == 1 else { return .error(2) }
+            let offset: UInt64
+            let size: UInt64
+            if name.equals("osreldate") { offset = 0; size = 4 }
+            else if name.equals("ostype") { offset = 4; size = 8 }
+            else if name.equals("osrelease") { offset = 12; size = 32 }
+            else if name.equals("version") { offset = 44; size = 256 }
+            else { return .error(2) }
+            // Leave version, padding and the caller's name pointer alone.
+            return UserSpace.write(address + 16, 16) { out in
+                out.put(0, kernel_identity() + offset)
+                out.put(8, size)
+            } ? .value(0) : .error(14)
+        } ?? .error(14)
+    }
+
     static func call(_ r: UserFrame, uid: UInt64 = .max) -> ResultCode {
         let id = Int(Int32(truncatingIfNeeded: r.x0))
         switch r.x8 {
+        case 337: return symbol(r.x2, file: id, cmd: r.x1, uid: uid)
         case 304: return load(r.x0, uid: uid)
         case 305, 444:
             if r.x8 == 444 && r.x1 & 0xffff_ffff > 1 { return .error(22) }

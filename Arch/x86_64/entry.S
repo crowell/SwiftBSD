@@ -97,6 +97,11 @@ sync_code:
     pop %rbx
     ret
 
+.global kernel_identity
+kernel_identity:
+    lea osreldate(%rip), %rax
+    ret
+
 .global kernel_image_size
 kernel_image_size:
     mov $stack_top, %eax
@@ -285,6 +290,7 @@ __stack_chk_fail:
     call uart_write
     jmp power_off
 .section .rodata,"a",@progbits
+#include "../identity.inc"
 .balign 8
 .global __stack_chk_guard
 __stack_chk_guard:
