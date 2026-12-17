@@ -369,8 +369,8 @@ struct Filesystem {
             }
         }
 
-        // Base directories retain their identity. New package files have
-        // writable backing, while names already on the image stay immutable.
+        // Keep the image immutable. Package installations can atomically
+        // shadow an existing leaf by renaming a file into this directory.
         var writableParent: Int? {
             #if PACKAGES && XFCE
             if case .base(let index) = self, Filesystem.dataMounted {
@@ -507,12 +507,12 @@ struct Filesystem {
             if name.equals("..") { return .dir(parent) }
             if self == .root && name.equals("data") && Filesystem.dataMounted { return .dir(.data) }
             if let index = baseIndex {
-                if let i = BaseImage.lookup(index, name) { return imageChild(name, index: i) }
                 #if PACKAGES && XFCE
-                if let parent = writableParent {
-                    return Table.access { $0.diskChild(parent, name) }
+                if let parent = writableParent, let item = Table.access({ $0.diskChild(parent, name) }) {
+                    return item
                 }
                 #endif
+                if let i = BaseImage.lookup(index, name) { return imageChild(name, index: i) }
                 return nil
             }
             #if PACKAGES && XFCE
@@ -540,7 +540,13 @@ struct Filesystem {
             if self == .root && Filesystem.dataMounted && !entry("data", .dir(.data)) { return }
             if let index = baseIndex {
                 var more = true
+                #if PACKAGES && XFCE
+                let overlay = writableParent
+                #endif
                 BaseImage.visit(index) { name, child in
+                    #if PACKAGES && XFCE
+                    if let overlay, Table.access({ $0.diskChild(overlay, name) }) != nil { return true }
+                    #endif
                     guard let node = imageChild(name, index: child) else { more = false; return false }
                     more = body(name, node)
                     return more
@@ -3064,6 +3070,25 @@ struct Filesystem {
             replaced = whiteout
         case .found(let entry):
             if flags == 1 { return .error(17) } // AT_RENAME_NOREPLACE, even for the same vnode
+            #if PACKAGES && XFCE
+            if case .base(let image) = entry {
+                // pkg extracts to a sibling temporary file, then publishes
+                // it with rename(2). Existing open base descriptors retain
+                // their immutable image. Unlink reveals the base name again.
+                guard !exchange, Table.onDisk(index), let info = BaseImage.stat(image),
+                      let overlay = DataVolume.localParent(info.parent) else { return .error(30) }
+                guard from.directory == nil else { return .error(20) }
+                if let e = Node.dir(.base(info.parent)).access(3, uid: uid, groups: groups) { return .error(e) }
+                guard let leaf = BaseImage.path(image, { path -> TemporaryFile.Name in
+                    var first = path.count
+                    while first > 0 && path[first - 1] != 47 { first -= 1 }
+                    return TemporaryFile.Name(path.extracting(first..<path.count))
+                }) else { return .error(5) }
+                parent = overlay
+                name = leaf
+                break
+            }
+            #endif
             guard let old = entry.temporaryIndex else { return .error(30) }
             if old == index { return .value(0) }
             if Table.withVolume({ ($0[old].linked ?? old) == ($0[index].linked ?? index) }) { return .value(0) }

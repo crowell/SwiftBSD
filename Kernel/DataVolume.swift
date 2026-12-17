@@ -330,8 +330,11 @@ struct DataVolume {
             parent = next
             start = end + 1
         }
-        guard BaseImage.path(parent, { same($0, path) }) == true,
-              path.equals("/etc") || BaseImage.lookup(parent, child) == nil else { return nil }
+        guard BaseImage.path(parent, { same($0, path) }) == true else { return nil }
+        if !path.equals("/etc"), let base = BaseImage.lookup(parent, child) {
+            // Only leaves can be replaced. Never hide a built-in directory.
+            guard kind != 1, let info = BaseImage.stat(base), info.mode & 0o170000 != 0o040000 else { return nil }
+        }
         return overlayParent(parent, child: child, kind: kind)
     }
     #endif

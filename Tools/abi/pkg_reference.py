@@ -121,7 +121,9 @@ tar -C /etc -cf - . | tar -C /tmp/target/etc -xf -
 unlink /tmp/target/etc/resolv.conf 2>/dev/null || true
 echo 'nameserver 10.0.2.3' >/tmp/target/etc/resolv.conf
 mv pkg.pkg /tmp/target/tmp/
-chroot /tmp/target /bin/sh -eu <<'PKG_TEST'
+# script(1) can consume the calling shell's unread input. Give the
+# chroot a script file and keep stdin separate from its program text.
+cat >/tmp/target/tmp/editors.sh <<'PKG_TEST'
 export PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin
 export HOME=/root TERM=xterm
 cd /tmp
@@ -178,6 +180,7 @@ test "$(cat /data/nvim-test)" = Neovim
 test "$(cat /data/vim-test)" = Vim
 echo STOCK-EDITOR-PASS
 PKG_TEST
+chroot /tmp/target /bin/sh -eu /tmp/editors.sh </dev/null
 echo REFERENCE-DONE
 """
 
