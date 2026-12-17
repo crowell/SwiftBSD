@@ -510,18 +510,16 @@ struct Filesystem {
                 if let i = BaseImage.lookup(index, name) { return imageChild(name, index: i) }
                 #if PACKAGES && XFCE
                 if let parent = writableParent {
-                    return Table.access { table in
-                        for i in table.disk.active where table.volume[i].parent == parent &&
-                            table.volume[i].name.count == name.count &&
-                            DataVolume.same(table.volume[i].name.bytes.span.extracting(0..<name.count), name) {
-                            return table.volume[i].isDirectory ? .dir(.scratch(i)) : .temporary(i)
-                        }
-                        return nil
-                    }
+                    return Table.access { $0.diskChild(parent, name) }
                 }
                 #endif
                 return nil
             }
+            #if PACKAGES && XFCE
+            if let parent = temporaryParent, Table.onDisk(parent) {
+                return Table.access { $0.diskChild(parent, name) }
+            }
+            #endif
             var match: Node?
             visit { candidate, child in
                 guard name.count == candidate.count else { return true }
@@ -1443,12 +1441,23 @@ struct Filesystem {
             #endif
         }
 
-        static func edit<T>(_ index: Int, _ body: (inout Volume) -> T) -> T {
+        static func edit<T>(_ index: Int, changingName: Bool = false, replacing: Int? = nil,
+                            _ body: (inout Volume) -> T) -> T {
             access { table in
                 table.changed(index)
                 if !onDisk(index), let now = FileTime.now {
                     table.volume[index].times.changed = now
                 }
+                #if PACKAGES && XFCE
+                if changingName && onDisk(index) {
+                    table.names.remove(index, table.volume.span)
+                    if let replacing { table.removeName(replacing) }
+                    let result = body(&table.volume)
+                    if table.volume[index].name.count > 0 { table.insertName(index) }
+                    else { table.firstVacant = min(table.firstVacant, index) }
+                    return result
+                }
+                #endif
                 return body(&table.volume)
             }
         }
@@ -1540,6 +1549,27 @@ struct Filesystem {
         }
 
         #if PACKAGES && XFCE
+        var names = DataVolume.NameIndex()
+        private(set) var firstVacant = DataVolume.slots.lowerBound
+
+        mutating func diskChild(_ parent: Int, _ name: Span<UInt8>) -> Node? {
+            guard let i = names.lookup(parent, name, volume.span) else { return nil }
+            return volume[i].isDirectory ? .dir(.scratch(i)) : .temporary(i)
+        }
+
+        mutating func insertName(_ i: Int) {
+            names.insert(i, volume.span)
+            // Leave unnamed but still open or mapped slots to reusable().
+            while firstVacant < DataVolume.slots.upperBound && volume[firstVacant].name.count != 0 {
+                firstVacant += 1
+            }
+        }
+
+        mutating func removeName(_ i: Int) {
+            names.remove(i, volume.span)
+            firstVacant = min(firstVacant, i)
+        }
+
         mutating func reserve(_ index: Int, _ length: Int) -> UInt64? {
             if !Self.onDisk(index) { return nil }
             return disk.pool.resize(index, length, &volume, bytes)
@@ -2463,6 +2493,9 @@ struct Filesystem {
             guard table.disk.mount(&table.volume, &table.bytes) else { return false }
             #if PACKAGES
             table.mountShellList()
+            #if XFCE
+            for i in table.disk.active where table.volume[i].name.count > 0 { table.insertName(i) }
+            #endif
             #endif
             return true
         }
@@ -2727,7 +2760,12 @@ struct Filesystem {
             // All fallible permission checks are complete. A whiteout
             // cannot be open, mapped or linked, so it guarantees space.
             if let whiteout { table.volume[whiteout] = TemporaryFile() }
-            for i in 0..<table.volume.count where Table.onDisk(i) == disk &&
+            #if PACKAGES && XFCE
+            let start = disk ? table.firstVacant : 0
+            #else
+            let start = 0
+            #endif
+            for i in start..<table.volume.count where Table.onDisk(i) == disk &&
                 table.volume[i].reusable(i) {
                 table.changed(i)
                 #if PACKAGES && XFCE
@@ -2737,6 +2775,9 @@ struct Filesystem {
                 if !disk { table.attributes.clear(i) }
                 table.volume[i].name = name
                 table.volume[i].parent = parent
+                #if PACKAGES && XFCE
+                if disk { table.insertName(i) }
+                #endif
                 if !disk && parent >= 0 {
                     let device = table.volume[parent].device
                     table.volume[i].device = device
@@ -2858,6 +2899,7 @@ struct Filesystem {
                     return Table.access { table in
                         #if PACKAGES && XFCE
                         if let e = table.reserve(i, target.count) {
+                            table.removeName(i)
                             table.volume[i] = TemporaryFile()
                             return .error(e)
                         }
@@ -2929,7 +2971,7 @@ struct Filesystem {
         // An open fd or a cwd still pins the slot. Once unlinked it
         // cannot be used to create children or reach a recycled parent.
         Table.access { $0.removing(index) }
-        Table.edit(index) { volume in
+        Table.edit(index, changingName: true) { volume in
             let parent = volume[index].parent
             if !Table.onDisk(index), let now = FileTime.now {
                 if parent >= 0 { volume[parent].times.touch(now) }
@@ -3011,7 +3053,7 @@ struct Filesystem {
                 } else { table.removing(replaced, replacing: true) }
             }
         }
-        Table.edit(index) { volume in
+        Table.edit(index, changingName: true, replacing: replaced) { volume in
             if !Table.onDisk(index), let now = FileTime.now {
                 let old = volume[index].parent
                 if old >= 0 { volume[old].times.touch(now) }

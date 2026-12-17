@@ -90,6 +90,27 @@ struct PackagePoolTests {
             }
             precondition(call(6, 4) == .value(0))
         }
-        print("Desktop shared storage, dirty block and rollback tests passed")
+        // f56 and f257 collide in the disk name index. Exercise removal
+        // from the middle of a chain, replacement, cross-parent moves,
+        // slot reuse, and a still-open descriptor on the replaced inode.
+        func guestPath(_ name: String, _ at: Int = 1) -> UInt64 {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(at..<(at + bytes.count), with: bytes)
+            return UInt64(at)
+        }
+        precondition(call(10, guestPath("/data/f56")) == .value(0))
+        precondition(call(33, guestPath("/data/f56")) == .error(2))
+        precondition(call(5, guestPath("/data/f257")) == .value(4))
+        precondition(call(5, guestPath("/data/f56"), 0x202, 0o600) == .value(5))
+        precondition(call(4, 5, 64, 1) == .value(1))
+        precondition(call(128, guestPath("/data/f56"), guestPath("/data/f257", 128)) == .value(0))
+        precondition(call(3, 4, 66, 1) == .value(0))
+        precondition(call(33, guestPath("/data/f56")) == .error(2))
+        precondition(call(128, guestPath("/data/f257"), guestPath("/data/cache/f257", 128)) == .value(0))
+        precondition(call(33, guestPath("/data/f257")) == .error(2))
+        precondition(call(5, guestPath("/data/cache/f257")) == .value(6))
+        precondition(call(3, 6, 66, 1) == .value(1) && UserSpace.memory[66] == 73)
+        for fd: UInt64 in 4...6 { precondition(call(6, fd) == .value(0)) }
+        print("Desktop shared storage, directory index, dirty block and rollback tests passed")
     }
 }

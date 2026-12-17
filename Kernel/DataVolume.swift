@@ -242,6 +242,55 @@ struct DataVolume {
     }
 
     #if XFCE
+    // Rebuild from validated names on mount. A chain stores only slot
+    // numbers, never pointers or user-provided links. Zero terminates it.
+    // The complete name and parent on the inode disambiguate collisions.
+    struct NameIndex {
+        private var heads = InlineArray<8192, UInt16>(repeating: 0)
+        private var next = InlineArray<8224, UInt16>(repeating: 0)
+
+        private static func bucket(_ parent: Int, _ name: Span<UInt8>) -> Int {
+            var hash = UInt32(truncatingIfNeeded: parent) &* 16777619
+            for i in 0..<name.count { hash = (hash ^ UInt32(name[i])) &* 16777619 }
+            return Int((hash ^ (hash >> 16)) & 8191)
+        }
+
+        private static func bucket(_ file: borrowing TemporaryFile) -> Int {
+            bucket(file.parent, file.name.bytes.span.extracting(0..<file.name.count))
+        }
+
+        func lookup(_ parent: Int, _ name: Span<UInt8>, _ files: Span<TemporaryFile>) -> Int? {
+            var i = Int(heads[Self.bucket(parent, name)])
+            while i != 0 {
+                if files[i].parent == parent, files[i].name.count == name.count,
+                   DataVolume.same(files[i].name.bytes.span.extracting(0..<name.count), name) {
+                    return i
+                }
+                i = Int(next[i])
+            }
+            return nil
+        }
+
+        mutating func insert(_ i: Int, _ files: Span<TemporaryFile>) {
+            let key = Self.bucket(files[i])
+            next[i] = heads[key]
+            heads[key] = UInt16(i)
+        }
+
+        mutating func remove(_ i: Int, _ files: Span<TemporaryFile>) {
+            let key = Self.bucket(files[i])
+            var slot = Int(heads[key]), previous = 0
+            while slot != 0 && slot != i {
+                previous = slot
+                slot = Int(next[slot])
+            }
+            precondition(slot == i)
+            if previous == 0 { heads[key] = next[i] }
+            else { next[previous] = next[i] }
+            next[i] = 0
+        }
+    }
+
     static func localParent(_ index: Int) -> Int? {
         let allowed = BaseImage.path(index) { path in
             path.count >= 10 && path.count <= 128 &&
@@ -289,6 +338,7 @@ struct DataVolume {
         let legacy = checksum >> 32 == 0
         let count = legacy ? legacyCount : Int(checksum >> 32)
         var occupied = InlineArray<11776, Bool>(repeating: false)
+        var seen = NameIndex()
         #else
         let count = slots.count
         #endif
@@ -357,13 +407,20 @@ struct DataVolume {
             guard parent == 0 || slots.contains(parent) else { return false }
             parentIndex = parent == 0 ? -4 : parent
             #endif
+            #if PACKAGES && XFCE
+            guard seen.lookup(parentIndex, name.bytes.span.extracting(0..<length), files.span) == nil else { return false }
+            #else
             for j in slots.lowerBound..<i where files[j].parent == parentIndex && files[j].name.count == length {
                 var equal = true
                 for k in 0..<length where files[j].name.bytes[k] != name.bytes[k] { equal = false; break }
                 if equal { return false }
             }
+            #endif
             files[i].name = name
             files[i].parent = parentIndex
+            #if PACKAGES && XFCE
+            seen.insert(i, files.span)
+            #endif
             files[i].isDirectory = record[2] == 1
             files[i].isSymlink = record[2] == 2
             files[i].attributes = FilePermissions(uid: uid, gid: gid, mode: mode)
