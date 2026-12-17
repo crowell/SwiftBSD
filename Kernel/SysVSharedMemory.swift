@@ -90,9 +90,28 @@ struct SysVSharedMemory {
         }
     }
 
-    private mutating func control(_ r: UserFrame, _ i: Int, _ c: borrowing Credentials) -> ResultCode {
+    private func segment(_ id: UInt64) -> Int? {
+        let i = Int(id & 0xffff)
+        guard i < segments.count, segments[i].size != 0,
+              segments[i].id(i) == id & 0xffff_ffff else { return nil }
+        return i
+    }
+
+    private mutating func control(_ r: UserFrame, _ c: borrowing Credentials) -> ResultCode {
         let old = r.x8 == 229
         let cmd = r.x1 & 0xffff_ffff
+        // Both sys_shmctl and freebsd7_shmctl copy IPC_SET before calling
+        // kern_shmctl, so a bad address takes precedence over a stale ID.
+        var settings: (uid: UInt64, gid: UInt64, mode: UInt64)?
+        if cmd == 1 {
+            settings = UserSpace.read(r.x2, old ? 72 : 80) { b in
+                let mask: UInt64 = old ? 0xffff : 0xffff_ffff
+                return (b.littleWord(at: old ? 4 : 8) & mask, b.littleWord(at: old ? 6 : 12) & mask,
+                        b.littleWord(at: old ? 8 : 16) & 0o777)
+            }
+            guard settings != nil else { return .error(14) }
+        }
+        guard let i = segment(r.x0) else { return .error(22) }
         let seg = segments[i]
         if cmd == 2 {
             guard seg.allows(4, c) else { return .error(13) }
@@ -101,20 +120,15 @@ struct SysVSharedMemory {
         guard cmd <= 1 else { return .error(22) }
         let uid = c.uid
         guard uid == 0 || uid == seg.owner || uid == seg.creator else { return .error(13) }
-        if cmd == 0 {
+        if let settings {
+            segments[i].owner = settings.uid
+            segments[i].group = settings.gid
+            segments[i].mode = settings.mode
+            segments[i].changed = now
+        } else {
             segments[i].key = 0
             segments[i].removed = true
             collect(i)
-        } else {
-            guard let values = UserSpace.read(r.x2, old ? 72 : 80, { b in
-                let mask: UInt64 = old ? 0xffff : 0xffff_ffff
-                return (b.littleWord(at: old ? 4 : 8) & mask, b.littleWord(at: old ? 6 : 12) & mask,
-                        b.littleWord(at: old ? 8 : 16) & 0o777)
-            }) else { return .error(14) }
-            segments[i].owner = values.0
-            segments[i].group = values.1
-            segments[i].mode = values.2
-            segments[i].changed = now
         }
         return .value(0)
     }
@@ -133,11 +147,8 @@ struct SysVSharedMemory {
             }
             return .error(22)
         }
-        let i = Int(r.x0 & 0xffff)
-        guard i < segments.count, segments[i].size != 0,
-              segments[i].id(i) == r.x0 & 0xffff_ffff else { return .error(22) }
-        if r.x8 != 228 { return control(r, i, p.credentials) }
-
+        if r.x8 != 228 { return control(r, p.credentials) }
+        guard let i = segment(r.x0) else { return .error(22) }
         let readOnly = r.x2 & 0o10000 != 0
         guard segments[i].allows(readOnly ? 4 : 6, p.credentials) else { return .error(13) }
         if r.x1 != 0 && r.x2 & 0o40000 != 0 { return .error(45) } // SHM_REMAP
