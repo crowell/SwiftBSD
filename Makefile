@@ -428,14 +428,14 @@ smoke-abi-x86_64:
 check-abi: smoke-abi smoke-abi-x86_64
 
 .PHONY: check-reference
-check-reference: check-abi
-	python3 -B Tools/abi/reference.py arm64 $(REFERENCE_FLAGS)
-	python3 -B Tools/abi/reference.py amd64 $(REFERENCE_FLAGS)
+check-reference: check-abi check-threads check-ipc
+	python3 -B Tools/abi/reference.py arm64 --also .build/threads.img --also .build/ipc.img $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 --also .build/x86_64/threads.img --also .build/x86_64/ipc.img $(REFERENCE_FLAGS)
 
 # Run IPC tests on the local-socket kernel without package downloads,
 # graphical devices, networking or persistent storage.
 .PHONY: smoke-ipc smoke-ipc-x86_64 check-ipc
-.build/ipc.img: Tests/threads.py Tests/rights.c Tests/pty.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+.build/ipc.img: Tests/threads.py Tests/rights.c Tests/pty.c Tests/socketat.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
 	python3 Tests/threads.py build-ipc $(CLANG) .build/base.txz $@
 smoke-ipc: .build/xfce.elf .build/ipc.img $(QEMU_DEP)
 	python3 Tests/threads.py run-ipc $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device

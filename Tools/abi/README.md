@@ -106,7 +106,9 @@ is not a trusted audit log.
 
 Run the same dynamically linked probe binaries on SwiftBSD and stock
 FreeBSD 15.2-RELEASE GENERIC. The first run needs the matching base archives
-and permission to fetch the official mini-memstick images.
+and permission to fetch the official mini-memstick images. The target
+runs the ABI, pthread and local IPC guest suites on both SwiftBSD kernels,
+then compares the compiled programs on both release kernels.
 
 ```sh
 make check-reference REFERENCE_FLAGS=--fetch
@@ -121,6 +123,7 @@ After `make check-abi`, rerun a subset on one stock kernel with
 
 ```sh
 python3 -B Tools/abi/reference.py amd64 --only notify ksem
+python3 -B Tools/abi/reference.py arm64 --also .build/ipc.img --only socketat
 ```
 
 The runner checks the SHA-256 of the release disk, boots it through EFI
@@ -128,7 +131,8 @@ with writes redirected to a temporary snapshot and disables guest networking.
 It copies the ELF files directly from the SwiftBSD test volume to a read-only
 tar disk. Inside FreeBSD, a single-user shell formats a fresh memory disk as
 UFS2, extracts the probes there and checks each binary's SHA-256. The
-semaphore test loads the release's optional `sem` kernel module. Each probe
+semaphore and message queue tests load the release's optional `sem` and
+`mqueuefs` kernel modules. Each probe
 must exit zero and print its success line. The per-CPU serial logs under
 `.build/reference` include the kernel version, binary digests and statuses.
 
@@ -142,7 +146,8 @@ covers the exercised inputs only. This suite does not replace upstream Kyua.
 ## Measure the calls the ABI workload reaches
 
 Run `make -j2 observe-abi` to boot diagnostic kernels with the same ABI
-images used by `make check-reference`. Every guest program must still pass.
+images used by `make check-abi`. The separate pthread and local IPC suites
+are excluded from this survey. Every guest program must still pass.
 The ARM64 report is `.build/observe.json` and the amd64 report is
 `.build/x86_64/observe.json`. Each has one row per native release slot.
 

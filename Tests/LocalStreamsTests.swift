@@ -20,6 +20,76 @@ struct LocalStreamsTests {
         for i in 0..<count { UserSpace.memory[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
 
+    static func relativeSockets() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        var uid: UInt64 = 501
+        func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0) -> ResultCode? {
+            let r = UserFrame(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: n)
+            return fs.localCall(r, uid: uid, pid: 40) ?? fs.call(r, uid: uid)
+        }
+        func path(_ value: String, _ at: Int = 64) -> UInt64 {
+            let bytes = Array(value.utf8) + [0]
+            UserSpace.memory.replaceSubrange(at..<(at + bytes.count), with: bytes)
+            return UInt64(at)
+        }
+        func name(_ text: String) -> UInt64 {
+            // SUN_LEN omits the NUL. Pass one for the empty pathname.
+            let length = UInt64(2 + max(1, text.utf8.count))
+            put(256, length | 0x100, 2)
+            _ = path(text, 258)
+            return length
+        }
+        precondition(call(136, path("/tmp/at-dir"), 0o755) == .value(0))
+        precondition(call(5, 64, 0x20000) == .value(3))
+        precondition(call(97, 1, 1) == .value(4))
+        precondition(call(97, 1, 1) == .value(5))
+        let n = name("sock")
+        precondition(call(538, 3, 4, 8191, n) == .error(14))
+        precondition(call(538, 3, 4, 256, 256) == .error(63))
+        precondition(call(539, 3, 5, 256, 107) == .error(22))
+        precondition(call(538, 3, 99, 256, n) == .error(9))
+        precondition(call(539, 3, 3, 256, n) == .error(38))
+        precondition(call(538, 99, 4, 256, n) == .error(9))
+        precondition(call(539, 99, 5, 256, n) == .error(9))
+        precondition(call(539, 3, 5, 256, n) == .error(2))
+        uid = 502
+        precondition(call(538, 3, 4, 256, n) == .error(13))
+        uid = 501
+        precondition(call(538, 3, 4, 256, n) == .value(0))
+        precondition(call(538, 3, 4, 256, n) == .error(22))
+        precondition(call(538, 3, 5, 256, n) == .error(48))
+        precondition(call(539, 3, 5, 256, n) == .error(61))
+        precondition(call(106, 4, 1) == .value(0))
+        precondition(call(128, 64, path("/tmp/renamed", 128)) == .value(0))
+        precondition(call(502, 258, 3, path("link")) == .value(0))
+        let link = name("link")
+        precondition(call(538, 3, 5, 256, link) == .error(48))
+        uid = 502
+        precondition(call(539, 3, 5, 256, link) == .error(13))
+        uid = 501
+        precondition(call(539, 3, 5, 256, link) == .value(0))
+        precondition(call(539, 99, 5, 256, link) == .error(56))
+        precondition(fs.readiness(4, 1) == 1 && call(30, 4) == .value(6))
+        precondition(call(13, 3) == .value(0))
+        precondition(call(10, path("link")) == .value(0) && call(10, path("sock")) == .value(0))
+        precondition(call(4, 6, 258, 4) == .value(4) && call(3, 5, 512, 4) == .value(4))
+        precondition(UserSpace.word(512, 4) == 0x6b6e696c)
+        for fd in 4...6 { precondition(call(6, UInt64(fd)) == .value(0)) }
+
+        // Both sign-extended and zero-extended AT_FDCWD are int(-100).
+        precondition(call(97, 1, 1) == .value(4) && call(97, 1, 1) == .value(5))
+        precondition(call(539, 3, 5, 256, name("")) == .error(38))
+        precondition(call(539, .max - 99, 5, 256, 3) == .error(2))
+        precondition(call(538, .max - 99, 4, 256, name("new")) == .value(0))
+        precondition(call(106, 4, 1) == .value(0))
+        precondition(call(539, 0xffff_ff9c, 5, 256, 5) == .value(0))
+        precondition(call(30, 4) == .value(6))
+        precondition(call(10, path("new")) == .value(0))
+        precondition(call(12, path("/")) == .value(0) && call(6, 3) == .value(0))
+        precondition(call(137, 128) == .value(0))
+    }
+
     static func rights() {
         var fs = Filesystem()
         func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0) -> ResultCode? {
@@ -278,6 +348,7 @@ struct LocalStreamsTests {
         #endif
         fs.onExit()
         rights()
+        relativeSockets()
         // No endpoint leaks. Socket pairs share the queue pool with pipes.
         // A failed extra allocation must leave the pool usable.
         for _ in 0..<2 {

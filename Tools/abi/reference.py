@@ -66,7 +66,7 @@ def media(cpu, fetch, work):
     return disk
 
 
-def programs(image, cpu, selected):
+def programs(image, cpu):
     # Use bytes already linked for the Swift guest, not a second compilation.
     base = runpy.run_path(str(ROOT / "Tools/pack-base.py"))
     header, entry = base["HEADER"], base["ENTRY"]
@@ -83,15 +83,13 @@ def programs(image, cpu, selected):
             if not match:
                 continue
             name = match[1].decode("ascii")
-            if selected and name not in selected:
-                continue
             offset, length = record[10], record[12]
             if (offset + length > table or length > 4 << 20 or data[offset:offset+4] != b"\x7fELF"
                     or name in result):
                 raise ValueError(f"Invalid probe {name}")
             result[name] = data[offset:offset + length]
-    if not result or set(selected) - result.keys():
-        raise ValueError(f"Missing probes in {image}: {sorted(set(selected) - result.keys())}")
+    if not result:
+        raise ValueError(f"No probes in {image}")
     return result
 
 
@@ -212,6 +210,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cpu", choices=RELEASE)
     parser.add_argument("--image", type=Path, help="SwiftBSD image containing compiled probes")
+    parser.add_argument("--also", type=Path, action="append", default=[],
+                        help="include probes from an additional SwiftBSD volume")
     parser.add_argument("--only", nargs="+", default=[], help="run just these probe names")
     parser.add_argument("--fetch", action="store_true", help="allow verified mini-memstick download")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
@@ -224,7 +224,18 @@ def main():
         parser.error("Install the matching QEMU emulator")
     firmware = args.firmware or Path(qemu).resolve().parents[1] / "share/qemu"
     image = args.image or (BUILD if arm else BUILD / "x86_64") / "abi.img"
-    probes = programs(image, args.cpu, args.only)
+    probes = programs(image, args.cpu)
+    for volume in args.also:
+        extra = programs(volume, args.cpu)
+        duplicate = probes.keys() & extra.keys()
+        if duplicate:
+            parser.error(f"duplicate probes in {volume}: {sorted(duplicate)}")
+        probes.update(extra)
+    if args.only:
+        missing = set(args.only) - probes.keys()
+        if missing:
+            parser.error(f"missing probes: {sorted(missing)}")
+        probes = {name: probes[name] for name in args.only}
     CACHE.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=CACHE) as workdir:
         work = Path(workdir)

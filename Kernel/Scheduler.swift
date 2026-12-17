@@ -449,6 +449,9 @@ struct Scheduler {
 
     @discardableResult
     private mutating func post(_ signal: UInt64, to index: Int, notice: SignalNotice = .init()) -> Bool {
+        // Finishing a child already wakes waiters. Most parents ignore
+        // SIGCHLD, so check that disposition before copying their task.
+        if signal == 20 && slots.span[index]?.process.signals.ignored(20) == true { return true }
         guard var target = slots[index] else { return true }
         if case .zombie = target.state { return true }
         let accepted = postProcess(signal, to: &target.process, notice: notice)
@@ -1147,7 +1150,7 @@ struct Scheduler {
                 case 4, 6, 56, 90, 92, 121, 575:
                     terminalEvents(&task)
                     wakeIO()
-                case 3, 27...30, 98, 120, 131, 133, 134, 541, 587: wakeIO()
+                case 3, 27...30, 98, 120, 131, 133, 134, 539, 541, 587: wakeIO()
                 default: break
                 }
             }
@@ -1212,7 +1215,18 @@ struct Scheduler {
                             return i
                         }
                         continue
-                    case .waiting, .suspended: continue
+                    case .waiting, .suspended, .message: continue
+                    case .timer(let due):
+                        if due > now {
+                            earliest = min(earliest ?? due, due)
+                            continue
+                        }
+                    case .umtx, .parked, .semaphore, .signalWait:
+                        guard let due = slots[i]!.timeout else { continue }
+                        if due > now {
+                            earliest = min(earliest ?? due, due)
+                            continue
+                        }
                     default: break
                     }
                 }

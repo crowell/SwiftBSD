@@ -22,8 +22,10 @@ struct LocalAddress {
     private var count = 0
 
     mutating func load(_ address: UInt64, length: UInt64) -> UInt64? {
-        guard length > 2, length <= 106 else { return 22 }
+        guard length <= 255 else { return 63 } // SOCK_MAXADDRLEN
+        guard length >= 2 else { return 22 }
         guard let family = UserSpace.read(address, length, { data in
+            guard length <= 106 else { return data[1] }
             size = length
             count = 0
             while count < data.count - 2 && data[count + 2] != 0 {
@@ -33,7 +35,7 @@ struct LocalAddress {
             return data[1]
         }) else { return 14 }
         guard family == 1 else { return 47 }
-        return count == 0 ? 2 : nil
+        return length > 2 && length <= 106 ? nil : 22
     }
 
     func path<T>(_ body: (Span<UInt8>) -> T) -> T {
@@ -308,7 +310,9 @@ struct LocalStreams {
         return inode
     }
 
-    func canBind(_ index: Int) -> Bool { streams[index].bound == nil && streams[index].endpoint == nil }
+    // An inout borrow avoids materializing the entire InlineArray on
+    // each lookup. These accessors only inspect a single stream.
+    mutating func canBind(_ index: Int) -> Bool { streams.span[index].bound == nil && streams.span[index].endpoint == nil }
 
     mutating func bind(_ index: Int, inode: Int, address: LocalAddress) {
         streams[index].bound = inode
@@ -323,9 +327,13 @@ struct LocalStreams {
         return .value(0)
     }
 
+    mutating func connectError(_ index: Int) -> UInt64? {
+        if streams[index].listener != nil { return 45 }
+        return streams[index].endpoint == nil ? nil : 56
+    }
+
     mutating func connect(_ index: Int, inode: Int, credentials: LocalPeer) -> ResultCode {
-        guard streams[index].listener == nil else { return .error(45) }
-        guard streams[index].endpoint == nil else { return .error(56) }
+        if let error = connectError(index) { return .error(error) }
         for i in 0..<streams.count where streams[i].bound == inode {
             let n = streams[i].waiting
             guard let server = streams[i].listener, n < streams[i].backlog else { return .error(61) }
@@ -365,17 +373,17 @@ struct LocalStreams {
         return .value(UInt64(child))
     }
 
-    func poll(_ index: Int, _ events: UInt16) -> UInt16 {
-        if let endpoint = streams[index].endpoint { return Pipes.poll(endpoint, events) }
-        return streams[index].waiting > 0 ? events & 0x41 : 0
+    mutating func poll(_ index: Int, _ events: UInt16) -> UInt16 {
+        if let endpoint = streams.span[index].endpoint { return Pipes.poll(endpoint, events) }
+        return streams.span[index].waiting > 0 ? events & 0x41 : 0
     }
 
-    func count(_ index: Int) -> UInt64 {
-        guard let endpoint = streams[index].endpoint else { return 0 }
+    mutating func count(_ index: Int) -> UInt64 {
+        guard let endpoint = streams.span[index].endpoint else { return 0 }
         return Pipes.count(endpoint)
     }
 
-    func suppressesSignal(_ index: Int) -> Bool { streams[index].noSignal }
+    mutating func suppressesSignal(_ index: Int) -> Bool { streams.span[index].noSignal }
 
     private mutating func option(_ index: Int, _ r: UserFrame) -> ResultCode {
         let level = r.x1 & 0xffff_ffff, option = r.x2 & 0xffff_ffff

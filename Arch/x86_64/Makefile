@@ -195,7 +195,7 @@ smoke-abi: $(OUT)/Full.img $(OUT)/abi.img $(MACHINE)
 	python3 Tests/threads.py run-abi $(X86_DEVICES) $(X86_VOLUME) -nic none
 
 .PHONY: smoke-ipc
-$(OUT)/ipc.img: Tests/threads.py Tests/rights.c Tests/pty.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+$(OUT)/ipc.img: Tests/threads.py Tests/rights.c Tests/pty.c Tests/socketat.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
 	python3 Tests/threads.py build-ipc $(CLANG) $(OUT)/base.txz $@
 smoke-ipc: $(OUT)/Xfce.img $(OUT)/ipc.img $(MACHINE)
 	python3 Tests/threads.py run-ipc $(X86_DEVICES) $(X86_VOLUME) -nic none

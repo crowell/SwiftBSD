@@ -3978,12 +3978,32 @@ extension Filesystem {
         return Table.access { $0.local.suppressesSignal(index) }
     }
 
-    private func localPath(_ index: Int, _ r: UserFrame, uid: UInt64, pid: UInt64) -> ResultCode {
+    // bindat/connectat prepend a signed directory descriptor. Preserve the
+    // caller's sockaddr for getsockname even after a rename of the directory.
+    private func localPath(_ r: UserFrame, uid: UInt64, pid: UInt64) -> ResultCode? {
+        let at = r.x8 == 538 || r.x8 == 539
+        let binding = r.x8 == 104 || r.x8 == 538
+        let dir = at ? Int(Int32(truncatingIfNeeded: r.x0)) : -100
+        let socket = node(Int(Int32(truncatingIfNeeded: at ? r.x1 : r.x0)))
+        if !at {
+            // Other protocols handle ordinary bind and connect themselves.
+            guard case .local = socket else { return nil }
+        }
+        let length = (at ? r.x3 : r.x2) & 0xffff_ffff
         var address = LocalAddress()
-        if let error = address.load(r.x1, length: r.x2 & 0xffff_ffff) { return .error(error) }
-        let binding = r.x8 == 104
-        if binding && !Table.access({ $0.local.canBind(index) }) { return .error(22) }
-        let resolved = address.path { resolve($0, uid: uid, follow: !binding) }
+        if let error = address.load(at ? r.x2 : r.x1, length: length) { return .error(error) }
+        guard let socket else { return .error(9) }
+        guard case .local(let index, _, _) = socket else {
+            return .error(socket.mode & 0o170000 == 0o140000 ? 45 : 38)
+        }
+        if binding {
+            guard Table.access({ $0.local.canBind(index) }) else { return .error(22) }
+        } else if let error = Table.access({ $0.local.connectError(index) }) {
+            return .error(error)
+        }
+        let resolved = address.path {
+            resolve($0, at: dir, allowEmpty: !binding && dir != -100, uid: uid, follow: !binding)
+        }
         switch resolved {
         case .error(let error): return .error(error)
         case .found(let node):
@@ -4067,6 +4087,7 @@ extension Filesystem {
     mutating func localCall(_ r: UserFrame, uid: UInt64, pid: UInt64, realUID: UInt64? = nil, realGID: UInt64? = nil) -> ResultCode? {
         switch r.x8 {
         case 135: return socketpair(r, uid: uid, pid: pid)
+        case 98, 104, 538, 539: return localPath(r, uid: uid, pid: pid)
         case 97:
             let type = r.x1 & 0xffff_ffff
             guard r.x0 & 0xffff_ffff == 1, type & ~0x7000_0000 == 1 else { return nil }
@@ -4075,14 +4096,13 @@ extension Filesystem {
                 guard let index = streams.open() else { return .error(55) }
                 return .value(UInt64(index))
             }
-        case 3, 4, 27...32, 54, 98, 104...106, 118, 120, 121, 133, 134, 541: break
+        case 3, 4, 27...32, 54, 105, 106, 118, 120, 121, 133, 134, 541: break
         default: return nil
         }
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot), case .local(let index, _, _) = file.node else { return nil }
         switch r.x8 {
-        case 98, 104: return localPath(index, r, uid: uid, pid: pid)
         case 106:
             let who = LocalPeer(uid: uid, pid: pid, groups: groups)
             return Table.access { $0.local.listen(index, backlog: Int32(truncatingIfNeeded: r.x1), credentials: who) }

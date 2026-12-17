@@ -158,7 +158,7 @@ struct PosixMQ {
         collect(i)
     }
 
-    func permissions(_ i: Int) -> FilePermissions { queues[i]!.attributes }
+    mutating func permissions(_ i: Int) -> FilePermissions { queues.span[i]!.attributes }
     mutating func change(_ i: Int, _ r: UserFrame, uid: UInt64, groups: GroupSet) -> ResultCode {
         if r.x8 == 123 { return queues[i]!.attributes.chown(r.x1, r.x2, user: uid, groups: groups) }
         guard r.x8 == 124 else { return .error(45) }
@@ -167,8 +167,8 @@ struct PosixMQ {
         return .value(0)
     }
 
-    func stat(_ i: Int, _ address: UInt64) -> ResultCode {
-        let q = queues[i]!
+    mutating func stat(_ i: Int, _ address: UInt64) -> ResultCode {
+        let q = queues.span[i]!
         return UserSpace.write(address, 224) { b in
             b.update(repeating: 0)
             b.put(24, 0o010000 | q.attributes.mode, width: 2)
@@ -181,9 +181,9 @@ struct PosixMQ {
         } ? .value(0) : .error(14)
     }
 
-    func attributes(_ i: Int, _ address: UInt64, flags: UInt32) -> ResultCode {
+    mutating func attributes(_ i: Int, _ address: UInt64, flags: UInt32) -> ResultCode {
         guard address != 0 else { return .value(0) }
-        let q = queues[i]!
+        let q = queues.span[i]!
         return UserSpace.write(address, 64) { b in
             b.update(repeating: 0)
             b.put(0, UInt64(flags & 4))
@@ -193,8 +193,8 @@ struct PosixMQ {
         } ? .value(0) : .error(14)
     }
 
-    func readiness(_ i: Int, events: UInt16) -> UInt16 {
-        let q = queues[i]!
+    mutating func readiness(_ i: Int, events: UInt16) -> UInt16 {
+        let q = queues.span[i]!
         return events & ((q.count > 0 ? 0x41 : 0) | (q.count < q.maximum ? 4 : 0))
     }
 
@@ -221,7 +221,7 @@ struct PosixMQ {
         return .done(.value(0))
     }
 
-    private func waiting(_ tid: UInt64) -> Int? {
+    private mutating func waiting(_ tid: UInt64) -> Int? {
         for j in 0..<waiters.count where waiters[j]?.tid == tid { return j }
         return nil
     }
@@ -283,8 +283,8 @@ struct PosixMQ {
         return .done(.error(flags & 4 != 0 ? 35 : timeoutError ?? 12))
     }
 
-    private func ready(_ w: Wait) -> Bool {
-        let q = queues[w.index]!
+    private mutating func ready(_ w: Wait) -> Bool {
+        let q = queues.span[w.index]!
         return w.message == nil ? q.count > 0 : q.count < q.maximum
     }
 

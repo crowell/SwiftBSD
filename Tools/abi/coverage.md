@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 293 | 4 | 117 |
-| native | arm64 | 414 | 290 | 4 | 120 |
+| native | amd64 | 414 | 295 | 4 | 115 |
+| native | arm64 | 414 | 292 | 4 | 118 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -369,8 +369,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 535 | `cap_ioctls_get` | absent | absent | — |
 | 536 | `cap_fcntls_limit` | absent | absent | — |
 | 537 | `cap_fcntls_get` | absent | absent | — |
-| 538 | `bindat` | absent | absent | — |
-| 539 | `connectat` | absent | absent | — |
+| 538 | `bindat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 539 | `connectat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 540 | `chflagsat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 541 | `accept4` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 542 | `pipe2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |

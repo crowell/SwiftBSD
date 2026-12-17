@@ -34,6 +34,14 @@ static _Thread_local volatile int local = 47;
 static _Thread_local volatile sig_atomic_t received;
 static long parked_tid;
 
+// GENERIC dynamically reprioritizes timeshare threads. SwiftBSD keeps
+// the requested priority fixed, which must round-trip exactly here.
+static int
+timeshare(unsigned actual, unsigned requested)
+{
+    return getenv("STOCK_FREEBSD_TEST") ? actual <= 167 : actual == requested;
+}
+
 static void
 thread_info(void)
 {
@@ -49,8 +57,8 @@ thread_info(void)
     CHECK(rtprio_thread(RTP_SET, tid, &value) == 0);
     value.prio = 5;
     CHECK(rtprio_thread(RTP_SET, parked_tid, &value) == 0);
-    CHECK(rtprio(RTP_LOOKUP, 0, &value) == 0 && value.prio == 13);
-    CHECK(rtprio(RTP_LOOKUP, getpid(), &value) == 0 && value.prio == 5);
+    CHECK(rtprio(RTP_LOOKUP, 0, &value) == 0 && timeshare(value.prio, 13));
+    CHECK(rtprio(RTP_LOOKUP, getpid(), &value) == 0 && timeshare(value.prio, 5));
     CHECK(sysctl(mib, 4, rows, &length, NULL, 0) == 0 && length == sizeof(rows[0]));
     CHECK(rows[0].ki_numthreads == 2);
     mib[2] |= KERN_PROC_INC_THREAD;
@@ -60,13 +68,13 @@ thread_info(void)
     CHECK(rows[i].ki_tid == parked_tid && rows[1 - i].ki_tid == tid);
     CHECK(strcmp(rows[i].ki_tdname, "abcdefghijklmnop") == 0);
     CHECK(strcmp(rows[i].ki_moretdname, "qrs") == 0);
-    CHECK(rows[i].ki_pri.pri_user == PRI_MIN_TIMESHARE + 5);
-    CHECK(rows[1 - i].ki_pri.pri_user == PRI_MIN_TIMESHARE + 13);
+    CHECK(timeshare(rows[i].ki_pri.pri_user - PRI_MIN_TIMESHARE, 5));
+    CHECK(timeshare(rows[1 - i].ki_pri.pri_user - PRI_MIN_TIMESHARE, 13));
     CHECK(thr_set_name(parked_tid, NULL) == 0);
     CHECK(sysctl(mib, 4, rows, &length, NULL, 0) == 0 && rows[i].ki_tdname[0] == 0);
     value.prio = 27;
     CHECK(rtprio(RTP_SET, getpid(), &value) == 0);
-    CHECK(rtprio_thread(RTP_LOOKUP, tid, &value) == 0 && value.prio == 27);
+    CHECK(rtprio_thread(RTP_LOOKUP, tid, &value) == 0 && timeshare(value.prio, 27));
     CHECK(rtprio_thread(RTP_SET, tid, &original) == 0);
 }
 
@@ -91,7 +99,7 @@ parked(void *unused)
     // A wake sent after sem_post but before thr_suspend is remembered.
     CHECK(thr_suspend(&timeout) == 0);
     struct rtprio value;
-    CHECK(rtprio_thread(RTP_LOOKUP, 0, &value) == 0 && value.prio == 27);
+    CHECK(rtprio_thread(RTP_LOOKUP, 0, &value) == 0 && timeshare(value.prio, 27));
     CHECK(received == 0);
     CHECK(pthread_sigmask(SIG_UNBLOCK, &set, NULL) == 0);
     CHECK(received == SIGUSR1);
@@ -123,7 +131,7 @@ explicit_normal(void *unused)
 {
     struct rtprio priority;
     CHECK(rtprio_thread(RTP_LOOKUP, 0, &priority) == 0);
-    CHECK(priority.type == RTP_PRIO_NORMAL && priority.prio == 39);
+    CHECK(priority.type == RTP_PRIO_NORMAL && timeshare(priority.prio, 39));
     return unused;
 }
 
@@ -137,16 +145,20 @@ thread_arguments(void)
     pthread_t thread;
     long tid;
 
-    // A short thr_param still supplies its last partial field.
+    // Poison a byte below the top one, which arm64 can ignore. Omitting
+    // the final two bytes of thr_param must zero-extend the rtp pointer.
     CHECK(thr_new(&param, 65) == -1 && errno == EINVAL);
     param.flags = 0;
     param.rtp = &value;
-    ((unsigned char *)&param.rtp)[7] = 0xff;
+    ((unsigned char *)&param.rtp)[6] = 0xff;
     CHECK(thr_new(&param, 80) == -1 && errno == EFAULT);
-    CHECK(thr_new(&param, 79) == -1 && errno == EINVAL);
+    CHECK(thr_new(&param, 78) == -1 && errno == EINVAL);
     value.type = RTP_PRIO_FIFO;
-    int denied = geteuid() == 0 ? EOPNOTSUPP : EPERM;
-    CHECK(thr_new(&param, 79) == -1 && errno == denied);
+    // GENERIC allows root to request FIFO. Force EFAULT before creating a
+    // new thread there. SwiftBSD rejects the scheduling policy first.
+    param.child_tid = (long *)1;
+    int denied = geteuid() != 0 ? EPERM : getenv("STOCK_FREEBSD_TEST") ? EFAULT : EOPNOTSUPP;
+    CHECK(thr_new(&param, 78) == -1 && errno == denied);
     CHECK(rtprio_thread(RTP_LOOKUP, 0, &original) == 0);
     value = (struct rtprio){ RTP_PRIO_NORMAL, 39 };
     CHECK(rtprio_thread(RTP_SET, 0, &value) == 0);

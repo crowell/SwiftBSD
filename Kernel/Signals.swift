@@ -103,7 +103,7 @@ struct SignalState {
     var saved: Mask?
 
     func ignored(_ signal: UInt64) -> Bool {
-        let handler = actions[Int(signal - 1)].handler
+        let handler = actions.span[Int(signal - 1)].handler
         if handler != 0 { return handler == 1 }
         switch signal {
         case 16, 19, 20, 28, 29: return true
