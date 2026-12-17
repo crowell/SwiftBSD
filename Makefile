@@ -234,14 +234,22 @@ check-all:
 
 # Link the VM invariants only into dedicated test images. Then run the normal
 # user-mode demo to ensure the test left all pages and frames usable.
-.PHONY: check-vm
-.build/vm.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h Makefile | .build
-	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS -emit-object $(filter %.swift,$^) -o $@
+.PHONY: check-vm check-vm-full
+.build/vm-full.o: VM_FLAGS = -DFULL_BASE -DSINGLE_USER
+.build/vm.o .build/vm-full.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS $(VM_FLAGS) -emit-object $(filter %.swift,$^) -o $@
 .build/vm.elf: .build/vm.o Arch/kernel.ld $(OBJS)
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(OBJS) $<
 check-vm: .build/vm.elf $(QEMU_DEP)
 	python3 Tests/boot.py --vm $(QEMU) $(QFLAGS) -kernel $<
 	$(MAKE) -f Arch/x86_64/Makefile check-vm
+
+.build/vm-full.elf: .build/vm-full.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+check-vm-full: .build/vm-full.elf .build/base.img $(QEMU_DEP)
+	python3 Tests/boot.py --vm-full $(QEMU) $(subst 512M,2G,$(QFLAGS)) -kernel $< \
+	    -device loader,file=.build/base.img,addr=0x80000000,force-raw=on
+	$(MAKE) -f Arch/x86_64/Makefile check-vm-full
 
 .PHONY: audit-base
 .build/base-executables: Tests/BaseExecutables.swift Kernel/BaseImage.swift Kernel/ELF.swift Kernel/InitialStack.swift | .build

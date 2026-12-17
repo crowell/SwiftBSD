@@ -98,8 +98,64 @@ enum MemoryChecks {
               UserSpace.change(base, size, nil), UserSpace.availableFrames == initial,
               place(size) == base else { Console.failure("VM cleanup") }
         exhaustion(base: base, page: page, initial: initial)
+        #if FULL_BASE
+        guard World.withFile("/bin/sh", { text($0, base: base, page: page, initial: initial) }) != nil
+        else { Console.failure("VM missing shell") }
+        Console.write("VM immutable text passed\n")
+        #endif
         Console.write("VM checks passed\n")
     }
+
+    #if FULL_BASE
+    private static func text(_ file: Span<UInt8>, base: UInt64, page: UInt64, initial: Int) {
+        // One whole RX page, one private tail. The next file byte must
+        // not leak into padding, even after a protection change and fork.
+        guard file.count > page * 2 else { Console.failure("VM short shell") }
+        let tail = base + page
+        let prefix = file.extracting(0..<(Int(page) + 1))
+        guard UserSpace.reserveGuard(base, 2 * page),
+              UserSpace.installMapping(base, 2 * page, 5, prefix, replacing: true),
+              UserSpace.availableFrames == initial - 1,
+              UserSpace.change(base, page, 0), UserSpace.clone(into: 1),
+              UserSpace.availableFrames == initial - 2 else { Console.failure("VM text charge") }
+        UserSpace.activate(1)
+        guard !UserSpace.accessible(base, 1), !UserSpace.change(base, page, 3),
+              UserSpace.change(base, page, 5), !UserSpace.inheritZero(base, page),
+              !UserSpace.splitWrite(base), !UserSpace.write(base, 1, { _ in }),
+              UserSpace.read(base, 1, { $0[0] }) == 0x7f,
+              UserSpace.read(tail, 1, { $0[0] }) == file[Int(page)],
+              UserSpace.read(tail + 1, page - 1, { bytes in
+                  for i in 0..<bytes.count where bytes[i] != 0 { return false }
+                  return true
+              }) == true else { Console.failure("VM inherited text") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.change(base, 2 * page, nil), UserSpace.availableFrames == initial,
+              UserSpace.installMapping(base, page, 5, file.extracting(1..<file.count), replacing: false),
+              UserSpace.read(base, 1, { $0[0] }) == file[1],
+              UserSpace.installMapping(tail, page, 3, file, replacing: false),
+              UserSpace.availableFrames == initial - 2,
+              UserSpace.write(tail, 1, { $0[0] = 0 }), file[0] == 0x7f
+        else { Console.failure("VM private image copies") }
+
+        // exec replaces both private copies. Count pages of the real ELF
+        // independently, charging partial RX pages at both segment edges.
+        guard let image = ELFImage.parse(file, machine: Platform.machine), UserSpace.load(image, file)
+        else { Console.failure("VM ELF load") }
+        var charged = (2 << 20) / Int(page) + 1 // stack and trampoline
+        for i in 0..<image.phnum {
+            guard let s = image.segment(at: i, in: file), s.memorySize > 0 else { continue }
+            var va = s.address & ~(page - 1)
+            while va < s.address + s.memorySize {
+                if s.flags != 5 || va < s.address || va + page > s.address + s.fileSize { charged += 1 }
+                va += page
+            }
+        }
+        guard UserSpace.availableFrames == initial - charged else { Console.failure("VM ELF text charge") }
+        UserSpace.destroy(0)
+        guard UserSpace.availableFrames == initial else { Console.failure("VM ELF cleanup") }
+    }
+    #endif
 
     // 16 owners of a 16 MiB region commit the entire 256 MiB budget.
     // Leave one process slot empty to exercise a failed fork.

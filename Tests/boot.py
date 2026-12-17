@@ -17,7 +17,7 @@ if sys.argv[1] == "--vm":
 
 system = sys.argv[1] == "--system"
 login = system or sys.argv[1] == "--login"
-world = login or sys.argv[1] == "--world"
+world = login or sys.argv[1] in ("--world", "--vm-full")
 init = world or sys.argv[1] == "--init"
 argv = sys.argv[2:] if init else sys.argv[1:]
 commands = (b'echo "shell=$((13*7))"\n/rescue/echo external\n/bin/ls -1 /\n'
@@ -140,6 +140,8 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             sys.exit("Unexpected user exit status")
         required = [b"hello SwiftBSD", b"FreeBSD shell", b"42", b"/"]
     if world:
+        if sys.argv[1] == "--vm-full":
+            required += [b"VM immutable text passed", b"VM checks passed"]
         if b"5001" not in [line.strip() for line in lines]:
             sys.exit("Long execve argument did not survive page boundaries")
         required += [b"affinity=0", b"pid -1 mask: 0", b"FreeBSD base mounted read-only", b"hw.pagesize: 4096", b"full-tree",
