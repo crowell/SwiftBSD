@@ -586,6 +586,7 @@ smoke-packages: override NET = -netdev user,id=net0,restrict=on
 smoke-packages: COMMAND = python3 -B Tests/packages.py arm64
 packages smoke-packages: .build/packages$(ARM_ACCEL_SUFFIX).elf .build/pkg/aarch64/root.img $(QEMU_DEP)
 	$(if $(filter packages,$@),python3 Tools/data-disk.py --packages "$(DATA_DISK)")
+	@$(if $(filter packages,$@),echo "Local packages only. For the FreeBSD catalogue run python3 Tools/run.py --packages --apps --fetch --arch arm64 on the host.")
 	$(COMMAND) $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET) $(DISK_FLAGS) $(ARM_BLOCK)
 
 packages-x86_64 smoke-packages-x86_64:

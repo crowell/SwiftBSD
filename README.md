@@ -52,7 +52,8 @@ df -hi /data
 ```
 
 **If pkg prints “Updating Local repository catalogue”**, shut down the
-old guest by pressing Return in the host terminal. Update your checkout
+old Xfce guest by pressing Return in the host terminal. For the serial
+profile, run `sync && /sbin/reboot -pq` in the guest. Update your checkout
 and run the command above. The new interactive package desktop uses
 `FreeBSD-ports` by default. It has its own persistent disk at
 `.local/xfce-repo-arm64.raw` or `.local/xfce-repo-x86_64.raw`.
@@ -84,9 +85,14 @@ run as root. Only use software you trust.
 
 ## Install FreeBSD packages in a serial guest
 
-After the compiler setup below, use the serial package profile. It boots the
-FreeBSD release through init, rc and login. The first build uses curl,
-OpenSSL and zstd to verify the quarterly catalogue and selected archives.
+The `make packages` targets use only the small **Local** repository.
+To install Vim, Neovim or other quarterly packages, run
+[`python3 Tools/run.py --packages --apps --fetch`](#install-from-xfce-terminal)
+on the host. The serial and Xfce guests have separate disks.
+
+After the compiler setup below, the serial profile boots FreeBSD through
+init, rc and login. The first build uses curl, OpenSSL and zstd to verify
+the quarterly catalogue and selected archives.
 
 | Guest | Host command | Persistent volume |
 | --- | --- | --- |

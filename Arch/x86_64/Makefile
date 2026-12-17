@@ -275,4 +275,5 @@ smoke-packages: override NET = -netdev user,id=net0,restrict=on
 smoke-packages: COMMAND = python3 -B Tests/packages.py amd64
 packages smoke-packages: $(OUT)/Packages.img .build/pkg/amd64/root.img $(MACHINE)
 	$(if $(filter packages,$@),python3 Tools/data-disk.py --packages "$(DATA_DISK)")
+	@$(if $(filter packages,$@),echo "Local packages only. For the FreeBSD catalogue run python3 Tools/run.py --packages --apps --fetch --arch x86_64 on the host.")
 	$(COMMAND) $(X86_DEVICES) $(X86_VOLUME) $(X86_NET) $(DISK_FLAGS) $(X86_BLOCK)
