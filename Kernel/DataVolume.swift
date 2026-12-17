@@ -38,7 +38,26 @@ struct DataVolume {
     private var bank: UInt64 = 0
     private var generation: UInt64 = 0
     var mounted: Bool { generation != 0 }
+    #if PACKAGES
+    private(set) var dirty = false
+    // Which banks have received this slot since its last modification?
+    // The cache starts empty even on a successful mount. Only the sector
+    // payload is reusable. Every commit still publishes a full directory.
+    private struct Copy {
+        var banks: UInt8 = 0
+        var size = 0
+        var checksum: UInt64 = 0
+    }
+    private var copies = InlineArray<128, Copy>(repeating: Copy())
+
+    mutating func changed(_ index: Int) {
+        precondition(Self.slots.contains(index))
+        copies[index - Self.slots.lowerBound].banks = 0
+        dirty = true
+    }
+    #else
     var dirty = false
+    #endif
 
     // Disk payloads start after the 32 volatile 64 KiB slots in RAM.
     static func offset(_ index: Int) -> Int {
@@ -239,6 +258,14 @@ struct DataVolume {
             record.storeWord(item.times.birth.nanos, at: offset + 376)
             #endif
             if item.size == 0 { continue }
+            #if PACKAGES
+            let n = i - Self.slots.lowerBound
+            let bit: UInt8 = start == 1 ? 1 : 2
+            if copies[n].banks & bit != 0 && copies[n].size == item.size {
+                record.storeWord(copies[n].checksum, at: offset + 40)
+                continue
+            }
+            #endif
             let checksum = Self.contents(bytes, i, item.size) { data -> UInt64? in
                 if kind == 2 && !Self.validLink(data) { return nil }
                 var cursor = 0
@@ -255,6 +282,11 @@ struct DataVolume {
             }
             guard let checksum else { return false }
             record.storeWord(checksum, at: offset + 40)
+            #if PACKAGES
+            if copies[n].size != item.size { copies[n].banks = 0 }
+            copies[n].size = item.size
+            copies[n].checksum = checksum
+            #endif
         }
         guard VirtioBlock.write(start + 1, from: directory.span), VirtioBlock.flush() else { return false }
         let magic = Self.magic.utf8Span.span
@@ -264,6 +296,17 @@ struct DataVolume {
         fields.storeWord(Self.crc(directory.span), at: 16)
         fields.storeWord(Self.crc(fields.span.extracting(0..<24)), at: 24)
         guard VirtioBlock.write(start, from: header.span), VirtioBlock.flush() else { return false }
+        #if PACKAGES
+        // Only a flushed bank can be reused. The other bank stays intact
+        // even when the final header write fails.
+        let flushed: UInt8 = start == 1 ? 1 : 2
+        for i in Self.slots {
+            let n = i - Self.slots.lowerBound
+            let size = files[i].size
+            if files[i].name.count == 0 || size == 0 { copies[n].banks = 0 }
+            else { copies[n].banks |= flushed }
+        }
+        #endif
         generation += 1
         bank = start
         dirty = false

@@ -498,8 +498,8 @@ enum UserSpace {
     // already be borrowed when exec discards the old address space.
     private struct FileViews {
         var pages = InlineArray<160, Int>(repeating: 0)
-        var writers = 0
-        var modified = false
+        var writers = InlineArray<160, Int>(repeating: 0)
+        var modified = InlineArray<160, Bool>(repeating: false)
     }
     private nonisolated(unsafe) static var views = FileViews()
 
@@ -507,9 +507,9 @@ enum UserSpace {
         unsafe views.pages[index] != 0
     }
 
-    static func needsFileSync() -> Bool {
-        let changed = unsafe views.modified || views.writers > 0
-        unsafe views.modified = false
+    static func needsFileSync(_ index: Int) -> Bool {
+        let changed = unsafe views.modified[index] || views.writers[index] > 0
+        unsafe views.modified[index] = false
         return changed
     }
 
@@ -522,8 +522,8 @@ enum UserSpace {
         let delta = adding ? 1 : -1
         unsafe views.pages[i] += delta
         if DataVolume.slots.contains(i) && readProtected(backing) != backing {
-            unsafe views.writers += delta
-            unsafe views.modified = true
+            unsafe views.writers[i] += delta
+            unsafe views.modified[i] = true
         }
         return true
     }

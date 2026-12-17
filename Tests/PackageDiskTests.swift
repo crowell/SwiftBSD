@@ -66,6 +66,7 @@ struct PackagePayload {
 enum VirtioBlock {
     static var fixture = Data()
     static var sectors: UInt64 { UInt64(fixture.count / 512) }
+    static var transferred = 0
     static var writes = [UInt64: [UInt8]]()
     static func start() -> Bool { true }
     static func flush() -> Bool { true }
@@ -84,6 +85,7 @@ enum VirtioBlock {
     static func write(_ sector: UInt64, from data: Span<UInt8>) -> Bool {
         precondition(data.count > 0 && data.count <= 65536 && data.count % 512 == 0)
         precondition(sector > 0 && sector + UInt64(data.count / 512) <= sectors)
+        transferred += data.count
         writes[sector] = (0..<data.count).map { data[$0] }
         return true
     }
@@ -124,11 +126,32 @@ struct PackageDiskTests {
         let target = "../lib/target"
         files[50].size = target.utf8.count
         for (i, byte) in target.utf8.enumerated() { bytes[link + i] = byte }
-        disk.dirty = true
+        disk.changed(50)
+        disk.changed(159)
         precondition(disk.commit(files, bytes) && !disk.dirty)
         let linkSector: UInt64 = 327681 + 129 + 18 * 2048
         precondition(VirtioBlock.writes[linkSector]![target.utf8.count...].allSatisfy { $0 == 0 })
 
+        // Warm both disjoint banks. The third commit must leave the
+        // untouched MiB slot alone while changing a different inode.
+        disk.changed(50)
+        precondition(disk.commit(files, bytes))
+        VirtioBlock.transferred = 0
+        disk.changed(50)
+        precondition(disk.commit(files, bytes))
+        precondition(VirtioBlock.transferred == 65536 + 3 * 512)
+        // Same-size data changes invalidate BOTH banks. Verify both by
+        // inspecting the actual writes, then restore the test pattern.
+        for value: UInt8 in [77, 0] {
+            bytes[file] = value
+            disk.changed(159)
+            precondition(disk.commit(files, bytes))
+            disk.changed(50)
+            precondition(disk.commit(files, bytes))
+            for bank in [UInt64(1), 327681] {
+                precondition(VirtioBlock.writes[bank + 129 + 127 * 2048]![0] == value)
+            }
+        }
         bytes[file + size - 1] = 0
         bytes[link] = 0
         disk = DataVolume()
@@ -138,7 +161,8 @@ struct PackageDiskTests {
         for i in 0..<size { precondition(bytes[file + i] == UInt8(truncatingIfNeeded: i + i / 65536)) }
         precondition(files[50].isSymlink && !files[50].isDirectory && files[50].parent == 32)
         precondition(bytes.withBytes(link..<(link + files[50].size)) { $0.equals(target) })
-        disk.dirty = true
+        disk.changed(50)
+        disk.changed(159)
         bytes[link] = 0
         precondition(!disk.commit(files, bytes))
         bytes[link] = 46

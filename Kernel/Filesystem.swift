@@ -1199,12 +1199,14 @@ struct Filesystem {
         var failed = false
         // Batch package extraction and SQLite writes until a durability
         // barrier. Failure leaves the previous bank available on cold boot.
-        private mutating func snapshot(_ index: Int, payload: Bool) { disk.dirty = true }
+        private mutating func snapshot(_ index: Int, payload: Bool) { disk.changed(index) }
 
         mutating func commitPending() -> Bool { !failed }
 
         mutating func flush() -> Bool {
-            if UserSpace.needsFileSync() { disk.dirty = true }
+            // Include a mapping removed since the previous barrier, and
+            // every live mapping that could still acquire write access.
+            for i in DataVolume.slots where UserSpace.needsFileSync(i) { disk.changed(i) }
             guard !failed && disk.commit(volume, bytes) else { failed = true; return false }
             return true
         }
