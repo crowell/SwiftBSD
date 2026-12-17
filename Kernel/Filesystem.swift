@@ -3785,7 +3785,11 @@ struct Filesystem {
         }
         if op == .set || op == .get, r.x4 > Int.max { return .error(22) }
         if entry.mount == 1 && op.changes { return .error(30) }
-        guard entry.mount == 3, let i = entry.watchIndex else { return .error(45) }
+        // Both the built-in tmpfs and nmount-created tmpfs use the volatile
+        // inode table. A synthetic fdescfs root also has a slot but no EAs.
+        guard let i = entry.watchIndex, !Table.onDisk(i),
+              i < 0 ? entry.mount == 3 : Table.withVolume({ !$0[i].descriptorRoot })
+        else { return .error(45) }
         switch entry.mode & 0o170000 {
         case 0o040000, 0o100000, 0o120000: break
         default: return .error(45)
@@ -3794,6 +3798,7 @@ struct Filesystem {
         if namespace == 1 {
             if let e = entry.access(op.changes ? 2 : 4, uid: uid, groups: groups) { return .error(e) }
         } else if namespace != 2 || uid != 0 { return .error(1) }
+        else if op.changes && entry.mountReadOnly { return .error(30) }
         return Table.access { table in
             let result = table.attributes.apply(
                 op, index: i, namespace: UInt8(namespace), name: name.bytes.span.extracting(0..<name.count),

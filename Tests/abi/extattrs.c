@@ -1,10 +1,14 @@
 // Exercise all twelve native FreeBSD extended attribute calls on a scratch vnode.
 #include <sys/types.h>
 #include <sys/extattr.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -15,6 +19,89 @@
         return 1;                                                       \
     }                                                                   \
 } while (0)
+
+#define ERROR(call, e) CHECK((call) == -1 && errno == (e))
+#define ARG(s) { (void *)(s), strlen(s) + 1 }
+
+static int
+unprivileged(int fd)
+{
+    const int user = EXTATTR_NAMESPACE_USER, system = EXTATTR_NAMESPACE_SYSTEM;
+    CHECK(setuid(65534) == 0);
+    // The inherited descriptor is writable, but the current credentials
+    // cannot read or write attributes on the root-owned 0600 file.
+    ERROR(extattr_get_fd(fd, user, "one", NULL, 0), EACCES);
+    ERROR(extattr_set_fd(fd, user, "one", "x", 1), EACCES);
+    ERROR(extattr_list_fd(fd, system, NULL, 0), EPERM);
+    ERROR(extattr_get_fd(fd, system, "one", NULL, 0), EPERM);
+    ERROR(extattr_set_fd(fd, system, "one", "x", 1), EPERM);
+    ERROR(extattr_delete_fd(fd, system, "one"), EPERM);
+    CHECK(extattr_list_file(".", user, NULL, 0) == 5);
+    ERROR(extattr_set_file(".", user, "root", "x", 1), EACCES);
+    return 0;
+}
+
+static int
+mounted(void)
+{
+    const int user = EXTATTR_NAMESPACE_USER, system = EXTATTR_NAMESPACE_SYSTEM;
+    char dir[] = "/tmp/ea.XXXXXX", buf[16];
+    CHECK(mkdtemp(dir) != NULL);
+    CHECK(extattr_set_file(dir, user, "root", "old", 3) == 3);
+    struct iovec opts[] = {
+        ARG("fstype"), ARG("tmpfs"), ARG("fspath"), ARG(dir),
+        ARG("mode"), ARG("0755"), ARG("from"), ARG("tmpfs"),
+    };
+    CHECK(nmount(opts, 8, MNT_NOSUID | MNT_NOEXEC) == 0 && chdir(dir) == 0);
+    ERROR(extattr_get_file(".", user, "root", NULL, 0), ENOATTR);
+    CHECK(extattr_set_file(".", user, "root", "new", 3) == 3);
+    int fd = open("file", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && link("file", "hard") == 0 && symlink("file", "alias") == 0);
+    CHECK(extattr_set_fd(fd, user, "one", "a", 1) == 1);
+    CHECK(extattr_set_file("hard", user, "two", "b", 1) == 1);
+    CHECK(extattr_set_fd(fd, system, "one", "s", 1) == 1);
+    CHECK(extattr_list_file("alias", user, buf, sizeof(buf)) == 8 && !memcmp(buf, "\003two\003one", 8));
+    CHECK(extattr_set_file("alias", user, "one", "ab", 2) == 2);
+    CHECK(extattr_list_fd(fd, user, buf, sizeof(buf)) == 8 && !memcmp(buf, "\003one\003two", 8));
+    CHECK(extattr_set_link("alias", user, "one", "l", 1) == 1);
+    CHECK(extattr_get_link("alias", user, "one", buf, sizeof(buf)) == 1 && buf[0] == 'l');
+    CHECK(extattr_get_file("hard", user, "one", buf, sizeof(buf)) == 2 && !memcmp(buf, "ab", 2));
+    CHECK(extattr_get_fd(fd, system, "one", buf, sizeof(buf)) == 1 && buf[0] == 's');
+    ERROR(extattr_get_fd(fd, 3, "one", NULL, 0), EPERM);
+    CHECK(mkfifo("fifo", 0600) == 0);
+    ERROR(extattr_set_file("fifo", user, "one", "v", 1), EOPNOTSUPP);
+    ERROR(extattr_list_file("fifo", user, NULL, 0), EOPNOTSUPP);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0)
+        _exit(unprivileged(fd));
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(extattr_delete_file("hard", user, "one") == 0);
+    ERROR(extattr_get_fd(fd, user, "one", NULL, 0), ENOATTR);
+    CHECK(close(fd) == 0 && chdir("/tmp") == 0 && unmount(dir, 0) == 0);
+    CHECK(extattr_get_file(dir, user, "root", buf, sizeof(buf)) == 3 && !memcmp(buf, "old", 3));
+
+    // A fresh mount must not inherit the previous mount's attributes.
+    CHECK(nmount(opts, 8, MNT_RDONLY) == 0);
+    CHECK(extattr_list_file(dir, user, NULL, 0) == 0);
+    ERROR(extattr_get_file(dir, user, "root", NULL, 0), ENOATTR);
+    ERROR(extattr_set_file(dir, user, "root", "x", 1), EROFS);
+    ERROR(extattr_delete_file(dir, user, "root"), EROFS);
+    if (getenv("STOCK_FREEBSD_TEST")) {
+        CHECK(extattr_set_file(dir, system, "root", "x", 1) == 1);
+        CHECK(extattr_delete_file(dir, system, "root") == 0);
+    } else {
+        ERROR(extattr_set_file(dir, system, "root", "x", 1), EROFS);
+        ERROR(extattr_delete_file(dir, system, "root"), EROFS);
+    }
+    CHECK(unmount(dir, 0) == 0);
+    CHECK(mount("fdescfs", dir, 0, NULL) == 0);
+    ERROR(extattr_list_file(dir, user, NULL, 0), EOPNOTSUPP);
+    ERROR(extattr_set_file(dir, user, "root", "x", 1), EOPNOTSUPP);
+    CHECK(unmount(dir, 0) == 0 && rmdir(dir) == 0);
+    return 0;
+}
 
 int
 main(void)
@@ -61,6 +148,8 @@ main(void)
     CHECK(extattr_set_file(path, user, "tag", "dir", 3) == 3);
     CHECK(extattr_get_file(path, user, "tag", NULL, 0) == 3);
     CHECK(rmdir(path) == 0);
+    if (geteuid() == 0)
+        CHECK(mounted() == 0);
     puts("extattrs probe passed");
     return 0;
 }

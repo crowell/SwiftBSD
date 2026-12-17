@@ -90,8 +90,10 @@ struct ExtendedAttributes {
 
     private mutating func replace(_ slot: Int, _ old: Range<Int>, _ namespace: UInt8, _ name: Span<UInt8>,
                                   _ value: Span<UInt8>) {
-        resize(slot, old, to: 4 + name.count + value.count)
-        let i = old.lowerBound
+        // FreeBSD tmpfs inserts at the head, even on replacement.
+        let i = slot * Self.capacity
+        if !old.isEmpty { resize(slot, old, to: 0) }
+        resize(slot, i..<i, to: 4 + name.count + value.count)
         bytes[i] = namespace
         bytes[i + 1] = UInt8(name.count)
         bytes[i + 2] = UInt8(truncatingIfNeeded: value.count)

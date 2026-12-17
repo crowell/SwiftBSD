@@ -211,7 +211,9 @@ on request, vary normal priorities and quantum under ULE, and allow root to
 select FIFO and round-robin scheduling. SwiftBSD checks its own stricter W^X
 policy, immediate reclamation and fixed scheduling behavior. FreeBSD UFS2
 can decline an atomic name exchange that the SwiftBSD temporary filesystem
-must complete. The ARM64 `sysarch` probe accepts a valid SVE vector length
+must complete. On a read-only tmpfs mount, FreeBSD allows root to change
+SYSTEM extended attributes. SwiftBSD enforces read-only access in both
+SYSTEM and USER namespaces. The ARM64 `sysarch` probe accepts a valid SVE vector length
 on stock kernels where the CPU supports it. SwiftBSD has no SVE context
 switching and must report `EINVAL`. The optional-call probe assumes GENERIC
 defaults, including resource accounting disabled and no third-party filesystem
