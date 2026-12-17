@@ -1,6 +1,6 @@
 // FreeBSD 15.2 LP64 sys/resource.h and sys/wait.h. Keep page ownership
 // separate from residency. Shared image and zero pages are resident in
-// each process, while a guard reservation has no backing page.
+// each process, while an uncommitted reservation has no backing page.
 struct MemoryUsage {
     #if arch(x86_64)
     // The break is dataBase + data. Fork copies these together, and
@@ -14,10 +14,10 @@ struct MemoryUsage {
     var peak: UInt64 = 0
 
     // Only called after the VM has validated and installed the whole range.
-    mutating func mapped(_ length: UInt64, guardOnly: Bool = false, replacing: Bool = false) {
+    mutating func mapped(_ length: UInt64, reservation: Bool = false, replacing: Bool = false) {
         let rounded = (length + 4095) & ~4095
         if !replacing { virtual += rounded }
-        if !guardOnly {
+        if !reservation {
             resident += rounded
             peak = max(peak, resident)
         }

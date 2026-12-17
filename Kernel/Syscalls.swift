@@ -296,15 +296,17 @@ struct Process {
                                            flags: flags, descriptor: fd, offset: r.x5)
             else { return .error(memory.error) }
             guard UserSpace.reserveGuard(va, r.x1) else { return .error(12) }
-            self.memory.mapped(r.x1, guardOnly: true)
+            self.memory.mapped(r.x1, reservation: true)
             anon = memory
             return .value(va)
         }
-        if options == 0x1012 { // fixed anonymous BSS on top of MAP_GUARD
+        if options == 0x1012 { // fixed anonymous overlay of a reservation
+            var error: UInt64 = 22
             guard fd == 0xffff_ffff, r.x5 == 0,
-                  UserSpace.installMapping(r.x0, r.x1, prot, nil, replacing: true)
-            else { return .error(22) }
-            self.memory.mapped(r.x1, replacing: true)
+                  UserSpace.installMapping(r.x0, r.x1, prot, nil, replacing: true,
+                                           outOfMemory: { error = 12 })
+            else { return .error(error) }
+            self.memory.mapped(r.x1, reservation: prot == 0, replacing: true)
             return .value(r.x0)
         }
         let sharedImage = options == 1 && fs.immutableFile(fd)
@@ -338,7 +340,7 @@ struct Process {
                                      flags: options, descriptor: fd, offset: r.x5)
         else { return .error(memory.error) }
         guard UserSpace.populate(va, r.x1, prot) else { return .error(12) }
-        self.memory.mapped(r.x1)
+        self.memory.mapped(r.x1, reservation: prot == 0)
         anon = memory
         return .value(va)
     }
@@ -409,10 +411,12 @@ struct Process {
         case 78: return UserSpace.queryMapping(r.x0, r.x1, flags: 0, vector: r.x2)
         case 73, 74:
             var error: UInt64 = 22
+            var added: UInt64 = 0
             let ok = UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2,
-                                      denied: { error = 13 }) { backed in
+                                      failure: { error = $0 }, committed: { added = $0 }) { backed in
                 memory.unmapped(resident: backed)
             }
+            if added != 0 { memory.mapped(added, replacing: true) }
             return ok ? .value(0) : .error(error)
         case 203, 204:
             return UserSpace.lock(r.x0, r.x1, limit: resources.lockLimit, unlocking: r.x8 == 204)

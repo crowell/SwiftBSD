@@ -887,6 +887,11 @@ enum UserSpace {
     // permission while hardware protects a shared frame from both views.
     private static let copyOnWrite = UserPage.guardEntry << 1
 
+    // A standalone software bit in an invalid leaf reserves an anonymous
+    // address without a physical page or COW credit. A real COW mapping
+    // always includes hardware valid bits. The supervisor alias stays zero.
+    private static let uncommitted = copyOnWrite
+
     private static func readProtected(_ bits: UInt64) -> UInt64 {
         #if arch(x86_64)
         bits & ~2
@@ -921,7 +926,7 @@ enum UserSpace {
             var bits = original & ~wired
             guard bits != 0 else { continue }
             precondition(RAM.get(to) == 0)
-            if bits == UserPage.guardEntry {
+            if bits == UserPage.guardEntry || bits == uncommitted {
                 RAM.set(to, bits)
                 continue
             }
@@ -1213,8 +1218,9 @@ enum UserSpace {
         }
     }
 
-    // Validate every page before changing any descriptor. Only MAP_GUARD
-    // permits an overlay, even if an ordinary mapping currently has PROT_NONE.
+    // Validate the whole range before a fixed overlay. Only reservations
+    // have no backing to release. Ordinary pages later protected with
+    // PROT_NONE retain their contents and cannot use this fast path.
     private static func mappingLimit(_ address: UInt64, _ count: UInt64, replacing: Bool) -> UInt64? {
         guard address >= AnonymousMemory.lowerBound, address < AnonymousMemory.upperBound,
               address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address else { return nil }
@@ -1224,7 +1230,8 @@ enum UserSpace {
         #endif
         var va = address
         while va < limit {
-            guard RAM.get(slot(va)) == (replacing ? UserPage.guardEntry : 0) else { return nil }
+            let bits = RAM.get(slot(va))
+            guard replacing ? (bits == UserPage.guardEntry || bits == uncommitted) : bits == 0 else { return nil }
             va += page
         }
         #if XFCE && PACKAGES
@@ -1238,12 +1245,16 @@ enum UserSpace {
 
     static func reserveGuard(_ address: UInt64, _ count: UInt64) -> Bool {
         guard let limit = mappingLimit(address, count, replacing: false) else { return false }
+        reserve(address, limit, marker: UserPage.guardEntry)
+        return true
+    }
+
+    private static func reserve(_ address: UInt64, _ limit: UInt64, marker: UInt64) {
         var va = address
         while va < limit {
-            RAM.set(slot(va), UserPage.guardEntry)
+            RAM.set(slot(va), marker)
             va += page
         }
-        return true
     }
 
     static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) -> Bool {
@@ -1315,7 +1326,8 @@ enum UserSpace {
     // rtld first reserves an address interval with MAP_GUARD, then
     // overlays private file segments and zero-filled BSS using MAP_FIXED.
     static func installMapping(_ address: UInt64, _ count: UInt64, _ prot: UInt64,
-                               _ data: Span<UInt8>?, replacing: Bool, shared: Bool = false) -> Bool {
+                               _ data: Span<UInt8>?, replacing: Bool, shared: Bool = false,
+                               outOfMemory: () -> Void = {}) -> Bool {
         guard UserPage.allows(prot, alias: 0) || (prot == 5 && data != nil),
               let limit = mappingLimit(address, count, replacing: replacing) else { return false }
         let pages = Int((limit - address) / page)
@@ -1336,8 +1348,10 @@ enum UserSpace {
                 }
             }
             if prot == 5 { sync_code() }
+        } else if prot == 0 {
+            reserve(address, limit, marker: uncommitted)
         } else {
-            guard pages <= free else { return false }
+            guard pages <= free else { outOfMemory(); return false }
             if pages >= 16 { mapZero(address, limit, prot, tag: anonymous) }
             else { map(address, limit, prot, tag: anonymous) }
             flush_tlb()
@@ -1369,9 +1383,10 @@ enum UserSpace {
         guard let vector, start < limit else { return .value(0) }
         guard write(vector, (limit - start) / page, { bytes in
             for i in 0..<bytes.count {
-                // This pager keeps every non-guard page resident, including
-                // immutable, zero and PROT_NONE pages. Report MINCORE_INCORE.
-                bytes[i] = RAM.get(slot(start + UInt64(i) * page)) == UserPage.guardEntry ? 0 : 1
+                // Only unbacked reservations are nonresident. Setting
+                // PROT_NONE on a committed page preserves its contents.
+                let bits = RAM.get(slot(start + UInt64(i) * page))
+                bytes[i] = bits == UserPage.guardEntry || bits == uncommitted ? 0 : 1
             }
         }) else { return .error(14) }
         return .value(0)
@@ -1483,7 +1498,8 @@ enum UserSpace {
     }
 
     static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?,
-                       denied: () -> Void = {}, removed: (Bool) -> Void = { _ in }) -> Bool {
+                       failure: (UInt64) -> Void = { _ in }, committed: (UInt64) -> Void = { _ in },
+                       removed: (Bool) -> Void = { _ in }) -> Bool {
         guard address >= page, address < AnonymousMemory.upperBound,
               address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
               prot == nil || prot == 0 || prot == 1 || prot == 3 || prot == 5 else { return false }
@@ -1499,6 +1515,7 @@ enum UserSpace {
         if address < AnonymousMemory.highStart && limit > trampoline { return false }
         #endif
         var va = address
+        var newBytes: UInt64 = 0
         if prot == nil {
             while va < limit {
                 // System V uses shmdt on the entire attachment. POSIX
@@ -1514,18 +1531,21 @@ enum UserSpace {
                 guard bits != 0 else { return false }
                 let backing = RAM.get(slot(va) + tableBytes)
                 if prot & 2 != 0 && bits != UserPage.guardEntry && bits & sharedReadOnly != 0 {
-                    denied()
+                    failure(13)
                     return false
                 }
                 if prot == 3 && backing & (external | 1) == (external | 1) &&
                    readProtected(backing) == backing {
-                    denied()
+                    failure(13)
                     return false
                 }
-                if prot == 3 && Platform.inImage(backing & addressMask) {
+                if bits == uncommitted && prot != 0 {
+                    newBytes += page
                     copies += 1
-                    guard copies <= free else { return false }
+                } else if prot == 3 && Platform.inImage(backing & addressMask) {
+                    copies += 1
                 }
+                guard copies <= free else { failure(12); return false }
                 #if GRAPHICS && FRAMEBUFFER
                 if backing & (video | 1) == video && (prot == 5 || (prot == 3 && backing & videoWrite == 0)) {
                     return false
@@ -1546,10 +1566,10 @@ enum UserSpace {
                 #endif
                 let bits = RAM.get(slot(va))
                 if bits != 0 {
-                    removed(bits != UserPage.guardEntry)
+                    removed(bits != UserPage.guardEntry && bits != uncommitted)
                     release(slot(va))
                 }
-            } else if RAM.get(slot(va)) != UserPage.guardEntry {
+            } else if RAM.get(slot(va)) != UserPage.guardEntry && RAM.get(slot(va)) != uncommitted {
                 // Retain software tags through break-before-make.
                 let tags = RAM.get(slot(va)) & (wired | sharedReadOnly)
                 RAM.set(slot(va), tags | UserPage.inaccessible)
@@ -1564,9 +1584,15 @@ enum UserSpace {
         }
         flush_tlb()
         if let prot {
+            if newBytes != 0 { committed(newBytes) }
             va = address
             while va < limit {
-                if RAM.get(slot(va)) != UserPage.guardEntry {
+                if RAM.get(slot(va)) == uncommitted {
+                    if prot != 0 {
+                        unsafe frames.reserveZero()
+                        bind(slot(va), zeroPage, prot, inherit: anonymous)
+                    }
+                } else if RAM.get(slot(va)) != UserPage.guardEntry {
                     let backing = RAM.get(slot(va) + tableBytes)
                     let pa = backing & addressMask
                     let locked = RAM.get(slot(va)) & wired != 0

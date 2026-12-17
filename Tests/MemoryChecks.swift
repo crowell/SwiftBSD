@@ -52,15 +52,20 @@ enum MemoryChecks {
               UserSpace.change(base, 4 * page, 3), !UserSpace.accessible(base, 1),
               UserSpace.availableFrames == initial else { Console.failure("VM guard") }
 
-        // Only a wholly guarded range can be replaced. A PROT_NONE mapping
-        // has a real frame, and releasing it makes its virtual range reusable.
+        // Only a wholly reserved range can be overlaid. PROT_NONE on a
+        // new anonymous mapping has no charge until access is requested.
         let payload: InlineArray<2, UInt8> = [0x41, 0x09]
         guard UserSpace.installMapping(data, page, 3, nil, replacing: true),
               !UserSpace.installMapping(base, 2 * page, 3, nil, replacing: true),
               UserSpace.installMapping(code, page, 5, payload.span, replacing: true),
               UserSpace.change(extra, page, nil), place(1) == extra,
-              UserSpace.populate(extra, page, 0), UserSpace.availableFrames == initial - 3,
-              !UserSpace.accessible(extra, 1),
+              UserSpace.populate(extra, page, 0), UserSpace.availableFrames == initial - 2,
+              !UserSpace.accessible(extra, 1), !UserSpace.splitWrite(extra),
+              UserSpace.clone(into: 1), UserSpace.availableFrames == initial - 4
+        else { Console.failure("VM uncommitted fork") }
+        UserSpace.destroy(1)
+        guard UserSpace.installMapping(extra, page, 3, nil, replacing: true),
+              UserSpace.change(extra, page, 0), UserSpace.availableFrames == initial - 3,
               !UserSpace.installMapping(extra, page, 3, nil, replacing: true)
         else { Console.failure("VM overlay") }
         guard Scheduler.checkClockFailure(data) else { Console.failure("VM failed clock wait") }
@@ -320,7 +325,9 @@ enum MemoryChecks {
             else { Console.failure("VM reservation") }
         }
         guard UserSpace.availableFrames == 0, !UserSpace.clone(into: owners),
-              !UserSpace.populate(base + size, page, 3), !UserSpace.occupied(base + size)
+              !UserSpace.populate(base + size, page, 3), !UserSpace.occupied(base + size),
+              UserSpace.populate(base + size, page, 0), !UserSpace.change(base + size, page, 3),
+              !UserSpace.accessible(base + size, 1), UserSpace.change(base + size, page, nil)
         else { Console.failure("VM exhausted budget") }
         #if arch(x86_64)
         var usage = MemoryUsage(dataBase: base + size)
