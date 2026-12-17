@@ -503,11 +503,80 @@ struct FSTests {
         precondition(call(542, 3000, 0) == .value(0))
         for i in owners.indices { owners[i].onExit() }
         fs.onExit()
+        fileOperations()
         localSockets()
         temporaryDirectories()
         terminalOwnership()
         try fullFilesystem()
         print("Filesystem tests passed")
+    }
+
+    static func fileOperations() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0, _ e: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: e, x5: 0, x8: number))
+        }
+        func put(_ at: Int, _ value: UInt64) {
+            for i in 0..<8 { UserSpace.memory[at + i] = UInt8(truncatingIfNeeded: value >> (i * 8)) }
+        }
+        let word = UserSpace.word
+        let path = Array("/tmp/vec".utf8) + [0]
+        UserSpace.memory.replaceSubrange(1...path.count, with: path)
+        precondition(call(5, 1, 0xa02, 0o600) == .value(3))
+        precondition(call(5, 1, 0) == .value(4) && call(10, 1) == .value(0))
+        // POSIX file calls return the error number without setting carry.
+        precondition(call(530, 3, 8, 0) == .value(22))
+        precondition(call(530, 3, UInt64(Int.max), 1) == .value(27))
+        precondition(call(530, 4, 0, 1) == .value(9))
+        precondition(call(531, 99, 0, 0, 0) == .value(9))
+        precondition(call(531, 3, 0, 1, 6) == .value(22))
+        precondition(call(531, 3, UInt64(Int.max), 1, 0) == .value(22))
+        for advice in UInt64(0)...5 {
+            precondition(call(531, 4, 0, 0, advice) == .value(0))
+        }
+        precondition(call(530, 3, 10, 6) == .value(0))
+        precondition(call(550, 3) == .value(0) && call(550, 99) == .error(9))
+        precondition(call(478, 3, 2) == .value(2))
+        put(128, 320); put(136, 4); put(144, 352); put(152, 4)
+        put(320, 0x04030201); put(352, 0x08070605)
+        precondition(call(290, 3, 128, 2, 4) == .value(8))
+        precondition(call(290, 4, 128, 2, 0) == .error(9))
+        precondition(call(290, 3, 128, 2, .max) == .error(22))
+        precondition(call(289, 3, 8191, 1, 0) == .error(14))
+        precondition(call(289, 3, 128, 1025, 0) == .error(22))
+        precondition(call(289, 3, 0, 0, 0) == .value(0))
+        precondition(call(530, 3, 0, 3) == .value(0))
+        // Reject aggregate overflow before modifying even the first vector.
+        put(152, UInt64(Int.max))
+        precondition(call(290, 3, 128, 2, 0) == .error(22))
+        precondition(call(475, 3, 432, 4, 0) == .value(4) && word(432, 4) == 0)
+        // First output overwrites the second iovec. The kernel must have
+        // snapshotted its original base and length before either copyout.
+        put(128, 144); put(144, 432); put(152, 4)
+        precondition(call(289, 3, 128, 2, 4) == .value(8))
+        precondition(word(144, 4) == 0x04030201 && word(432, 4) == 0x08070605)
+        precondition(call(478, 3, 0, 1) == .value(2))
+        put(128, 440); put(144, 448)
+        precondition(call(120, 4, 128, 2) == .value(8) && word(448, 4) == 0x04030201)
+        precondition(call(478, 4, 0, 1) == .value(8))
+        precondition(call(289, 4, 128, 2, 15) == .value(1))
+        put(512, 5); put(520, 6)
+        precondition(call(580, 3, 2, 512, 0, 544) == .error(22))
+        precondition(word(544, 8) == 5 && word(552, 8) == 6)
+        precondition(call(580, 4, 1, 512) == .error(9))
+        precondition(call(580, 3, 1, 8191) == .error(14))
+        precondition(call(580, 3, 1, 512, 0, 544) == .value(0))
+        precondition(word(544, 8) == 11 && word(552, 8) == 0)
+        precondition(call(475, 4, 600, 8, 4) == .value(8) && word(600, 8) == 0x0800000000000001)
+        precondition(call(478, 3, 0, 2) == .value(16))
+        precondition(call(542, 672) == .value(0))
+        precondition(call(289, 5, 128, 2, 0) == .error(29))
+        precondition(call(290, 6, 128, 2, 0) == .error(29))
+        precondition(call(530, 6, 0, 1) == .value(29))
+        precondition(call(531, 5, 0, 0) == .value(29))
+        precondition(call(550, 6) == .error(22))
     }
 
     static func localSockets() {

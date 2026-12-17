@@ -1839,7 +1839,9 @@ struct Filesystem {
 
     private static func write(_ file: File, _ r: UserFrame) -> (ResultCode, Int) {
         guard case .temporary(let index) = file.node else { return (.error(9), file.offset) }
-        let start = file.flags & 8 != 0 && r.x8 != 476 ? Int(file.node.size) : file.offset
+        // FreeBSD vn_write applies IO_APPEND even to pwrite[v]. A
+        // positioned write still leaves the open description offset alone.
+        let start = file.flags & 8 != 0 ? Int(file.node.size) : file.offset
         func transfer(_ address: UInt64, _ count: UInt64, _ position: Int) -> ResultCode {
             if count == 0 { return .value(0) }
             guard count <= Int.max else { return .error(22) }
@@ -1850,7 +1852,8 @@ struct Filesystem {
                 Table.write(index, data, at: position)
             } ?? .error(14)
         }
-        let result = r.x8 == 121 ? vectors(r, start: start, transfer) : transfer(r.x1, r.x2, start)
+        let result = r.x8 == 121 || r.x8 == 290
+            ? vectors(r, start: start, transfer) : transfer(r.x1, r.x2, start)
         if case .value(let n) = result, n > 0 { return (result, start + Int(n)) }
         return (result, file.offset)
     }
@@ -2168,11 +2171,77 @@ struct Filesystem {
         return .value(0)
     }
 
+    private static func fileWord(_ bytes: Span<UInt8>, _ offset: Int) -> UInt64 {
+        var value: UInt64 = 0
+        for i in 0..<8 { value |= UInt64(bytes[offset + i]) << (8 * i) }
+        return value
+    }
+
+    private func fileAdvice(_ fd: Int, _ r: UserFrame) -> ResultCode {
+        let allocating = r.x8 == 530
+        let offset = r.x1, length = r.x2
+        guard offset <= Int.max, length <= Int.max else { return .error(22) }
+        if allocating {
+            guard length != 0 else { return .error(22) }
+            guard offset + length <= Int.max else { return .error(27) }
+        } else {
+            guard offset + length <= Int.max, UInt32(truncatingIfNeeded: r.x3) <= 5 else { return .error(22) }
+        }
+        guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot) else { return .error(9) }
+        if file.node.stream && !file.node.device { return .error(29) }
+        if allocating && file.flags & 3 == 0 { return .error(9) }
+        guard file.node.mode & 0o170000 == 0o100000 else { return .error(19) }
+        // Advisory cache hints need no I/O. The entire release image and
+        // all temporary and persistent file payloads are already resident.
+        if !allocating { return .value(0) }
+        guard case .temporary(let index) = file.node else { return .error(30) }
+        // A writable slot reserves its entire capacity at creation time.
+        if offset + length <= file.node.size { return .value(0) }
+        return Table.resize(index, offset + length)
+    }
+
+    private func spaceControl(_ fd: Int, _ r: UserFrame) -> ResultCode {
+        // sys/sys/fcntl.h: struct spacectl_range { off_t r_offset, r_len; }
+        guard let (offset, length) = UserSpace.read(r.x2, 16, { bytes in
+            (Self.fileWord(bytes, 0), Self.fileWord(bytes, 8))
+        }) else { return .error(14) }
+        func finish(_ result: ResultCode, _ start: UInt64, _ remaining: UInt64) -> ResultCode {
+            if r.x4 != 0 && !UserSpace.write(r.x4, 16, { bytes in
+                bytes.put(0, start)
+                bytes.put(8, remaining)
+            }), case .value = result { return .error(14) }
+            return result
+        }
+        guard UInt32(truncatingIfNeeded: r.x1) == 1, UInt32(truncatingIfNeeded: r.x3) == 0,
+              offset <= Int.max, length > 0, length <= UInt64(Int.max) - offset else {
+            return finish(.error(22), offset, length)
+        }
+        guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot), file.flags & 3 != 0 else {
+            return finish(.error(9), offset, length)
+        }
+        guard case .temporary(let index) = file.node else {
+            return finish(.error(file.node.stream && !file.node.device ? 29 : 19), offset, length)
+        }
+        // Match the VFS fallback for media with fixed allocation. Zero
+        // existing bytes in the range, never extend or shrink the file.
+        let end = min(file.node.size, offset + length)
+        if offset < end {
+            Table.access { table in
+                table.changed(index, payload: true)
+                let base = Table.start(index)
+                for i in Int(offset)..<Int(end) { table.bytes[base + i] = 0 }
+            }
+        }
+        return finish(.value(0), max(offset, end), 0)
+    }
+
     mutating func call(_ r: UserFrame, uid: UInt64 = 0, mayYield: Bool = false) -> ResultCode? {
         let result = perform(r, uid: uid, mayYield: mayYield)
         #if STORAGE
         // Commit only after all file-table and userspace borrows have ended.
-        if !Table.access({ $0.commitPending() }) { return .error(5) }
+        if !Table.access({ $0.commitPending() }) { return r.x8 == 530 ? .value(5) : .error(5) }
         #endif
         return result
     }
@@ -2424,13 +2493,21 @@ struct Filesystem {
                 if r.x2 == 4 { descriptors[i]?.closeOnExec = true } else { close(i) }
             }
             return .value(0)
-        case 3, 4, 6, 41, 54, 90, 92, 95, 121, 475, 476, 478, 480, 554:
+        case 530, 531: // posix_fallocate, posix_fadvise
+            // kern_posix_error returns the errno as a successful result.
+            switch fileAdvice(fd, r) {
+            case .error(let code): return .value(code)
+            case .value(let value): return .value(value)
+            }
+        case 580: return spaceControl(fd, r)
+        case 3, 4, 6, 41, 54, 90, 92, 95, 120, 121, 289, 290, 475, 476, 478, 480, 550, 554:
             guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                   let file = Table.file(handle.slot) else { return .error(9) }
             switch r.x8 {
-            case 4, 121, 476: // write, writev, pwrite
+            case 4, 121, 290, 476: // write, writev, pwritev, pwrite
                 guard file.flags & 3 != 0 else { return .error(9) }
-                if file.node.stream && r.x8 == 476 { return .error(29) }
+                let positioned = r.x8 == 290 || r.x8 == 476
+                if file.node.stream && positioned { return .error(29) }
                 if case .pty(let i, let master) = file.node {
                     return Pseudoterminal.withPair(i) { terminal in
                         if r.x8 == 4 { return terminal.write(master: master, address: r.x1, length: r.x2) }
@@ -2457,7 +2534,7 @@ struct Filesystem {
                 #endif
                 if file.node == .console { return nil } // UART output is handled by the platform
                 var target = file
-                if r.x8 == 476 {
+                if positioned {
                     guard r.x3 <= Int.max else { return .error(22) }
                     target.offset = Int(r.x3)
                 }
@@ -2465,9 +2542,10 @@ struct Filesystem {
                 #if STORAGE
                 guard Table.access({ $0.commitPending() }) else { return .error(5) }
                 #endif
-                if r.x8 != 476 { Table.access { $0.files[handle.slot]?.offset = next } }
+                if !positioned { Table.access { $0.files[handle.slot]?.offset = next } }
                 return result
-            case 95: // fsync
+            case 95, 550: // fsync, fdatasync
+                // Persistent snapshots include data and metadata together.
                 #if STORAGE
                 if file.node.mount == 4 && !Self.sync() { return .error(5) }
                 #endif
@@ -2475,13 +2553,21 @@ struct Filesystem {
             case 480: // ftruncate
                 guard let i = file.node.temporaryIndex, file.flags & 3 != 0 else { return .error(22) }
                 return Table.resize(i, r.x1)
-            case 475: // pread
+            case 120, 289, 475: // readv, preadv, pread
                 guard file.flags & 3 != 1 else { return .error(9) }
-                guard !file.node.stream else { return .error(29) }
-                guard r.x3 <= Int.max else { return .error(22) }
-                var positioned = file
-                positioned.offset = Int(r.x3)
-                return Self.read(positioned, into: r.x1, count: r.x2)
+                guard !file.node.stream else { return .error(r.x8 == 120 ? 45 : 29) }
+                guard r.x8 == 120 || r.x3 <= Int.max else { return .error(22) }
+                var source = file
+                if r.x8 != 120 { source.offset = Int(r.x3) }
+                if r.x8 == 475 { return Self.read(source, into: r.x1, count: r.x2) }
+                let result = Self.vectors(r, start: source.offset) { address, length, position in
+                    source.offset = position
+                    return Self.read(source, into: address, count: length)
+                }
+                if r.x8 == 120, case .value(let size) = result {
+                    Table.access { $0.files[handle.slot]?.offset += Int(size) }
+                }
+                return result
             case 478: // lseek
                 guard !file.node.stream else { return .error(29) }
                 guard r.x2 <= 2 else { return .error(22) }
@@ -2582,29 +2668,41 @@ struct Filesystem {
         }
     }
 
+    // copyinuio validates the complete list before the first transfer.
+    // Snapshot descriptors so a readv destination may alias its own list.
+    @inline(never)
     private static func vectors(_ r: UserFrame, start: Int,
                                 _ transfer: (UInt64, UInt64, Int) -> ResultCode) -> ResultCode {
-        guard r.x2 <= 1024 else { return .error(22) }
-        if r.x2 == 0 { return .value(0) }
-        return UserSpace.read(r.x1, r.x2 * 16) { vectors -> ResultCode in
-            func word(_ offset: Int) -> UInt64 {
-                var value: UInt64 = 0
-                for i in 0..<8 { value |= UInt64(vectors[offset + i]) << (8 * i) }
-                return value
+        struct Vector {
+            var address: UInt64 = 0
+            var length: UInt64 = 0
+        }
+        var list = InlineArray<1024, Vector>(repeating: Vector())
+        let count = Int(UInt32(truncatingIfNeeded: r.x2))
+        guard count <= list.count else { return .error(22) }
+        if count == 0 { return .value(0) }
+        guard let valid = UserSpace.read(r.x1, UInt64(count * 16), { bytes in
+            var remaining = UInt64(Int.max)
+            for i in 0..<count {
+                let length = Self.fileWord(bytes, i * 16 + 8)
+                guard length <= remaining else { return false }
+                remaining -= length
+                list[i] = Vector(address: Self.fileWord(bytes, i * 16), length: length)
             }
-            var total: UInt64 = 0
-            for i in 0..<Int(r.x2) {
-                let length = word(i * 16 + 8)
-                guard length <= UInt64(Int.max) - total else { return .error(22) }
-                switch transfer(word(i * 16), length, start + Int(total)) {
-                case .error(let e): return total == 0 ? .error(e) : .value(total)
-                case .value(let n):
-                    total += n
-                    if n != length { return .value(total) }
-                }
+            return true
+        }) else { return .error(14) }
+        guard valid else { return .error(22) }
+        var total: UInt64 = 0
+        for i in 0..<count where list[i].length != 0 {
+            guard total <= UInt64(Int.max - start) else { return .error(22) }
+            switch transfer(list[i].address, list[i].length, start + Int(total)) {
+            case .error(let e): return total == 0 ? .error(e) : .value(total)
+            case .value(let n):
+                total += n
+                if n != list[i].length { return .value(total) }
             }
-            return .value(total)
-        } ?? .error(14)
+        }
+        return .value(total)
     }
 }
 
