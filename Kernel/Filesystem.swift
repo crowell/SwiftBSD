@@ -3030,10 +3030,18 @@ struct Filesystem {
                 case .found(.temporary(let i)):
                     return Table.access { table in
                         #if PACKAGES && XFCE
-                        if let e = table.reserve(i, target.count) {
+                        // A cache miss can force a snapshot inside reserve().
+                        // Leave this new inode unnamed until its target exists.
+                        if Table.onDisk(i) {
                             table.removeName(i)
-                            table.volume[i] = TemporaryFile()
-                            return .error(e)
+                            table.volume[i].name = TemporaryFile.Name()
+                            if let e = table.reserve(i, target.count) {
+                                table.volume[i] = TemporaryFile()
+                                return .error(e)
+                            }
+                            table.volume[i].name = name
+                            table.insertName(i)
+                            table.changed(i, payload: true)
                         }
                         #endif
                         let start = table.payloadOffset(i)
