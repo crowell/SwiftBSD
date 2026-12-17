@@ -149,6 +149,29 @@ With storage enabled, `/data` uses a separate virtio-blk disk identified
 by its serial. The disk holds two checksummed snapshots. Recovery selects
 the newest valid generation. The driver refuses unrelated disks.
 
+The serial package profile uses a second format, identified by a distinct
+virtio serial, sector count and on-disk magic. Each bank has 128 fixed
+1 MiB slots and a 64 KiB directory. Reads and writes use at most 64 KiB
+of DMA at a time. Each file has a separate validity bit for each bank.
+A change invalidates both copies. A successful flush marks only its own
+bank valid. A writable mapping invalidates both again at each barrier
+through its last unmap. This skips unchanged payloads while preserving
+both recovery points. Records include timestamps and may contain symbolic
+links. A 130 MiB supervisor-only RAM window holds 2 MiB of temporary data
+followed by the writable file slots. ARM64 places the window at
+`0x68000000` and amd64 at `0x30000000`. The physical page allocator never
+owns these pages. Other profiles do not reserve this window.
+
+A file mapping pins its slot through close, unlink and fork. The kernel
+checks the descriptor mode and file bounds, zeros the unused tail of a
+short final page and prevents a writable alias of that page. Shrinking a
+mapped file returns `EBUSY`. Shared mappings cannot execute. Executable
+images from the package disk load into private pages. File changes batch
+until a synchronization barrier, including fsync, synchronous msync,
+sync and a reboot without RB_NOSYNC. A failed commit marks the disk failed
+and leaves the previous bank available for recovery. Power loss can discard
+unsynced changes. The ordinary data profile retains per-operation commits.
+
 The network profile attaches virtio-net and configures the IPv4 address,
 default route and DNS for QEMU user networking. FreeBSD programs inspect
 the interface and routes with `ifconfig`, `route` and `netstat`. The
@@ -180,9 +203,10 @@ suspend and wake, creation, exit and join. Process-shared locks,
 robust mutexes and full directed signal semantics are incomplete.
 The local transport supports credential messages and bounded SCM_RIGHTS
 for regular files, pipes and selected device descriptors. Socket descriptors
-remain excluded to avoid reference cycles. The Xfce profile supports hard
-links on temporary files for ICE authority locks. Volatile mounts also
-support symlinks, advisory locks and explicit timestamp updates.
+remain excluded to avoid reference cycles. Volatile mounts support hard
+links, symbolic links, FIFOs, POSIX.1e ACLs, advisory locks, byte-range
+record locks and explicit timestamp updates. A file handle for a volatile
+inode carries a generation number so slot reuse invalidates stale handles.
 
 FreeBSD inotify watches volatile files and directories. Each queued record
 owns its name so that a later rename cannot alter a pending event. The

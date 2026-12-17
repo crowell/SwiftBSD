@@ -34,6 +34,18 @@ INSTALL = [
 REOPEN = [
     'test "$(stat -f %m /usr/local/bin/tree)" = "$(cat /data/mtime)"',
     *VERIFY, *REMOVE,
+    # The dependency and jq both use a POST-INSTALL script to rebuild
+    # the runtime linker cache. Check it in this boot, before rc can help.
+    "pkg install -y jq",
+    "pkg info -e oniguruma && pkg check -s -a",
+    """test "$(pkg query '%a' jq)" = 0 && test "$(pkg query '%a' oniguruma)" = 1""",
+    "ldconfig -r | grep -q /usr/local/lib/libjq.so",
+    "ldconfig -r | grep -q /usr/local/lib/libonig.so",
+    """test "$(echo '[21,21]' | /usr/local/bin/jq 'add')" = 42""",
+    """test "$(echo '["SwiftBSD"]' | /usr/local/bin/jq -r '.[] | select(test("^Swift"))')" = SwiftBSD""",
+    "pkg delete -y jq && pkg info -e oniguruma && pkg autoremove -y",
+    "test ! -e /usr/local/bin/jq && test ! -e /usr/local/lib/libonig.so",
+    'test -z "$(pkg info -q)"',
 ]
 
 
@@ -79,6 +91,9 @@ def boot(argv, commands, log):
                 reply = until(prompt)
                 if (label + "0").encode() not in reply.splitlines():
                     raise RuntimeError(f"failed {line!r}\n{reply[-900:].decode(errors='replace')}")
+                # pkg can return zero after failing to spawn a script.
+                if any(msg in reply for msg in (b"pkg:", b"pkg-static:", b"ldconfig:")):
+                    raise RuntimeError(f"unexpected diagnostic during {line!r}, see {log}")
                 if line.endswith("tree --version") and b"tree v" not in reply:
                     raise RuntimeError("missing installed tree version")
             send("sync && /sbin/reboot -pq")

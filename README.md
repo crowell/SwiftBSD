@@ -46,7 +46,8 @@ Log in as `root` and try
 
 ```sh
 pkg update -f
-pkg install -y tree unzip
+pkg install -y tree unzip jq
+echo '[21,21]' | /usr/local/bin/jq add
 pkg info
 pkg check -s -a
 /usr/local/bin/tree /usr/local/bin
@@ -55,7 +56,9 @@ sync && /sbin/reboot -pq
 ```
 
 Run the same host command again. Check `pkg info` and run the programs
-without reinstalling. Use `pkg delete -y tree unzip` for removal. You can
+without reinstalling. The package manager
+installs the oniguruma library automatically for jq. Use
+`pkg delete -y tree unzip jq` and `pkg autoremove -y` for removal. You can
 also use `pkg add /packages/tree.pkg` to install a staged archive directly.
 
 The unmodified FreeBSD pkg-static uses a local `file:///packages` repository.
@@ -220,7 +223,7 @@ compact shell use `exit 0` to terminate the demo. `make storage` and
 driver at a time. Both also accept the `-x86_64` target suffix.
 
 The full image indexes every file in the original `base.txz`, including
-hard links and symbolic links. Login images add only [rc.conf](Config/rc.conf),
+hard links and symbolic links. Standard serial login images add only [rc.conf](Config/rc.conf),
 [fstab](Config/fstab), [resolv.conf](Config/resolv.conf) and the
 `/etc/motd` link to `/var/run/motd`. The packer refuses to replace any
 distribution entry. FreeBSD's `rcorder` drives both phases of `/etc/rc`
@@ -230,8 +233,9 @@ this configuration covers a subset of FreeBSD's service and kernel APIs.
 
 The base stays read-only. `/tmp`, `/var/run`, `/var/tmp`, `/var/log` and
 `/var/msgs` are volatile. **Only `/data` persists.** It uses a dedicated
-16 MiB virtual disk in `.local/data.raw`, shared by all storage-enabled
-profiles and preserved by `make clean`. Run one VM per disk. Use
+16 MiB virtual disk in `.local/data.raw` shared by the ordinary serial and
+desktop profiles. Package boots use their own larger disks. All survive
+`make clean`. Run one VM per disk. Use
 `--data-disk .local/other.raw` with the interactive system launcher or set
 `DATA_DISK=.local/other.raw` for Make or the launcher. When QEMU has stopped,
 copy the file for backup or verify it with
