@@ -383,6 +383,7 @@ test: test-storage
 
 .build/xfce.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
 	$(SWIFTC) $(SWIFTFLAGS) $(X11_FLAGS) -DXFCE $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+	touch $@
 
 .build/xfce-hvf.elf: .build/xfce.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) .build/display.o Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
@@ -401,3 +402,21 @@ smoke-threads: .build/base.elf .build/threads.img $(QEMU_DEP)
 smoke-threads-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-threads
 check-threads: test-umtx smoke-threads smoke-threads-x86_64
+
+# The desktop uses a distinct kernel/volume. Switching accelerators never
+# reuses the other interrupt controller or changes any persistent disk.
+ACCEL ?= tcg
+XFCE_IMAGE = .build/xfce/aarch64/xfce.img
+XFCE_KERNEL = .build/xfce$(if $(filter hvf,$(ACCEL)),-hvf).elf
+$(XFCE_IMAGE): .build/rescue Tools/pack-base.py Tools/desktop/repository.py Tools/desktop/stage.py Tools/desktop/panel.sh
+	python3 Tools/desktop/stage.py arm64 --image --xfce
+
+.PHONY: xfce smoke-xfce
+xfce: XFCE_DISPLAY = --hold
+xfce smoke-xfce: $(XFCE_KERNEL) $(XFCE_IMAGE) $(QEMU_DEP)
+	python3 -u Tools/desktop/smoke.py arm64 --xfce --accel $(ACCEL) --qemu "$(QEMU)" $(XFCE_DISPLAY)
+
+.PHONY: xfce-x86_64 smoke-xfce-x86_64 check-xfce
+xfce-x86_64 smoke-xfce-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile $(patsubst %-x86_64,%,$@)
+check-xfce: smoke-xfce smoke-xfce-x86_64

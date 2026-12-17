@@ -77,12 +77,24 @@ See [memory layout and fault handling](DESIGN.md#memory-layout).
 
 ## FreeBSD graphics
 
-[Stock FreeBSD Xorg and Xfce probes](Tools/desktop/README.md) run the
-packaged X server, `scfb`, `xdpyinfo` and `xeyes` on a separate image
-for each CPU. A full Xfce session remains a work in progress. The Xfce
-configuration utilities start, while GLib thread creation and other
-session dependencies still need kernel and userland support. The X server
-uses local stream sockets with TCP disabled. The X11 test has no NIC.
+On an Apple silicon Mac with standalone Cocoa-enabled QEMU, run
+
+```sh
+make xfce ACCEL=hvf
+```
+
+This opens a local QEMU window and starts the stock FreeBSD Xfce session
+on the ARM64 Swift kernel. The panel launches Mousepad, Thunar and Settings.
+Press Enter in the launching terminal to shut down. The first boot downloads
+and verifies the package set. Later boots reuse the local image.
+Use `make xfce` for ARM64 software emulation or `make xfce-x86_64`
+to run the x86_64 FreeBSD packages under QEMU TCG.
+
+This experimental desktop runs as root from single-user init. It has no NIC
+and uses volatile storage. Files you save under `/tmp` disappear at shutdown.
+HVF accelerates the guest CPU. Xorg draws to a software framebuffer.
+See [Xfce and Xorg](Tools/desktop/README.md) for the automated input test,
+boot details and limitations. The smaller Xorg tests run on both CPUs.
 
 The `desktop` targets provide a separate built-in graphical console for
 testing storage, input and the shell. Connect to the QEMU VNC endpoint at
@@ -94,6 +106,7 @@ Notes, **F3** for System or **F4** for the night palette. After login,
 
 | Profile | ARM64 virt | x86_64 BIOS | x86_64 UEFI |
 | --- | --- | --- | --- |
+| FreeBSD Xfce | `make xfce` or `make xfce ACCEL=hvf` | `make xfce-x86_64` | — |
 | Built-in graphical console, storage, IPv4 | `make desktop` | `make desktop-x86_64` | `make desktop-uefi` |
 | Serial, storage, IPv4 | `make system` | `make system-x86_64` | `make system-uefi` |
 | Serial, isolated login | `make multi-user` | `make multi-user-x86_64` | `make multi-user-uefi` |
@@ -145,6 +158,8 @@ temporary services to host loopback and resolve a test name inside the guest.
 | `make check-storage` | Cross-CPU cold boots, 64 KiB file, permission bits, snapshot recovery and refusal of unknown media |
 | `make check-network` | Stock ping, nc, local DNS, TCP streams and a checksummed HTTP download on both CPUs |
 | `make check-system` | Full rc, login, job control, ifconfig, gateway ping, disk write and shutdown on both CPUs |
+| `make check-threads` | Dynamically linked FreeBSD pthreads on both CPUs, including TLS, signals and timed waits |
+| `make check-xfce` | Stock Xfce windows, pixels, pointer and keyboard on both CPUs |
 | `make check-desktop` | QMP keyboard, pointer, pixels, window dragging, shell and poweroff on both CPUs |
 | `make check-notes` | Save in ARM64 Notes, cold boot the same disk on x86 and verify text in Notes and cat |
 | `make smoke-system-uefi`, `make smoke-desktop-uefi` | Device-enabled x86 OVMF boots |

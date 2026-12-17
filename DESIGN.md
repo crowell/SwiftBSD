@@ -48,7 +48,7 @@ code, read-only data and writable regions. The kernel stack occupies 2 MiB.
 | Kernel text | `0x40200000` | `0x10000000` |
 | Page table region | `0x44000000` | `0x14000000` |
 | User frame pool, 256 MiB | `0x48000000` | `0x18000000` |
-| Supervisor virtual alias of active user space | `0x58000000` | `0x28000000` |
+| Supervisor virtual alias of active user space | `0x58000000` | `0x80000000` |
 | Full release volume, up to 1 GiB | `0x80000000` | `0x40000000` |
 
 | User virtual address | Purpose |
@@ -98,8 +98,8 @@ before instruction-cache invalidation.
 
 ## Scheduling and kernel ownership
 
-There is one CPU and one user thread per process. A scheduler slot holds
-the process, its saved register frame, and any blocking operation. The
+There is one CPU. A scheduler slot holds
+the process, its active thread and any blocking operation. The
 kernel does not schedule while borrowing a buffer or mutating shared state.
 Interrupt code saves the user context and returns to the scheduler. It never
 runs the Swift allocator or filesystem. A timer can preempt a user loop.
@@ -155,6 +155,29 @@ and copyout for these ranges. The X server reads the keyboard through the video 
 and pointer packets through `/dev/sysmouse`. Its Unix socket lives under
 `/tmp/.X11-unix`. The [Xorg tests](Tools/desktop/README.md)
 exercise real FreeBSD packages on a dedicated single-user image.
+
+The Xfce kernels use 640 MiB frame pools. The ARM64 pool
+starts at `0x48000000` and ends at the 256 MiB supervisor alias at
+`0x70000000`. The x86_64 pool spans `[0x18000000, 0x40000000)`
+with a separate virtual alias at `0x80000000`. Each kernel adds an mmap arena at `[0x0a200000, 0x10000000)` while
+keeping the stack, signal trampoline and privileged device mappings in
+place. The HVF link selects GICv3 and the virtual timer interrupt on PPI 27.
+A polled virtio entropy queue supplies randomness when RNDR is unavailable.
+
+A thread gets its own trap frame, TLS pointer, signal mask and wait state.
+The scheduler rotates runnable threads inside each process while sharing
+its page tables, descriptors and credentials. It has 64 extra thread contexts.
+The implemented libthr subset includes private waits and wakes, mutex and
+reader/writer locks, condition variables, semaphores, TLS, directed signals,
+suspend and wake, creation, exit and join. Process-shared locks,
+robust mutexes and full directed signal semantics are incomplete.
+The local transport supports FreeBSD credential messages for D-Bus. It
+does not transfer file descriptors. Temporary regular files support hard
+links for ICE authority locks.
+
+The resource limits below describe the ordinary profiles. Xfce has 64
+descriptors per process, 384 shared open descriptions, 64 pipe pairs and
+128 temporary entries of up to 128 KiB each.
 
 | Resource | Current ceiling |
 | --- | --- |

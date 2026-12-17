@@ -180,3 +180,12 @@ $(OUT)/threads.img: Tests/threads.py Tests/threads.c Tools/pack-base.py Config/r
 	python3 Tests/threads.py build $(CLANG) $(OUT)/base.txz $@
 smoke-threads: $(OUT)/Full.img $(OUT)/threads.img $(MACHINE)
 	python3 Tests/threads.py run $(X86_DEVICES) $(X86_VOLUME) -nic none
+
+XFCE_IMAGE = .build/xfce/amd64/xfce.img
+$(XFCE_IMAGE): $(OUT)/rescue Tools/pack-base.py Tools/desktop/repository.py Tools/desktop/stage.py Tools/desktop/panel.sh
+	python3 Tools/desktop/stage.py x86_64 --image --xfce
+
+.PHONY: xfce smoke-xfce
+xfce: XFCE_DISPLAY = --hold
+xfce smoke-xfce: $(OUT)/Xfce.img $(XFCE_IMAGE) $(MACHINE)
+	python3 -u Tools/desktop/smoke.py x86_64 --xfce --qemu "$(QEMU_X86)" $(XFCE_DISPLAY)
