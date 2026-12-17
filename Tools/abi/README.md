@@ -146,7 +146,11 @@ on request, vary normal priorities and quantum under ULE, and allow root to
 select FIFO and round-robin scheduling. SwiftBSD checks its own stricter W^X
 policy, immediate reclamation and fixed scheduling behavior. FreeBSD UFS2
 can decline an atomic name exchange that the SwiftBSD temporary filesystem
-must complete. The wall-time probe steps and slews the clock **inside the
+must complete. The ARM64 `sysarch` probe accepts a valid SVE vector length
+on stock kernels where the CPU supports it. SwiftBSD has no SVE context
+switching and must report `EINVAL`. The optional-call probe assumes GENERIC
+defaults, including resource accounting disabled and no third-party filesystem
+modules. The wall-time probe steps and slews the clock **inside the
 disposable guest**, then restores its prior value plus elapsed time. Never set
 the stock test flag on a production system. A passing probe
 covers the exercised inputs only. This suite does not replace upstream Kyua.
