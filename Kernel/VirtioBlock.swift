@@ -1,0 +1,103 @@
+#if VIRTIO
+// One dedicated QEMU data disk. Only the serialized kernel execution path
+// calls this driver. No user or filesystem pointers enter a DMA descriptor.
+enum VirtioBlock {
+    private static let header = VirtioDMA.storage + 65536
+    private static let payload = header + 4096
+    private static let expectedSectors: UInt64 = 32768
+    private enum Command: UInt64 { case read = 0, write = 1, flush = 4, identify = 8 }
+
+    private struct Driver {
+        var device = VirtioDevice()
+        var queue = VirtQueue()
+        var capacity: UInt64 = 0
+
+        mutating func fail(_ why: StaticString) -> Bool {
+            // Never recycle a buffer after a timeout or invalid completion.
+            capacity = 0
+            device.stop()
+            Console.write("virtio-blk: "); Console.write(why); Console.write("\n")
+            return false
+        }
+
+        mutating func start() -> Bool {
+            if capacity != 0 { return true }
+            // Inspect RO and require FLUSH. Legacy devices have no FEATURES_OK.
+            guard device.open(kind: .block, supported: 0x220, required: 0x200),
+                  device.features & 0x20 == 0 else { return fail("no writable device with flush support") }
+            var size: UInt64 = 0
+            for i in 0..<8 { size |= UInt64(device.configByte(UInt32(i))) << (i * 8) }
+            guard size == expectedSectors else { return fail("wrong disk capacity") }
+            guard queue.setup(device, index: 0, dma: VirtioDMA.storage), device.start() else {
+                return fail("queue setup failed")
+            }
+            VirtioDMA.withBytes(payload, 20) { $0.update(repeating: 0) }
+            guard issue(.identify, 0, 20) else { return false }
+            var matches = false
+            VirtioDMA.withBytes(payload, 20) {
+                matches = $0[13] == 0 && $0.span.extracting(0..<13).equals("SwiftBSD-data")
+            }
+            guard matches else { return fail("unexpected disk serial") }
+            capacity = size
+            return true
+        }
+
+        mutating func issue(_ command: Command, _ sector: UInt64, _ length: Int) -> Bool {
+            let input = command == .read || command == .identify
+            VirtioDMA.withBytes(header, 17) {
+                $0.storeWord(command.rawValue, at: 0) // type + zero I/O priority
+                $0.storeWord(sector, at: 8)
+                $0[16] = 255
+            }
+            guard queue.request(header: header, data: payload, length: UInt32(length), writable: input)
+            else { return fail("invalid request") }
+            queue.notify(device)
+            let started = clock_ticks()
+            let limit = min(SystemInfo.frequency, 16_000_000_000) * 5
+            for i in 0..<10_000_000 {
+                if let result = queue.pop() {
+                    var status: UInt8 = 255
+                    VirtioDMA.withBytes(header + 16, 1) { status = $0[0] }
+                    guard result.id == 0, status == 0, result.length == (input ? length + 1 : 1)
+                    else { return fail("invalid completion or I/O error") }
+                    return true
+                }
+                if queue.failed { return fail("invalid used ring") }
+                if i & 1023 == 1023 && clock_ticks() &- started > limit { break }
+                virtio_pause()
+            }
+            return fail("request timed out")
+        }
+    }
+
+    nonisolated(unsafe) private static var disk = Driver()
+    static var sectors: UInt64 { unsafe disk.capacity }
+    static func start() -> Bool { unsafe disk.start() }
+
+    private static func valid(_ sector: UInt64, _ size: Int) -> Bool {
+        size > 0 && size <= 65536 && size % 512 == 0 &&
+        sector < sectors && UInt64(size / 512) <= sectors - sector
+    }
+
+    static func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        guard valid(sector, bytes.count), unsafe disk.issue(.read, sector, bytes.count) else { return false }
+        VirtioDMA.withBytes(payload, bytes.count) { data in
+            for i in 0..<bytes.count { bytes[i] = data[i] }
+        }
+        return true
+    }
+
+    static func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
+        guard valid(sector, bytes.count) else { return false }
+        VirtioDMA.withBytes(payload, bytes.count) { data in
+            for i in 0..<bytes.count { data[i] = bytes[i] }
+        }
+        return unsafe disk.issue(.write, sector, bytes.count)
+    }
+
+    static func flush() -> Bool {
+        guard sectors != 0 else { return false }
+        return unsafe disk.issue(.flush, 0, 0)
+    }
+}
+#endif

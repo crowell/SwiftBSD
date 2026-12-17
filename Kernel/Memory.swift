@@ -163,7 +163,10 @@ enum UserSpace {
         #if FULL_BASE
         RAM.set(root + 16, 0x8000_0000 | normal | 1 | pxn | uxn | readOnly)
         #endif
-        // Only the validated PL011 device block is visible below kernel RAM.
+        // PL011, PL031, GIC and optional virtio device windows, EL1 only.
+        #if VIRTIO || GRAPHICS
+        RAM.set(low + 8 * (0x0a00_0000 / block), 0x0a00_0000 | 0x405 | pxn | uxn)
+        #endif
         RAM.set(low + 8 * (0x0800_0000 / block), 0x0800_0000 | 0x405 | pxn | uxn)
         RAM.set(low + 8 * (0x0900_0000 / block), 0x0900_0000 | 0x405 | pxn | uxn)
         let start: UInt64 = 0x4000_0000
@@ -204,7 +207,7 @@ enum UserSpace {
     // Only the kernel's serialized address-space operations allocate frames.
     // IRQ handlers do not call into the VM, and no operation here yields.
     nonisolated(unsafe) private static var frames = FrameAllocator()
-    private static var free: Int { unsafe frames.free }
+    static var free: Int { unsafe frames.free }
     #if VM_CHECKS
     static var availableFrames: Int { free }
     #endif

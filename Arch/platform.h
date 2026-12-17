@@ -34,3 +34,20 @@ word clock_wait(word deadline);
 word trampoline_address(void);
 word trampoline_length(void);
 word enable_preemption(void);
+
+// Polled, legacy virtio. The queue indices are 16-bit DMA fields.
+unsigned short virtio_acquire(word address);
+void virtio_release(word address, unsigned short value);
+void virtio_fence(void);
+void virtio_pause(void);
+unsigned char virtio_read8(unsigned int reg);
+unsigned int virtio_read32(unsigned int reg);
+void virtio_write32(unsigned int reg, unsigned int value);
+#ifdef __x86_64__
+unsigned int x86_tcg_features(void);
+unsigned short virtio_read16(unsigned int reg);
+void virtio_write16(unsigned int reg, unsigned short value);
+void virtio_write8(unsigned int reg, unsigned char value);
+#endif
+
+#include "display.h"
