@@ -198,13 +198,13 @@ struct Scheduler {
     private var root = 0
     private var uuids = SystemInfo.UUIDGenerator()
 
-    private func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
+    private mutating func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
         ProcessInfo.call(r) { rows, peers, includeThreads in
-            for i in 0..<slots.count { rows[i] = slots[i]?.record(running: false) }
+            for i in 0..<slots.count { rows[i] = slots.span[i]?.record(running: false) }
             rows[Int(current.process.pid) - 1] = current.record(running: true)
             guard includeThreads && peerCount != 0 else { return }
             for i in 0..<threads.count {
-                guard let t = threads[i] else { continue }
+                guard let t = threads.span[i] else { continue }
                 let ready: Bool
                 if case .ready = t.state { ready = true } else { ready = false }
                 peers[i] = .init(pid: t.pid, tid: t.tid, name: t.name, priority: t.priority, runnable: ready)
@@ -243,7 +243,7 @@ struct Scheduler {
         return .error(35)
     }
 
-    private func limitUsage(_ r: UserFrame, current: borrowing Task) -> ResultCode {
+    private mutating func limitUsage(_ r: UserFrame, current: borrowing Task) -> ResultCode {
         let flags = UInt32(truncatingIfNeeded: r.x1)
         guard flags <= 1 else { return .error(22) }
         let process = current.process
@@ -261,7 +261,7 @@ struct Scheduler {
         case 6, 12, 14: value = 0 // No mlock, swap reservations or shared umtx
         case 7:
             var count: UInt64 = process.credentials.realUID == uid ? 1 : 0
-            for i in 0..<slots.count where slots[i]?.process.credentials.realUID == uid { count += 1 }
+            for i in 0..<slots.count where slots.span[i]?.process.credentials.realUID == uid { count += 1 }
             value = count
         case 8: value = process.fs.openCount
         case 9: return .error(6) // No per-UID socket-buffer accounting
@@ -784,7 +784,7 @@ struct Scheduler {
                     #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
                     let parent = task.process.ppid
                     let login = parent > 0 && parent <= slots.count &&
-                        slots[Int(parent - 1)]?.process.info.named("login") == true
+                        slots.span[Int(parent - 1)]?.process.info.named("login") == true
                     if task.process.uid == 0 && login && task.process.info.named("sh") &&
                        task.process.fs.controllingTTY != nil && !task.desktopSession {
                         task.desktopSession = true
@@ -1406,10 +1406,10 @@ extension Scheduler {
 // Set IDs are shared across fork, with membership itself keeping a dynamic
 // set alive. No allocation or lookup is needed on a context switch.
 extension Scheduler {
-    private func existingSet(_ id: UInt64, _ activeID: UInt64) -> Bool {
+    private mutating func existingSet(_ id: UInt64, _ activeID: UInt64) -> Bool {
         if id <= 2 || id == activeID { return true }
-        for i in 0..<slots.count where slots[i]?.setID == id {
-            if case .zombie = slots[i]?.state { continue }
+        for i in 0..<slots.count where slots.span[i]?.setID == id {
+            if case .zombie = slots.span[i]?.state { continue }
             return true
         }
         return false
@@ -1437,8 +1437,8 @@ extension Scheduler {
             } else {
                 guard r.x1 > 0 && r.x1 <= slots.count else { return .error(3) }
                 let i = Int(r.x1 - 1)
-                guard let owner = slots[i]?.process.uid else { return .error(3) }
-                if case .zombie = slots[i]?.state { return .error(3) }
+                guard let owner = slots.span[i]?.process.uid else { return .error(3) }
+                if case .zombie = slots.span[i]?.state { return .error(3) }
                 guard task.process.uid == 0 || owner == task.process.uid else { return .error(1) }
                 slots[i]?.setID = set
             }
@@ -1461,9 +1461,9 @@ extension Scheduler {
         } else if thread {
             if id != .max && id != task.tid {
                 if peerCount > 0 {
-                    for i in 0..<threads.count where threads[i]?.tid == id && threads[i]?.pid == pid {
+                    for i in 0..<threads.count where threads.span[i]?.tid == id && threads.span[i]?.pid == pid {
                         peer = i
-                        policy = threads[i]!.domainPolicy
+                        policy = threads.span[i]!.domainPolicy
                         break
                     }
                 }
@@ -1473,13 +1473,13 @@ extension Scheduler {
             if id != .max && id != pid {
                 guard id > 0 && id <= slots.count else { return .error(3) }
                 let i = Int(id - 1)
-                guard let owner = slots[i]?.process.uid else { return .error(3) }
-                if case .zombie = slots[i]?.state { return .error(3) }
+                guard let owner = slots.span[i]?.process.uid else { return .error(3) }
+                if case .zombie = slots.span[i]?.state { return .error(3) }
                 guard task.process.uid == 0 || owner == task.process.uid else { return .error(1) }
                 process = i
                 target = id
-                set = slots[i]!.setID
-                policy = slots[i]!.domainPolicy
+                set = slots.span[i]!.setID
+                policy = slots.span[i]!.domainPolicy
             }
         } else {
             return .error(22)
@@ -1512,7 +1512,7 @@ extension Scheduler {
                 else if let process { slots[process]?.domainPolicy = requested }
                 else { task.domainPolicy = requested }
                 if !thread && peerCount != 0 {
-                    for i in 0..<threads.count where threads[i]?.pid == target {
+                    for i in 0..<threads.count where threads.span[i]?.pid == target {
                         threads[i]?.domainPolicy = requested
                     }
                 }

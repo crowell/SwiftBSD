@@ -41,7 +41,10 @@ startup script can complete with individual rc.d services skipped or failed.
 ## Memory layout
 
 All ranges below are half-open. The two linker scripts reserve separate
-code, read-only data and writable regions. The kernel stack occupies 2 MiB.
+code, read-only data and writable regions. The kernel stack reserves 8 MiB for nested Swift frames.
+`make check-stack` disassembles the two desktop objects and flags fixed
+frame reservations above 1 MiB. This catches large array copies generated
+by the optimizer. It cannot establish a bound on nested call depth.
 
 | Physical region or supervisor address | ARM64 | amd64 |
 | --- | --- | --- |

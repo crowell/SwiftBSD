@@ -1065,7 +1065,6 @@ struct Filesystem {
         var volume = Volume(repeating: TemporaryFile())
         var notify = Inotify()
         var semaphores = Ksem()
-        var sysv = SysVSemaphores()
         var attributes = ExtendedAttributes()
 
         mutating func moving(_ index: Int, to parent: Int, name: TemporaryFile.Name) {
@@ -2408,8 +2407,21 @@ struct Filesystem {
         Table.access { $0.semaphores.finish(i, acquired: acquired) }
     }
 
+    // Keep the semaphore bank separate. Combining its initializer with
+    // Table's can materialize the entire volatile volume on the boot stack.
+    // As with Table.access, the scheduler holds this borrow on a single CPU
+    // and releases it before sleeping or switching to another process.
+    #if hasFeature(Embedded)
+    private nonisolated(unsafe) static var sysv = SysVSemaphores()
+    #else
+    private static var sysv = SysVSemaphores()
+    #endif
     static func systemV<T>(_ body: (inout SysVSemaphores) -> T) -> T {
-        Table.access { body(&$0.sysv) }
+        #if hasFeature(Embedded)
+        unsafe body(&sysv)
+        #else
+        body(&sysv)
+        #endif
     }
 
     // FreeBSD sys/kern/vfs_extattr.c. File calls follow the final link,

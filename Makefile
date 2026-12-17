@@ -488,3 +488,8 @@ gaps-xfce: .build/xfce-gaps$(ARM_ACCEL_SUFFIX).elf $(XFCE_IMAGE) $(QEMU_DEP)
 	python3 -B Tools/abi/gaps.py .build/xfce/aarch64/session.log
 gaps-xfce-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile gaps-xfce
+
+.PHONY: check-stack
+check-stack: .build/xfce-system.o
+	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/xfce-system.o
+	python3 -B Tools/check-stack.py --objdump $(SWIFTBIN)llvm-objdump $< .build/x86_64/xfce-system.o
