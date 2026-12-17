@@ -192,7 +192,13 @@ struct Scheduler {
         return .value(0)
     }
 
+    // No other task can enter an I/O wait until we put the running task
+    // back. Repeated reads and writes in one slice only need one wake scan.
+    private var didWakeIO = false
+
     private mutating func wakeIO() {
+        if didWakeIO { return }
+        didWakeIO = true
         if peerCount > 0 {
             for i in 0..<threads.count {
                 if case .io = threads[i]?.state { threads[i]?.state = .ready }
@@ -550,7 +556,10 @@ struct Scheduler {
                     return
                 }
                 switch r.x8 {
-                case 4, 6, 54, 90, 92, 121, 575:
+                case 54:
+                    if r.x1 == 0x8008_7467 { terminalEvents(&task) }
+                    if (0x802c_7414...0x802c_7416).contains(r.x1) { wakeIO() }
+                case 4, 6, 90, 92, 121, 575:
                     terminalEvents(&task)
                     wakeIO()
                 case 3, 27...30, 98, 120, 133, 134, 541: wakeIO()
@@ -573,10 +582,12 @@ struct Scheduler {
             #endif
             let now = clock_ticks()
             var earliest: UInt64?
-            var pendingIO = false
+            // A ready check does not consume UART input. Share its result
+            // across all sleepers until the next scan or user-mode entry.
+            var inputReady: Bool?
             if peerCount > 0 {
                 for j in 0..<threads.count where threads[j] != nil {
-                    Self.expire(&threads[j]!, now, &earliest, &pendingIO)
+                    Self.expire(&threads[j]!, now, &earliest, &inputReady)
                 }
             }
             for distance in 1...slots.count {
@@ -587,12 +598,18 @@ struct Scheduler {
                 if slots[i]!.peers == 0 {
                     switch state {
                     case .ready: return i
+                    case .io:
+                        if Self.ioReady(now, slots[i]!.timeout, &earliest, &inputReady) {
+                            slots[i]!.state = .ready
+                            return i
+                        }
+                        continue
                     case .waiting, .suspended: continue
                     default: break
                     }
                 }
                 var current = slots[i]!.thread
-                Self.expire(&current, now, &earliest, &pendingIO)
+                Self.expire(&current, now, &earliest, &inputReady)
                 if slots[i]!.peers != 0 {
                     let cursor = slots[i]!.cursor
                     for offset in 0..<threads.count {
@@ -610,6 +627,13 @@ struct Scheduler {
                 if case .ready = current.state { return i }
             }
             // The UART is polled. Bound input latency while a timer is pending.
+            let pendingIO = inputReady != nil
+            if pendingIO && earliest == nil {
+                // Bound polling even when every task waits indefinitely.
+                // No timed wait should be failed for this optional idle.
+                _ = clock_wait(now &+ max(1, SystemInfo.frequency / 1000))
+                continue
+            }
             if let deadline = earliest {
                 // Also bound each cooperative TSC wait on machines without
                 // a usable APIC. Recheck the original deadline on every wake.
@@ -651,6 +675,7 @@ struct Scheduler {
                 return signal == 0 ? UInt64(status >> 8) : 128 + UInt64(signal)
             }
             slots[active] = task
+            didWakeIO = false
             active = next(after: active)
         }
     }
@@ -664,15 +689,23 @@ extension Scheduler {
         task.peers = 0
     }
 
+    private static func ioReady(_ now: UInt64, _ deadline: UInt64?, _ earliest: inout UInt64?,
+                                _ inputReady: inout Bool?) -> Bool {
+        if inputReady == nil { inputReady = TerminalDevice.ready() != 0 }
+        if inputReady == true { return true }
+        guard let deadline else { return false }
+        if deadline <= now { return true }
+        earliest = min(earliest ?? deadline, deadline)
+        return false
+    }
+
     private static func expire(_ thread: inout Thread, _ now: UInt64, _ earliest: inout UInt64?,
-                               _ pendingIO: inout Bool) {
+                               _ inputReady: inout Bool?) {
         let deadline: UInt64
         switch thread.state {
         case .io:
-            pendingIO = true
-            if TerminalDevice.ready() != 0 { thread.state = .ready; return }
-            guard let end = thread.timeout else { return }
-            deadline = end
+            if ioReady(now, thread.timeout, &earliest, &inputReady) { thread.state = .ready }
+            return
         case .timer(let end): deadline = end
         case .umtx, .parked:
             guard let end = thread.timeout else { return }
