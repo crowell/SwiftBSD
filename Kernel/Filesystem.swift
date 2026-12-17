@@ -388,7 +388,7 @@ struct Filesystem {
         // /usr/local, /etc is never a general-purpose writable parent.
         var mergedParent: Int? {
             if case .base(let index) = self, Filesystem.dataMounted {
-                return DataVolume.localParent(index, accounts: true)
+                return DataVolume.localParent(index, merging: true)
             }
             return nil
         }
@@ -805,7 +805,7 @@ struct Filesystem {
             case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random, .memoryDisk: 2
             case .dir(.data): 4
             #if PACKAGES && XFCE
-            case .dir(.base(let index)): Filesystem.dataMounted && DataVolume.localParent(index, accounts: true) != nil ? 4 : 1
+            case .dir(.base(let index)): Filesystem.dataMounted && DataVolume.localParent(index, merging: true) != nil ? 4 : 1
             #endif
             case .dir(.scratch(let i)), .temporary(let i): Table.onDisk(i) ? 4 : Table.withVolume { $0[i].device }
             case .dir(.tmp), .dir(.run), .dir(.log), .dir(.msgs), .dir(.varTmp): 3
@@ -2889,11 +2889,15 @@ struct Filesystem {
         if let writable = dir.writableParent { parent = writable }
         else {
             #if PACKAGES && XFCE
-            guard regular, let candidate = dir.mergedParent,
-                  let account = DataVolume.Account(name.bytes.span.extracting(0..<name.count), temporary: true)
-            else { return .error(30) }
-            guard account.accepts(FilePermissions(uid: uid, gid: groups.effective, mode: mode & ~mask & 0o777))
-            else { return .error(13) }
+            guard let candidate = dir.mergedParent else { return .error(30) }
+            let leaf = name.bytes.span.extracting(0..<name.count)
+            if DataVolume.accountParent(candidate) {
+                guard regular, let account = DataVolume.Account(leaf, temporary: true) else { return .error(30) }
+                guard account.accepts(FilePermissions(uid: uid, gid: groups.effective, mode: mode & ~mask & 0o777))
+                else { return .error(13) }
+            } else {
+                guard directory, DataVolume.stateDirectory(candidate, child: leaf) else { return .error(30) }
+            }
             parent = candidate
             #else
             return .error(30)
@@ -3208,7 +3212,9 @@ struct Filesystem {
                 // it with rename(2). Existing open base descriptors retain
                 // their immutable image. Unlink reveals the base name again.
                 guard !exchange, Table.onDisk(index), let info = BaseImage.stat(image),
-                      let overlay = DataVolume.localParent(info.parent, accounts: true) else { return .error(30) }
+                      let overlay = DataVolume.localParent(info.parent, merging: true),
+                      DataVolume.accountParent(overlay) || DataVolume.localParent(info.parent) != nil
+                else { return .error(30) }
                 guard from.directory == nil else { return .error(20) }
                 if let e = Node.dir(.base(info.parent)).access(3, uid: uid, groups: groups) { return .error(e) }
                 guard let leaf = BaseImage.path(image, { path -> TemporaryFile.Name in

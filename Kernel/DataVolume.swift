@@ -389,9 +389,21 @@ struct DataVolume {
         parent <= -7 && BaseImage.path(-7 - parent, { $0.equals("/etc") }) == true
     }
 
-    static func localParent(_ index: Int, accounts: Bool = false) -> Int? {
+    // Package state must survive a cold boot. The release does not ship
+    // /var/lib. Allow its creation and new service directories below
+    // /var/db and /var/cache, without replacing any base files.
+    static func stateDirectory(_ parent: Int, child: Span<UInt8>) -> Bool {
+        guard parent <= -7, BaseImage.lookup(-7 - parent, child) == nil else { return false }
+        return BaseImage.path(-7 - parent) { path in
+            (path.equals("/var") && child.equals("lib")) ||
+                path.equals("/var/cache") || path.equals("/var/db")
+        } == true
+    }
+
+    static func localParent(_ index: Int, merging: Bool = false) -> Int? {
         let allowed = BaseImage.path(index) { path in
-            if accounts && path.equals("/etc") { return true }
+            if merging && (path.equals("/etc") || path.equals("/var") ||
+                           path.equals("/var/cache") || path.equals("/var/db")) { return true }
             return path.count >= 10 && path.count <= 128 &&
             path.extracting(0..<10).equals("/usr/local") && (path.count == 10 || path[10] == 47)
         }
@@ -418,6 +430,7 @@ struct DataVolume {
             }
             return -7 - parent
         }
+        if kind == 1 && stateDirectory(-7 - parent, child: child) { return -7 - parent }
         return localParent(parent)
         #else
         return nil

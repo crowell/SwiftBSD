@@ -134,7 +134,9 @@ def generation(disk, start, layout=DATA, *, copy_to=None):
                 account = account_mode(name) if layout.desktop and path == b"/etc" else None
                 if account is not None and (kind or uid or gid or mode & ~account):
                     return 0
-                if (parent or n > 128 or not (local or shells or account is not None)
+                state = layout.desktop and kind == 1 and (
+                    (path == b"/var" and name == b"lib") or path in (b"/var/cache", b"/var/db"))
+                if (parent or n > 128 or not (local or state or shells or account is not None)
                         or b"\0" in path or any(c in (b"", b".", b"..") for c in path[1:].split(b"/"))):
                     return 0
                 parent = path
