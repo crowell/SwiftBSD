@@ -1,0 +1,59 @@
+# From the repository root: make -f Arch/uefi/Makefile run
+OUT := .build/uefi
+APP := EFI/BOOT/BOOTX64.EFI
+SWIFTBIN := $(if $(wildcard .tools/swift/usr/bin/clang),.tools/swift/usr/bin/,)
+CLANG ?= $(SWIFTBIN)clang
+OBJCOPY ?= $(SWIFTBIN)llvm-objcopy
+LLD_LINK ?= $(SWIFTBIN)lld-link
+UTM := /Applications/UTM.app/Contents
+OVMF_CODE ?= $(UTM)/Resources/qemu/edk2-x86_64-code.fd
+OVMF_VARS ?= $(UTM)/Resources/qemu/edk2-i386-vars.fd
+OVMF_VARS_FORMAT ?= $(if $(filter $(UTM)/%,$(OVMF_VARS)),qcow2,raw)
+QEMU_X86 ?= $(if $(shell command -v qemu-system-x86_64),qemu-system-x86_64,$(OUT)/utm-qemu)
+TARGET := -target x86_64-pc-windows-msvc
+
+.DELETE_ON_ERROR:
+.PHONY: all run image shell smoke refresh
+all: $(OUT)/esp/$(APP)
+image: $(OUT)/SwiftBSD.img
+
+$(OUT):
+	mkdir -p $@
+
+.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf: refresh
+	$(MAKE) -f Arch/x86_64/Makefile $@
+
+$(OUT)/esp.bin: .build/x86_64/SwiftBSD.elf
+$(OUT)/SwiftBSD.bin: .build/x86_64/Shell.elf
+$(OUT)/esp.bin $(OUT)/SwiftBSD.bin: | $(OUT)
+	$(OBJCOPY) -O binary $< $@
+
+$(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/uefi/Makefile
+	$(CLANG) $(TARGET) -DPAYLOAD='"$(OUT)/$*.bin"' -c $< -o $@
+
+$(OUT)/loader.obj: Arch/uefi/loader.c Arch/uefi/Makefile | $(OUT)
+	$(CLANG) $(TARGET) -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
+	    -Wall -Wextra -Werror -c $< -o $@
+
+$(OUT)/%/$(APP): $(OUT)/loader.obj $(OUT)/%.obj
+	mkdir -p $(dir $@)
+	$(LLD_LINK) /machine:x64 /nodefaultlib /subsystem:efi_application \
+	    /entry:efi_main /dynamicbase /timestamp:0 /out:$@ $^
+
+$(OUT)/utm-qemu: Tools/utm-qemu.c | $(OUT)
+	clang -Wall -Wextra -Werror $< -F$(UTM)/Frameworks -Wl,-rpath,$(UTM)/Frameworks \
+	    -framework qemu-x86_64-softmmu -o $@
+
+$(OUT)/%.img: $(OUT)/%/$(APP) Arch/uefi/pack.py
+	python3 Arch/uefi/pack.py $< $@
+
+.PRECIOUS: $(OUT)/%/$(APP)
+run: $(OUT)/esp.img
+shell smoke: $(OUT)/SwiftBSD.img
+smoke: COMMAND = python3 Tests/boot.py
+run shell smoke: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+	$(COMMAND) $(QEMU_X86) -machine q35 -nodefaults -cpu max,-avx,-fsgsbase -accel tcg -m 1G -smp 1 \
+	    -display none -serial stdio -monitor none -nic none -no-reboot \
+	    -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
+	    -drive if=pflash,unit=1,format=$(OVMF_VARS_FORMAT),snapshot=on,file=$(OVMF_VARS) \
+	    -drive if=virtio,format=raw,readonly=on,file=$(filter %.img,$^)
