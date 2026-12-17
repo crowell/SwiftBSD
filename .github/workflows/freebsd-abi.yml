@@ -30,6 +30,10 @@ jobs:
           persist-credentials: false
       - name: Test ABI inventory and reference suite selection
         run: python3 -B -m unittest discover -s Tools/abi -p 'test_*.py'
+      - name: Test the desktop launcher and quarterly package selection offline
+        run: |
+          python3 -B Tools/test_run.py
+          python3 -B Tools/desktop/test_quarterly.py
       - name: Check the published release inventory
         run: python3 -B Tools/abi/coverage.py --check
       - name: Fetch FreeBSD syscall definitions
