@@ -516,6 +516,15 @@ struct Scheduler {
         if case .waiting = slots[i]?.state { slots[i]?.state = .ready }
     }
 
+    // SIGCONT wakes a stopped process even when masked or ignored. SIGKILL
+    // must let the target run to take the fatal signal, without a continue event.
+    private mutating func resumeJob(_ signal: UInt64, _ i: Int) -> Bool {
+        guard signal == 19 || signal == 9, slots[i]?.stopped == true else { return false }
+        slots[i]?.stopped = false
+        slots[i]?.jobEvent = signal == 19 ? 19 : nil
+        return signal == 19
+    }
+
     // True when a stop or resume needs to be reported to the parent.
     // nil means the sigqueue payload could not be queued.
     private mutating func sendToSlot(_ signal: UInt64, _ i: Int, notice: SignalNotice = .init()) -> Bool? {
@@ -526,11 +535,7 @@ struct Scheduler {
                 changed = true
             }
         } else {
-            if slots[i]?.stopped == true && (signal == 19 || signal == 9) {
-                slots[i]?.stopped = false
-                changed = signal == 19
-                slots[i]?.jobEvent = changed ? 19 : nil
-            }
+            changed = resumeJob(signal, i)
             guard post(signal, to: i, notice: notice) else { return nil }
         }
         if changed && slots[i]?.hasDescriptor == true { wakeProcessWaiters(i) }
@@ -1418,20 +1423,33 @@ extension Scheduler {
         let signal = UInt64(event.signal)
         let notice = SignalNotice(timer: event.id, value: event.value, count: event.count)
         if let tid = event.target {
-            if slots[i]?.tid == UInt64(tid) {
+            // Resolve the exact recipient first. A stale thread ID must
+            // disarm the timer without waking a stopped process.
+            var peer: Int?
+            if slots[i]?.tid != UInt64(tid) {
+                for j in 0..<threads.count where threads[j]?.pid == pid && threads[j]?.tid == UInt64(tid) {
+                    peer = j
+                    break
+                }
+                guard peer != nil else {
+                    slots[i]?.process.signals.timers.disarm(event.id)
+                    return
+                }
+            }
+            if resumeJob(signal, i) {
+                if slots[i]?.hasDescriptor == true { wakeProcessWaiters(i) }
+                notifyJobParent(slots[i]!.process.ppid)
+            }
+            if let peer {
+                _ = Self.postPeer(signal, to: &threads[peer]!, using: &slots[i]!.process.signals, notice: notice)
+            } else {
                 var target = slots[i]!
                 target.process.signals.post(signal, notice: notice)
                 var t = target.thread
                 Self.notify(&t, using: target.process.signals)
                 target.thread = t
                 slots[i] = target
-                return
             }
-            for j in 0..<threads.count where threads[j]?.pid == pid && threads[j]?.tid == UInt64(tid) {
-                _ = Self.postPeer(signal, to: &threads[j]!, using: &slots[i]!.process.signals, notice: notice)
-                return
-            }
-            slots[i]?.process.signals.timers.disarm(event.id)
         } else if sendToSlot(signal, i, notice: notice) == true {
             notifyJobParent(slots[i]!.process.ppid)
         }

@@ -25,11 +25,62 @@ static void
 capture(int signo, siginfo_t *info, void *context)
 {
     (void)context;
-    if (signo == SIGALRM && info->si_code == SI_TIMER) {
+    if ((signo == SIGALRM || signo == SIGCONT) && info->si_code == SI_TIMER) {
         source = info->si_timerid;
         payload = info->si_value.sival_int;
         caught = 1;
     }
+}
+
+// A SIGEV_THREAD_ID notification can have process-wide job-control
+// effects even if its handler is ignored or its target is stopped.
+static int
+stopped_timer(int signo, int catch_cont)
+{
+    int status;
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        struct sigaction sa = { .sa_sigaction = capture, .sa_flags = SA_SIGINFO };
+        struct sigevent event = { .sigev_notify = SIGEV_THREAD_ID, .sigev_signo = signo };
+        struct itimerspec spec = {{0, 0}, {0, 250000000}};
+        long tid;
+        int id;
+        caught = 0;
+        sigemptyset(&sa.sa_mask);
+        if (catch_cont && sigaction(SIGCONT, &sa, NULL) != 0)
+            _exit(2);
+        if (thr_self(&tid) != 0)
+            _exit(3);
+        event.sigev_notify_thread_id = tid;
+        event.sigev_value.sival_int = 123;
+        if (syscall(SYS_ktimer_create, CLOCK_MONOTONIC, &event, &id) != 0 ||
+            syscall(SYS_ktimer_settime, id, 0, &spec, NULL) != 0 ||
+            kill(getpid(), SIGSTOP) != 0)
+            _exit(4);
+        if (catch_cont && (!caught || source != id || payload != 123))
+            _exit(5);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, WUNTRACED) == child);
+    CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    for (int i = 0; i < 200; ++i) {
+        pid_t pid = waitpid(child, &status, WNOHANG);
+        if (pid == child) {
+            if (signo == SIGKILL)
+                CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+            else
+                CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+            return 0;
+        }
+        if (pid == -1 && errno != EINTR)
+            return 1;
+        (void)usleep(10000);
+    }
+    // Keep a broken timer from leaving the test child stopped forever.
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return 1;
 }
 
 int
@@ -114,6 +165,9 @@ main(void)
         (void)sigtimedwait(&mask, &info, &wait);
     CHECK(caught && source == id && payload == id);
     CHECK(syscall(SYS_ktimer_delete, id) == 0);
+    CHECK(stopped_timer(SIGCONT, 0) == 0);
+    CHECK(stopped_timer(SIGCONT, 1) == 0);
+    CHECK(stopped_timer(SIGKILL, 0) == 0);
     puts("posixtimer probe passed");
     return 0;
 }
