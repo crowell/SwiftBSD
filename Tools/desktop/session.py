@@ -268,7 +268,15 @@ def exercise(c, directory):
     print("PASS Thunar and Settings launched from the Xfce panel", flush=True)
 
 
-def open_desktop_apps(c, directory):
+def apps_painted(frame):
+    # Dillo's heading and page background remain visible behind VTE. The
+    # dark wallpaper and black text alone cannot fill a terminal-sized area.
+    return (frame.count(b"\x14\x47\x63") > 40000 and
+            frame.count(b"\xf1\xf6\xfa") > 100000 and
+            frame.count(b"\0\0\0") > 100000)
+
+
+def open_desktop_apps(c, directory, interactive=False):
     # Use normal guest X clients. No synthetic keystrokes into a live session.
     c.send("dillo -g 750x550+0+38 file:///usr/local/share/swiftbsd/index.html &")
     home = b'"Dillo: SwiftBSD Desktop": ("dillo" "Dillo")'
@@ -284,7 +292,19 @@ def open_desktop_apps(c, directory):
         time.sleep(0.25)
     else:
         raise RuntimeError("Xfce Terminal did not start its shell")
-    time.sleep(0.5)
-    c.session.capture()
-    c.session.shot.replace(directory / "xfce-desktop.ppm")
-    print("PASS Dillo and Xfce Terminal with /bin/sh open together", flush=True)
+    # A mapped X11 window and a running child can precede its first paint
+    # by several seconds on TCG. Drain the console between QEMU captures.
+    until = min(c.session.deadline, time.monotonic() + 30)
+    while time.monotonic() < until:
+        if apps_painted(c.session.capture()):
+            c.session.shot.replace(directory / "xfce-desktop.ppm")
+            print("PASS Dillo and Xfce Terminal with /bin/sh open together "
+                  f"after {time.monotonic() - c.started:.2f} s from QEMU launch", flush=True)
+            return
+        c.until(None, timeout=0.2)
+    if interactive:
+        # The user can move, cover or close windows while we are checking.
+        print("Applications started. Could not verify both windows in the current view.", flush=True)
+        return
+    c.session.shot.replace(directory / "xfce-failed.ppm")
+    raise RuntimeError("Dillo and Xfce Terminal did not paint together")

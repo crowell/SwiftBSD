@@ -6,10 +6,11 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 import run
+import session
 
 
 class Runner(unittest.TestCase):
@@ -54,6 +55,22 @@ class Runner(unittest.TestCase):
             self.assertIn("--apps", command)
             self.assertEqual("--hold" in command, not args.smoke)
             self.assertEqual("--system" in command, args.system)
+
+    def test_wait_for_both_apps_to_paint(self):
+        # The guest may already list both windows and the child shell while
+        # QEMU is still showing only the browser.
+        browser = b"\x14\x47\x63" * 60000 + b"\xf1\xf6\xfa" * 180000
+        terminal = bytes(150000 * 3)
+        console = Mock()
+        console.session.deadline = float("inf")
+        console.started = 0
+        console.run.return_value = b"12 1 xfce4-terminal\n13 12 sh\n"
+        console.session.capture.side_effect = [browser, terminal, browser + terminal]
+        with patch.object(session, "windows"), contextlib.redirect_stdout(io.StringIO()):
+            session.open_desktop_apps(console, self.root)
+        self.assertEqual(console.session.capture.call_count, 3)
+        self.assertEqual(console.until.call_count, 2)
+        console.session.shot.replace.assert_called_once_with(self.root / "xfce-desktop.ppm")
 
     def test_interactive_data_disk(self):
         with patch.dict(run.os.environ, {"DATA_DISK": "my disk.raw"}):

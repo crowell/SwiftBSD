@@ -86,7 +86,9 @@ python3 Tools/desktop/smoke.py arm64 --system --accel hvf --http
 ```
 
 A headless `python3 Tools/run.py --system --smoke --apps` checks both
-applications open together and saves `xfce-desktop.ppm`. The normal
+applications open together. It checks the X11 windows and child shell, waits
+for the browser page and terminal pixels to appear, then records the elapsed
+time and saves `xfce-desktop.ppm`. The normal
 headless test saves `xfce-terminal.ppm` and `xfce-browser.ppm` separately.
 
 The desktop cache uses `desktop-apps-selection.json` and `xfce.img`. Its package

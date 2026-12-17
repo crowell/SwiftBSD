@@ -235,7 +235,7 @@ def graphics(console, directory, args, http=None):
             check_http(console, directory, http)
         elif args.apps:
             from session import open_desktop_apps
-            open_desktop_apps(console, directory)
+            open_desktop_apps(console, directory, interactive=args.hold)
         elif not args.hold:
             exercise(console, directory)
     else:
