@@ -44,7 +44,11 @@ if world:
     # files in /etc and exercise programs absent from the compact image.
     commands = commands.replace(b'/bin/cat /etc/motd', b'/bin/cat /etc/shells')
     commands = commands.replace(b'/usr/bin/rot13 < /etc/motd', b'echo FreeBSD | /usr/bin/rot13')
-    commands += (b'/sbin/mount\n/bin/df -kiT / /tmp /dev\n'
+    commands += (b"/usr/bin/grep '^root:' /etc/passwd | /usr/bin/awk -F: '{print $1, $7}'\n"
+                 b"printf 'walnut\\napple\\ncherry\\n' | /usr/bin/sort -S 1K | /usr/bin/tr -d '\\n'; echo\n"
+                 b"/sbin/sysctl hw.availpages\n"
+                 b"LD_SHOW_AUXV=1 ps -axo pid,nice,class,comm\n"
+                 b'/sbin/mount\n/bin/df -kiT / /tmp /dev\n'
                  b'/sbin/sysctl hw.pagesize\n/usr/bin/basename /usr/bin/full-tree\n'
                  b'test -f /etc/rc.d/NETWORKING && test -f /usr/share/misc/termcap && '
                  b'test -L /etc/termcap && echo base-ok\n')
@@ -113,7 +117,9 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         required = [b"hello SwiftBSD", b"FreeBSD shell", b"42", b"/"]
     if world:
         required += [b"FreeBSD base mounted read-only", b"hw.pagesize: 4096", b"full-tree",
-                     b"base-ok", b"SerrOFQ", b"base on / (swiftbsd, local, nosuid, read-only)"]
+                     b"base-ok", b"SerrOFQ", b"applecherrywalnut", b"root /bin/sh",
+                     b"hw.availpages: 65536", b"AT_EXECPATH:\t/bin/ps", b"AT_CANARYLEN:\t64",
+                      b"base on / (swiftbsd, local, nosuid, read-only)"]
     else:
         required += [b"Welcome to SwiftBSD.", b"Jrypbzr gb FjvsgOFQ."]
     required += [b"shell=91", b"external", b"etc", b"rescue", b"/tmp/a/b", b"cleaned=0",
