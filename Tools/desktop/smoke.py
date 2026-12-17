@@ -34,6 +34,8 @@ def command(args, directory, serial):
     qemu = args.qemu or shutil.which(executable) or out / "utm-qemu"
     kernel = args.kernel or out / (("x11.elf" if arm else "X11.img") if args.x11
                                    else ("base.elf" if arm else "Full.img"))
+    if args.accel == "hvf" and not args.kernel:
+        kernel = out / "x11-hvf.elf"
     volume = directory / "probe.img"
     for path in (kernel, volume):
         if not path.is_file() or "," in str(path):

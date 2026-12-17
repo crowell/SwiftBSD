@@ -56,6 +56,9 @@ clock_wait:
     ldr x3, =quantum
     ldr x3, [x3]
     cbnz x3, idle_timer
+#ifdef GICV3
+    b busy
+#else
     mrs x3, cntv_cval_el0
     mov x4, #0x08000000       // GICD
     add x5, x4, #0x10000      // GICC
@@ -97,6 +100,7 @@ clock_wait:
     isb
     mov x0, #1
     ret
+#endif
 busy:
     mov x0, #0
     ret
@@ -123,6 +127,37 @@ enable_preemption:
     udiv x1, x1, x2
     cbz x1, busy
     mov x4, #0x08000000
+#ifdef GICV3
+    // QEMU virt, one redistributor for CPU 0. Enable only the EL1
+    // virtual timer in non-secure Group 1, with EOImode zero.
+    mov x5, #0x080a0000
+    ldr w6, [x5, #0x14]
+    bic w6, w6, #2
+    str w6, [x5, #0x14]
+    mov x7, #65536
+1:  ldr w6, [x5, #0x14]
+    tbz w6, #2, 2f
+    subs x7, x7, #1
+    b.ne 1b
+    b busy
+2:  add x5, x5, #0x10000
+    mov w6, #(1 << 27)
+    str w6, [x5, #0x80]
+    mov w7, #0x40
+    strb w7, [x5, #0x41b]
+    str w6, [x5, #0x100]
+    mov w6, #0x12
+    str w6, [x4]
+    dsb sy
+    mov x0, #1
+    msr ICC_SRE_EL1, x0
+    isb
+    msr ICC_CTLR_EL1, xzr
+    mov x7, #0x80
+    msr ICC_PMR_EL1, x7
+    msr ICC_IGRPEN1_EL1, x0
+    isb
+#else
     add x5, x4, #0x10000
     require_idle_gic
     strb wzr, [x4, #0x41b]
@@ -134,6 +169,7 @@ enable_preemption:
     str w0, [x4]
     str w0, [x5]
     dsb sy
+#endif
     ldr x2, =quantum
     str x1, [x2]
     ret
@@ -158,6 +194,20 @@ quantum_end:
     ldr x1, =quantum
     ldr x1, [x1]
     cbz x1, no_timer
+#ifdef GICV3
+    cbz x0, 1f
+    mrs x6, ICC_IAR1_EL1
+1:  msr cntv_ctl_el0, xzr
+    isb
+    cbz x0, 2f
+    cmp x6, #1020
+    b.hs no_timer
+    msr ICC_EOIR1_EL1, x6
+    isb
+    cmp x6, #27
+    b.ne no_timer
+2:  ret
+#else
     mov x4, #0x08000000
     add x5, x4, #0x10000
     cbz x0, 1f
@@ -191,6 +241,7 @@ other_irq:
     dsb sy
     ldr x1, =quantum
     str xzr, [x1]
+#endif
 no_timer:
     cmp x0, #0
     cset x0, ne
