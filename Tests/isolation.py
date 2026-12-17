@@ -13,7 +13,8 @@ import subprocess
 import tempfile
 
 
-SUCCESS = {"PREEMPT": "SPIN_STARTED", "REGISTERS": "REGISTERS_OK", "SOCKETPAIR": "SOCKETPAIR_OK"}
+SUCCESS = {"PREEMPT": "SPIN_STARTED", "REGISTERS": "REGISTERS_OK",
+           "SOCKETPAIR": "SOCKETPAIR_OK", "COW": "COW_OK"}
 BUILD = Path(".build")
 RX = 0x200000
 RW = RX + 4096
@@ -92,7 +93,7 @@ def run(args, arch, directory):
     supervisor = (0x58000000 if arm else 0x28000000) + RW
     modes = [("READ_KERNEL", supervisor), ("WRITE_KERNEL", supervisor),
              ("WRITE_TEXT", RX), ("EXEC_DATA", RW)]
-    modes.extend([("PREEMPT", 0), ("SOCKETPAIR", 0)])
+    modes.extend([("COW", 0), ("PREEMPT", 0), ("SOCKETPAIR", 0)])
     if not arm:
         modes.append(("REGISTERS", 0))
     for mode, target in modes:

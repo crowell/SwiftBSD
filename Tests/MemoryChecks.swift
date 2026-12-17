@@ -97,7 +97,56 @@ enum MemoryChecks {
               UserSpace.change(data, page, 3), UserSpace.read(data, 1, { $0[0] }) == 0x74,
               UserSpace.change(base, size, nil), UserSpace.availableFrames == initial,
               place(size) == base else { Console.failure("VM cleanup") }
+        exhaustion(base: base, page: page, initial: initial)
         Console.write("VM checks passed\n")
+    }
+
+    // 16 owners of a 16 MiB region commit the entire 256 MiB budget.
+    // Leave one process slot empty to exercise a failed fork.
+    private static func exhaustion(base: UInt64, page: UInt64, initial: Int) {
+        let owners = Int(UserSpace.pidMax) - 1
+        let pages = initial / owners
+        let size = UInt64(pages) * page
+        let edge = base + page - 1
+        guard UserSpace.populate(base, size, 3),
+              UserSpace.write(edge, 2, { $0[0] = 0x41; $0[1] = 0x42 }),
+              UserSpace.change(base + page, page, 0)
+        else { Console.failure("VM reservation setup") }
+        for index in 1..<owners {
+            guard UserSpace.clone(into: index), UserSpace.availableFrames == initial - (index + 1) * pages
+            else { Console.failure("VM reservation") }
+        }
+        guard UserSpace.availableFrames == 0, !UserSpace.clone(into: owners),
+              !UserSpace.populate(base + size, page, 3), !UserSpace.occupied(base + size)
+        else { Console.failure("VM exhausted budget") }
+        UserSpace.activate(owners)
+        guard !UserSpace.occupied(base), !UserSpace.occupied(base + size - page)
+        else { Console.failure("VM partial child") }
+
+        // A bad final page must not trigger a split on the valid prefix.
+        UserSpace.activate(1)
+        guard !UserSpace.write(edge, 2, { _ in Console.failure("VM invalid copyout") }),
+              UserSpace.splitWrite(edge), UserSpace.read(edge, 1, { $0[0] }) == 0x41,
+              UserSpace.change(base + page, page, 3),
+              UserSpace.write(edge, 2, { $0[0] = 1; $0[1] = 2 }),
+              UserSpace.availableFrames == 0 else { Console.failure("VM split at capacity") }
+
+        // A single successful copyout must privatize both pages.
+        UserSpace.activate(2)
+        guard UserSpace.change(base + page, page, 3),
+              UserSpace.write(edge, 2, { $0[0] = 3; $0[1] = 4 }),
+              UserSpace.read(edge, 2, { $0[0] == 3 && $0[1] == 4 }) == true
+        else { Console.failure("VM crossing copyout") }
+        UserSpace.activate(1)
+        guard UserSpace.read(edge, 2, { $0[0] == 1 && $0[1] == 2 }) == true
+        else { Console.failure("VM sibling isolation") }
+        UserSpace.activate(0)
+        guard !UserSpace.accessible(base + page, 1), UserSpace.change(base + page, page, 3),
+              UserSpace.read(edge, 2, { $0[0] == 0x41 && $0[1] == 0x42 }) == true,
+              UserSpace.availableFrames == 0 else { Console.failure("VM parent isolation") }
+        for index in 1..<owners { UserSpace.destroy(index) }
+        guard UserSpace.availableFrames == initial - pages, UserSpace.change(base, size, nil),
+              UserSpace.availableFrames == initial else { Console.failure("VM reservation cleanup") }
     }
 }
 #endif
