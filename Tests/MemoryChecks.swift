@@ -202,15 +202,29 @@ enum MemoryChecks {
         guard let image = ELFImage.parse(file, machine: Platform.machine), UserSpace.load(image, file)
         else { Console.failure("VM ELF load") }
         var charged = (2 << 20) / Int(page) + 1 // stack and trampoline
+        var writable: UInt64?
+        var code: UInt64?
         for i in 0..<image.phnum {
             guard let s = image.segment(at: i, in: file), s.memorySize > 0 else { continue }
             var va = s.address & ~(page - 1)
+            if s.flags == 6 { writable = image.base + va }
+            if s.flags == 5 { code = image.base + va }
             while va < s.address + s.memorySize {
                 if s.flags == 6 || va < s.address || va + page > s.address + s.fileSize { charged += 1 }
                 va += page
             }
         }
         guard UserSpace.availableFrames == initial - charged else { Console.failure("VM ELF text charge") }
+        // rtld may repeat RW on writable ELF pages before it seals RELRO.
+        // It must never regain write permission on a sealed page or on text.
+        guard let writable, let code, writable < base, code < base,
+              UserSpace.change(writable, page, 3),
+              UserSpace.accessible(writable, page, writing: true),
+              !UserSpace.change(code, page, 3), UserSpace.executable(code),
+              UserSpace.change(writable, page, 1),
+              !UserSpace.change(writable, page, 3),
+              !UserSpace.accessible(writable, page, writing: true)
+        else { Console.failure("VM ELF write protections") }
         UserSpace.destroy(0)
         guard UserSpace.availableFrames == initial else { Console.failure("VM ELF cleanup") }
     }
