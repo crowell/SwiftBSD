@@ -5,7 +5,7 @@
 struct Scheduler {
     private enum State {
         case ready, io, waiting, suspended, timer(UInt64), zombie(UInt16)
-        case umtx, parked, semaphore(Int), signalWait
+        case umtx, parked, semaphore(Int), signalWait, message
     }
 
     // Only the current register set is installed in Task. Other threads
@@ -27,6 +27,7 @@ struct Scheduler {
         var wakePending = false
         var name: ProcessInfo.Command?
         var priority: UInt8 = 83
+        var messageWait: SysVMessages.Wait?
         var waitingSignals: SignalState.Mask?
         var extended = ExtendedError()
         var domainPolicy: UInt32 = 2 // first touch
@@ -51,6 +52,7 @@ struct Scheduler {
         var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
         var wakePending = false
+        var messageWait: SysVMessages.Wait?
         var waitingSignals: SignalState.Mask?
         var extended = ExtendedError()
         var domainPolicy: UInt32 = 2 // first touch
@@ -63,6 +65,7 @@ struct Scheduler {
                        timerRead: timerRead,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
                        name: threadName, priority: process.resources.normalPriority,
+                       messageWait: messageWait,
                        waitingSignals: waitingSignals, extended: extended,
                        domainPolicy: domainPolicy, threadUsage: threadUsage)
             }
@@ -82,6 +85,7 @@ struct Scheduler {
                 eventWait = newValue.eventWait
                 umtx = newValue.umtx
                 wakePending = newValue.wakePending
+                messageWait = newValue.messageWait
                 waitingSignals = newValue.waitingSignals
                 extended = newValue.extended
                 domainPolicy = newValue.domainPolicy
@@ -342,6 +346,21 @@ struct Scheduler {
         }
     }
 
+    private var messages = SysVMessages()
+
+    // Every queue shares the same bounded pool of headers and segments.
+    // Retrying in the waiter's address space also handles late IPC_RMID.
+    private mutating func wakeMessages() {
+        if peerCount > 0 {
+            for i in 0..<threads.count {
+                if case .message = threads[i]?.state { threads[i]?.state = .ready }
+            }
+        }
+        for i in 0..<slots.count {
+            if case .message = slots[i]?.state { slots[i]?.state = .ready }
+        }
+    }
+
     // A matching signal resumes the wait in its owning address space,
     // before normal handler delivery. A different unblocked signal still
     // interrupts the syscall. No change to the saved signal mask is needed.
@@ -586,6 +605,24 @@ struct Scheduler {
                 return
             case 2, 66:
                 result = fork(task)
+            #if arch(x86_64)
+            case 170, 224: // COMPAT_FREEBSD7
+                fallthrough
+            #endif
+            case 225...227, 511:
+                switch messages.call(r, pid: task.process.pid, uid: task.process.uid,
+                                     groups: task.process.credentials.groups, retry: task.messageWait) {
+                case .sleep(let wait):
+                    task.messageWait = wait
+                    task.state = .message
+                    task.retry = true
+                    return
+                case .done(let value): result = value
+                case .changed(let value):
+                    wakeMessages()
+                    result = value
+                }
+                task.messageWait = nil
             case 117: result = task.getUsage(r)
             case 589: result = limitUsage(r, current: task)
             case 7, 532:
@@ -1264,7 +1301,8 @@ extension Scheduler {
     // UMTX waiter accounting must finish in the owner's address space.
     private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4) {
         switch thread.state {
-        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore, .signalWait:
+        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore, .signalWait, .message:
+            thread.messageWait = nil
             thread.waitingSignals = nil
             if let slot = thread.timerRead {
                 Filesystem.releaseTimer(slot)
