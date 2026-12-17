@@ -1,125 +1,176 @@
 # SwiftBSD
 
-SwiftBSD is an experimental operating system kernel written from scratch in
-Embedded Swift. Its compatibility target is the FreeBSD 15.2-RELEASE system
-call ABI on arm64 and amd64.
+SwiftBSD is an experimental kernel written from scratch in Embedded Swift.
+It boots FreeBSD 15.2-RELEASE userland in QEMU on **ARM64 and x86_64**.
+FreeBSD's own `/sbin/init` runs as PID 1. Its runtime linker, libraries,
+`/etc/rc`, getty, PAM, login and shell run in hardware user mode. The
+kernel handles their system calls directly.
 
-**You can boot the entire FreeBSD base archive and log in on a serial console.**
-FreeBSD's own `/sbin/init` runs as PID 1. Its `getty`, `login`, PAM modules,
-shell, runtime linker and libraries come from the release without changes.
-The kernel runs them in hardware user mode. No FreeBSD kernel or host syscall
-proxy is involved.
+## Boot to a FreeBSD login
 
-Compatibility is partial. Reaching a login prompt verifies a real path
-through the boot scripts and PAM. The login profile runs rc scripts through
-local filesystem setup. Many other programs and services still
-require missing kernel features. Keep these images in isolated test VMs.
-
-## Boot it
-
-On Apple silicon use the Xcode command line tools, Python 3.9+, and QEMU or
-UTM with QEMU 10 frameworks. From the repository root run
+On Apple silicon install Xcode command line tools and either QEMU or UTM
+with its QEMU 10 frameworks. Use Python 3.9 or later. From the repository
+root run
 
 ```sh
 Tools/bootstrap-swift-macos.sh
-make test
-make multi-user
+make system
 ```
 
-The optional bootstrap checks the package hash and publisher signature,
-then extracts Swift.org 6.4.3 privately into `.tools`. The build verifies
-the pinned hashes of the official FreeBSD release archives. Downloads and
-generated images stay under `.build` and out of Git.
+For x86_64 use `make system-x86_64` or `make system-uefi`. The optional
+bootstrap verifies a Swift.org 6.4.3 package and extracts it privately
+under `.tools`. The first build downloads the FreeBSD base archive for the
+selected CPU and verifies its pinned SHA-256. Allow several GiB of disk
+space. Subsequent boots reuse the packed image.
 
-At the serial login prompt type `root` and press Return. The fresh release
-image has no password configured. The QEMU targets disable networking.
-Use these commands inside the guest to explore the system and shut it down.
+**Use a trusted, single-user host.** The fresh release has a passwordless
+root account. VNC listens only on IPv4 loopback and has no authentication.
+The networked profiles provide outbound connectivity through QEMU user
+networking, including access to host loopback. They configure no inbound
+port forwarding. Close the guest with `/sbin/reboot -pq` before leaving
+the machine. Closing the viewer alone keeps QEMU running.
+
+At `login:` type **root** and press Return. Try these commands at the shell.
 
 ```sh
 id
 ps -axo pid,ppid,comm
-freebsd-version -u
-/sbin/mount
-/bin/cat /etc/pwd.db | /bin/cat | /usr/bin/wc -c
-mkdir -p /tmp/demo
-echo swiftbsd | tr a-z A-Z > /tmp/demo/name
-cat /tmp/demo/name
-/sbin/reboot -pq
+uname -sr
+cat /var/run/os-release
+ifconfig vtnet0
+/rescue/ping -4 -n -c 1 10.0.2.2
+df -h /data
+mkdir -p /data/demo
+echo "hello from $(uname -m)" >> /data/demo/history
+cat /data/demo/history
 ```
 
-| Boot mode | ARM64 QEMU virt | amd64 BIOS | amd64 UEFI |
+To test persistence, shut down with `/sbin/reboot -pq`, start a different
+CPU profile, log in and read `/data/demo/history` again.
+
+## Boot performance
+
+Run `python3 Tools/bench-boot.py --runs 3` to time the serial system
+profile. Each run starts a new QEMU process, uses a disposable data disk
+and measures host elapsed time to the first FreeBSD login prompt. Image
+preparation and compilation are excluded. The full login, shell, network,
+storage and shutdown checks must pass before a time is reported.
+
+On one Apple silicon host with QEMU 11.1.4 TCG, one guest CPU and 2 GiB
+of RAM, the following times were measured with the same site images.
+
+| Target | Original at `914ea24` | Optimized at `e967c45` | Serial benchmark at `e967c45` |
+| --- | ---: | ---: | ---: |
+| ARM64 virt | 205.21 s | 3.20 s | 3.47 s (3.06–3.99 s) |
+| x86_64 BIOS | 268.88 s | 4.54 s | 4.84 s (4.33–5.42 s) |
+
+The first two timing columns use the same launch-to-prompt probe with both
+guests running concurrently. The original build was timed once, and the
+optimized value is a median of three. The last column is the benchmark
+script's median and range for three boots per CPU, one guest at a time.
+Host load and emulator choice affect these measurements.
+
+The largest cost was eagerly copying every resident page on each
+fork during rc. The kernel now shares those pages until first write, reuses
+immutable executable pages, and avoids clearing untouched stacks and heaps.
+See [memory layout and fault handling](DESIGN.md#memory-layout).
+
+## FreeBSD graphics
+
+[Stock FreeBSD Xorg and Xfce probes](Tools/desktop/README.md) run the
+packaged X server, `scfb`, `xdpyinfo` and `xeyes` on a separate image
+for each CPU. A full Xfce session remains a work in progress. The Xfce
+configuration utilities start, while GLib thread creation and other
+session dependencies still need kernel and userland support. The X server
+uses local stream sockets with TCP disabled. The X11 test has no NIC.
+
+The `desktop` targets provide a separate built-in graphical console for
+testing storage, input and the shell. Connect to the QEMU VNC endpoint at
+`127.0.0.1:5901` on a trusted host. Press **F1** for Terminal, **F2** for
+Notes, **F3** for System or **F4** for the night palette. After login,
+**Ctrl-S** in Notes saves `/data/notes.txt`.
+
+## Choose a boot profile
+
+| Profile | ARM64 virt | x86_64 BIOS | x86_64 UEFI |
 | --- | --- | --- | --- |
-| Full base, console login | `make multi-user` | `make multi-user-x86_64` | `make multi-user-uefi` |
+| Built-in graphical console, storage, IPv4 | `make desktop` | `make desktop-x86_64` | `make desktop-uefi` |
+| Serial, storage, IPv4 | `make system` | `make system-x86_64` | `make system-uefi` |
+| Serial, isolated login | `make multi-user` | `make multi-user-x86_64` | `make multi-user-uefi` |
 | Full base, single user | `make world` | `make world-x86_64` | `make world-uefi` |
 | Compact, single user | `make single-user` | `make single-user-x86_64` | `make single-user-uefi` |
 | Compact shell, UID 1000 | `make shell` | `make shell-x86_64` | `make shell-uefi` |
 
 In single-user mode press Return at the shell selection prompt. In the
-compact shell use `exit 0` to terminate the demo. The compact build bundles
-selected release executables and their shared libraries to keep boot tests
-small. The full build indexes every file in `base.txz`, including hard links
-and symbolic links. The full single-user image contains just the release.
-Login images add [rc.conf](Config/rc.conf) and [fstab](Config/fstab) to
-configure the read-only root and stop service startup at `mountcritlocal`.
-The packer refuses to replace release files. The kernel provides device nodes
-in `/dev` and volatile writable storage in `/tmp`, `/var/tmp` and `/var/run`.
-Changes disappear when the VM powers off.
+compact shell use `exit 0` to terminate the demo. `make storage` and
+`make network` are independent single-user profiles for testing one
+driver at a time. Both also accept the `-x86_64` target suffix.
 
-Other build environments need GNU Make, a Swift toolchain with the
-Embedded ELF standard library for both targets, Clang, LLD, llvm-objcopy,
-a host Swift compiler for the tests and the QEMU system emulators. For UEFI
-provide matching `OVMF_CODE` and `OVMF_VARS` when UTM is unavailable.
-See [UEFI boot and Intel hardware requirements](Arch/uefi/README.md).
+The full image indexes every file in the original `base.txz`, including
+hard links and symbolic links. Login images add only [rc.conf](Config/rc.conf),
+[fstab](Config/fstab), [resolv.conf](Config/resolv.conf) and the
+`/etc/motd` link to `/var/run/motd`. The packer refuses to replace any
+distribution entry. FreeBSD's `rcorder` drives both phases of `/etc/rc`
+through late mounts and the final date. The [site configuration](Config/rc.conf)
+disables services such as sshd, cron and syslogd. Completing startup with
+this configuration covers a subset of FreeBSD's service and kernel APIs.
+
+The base stays read-only. `/tmp`, `/var/run`, `/var/tmp`, `/var/log` and
+`/var/msgs` are volatile. **Only `/data` persists.** It uses a dedicated
+16 MiB virtual disk in `.local/data.raw`, shared by all storage-enabled
+profiles and preserved by `make clean`. Run one VM per disk. Pass
+`DATA_DISK=.local/other.raw` to use another one. When QEMU has stopped,
+copy the file for backup or verify it with
+`python3 Tools/data-disk.py --check .local/data.raw`. Never use a physical
+drive as the data disk.
+
+Other build hosts need GNU Make, a Swift toolchain with the Embedded ELF
+standard library for both targets, Clang, LLD, llvm-objcopy, a host Swift
+compiler for tests and the QEMU system emulators. For x86 UEFI provide
+matching `OVMF_CODE` and `OVMF_VARS` if UTM is unavailable. See
+[UEFI and Intel hardware requirements](Arch/uefi/README.md).
 
 ## Test it
 
+Run suites serially because the x86 BIOS and UEFI builds share artifacts.
+Storage and desktop tests use separate disposable disks. Network tests bind
+temporary services to host loopback and resolve a test name inside the guest.
+
 | Command | Coverage |
 | --- | --- |
-| `make check-all` | Serial run of check, check-world, check-site, smoke-world-uefi and check-login |
-| `make test` | Strict Swift host tests, ABI layouts and compact FreeBSD ELF images |
-| `make check` | Host tests, compact shell and init boots on all three paths, isolation and preemption probes on both CPUs |
-| `make check-vm` | Guest page tables, W^X transitions, guard reservations, fork and frame reclamation |
-| `make check-site` | Verify both login volumes preserve all original payloads and add only the two local configuration files |
-| `make audit-base` | Report ELF and script parser support across both releases without executing programs |
-| `make check-intel` | Emulate a Broadwell CPU with the hypervisor bit hidden, then check UEFI login, sleep and ring 0 halt |
-| `make check-world` | Both complete archive indexes, filesystem and ELF tests, full single-user boots on ARM64 and amd64 BIOS |
-| `make smoke-world-uefi` | Full single-user boot from the GPT/FAT32 image through OVMF |
-| `make check-login` | Automated fresh console login, command execution and shutdown on all three paths |
+| `make test` | Strict Swift host tests, malformed packets, ABI layouts, disk failures and notes |
+| `make check` | Host tests, compact boots, memory isolation, process and preemption probes |
+| `make test-local test-system-mouse` | Unix sockets, peer credentials, stream lifecycle and mouse packet handling |
+| `make check-vm-full` | Real ELF text sharing, zero padding, exhausted frame budget and full single-user boots |
+| `make check-storage` | Cross-CPU cold boots, 64 KiB file, permission bits, snapshot recovery and refusal of unknown media |
+| `make check-network` | Stock ping, nc, local DNS, TCP streams and a checksummed HTTP download on both CPUs |
+| `make check-system` | Full rc, login, job control, ifconfig, gateway ping, disk write and shutdown on both CPUs |
+| `make check-desktop` | QMP keyboard, pointer, pixels, window dragging, shell and poweroff on both CPUs |
+| `make check-notes` | Save in ARM64 Notes, cold boot the same disk on x86 and verify text in Notes and cat |
+| `make smoke-system-uefi`, `make smoke-desktop-uefi` | Device-enabled x86 OVMF boots |
+| `make check-site` | Compare all release entries and payload bytes before and after installing the site files |
+| `make check-intel` | Emulated Broadwell with hypervisor bit hidden, UEFI login, sleep and ring 0 halt |
+| `make check-all` | Core regression suite including host, compact, full base, site and isolated login tests |
+| `make audit-base` | Count ELF and script parser coverage across both releases without executing programs |
 
-Run these suites serially. The x86 BIOS and UEFI builds share artifacts.
-The login harness checks for `init → login → sh → ps` with the actual
-parent PIDs, a PAM session with supplementary groups, signal handlers,
-stopped jobs resumed with `fg`, timed shell reads, nested shells, a
-40,960-byte pipeline through 16 KiB queues, filesystem operations, sysctl
-queries and shutdown. The login tests require `rcorder` to handle the full
-startup script list. The isolation
-tests construct disposable binaries to probe user access to supervisor RAM,
-read-only text and non-executable data. An infinite user loop verifies timer
-preemption. Another probe tests two-way communication and EOF on a Unix
-stream socket pair across fork. The amd64 register probe checks the signal
-return path.
+## Current limits
 
-## Kernel design and limits
-
-* Kernel Swift builds enable Swift 6 strict memory safety, warnings as errors,
-  bounds and overflow checks, and `-no-allocations`. The kernel uses fixed
-  storage, checked spans and typed syscall results. The assembly entry paths,
-  firmware loader, page-table code, physical RAM access and serialized global
-  storage remain trusted. See [the implementation notes](DESIGN.md).
-* One CPU schedules up to 17 processes. Each process has a 128 MiB address
-  space, a 2 MiB user stack and up to 19 descriptors. Fork copies resident
-  pages. A 256 MiB physical frame pool backs the active processes.
-* Timer preemption works on the tested QEMU TCG machines. A subset of FreeBSD
-  signals, process groups, file operations, memory mappings, terminal modes,
-  timekeeping, process information and resource limits is implemented.
-  Local stream socket pairs support bidirectional I/O and half-close.
-  Descriptor waits support `select`, `pselect`, `poll` and `ppoll`.
-* Persistent disk I/O, networking, SMP, full threading, Capsicum, jails,
-  kqueue, descriptor passing, complete job control and broad device support
-  remain open. For example, `head` cannot start its Casper service. Calls
-  outside the implemented ABI can fail with `ENOSYS`. The system is unsuitable
-  for untrusted workloads or production use.
-* Real Intel hardware is untested. The unsigned EFI image needs suitable
-  firmware, a legacy COM1 UART, RDRAND and fixed free RAM ranges. The x86
-  timer currently falls back to cooperative scheduling outside supported
-  QEMU TCG configurations.
+* Kernel builds use Swift 6 strict memory safety, warnings as errors,
+  checked spans, fixed storage and `-no-allocations`. Assembly, firmware,
+  DMA, page tables and serialized shared state remain trusted. See
+  [the design notes](DESIGN.md).
+* One CPU runs up to 17 processes with 19 descriptors per process. The
+  physical frame pool is 256 MiB. Fork reserves private capacity and shares pages until a write.
+* The custom data filesystem has 96 file or directory slots, 64 KiB per
+  file and 6 MiB of payload. It uses two checksummed snapshots. UFS,
+  ZFS, a writable root, package installation and persistent user accounts
+  still need work.
+* IPv4 is static at `10.0.2.15/24` with gateway `10.0.2.2` and QEMU DNS
+  at `10.0.2.3`. The stack has eight sockets, TCP clients, guest-loopback
+  listeners, UDP and ICMP. Interface reporting is read-only. IPv6, IP
+  fragmentation and general network services are unsupported.
+* FreeBSD compatibility remains partial. Threads, SMP, kqueue, Capsicum,
+  jails, descriptor passing, job control and device support have gaps.
+  Some programs, including Casper-dependent tools, still fail. Physical
+  Intel hardware has not been tested. Use QEMU for development and keep
+  untrusted workloads off these images.

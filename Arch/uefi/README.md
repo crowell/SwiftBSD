@@ -16,6 +16,11 @@ application also requires Clang, `llvm-objcopy`, `lld-link` and Python 3.
 | `make -f Arch/uefi/Makefile world` | Start the full FreeBSD base in single-user mode |
 | `make -f Arch/uefi/Makefile smoke-world` | Test full-base boot, shell commands and shutdown |
 
+The root makefile also provides `make system-uefi` for multi-user boot
+with the persistent virtio data disk and IPv4. `make desktop-uefi` adds
+SwiftBSD's experimental graphical console to this QEMU configuration.
+The isolated multi-user image is available with `make multi-user-uefi`.
+
 The compact 80 MiB image uses GPT, 512-byte sectors and one FAT32 EFI system
 partition. Its only file is `EFI/BOOT/BOOTX64.EFI`, which embeds the flat
 kernel and RAM filesystem. The build leaves a standalone copy under
