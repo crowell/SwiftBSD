@@ -1,9 +1,12 @@
-// A FreeBSD pipe is bidirectional. Each endpoint owns its incoming queue,
-// the partner is always index ^ 1. A pair can only be reused once both
+// FreeBSD pipes and local stream socket pairs are bidirectional. Each
+// endpoint owns its incoming queue. The partner is always index ^ 1.
+// A pair can only be reused once both
 // endpoints have lost their last reference (including inherited references).
 enum Pipes {
     private struct Endpoint {
         var references = 0
+        var socket = false
+        var receiveClosed = false
         var bytes = InlineArray<16384, UInt8>(repeating: 0)
         var head = 0
         var used = 0
@@ -35,12 +38,14 @@ enum Pipes {
         #endif
     }
 
-    static func allocate() -> (Int, Int)? {
+    static func allocate(socket: Bool = false) -> (Int, Int)? {
         access { entries in
             for i in 0..<entries.count where i & 1 == 0 {
                 if entries[i].references != 0 || entries[i + 1].references != 0 { continue }
                 for j in i...(i + 1) {
                     entries[j].references = 1
+                    entries[j].socket = socket
+                    entries[j].receiveClosed = false
                     entries[j].used = 0
                     entries[j].head = 0
                 }
@@ -68,19 +73,53 @@ enum Pipes {
         access { UInt64($0[index].used) }
     }
 
-    static func read(_ index: Int, _ address: UInt64, _ count: UInt64) -> ResultCode {
+    // FreeBSD's soo_stat and uipc_sense expose the remaining readable
+    // data, sender high-water mark and S_IFSOCK. The local stream protocol
+    // records SHUT_WR on the receiver, not the sender's buffer.
+    static func socketInfo(_ index: Int) -> (mode: UInt64, capacity: UInt64)? {
+        access { entries in
+            guard entries[index].socket else { return nil }
+            let eof = entries[index].receiveClosed || entries[index ^ 1].references == 0
+            let readable = !eof || entries[index].used > 0
+            return (readable ? 0o140666 : 0o140222, UInt64(entries[index].bytes.count))
+        }
+    }
+
+    // A local SHUT_RD discards pending input. The peer's SHUT_WR instead
+    // lets the reader drain every byte sent before EOF.
+    static func shutdown(_ index: Int, _ how: UInt32) -> ResultCode {
+        guard how <= 2 else { return .error(22) }
+        return access { entries in
+            guard entries[index].socket else { return .error(38) }
+            guard entries[index ^ 1].references > 0 else { return .error(57) }
+            if how != 0 { entries[index ^ 1].receiveClosed = true }
+            if how != 1 {
+                entries[index].receiveClosed = true
+                entries[index].used = 0
+                entries[index].head = 0
+            }
+            return .value(0)
+        }
+    }
+
+    static func read(_ index: Int, _ address: UInt64, _ count: UInt64, peek: Bool = false) -> ResultCode {
         if count == 0 { return .value(0) }
         guard count <= Int.max else { return .error(22) }
         return access { entries in
             let n = min(Int(count), entries[index].used)
-            if n == 0 { return entries[index ^ 1].references == 0 ? .value(0) : .error(35) }
+            if n == 0 {
+                let eof = entries[index].receiveClosed || entries[index ^ 1].references == 0
+                return eof ? .value(0) : .error(35)
+            }
             let capacity = entries[index].bytes.count
             let head = entries[index].head
             guard UserSpace.write(address, UInt64(n), { output in
                 for i in 0..<n { output[i] = entries[index].bytes[(head + i) % capacity] }
             }) else { return .error(14) }
-            entries[index].head = (head + n) % capacity
-            entries[index].used -= n
+            if !peek {
+                entries[index].head = (head + n) % capacity
+                entries[index].used -= n
+            }
             return .value(UInt64(n))
         }
     }
@@ -91,6 +130,18 @@ enum Pipes {
         access { entries in
             let peer = index ^ 1
             let closed = entries[peer].references == 0
+            // uipc_sopoll_stream_or_seqpacket tests a one-byte receive
+            // low-water mark. POLLRDHUP tracks the incoming direction.
+            if entries[index].socket {
+                var ready: UInt16 = closed ? 0x10 : 0
+                if closed || entries[index].receiveClosed { ready |= events & 0x4041 }
+                else if entries[index].used > 0 { ready |= events & 0x41 }
+                if !closed && events & 4 != 0 {
+                    if entries[peer].receiveClosed { ready |= 0x10 }
+                    else if entries[peer].used < entries[peer].bytes.count { ready |= 4 }
+                }
+                return ready
+            }
             if closed && events & 0x2000 == 0 { return (events & 0x41) | 0x10 } // POLLINIGNEOF, POLLHUP
             var ready: UInt16 = entries[index].used > 0 ? events & 0x41 : 0
             if closed || entries[peer].bytes.count - entries[peer].used >= pipeBuffer {
@@ -109,9 +160,9 @@ enum Pipes {
         if count == 0 { return .value(0) }
         let peer = index ^ 1
         return access { entries in
-            guard entries[peer].references > 0 else { return .error(32) } // EPIPE
+            guard entries[peer].references > 0, !entries[peer].receiveClosed else { return .error(32) } // EPIPE
             let n = min(count, entries[peer].bytes.count - entries[peer].used)
-            if n == 0 || (count <= pipeBuffer && n < count) { return .error(35) }
+            if n == 0 || (!entries[index].socket && count <= pipeBuffer && n < count) { return .error(35) }
             guard stage(&entries[peer], n) else { return .error(14) }
             entries[peer].used += n
             return .value(UInt64(n))

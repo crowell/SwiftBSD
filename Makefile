@@ -66,7 +66,8 @@ clean:
 .build/test-ARM64SignalFrame .build/test-AMD64SignalFrame: .build/test-%: Tests/%Tests.swift Kernel/%.swift Arch/platform.h | .build
 	$(HOST_SWIFTC) $(SAFE) $(SIGNAL_FLAG) -import-objc-header Arch/platform.h -module-cache-path .build/host-cache $(filter %.swift,$^) -o $@
 
-test: .build/test-Credentials .build/test-ProcessResources .build/test-StatFS .build/test-ARM64SignalFrame .build/test-AMD64SignalFrame .build/test-FrameAllocator .build/test-Pipe .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
+test: .build/test-IOWait .build/test-Credentials .build/test-ProcessResources .build/test-StatFS .build/test-ARM64SignalFrame .build/test-AMD64SignalFrame .build/test-FrameAllocator .build/test-Pipe .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
+	.build/test-IOWait
 	.build/test-AnonymousMemory
 	.build/test-Pipe
 	.build/test-StatFS

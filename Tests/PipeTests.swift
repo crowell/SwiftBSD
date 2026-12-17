@@ -88,6 +88,42 @@ struct PipeTests {
         let (x, y) = Pipes.allocate()!
         precondition(Pipes.count(x) == 0 && Pipes.count(y) == 0)
         for (i, j) in others + [(x, y)] { Pipes.release(i); Pipes.release(j) }
-        print("PASS bidirectional pipe queues, short IO, bounds, lifetime and reuse")
+
+        // Stream sockets make progress below PIPE_BUF, even when an iovec
+        // crosses the remaining queue capacity. Peek must not advance head.
+        let (sender, receiver) = Pipes.allocate(socket: true)!
+        iovec(20000, 100, 2)
+        iovec(20016, 500, 2)
+        precondition(Pipes.write(sender, 0, 16381) == .value(16381))
+        precondition(Pipes.poll(sender, 4) == 4)
+        precondition(Pipes.writev(sender, 20000, 2) == .value(3))
+        precondition(Pipes.poll(sender, 4) == 0)
+        precondition(Pipes.read(receiver, 16384, 16381) == .value(16381))
+        precondition(Pipes.write(sender, 200, 1) == .value(1))
+        let sample = [100, 101, 500, 200].map { UserSpace.memory[$0] }
+        precondition(Pipes.read(receiver, .max, 4, peek: true) == .error(14))
+        precondition(Pipes.read(receiver, 20000, 4, peek: true) == .value(4))
+        precondition(UserSpace.memory[20000..<20004].elementsEqual(sample))
+        precondition(Pipes.shutdown(sender, 1) == .value(0))
+        precondition(Pipes.count(receiver) == 4 && Pipes.poll(receiver, 0x4045) == 0x4045)
+        precondition(Pipes.read(receiver, 21000, 5) == .value(4))
+        precondition(UserSpace.memory[21000..<21004].elementsEqual(sample))
+        precondition(Pipes.read(receiver, 21000, 1) == .value(0))
+        precondition(Pipes.write(sender, 1, 1) == .error(32))
+        precondition(Pipes.write(receiver, 1, 1) == .value(1))
+        precondition(Pipes.shutdown(sender, 2) == .value(0) && Pipes.count(sender) == 0)
+        precondition(Pipes.write(receiver, 1, 1) == .error(32))
+        Pipes.release(sender)
+        precondition(Pipes.poll(receiver, 0x6045) == 0x4051)
+        Pipes.release(receiver)
+
+        // Reusing a socket slot as a pipe must clear both half-closes.
+        let (i, j) = Pipes.allocate()!
+        precondition(i == sender && j == receiver && Pipes.socketInfo(i) == nil)
+        precondition(Pipes.shutdown(i, 1) == .error(38))
+        precondition(Pipes.write(i, 1, 1) == .value(1) && Pipes.write(j, 2, 1) == .value(1))
+        Pipes.release(i)
+        Pipes.release(j)
+        print("PASS pipe and stream socket queues, short IO, shutdown, bounds, lifetime and reuse")
     }
 }

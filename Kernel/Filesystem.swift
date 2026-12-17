@@ -435,7 +435,8 @@ struct Filesystem {
 
     private enum Node: Equatable {
         case dir(Directory), motd, binary, console, null, tty, zero, random
-        case world(Int, Bool), temporary(Int), pipe(Int, UInt64), base(Int)
+        case world(Int, Bool), temporary(Int), base(Int)
+        case channel(Int, uid: UInt32, gid: UInt32)
 
         var baseIndex: Int? {
             switch self {
@@ -480,7 +481,7 @@ struct Filesystem {
             case .random: 38
             case .world(let index, _): UInt64(64 + index)
             case .temporary(let index): UInt64(512 + index)
-            case .pipe(let index, _): UInt64(256 + index)
+            case .channel(let index, _, _): UInt64(256 + index)
             }
         }
 
@@ -500,7 +501,7 @@ struct Filesystem {
             switch self {
             case .dir(.dev), .console, .null, .tty, .zero, .random: 2
             case .dir(.tmp), .dir(.run), .dir(.varTmp), .dir(.scratch), .temporary: 3
-            case .pipe: 4
+            case .channel: 4
             default: 1
             }
         }
@@ -513,7 +514,7 @@ struct Filesystem {
         }
 
         var stream: Bool {
-            if case .pipe = self { return true }
+            if case .channel = self { return true }
             return device
         }
 
@@ -526,7 +527,7 @@ struct Filesystem {
             case .console: Table.access { 0o020000 | $0.terminal.mode }
             case .null, .tty, .zero: 0o020666
             case .random: 0o020444
-            case .pipe: 0o010000
+            case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
             case .dir(.tmp), .dir(.varTmp): 0o041777
             case .dir(.run): 0o040755
             case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
@@ -584,7 +585,7 @@ struct Filesystem {
                 }
                 return total
             }
-            if case .pipe(let i, _) = self { return Pipes.count(i) }
+            if case .channel(let i, _, _) = self { return Pipes.count(i) }
             if case .temporary(let i) = self { return Table.withVolume { UInt64($0[i].size) } }
             return contents { UInt64($0.count) } ?? 0
         }
@@ -593,12 +594,21 @@ struct Filesystem {
             let length = size
             var links: UInt64 = self == .binary ? 6 : directory?.links ?? 1
             var owner: UInt64 = 0
-            let deviceID = mount
-            var blockSize: UInt64 = 512
-            if case .pipe(_, let uid) = self {
+            var group: UInt64 = 0
+            var deviceID = mount
+            var ioSize: UInt64 = 4096
+            var blocks = (length + 511) / 512
+            if case .channel(let i, let uid, let gid) = self {
                 links = 0
-                owner = uid
-                blockSize = 4096
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                if let socket = Pipes.socketInfo(i) {
+                    deviceID = .max // NODEV
+                    ioSize = socket.capacity
+                    blocks = 0
+                } else {
+                    blocks = (length + 4095) / 4096
+                }
             }
             if self == .random || self == .console { links = 2 }
             if let i = temporaryIndex, Table.withVolume({ $0[i].name.count }) == 0 { links = 0 }
@@ -611,12 +621,12 @@ struct Filesystem {
                 data.put(16, info?.links ?? links)
                 data.put(24, mode, width: 2)
                 data.put(28, info?.uid ?? attributes?.uid ?? owner, width: 4)
-                data.put(32, info?.gid ?? attributes?.gid ?? owner, width: 4)
+                data.put(32, info?.gid ?? attributes?.gid ?? group, width: 4)
                 if device { data.put(40, inode) }  // st_rdev
                 data.put(64, info?.mtime ?? 0)
                 data.put(112, length)
-                data.put(120, (length + blockSize - 1) / blockSize)
-                data.put(128, 4096, width: 4)
+                data.put(120, blocks)
+                data.put(128, ioSize, width: 4)
             } ? .value(0) : .error(14)
         }
     }
@@ -750,10 +760,10 @@ struct Filesystem {
                     table.files[slot]?.references -= 1
                     return
                 }
-                // A pipe endpoint and a temporary inode each take one
+                // A channel endpoint and a temporary inode each take one
                 // reference per open description, independent of aliases.
                 switch file.node {
-                case .pipe(let i, _): Pipes.release(i)
+                case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
                 default: break
                 }
@@ -836,7 +846,21 @@ struct Filesystem {
         for i in 0..<descriptors.count where descriptors[i]?.closeOnExec == true { close(i) }
     }
 
-    private mutating func pipe(_ address: UInt64, flags: UInt32, uid: UInt64) -> ResultCode {
+    private mutating func socketpair(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        // FreeBSD 15.2 kern_socketpair strips SOCK_* flags before socreate.
+        guard UInt32(truncatingIfNeeded: r.x0) == 1 else { return .error(47) } // AF_LOCAL
+        let type = UInt32(truncatingIfNeeded: r.x1)
+        let kind = type & ~0x7000_0000
+        guard UInt32(truncatingIfNeeded: r.x2) == 0, kind != 0 else { return .error(43) }
+        guard kind == 1 else { return .error(41) } // SOCK_STREAM
+        var flags: UInt32 = 0
+        if type & 0x1000_0000 != 0 { flags |= Self.closeOnExec }
+        if type & 0x2000_0000 != 0 { flags |= 4 }
+        if type & 0x4000_0000 != 0 { flags |= Self.closeOnFork }
+        return pair(r.x3, flags: flags, uid: uid, socket: true)
+    }
+
+    private mutating func pair(_ address: UInt64, flags: UInt32, uid: UInt64, socket: Bool) -> ResultCode {
         guard flags & ~(Self.closeOnExec | Self.closeOnFork | 4) == 0 else { return .error(22) }
         var first: Int?
         var second: Int?
@@ -844,12 +868,13 @@ struct Filesystem {
             if first == nil { first = fd } else { second = fd; break }
         }
         guard let first, let second else { return .error(24) }
-        guard let left = Table.available(), let right = Table.available(after: left),
-              let (a, b) = Pipes.allocate() else { return .error(23) } // ENFILE
-        // FreeBSD pipe endpoints are bidirectional. Allocate one open
-        // description per endpoint and unwind both on failed copyout.
-        install(.pipe(a, uid), flags: flags | 2, at: first, slot: left)
-        install(.pipe(b, uid), flags: flags | 2, at: second, slot: right)
+        guard let left = Table.available(), let right = Table.available(after: left) else { return .error(23) }
+        guard let (a, b) = Pipes.allocate(socket: socket) else { return .error(socket ? 55 : 23) }
+        // One open description per endpoint. Unwind both on failed copyout.
+        let owner = UInt32(truncatingIfNeeded: uid)
+        let group = UInt32(truncatingIfNeeded: groups.effective)
+        install(.channel(a, uid: owner, gid: group), flags: flags | 2, at: first, slot: left)
+        install(.channel(b, uid: owner, gid: group), flags: flags | 2, at: second, slot: right)
         guard UserSpace.write(address, 8, { output in
             output.put(0, UInt64(first), width: 4)
             output.put(4, UInt64(second), width: 4)
@@ -983,7 +1008,7 @@ struct Filesystem {
 
     func mountID(descriptor: UInt64) -> ResultCode {
         guard let entry = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return .error(9) }
-        if case .pipe = entry { return .error(9) }
+        if case .channel = entry { return .error(9) }
         return .value(entry.mount)
     }
 
@@ -1331,6 +1356,27 @@ struct Filesystem {
         return .value(UInt64(count))
     }
 
+    // Shared, non-blocking readiness query for select and poll. A nil
+    // result reports an interrupted terminal read to the syscall boundary.
+    mutating func readiness(_ fd: Int, _ events: UInt16) -> UInt16? {
+        if fd < 0 { return 0 }
+        switch node(fd) {
+        case nil: return 0x20 // POLLNVAL
+        case .channel(let index, _, _): return Pipes.poll(index, events)
+        case .console:
+            var ready = events & 4 // synchronous output
+            if events & 0x41 != 0 {
+                switch line.prepare(nonblocking: true) {
+                case nil: ready |= events & 0x41
+                case 4: return nil
+                default: break
+                }
+            }
+            return ready
+        default: return events & ~UInt16(0x1ff) == 0 ? events & 0x45 : 0
+        }
+    }
+
     // FreeBSD pollfd is { int fd, short events, short revents }. Poll
     // checks availability independently of O_NONBLOCK. The scheduler owns
     // waiting and timeout handling, so this scan must never block.
@@ -1347,25 +1393,7 @@ struct Filesystem {
                 for j in 0..<4 { bits |= UInt32(data[offset + j]) << (8 * j) }
                 let fd = Int(Int32(bitPattern: bits))
                 let events = UInt16(data[offset + 4]) | (UInt16(data[offset + 5]) << 8)
-                var ready: UInt16 = 0
-                if fd >= 0 {
-                    switch node(fd) {
-                    case nil: ready = 0x20 // POLLNVAL
-                    case .pipe(let index, _): ready = Pipes.poll(index, events)
-                    case .console:
-                        ready = events & 4 // synchronous output
-                        if events & 0x41 != 0 { // POLLIN | POLLRDNORM
-                            switch line.prepare(nonblocking: true) {
-                            case nil: ready |= events & 0x41
-                            case 4: interrupted = true; return
-                            default: break
-                            }
-                        }
-                    default:
-                        // Regular files, directories and /dev/null do not wait.
-                        if events & ~UInt16(0x1ff) == 0 { ready = events & 0x45 }
-                    }
-                }
+                guard let ready = readiness(fd, events) else { interrupted = true; return }
                 data.put(offset + 6, UInt64(ready), width: 2)
                 if ready != 0 { total += 1 }
             }
@@ -1382,7 +1410,9 @@ struct Filesystem {
               let file = Table.file(handle.slot), file.flags & 4 == 0 else { return false }
         switch file.node {
         case .console: return r.x8 == 3
-        case .pipe: return r.x8 == 3 || r.x8 == 4 || r.x8 == 121
+        case .channel:
+            if r.x8 == 29 || r.x8 == 133 { return r.x3 & 0x80 == 0 } // MSG_DONTWAIT
+            return r.x8 == 3 || r.x8 == 4 || r.x8 == 121
         default: return false
         }
     }
@@ -1408,7 +1438,7 @@ struct Filesystem {
         }
 
         let value = at ? r.x2 : r.x1
-        if case .pipe = entry { return .error(22) }
+        if case .channel = entry { return .error(22) }
         if r.x8 == 34 || r.x8 == 35 || r.x8 == 391 || r.x8 == 540 {
             // FreeBSD setfflags requires privilege on devices. devfs
             // accepts clearing flags but does not store nonzero flags.
@@ -1443,7 +1473,23 @@ struct Filesystem {
         case 209: return poll(r)
         case 5: return open(r.x0, at: -100, flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
         case 499: return open(r.x1, at: fd, flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3, uid: uid)
-        case 542: return pipe(r.x0, flags: UInt32(truncatingIfNeeded: r.x1), uid: uid)
+        case 135: return socketpair(r, uid: uid)
+        case 542: return pair(r.x0, flags: UInt32(truncatingIfNeeded: r.x1), uid: uid, socket: false)
+        case 27, 28, 29, 105, 118, 133, 134:
+            guard let entry = node(fd) else { return .error(9) }
+            guard case .channel(let i, _, _) = entry, Pipes.socketInfo(i) != nil else { return .error(38) }
+            switch r.x8 {
+            case 29, 133: // recvfrom, sendto on an already connected pair
+                let flags = UInt32(truncatingIfNeeded: r.x3)
+                let receiving = r.x8 == 29
+                let allowed: UInt32 = receiving ? 0x82 : 0x80 // MSG_PEEK, MSG_DONTWAIT
+                guard flags & ~allowed == 0, r.x4 == 0 else { return .error(45) }
+                if receiving { return Pipes.read(i, r.x1, r.x2, peek: flags & 2 != 0) }
+                return Pipes.write(i, r.x1, r.x2)
+            case 134: return Pipes.shutdown(i, UInt32(truncatingIfNeeded: r.x1))
+            case 105, 118: return .error(42) // no socket options
+            default: return .error(45) // recvmsg/sendmsg including ancillary data
+            }
         case 191, 192, 513: // pathconf, fpathconf, lpathconf
             if r.x8 == 192 {
                 guard node(fd) != nil else { return .error(9) }
@@ -1559,7 +1605,7 @@ struct Filesystem {
             case 4, 121, 476: // write, writev, pwrite
                 guard file.flags & 3 != 0 else { return .error(9) }
                 if file.node.stream && r.x8 == 476 { return .error(29) }
-                if case .pipe(let i, _) = file.node {
+                if case .channel(let i, _, _) = file.node {
                     if r.x8 == 4 { return Pipes.write(i, r.x1, r.x2) }
                     return Pipes.writev(i, r.x1, r.x2)
                 }
@@ -1602,7 +1648,7 @@ struct Filesystem {
                     Table.access { $0.files[handle.slot]?.flags = (file.flags & ~4) | (enabled ? 4 : 0) }
                     return .value(0)
                 }
-                if r.x1 == 0x4004_667f, case .pipe(let i, _) = file.node { // FIONREAD
+                if r.x1 == 0x4004_667f, case .channel(let i, _, _) = file.node { // FIONREAD
                     return UserSpace.write(r.x2, 4) { $0.put(0, Pipes.count(i), width: 4) } ? .value(0) : .error(14)
                 }
                 guard file.node == .console else { return .error(25) }
@@ -1635,7 +1681,7 @@ struct Filesystem {
             default:
                 guard file.flags & 3 != 1 else { return .error(9) }
                 if r.x8 == 3 {
-                    if case .pipe(let i, _) = file.node { return Pipes.read(i, r.x1, r.x2) }
+                    if case .channel(let i, _, _) = file.node { return Pipes.read(i, r.x1, r.x2) }
                     if file.node == .null || file.node == .zero || file.node == .random {
                         return Self.readDevice(file.node, r.x1, r.x2)
                     }

@@ -37,7 +37,9 @@ commands += (b'/bin/mkdir -p /tmp/a/b && cd /tmp/a/b && /bin/pwd\n'
 if init:
     # A foreground child stops itself. The parent must observe WUNTRACED,
     # regain the terminal, and resume the child in the foreground.
-    commands += (b"/bin/sh -c 'kill -STOP $$; echo foreground-ok'\njobs\nfg\necho fg-exit=$?\n"
+    commands += (b"/bin/sh -c '(sleep 0.1; echo woke) | { read -t 2 value; echo got=$value result=$?; }'\n"
+                 b"/bin/sh -c 'sleep 1.6 | { read -t 1 value; echo timeout=$?; }'\n"
+                 b"/bin/sh -c 'kill -STOP $$; echo foreground-ok'\njobs\nfg\necho fg-exit=$?\n"
                  b"/bin/sleep 30 & bg=$!; kill -STOP $bg; kill -KILL $bg; wait $bg; echo stop-kill=$?\n")
 if world:
     # FreeBSD ships no /etc/motd in base.txz. Keep this boot free of custom
@@ -107,7 +109,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             required = [b"pid=3 parent=2", b"System halted",
                         b"uid=0(root) gid=0(wheel) groups=0(wheel),5(operator)"]
             records = [b"1 0 init", b"2 1 login", b"3 2 sh", b"4 3 ps"]
-        required += [b"foreground-ok", b"fg-exit=0", b"stop-kill=137"]
+        required += [b"got=woke result=0", b"timeout=142", b"foreground-ok", b"fg-exit=0", b"stop-kill=137"]
         for record in records:
             if record.split() not in rows:
                 sys.exit("Missing process " + repr(record))
@@ -119,7 +121,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         required += [b"FreeBSD base mounted read-only", b"hw.pagesize: 4096", b"full-tree",
                      b"base-ok", b"SerrOFQ", b"applecherrywalnut", b"root /bin/sh",
                      b"hw.availpages: 65536", b"AT_EXECPATH:\t/bin/ps", b"AT_CANARYLEN:\t64",
-                      b"base on / (swiftbsd, local, nosuid, read-only)"]
+                     b"base on / (swiftbsd, local, nosuid, read-only)"]
     else:
         required += [b"Welcome to SwiftBSD.", b"Jrypbzr gb FjvsgOFQ."]
     required += [b"shell=91", b"external", b"etc", b"rescue", b"/tmp/a/b", b"cleaned=0",

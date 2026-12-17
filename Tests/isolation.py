@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 
 
+SUCCESS = {"PREEMPT": "SPIN_STARTED", "REGISTERS": "REGISTERS_OK", "SOCKETPAIR": "SOCKETPAIR_OK"}
 BUILD = Path(".build")
 RX = 0x200000
 RW = RX + 4096
@@ -31,7 +32,7 @@ def fixture(args, directory, arch, mode, supervisor, target):
     arm = arch == "arm64"
     triple = "aarch64-none-none-elf" if arm else "x86_64-none-none-elf"
     obj, raw = directory / "probe.o", directory / "probe.bin"
-    source = mode.lower() + "-" + arch if mode in ("PREEMPT", "REGISTERS") else arch
+    source = mode.lower() + "-" + arch if mode in SUCCESS else arch
     subprocess.run([args.clang, "-target", triple, "-c", f"Tests/Isolation/{source}.S",
                     f"-D{mode}", f"-DSUPERVISOR={supervisor}", f"-DTARGET={target}",
                     f"-DRX_PAGE={RX}", f"-DRW_PAGE={RW}", "-o", obj], check=True)
@@ -91,7 +92,7 @@ def run(args, arch, directory):
     supervisor = (0x58000000 if arm else 0x28000000) + RW
     modes = [("READ_KERNEL", supervisor), ("WRITE_KERNEL", supervisor),
              ("WRITE_TEXT", RX), ("EXEC_DATA", RW)]
-    modes.append(("PREEMPT", 0))
+    modes.extend([("PREEMPT", 0), ("SOCKETPAIR", 0)])
     if not arm:
         modes.append(("REGISTERS", 0))
     for mode, target in modes:
@@ -101,11 +102,11 @@ def run(args, arch, directory):
         guest = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, timeout=30)
         log = guest.stdout.decode(errors="replace").replace("\r", "")
-        if mode in ("PREEMPT", "REGISTERS"):
-            expected = "SPIN_STARTED" if mode == "PREEMPT" else "REGISTERS_OK"
+        if mode in SUCCESS:
+            expected = SUCCESS[mode]
             if (guest.returncode or expected + "\nexit=0x0" not in log or
                     "FAIL " in log or not log.endswith("exit=0x0\n")):
-                raise SystemExit(f"Timer failed to preempt {arch} user-mode loop\n{log}")
+                raise SystemExit(f"Failed {arch} user-mode check {mode}\n{log}")
             print(f"PASS synthetic {arch} {mode}", flush=True)
             continue
         match = FAULT.search(log)

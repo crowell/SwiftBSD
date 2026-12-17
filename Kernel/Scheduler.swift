@@ -153,6 +153,10 @@ struct Scheduler {
         target.process.signals.post(signal)
         if target.process.signals.ready {
             switch target.state {
+            case .ready where target.retry:
+                // A wakeup can race a signal before the blocked syscall
+                // has been retried. It still needs the EINTR return frame.
+                fallthrough
             case .io, .waiting, .timer, .suspended:
                 let result: ResultCode = target.frame.x8 == 244 ? .value(4) : .error(4)
                 result.apply(to: &target.frame)
@@ -248,6 +252,7 @@ struct Scheduler {
                 finish(&task, signal)
                 return
             }
+            let retrying = task.retry
             task.retry = false
             let r = task.frame
             let result: ResultCode
@@ -288,26 +293,26 @@ struct Scheduler {
             #endif
             case 202:
                 result = processInfo(r, current: task) ?? task.process.dispatch(r)
-            case 209:
-                let ms = Int32(truncatingIfNeeded: r.x2)
-                let check = task.process.fs.poll(r)
-                if case .value(0) = check, ms != 0 {
-                    let now = clock_ticks()
-                    if ms > 0 && task.timeout == nil {
-                        let hz = SystemInfo.frequency
-                        guard hz >= 1000 && hz <= 16_000_000_000 else {
-                            ResultCode.error(5).apply(to: &task.frame)
-                            continue
-                        }
-                        let ticks = UInt64(ms) * (hz / 1000) + (UInt64(ms) * (hz % 1000) + 999) / 1000
-                        task.timeout = now &+ ticks
+            case 93, 209, 522, 545: // select, poll, pselect, ppoll
+                let mask = r.x8 == 522 ? r.x5 : r.x8 == 545 ? r.x3 : 0
+                if mask != 0 && !retrying {
+                    if let error = task.process.signals.suspend(mask) {
+                        error.apply(to: &task.frame)
+                        continue
                     }
-                    if task.timeout == nil || now < task.timeout! {
-                        task.state = .io
-                        task.retry = true
-                        return
+                    if task.process.signals.ready {
+                        ResultCode.error(4).apply(to: &task.frame)
+                        continue
                     }
                 }
+                guard let check = IOWait.scan(r, fs: &task.process.fs, deadline: &task.timeout,
+                                              now: clock_ticks(), hz: SystemInfo.frequency) else {
+                    task.state = .io
+                    task.retry = true
+                    return
+                }
+                if mask != 0 { task.process.signals.resumeMask() }
+                if case .error(4) = check { task.process.signals.post(2) }
                 task.timeout = nil
                 result = check
             case 240, 244:
@@ -331,7 +336,7 @@ struct Scheduler {
                     return
                 }
                 switch r.x8 {
-                case 3, 4, 6, 90, 92, 121, 575: wakeIO()
+                case 3, 4, 6, 29, 90, 92, 121, 133, 134, 575: wakeIO()
                 default: break
                 }
             }

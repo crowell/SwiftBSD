@@ -75,6 +75,13 @@ struct SignalState {
         return nil
     }
 
+    // On an ordinary pselect/ppoll return, reinstate the original mask.
+    // On signal interruption deliver() transfers it to the signal frame.
+    mutating func resumeMask() {
+        if let saved { block = saved }
+        saved = nil
+    }
+
     // Called before returning to user mode. Return a stopping or terminating signal
     // when the default action applies or a handler cannot be installed.
     mutating func deliver(_ r: inout UserFrame) -> UInt16? {

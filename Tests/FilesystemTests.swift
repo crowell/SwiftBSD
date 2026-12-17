@@ -478,10 +478,107 @@ struct FSTests {
         precondition(call(542, 3000, 0) == .value(0))
         for i in owners.indices { owners[i].onExit() }
         fs.onExit()
+        localSockets()
         temporaryDirectories()
         terminalOwnership()
         try fullFilesystem()
         print("Filesystem tests passed")
+    }
+
+    static func localSockets() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        fs.groups = GroupSet(42)
+        let word = UserSpace.word
+        func frame(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                   _ d: UInt64 = 0, _ e: UInt64 = 0) -> UserFrame {
+            .init(x0: a, x1: b, x2: c, x3: d, x4: e, x5: 0, x8: number)
+        }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0, _ e: UInt64 = 0) -> ResultCode? {
+            fs.call(frame(number, a, b, c, d, e), uid: 501)
+        }
+        func readiness(_ fd: UInt8) -> UInt64 {
+            UserSpace.memory.replaceSubrange(2500..<2508, with: [fd, 0, 0, 0, 0x45, 0x40, 0xff, 0xff])
+            let result = call(209, 2500, 1)
+            let ready = word(2506, 2)
+            precondition(result == .value(ready == 0 ? 0 : 1))
+            return ready
+        }
+
+        precondition(call(135, 2, 1, 0, 3000) == .error(47)) // no Internet family
+        precondition(call(135, 1, 1, 6, 3000) == .error(43))
+        precondition(call(135, 1, 0, 0, 3000) == .error(43))
+        precondition(call(135, 1, 2, 0, 3000) == .error(41))
+        precondition(call(135, 1, 0x8000_0001, 0, 3000) == .error(41))
+        for _ in 0..<8 { precondition(call(135, 1, 1, 0, 8190) == .error(14)) }
+        fs.descriptorLimit = 4
+        precondition(call(135, 1, 1, 0, 3000) == .error(24))
+        fs.descriptorLimit = 19
+        precondition(call(29, 3, 1, 1) == .error(9))
+        precondition(call(133, 1, 1, 1) == .error(38))
+        precondition(call(542, 3000) == .value(0))
+        precondition(call(29, 3, 1, 1) == .error(38) && call(134, 4, 1) == .error(38))
+        precondition(call(575, 3, .max) == .value(0))
+
+        // SOCK_CLOEXEC, SOCK_CLOFORK and SOCK_NONBLOCK use different
+        // bits from the corresponding open(2) flags.
+        precondition(call(135, 1, 0x7000_0001, 0, 3000) == .value(0))
+        precondition(word(3000, 4) == 3 && word(3004, 4) == 4)
+        for fd: UInt64 in [3, 4] {
+            precondition(call(92, fd, 1) == .value(5) && call(92, fd, 3) == .value(6))
+        }
+        precondition(call(29, 3, 1, 1) == .error(35) && !fs.shouldBlock(frame(29, 3)))
+        precondition(call(41, 4) == .value(5) && call(92, 5, 1) == .value(0))
+        precondition(call(92, 5, 4, 2) == .value(0) && call(92, 4, 3) == .value(2))
+        var child = fs
+        child.onFork()
+        precondition(child.call(frame(3, 3, 1, 1)) == .error(9))
+        precondition(child.call(frame(3, 4, 1, 1)) == .error(9))
+        precondition(child.call(frame(3, 5, 1, 1)) == .error(35))
+        precondition(call(6, 5) == .value(0) && call(6, 4) == .value(0))
+        precondition(readiness(3) == 4)
+        UserSpace.memory.replaceSubrange(1...4, with: [1, 2, 3, 4])
+        precondition(child.call(frame(133, 5, 1, 4)) == .value(4))
+        precondition(readiness(3) == 0x45)
+        precondition(call(551, 3, 4000) == .value(0))
+        precondition(word(4000, 8) == .max && word(4016, 8) == 0 && word(4024, 2) == 0o140666)
+        precondition(word(4028, 4) == 501 && word(4032, 4) == 42)
+        precondition(word(4112, 8) == 4 && word(4120, 8) == 0 && word(4128, 4) == 16384)
+        precondition(fs.mountID(descriptor: 3) == .error(9) && call(478, 3) == .error(29))
+        precondition(call(29, 3, 3000, 3, 2) == .value(3) && word(3000, 3) == 0x030201)
+        precondition(call(54, 3, 0x4004667f, 3000) == .value(0) && word(3000, 4) == 4)
+        child.onExit()
+        precondition(readiness(3) == 0x4051)
+        precondition(call(3, 3, 3000, 4) == .value(4) && word(3000, 4) == 0x04030201)
+        precondition(call(29, 3, 3000, 4) == .value(0))
+        precondition(call(133, 3, 1, 4) == .error(32) && call(134, 3, 1) == .error(57))
+        fs.onExec()
+        precondition(call(551, 3, 4000) == .error(9))
+
+        precondition(call(135, 1, 1, 0, 3000) == .value(0))
+        precondition(call(29, 3, 1, 1) == .error(35) && fs.shouldBlock(frame(29, 3)))
+        precondition(call(29, 3, 1, 1, 0x80) == .error(35) && !fs.shouldBlock(frame(29, 3, 1, 1, 0x80)))
+        precondition(call(133, 4, 1, 1, 1) == .error(45))
+        precondition(call(133, 4, 1, 1, 0, 100) == .error(45))
+        precondition(call(29, 3, 1, 1, 0, 100) == .error(45))
+        precondition(call(27, 3) == .error(45) && call(28, 4) == .error(45))
+        precondition(call(105, 3) == .error(42) && call(118, 4) == .error(42))
+        precondition(call(134, 4, 3) == .error(22) && readiness(3) == 4)
+        for _ in 0..<4 { precondition(call(4, 4, 1, 4096) == .value(4096)) }
+        precondition(call(133, 4, 1, 1) == .error(35) && fs.shouldBlock(frame(133, 4)))
+        precondition(call(133, 4, 1, 1, 0x80) == .error(35) && !fs.shouldBlock(frame(133, 4, 1, 1, 0x80)))
+        precondition(readiness(4) == 0 && call(3, 3, 1000, 1) == .value(1))
+        precondition(readiness(4) == 4 && call(133, 4, 1, 2) == .value(1))
+        precondition(call(134, 4, 1) == .value(0)) // SHUT_WR
+        precondition(readiness(3) == 0x4045 && readiness(4) == 0x10)
+        precondition(call(4, 4, 1, 1) == .error(32) && call(3, 3, 1000, 2) == .value(2))
+        precondition(call(4, 3, 1, 4) == .value(4) && call(29, 4, 3000, 4) == .value(4))
+        precondition(call(134, 3, 0) == .value(0) && call(3, 3, 1, 1) == .value(0))
+        precondition(call(575, 3, .max) == .value(0))
+        for _ in 0..<4 { precondition(call(135, 1, 1, 0, 3000) == .value(0)) }
+        precondition(call(135, 1, 1, 0, 3000) == .error(55))
+        precondition(call(542, 3000) == .error(23))
     }
 
     static func temporaryDirectories() {
