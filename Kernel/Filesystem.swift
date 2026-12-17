@@ -1065,6 +1065,7 @@ struct Filesystem {
         var volume = Volume(repeating: TemporaryFile())
         var notify = Inotify()
         var semaphores = Ksem()
+        var sysv = SysVSemaphores()
         var attributes = ExtendedAttributes()
 
         mutating func moving(_ index: Int, to parent: Int, name: TemporaryFile.Name) {
@@ -2405,6 +2406,10 @@ struct Filesystem {
 
     static func finishSemaphoreWait(_ i: Int, acquired: Bool) {
         Table.access { $0.semaphores.finish(i, acquired: acquired) }
+    }
+
+    static func systemV<T>(_ body: (inout SysVSemaphores) -> T) -> T {
+        Table.access { body(&$0.sysv) }
     }
 
     // FreeBSD sys/kern/vfs_extattr.c. File calls follow the final link,

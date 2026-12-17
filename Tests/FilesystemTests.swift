@@ -528,6 +528,7 @@ struct FSTests {
         notifications()
         timerDescriptors()
         semaphores()
+        sysvSemaphores()
         extendedAttributes()
         advisoryLocks()
         fileOperations()
@@ -728,6 +729,54 @@ struct FSTests {
         precondition(fs.call(read) == .error(35))
         fs.onExec()
         precondition(fs.call(read) == .error(9))
+    }
+
+    static func sysvSemaphores() {
+        var bank = SysVSemaphores()
+        func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0, retry: Bool = false) -> ResultCode? {
+            bank.call(.init(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: n),
+                      pid: 1, tid: 100001, uid: 1000, groups: GroupSet(1000), retry: retry)
+        }
+        func op(_ number: UInt64, _ change: Int16, _ flags: UInt64 = 0) {
+            precondition(UserSpace.write(512, 6) { bytes in
+                bytes.put(0, number, width: 2)
+                bytes.put(2, UInt64(UInt16(bitPattern: change)), width: 2)
+                bytes.put(4, flags, width: 2)
+            })
+        }
+        guard case .value(let first) = call(221, 0, 1, 0o600),
+              case .value(let id) = call(221, 0, 2, 0o600) else { preconditionFailure() }
+        // Neither moving the set nor overwriting the caller's vector during
+        // a wait may redirect the original request.
+        op(1, -1)
+        precondition(call(222, id, 512, 1) == nil)
+        op(99, -1)
+        precondition(call(510, first) == .value(0))
+        precondition(UserSpace.write(256, 8) { $0.put(0, 1) })
+        precondition(call(510, id, 1, 8, 256) == .value(0))
+        precondition(call(222, id, 512, 1, retry: true) == .value(0))
+        precondition(call(510, id, 1, 5) == .value(0))
+        op(1, -1)
+        precondition(call(222, id, 512, 1) == nil)
+        bank.cancel(100001)
+        precondition(call(510, id, 1, 3) == .value(0))
+        precondition(call(222, id, 512, 1) == nil)
+        precondition(call(510, id) == .value(0))
+        guard case .value = call(221, 0, 1, 0o600),
+              case .value(let next) = call(221, 0, 339, 0o600) else { preconditionFailure() }
+        precondition(call(222, id, 512, 1, retry: true) == .error(82)) // EIDRM after slot reuse
+        precondition(call(221, 0, 1) == .error(28))
+        precondition(call(221, 0, 341) == .error(22))
+        precondition(call(222, next, 512, .max) == .error(7))
+        op(338, 16385, 0o10000)
+        precondition(call(222, next, 512, 1) == .error(34))
+        precondition(call(510, next, 338, 5) == .value(0))
+        op(338, 2, 0o10000)
+        precondition(call(222, next, 512, 1) == .value(0))
+        precondition(call(510, next, 338, 8, 256) == .value(0))
+        bank.exit(1)
+        precondition(call(510, next, 338, 5) == .value(1)) // SETVAL cleared the undo
     }
 
     static func semaphores() {

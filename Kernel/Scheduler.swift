@@ -6,6 +6,7 @@ struct Scheduler {
     private enum State {
         case ready, io, waiting, suspended, timer(UInt64), zombie(UInt16)
         case umtx, parked, semaphore(Int), signalWait, message
+        case sysv(UInt64)
     }
 
     // Only the current register set is installed in Task. Other threads
@@ -515,6 +516,7 @@ struct Scheduler {
         task.process.fs.onExit()
         terminalEvents(&task)
         let pid = task.process.pid
+        Filesystem.systemV { $0.exit(pid) }
         UserSpace.destroy(Int(pid) - 1)
         task.state = .zombie(status)
         if task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
@@ -636,6 +638,21 @@ struct Scheduler {
             case 584: result = task.barrier.call(r)
             case 592: result = task.extended.control(r)
             case 392: result = uuids.generate(r.x0, count: r.x1 & 0xffff_ffff)
+            #if arch(x86_64)
+            case 169, 220:
+                fallthrough
+            #endif
+            case 221, 222, 510:
+                let reply = Filesystem.systemV { bank in
+                    bank.call(r, pid: task.process.pid, tid: task.tid, uid: task.process.uid,
+                              groups: task.process.credentials.groups, retry: retrying)
+                }
+                guard let reply else {
+                    task.state = .sysv(Filesystem.systemV { $0.revision })
+                    task.retry = true
+                    return
+                }
+                result = reply
             case 400...408, 441:
                 var deadline: UInt64?
                 if r.x8 == 441 && r.x1 != 0 {
@@ -1023,6 +1040,7 @@ extension Scheduler {
     private mutating func discardThreads(_ task: inout Task) {
         guard task.peers > 0 else { return }
         for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+            if let tid = threads[i]?.tid { Filesystem.systemV { $0.cancel(tid) } }
             if let slot = threads[i]?.timerRead { Filesystem.releaseTimer(slot) }
             if case .semaphore(let index) = threads[i]?.state {
                 Filesystem.finishSemaphoreWait(index, acquired: false)
@@ -1047,6 +1065,9 @@ extension Scheduler {
                                _ inputReady: inout Bool?) {
         let deadline: UInt64
         switch thread.state {
+        case .sysv(let version):
+            if Filesystem.systemV({ $0.revision }) != version { thread.state = .ready }
+            return
         case .io:
             if ioReady(now, thread.timeout, &earliest, &inputReady) { thread.state = .ready }
             return
@@ -1301,7 +1322,10 @@ extension Scheduler {
     // UMTX waiter accounting must finish in the owner's address space.
     private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4) {
         switch thread.state {
-        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore, .signalWait, .message:
+        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore, .signalWait, .message, .sysv:
+            if thread.retry && (thread.frame.x8 == 222 || thread.frame.x8 == 169) {
+                Filesystem.systemV { $0.cancel(thread.tid) }
+            }
             thread.messageWait = nil
             thread.waitingSignals = nil
             if let slot = thread.timerRead {

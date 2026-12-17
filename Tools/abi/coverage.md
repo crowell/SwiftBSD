@@ -11,9 +11,9 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 245 | 4 | 165 |
-| native | arm64 | 414 | 243 | 4 | 167 |
-| legacy | amd64 | 85 | 3 | 0 | 82 |
+| native | amd64 | 414 | 249 | 4 | 161 |
+| native | arm64 | 414 | 246 | 4 | 164 |
+| legacy | amd64 | 85 | 4 | 0 | 81 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
 ## Native calls
@@ -122,7 +122,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 161 | `getfh` | absent | absent | — |
 | 165 | `sysarch` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
 | 166 | `rtprio` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 169 | `semsys` | absent | absent | — |
+| 169 | `semsys` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
 | 170 | `msgsys` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
 | 171 | `shmsys` | absent | absent | — |
 | 175 | `setfib` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
@@ -142,8 +142,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 206 | `futimes` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 207 | `getpgid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 209 | `poll` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift), [Scheduler](../../Kernel/Scheduler.swift) |
-| 221 | `semget` | absent | absent | — |
-| 222 | `semop` | absent | absent | — |
+| 221 | `semget` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 222 | `semop` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 225 | `msgget` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 226 | `msgsnd` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 227 | `msgrcv` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -343,7 +343,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 506 | `jail_get` | absent | absent | — |
 | 507 | `jail_set` | absent | absent | — |
 | 508 | `jail_remove` | absent | absent | — |
-| 510 | `__semctl` | absent | absent | — |
+| 510 | `__semctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 511 | `msgctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 512 | `shmctl` | absent | absent | — |
 | 513 | `lpathconf` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -497,7 +497,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 199 | `lseek` | absent | absent | — |
 | 200 | `truncate` | absent | absent | — |
 | 201 | `ftruncate` | absent | absent | — |
-| 220 | `__semctl` | absent | absent | — |
+| 220 | `__semctl` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
 | 224 | `msgctl` | partial | absent | [Scheduler](../../Kernel/Scheduler.swift) |
 | 229 | `shmctl` | absent | absent | — |
 | 272 | `getdents` | absent | absent | — |
