@@ -12,7 +12,7 @@ QFLAGS = -machine pc -cpu max,-avx,-fsgsbase -accel tcg -m 768M -smp 1 \
     -display none -monitor none -serial stdio -nic none -no-reboot
 SWIFTFLAGS = -swift-version 6 -strict-memory-safety -warnings-as-errors -parse-as-library \
     -target x86_64-unknown-none-elf -enable-experimental-feature Embedded \
-    -wmo -Osize -no-allocations -module-cache-path $(OUT)/cache \
+    -wmo -O -no-allocations -module-cache-path $(OUT)/cache \
     -import-objc-header Arch/platform.h -module-name SwiftBSD
 KERNEL = $(wildcard Kernel/*.swift)
 MACHINE = $(filter $(OUT)/utm-qemu,$(QEMU_X86))

@@ -8,7 +8,7 @@ QEMU ?= $(if $(shell command -v qemu-system-aarch64),qemu-system-aarch64,.build/
 QFLAGS = -machine virt,gic-version=2 -cpu max -accel tcg -smp 1 -m 512M -nographic -monitor none -nic none
 SAFE = -swift-version 6 -strict-memory-safety -warnings-as-errors -parse-as-library
 SWIFTFLAGS = $(SAFE) -target aarch64-none-none-elf -enable-experimental-feature Embedded \
-    -wmo -Osize -no-allocations -Xllvm -mattr=+strict-align -module-cache-path .build/cache \
+    -wmo -O -no-allocations -Xllvm -mattr=+strict-align -module-cache-path .build/cache \
     -import-objc-header Arch/platform.h -module-name SwiftBSD
 KERNEL = $(wildcard Kernel/*.swift)
 OBJS = .build/sigtramp.o .build/time.o .build/boot.o .build/switch.o .build/guest.o

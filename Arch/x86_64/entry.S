@@ -213,9 +213,27 @@ memmove:
     rep movsb
     cld
     ret
+// SSE2 is enabled before entering the kernel. Use caller-saved XMM
+// registers for full cache lines without reading past the requested end.
+// memmove handles backward overlap separately above.
 memcpy:
     mov %rdi, %rax
-    mov %rdx, %rcx
+    cmp $64, %rdx
+    jb 2f
+1:  movdqu 0(%rsi), %xmm0
+    movdqu 16(%rsi), %xmm1
+    movdqu 32(%rsi), %xmm2
+    movdqu 48(%rsi), %xmm3
+    movdqu %xmm0, 0(%rdi)
+    movdqu %xmm1, 16(%rdi)
+    movdqu %xmm2, 32(%rdi)
+    movdqu %xmm3, 48(%rdi)
+    add $64, %rsi
+    add $64, %rdi
+    sub $64, %rdx
+    cmp $64, %rdx
+    jae 1b
+2:  mov %rdx, %rcx
     shr $3, %rcx
     rep movsq
     and $7, %edx
@@ -228,8 +246,21 @@ bzero:
 memset:
     mov %rdi, %r8
     mov %rdx, %rcx
-    mov %esi, %eax
-    rep stosb
+    movzbl %sil, %eax
+    cmp $64, %rcx
+    jb 2f
+    imul $0x01010101, %eax, %eax
+    movd %eax, %xmm0
+    pshufd $0, %xmm0, %xmm0
+1:  movdqu %xmm0, 0(%rdi)
+    movdqu %xmm0, 16(%rdi)
+    movdqu %xmm0, 32(%rdi)
+    movdqu %xmm0, 48(%rdi)
+    add $64, %rdi
+    sub $64, %rcx
+    cmp $64, %rcx
+    jae 1b
+2:  rep stosb
     mov %r8, %rax
     ret
 
