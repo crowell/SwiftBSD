@@ -20,6 +20,13 @@ enum Platform {
     }
 }
 func clock_ticks() -> UInt64 { 0 }
+#if !LOCAL_SOCKETS
+enum SystemInfo {
+    static let frequency: UInt64 = 1_000_000
+    static let bootEpoch: UInt64? = 1_700_000_000
+    static let monotonicTicks: UInt64 = 123456
+}
+#endif
 func cpu_random() -> UInt64 { UserSpace.randomWord }
 func uart_ready() -> UInt8 { UserSpace.input.isEmpty ? 0 : 1 }
 func uart_read() -> UInt8 { UserSpace.input.removeFirst() }
@@ -507,6 +514,7 @@ struct FSTests {
         localSockets()
         temporaryDirectories()
         terminalOwnership()
+        timestamps()
         try fullFilesystem()
         print("Filesystem tests passed")
     }
@@ -577,6 +585,36 @@ struct FSTests {
         precondition(call(530, 6, 0, 1) == .value(29))
         precondition(call(531, 5, 0, 0) == .value(29))
         precondition(call(550, 6) == .error(22))
+    }
+
+    static func timestamps() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  uid: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: number), uid: uid)
+        }
+        let path = Array("/tmp/stamp".utf8) + [0]
+        UserSpace.memory.replaceSubrange(1...path.count, with: path)
+        func word(_ offset: Int) -> UInt64 { UserSpace.word(offset) }
+        precondition(call(5, 1, 0xa02, 0o600) == .value(3))
+        precondition(call(551, 3, 4000) == .value(0))
+        precondition(word(4096) == 1_700_000_000 && word(4104) == 123_456_000)
+        precondition(call(546, 999, 8190) == .error(14)) // copyin precedes fd lookup
+        precondition(call(546, 3, uid: 1000) == .error(13))
+        precondition(call(124, 3, 0o666) == .value(0))
+        UserSpace.memory.replaceSubrange(5000..<5032, with: repeatElement(0, count: 32))
+        UserSpace.memory[5000] = 10
+        UserSpace.memory[5016] = 20
+        precondition(call(546, 3, 5000, uid: 1000) == .error(1))
+        precondition(call(546, 3, 5000) == .value(0))
+        precondition(call(551, 3, 4000) == .value(0) && word(4048) == 10 && word(4064) == 20)
+        UserSpace.memory.replaceSubrange(5008..<5016, with: repeatElement(255, count: 8))
+        precondition(call(546, 3, 5000, uid: 1000) == .error(1))
+        UserSpace.memory.replaceSubrange(5024..<5032, with: repeatElement(255, count: 8))
+        precondition(call(546, 3, 5000, uid: 1000) == .value(0))
+        precondition(call(551, 3, 4000) == .value(0) && word(4048) == 1_700_000_000 && word(4096) == 20)
+        precondition(call(10, 1) == .value(0))
     }
 
     static func localSockets() {

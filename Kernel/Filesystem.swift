@@ -205,6 +205,40 @@ struct FilePermissions {
     }
 }
 
+// LP64 time_t is signed. Preserve its bit pattern across stat and use
+// signed order when an explicit mtime predates the original birth time.
+private struct FileTime {
+    var seconds: UInt64 = 0
+    var nanos: UInt64 = 0
+
+    static var now: Self? {
+        let hz = SystemInfo.frequency
+        guard (1000...16_000_000_000).contains(hz), let epoch = SystemInfo.bootEpoch else { return nil }
+        let ticks = SystemInfo.monotonicTicks
+        guard epoch <= UInt64(Int64.max) - ticks / hz else { return nil }
+        return Self(seconds: epoch + ticks / hz, nanos: (ticks % hz) * 1_000_000_000 / hz)
+    }
+
+    func before(_ other: Self) -> Bool {
+        seconds == other.seconds ? nanos < other.nanos :
+            Int64(bitPattern: seconds) < Int64(bitPattern: other.seconds)
+    }
+
+    func store(_ output: inout MutableSpan<UInt8>, at offset: Int) {
+        output.put(offset, seconds)
+        output.put(offset + 8, nanos)
+    }
+}
+
+private struct FileTimes {
+    var access = FileTime(), modified = FileTime(), changed = FileTime(), birth = FileTime()
+
+    mutating func touch(_ now: FileTime) {
+        modified = now
+        changed = now
+    }
+}
+
 // A mounted /data uses a fixed range separate from volatile roots.
 // Unlinked files keep their slot until the last open description closes.
 struct TemporaryFile {
@@ -233,6 +267,7 @@ struct TemporaryFile {
     var name = Name()
     var opens = 0
     var attributes = FilePermissions()
+    fileprivate var times = FileTimes()
     var size = 0
 }
 
@@ -544,13 +579,20 @@ struct Filesystem {
 
         func readlink(_ address: UInt64, _ count: UInt64) -> ResultCode {
             guard isSymlink, count <= Int.max else { return .error(22) }
-            return contents { target -> ResultCode in
+            let result = contents { target -> ResultCode in
                 let n = min(Int(count), target.count)
                 if n == 0 { return .value(0) }
                 return UserSpace.write(address, UInt64(n)) { output in
                     for i in 0..<n { output[i] = target[i] }
                 } ? .value(UInt64(n)) : .error(14)
             } ?? .error(5)
+            if case .value = result { accessed() }
+            return result
+        }
+
+        func accessed() {
+            guard let i = temporaryIndex, !Table.onDisk(i), let now = FileTime.now else { return }
+            Table.withVolume { $0[i].times.access = now }
         }
 
         var inode: UInt64 {
@@ -836,6 +878,7 @@ struct Filesystem {
             #endif
             let info = metadata
             let attributes = permissions
+            let times = temporaryIndex.map { index in Table.withVolume { $0[index].times } }
             return UserSpace.write(address, 224) { data in // sys/sys/stat.h
                 data.update(repeating: 0)
                 data.put(0, deviceID) // st_dev
@@ -845,7 +888,12 @@ struct Filesystem {
                 data.put(28, info?.uid ?? attributes?.uid ?? owner, width: 4)
                 data.put(32, info?.gid ?? attributes?.gid ?? group, width: 4)
                 if device { data.put(40, inode) }  // st_rdev
-                data.put(64, info?.mtime ?? 0)
+                if let times {
+                    times.access.store(&data, at: 48)
+                    times.modified.store(&data, at: 64)
+                    times.changed.store(&data, at: 80)
+                    times.birth.store(&data, at: 96)
+                } else { data.put(64, info?.mtime ?? 0) }
                 data.put(112, length)
                 data.put(120, blocks)
                 data.put(128, ioSize, width: 4)
@@ -950,6 +998,9 @@ struct Filesystem {
         static func edit<T>(_ index: Int, _ body: (inout Volume) -> T) -> T {
             access { table in
                 table.changed(index)
+                if !onDisk(index), let now = FileTime.now {
+                    table.volume[index].times.changed = now
+                }
                 return body(&table.volume)
             }
         }
@@ -969,6 +1020,10 @@ struct Filesystem {
         var files = InlineArray<128, File?>(repeating: nil)
         #endif
 
+        mutating func modified(_ index: Int) {
+            if !Self.onDisk(index), let now = FileTime.now { volume[index].times.touch(now) }
+        }
+
         private mutating func setSize(_ index: Int, _ length: Int) {
             // Zero holes, including stale bytes after truncate or slot reuse.
             let start = Self.start(index)
@@ -978,6 +1033,7 @@ struct Filesystem {
                 for i in old..<length { bytes[start + i] = 0 }
             }
             volume[index].size = length
+            modified(index)
         }
 
         static func resize(_ index: Int, _ length: UInt64) -> ResultCode {
@@ -997,6 +1053,7 @@ struct Filesystem {
                 let start = Self.start(index) + offset
                 for i in 0..<input.count { table.bytes[start + i] = input[i] }
                 table.volume[index].size = max(table.volume[index].size, offset + input.count)
+                if !input.isEmpty { table.modified(index) }
                 return .value(UInt64(input.count))
             }
         }
@@ -1045,6 +1102,8 @@ struct Filesystem {
                         table.volume[i].parent = parent
                         table.volume[i].isDirectory = true
                         table.volume[i].attributes = FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode & 0o1777)
+                        let time = FileTime(seconds: info.mtime)
+                        table.volume[i].times = FileTimes(access: time, modified: time, changed: time, birth: time)
                         table.volume[i].size = 0
                         return true
                     }
@@ -1334,26 +1393,30 @@ struct Filesystem {
 
     private func lookup(_ address: UInt64, at fd: Int = -100, allowEmpty: Bool = false,
                         uid: UInt64, mkdir: Bool = false, changingName: Bool = false,
-                        follow: Bool = true) -> Lookup {
+                        follow: Bool = true, beneath: Bool = false) -> Lookup {
         UserSpace.string(address, limit: 1024, tooLong: Lookup.error(63)) {
             resolve($0, at: fd, allowEmpty: allowEmpty, uid: uid, mkdir: mkdir,
-                    changingName: changingName, follow: follow)
+                    changingName: changingName, follow: follow, beneath: beneath)
         } ?? .error(14)
     }
 
     private func resolve(_ source: Span<UInt8>, at fd: Int = -100, allowEmpty: Bool = false,
                          uid: UInt64, mkdir: Bool = false, changingName: Bool = false,
-                         follow: Bool = true) -> Lookup {
+                         follow: Bool = true, beneath: Bool = false) -> Lookup {
         guard source.count < 1024 else { return .error(63) }
         if source.isEmpty && !allowEmpty { return .error(2) }
         var current = Node.dir(cwd)
         if !source.isEmpty && source[0] == 47 {
+            if beneath { return .error(93) } // ENOTCAPABLE
             current = .dir(.root)
         } else if fd != -100 { // AT_FDCWD
             guard let dir = node(fd) else { return .error(9) }
             current = dir
         }
 
+        // Directories have a single parent. Constrain each component and
+        // every symlink expansion to the original directory when requested.
+        let anchor = current
         var path = Path(source)
         var i = 0
         var links = 0
@@ -1370,6 +1433,7 @@ struct Filesystem {
             let match: Node
             do {
                 let name = path.bytes.span.extracting(start..<i)
+                if beneath, current == anchor, name.equals("..") { return .error(93) }
                 var next = i
                 while next < path.count && path.bytes[next] == 47 { next += 1 }
                 if changingName && next == path.count {
@@ -1402,7 +1466,10 @@ struct Filesystem {
                 else { return .error(5) }
                 if error != 0 { return .error(error) }
                 // Relative targets start at the containing directory.
-                if path.bytes[0] == 47 { current = .dir(.root) }
+                if path.bytes[0] == 47 {
+                    if beneath { return .error(93) }
+                    current = .dir(.root)
+                }
                 i = 0
             } else {
                 current = match
@@ -1576,6 +1643,10 @@ struct Filesystem {
                 table.volume[i].isDirectory = directory
                 let bits = mode & ~mask & (directory ? 0o1777 : 0o777)
                 table.volume[i].attributes = FilePermissions(uid: uid, gid: groups.effective, mode: bits)
+                if !disk, let now = FileTime.now {
+                    table.volume[i].times = FileTimes(access: now, modified: now, changed: now, birth: now)
+                    if parent >= 0 { table.volume[parent].times.touch(now) }
+                }
                 table.volume[i].size = 0
                 return .found(directory ? .dir(.scratch(i)) : .temporary(i))
             }
@@ -1645,6 +1716,10 @@ struct Filesystem {
         // An open fd or a cwd still pins the slot. Once unlinked it
         // cannot be used to create children or reach a recycled parent.
         Table.edit(index) { volume in
+            let parent = volume[index].parent
+            if parent >= 0, !Table.onDisk(index), let now = FileTime.now {
+                volume[parent].times.touch(now)
+            }
             #if XFCE
             if let target = volume[index].linked {
                 volume[target].opens -= 1
@@ -1700,6 +1775,12 @@ struct Filesystem {
                let e = from.access(2, uid: uid, groups: groups) { return .error(e) }
         }
         Table.edit(index) { volume in
+            if !Table.onDisk(index), let now = FileTime.now {
+                let old = volume[index].parent
+                if old >= 0 { volume[old].times.touch(now) }
+                if parent >= 0 { volume[parent].times.touch(now) }
+                if let replaced { volume[replaced].times.changed = now }
+            }
             if let replaced {
                 #if XFCE
                 if let target = volume[replaced].linked {
@@ -1914,7 +1995,9 @@ struct Filesystem {
                 for i in 0..<n { output[i] = source[file.offset + i] }
             } ? .value(UInt64(n)) : .error(14)
         }
-        return file.node.contents(copy) ?? .error(9)
+        let result = file.node.contents(copy) ?? .error(9)
+        if count != 0, case .value = result { file.node.accessed() }
+        return result
     }
 
     // _GENERIC_DIRLEN from sys/sys/dirent.h. Include the trailing NUL, then
@@ -1959,6 +2042,7 @@ struct Filesystem {
         if r.x3 != 0 && !UserSpace.write(r.x3, 8, { $0.put(0, UInt64(file.offset)) }) {
             return .error(14)
         }
+        file.node.accessed()
         return .value(UInt64(count))
     }
 
@@ -2232,9 +2316,84 @@ struct Filesystem {
                 table.changed(index, payload: true)
                 let base = Table.start(index)
                 for i in Int(offset)..<Int(end) { table.bytes[base + i] = 0 }
+                table.modified(index)
             }
         }
         return finish(.value(0), max(offset, end), 0)
+    }
+
+    // FreeBSD 15.2 vfs_syscalls.c getutimes/getutimens/setutimes. Each
+    // timeval or timespec occupies two LP64 words on both supported CPUs.
+    private func setTimes(_ r: UserFrame, fd: Int, uid: UInt64) -> ResultCode {
+        let at = r.x8 == 494 || r.x8 == 547
+        let descriptor = r.x8 == 206 || r.x8 == 546
+        let flags = r.x8 == 547 ? r.x3 & 0xffff_ffff : 0
+        guard flags & ~0x6200 == 0 else { return .error(22) }
+        let pointer = at ? r.x2 : r.x1
+        let now = UInt64.max, omit = now - 1 // UTIME_NOW and UTIME_OMIT
+        var access = FileTime(nanos: now), modified = access
+        if pointer != 0 {
+            guard let pair = UserSpace.read(pointer, 32, { bytes in
+                func word(_ start: Int) -> UInt64 {
+                    var value: UInt64 = 0
+                    for j in 0..<8 { value |= UInt64(bytes[start + j]) << (8 * j) }
+                    return value
+                }
+                return (FileTime(seconds: word(0), nanos: word(8)),
+                        FileTime(seconds: word(16), nanos: word(24)))
+            }) else { return .error(14) }
+            (access, modified) = pair
+            if r.x8 == 546 || r.x8 == 547 {
+                guard access.nanos < 1_000_000_000 || access.nanos >= omit,
+                      modified.nanos < 1_000_000_000 || modified.nanos >= omit else { return .error(22) }
+            } else {
+                guard access.nanos < 1_000_000, modified.nanos < 1_000_000 else { return .error(22) }
+                access.nanos *= 1000
+                modified.nanos *= 1000
+            }
+        }
+
+        let skip = access.nanos == omit && modified.nanos == omit
+        let entry: Node
+        if descriptor {
+            if skip { return .value(0) } // futimens exits before getvnode
+            guard let opened = node(fd) else { return .error(9) }
+            entry = opened
+        } else {
+            let follow = r.x8 != 276 && flags & 0x200 == 0
+            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, allowEmpty: flags & 0x4000 != 0,
+                          uid: uid, follow: follow, beneath: flags & 0x2000 != 0) {
+            case .error(let error): return .error(error)
+            case .missing: return .error(2)
+            case .found(let file): entry = file
+            }
+            if skip { return .value(0) } // utimensat still checks path traversal
+        }
+        if entry.mount == 1 { return .error(30) }
+        if entry.mount == 5 { return .error(22) }
+        #if STORAGE
+        if entry.mount == 4 && Self.dataFailed { return .error(30) }
+        #endif
+        // Data v1 has no timestamp fields. Do not acknowledge a change
+        // which the on-disk record cannot represent.
+        guard let i = entry.temporaryIndex, !Table.onDisk(i) else { return .error(45) }
+        if uid != 0 && uid != entry.permissions?.uid {
+            guard access.nanos == now && modified.nanos == now else { return .error(1) }
+            if let error = entry.access(2, uid: uid, groups: groups) { return .error(error) }
+        }
+        guard let stamp = FileTime.now else { return .error(5) }
+        if access.nanos == now { access = stamp }
+        if modified.nanos == now { modified = stamp }
+        Table.withVolume { volume in
+            // A seconds field of -1 is the kernel's VNOVAL sentinel.
+            if access.nanos != omit && access.seconds != .max { volume[i].times.access = access }
+            if modified.nanos != omit && modified.seconds != .max {
+                volume[i].times.modified = modified
+                if modified.before(volume[i].times.birth) { volume[i].times.birth = modified }
+            }
+            volume[i].times.changed = stamp
+        }
+        return .value(0)
     }
 
     mutating func call(_ r: UserFrame, uid: UInt64 = 0, mayYield: Bool = false) -> ResultCode? {
@@ -2362,6 +2521,7 @@ struct Filesystem {
             case 59, 64: return .value(0) // no POSIX or NFSv4 ACLs
             default: return .error(22)
             }
+        case 138, 206, 276, 494, 546, 547: return setTimes(r, fd: fd, uid: uid)
         case 57: return symlink(r.x0, path: r.x1, at: -100, uid: uid)
         case 502: return symlink(r.x0, path: r.x2, at: Int(Int32(truncatingIfNeeded: r.x1)), uid: uid)
         case 136, 496: // mkdir, mkdirat
