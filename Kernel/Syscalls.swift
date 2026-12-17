@@ -385,7 +385,7 @@ extension Process {
             guard let base = UserSpace.read(r.x1, 8, { $0.littleWord(at: 0) }) else {
                 return .error(14)
             }
-            guard base < 0x0800_0000 else { return .error(22) }
+            guard base < max(0x0800_0000, AnonymousMemory.upperBound) else { return .error(22) }
             r.tls = base
             return .value(0)
         case 128, 135:

@@ -2,10 +2,11 @@
 // Single CPU, coherent DMA, no device interrupts. Only the QEMU test
 // machines map these supervisor-only identity regions and device registers.
 enum VirtioDMA {
+    // After all 17 pairs of leaf tables, before the firmware scratch area.
     #if arch(x86_64)
-    static let storage: UInt64 = 0x1500_0000
+    static let storage: UInt64 = 0x1540_0000
     #else
-    static let storage: UInt64 = 0x4500_0000
+    static let storage: UInt64 = 0x4540_0000
     #endif
     static let network = storage + (4 << 20)
 

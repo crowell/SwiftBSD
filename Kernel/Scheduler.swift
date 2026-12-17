@@ -607,25 +607,13 @@ extension Scheduler {
     }
 
     private mutating func startThread(_ task: Task) -> ResultCode {
-        let r = task.frame
-        guard r.x1 == 104 else { return .error(22) }
-        guard let (pc, arg, base, size, tls, child, parent, flags) = UserSpace.read(r.x0, r.x1, {
-            ($0.littleWord(at: 0), $0.littleWord(at: 8), $0.littleWord(at: 16),
-             $0.littleWord(at: 24), $0.littleWord(at: 32), $0.littleWord(at: 48),
-             $0.littleWord(at: 56), $0.littleWord(at: 64) & 0xffff_ffff)
-        }) else { return .error(14) }
-        guard flags & ~6 == 0, base < AnonymousMemory.upperBound, size >= 16,
-              size <= AnonymousMemory.upperBound - base, tls < AnonymousMemory.upperBound, pc < AnonymousMemory.upperBound,
-              pc & 3 == 0, nextID < 0x8000_0000 else { return .error(22) }
+        guard nextID < 0x8000_0000 else { return .error(35) }
         for i in 0..<threads.count where threads[i] == nil {
             let id = nextID
-            guard child == 0 || UserSpace.write(child, 8, { $0.storeWord(id, at: 0) }),
-                  parent == 0 || UserSpace.write(parent, 8, { $0.storeWord(id, at: 0) })
-            else { return .error(14) }
+            var frame = UserFrame()
+            let result = ThreadStart.prepare(task.frame, tid: id, frame: &frame)
+            guard case .value = result else { return result }
             nextID += 1
-            var frame = Process.entry(pc: pc, stack: (base + size) & ~15)
-            frame.x0 = arg
-            frame.tls = tls
             threads[i] = Thread(pid: task.process.pid, tid: id, frame: frame, mask: task.process.signals.block)
             return .value(0)
         }

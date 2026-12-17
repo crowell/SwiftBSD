@@ -116,13 +116,15 @@ enum UserSpace {
         RAM.set(root, low | 7)
         RAM.set(low, high | 7)
         let start: UInt64 = 0x1000_0000
-        for i in (start / block)..<(alias / block) {
+        for i in (start / block)..<(poolEnd / block) {
             let pa = i * block
             var pte = pa | 0x81  // supervisor, 2 MiB
             if pa >= writable_start() { pte |= 2 }
             if pa != start { pte |= nx }
             RAM.set(high + 8 * i, pte)
         }
+        RAM.zero(aliasDirectory, page)
+        RAM.set(low + (alias >> 30) * 8, aliasDirectory | 3 | nx)
         // The local APIC sits in PDPT slot 3. Only its 4 KiB register page
         // is visible, supervisor-only, NX, PCD + PWT (UC in the default PAT).
         let apic: UInt64 = 0xfee0_0000
@@ -172,7 +174,7 @@ enum UserSpace {
         RAM.set(low + 8 * (0x0800_0000 / block), 0x0800_0000 | 0x405 | pxn | uxn)
         RAM.set(low + 8 * (0x0900_0000 / block), 0x0900_0000 | 0x405 | pxn | uxn)
         let start: UInt64 = 0x4000_0000
-        for i in 0..<((alias - start) / block) {
+        for i in 0..<((poolEnd - start) / block) {
             let pa = start + i * block
             var pte = pa | normal | 1 | uxn
             if pa < writable_start() { pte |= readOnly }
@@ -199,7 +201,15 @@ enum UserSpace {
     // protections. The supervisor alias is always NX and never user accessible.
     // The upper levels, kernel and direct physical mapping remain resident.
     static let pidMax: UInt64 = 17
-    private static let alias = pool + UInt64(FrameAllocator.capacity) * page
+    private static let poolEnd = pool + UInt64(FrameAllocator.capacity) * page
+    #if arch(x86_64)
+    // Place this virtual view in its own PDPT slot, between the read-only
+    // base image (slot 1) and the local APIC (slot 3). It consumes no RAM.
+    private static let alias: UInt64 = 0x8000_0000
+    private static let aliasDirectory = scratch + 3 * page
+    #else
+    private static let alias = poolEnd
+    #endif
     private static let tableBytes = end / block * page
     private static let tables = root + (2 << 20)
     private static let current = root + (1 << 20)
@@ -218,6 +228,11 @@ enum UserSpace {
     #endif
 
     private static func initializeTables() {
+        #if VIRTIO
+        precondition(tables + 2 * tableBytes * pidMax <= VirtioDMA.storage)
+        #endif
+        precondition(poolEnd <= Platform.imageStart)
+        precondition(alias + end <= Platform.imageStart || alias >= Platform.imageStart + (1 << 30))
         RAM.zero(tables, 2 * tableBytes * pidMax)
         RAM.zero(zeroPage, page)
         RAM.set(current, 0)
@@ -234,7 +249,7 @@ enum UserSpace {
         if leaves == next { return }
         #if arch(x86_64)
         let userDirectory = high
-        let kernelDirectory = high + 8 * (alias / block)
+        let kernelDirectory = aliasDirectory
         let flags: UInt64 = 7
         #else
         let userDirectory = low
@@ -324,7 +339,7 @@ enum UserSpace {
     // and explicitly shared device pages have their own permanent backing.
     private static func charged(_ backing: UInt64) -> Bool {
         let pa = backing & addressMask
-        return pa == zeroPage || (pa >= pool && pa < alias)
+        return pa == zeroPage || (pa >= pool && pa < poolEnd)
     }
 
     private static func release(_ slot: UInt64) {
@@ -365,7 +380,7 @@ enum UserSpace {
     }
 
     private static func frameIndex(_ pa: UInt64) -> Int {
-        precondition(pa >= pool && pa < alias && pa & mask == 0)
+        precondition(pa >= pool && pa < poolEnd && pa & mask == 0)
         return Int((pa - pool) / page)
     }
 
@@ -715,6 +730,16 @@ enum UserSpace {
             flush_tlb()
         }
         return true
+    }
+
+    static func executable(_ address: UInt64) -> Bool {
+        guard address < end else { return false }
+        let bits = RAM.get(slot(address))
+        #if arch(x86_64)
+        return permits(bits, writing: false) && bits & nx == 0
+        #else
+        return address & 3 == 0 && permits(bits, writing: false) && bits & uxn == 0
+        #endif
     }
 
     static func accessible(_ va: UInt64, _ count: UInt64, writing: Bool = false) -> Bool {

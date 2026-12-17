@@ -2,8 +2,7 @@
 // all ownership metadata outside user memory and modify it on one CPU.
 struct FrameAllocator {
     #if XFCE
-    // 640 MiB from 0x48000000 up to the 256 MiB supervisor alias
-    // immediately below the read-only base image at 0x80000000.
+    // 640 MiB ending at the ARM64 supervisor alias or the x86 base image.
     static let capacity = 163840
     private var available = InlineArray<2560, UInt64>(repeating: .max)
     private var owners = InlineArray<163840, UInt8>(repeating: 0)
