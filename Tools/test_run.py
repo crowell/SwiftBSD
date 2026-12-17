@@ -1,0 +1,115 @@
+"""Offline checks for the desktop bootstrap. No host tools or downloads needed."""
+import contextlib
+import hashlib
+import io
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+import run
+
+
+class Runner(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.archive = self.root / ".build/base.txz"
+        self.cache = self.root / ".build/xfce/aarch64"
+        self.cache.mkdir(parents=True)
+        (self.root / "Config").mkdir()
+        for name in run.stage.BASE["SITE_FILES"]:
+            (self.root / "Config" / name).touch()
+        for mock in (patch.object(run, "ROOT", self.root),
+                     patch.dict(run.stage.MACHINES, {"aarch64": (183, self.archive)}),
+                     patch.object(run.platform, "system", return_value="Darwin"),
+                     patch.object(run.platform, "machine", return_value="arm64")):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_quick_by_default_and_system_smoke(self):
+        args = run.parse([])
+        self.assertEqual(args.arch, "arm64")
+        self.assertFalse(args.system or args.fetch or args.bootstrap_swift)
+        args.accel = "hvf"
+        build, launch = run.boot(args, "/a path/QEMU", "make")
+        self.assertEqual(build, ["make", ".build/xfce-hvf.elf"])
+        self.assertIn("/a path/QEMU", launch)
+        self.assertIn("--hold", launch)
+        self.assertIn("--xfce", launch)
+        args = run.parse(["--arch", "x86_64", "--system", "--smoke"])
+        build, launch = run.boot(args, "qemu", "make")
+        self.assertEqual(build[-1], ".build/x86_64/XfceSystem.img")
+        self.assertIn("--system", launch)
+        self.assertNotIn("--hold", launch)
+        self.assertNotIn("--data-disk", launch)
+
+    def test_first_boot_requires_consent(self):
+        with self.assertRaisesRegex(run.Problem, "--fetch"):
+            run.volume(run.parse([]))
+        fetch, stage = run.volume(run.parse(["--fetch"]))
+        self.assertEqual(fetch, ["Tools/fetch-rescue.sh", "arm64"])
+        self.assertEqual(stage[1:], ["Tools/desktop/stage.py", "arm64", "--xfce", "--image"])
+        self.archive.write_bytes(b"wrong release")
+        with self.assertRaisesRegex(run.Problem, "SHA-256"):
+            run.volume(run.parse(["--fetch"]))
+        self.assertEqual(self.archive.read_bytes(), b"wrong release")
+
+    def test_cached_boot_and_offline_rebuild(self):
+        self.archive.write_bytes(b"base")
+        (self.cache / "packagesite.pkg").touch()
+        with patch.dict(run.stage.BASE["ARCHIVES"], {hashlib.sha256(b"base").hexdigest(): 183}):
+            stage, = run.volume(run.parse([]))
+            self.assertIn("--offline", stage)
+            image = self.cache / "xfce.img"
+            header = run.stage.BASE["HEADER"]
+            size = header.size + run.stage.BASE["ENTRY"].size + 1
+            image.write_bytes(header.pack(b"SBF1", 183, size, 1, header.size, size - 1)
+                              + bytes(size - header.size))
+            self.assertEqual(run.volume(run.parse([])), [])
+            image.write_bytes(b"truncated")
+            self.assertIn("--offline", run.volume(run.parse([]))[0])
+
+    def test_symlink_refusal(self):
+        (self.cache / "xfce.img").symlink_to(self.root / "missing")
+        with self.assertRaisesRegex(run.Problem, "symlink"):
+            run.volume(run.parse(["--fetch"]))
+
+    def test_accelerator_and_emulator(self):
+        replies = {("-machine", "help"): "virt   QEMU ARM Virtual Machine",
+                   ("-accel", "help"): "tcg hvf",
+                   ("-display", "help"): "none cocoa",
+                   ("-device", "help"): 'name "ramfb"\nname "virtio-keyboard-device"\n'
+                   'name "virtio-rng-device"\nname "virtio-tablet-device"\nname "loader"'}
+        with patch.object(run.shutil, "which", return_value="/bin/qemu"), \
+             patch.object(run, "probe", side_effect=lambda _, *args: replies[args]):
+            args = run.parse([])
+            run.emulator(args)
+            self.assertEqual(args.accel, "hvf")
+            replies[("-accel", "help")] = "tcg"
+            args = run.parse([])
+            run.emulator(args)
+            self.assertEqual(args.accel, "tcg")
+            with self.assertRaisesRegex(run.Problem, "hvf"):
+                run.emulator(run.parse(["--accel", "hvf"]))
+            with self.assertRaisesRegex(run.Problem, "pc"):
+                run.emulator(run.parse(["--arch", "x86_64"]))
+            replies[("-display", "help")] = "none"
+            with self.assertRaisesRegex(run.Problem, "headless"):
+                run.emulator(run.parse([]))
+
+    def test_doctor_never_installs(self):
+        with patch.object(run.shutil, "which", return_value="/bin/tool"), \
+             patch.object(run, "probe", return_value="GNU Make"), \
+             patch.object(run, "emulator", return_value="/bin/qemu"), \
+             patch.object(run.subprocess, "run") as execute, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run.main(["--doctor", "--fetch", "--bootstrap-swift"]), 0)
+            execute.assert_not_called()
+            self.assertFalse((self.root / ".tools").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
