@@ -78,8 +78,11 @@ class Console:
         if os.write(self.sender, data) != len(data):
             raise RuntimeError("short UART write")
 
-    def until(self, text, start=0):
+    def until(self, text, start=0, timeout=None):
+        end = time.monotonic() + timeout if timeout else None
         while text not in self.log[start:]:
+            if end is not None and time.monotonic() >= end:
+                return False
             if time.monotonic() > self.session.deadline:
                 raise TimeoutError(f"waiting for {text!r}")
             if select.select([self.reader], [], [], 0.1)[0]:
@@ -89,6 +92,8 @@ class Console:
                     raise RuntimeError("guest error or console overflow")
             elif self.session.guest.poll() is not None:
                 raise RuntimeError(f"QEMU stopped while waiting for {text!r}")
+
+        return True
 
     def run(self, line, expected=b"", diagnostic=False):
         start = len(self.log)
@@ -105,9 +110,63 @@ class Console:
             print("PASS", line)
 
 
+def input_events(console, directory, before):
+    # Xev subscribes on the root window. Wait for real motion outside the
+    # client before clicking there, so startup speed cannot hide a key event.
+    start = len(console.log)
+    console.send("xev -root -event keyboard -event mouse &")
+    console.send("events=$!")
+    for i in range(24):
+        console.session.pointer(80 + i % 2, 120, False)
+        if console.until(b"MotionNotify event", start, timeout=0.25):
+            break
+    else:
+        raise RuntimeError("no X pointer motion")
+    console.session.click(80, 112)
+    console.session.key("a")
+    for event in (b"ButtonPress event", b"ButtonRelease event", b"KeyPress event",
+                  b"KeyRelease event", b"keysym 0x61, a"):
+        if not console.until(event, start, timeout=4):
+            raise RuntimeError(f"missing X input {event!r}")
+    # Restrict the comparison to each eye to exclude the pointer itself.
+    for _ in range(25):
+        after = console.session.capture()
+        def changed(x):
+            return sum(before[i:i+3] != after[i:i+3] for y in range(240, 460)
+                       for i in range((1024 * y + x) * 3, (1024 * y + x + 210) * 3, 3))
+        if changed(300) > 500 and changed(510) > 500:
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("the X client did not track the pointer")
+    console.session.shot.replace(directory / "moved.ppm")
+    console.run("kill $events")
+    print("PASS X pointer tracking, button and keyboard events")
+
+
 def graphics(console, directory, args):
+    console.send("""cat >/tmp/xorg.conf <<EOF
+Section "ServerFlags"
+Option "AutoAddDevices" "false"
+Option "InputThread" "false"
+EndSection
+Section "InputDevice"
+Identifier "Mouse0"
+Driver "mouse"
+Option "Protocol" "SysMouse"
+Option "Device" "/dev/sysmouse"
+Option "AccelerationProfile" "-1"
+Option "CorePointer"
+EndSection
+Section "InputDevice"
+Identifier "Keyboard0"
+Driver "kbd"
+Option "CoreKeyboard"
+Option "XkbLayout" "us"
+EndSection
+EOF""")
     console.send("export DISPLAY=:1")
-    console.send("/usr/local/libexec/Xorg :1 -nolock -noreset -nolisten tcp "
+    console.send("/usr/local/libexec/Xorg :1 -dumbSched -config /tmp/xorg.conf -nolock -noreset -nolisten tcp "
                  "-logfile /tmp/Xorg.log -verbose 3 &")
     console.send("server=$!")
     console.until(b"scfb: SaveScreen done\n")
@@ -131,6 +190,7 @@ def graphics(console, directory, args):
     screenshot = directory / "xeyes.ppm"
     console.session.shot.replace(screenshot)
     print("PASS Xorg framebuffer", screenshot)
+    input_events(console, directory, frame)
     if args.diagnose:
         diagnose(console)
     if args.hold:
