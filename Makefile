@@ -142,6 +142,7 @@ smoke-init-uefi:
 .PHONY: check
 check:
 	$(MAKE) test
+	$(MAKE) check-vm
 	$(MAKE) smoke
 	$(MAKE) smoke-init
 	$(MAKE) isolation
@@ -224,3 +225,14 @@ check-all:
 	$(MAKE) check-world
 	$(MAKE) smoke-world-uefi
 	$(MAKE) check-login
+
+# Link the VM invariants only into dedicated test images. Then run the normal
+# user-mode demo to ensure the test left all pages and frames usable.
+.PHONY: check-vm
+.build/vm.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS -emit-object $(filter %.swift,$^) -o $@
+.build/vm.elf: .build/vm.o Arch/kernel.ld $(OBJS)
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(OBJS) $<
+check-vm: .build/vm.elf $(QEMU_DEP)
+	python3 Tests/boot.py --vm $(QEMU) $(QFLAGS) -kernel $<
+	$(MAKE) -f Arch/x86_64/Makefile check-vm

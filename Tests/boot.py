@@ -5,6 +5,16 @@ import subprocess
 import sys
 import time
 
+if sys.argv[1] == "--vm":
+    guest = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=60)
+    sys.stdout.buffer.write(guest.stdout)
+    lines = guest.stdout.splitlines()
+    if (guest.returncode or b"VM checks passed" not in lines or
+            lines.count(b"exit=0x0") != 2 or b"FAIL " in guest.stdout):
+        sys.exit("Guest memory checks or subsequent user-mode execution failed")
+    sys.exit(0)
+
 login = sys.argv[1] == "--login"
 world = login or sys.argv[1] == "--world"
 init = world or sys.argv[1] == "--init"

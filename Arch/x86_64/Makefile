@@ -107,3 +107,10 @@ $(OUT)/Multi.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $
 smoke-login: COMMAND = python3 Tests/boot.py --login
 multi-user smoke-login: $(OUT)/Multi.img $(OUT)/base.img $(MACHINE)
 	$(COMMAND) $(subst 768M,2G,$(BOOT)) -device loader,file=$(OUT)/base.img,addr=0x40000000,force-raw=on
+
+.PHONY: check-vm
+$(OUT)/vm.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS -emit-object $(filter %.swift,$^) -o $@
+$(OUT)/VM.elf: $(PLATFORM) $(OUT)/vm.o
+check-vm: $(OUT)/VM.img $(MACHINE)
+	python3 Tests/boot.py --vm $(BOOT)

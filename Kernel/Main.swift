@@ -30,6 +30,9 @@ func kernelMain() {
     guard hardware.ramSize >= 2 << 30 else { Console.failure("full base needs 2 GiB") }
     #endif
     UserSpace.initialize()
+    #if VM_CHECKS
+    MemoryChecks.run()
+    #endif
     #if FULL_BASE
     guard BaseImage.active else { Console.failure("missing or invalid base image") }
     Console.write("FreeBSD base mounted read-only\n")

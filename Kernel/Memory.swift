@@ -205,6 +205,9 @@ enum UserSpace {
     // IRQ handlers do not call into the VM, and no operation here yields.
     nonisolated(unsafe) private static var frames = FrameAllocator()
     private static var free: Int { unsafe frames.free }
+    #if VM_CHECKS
+    static var availableFrames: Int { free }
+    #endif
 
     private static func initializeTables() {
         RAM.zero(tables, 2 * tableBytes * pidMax)
