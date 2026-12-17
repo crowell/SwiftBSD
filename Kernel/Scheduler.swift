@@ -228,6 +228,7 @@ struct Scheduler {
 
     private var slots = ProcessSlots<Task?>(repeating: nil)
     private var jails = Jails()
+    private var nfs = NFSControl()
     private var trail = AuditTrail()
     private var accounting = Filesystem.KernelLog()
     // At most 32 process slots. No scan of inactive timers on the hot path.
@@ -920,6 +921,21 @@ struct Scheduler {
             case 525...529:
                 result = resourceControl(r, task: &task)
             #endif
+            case 155:
+                result = nfs.call(r, fs: task.process.fs, uid: task.process.uid)
+            case 154: // nlm_syscall requires local rpcbind and rpc.statd
+                if task.process.uid != 0 { result = .error(1) }
+                else {
+                    #if NETWORK
+                    let count = Int32(truncatingIfNeeded: r.x2)
+                    result = .error((1...256).contains(count) && Network.hasRPCBind ? 45 : 22)
+                    #else
+                    result = .error(22)
+                    #endif
+                }
+            case 576: // rpctls_syscall requires an outstanding kernel TLS upcall.
+                // Never interpret a caller's cookie as a pointer or a descriptor.
+                result = .error(1)
             case 445, 446, 453:
                 result = trail.call(r, process: task.process)
             case 45, 335:

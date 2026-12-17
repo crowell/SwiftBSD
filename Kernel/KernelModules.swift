@@ -2,7 +2,7 @@
 // mac_ifoff policy can be activated separately by name. Its code is built
 // into the Swift kernel. External object files are never linked or run.
 enum KernelModules {
-    private static let last = 10
+    private static let last = 12
 
     private static func withModule<T>(_ id: Int, _ body: (String) -> T) -> T? {
         switch id {
@@ -42,6 +42,8 @@ enum KernelModules {
         case 10: body("swiftbsd/framebuffer")
         #endif
         #endif
+        case 11: body("nfssvc")
+        case 12: body("nfscommon")
         case last + 1 where MACInterface.active != nil: body("mac_ifoff")
         default: nil
         }

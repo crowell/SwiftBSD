@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 395 | 10 | 9 |
-| native | arm64 | 414 | 392 | 10 | 12 |
+| native | amd64 | 414 | 396 | 12 | 6 |
+| native | arm64 | 414 | 393 | 12 | 9 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -116,8 +116,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 140 | `adjtime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 147 | `setsid` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 148 | `quotactl` | rejected | rejected | [Filesystem](../../Kernel/Filesystem.swift) |
-| 154 | `nlm_syscall` | absent | absent | — |
-| 155 | `nfssvc` | absent | absent | — |
+| 154 | `nlm_syscall` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
+| 155 | `nfssvc` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 160 | `lgetfh` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 161 | `getfh` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 165 | `sysarch` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -405,7 +405,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 573 | `sigfastblock` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 574 | `__realpathat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 575 | `close_range` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 576 | `rpctls_syscall` | absent | absent | — |
+| 576 | `rpctls_syscall` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
 | 577 | `__specialfd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 578 | `aio_writev` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 579 | `aio_readv` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |

@@ -35,6 +35,35 @@ enum Network {
         access { $0.open(type: type, protocolNumber: protocolNumber, uid: uid) }
     }
 
+    // FreeBSD nfsuserd uses a privileged kernel UDP client restricted
+    // to 127.0.0.1. The kernel holds the slot, never a user descriptor.
+    static func rpcLoopback(_ port: UInt16) -> ResultCode {
+        access { stack in
+            let opened = stack.open(type: 2, protocolNumber: 17, uid: 0)
+            guard case .value(let number) = opened else { return opened }
+            let index = Int(number)
+            for i in 0..<stack.sockets.count {
+                let local = NetworkAddress(ip: NetworkAddress.loopback, port: UInt64(1023 - i))
+                if stack.bind(index, local) == nil {
+                    stack.sockets[index].peer = NetworkAddress(ip: NetworkAddress.loopback, port: UInt64(port))
+                    return opened
+                }
+            }
+            stack.release(index)
+            return .error(48)
+        }
+    }
+
+    static var hasRPCBind: Bool {
+        access { stack in
+            for i in 0..<stack.sockets.count where stack.sockets[i].proto == 17 {
+                let local = stack.sockets[i].local
+                if local.port == 111 && (local.ip == 0 || local.ip == NetworkAddress.loopback) { return true }
+            }
+            return false
+        }
+    }
+
     static func release(_ index: Int) { access { $0.release(index) } }
     static func poll(_ index: Int, _ events: UInt16) -> UInt16 {
         access { stack in

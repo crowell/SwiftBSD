@@ -91,7 +91,7 @@ struct KernelModulesTests {
             precondition(word(1032, 4) == id && word(1040) == 0 && call(303, 68) == .value(id))
         } while true
         #if !VIRTIO && !GRAPHICS
-        precondition(id == 4 && call(301, 6) == .error(2))
+        precondition(id == 12 && call(301, 6) == .error(2))
         #endif
         print("Kernel and built-in module discovery tests passed")
     }

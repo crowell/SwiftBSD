@@ -23,6 +23,8 @@ DISPATCH = {
 # No success path even for valid inputs. Keep explicit denials and fallback
 # errors separate from routes with potentially useful behavior.
 DENIALS = {
+    # There is no running network lock service or RPC TLS upcall producer.
+    154: "nlm_syscall", 576: "rpctls_syscall",
     # SwiftBSD has no quota backend or configurable
     # attribute backing store. These routes perform VFS validation only.
     148: "quotactl", 355: "extattrctl",

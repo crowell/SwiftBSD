@@ -101,6 +101,8 @@ def run(argv, probes=THREADS):
         commands.extend(["/sbin/kldstat -v", "echo kldstat-status=$?",
                          "/sbin/kldstat -m swiftbsd/pty", "echo modstat-status=$?"])
         expected.extend([b"kldstat-status=0", b"modstat-status=0"])
+        commands.extend(["/usr/bin/nfsstat -z", "echo nfsstat-status=$?"])
+        expected.extend([b"nfsstat-status=0", b"Rpc Counts:", b"Server Info:"])
         for path in LINK_TARGETS:
             commands.extend([f"LD_TRACE_LOADED_OBJECTS=1 {path} -?", f"echo linked-{path}=$?"])
             expected.append(f"linked-{path}=0".encode())
