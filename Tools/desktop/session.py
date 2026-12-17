@@ -210,3 +210,25 @@ def exercise(c, directory):
     session.capture()
     session.shot.replace(directory / "xfce-apps.ppm")
     print("PASS Thunar and Settings launched from the Xfce panel", flush=True)
+
+
+def open_desktop_apps(c, directory):
+    # Use normal guest X clients. No synthetic keystrokes into a live session.
+    c.send("dillo -g 750x550+0+38 file:///usr/local/share/swiftbsd/index.html &")
+    home = b'"Dillo: SwiftBSD Desktop": ("dillo" "Dillo")'
+    windows(c, directory, lambda tree: home in tree, "Dillo start page")
+    c.send("xfce4-terminal --disable-server --geometry=60x14+445+405 &")
+    windows(c, directory, lambda tree: home in tree and b'"Xfce4-terminal")' in tree,
+            "Dillo and Xfce Terminal together")
+    for _ in range(40):
+        rows = c.run("ps -axo pid,ppid,comm", quiet=True)
+        parent = re.search(rb"(?m)^ *([0-9]+) +[0-9]+ +xfce4-terminal *$", rows)
+        if parent and re.search(rb"(?m)^ *[0-9]+ +" + parent.group(1) + rb" +sh *$", rows):
+            break
+        time.sleep(0.25)
+    else:
+        raise RuntimeError("Xfce Terminal did not start its shell")
+    time.sleep(0.5)
+    c.session.capture()
+    c.session.shot.replace(directory / "xfce-desktop.ppm")
+    print("PASS Dillo and Xfce Terminal with /bin/sh open together", flush=True)

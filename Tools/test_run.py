@@ -47,6 +47,14 @@ class Runner(unittest.TestCase):
         self.assertNotIn("--hold", launch)
         self.assertNotIn("--data-disk", launch)
 
+    def test_apps_with_and_without_a_window(self):
+        for options in (["--apps"], ["--apps", "--system", "--smoke"]):
+            args = run.parse(options)
+            _, command = run.boot(args, "qemu", "make")
+            self.assertIn("--apps", command)
+            self.assertEqual("--hold" in command, not args.smoke)
+            self.assertEqual("--system" in command, args.system)
+
     def test_first_boot_requires_consent(self):
         with self.assertRaisesRegex(run.Problem, "--fetch"):
             run.volume(run.parse([]))

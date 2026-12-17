@@ -224,7 +224,10 @@ def graphics(console, directory, args):
     start_xorg(console)
     if args.xfce:
         launch(console, directory)
-        if not args.hold:
+        if args.apps:
+            from session import open_desktop_apps
+            open_desktop_apps(console, directory)
+        elif not args.hold:
             exercise(console, directory)
     else:
         xeyes(console, directory)
@@ -340,6 +343,7 @@ def main():
     parser.add_argument("--system", action="store_true", help="boot multiuser rc with virtio storage and IPv4")
     parser.add_argument("--data-disk", type=Path, default=PROJECT / ".local/data.raw",
                         help="persistent data disk for interactive --system boots")
+    parser.add_argument("--apps", action="store_true", help="open Dillo and Xfce Terminal together")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
     parser.add_argument("--vnc", type=int, metavar="NUMBER", help="with --hold, use loopback-only VNC")
     parser.add_argument("--kernel", type=Path)
@@ -349,6 +353,8 @@ def main():
         parser.error("--vnc requires --hold and a display number between 0 and 99")
     if args.system:
         args.xfce = True
+    if args.apps and not args.xfce:
+        parser.error("--apps requires --xfce or --system")
     if args.hold or args.xfce:
         args.x11 = True
     if args.accel == "hvf" and (args.arch != "arm64" or not args.x11):

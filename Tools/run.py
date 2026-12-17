@@ -33,6 +33,8 @@ def parse(argv):
                       help="boot rc, log in as root and enable IPv4 and persistent /data")
     parser.add_argument("--doctor", action="store_true",
                         help="check prerequisites only, never install, download, build or boot")
+    parser.add_argument("--apps", action="store_true",
+                        help="open Dillo and Xfce Terminal together on the desktop")
     parser.add_argument("--smoke", action="store_true",
                         help="test headlessly and shut down, using a disposable disk for --system")
     parser.add_argument("--fetch", action="store_true",
@@ -184,6 +186,8 @@ def boot(args, qemu, make):
         build = [make, "-f", "Arch/x86_64/Makefile", ".build/x86_64/" + image]
     launch = [sys.executable, "-u", "Tools/desktop/smoke.py", args.arch,
               "--system" if args.system else "--xfce", "--accel", args.accel, "--qemu", qemu]
+    if args.apps:
+        launch.append("--apps")
     if not args.smoke:
         launch.append("--hold")
     return [build, launch]
