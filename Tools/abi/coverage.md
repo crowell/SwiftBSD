@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 327 | 1 | 86 |
-| native | arm64 | 414 | 323 | 1 | 90 |
+| native | amd64 | 414 | 330 | 1 | 83 |
+| native | arm64 | 414 | 326 | 1 | 87 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -106,7 +106,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 127 | `setregid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 128 | `rename` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 131 | `flock` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 132 | `mkfifo` | absent | absent | — |
+| 132 | `mkfifo` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 133 | `sendto` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 134 | `shutdown` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 135 | `socketpair` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -333,7 +333,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 494 | `futimesat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 495 | `linkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 496 | `mkdirat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 497 | `mkfifoat` | absent | absent | — |
+| 497 | `mkfifoat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 499 | `openat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 500 | `readlinkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 501 | `renameat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -388,7 +388,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 556 | `fstatfs` | partial | partial | [StatFS](../../Kernel/StatFS.swift) |
 | 557 | `getfsstat` | partial | partial | [StatFS](../../Kernel/StatFS.swift) |
 | 558 | `fhstatfs` | partial | partial | [StatFS](../../Kernel/StatFS.swift) |
-| 559 | `mknodat` | absent | absent | — |
+| 559 | `mknodat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 560 | `kevent` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 561 | `cpuset_getdomain` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 562 | `cpuset_setdomain` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |

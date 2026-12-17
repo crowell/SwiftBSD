@@ -27,6 +27,7 @@ struct Scheduler {
         var saved: SignalState.Mask?
         var processWait: Filesystem.ProcessHold?
         var timerRead: Int?
+        var waitingFIFO: Int?
         var pending = PendingSignals()
         var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
@@ -70,7 +71,7 @@ struct Scheduler {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
                        fastBlock: process.signals.fastBlock, alternate: process.signals.alternate, saved: process.signals.saved,
-                       processWait: processWait, timerRead: timerRead,
+                       processWait: processWait, timerRead: timerRead, waitingFIFO: process.fs.waitingFIFO,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
                        name: threadName, priority: process.resources.normalPriority,
                        messageWait: messageWait,
@@ -91,6 +92,7 @@ struct Scheduler {
                 process.signals.saved = newValue.saved
                 processWait = newValue.processWait
                 timerRead = newValue.timerRead
+                process.fs.waitingFIFO = newValue.waitingFIFO
                 process.signals.pending = newValue.pending
                 eventWait = newValue.eventWait
                 umtx = newValue.umtx
@@ -1541,6 +1543,7 @@ extension Scheduler {
             }
             if let tid = threads[i]?.tid { Filesystem.systemV { $0.cancel(tid) } }
             if let slot = threads[i]?.timerRead { Filesystem.releaseTimer(slot) }
+            if let slot = threads[i]?.waitingFIFO { Filesystem.cancelFIFO(slot) }
             if let index = threads[i]?.processWait { Filesystem.releaseProcess(index) }
             if case .semaphore(let index) = threads[i]?.state {
                 Filesystem.finishSemaphoreWait(index, acquired: false)
@@ -1842,6 +1845,17 @@ extension Scheduler {
             if let slot = thread.timerRead {
                 Filesystem.releaseTimer(slot)
                 thread.timerRead = nil
+            }
+            if let slot = thread.waitingFIFO {
+                // Once both sides opened, the rendezvous succeeded even
+                // if its peer closed before this thread was rescheduled.
+                if errno == 4, thread.frame.x8 == 5 || thread.frame.x8 == 499 || thread.frame.x8 == 298,
+                   Filesystem.fifoConnected(slot) {
+                    thread.state = .ready
+                    return
+                }
+                Filesystem.cancelFIFO(slot)
+                thread.waitingFIFO = nil
             }
             if case .semaphore(let i) = thread.state {
                 Filesystem.finishSemaphoreWait(i, acquired: false)

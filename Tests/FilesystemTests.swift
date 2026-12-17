@@ -661,6 +661,7 @@ struct FSTests {
         fileOperations()
         copyRange()
         localSockets()
+        namedPipes()
         temporaryDirectories()
         pathCalls()
         rootChanges()
@@ -1546,6 +1547,56 @@ struct FSTests {
             precondition(call(&parent, 137, "/tmp/held/fresh") == .value(0))
             precondition(call(&parent, 137, "/tmp/held") == .value(0))
         }
+    }
+
+    static func namedPipes() {
+        var fs = Filesystem(), peer = Filesystem()
+        func path(_ name: String = "/tmp/named-pipe") -> UInt64 {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+            return 1
+        }
+        func frame(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> UserFrame {
+            UserFrame(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: n)
+        }
+        let device = frame(559, 0xffff_ff9c, path(), 0o020600)
+        precondition(fs.call(device, uid: 17) == .error(1))
+        precondition(fs.call(device) == .error(45))
+        precondition(fs.call(frame(5, path())) == .error(2))
+        precondition(fs.call(frame(132, path(), 0o600)) == .value(0))
+        precondition(fs.call(frame(5, path(), 4), uid: 17) == .error(13))
+        for _ in 0..<16 {
+            precondition(fs.call(frame(5, path(), 1), mayYield: true) == .error(35))
+            Filesystem.cancelFIFO(fs.waitingFIFO!)
+            fs.waitingFIFO = nil
+        }
+
+        // Wake a pending open after the inode has lost its last name.
+        let opening = frame(5, path())
+        precondition(fs.call(opening, mayYield: true) == .error(35))
+        precondition(peer.call(frame(5, path(), 5)) == .value(3))
+        precondition(peer.call(frame(503, 0xffff_ff9c, path())) == .value(0))
+        precondition(peer.call(frame(132, path(), 0o600)) == .value(0))
+        precondition(peer.call(frame(5, path(), 5)) == .error(6))
+        precondition(fs.call(opening, mayYield: true) == .value(3))
+
+        // A second thread reuses the fd while read sleeps. Only the retry
+        // should see the FIFO, subsequent calls use the new description.
+        let read = frame(3, 3, 301, 1)
+        precondition(fs.call(read, mayYield: true) == .error(35))
+        let hold = fs.waitingFIFO
+        fs.waitingFIFO = nil
+        precondition(fs.call(frame(6, 3)) == .value(0))
+        precondition(fs.call(frame(5, path("/dev/null"))) == .value(3))
+        UserSpace.memory[300] = 42
+        precondition(peer.call(frame(4, 3, 300, 1)) == .value(1))
+        precondition(peer.call(frame(6, 3)) == .value(0))
+        fs.waitingFIFO = hold
+        precondition(fs.call(read, mayYield: true) == .value(1) && UserSpace.memory[301] == 42)
+        precondition(fs.call(read) == .value(0))
+        precondition(peer.call(frame(503, 0xffff_ff9c, path())) == .value(0))
+        fs.onExit()
+        peer.onExit()
     }
 
     static func temporaryDirectories() {

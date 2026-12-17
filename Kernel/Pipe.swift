@@ -5,6 +5,7 @@
 enum Pipes {
     private struct Endpoint {
         var references = 0
+        var generation: UInt64 = 0
         var socket = false
         var receiveClosed = false
         var bytes = InlineArray<16384, UInt8>(repeating: 0)
@@ -76,6 +77,75 @@ enum Pipes {
         access { entries in
             precondition(entries[index].references > 0)
             entries[index].references += 1
+        }
+    }
+
+    // Named pipes use only the even endpoint's buffer. Each open file
+    // description contributes a reader, a writer, or both (O_RDWR).
+    struct FIFO {
+        let input: Int
+        var output: Int { input ^ 1 }
+        let mode: UInt32
+        private let waitingFor: UInt64?
+
+        private init(_ index: Int, mode: UInt32, generation: UInt64?) {
+            input = index
+            self.mode = mode
+            waitingFor = generation
+        }
+
+        // fifo_open waits for a peer to have opened, even if it closes
+        // before the scheduler returns to this thread. A fresh nonblocking
+        // reader similarly ignores hangup until it has seen its first writer.
+        var connected: Bool {
+            guard let waitingFor else { return true }
+            return access { $0[mode == 1 ? input : output].generation != waitingFor }
+        }
+
+        enum Open { case error(UInt64), opened(FIFO) }
+        static func open(_ existing: Int?, flags: UInt32) -> Open {
+            let mode = flags & 3
+            let noWait = mode == 1 && flags & 4 != 0
+            if existing == nil && noWait { return .error(6) } // ENXIO
+            guard let i = existing ?? allocate()?.0 else { return .error(23) }
+            return access { entries in
+                if existing == nil {
+                    entries[i].references = 0
+                    entries[i + 1].references = 0
+                }
+                if noWait && entries[i].references == 0 { return .error(6) }
+                if mode != 1 {
+                    entries[i].references += 1
+                    entries[i].generation &+= 1
+                    entries[i].drains &+= 1
+                }
+                if mode != 0 {
+                    entries[i + 1].references += 1
+                    entries[i + 1].generation &+= 1
+                    entries[i].arrivals &+= 1
+                }
+                let peer = mode == 1 ? i : i + 1
+                let gen = entries[peer].references == 0 ? entries[peer].generation : nil
+                return .opened(FIFO(i, mode: mode, generation: gen))
+            }
+        }
+
+        // Keep unread data while either side remains open. The final
+        // close detaches the queue from its inode and makes the pair free.
+        func close() -> Bool {
+            if mode != 1 { release(input) }
+            if mode != 0 { release(output) }
+            return access { $0[input].references == 0 && $0[output].references == 0 }
+        }
+
+        func poll(_ events: UInt16) -> UInt16 {
+            var ready: UInt16 = 0
+            if mode != 1 {
+                let interest = events & 0x2041 | (connected ? 0 : 0x2000)
+                ready |= Pipes.poll(input, interest)
+            }
+            if mode != 0 { ready |= Pipes.poll(output, events & 0x2004) }
+            return ready
         }
     }
 

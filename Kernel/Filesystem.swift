@@ -261,6 +261,9 @@ struct TemporaryFile {
     #endif
     var isDirectory = false
     var isSymlink = false
+    var isFIFO = false
+    var fifoQueue: Int?
+    var fifoOwner: UInt32 = 0
     var name = Name()
     var opens = 0
     var attributes = FilePermissions()
@@ -764,6 +767,7 @@ struct Filesystem {
                 let i = index
                 #endif
                 if volume[i].isSymlink { return 0o120000 | volume[i].attributes.mode }
+                if volume[i].isFIFO { return 0o010000 | volume[i].attributes.mode }
                 #if NETWORK && LOCAL_SOCKETS
                 let type: UInt64 = volume[i].socket ? 0o140000 : 0o100000
                 #else
@@ -1119,6 +1123,8 @@ struct Filesystem {
     private struct File {
         var node: Node
         var flags: UInt32
+        var fifo: Pipes.FIFO?
+        var stream: Bool { fifo != nil || node.stream }
         var processDaemon = false
         var offset = 0
         var references = 1
@@ -1348,6 +1354,7 @@ struct Filesystem {
         }
 
         static func resize(_ index: Int, _ length: UInt64) -> ResultCode {
+            if withVolume({ $0[index].isFIFO }) { return .error(22) }
             guard length <= Int.max else { return .error(22) }
             guard length <= capacity(index) else { return .error(27) }
             access { $0.setSize(index, Int(length)) }
@@ -1512,7 +1519,12 @@ struct Filesystem {
                 case .timer(let i): table.timers[i] = nil
                 case .notify(let i, _, _): table.notify.close(i)
                 case .channel(let i, _, _): Pipes.release(i)
-                case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
+                case .temporary(let i), .dir(.scratch(let i)):
+                    if let fifo = file.fifo {
+                        if fifo.close() { table.volume[i].fifoQueue = nil }
+                        table.notify.wake = true
+                    }
+                    table.volume[i].opens -= 1
                 default: break
                 }
                 table.files[slot] = nil
@@ -1534,6 +1546,8 @@ struct Filesystem {
     // a persistent upper boundary for ".." after subsequent root changes.
     private var root: Directory = .root
     private var firstRoot: Directory?
+    // Per-thread hold on an open description during rendezvous or blocked I/O.
+    var waitingFIFO: Int?
     private var line = SerialLine()
     private var serialGeneration: UInt64 = 0
 
@@ -1635,6 +1649,11 @@ struct Filesystem {
     static func usage(_ which: UInt32, uid: UInt64) -> UInt64 {
         Table.access { table in
             var n: UInt64 = 0
+            if which == 15 {
+                for i in 0..<table.volume.count where table.volume[i].fifoOwner == uid {
+                    if let input = table.volume[i].fifoQueue { n += Pipes.reserved(input) }
+                }
+            }
             for i in 0..<table.files.count {
                 guard let file = table.files[i] else { continue }
                 switch file.node {
@@ -1671,6 +1690,7 @@ struct Filesystem {
     // A newly copied process initially owns no references. Claim exactly
     // the descriptors inherited by the child, skipping FD_CLOFORK aliases.
     mutating func onFork(empty: Bool = false) {
+        waitingFIFO = nil
         notifyingPID = 0
         recordOwner = 0
         cwd.pin(1)
@@ -1695,6 +1715,7 @@ struct Filesystem {
     }
 
     mutating func onExit() {
+        if let slot = waitingFIFO { Self.cancelFIFO(slot); waitingFIFO = nil }
         setWorkingDirectory(.root)
         root.pin(-1)
         firstRoot?.pin(-1)
@@ -2450,6 +2471,7 @@ struct Filesystem {
         let index = Int(Int32(truncatingIfNeeded: fd))
         guard index >= 0, index < descriptors.count, let descriptor = descriptors[index],
               let file = Table.file(descriptor.slot), file.flags & 3 != 1 else { return nil }
+        guard file.fifo == nil else { return nil }
         return file.node.contents(body)
     }
 
@@ -2569,8 +2591,54 @@ struct Filesystem {
         case handle(UInt64)
     }
 
+    static func cancelFIFO(_ slot: Int) { Table.release(slot) }
+    static func fifoConnected(_ slot: Int) -> Bool { Table.file(slot)?.fifo?.connected == true }
+
+    // Retain the open description across a blocking transfer, even if
+    // another thread closes and reuses its descriptor before wakeup.
+    private mutating func transferFIFO(_ fifo: Pipes.FIFO, _ slot: Int, _ flags: UInt32,
+                                       _ r: UserFrame, mayYield: Bool) -> ResultCode {
+        let reading = r.x8 == 3 || r.x8 == 120
+        guard reading ? fifo.mode != 1 : fifo.mode != 0 else { return .error(9) }
+        let result: ResultCode
+        switch r.x8 {
+        case 3: result = Pipes.read(fifo.input, r.x1, r.x2)
+        case 4: result = Pipes.write(fifo.output, r.x1, r.x2)
+        case 120:
+            result = Self.vectors(r, start: 0) { address, length, _ in
+                Pipes.read(fifo.input, address, length)
+            }
+        case 121: result = Pipes.writev(fifo.output, r.x1, r.x2)
+        default: return .error(22)
+        }
+        if case .error(35) = result, mayYield, flags & 4 == 0 {
+            if waitingFIFO == nil { Table.retain(slot); waitingFIFO = slot }
+        } else if waitingFIFO != nil {
+            waitingFIFO = nil
+            Table.release(slot)
+        }
+        return result
+    }
+
+    private mutating func finishFIFO(_ slot: Int, flags: UInt32) -> ResultCode {
+        guard let file = Table.file(slot), let fifo = file.fifo else { return .error(9) }
+        guard flags & 4 != 0 || fifo.connected else { return .error(35) }
+        waitingFIFO = nil
+        for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+            descriptors[fd] = Descriptor(slot: slot, closeOnExec: flags & Self.closeOnExec != 0,
+                                         closeOnFork: flags & Self.closeOnFork != 0)
+            if let i = file.node.watchIndex { Table.access { $0.report(i, Inotify.open) } }
+            return .value(UInt64(fd))
+        }
+        Self.cancelFIFO(slot)
+        return .error(24)
+    }
+
     private mutating func open(_ source: OpenSource, flags: UInt32, mode: UInt64,
-                               uid: UInt64) -> ResultCode {
+                               uid: UInt64, mayYield: Bool = false) -> ResultCode {
+        // Retry against the held inode. The original name may now refer
+        // to a different FIFO, or the caller may have unmapped its string.
+        if let slot = waitingFIFO { return finishFIFO(slot, flags: flags) }
         if case .handle = source {
             guard uid == 0 else { return .error(1) }
             guard flags & 0x200 == 0 else { return .error(22) } // O_CREAT
@@ -2628,8 +2696,30 @@ struct Filesystem {
             if Table.access({ $0.conflicts(request, except: slot) }) { return .error(35) }
             lock = request
         }
-        if flags & 0x400 != 0, case .temporary(let i) = entry {
-            _ = Table.resize(i, 0)
+        if case .temporary(let i) = entry {
+            if Table.withVolume({ $0[i].isFIFO }) {
+                let existing = Table.withVolume { $0[i].fifoQueue }
+                switch Pipes.FIFO.open(existing, flags: flags) {
+                case .error(let error): return .error(error)
+                case .opened(let fifo):
+                    Table.access { table in
+                        table.volume[i].opens += 1
+                        if existing == nil {
+                            table.volume[i].fifoQueue = fifo.input
+                            table.volume[i].fifoOwner = UInt32(truncatingIfNeeded: uid)
+                        }
+                        table.files[slot] = File(node: entry, flags: flags & 15, fifo: fifo, lock: lock)
+                        table.notify.wake = true
+                    }
+                    if flags & 4 == 0 && !fifo.connected {
+                        if mayYield { waitingFIFO = slot }
+                        else { Self.cancelFIFO(slot) }
+                        return .error(35)
+                    }
+                    return finishFIFO(slot, flags: flags)
+                }
+            }
+            if flags & 0x400 != 0, case .error(let e) = Table.resize(i, 0) { return .error(e) }
         }
         #if STORAGE
         // A failed create or truncate must not consume a descriptor.
@@ -2675,7 +2765,7 @@ struct Filesystem {
         if operation == 0 { return .value(0) }
         if operation & 1 != 0 && file.flags & 3 == 0 { return .error(9) }
         if operation & 2 != 0 && file.flags & 3 == 1 { return .error(9) }
-        guard !file.node.stream, file.node.mode & 0o170000 == 0o100000 else { return .error(45) }
+        guard !file.stream, file.node.mode & 0o170000 == 0o100000 else { return .error(45) }
         Table.retain(handle.slot)
         return .value(UInt64(handle.slot))
     }
@@ -3165,7 +3255,8 @@ struct Filesystem {
     // Sleep on the open description. Another thread may replace the fd
     // while the scheduler is waiting for a post-fork or duplicated handle.
     func timerSlot(_ r: UserFrame) -> Int? {
-        guard r.x8 == 3 || r.x8 == 120, case .timer(let slot) = node(Int(Int32(truncatingIfNeeded: r.x0)))
+        guard waitingFIFO == nil, r.x8 == 3 || r.x8 == 120,
+              case .timer(let slot) = node(Int(Int32(truncatingIfNeeded: r.x0)))
         else { return nil }
         return slot
     }
@@ -3381,7 +3472,13 @@ struct Filesystem {
             return Kqueue.Status(data: status.data, eof: status.eof,
                                  ready: status.ready, revision: status.revision)
         }
-        if !file.node.stream {
+        if let fifo = file.fifo {
+            guard writing ? fifo.mode != 0 : fifo.mode != 1 else { return nil }
+            let status = Pipes.event(writing ? fifo.output : fifo.input, writing: writing)
+            return Kqueue.Status(data: status.data, eof: status.eof && fifo.connected,
+                                 ready: status.ready, revision: status.revision)
+        }
+        if !file.stream {
             let size = file.node.size
             let remain = size - min(size, UInt64(file.offset))
             return Kqueue.Status(data: writing ? 0 : remain, ready: writing || remain > 0)
@@ -3407,8 +3504,10 @@ struct Filesystem {
     // result reports an interrupted terminal read to the syscall boundary.
     mutating func readiness(_ fd: Int, _ events: UInt16) -> UInt16? {
         if fd < 0 { return 0 }
-        switch node(fd) {
-        case nil: return 0x20 // POLLNVAL
+        guard fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot) else { return 0x20 } // POLLNVAL
+        if let fifo = file.fifo { return fifo.poll(events) }
+        switch file.node {
         case .revoked: return events & ~UInt16(0x1ff) == 0 ? 0x10 | (events & 0x41) : 0x20
         #if NETWORK
         case .inet(let index, _, _): return Network.poll(index, events)
@@ -3485,6 +3584,7 @@ struct Filesystem {
     // Called only after EAGAIN, before exposing it to userspace. The
     // scheduler retries the same syscall after restoring this process.
     func shouldBlock(_ r: UserFrame) -> Bool {
+        if waitingFIFO != nil { return true }
         // flock uses LOCK_NB independently of the descriptor's O_NONBLOCK.
         if r.x8 == 131 { return r.x1 & 4 == 0 }
         if r.x8 == 92 { return r.x1 == 13 } // F_SETLKW
@@ -3641,7 +3741,7 @@ struct Filesystem {
                 return .error(22) // Same vnode with overlapping requested ranges.
             }
             if reader.node.directory != nil || writer.node.directory != nil { return .error(21) }
-            guard reader.node.mode & 0o170000 == 0o100000,
+            guard reader.node.mode & 0o170000 == 0o100000, writer.fifo == nil,
                   case .temporary(let index) = writer.node else { return .error(22) }
             let limit = min(length, UInt64(Int.max) - max(from, to))
             if limit > 0 && flags != 0 { return .error(45) } // COPY_FILE_RANGE_CLONE
@@ -3702,7 +3802,7 @@ struct Filesystem {
         }
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot) else { return .error(9) }
-        if file.node.stream && !file.node.device { return .error(29) }
+        if file.stream && !file.node.device { return .error(29) }
         if allocating && file.flags & 3 == 0 { return .error(9) }
         guard file.node.mode & 0o170000 == 0o100000 else { return .error(19) }
         // Advisory cache hints need no I/O. The entire release image and
@@ -3734,8 +3834,8 @@ struct Filesystem {
               let file = Table.file(handle.slot), file.flags & 3 != 0 else {
             return finish(.error(9), offset, length)
         }
-        guard case .temporary(let index) = file.node else {
-            return finish(.error(file.node.stream && !file.node.device ? 29 : 19), offset, length)
+        guard file.fifo == nil, case .temporary(let index) = file.node else {
+            return finish(.error(file.stream && !file.node.device ? 29 : 19), offset, length)
         }
         // Match the VFS fallback for media with fixed allocation. Zero
         // existing bytes in the range, never extend or shrink the file.
@@ -3879,6 +3979,10 @@ struct Filesystem {
     }
 
     private mutating func perform(_ r: UserFrame, uid: UInt64, mayYield: Bool) -> ResultCode? {
+        if let slot = waitingFIFO, r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121,
+           let file = Table.file(slot), let fifo = file.fifo {
+            return transferFIFO(fifo, slot, file.flags, r, mayYield: mayYield)
+        }
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         #if NETWORK
         switch r.x8 {
@@ -3958,10 +4062,13 @@ struct Filesystem {
         case 483, 572: return PosixSHM.access { $0.named(r, mask: mask, uid: uid, groups: groups) }
         case 131: return flock(fd, r.x1)
         case 209: return poll(r)
-        case 5: return open(.path(r.x0, -100), flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
-        case 499: return open(.path(r.x1, fd), flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3, uid: uid)
+        case 5: return open(.path(r.x0, -100), flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2,
+                            uid: uid, mayYield: mayYield)
+        case 499: return open(.path(r.x1, fd), flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3,
+                              uid: uid, mayYield: mayYield)
         case 160, 161, 564: return getHandle(r, uid: uid)
-        case 298: return open(.handle(r.x0), flags: UInt32(truncatingIfNeeded: r.x1), mode: 0, uid: uid)
+        case 298: return open(.handle(r.x0), flags: UInt32(truncatingIfNeeded: r.x1),
+                              mode: 0, uid: uid, mayYield: mayYield)
         case 553, 567:
             if r.x8 == 567 {
                 guard uid == 0 else { return .error(1) }
@@ -4033,6 +4140,29 @@ struct Filesystem {
         case 138, 206, 276, 494, 546, 547: return setTimes(r, fd: fd, uid: uid)
         case 57: return symlink(r.x0, path: r.x1, at: -100, uid: uid)
         case 502: return symlink(r.x0, path: r.x2, at: Int(Int32(truncatingIfNeeded: r.x1)), uid: uid)
+        case 132, 497, 559: // mkfifo, mkfifoat, mknodat
+            let at = r.x8 != 132
+            let mode = at ? r.x2 : r.x1
+            if r.x8 == 559 {
+                switch mode & 0o170000 {
+                case 0o010000 where r.x3 == 0: break
+                case 0o020000, 0o060000, 0o160000: return .error(uid == 0 ? 45 : 1)
+                default: return .error(22)
+                }
+            }
+            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, follow: false) {
+            case .found: return .error(17)
+            case .error(let error): return .error(error)
+            case .missing(let dir, let name):
+                if let parent = dir.temporaryParent, Table.onDisk(parent) { return .error(45) }
+                switch create(in: dir, name: name, mode: mode, uid: uid, directory: false) {
+                case .error(let error): return .error(error)
+                case .found(.temporary(let index)):
+                    Table.withVolume { $0[index].isFIFO = true }
+                    return .value(0)
+                default: return .error(5)
+                }
+            }
         case 136, 496: // mkdir, mkdirat
             let at = r.x8 == 496
             switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, mkdir: true) {
@@ -4186,6 +4316,9 @@ struct Filesystem {
         case 3, 4, 6, 41, 54, 90, 92, 95, 120, 121, 289, 290, 475, 476, 478, 480, 550, 554:
             guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                   let file = Table.file(handle.slot) else { return .error(9) }
+            if let fifo = file.fifo, r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 {
+                return transferFIFO(fifo, handle.slot, file.flags, r, mayYield: mayYield)
+            }
             if case .revoked(let tty) = file.node {
                 switch r.x8 {
                 case 3, 120:
@@ -4224,7 +4357,7 @@ struct Filesystem {
             case 4, 121, 290, 476: // write, writev, pwritev, pwrite
                 guard file.flags & 3 != 0 else { return .error(9) }
                 let positioned = r.x8 == 290 || r.x8 == 476
-                if file.node.stream && positioned { return .error(29) }
+                if file.stream && positioned { return .error(29) }
                 if case .pty(let i, let master) = file.node {
                     return Pseudoterminal.withPair(i) { terminal in
                         if r.x8 == 4 { return terminal.write(master: master, address: r.x1, length: r.x2) }
@@ -4266,7 +4399,7 @@ struct Filesystem {
                 #if STORAGE
                 if file.node.mount == 4 && !Self.sync() { return .error(5) }
                 #endif
-                return file.node.stream ? .error(22) : .value(0)
+                return file.stream ? .error(22) : .value(0)
             case 480: // ftruncate
                 if case .shm(let i) = file.node {
                     guard file.flags & 3 == 2 else { return .error(22) }
@@ -4276,7 +4409,7 @@ struct Filesystem {
                 return Table.resize(i, r.x1)
             case 120, 289, 475: // readv, preadv, pread
                 guard file.flags & 3 != 1 else { return .error(9) }
-                guard !file.node.stream else { return .error(r.x8 == 120 ? 45 : 29) }
+                guard !file.stream else { return .error(r.x8 == 120 ? 45 : 29) }
                 guard r.x8 == 120 || r.x3 <= Int.max else { return .error(22) }
                 var source = file
                 if r.x8 != 120 { source.offset = Int(r.x3) }
@@ -4290,7 +4423,7 @@ struct Filesystem {
                 }
                 return result
             case 478: // lseek
-                guard !file.node.stream else { return .error(29) }
+                guard !file.stream else { return .error(29) }
                 guard r.x2 <= 2 else { return .error(22) }
                 let start = r.x2 == 0 ? 0 : r.x2 == 1 ? file.offset : Int(file.node.size)
                 let (next, overflow) = start.addingReportingOverflow(Int(truncatingIfNeeded: r.x1))
@@ -4331,6 +4464,9 @@ struct Filesystem {
                     return UserSpace.write(r.x2, 4) { $0.put(0, Network.count(i), width: 4) } ? .value(0) : .error(14)
                 }
                 #endif
+                if r.x1 == 0x4004_667f, let fifo = file.fifo {
+                    return UserSpace.write(r.x2, 4) { $0.put(0, Pipes.count(fifo.input), width: 4) } ? .value(0) : .error(14)
+                }
                 if r.x1 == 0x4004_667f, case .channel(let i, _, _) = file.node { // FIONREAD
                     return UserSpace.write(r.x2, 4) { $0.put(0, Pipes.count(i), width: 4) } ? .value(0) : .error(14)
                 }
