@@ -207,7 +207,7 @@ struct Kqueue {
             guard let due = note.due, now >= due else { return nil }
             let elapsed = now - due
             let count = elapsed / note.interval
-            event.data = min(count, UInt64(Int64.max) - 1) + 1
+            event.data = event.flags & once != 0 ? 1 : min(count, UInt64(Int64.max) - 1) + 1
             let delta = note.interval - (elapsed % note.interval)
             note.due = delta <= .max - now ? now + delta : nil
         case user:

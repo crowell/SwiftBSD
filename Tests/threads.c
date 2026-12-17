@@ -1,10 +1,13 @@
 /* Linked dynamically against the release's libthr and libc. */
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/event.h>
 #include <sys/thr.h>
 #include <time.h>
 #include <unistd.h>
@@ -109,6 +112,97 @@ worker(void *arg)
     return arg;
 }
 
+static const struct timespec immediate = { 0 }, deadline = { .tv_sec = 3 };
+
+static void *
+trigger(void *arg)
+{
+    struct kevent change;
+    const struct timespec delay = { .tv_nsec = 20000000 };
+
+    CHECK(sem_wait(&ready) == 0);
+    CHECK(nanosleep(&delay, NULL) == 0);
+    EV_SET(&change, 42, EVFILT_USER, 0, NOTE_TRIGGER | NOTE_FFOR | 2, 123, arg);
+    CHECK(kevent(*(int *)arg, &change, 1, NULL, 0, NULL) == 0);
+    return NULL;
+}
+
+static void
+queue_pipes(void)
+{
+    int q = kqueue(), p[2], next[2];
+    struct kevent changes[2], out[2];
+    char byte;
+
+    CHECK(q >= 0 && pipe(p) == 0);
+    CHECK(kevent(-1, NULL, 0, out, 1, &immediate) == -1 && errno == EBADF);
+    EV_SET(changes, p[0], EVFILT_READ, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, p);
+    EV_SET(changes + 1, 999, EVFILT_READ, EV_ADD | EV_RECEIPT, 0, 0, NULL);
+    CHECK(kevent(q, changes, 2, out, 2, &immediate) == 2);
+    CHECK(out[0].flags == EV_ERROR && out[0].data == 0);
+    CHECK(out[1].flags == EV_ERROR && out[1].data == EBADF);
+    EV_SET(changes, p[1], EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+    CHECK(kevent(q, changes, 1, out, 1, &immediate) == 1);
+    CHECK(out->filter == EVFILT_WRITE && out->ident == p[1] && out->data > 0);
+    CHECK(write(p[1], "a", 1) == 1);
+    CHECK(kevent(q, NULL, 0, out, 1, &immediate) == 1);
+    CHECK(out->filter == EVFILT_READ && out->data == 1 && out->udata == p);
+    CHECK(kevent(q, NULL, 0, out, 1, &immediate) == 0);
+    CHECK(write(p[1], "b", 1) == 1);
+    CHECK(kevent(q, NULL, 0, out, 1, &immediate) == 1 && out->data == 2);
+    // dup2 closes the watched file. Its replacement must not inherit the note.
+    CHECK(pipe(next) == 0 && dup2(next[0], p[0]) == p[0]);
+    CHECK(write(next[1], "c", 1) == 1);
+    CHECK(kevent(q, NULL, 0, out, 1, &immediate) == 0);
+    EV_SET(changes, p[0], EVFILT_READ, EV_ADD, 0, 0, next);
+    CHECK(kevent(q, changes, 1, out, 1, &immediate) == 1 && out->udata == next);
+    CHECK(read(p[0], &byte, 1) == 1 && byte == 'c' && close(next[1]) == 0);
+    CHECK(kevent(q, NULL, 0, out, 1, &immediate) == 1 && (out->flags & EV_EOF));
+    CHECK(close(next[0]) == 0 && close(p[0]) == 0 && close(p[1]) == 0 && close(q) == 0);
+}
+
+static void
+queue_events(void)
+{
+    int q = kqueuex(KQUEUE_CLOEXEC);
+    pthread_t sender;
+    struct kevent change, out;
+    struct timespec start, end;
+    struct pollfd fd = { .fd = q, .events = POLLIN };
+
+    CHECK(q >= 0 && fcntl(q, F_GETFD) == FD_CLOEXEC);
+    EV_SET(&change, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS, 20000, &q);
+    CHECK(kevent(q, &change, 1, &out, 1, &deadline) == 1);
+    CHECK(out.filter == EVFILT_TIMER && out.ident == 1 && out.data == 1 && out.udata == &q);
+    CHECK(kevent(q, NULL, 0, &out, 1, &immediate) == 0);
+    // Polling a queue must wake on its timer without consuming the event.
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    CHECK(kevent(q, &change, 1, NULL, 0, NULL) == 0);
+    CHECK(poll(&fd, 1, 3000) == 1 && (fd.revents & POLLIN));
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+    CHECK((end.tv_sec - start.tv_sec) * 1000000000L + end.tv_nsec - start.tv_nsec < 2000000000L);
+    // A late read of a one-shot timer still reports exactly one expiration.
+    const struct timespec late = { .tv_nsec = 40000000 };
+    CHECK(nanosleep(&late, NULL) == 0);
+    CHECK(kevent(q, NULL, 0, &out, 1, &immediate) == 1 && out.filter == EVFILT_TIMER);
+    CHECK(out.data == 1);
+    EV_SET(&change, 42, EVFILT_USER, EV_ADD | EV_KEEPUDATA, 0, 0, NULL);
+    CHECK(kevent(q, &change, 1, NULL, 0, NULL) == -1 && errno == EINVAL);
+    EV_SET(&change, 42, EVFILT_USER, EV_ADD | EV_CLEAR, 1, 0, NULL);
+    CHECK(kevent(q, &change, 1, NULL, 0, NULL) == 0);
+    CHECK(pthread_create(&sender, NULL, trigger, &q) == 0);
+    CHECK(sem_post(&ready) == 0);
+    CHECK(kevent(q, NULL, 0, &out, 1, &deadline) == 1);
+    CHECK(out.filter == EVFILT_USER && out.ident == 42 && out.fflags == 3);
+    CHECK(out.data == 123 && out.udata == &q);
+    CHECK(pthread_join(sender, NULL) == 0);
+    CHECK(kevent(q, NULL, 0, &out, 1, &immediate) == 0);
+    EV_SET(&change, 42, EVFILT_USER, EV_KEEPUDATA, NOTE_TRIGGER | NOTE_FFCOPY | 7, 456, NULL);
+    CHECK(kevent(q, &change, 1, &out, 1, &immediate) == 1);
+    CHECK(out.fflags == 7 && out.data == 456 && out.udata == &q);
+    CHECK(close(q) == 0);
+}
+
 int
 main(void)
 {
@@ -169,6 +263,8 @@ main(void)
     CHECK(pthread_mutex_lock(&lock) == 0);
     CHECK(pthread_cond_timedwait(&gate, &lock, &limit) == ETIMEDOUT);
     CHECK(pthread_mutex_unlock(&lock) == 0);
+    queue_pipes();
+    queue_events();
     CHECK(sem_destroy(&ready) == 0);
     puts("pthread probe passed");
     return 0;
