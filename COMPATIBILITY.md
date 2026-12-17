@@ -36,6 +36,7 @@ logs and shared build artifacts separate.
 
 ```sh
 make check-all
+make audit-base
 make check-vm-full check-vm-xfce
 make check-abi
 make check-threads
@@ -45,6 +46,14 @@ make gaps-xfce ACCEL=hvf
 make gaps-xfce-x86_64
 python3 Tools/bench-boot.py --runs 3
 ```
+
+`make audit-base` scans executables and scripts without running them. On
+both FreeBSD 15.2 base images, six dynamic programs cross the address
+reserved for the runtime linker. They are `ypxfr`, `nfsdumpstate`,
+`rpc.yppasswdd`, `rpc.ypupdated`, `yp_mkdb` and `yppush`. Another 48 script
+paths on each CPU request an interpreter other than `/bin/sh`. Some of those
+interpreters are absent from the base distribution. Passing the parser check
+alone says nothing about the system calls a program will use.
 
 Omit `ACCEL=hvf` on hosts without Apple ARM virtualization. The gap targets
 use a separate diagnostic build and run the full desktop test. They list

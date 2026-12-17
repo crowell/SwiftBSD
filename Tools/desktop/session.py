@@ -277,7 +277,9 @@ def apps_painted(frame):
             frame.count(b"\0\0\0") <= 100000):
         return False
     line = b"".join(frame[(y * 1024 + 405) * 3:(y * 1024 + 610) * 3] for y in range(460, 479))
-    return line.count(b"\0\0\0") > 2000 and line.count(b"\xff\xff\xff") > 12
+    # A solid white block cursor can be present before the shell has
+    # written anything. The antialiased prompt adds intermediate shades.
+    return line.count(b"\0\0\0") > 2000 and len(set(line)) > 12
 
 
 def open_desktop_apps(c, directory, interactive=False):
