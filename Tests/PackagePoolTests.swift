@@ -58,6 +58,11 @@ struct PackagePoolTests {
         func call(_ nr: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0) -> ResultCode? {
             fs.call(UserFrame(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: nr))
         }
+        func links(_ directory: String) -> UInt64 {
+            precondition(call(552, UInt64(bitPattern: -100), path(directory), 512) == .value(0))
+            let bytes = UserSpace.memory
+            return bytes.span.littleWord(at: 528)
+        }
         if CommandLine.arguments.last == "--link" {
             // Reserving a single block for a symlink can itself flush.
             // Neither the previous bank nor the new one may publish the
@@ -77,6 +82,7 @@ struct PackagePoolTests {
         if CommandLine.arguments.last == "--high" {
             // The host generated a completely full table, with an alias
             // in slot 32 targeting the final inode under parent 131070.
+            precondition(links("/data") == 3 && links("/data/dir") == 2)
             precondition(call(5, path("/data/link"), 2) == .value(3))
             precondition(call(5, path("/data/dir/file")) == .value(4))
             precondition(call(5, path("/data/extra"), 0x202, 0o600) == .error(28))
@@ -93,6 +99,26 @@ struct PackagePoolTests {
             print("Full v7 directory, 17-bit parent and final hard link tests passed")
             return
         }
+
+        // Directory link counts track both parents across replacement.
+        // Volatile slots resume after the persistent range, even when
+        // all 128 are in use.
+        precondition(links("/data") == 5)
+        precondition(call(136, path("/data/a"), 0o755) == .value(0))
+        precondition(call(136, path("/data/repo/b"), 0o755) == .value(0))
+        precondition(links("/data") == 6 && links("/data/repo") == 3)
+        precondition(call(128, path("/data/a"), path("/data/repo/b", 128)) == .value(0))
+        precondition(links("/data") == 5 && links("/data/repo") == 3)
+        precondition(call(137, path("/data/repo/b")) == .value(0))
+        precondition(links("/data/repo") == 2)
+        for i in 0..<128 {
+            precondition(call(136, path("/tmp/d\(i)"), 0o755) == .value(0))
+        }
+        precondition(call(136, path("/tmp/extra"), 0o755) == .error(28))
+        precondition(links("/tmp") == 130 && fs.temporaryUsage.used == 128)
+        precondition(call(137, path("/tmp/d32")) == .value(0))
+        precondition(links("/tmp") == 129 && fs.temporaryUsage.used == 127)
+        precondition(fs.dataUsage.used == 3 && fs.dataUsage.capacity == 131040)
 
         // A file stays resident while mapped. Require more than twice
         // the entire cache, with a different marker in each short tail.

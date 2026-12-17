@@ -276,6 +276,7 @@ struct TemporaryFile {
     var links: Int { aliases + (name.count == 0 ? 0 : 1) }
     #if PACKAGES && XFCE
     var extent = 0
+    var subdirectories = 0
     var run: Range<Int> { extent < 0 ? 0..<0 : extent..<(extent + PackagePool.count(size)) }
     #endif
     #if PACKAGES
@@ -430,11 +431,21 @@ struct Filesystem {
             case .usr: return 5
             case .usrShare: return 3
             case .tmp, .run, .log, .msgs, .varTmp, .data, .scratch:
-                let parent = temporaryParent
-                return Table.withVolume { volume in
+                guard let parent = temporaryParent else { return 2 }
+                return Table.access { table in
+                    let persistent = Table.onDisk(parent)
+                    #if PACKAGES && XFCE
+                    if persistent {
+                        let children = parent == -4 ? table.dataDirectories : table.volume[parent].subdirectories
+                        return UInt64(2 + children)
+                    }
+                    #endif
                     var n: UInt64 = 2
-                    for i in 0..<volume.count where volume[i].parent == parent &&
-                          volume[i].isDirectory && !volume[i].mountedRoot && volume[i].name.count > 0 { n += 1 }
+                    var entries = table.inodes(disk: persistent)
+                    while let i = entries.next() {
+                        if table.volume[i].parent == parent && table.volume[i].isDirectory &&
+                            !table.volume[i].mountedRoot && table.volume[i].name.count > 0 { n += 1 }
+                    }
                     return n
                 }
             default: return 2
@@ -627,18 +638,8 @@ struct Filesystem {
                 _ = entry("test", .binary)
             case .tmp, .run, .log, .msgs, .varTmp, .data, .scratch:
                 guard let parentIndex = temporaryParent else { return }
-                #if PACKAGES && XFCE
-                let disk = Table.onDisk(parentIndex)
-                let range = disk ? Table.access({ $0.disk.active }) : 0..<128
-                #else
-                let range = 0..<Table.withVolume({ $0.count })
-                #endif
-                for ordinal in range {
-                    #if PACKAGES && XFCE
-                    let i = disk || ordinal < 32 ? ordinal : ordinal + DataVolume.slots.count
-                    #else
-                    let i = ordinal
-                    #endif
+                var entries = Table.access { $0.inodes(disk: Table.onDisk(parentIndex)) }
+                while let i = entries.next() {
                     // End the borrow before calling the visitor. For
                     // getdirentries it may query a child's permissions.
                     let item = Table.withVolume { volume -> (TemporaryFile.Name, Node)? in
@@ -1339,6 +1340,37 @@ struct Filesystem {
             #endif
         }
 
+        // Volatile slots straddle the persistent range. Skip it in one
+        // step, even when a package disk has over 100,000 reserved slots.
+        struct InodeCursor {
+            var position = 0
+            let limit: Int
+            var skip = 0..<0
+
+            mutating func next() -> Int? {
+                if position == skip.lowerBound { position = skip.upperBound }
+                guard position < limit else { return nil }
+                defer { position += 1 }
+                return position
+            }
+        }
+
+        func inodes(disk persistent: Bool = false, creating: Bool = false) -> InodeCursor {
+            #if STORAGE
+            if persistent {
+                #if PACKAGES && XFCE
+                let range = creating ? firstVacant..<DataVolume.slots.upperBound : disk.active
+                #else
+                let range = DataVolume.slots
+                #endif
+                return InodeCursor(position: range.lowerBound, limit: range.upperBound)
+            }
+            return InodeCursor(limit: volume.count, skip: DataVolume.slots)
+            #else
+            return InodeCursor(limit: volume.count)
+            #endif
+        }
+
         #if STORAGE
         static let diskCapacity = DataVolume.slotBytes
         #else
@@ -1387,7 +1419,13 @@ struct Filesystem {
                   info.size <= DataVolume.slotBytes else { return }
             let parent = -7 - dir
             var free: Int?
-            for i in DataVolume.slots {
+            #if XFCE
+            // Only the first slot beyond the active prefix can be needed.
+            let range = disk.active.lowerBound..<min(disk.active.upperBound + 1, DataVolume.slots.upperBound)
+            #else
+            let range = DataVolume.slots
+            #endif
+            for i in range {
                 if volume[i].parent == parent,
                    volume[i].name.bytes.span.extracting(0..<volume[i].name.count).equals("shells") {
                     shellList = (image, i)
@@ -1492,7 +1530,7 @@ struct Filesystem {
                 }
                 #if PACKAGES && XFCE
                 if changingName && onDisk(index) {
-                    table.names.remove(index, table.volume.span)
+                    table.removeName(index, freeing: false)
                     if let replacing { table.removeName(replacing) }
                     let result = body(&table.volume)
                     if let replacing { table.promoteLink(replacing) }
@@ -1546,7 +1584,9 @@ struct Filesystem {
                 notify.send(volume[index].parent, event, directory: directory, name: volume[index].name)
             }
             if volume[index].aliases != 0 {
-                for i in 0..<volume.count where volume[i].linked == index {
+                var entries = inodes()
+                while let i = entries.next() {
+                    guard volume[i].linked == index else { continue }
                     notify.send(volume[i].parent, event, directory: false, name: volume[i].name)
                 }
             }
@@ -1603,17 +1643,29 @@ struct Filesystem {
             return volume[i].isDirectory ? .dir(.scratch(i)) : .temporary(i)
         }
 
+        // Keep directory link counts with the live index. Mount rebuilds
+        // both from the validated names, including children before parents.
+        private(set) var dataDirectories = 0
+        private mutating func countDirectory(_ i: Int, _ delta: Int) {
+            guard volume[i].isDirectory else { return }
+            let parent = volume[i].parent
+            if parent == -4 { dataDirectories += delta }
+            else if parent >= 0 { volume[parent].subdirectories += delta }
+        }
+
         mutating func insertName(_ i: Int) {
             names.insert(i, volume.span)
+            countDirectory(i, 1)
             // Leave unnamed but still open or mapped slots to reusable().
             while firstVacant < DataVolume.slots.upperBound && volume[firstVacant].name.count != 0 {
                 firstVacant += 1
             }
         }
 
-        mutating func removeName(_ i: Int) {
+        mutating func removeName(_ i: Int, freeing: Bool = true) {
             names.remove(i, volume.span)
-            firstVacant = min(firstVacant, i)
+            countDirectory(i, -1)
+            if freeing { firstVacant = min(firstVacant, i) }
         }
 
         // The canonical inode owns the payload, handles and open descriptors.
@@ -1782,8 +1834,9 @@ struct Filesystem {
                 }
                 BaseImage.visit(directory) { name, child in
                     guard let info = BaseImage.stat(child), info.mode & 0o170000 == 0o040000 else { return true }
-                    for i in 0..<table.volume.count where !onDisk(i) &&
-                        table.volume[i].reusable(i) {
+                    var entries = table.inodes()
+                    while let i = entries.next() {
+                        guard table.volume[i].reusable(i) else { continue }
                         table.volume[i] = TemporaryFile()
                         table.attributes.clear(i)
                         table.volume[i].name = TemporaryFile.Name(name)
@@ -2114,7 +2167,9 @@ struct Filesystem {
         Table.access { table in
             var n: UInt64 = 0
             if which == 15 {
-                for i in 0..<table.volume.count where table.volume[i].fifoOwner == uid {
+                var entries = table.inodes()
+                while let i = entries.next() {
+                    guard table.volume[i].fifoOwner == uid else { continue }
                     if let input = table.volume[i].fifoQueue { n += Pipes.reserved(input) }
                 }
             }
@@ -2797,11 +2852,12 @@ struct Filesystem {
     }
 
     private func usage(disk: Bool) -> (used: Int, capacity: Int, slotBytes: Int) {
-        Table.withVolume { volume in
+        Table.access { table in
             var used = 0, count = 0
-            for i in 0..<volume.count where Table.onDisk(i) == disk {
+            var entries = table.inodes(disk: disk)
+            while let i = entries.next() {
                 count += 1
-                if !volume[i].reusable(i) { used += 1 }
+                if !table.volume[i].reusable(i) { used += 1 }
             }
             #if PACKAGES && XFCE
             if disk { count = DataVolume.records }
@@ -2937,15 +2993,9 @@ struct Filesystem {
             // All fallible permission checks are complete. A whiteout
             // cannot be open, mapped or linked, so it guarantees space.
             if let whiteout { table.volume[whiteout] = TemporaryFile() }
-            #if PACKAGES && XFCE
-            let start = disk ? table.firstVacant : 0
-            let stop = disk ? 32 + DataVolume.records : table.volume.count
-            #else
-            let start = 0
-            let stop = table.volume.count
-            #endif
-            for i in start..<stop where Table.onDisk(i) == disk &&
-                table.volume[i].reusable(i) {
+            var entries = table.inodes(disk: disk, creating: true)
+            while let i = entries.next() {
+                guard table.volume[i].reusable(i) else { continue }
                 table.changed(i)
                 #if PACKAGES && XFCE
                 if disk { table.disk.discard(i, &table.volume) }
@@ -2954,6 +3004,7 @@ struct Filesystem {
                 if !disk { table.attributes.clear(i) }
                 table.volume[i].name = name
                 table.volume[i].parent = parent
+                table.volume[i].isDirectory = directory
                 #if PACKAGES && XFCE
                 if disk { table.insertName(i) }
                 #endif
@@ -2964,7 +3015,6 @@ struct Filesystem {
                 #if MAC_BIBA
                 table.volume[i].biba = groups.biba.effective
                 #endif
-                table.volume[i].isDirectory = directory
                 var bits = mode & ~mask & (directory ? 0o1777 : 0o777)
                 if !disk {
                     let inherited = table.attributes[acl: parent].defaults
@@ -3143,9 +3193,10 @@ struct Filesystem {
     }
 
     private static func empty(_ index: Int) -> Bool {
-        Table.withVolume { volume in
-            for i in 0..<volume.count where volume[i].parent == index && volume[i].name.count > 0 {
-                return false
+        Table.access { table in
+            var entries = table.inodes(disk: Table.onDisk(index))
+            while let i = entries.next() {
+                if table.volume[i].parent == index && table.volume[i].name.count > 0 { return false }
             }
             return true
         }
@@ -6223,13 +6274,17 @@ extension Filesystem {
                     let id = table.mounts[k]!.id
                     // Check the entire mount, including unlinked files and
                     // references held by other processes, before discarding.
-                    for i in 0..<table.volume.count where table.volume[i].device == id {
+                    var entries = table.inodes()
+                    while let i = entries.next() {
+                        guard table.volume[i].device == id else { continue }
                         if table.volume[i].opens != 0 || table.notify.pins(i) { return .error(16) }
                         #if PACKAGES
                         if UserSpace.fileBusy(i) { return .error(16) }
                         #endif
                     }
-                    for i in 0..<table.volume.count where table.volume[i].device == id {
+                    entries = table.inodes()
+                    while let i = entries.next() {
+                        guard table.volume[i].device == id else { continue }
                         table.attributes.clear(i)
                         table.volume[i] = TemporaryFile()
                     }
@@ -6275,7 +6330,9 @@ extension Filesystem {
         guard Self.canonical(path, target) else { return .error(22) }
         return Table.access { table in
             guard table.live < table.mounts.count, table.nextMount <= Int32.max else { return .error(28) }
-            for i in 0..<table.volume.count where !Table.onDisk(i) && table.volume[i].reusable(i) {
+            var entries = table.inodes()
+            while let i = entries.next() {
+                guard table.volume[i].reusable(i) else { continue }
                 let id = table.nextMount
                 var file = TemporaryFile()
                 file.name = name
