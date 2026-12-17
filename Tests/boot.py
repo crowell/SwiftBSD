@@ -63,6 +63,8 @@ if login:
                  b"/sbin/rcorder /etc/rc.d/* 2>/dev/null | /usr/bin/grep '^/etc/rc.d/mountcritlocal$'\n")
 if system:
     commands += (b"/sbin/ifconfig vtnet0 | grep -q 'inet 10.0.2.15 ' && echo nic-ok\n"
+                 b"/sbin/route -n get default | grep -q 'gateway: 10.0.2.2' && echo route-ok\n"
+                 b"/usr/bin/netstat -rn -f inet | grep -q default && echo netstat-ok\n"
                  b"/rescue/ping -4 -n -c 1 10.0.2.2 && echo ping-ok\n"
                  b"echo swiftbsd-data-ok > /data/check && sync && cat /data/check && rm /data/check\n")
 if init:
@@ -70,6 +72,7 @@ if init:
 else:
     commands += b'exit 0\n'
 
+started = time.monotonic()
 with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT) as guest:
     output = b""
@@ -94,6 +97,11 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 if b"Login incorrect" in output or b"getty repeating" in output:
                     sys.exit("FreeBSD console login failed")
                 if not user_sent and b"login: " in output:
+                    print(f"QEMU to login in {time.monotonic() - started:.2f}s", file=sys.stderr, flush=True)
+                    for marker in (b"sysctl: unknown oid", b"route: ", b"/etc/rc: WARNING:",
+                                   b"Exec format error", b"Function not implemented", b"Invalid argument"):
+                        if marker in output:
+                            sys.exit("Unexpected startup diagnostic " + repr(marker))
                     # An isolated, fresh release image has no configured password.
                     guest.stdin.write(b"root\r")
                     guest.stdin.flush()
@@ -121,7 +129,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         b"uid=0(root) gid=0(wheel) groups=0(wheel),5(operator)"]
             required += [b"Starting file system checks:", b"site-ok", b"Mounting late filesystems:.", b"late-rc-ok", b"/etc/rc.d/mountcritlocal"]
             if system:
-                required += [b"Mounted /data on virtio-blk", b"IPv4 online", b"nic-ok", b"ping-ok", b"swiftbsd-data-ok"]
+                required += [b"Mounted /data on virtio-blk", b"IPv4 online", b"nic-ok", b"route-ok", b"netstat-ok", b"ping-ok", b"swiftbsd-data-ok"]
             records = [b"1 0 init", b"2 1 login", b"3 2 sh", b"4 3 ps"]
         required += [b"got=woke result=0", b"timeout=142", b"foreground-ok", b"fg-exit=0", b"stop-kill=137"]
         for record in records:

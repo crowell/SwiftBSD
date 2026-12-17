@@ -25,6 +25,10 @@ enum Interfaces {
         var mtu: UInt64 { UInt64(Network.interfaceMTU) }
         var mask: UInt32 { loop ? 0xff00_0000 : Network.interfaceMask }
         var broadcast: UInt32 { ip | ~mask }
+        var kind: UInt64 { loop ? 24 : 6 } // IFT_LOOP or IFT_ETHER
+        func withName(_ body: (String) -> Void) {
+            if loop { body("lo0") } else { body("vtnet0") }
+        }
 
         init?(_ index: UInt64) {
             guard let address = Network.interfaceIPv4, index == 1 || index == 2 else { return nil }
@@ -42,6 +46,98 @@ enum Interfaces {
             if name.equals("vtnet0") { return 2 }
             return nil
         }
+    }
+
+    // These prefixes describe NetworkAddress.local and .hop. The stack
+    // short-circuits local traffic and has a single fixed Ethernet gateway.
+    private struct Route {
+        let destination: UInt32
+        let mask: UInt32
+        let gateway: UInt32
+        let index: UInt64
+        var length: Int { mask.nonzeroBitCount }
+
+        init(_ number: Int, _ nic: Link) {
+            index = number < 2 ? 1 : nic.index
+            gateway = number == 3 ? UInt32(NetworkAddress.router) : 0
+            mask = number < 2 ? .max : (number == 2 ? nic.mask : 0)
+            destination = (number == 0 ? UInt32(NetworkAddress.loopback) : nic.ip) & mask
+        }
+    }
+
+    // libc getifaddrs(3) reads CTL_NET.PF_ROUTE.0.af.NET_RT_IFLISTL.index.
+    // Each RTM_IFINFO is immediately followed by its RTM_NEWADDR. The LP64
+    // structures are defined in sys/net/if.h and sys/net/if_dl.h.
+    static func sysctl(_ r: UserFrame) -> ResultCode? {
+        guard r.x8 == 202, r.x1 & 0xffff_ffff == 6 else { return nil }
+        guard let (prefix, proto, family, op, index) = UserSpace.read(r.x0, 24, {
+            ($0.native(0, 8), $0.native(8), $0.native(12), $0.native(16), $0.native(20))
+        }) else { return .error(14) }
+        guard prefix == 0x11_0000_0004, proto == 0, op == 3 || op == 5 else { return nil }
+        guard r.x4 == 0 else { return .error(1) }
+        guard family < 47 else { return .error(22) } // AF_MAX
+        var result = InlineArray<896, UInt8>(repeating: 0)
+        var count = 0
+        for id: UInt64 in 1...2 where index == 0 || index == id {
+            guard let link = Link(id) else { continue }
+            var bytes = result.mutableSpan
+            count += encodeInfo(link, long: op == 5, addresses: family == 0 || family == 2,
+                                into: &bytes, start: count)
+        }
+        var n = UInt64(count)
+        if r.x2 != 0 {
+            guard let space = UserSpace.read(r.x3, 8, { $0.native(0, 8) }) else { return .error(14) }
+            n = min(n, space)
+            if n != 0 && !UserSpace.write(r.x2, n, { bytes in
+                for i in 0..<bytes.count { bytes[i] = result[i] }
+            }) { return .error(14) }
+        }
+        if r.x3 != 0 && !UserSpace.write(r.x3, 8, { $0.native(0, n, 8) }) { return .error(14) }
+        return n == count ? .value(0) : .error(12)
+    }
+
+    private static func encodeInfo(_ link: Link, long: Bool, addresses: Bool,
+                                   into bytes: inout MutableSpan<UInt8>, start: Int) -> Int {
+        let data = start + (long ? 24 : 16)
+        let sdl = data + 152 // sizeof(struct if_data)
+        let next = sdl + 56 // sockaddr_dl, rounded to an 8-byte boundary
+        bytes.native(start, UInt64(next - start) | 0x0e05_0000)
+        bytes.native(start + 4, 0x10) // RTA_IFP
+        bytes.native(start + 8, link.flags)
+        bytes.native(start + 12, link.index, 2)
+        if long { bytes.native(start + 16, 176 | 24 << 16) } // header length, if_data offset
+        bytes.native(data, link.kind, 1)
+        bytes[data + 2] = link.loop ? 0 : 6
+        bytes[data + 3] = link.loop ? 0 : 14
+        bytes[data + 4] = 2 // LINK_STATE_UP
+        bytes.native(data + 6, 152, 2)
+        bytes.native(data + 8, link.mtu)
+        bytes.native(sdl, 54 | 18 << 8 | link.index << 16) // AF_LINK
+        bytes.native(sdl + 4, link.kind, 1)
+        bytes[sdl + 6] = link.loop ? 0 : 6
+        link.withName { text in
+            let name = text.utf8Span.span
+            bytes[sdl + 5] = UInt8(name.count)
+            for i in 0..<name.count { bytes[sdl + 8 + i] = name[i] }
+            if !link.loop { bytes.native(sdl + 8 + name.count, link.mac.byteSwapped >> 16, 6) }
+        }
+        guard addresses else { return next - start }
+
+        let addr = next + (long ? 176 : 20)
+        let end = (addr + (link.loop ? 32 : 48) + 7) & ~7
+        bytes.native(next, UInt64(end - next) | 0x0c05_0000)
+        bytes.native(next + 4, link.loop ? 0x24 : 0xa4) // NETMASK, IFA, optional BRD
+        bytes.native(next + 12, link.index, 2)
+        if long {
+            bytes.native(next + 16, 176 | 24 << 16)
+            bytes.native(next + 30, 152, 2)
+        }
+        for i in 0..<(link.loop ? 2 : 3) {
+            let ip = i == 0 ? link.mask : (i == 1 ? link.ip : link.broadcast)
+            bytes.native(addr + 16 * i, 0x0210) // sockaddr_in
+            bytes.native(addr + 16 * i + 4, UInt64(ip.byteSwapped))
+        }
+        return end - start
     }
 
     // FreeBSD ifreq is a 16-byte name followed by a 16-byte union.
@@ -119,15 +215,15 @@ enum Interfaces {
                 attribute(1, UInt64(link.ip.byteSwapped), 4) // IFA_ADDRESS
                 attribute(2, UInt64(link.ip.byteSwapped), 4) // IFA_LOCAL
                 if !link.loop { attribute(4, UInt64(link.broadcast.byteSwapped), 4) }
-                if link.loop { name("lo0") } else { name("vtnet0") }
+                link.withName { name($0) }
                 attribute(8, 0, 4) // IFA_FLAGS
             } else {
                 append(0, 2)
-                append(link.loop ? 24 : 6, 2) // IFT_LOOP or IFT_ETHER
+                append(link.kind, 2)
                 append(link.index)
                 append(link.flags | 0x0100_0000) // IFF_LOWER_UP
                 append(0)
-                if link.loop { name("lo0") } else { name("vtnet0") }
+                link.withName { name($0) }
                 attribute(4, link.mtu, 4)
                 attribute(16, 6, 1) // IFLA_OPERSTATE, IF_OPER_UP
                 if !link.loop {
@@ -137,13 +233,109 @@ enum Interfaces {
             }
         }
 
+        mutating func routeError(_ request: Span<UInt8>, port: UInt64, code: UInt64) {
+            header(2, request.native(8), port, multi: false) // NLMSG_ERROR
+            set(0, 36)
+            set(6, 0x100, 2) // NLM_F_CAPPED, only the original header follows
+            append(code) // native FreeBSD errno is positive
+            for i in 0..<16 { append(UInt64(request[i]), 1) }
+        }
+
+        mutating func route(_ request: Span<UInt8>, port: UInt64, adding: Bool, dump: Bool) -> UInt64? {
+            guard request.count >= 28, request[17] <= 32 else { return 22 }
+            let flags = request.native(6, 2)
+            guard request[16] == 2 || (dump && request[16] == 0),
+                  request.native(18, 3) == 0, request[23] <= 1,
+                  request.native(24) & ~0x800 == 0,
+                  adding ? (flags & ~0xc05 == 0 && flags & 0x400 != 0) : flags & ~0x305 == 0
+            else { return 45 }
+            var dst: UInt32?
+            var gateway: UInt32 = 0
+            var index: UInt64 = 0
+            var seen: UInt64 = 0
+            var pos = 28
+            while pos < request.count {
+                guard request.count - pos >= 8, request.native(pos, 2) == 8 else { return 22 }
+                let type = request.native(pos + 2, 2)
+                let value = request.native(pos + 4)
+                guard type <= 15 else { return 45 }
+                guard seen & (1 << type) == 0 else { return 22 }
+                seen |= 1 << type
+                switch type {
+                case 1: dst = UInt32(value).byteSwapped
+                case 4: index = value
+                case 5 where adding: gateway = UInt32(value).byteSwapped
+                case 14: if value & ~0x807 != 0 { return 45 } // UP, GATEWAY, HOST, STATIC
+                case 15: if value != 0 { return 22 } // FIB 0
+                default: return 45
+                }
+                pos += 8
+            }
+            guard dump ? (dst == nil && !adding) : dst != nil else { return 22 }
+            let ip = dst ?? 0
+            let exact = adding || request.native(24) & 0x800 != 0 || request[17] != 32
+            let address = NetworkAddress(ip: UInt64(ip))
+            let sequence = request.native(8)
+            if let nic = Link(2) {
+                // Longest prefixes first. Policy rejects non-unicast
+                // addresses even when a default route exists.
+                for number in 0..<4 {
+                    let item = Route(number, nic)
+                    if !dump {
+                        if exact {
+                            guard item.destination == ip && item.length == request[17] else { continue }
+                        } else {
+                            guard address.unicast, (item.index == 1) == address.local,
+                                  ip & item.mask == item.destination else { continue }
+                            if !address.local && address.hop != (item.gateway == 0 ? ip : item.gateway) {
+                                continue
+                            }
+                        }
+                    }
+                    if index != 0 && item.index != index { continue }
+                    if adding {
+                        routeError(request, port: port, code: item.gateway == gateway ? 17 : 45)
+                        return nil
+                    }
+                    let start = count
+                    header(24, sequence, port, multi: dump) // RTM_NEWROUTE
+                    append(2 | UInt64(item.length) << 8) // AF_INET and prefix
+                    let local = item.index == 1
+                    let scope: UInt64 = local ? 254 : (item.gateway == 0 ? 253 : 0)
+                    append(0x0100_0200 | scope << 16) // RTPROT_KERNEL, RTN_UNICAST
+                    append(0)
+                    attribute(1, UInt64(item.destination.byteSwapped), 4)
+                    attribute(4, item.index, 4)
+                    if item.gateway != 0 { attribute(5, UInt64(item.gateway.byteSwapped), 4) }
+                    attribute(14, 0x100001 | (local ? 0x200004 : (item.gateway == 0 ? 0 : 2)), 4)
+                    attribute(15, 0, 4)
+                    set(start, UInt64(count - start))
+                    if !dump { return nil }
+                }
+            }
+            if dump { done(sequence, port) }
+            else { routeError(request, port: port, code: adding ? 45 : 3) }
+            return nil
+        }
+
+        mutating func done(_ sequence: UInt64, _ port: UInt64) {
+            let start = count
+            header(3, sequence, port, multi: true) // NLMSG_DONE
+            append(0)
+            set(start, 20)
+        }
+
         mutating func answer(_ request: Span<UInt8>, port: UInt64) -> UInt64? {
             guard request.count >= 16, request.native(0) == request.count else { return 22 }
             let type = request.native(4, 2)
             let flags = request.native(6, 2)
             let sequence = request.native(8)
             let dump = flags & 0x300 == 0x300
-            guard flags & 1 != 0, flags & ~0x305 == 0, type == 18 || type == 22 else { return 45 }
+            guard flags & 1 != 0 else { return 45 }
+            if type == 24 || type == 26 {
+                return route(request, port: port, adding: type == 24, dump: dump)
+            }
+            guard flags & ~0x305 == 0, type == 18 || type == 22 else { return 45 }
             let addresses = type == 22 // RTM_GETADDR, otherwise RTM_GETLINK
             var pos = addresses ? 24 : 32
             guard request.count >= pos else { return 22 }
@@ -167,12 +359,7 @@ enum Interfaces {
                 encode(link, addresses: addresses)
                 set(start, UInt64(count - start))
             }
-            if dump {
-                let start = count
-                header(3, sequence, port, multi: true) // NLMSG_DONE
-                append(0)
-                set(start, 20)
-            }
+            if dump { done(sequence, port) }
             return count == 0 ? 6 : nil
         }
     }

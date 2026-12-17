@@ -150,6 +150,7 @@ struct NetworkSocket {
         let seq = UInt32(packet.get(p + 4, 4))
         let ack = UInt32(packet.get(p + 8, 4))
         let flags = packet.bytes[p + 13]
+        guard flags & 3 != 3 else { return } // net.inet.tcp.drop_synfin
         let start = p + Int(packet.bytes[p + 12] >> 4) * 4
         let size = packet.count - start
         let advertised = Int(packet.get(p + 14))

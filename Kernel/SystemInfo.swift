@@ -161,12 +161,40 @@ struct SystemInfo {
         case devctlQueue = 0x0006_0401_0400
         #if NETWORK
         case inet = 0x0001_0405_0400
+        case fibs = 0x0004_0400
+        case currentFib = 0x0004_0401
+        case tcpLog = 0x0004_0002_0006_0400
+        case udpLog = 0x0004_0002_0011_0400
+        case tcpExtensions = 0x0004_0002_0006_0401
+        case tcpKeepalive = 0x0004_0002_0006_0402
+        case dropSynFin = 0x0004_0002_0006_0403
+        case broadcastEcho = 0x0004_0002_0001_0400
+        case dropRedirect = 0x0004_0002_0001_0401
+        case logRedirect = 0x0004_0002_0001_0402
+        case forward = 0x0004_0002_0000_0001
+        case sourceRoute = 0x0004_0002_0000_0008
+        case acceptSource = 0x0004_0002_0000_000d
+        case arpProxy = 0x0004_0012_0400_0400
         #endif
         case jailed = 0x0400_0400_0400, jailVnet = 0x0400_0400_0401
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
 
+        // Root may request the current behavior during rc. A different
+        // setting fails instead of reporting an unsupported live change.
+        var fixedSetting: UInt64? {
+            switch self {
+            case .devctlQueue: 0
+            #if NETWORK
+            case .dropSynFin, .dropRedirect: 1
+            case .tcpLog, .udpLog, .tcpExtensions, .tcpKeepalive, .broadcastEcho,
+                 .logRedirect, .forward, .sourceRoute, .acceptSource, .arpProxy: 0
+            #endif
+            default: nil
+            }
+        }
+
         static func indexed(_ mib: Span<UInt8>) -> Key? {
-            guard mib.count == 8 || mib.count == 12 else { return nil }
+            guard mib.count == 8 || mib.count == 12 || mib.count == 16 else { return nil }
             var id: UInt64 = 0
             for i in 0..<(mib.count / 4) {
                 let p = i * 4
@@ -198,6 +226,20 @@ struct SystemInfo {
             case .devctlQueue: body("hw.bus.devctl_queue")
             #if NETWORK
             case .inet: body("kern.features.inet")
+            case .fibs: body("net.fibs")
+            case .currentFib: body("net.my_fibnum")
+            case .tcpLog: body("net.inet.tcp.log_in_vain")
+            case .udpLog: body("net.inet.udp.log_in_vain")
+            case .tcpExtensions: body("net.inet.tcp.rfc1323")
+            case .tcpKeepalive: body("net.inet.tcp.always_keepalive")
+            case .dropSynFin: body("net.inet.tcp.drop_synfin")
+            case .broadcastEcho: body("net.inet.icmp.bmcastecho")
+            case .dropRedirect: body("net.inet.icmp.drop_redirect")
+            case .logRedirect: body("net.inet.icmp.log_redirect")
+            case .forward: body("net.inet.ip.forwarding")
+            case .sourceRoute: body("net.inet.ip.sourceroute")
+            case .acceptSource: body("net.inet.ip.accept_sourceroute")
+            case .arpProxy: body("net.link.ether.inet.proxyall")
             #endif
             case .jailed: body("security.jail.jailed")
             case .jailVnet: body("security.jail.vnet")
@@ -217,6 +259,20 @@ struct SystemInfo {
 
         static func named(_ name: Span<UInt8>) -> Key? {
             #if NETWORK
+            if Key.fibs.withName({ name.equals($0) }) { return .fibs }
+            if Key.currentFib.withName({ name.equals($0) }) { return .currentFib }
+            if Key.tcpLog.withName({ name.equals($0) }) { return .tcpLog }
+            if Key.udpLog.withName({ name.equals($0) }) { return .udpLog }
+            if Key.tcpExtensions.withName({ name.equals($0) }) { return .tcpExtensions }
+            if Key.tcpKeepalive.withName({ name.equals($0) }) { return .tcpKeepalive }
+            if Key.dropSynFin.withName({ name.equals($0) }) { return .dropSynFin }
+            if Key.broadcastEcho.withName({ name.equals($0) }) { return .broadcastEcho }
+            if Key.dropRedirect.withName({ name.equals($0) }) { return .dropRedirect }
+            if Key.logRedirect.withName({ name.equals($0) }) { return .logRedirect }
+            if Key.forward.withName({ name.equals($0) }) { return .forward }
+            if Key.sourceRoute.withName({ name.equals($0) }) { return .sourceRoute }
+            if Key.acceptSource.withName({ name.equals($0) }) { return .acceptSource }
+            if Key.arpProxy.withName({ name.equals($0) }) { return .arpProxy }
             if Key.inet.withName({ name.equals($0) }) { return .inet }
             #endif
             if Key.devctlQueue.withName({ name.equals($0) }) { return .devctlQueue }
@@ -258,7 +314,9 @@ struct SystemInfo {
             case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
             #if NETWORK
-            case .inet: body(2, "I")
+            case .inet, .fibs, .currentFib, .tcpLog, .udpLog, .tcpExtensions, .tcpKeepalive,
+                 .dropSynFin, .broadcastEcho, .dropRedirect, .logRedirect, .forward,
+                 .sourceRoute, .acceptSource, .arpProxy: body(2, "I")
             #endif
             case .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
                  .pidMax, .osreldate, .maxProc, .maxFiles,
@@ -269,6 +327,9 @@ struct SystemInfo {
     }
 
     private static func sysctl(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        #if NETWORK && INTERFACES
+        if let answer = Interfaces.sysctl(r) { return answer }
+        #endif
         var key: Key?
         var translate = false
         var query: UInt64 = 0
@@ -299,18 +360,13 @@ struct SystemInfo {
         guard let key else { return .error(2) }
         if !translate && r.x4 != 0 {
             guard query == 0 else { return .error(1) }
-            switch key {
-            case .devname: break // read with device number as input
-            case .devctlQueue:
-                // Built-in devices have no event queue. FreeBSD's live
-                // devctl handler likewise permits only disabling it.
-                guard uid == 0 else { return .error(1) }
+            if key != .devname { // devname takes a device number as input
+                guard uid == 0, let expected = key.fixedSetting else { return .error(1) }
                 guard r.x5 == 4 else { return .error(22) }
-                guard let zero = UserSpace.read(r.x4, 4, {
-                    $0[0] | $0[1] | $0[2] | $0[3] == 0
+                guard let matches = UserSpace.read(r.x4, 4, {
+                    $0[0] == UInt8(expected) && $0[1] == 0 && $0[2] == 0 && $0[3] == 0
                 }) else { return .error(14) }
-                guard zero else { return .error(22) }
-            default: return .error(1)
+                guard matches else { return .error(22) }
             }
         }
 
@@ -340,7 +396,7 @@ struct SystemInfo {
             }
         }
         if translate {
-            let depth = key.rawValue > UInt32.max ? 3 : 2
+            let depth = key.rawValue >> 48 != 0 ? 4 : key.rawValue > UInt32.max ? 3 : 2
             return reply(UInt64(depth * 4)) { bytes in
                 for i in 0..<bytes.count {
                     let component = (key.rawValue >> (16 * (depth - 1 - i / 4))) & 0xffff
@@ -355,7 +411,7 @@ struct SystemInfo {
                 return reply(UInt64(5 + name.count)) { bytes in
                     bytes.update(repeating: 0)
                     if !bytes.isEmpty { bytes[0] = kind }
-                    if bytes.count >= 4 { bytes[3] = key == .devctlQueue ? 0xc0 : 0x80 } // RW or RD
+                    if bytes.count >= 4 { bytes[3] = key.fixedSetting != nil ? 0xc0 : 0x80 } // RW or RD
                     for i in 0..<name.count where i + 4 < bytes.count { bytes[i + 4] = name[i] }
                 }
             }
@@ -368,7 +424,11 @@ struct SystemInfo {
         case .console: return string("ttyu0,/ttyu0,")
         case .devctlQueue, .jailed, .jailVnet: return number(0)
         #if NETWORK
-        case .inet: return number(1) // libc feature_present("inet")
+        case .inet, .fibs: return number(1)
+        case .currentFib: return number(0)
+        case .tcpLog, .udpLog, .tcpExtensions, .tcpKeepalive, .broadcastEcho, .dropSynFin,
+             .dropRedirect, .logRedirect, .forward, .sourceRoute, .acceptSource, .arpProxy:
+            return number(key.fixedSetting ?? 0)
         #endif
         case .rootMountHold: return string("")
         case .localBase: return string("/usr/local")

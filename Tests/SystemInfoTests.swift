@@ -93,6 +93,30 @@ struct SystemInfoTests {
             precondition(UserSpace.read(128, UserSpace.word(64)) { $0.equals(value) } == true)
         }
 
+        #if NETWORK
+        for (name, setting) in [
+            ("net.inet.tcp.log_in_vain", UInt64(0)), ("net.inet.udp.log_in_vain", 0),
+            ("net.inet.tcp.always_keepalive", 0), ("net.inet.tcp.rfc1323", 0),
+            ("net.inet.tcp.drop_synfin", 1), ("net.inet.icmp.drop_redirect", 1),
+            ("net.inet.icmp.log_redirect", 0), ("net.inet.icmp.bmcastecho", 0),
+            ("net.inet.ip.sourceroute", 0), ("net.inet.ip.accept_sourceroute", 0),
+            ("net.inet.ip.forwarding", 0), ("net.link.ether.inet.proxyall", 0)
+        ] {
+            let key = named(name)
+            UserSpace.put(8, 3 << 32)
+            let request = UserFrame(x0: 8, x1: 2, x2: 16, x3: 64, x4: key.x0, x5: key.x1, x8: 202)
+            precondition(SystemInfo.call(request) == .value(0) && UserSpace.word(64) == 16)
+            var write = UserFrame(x0: 16, x1: 4, x2: 128, x3: 64, x4: 80, x5: 4, x8: 202)
+            UserSpace.put(80, setting)
+            UserSpace.put(128, 0)
+            precondition(SystemInfo.call(write) == .value(0) && UserSpace.word(128) == setting)
+            precondition(SystemInfo.call(write, uid: 1000) == .error(1))
+            UserSpace.put(80, setting ^ 1)
+            precondition(SystemInfo.call(write) == .error(22))
+            write.x4 = 0
+            precondition(SystemInfo.call(write) == .value(0) && UserSpace.word(128) == setting)
+        }
+        #endif
         // sysctl(8) resolves a name to a numeric MIB and queries its
         // format and canonical name before attempting the live write.
         let key = named("hw.bus.devctl_queue")
