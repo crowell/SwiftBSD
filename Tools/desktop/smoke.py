@@ -454,6 +454,27 @@ def catalogue_check(console):
     console.run("pkg -o REPO_AUTOUPDATE=false search -q '^fd-find-'", b"\nfd-find-")
 
 
+def account_check(console, reopen):
+    # Disposable disks only. Use real FreeBSD tools twice, covering initial
+    # publication over the base and replacement of an existing disk inode.
+    if not reopen:
+        console.run("pw groupadd pkgsvc -g 64542")
+        console.run("pw useradd pkgsvc -g pkgsvc -u 64542 -d /nonexistent -s /usr/sbin/nologin")
+        console.run("pw usermod pkgsvc -c 'Package service'")
+        console.run("! touch /etc/unrelated && ! mkdir /etc/pw.123456 && ! ln -s /tmp /etc/pw.123456")
+        console.run("! chmod 644 /etc/master.passwd && ! chmod 644 /etc/spwd.db && ! rm -f /etc/group")
+        console.run("! ln /etc/passwd /data/alias && ! ln /etc/shells /data/alias")
+        console.run("mkdir -p /var/lib/pkgsvc /var/cache/pkgsvc /var/db/pkgsvc")
+        console.run("mkdir /var/spool/pkgsvc && ! touch /var/spool/disallowed")
+        console.run("echo state >/var/lib/pkgsvc/file && echo job >/var/spool/pkgsvc/job && sync")
+    console.run("id pkgsvc", b"uid=64542(pkgsvc) gid=64542(pkgsvc)")
+    console.run("getent passwd pkgsvc", b"Package service")
+    console.run("cat /var/spool/pkgsvc/job", b"\njob\n")
+    console.run('test "$(stat -f %u:%g:%p /etc/master.passwd)" = 0:0:100600')
+    console.run('test "$(stat -f %u:%g:%p /etc/spwd.db)" = 0:0:100600')
+    console.run("test -d /var/cache/pkgsvc && test -d /var/db/pkgsvc && cat /var/lib/pkgsvc/file", b"\nstate\n")
+
+
 def smoke(args, directory, work):
     with ExitStack() as stack:
         def fifo(suffix):
@@ -508,6 +529,8 @@ def smoke(args, directory, work):
                     raise RuntimeError("QEMU exited with an error")
                 print("PASS Firefox package integrity and cold boot")
                 return
+            if args.packages and not args.hold and not args.online:
+                account_check(console, args.reopen)
             if args.packages and args.reopen:
                 console.run("cksum </data/large", b"3645778696 33554434")
                 console.run("rm /data/large")

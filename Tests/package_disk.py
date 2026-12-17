@@ -249,18 +249,19 @@ def test_pool(path, magic, limit):
         assert "usable generation 1" in tool(path, "--desktop", "--check")
 
 
-def test_shell_list(path, desktop):
-    # A single writable regular file must not authorize other /etc paths,
-    # even with valid directory and header checksums.
+def test_overlays(path, desktop):
+    # A valid CRC does not confer permission to replace arbitrary release
+    # files. The console profile still accepts only the login shell list.
     flag, version, count = ("--desktop", b"3", 320) if desktop else ("--packages", b"2", 128)
     tool(path, flag)
     with path.open("r+b") as disk:
-        for name, kind, valid in ((b"shells", 0, True), (b"shells", 1, False),
-                                  (b"passwd", 0, False), (b"shells.new", 0, False)):
+        def check(name, valid, *, kind=0, mode=0o644, uid=0, gid=0, parent=b"/etc", alias=False):
             records = bytearray(count * 512)
-            struct.pack_into("<BBBB4xQ", records, 0, len(name), 0, kind, 4, 0o644)
+            struct.pack_into("<BBBB4xQQQ", records, 0, len(name), 0, kind, len(parent), mode, uid, gid)
             records[64:64 + len(name)] = name
-            records[384:388] = b"/etc"
+            records[384:384 + len(parent)] = parent
+            if alias:
+                struct.pack_into("<BBB53xQ4s", records, 512, 4, 0, 3, 32, b"link")
             header = struct.pack("<8sQQ", b"SBSDBNK" + version, 1, zlib.crc32(records))
             disk.seek(512)
             disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
@@ -268,12 +269,37 @@ def test_shell_list(path, desktop):
             disk.flush()
             tool(path, flag, "--check", ok=valid)
 
+        check(b"shells", True)
+        check(b"shells", False, kind=1)
+        check(b"shells.new", False)
+        check(b"rc.conf", False)
+        for name in (b"passwd", b"pwd.db", b"pwd.db.tmp", b"group", b"group.12Axyz", b"pw.12Axyz.orig"):
+            check(name, desktop)
+        for name in (b"master.passwd", b"spwd.db", b"spwd.db.tmp", b"pw.12Axyz"):
+            check(name, desktop, mode=0o600)
+            check(name, False)
+        check(b"group", False, uid=1000)
+        check(b"pwd.db", False, gid=1)
+        check(b"passwd", False, mode=0o666)
+        check(b"passwd", False, kind=1)
+        check(b"passwd", False, alias=True)
+        check(b"pw.abc_ef", False, mode=0o600)
+        check(b"pw.abcdef.extra", False)
+        check(b"lib", desktop, kind=1, parent=b"/var")
+        check(b"lib", False, parent=b"/var")
+        check(b"shadow", False, kind=1, parent=b"/var")
+        check(b"fontconfig", desktop, kind=1, parent=b"/var/cache")
+        check(b"dbus", desktop, kind=1, parent=b"/var/db")
+        check(b"cups", desktop, kind=1, parent=b"/var/spool")
+        check(b"cups", False, parent=b"/var/spool")
+        check(b"dbus", False, kind=1, parent=b"/var/../etc")
+
 
 def test(driver, pool=None):
     with tempfile.TemporaryDirectory(dir=".build") as root:
         test_large(root, pool)
-        test_shell_list(Path(root, "shells-v2.raw"), False)
-        test_shell_list(Path(root, "shells-v3.raw"), True)
+        test_overlays(Path(root, "shells-v2.raw"), False)
+        test_overlays(Path(root, "shells-v3.raw"), True)
         v1, v2 = (Path(root, f"v{n}.raw") for n in (1, 2))
         v3 = Path(root, "xfce.raw")
         tool(v3, "--desktop")

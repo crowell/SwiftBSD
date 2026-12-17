@@ -45,6 +45,14 @@ quarterly, selects its own mirrors and checks repository signatures.
 Select `--local` for the small offline repository. Headless tests use
 that repository unless explicitly started with `--online`.
 
+In the Xfce package profile, FreeBSD's `pw` and `pwd_mkdb` can create and
+update service accounts. Their database files, `/var/lib`, and new service
+directories under `/var/db`, `/var/cache` and `/var/spool` live on the
+package disk. The guest accepts only root-owned regular files for account
+updates. The private password databases stay restricted to root. Keep the
+disk private and use only trusted disk images, since the guest reads this
+account information on subsequent boots.
+
 The single-user profile starts a shell directly from init. Both profiles
 use the guest shell to start the packaged Xorg server and execute
 [the session commands](session.py). The launcher prepares a
