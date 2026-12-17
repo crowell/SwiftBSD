@@ -1,0 +1,114 @@
+"""Start the stock FreeBSD Xfce session from the QEMU serial console."""
+import re
+import time
+
+
+def prepare(c):
+    # Writable per-boot directories only. Run both cache generators with
+    # the staged FreeBSD userspace in QEMU. No package script is executed.
+    c.run("mkdir -p /tmp/home/.config /tmp/home/.cache /tmp/run && chmod 700 /tmp/run")
+    c.send("export HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run XDG_CONFIG_HOME=/tmp/home/.config")
+    c.send("export XDG_CACHE_HOME=/tmp/home/.cache XDG_DATA_HOME=/tmp/home/.local/share")
+    c.send("export XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_DIRS=/usr/local/etc/xdg")
+    c.send("export DISPLAY=:1 GDK_BACKEND=x11 GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 GTK_USE_PORTAL=0")
+    c.send("export XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce-")
+    c.run(". /usr/local/etc/swiftbsd-panel.sh")
+    c.run("dbus-uuidgen --get")
+    c.run("glib-compile-schemas --targetdir=/tmp /usr/local/share/glib-2.0/schemas")
+    c.send("export GSETTINGS_SCHEMA_DIR=/tmp")
+    c.run("gdk-pixbuf-query-loaders >/tmp/loaders")
+    c.send("export GDK_PIXBUF_MODULE_FILE=/tmp/loaders")
+    c.run("fc-match Sans", b"DejaVu")
+    c.run("gsettings get org.gnome.desktop.interface font-name")
+    c.send("export DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/run/bus")
+    c.send("dbus-daemon --session --address=$DBUS_SESSION_BUS_ADDRESS --nofork --print-address &")
+    c.until(b"unix:path=/tmp/run/bus,guid=")
+    c.run("dbus-send --session --dest=org.freedesktop.DBus --print-reply / org.freedesktop.DBus.ListNames",
+          b'string "org.freedesktop.DBus"')
+
+
+def visible(tree):
+    return (re.search(rb'"Xfce4-panel"\)\s+1024x[1-9][0-9]+\+', tree) and
+            re.search(rb'"Xfdesktop"\)\s+1024x768\+', tree) and
+            all(name in tree for name in (b'"Xfwm4"', b'"Xfce4-session"', b'"Xfsettingsd"', b'"Thunar"')))
+
+
+def windows(c, directory, check, label):
+    end = min(c.session.deadline, time.monotonic() + 85)
+    while time.monotonic() < end:
+        time.sleep(0.7)
+        if check(c.run("xwininfo -root -tree", quiet=True)):
+            return
+    c.session.capture()
+    c.session.shot.replace(directory / "xfce-failed.ppm")
+    c.run("ps -axo pid,ppid,comm", diagnostic=True)
+    raise RuntimeError(f"missing Xfce windows for {label}")
+
+
+def launch(c, directory):
+    # Let D-Bus activate Xfconf via its packaged service descriptor.
+    c.run("xfconf-query -l", b"xfce4-session")
+    for setting in (
+        "xfwm4 -p /general/use_compositing -n -t bool -s false",
+        "xfce4-desktop -p /desktop-icons/style -n -t int -s 0",
+        "xfce4-desktop -p /backdrop/screen0/monitordefault/workspace0/last-image "
+        "-n -t string -s /usr/local/share/backgrounds/xfce/xfce-blue.jpg",
+        "xfce4-session -p /startup/ssh-agent/enabled -n -t bool -s false",
+        "xsettings -p /Net/IconThemeName -t string -s Adwaita",
+    ):
+        c.run("xfconf-query -c " + setting)
+    # Only start the session manager. Its packaged X11 failsafe profile
+    # must start the window manager, panel, settings, desktop and Thunar.
+    started = time.monotonic()
+    c.send("xfce4-session &")
+    windows(c, directory, visible, "session")
+    c.run("xprop -root _NET_SUPPORTING_WM_CHECK", b"_NET_SUPPORTING_WM_CHECK(WINDOW): window id")
+    time.sleep(1)
+    if not visible(c.run("xwininfo -root -tree")):
+        raise RuntimeError("session lost a window after startup")
+    # Window creation precedes painting, especially under software emulation.
+    # Check both the panel and desktop to rule out a black scan-out with a cursor.
+    for _ in range(75):
+        frame = c.session.capture()
+        def pixel(x, y):
+            start = (1024 * y + x) * 3
+            return frame[start:start + 3]
+        if (len(set(frame[:24 * 3072])) > 24 and max(pixel(700, 12)) < 120 and
+                all(pixel(x, y)[2] > pixel(x, y)[0] + 35
+                    for x in (150, 850) for y in (200, 600))):
+            break
+        time.sleep(0.4)
+    else:
+        c.session.shot.replace(directory / "unpainted.ppm")
+        raise RuntimeError("the mapped Xfce windows did not paint the framebuffer")
+    now = time.monotonic()
+    print(f"Xfce visible after {now - c.started:.2f} s from QEMU launch, "
+          f"{now - started:.2f} s from xfce4-session", flush=True)
+    shot = directory / "xfce.ppm"
+    c.session.shot.replace(shot)
+    print("PASS Xfce session, window manager, settings, panel, Thunar and desktop", shot, flush=True)
+
+
+def exercise(c, directory):
+    # Only the virtual keyboard and pointing device can activate these
+    # launchers. Check the window manager's titles for the resulting changes.
+    session = c.session
+    def open_app(x, title):
+        session.pointer(x, 16, False)
+        time.sleep(0.35)
+        session.click(x, 16)
+        windows(c, directory, lambda tree: title in tree, title)
+
+    open_app(114, b'"Untitled 1 - Mousepad"')
+    session.pointer(600, 450, False)
+    time.sleep(0.3)
+    session.type("swiftbsd")
+    windows(c, directory, lambda tree: b'"*Untitled 1 - Mousepad"' in tree, "modified document")
+    session.capture()
+    session.shot.replace(directory / "xfce-input.ppm")
+    print("PASS Xfce panel click and keyboard input in Mousepad", flush=True)
+    open_app(148, b'"tmp - Thunar"')
+    open_app(185, b'"Settings": ("xfce4-settings-manager"')
+    session.capture()
+    session.shot.replace(directory / "xfce-apps.ppm")
+    print("PASS Thunar and Settings launched from the Xfce panel", flush=True)

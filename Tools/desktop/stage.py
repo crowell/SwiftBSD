@@ -117,20 +117,25 @@ def desktop_config(nodes, output):
     # trigger. Keep only the essential image formats used by GTK here.
     files = {
         "/etc/machine-id": (secrets.token_hex(16) + "\n").encode("ascii"),
+        "/usr/local/etc/swiftbsd-panel.sh": Path(__file__).with_name("panel.sh").read_bytes(),
         "/usr/local/etc/fonts/fonts.conf": (
             b'<fontconfig><dir>/usr/local/share/fonts/dejavu</dir>'
+            b'<alias><family>Sans</family><prefer><family>DejaVu Sans</family></prefer></alias>'
+            b'<alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>'
+            b'<alias><family>serif</family><prefer><family>DejaVu Serif</family></prefer></alias>'
+            b'<alias><family>Monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias>'
             b'<cachedir prefix="xdg">fontconfig</cachedir></fontconfig>\n'),
         "/usr/local/share/mime/globs2": (
             b"50:image/png:*.png\n50:image/jpeg:*.jpg\n50:image/jpeg:*.jpeg\n"
-            b"50:image/svg+xml:*.svg\n50:image/gif:*.gif\n50:application/x-desktop:*.desktop\n"),
+            b"50:image/svg+xml:*.svg\n50:image/gif:*.gif\n50:text/plain:*.txt\n50:application/x-desktop:*.desktop\n"),
         "/usr/local/share/mime/magic": (
             b"MIME-Magic\0\n[80:image/png]\n>0=\0\4\x89PNG\n[80:image/jpeg]\n>0=\0\3\xff\xd8\xff\n"
             b"[80:image/gif]\n>0=\0\4GIF8\n[80:image/svg+xml]\n>0=\0\4<svg+200\n"),
     }
     for filename, data in files.items():
         path = filename.encode("ascii")
-        if path in nodes:
-            raise ValueError(f"guest configuration would replace {filename}")
+        if path in nodes or len(data) > 65536:
+            raise ValueError(f"conflicting or excessive guest configuration: {filename}")
         parent_dirs(nodes, path)
         entry = tarfile.TarInfo("." + filename)
         entry.mode = 0o444
@@ -162,7 +167,8 @@ def image(abi, directory, rows, output, desktop=False):
     if desktop:
         desktop_config(nodes, output)
         for name in ("xfdesktop", "xfsettingsd", "xfce4-appfinder", "Thunar", "thunar",
-                     "iceauth", "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send"):
+                     "iceauth", "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "gdbus",
+                     "xwininfo", "xprop", "mousepad", "xfce4-settings-manager", "fc-match", "gsettings"):
             if ("/usr/local/bin/" + name).encode() not in nodes:
                 raise ValueError(f"missing Xfce component: {name}")
     for path in REQUIRED:

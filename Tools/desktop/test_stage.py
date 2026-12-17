@@ -1,6 +1,7 @@
 """Offline tests for the signed FreeBSD package probe."""
 import io
 import json
+import stat
 import subprocess
 import sys
 import tarfile
@@ -29,6 +30,67 @@ class Probe(unittest.TestCase):
         self.assertEqual(list(repository.closure(rows, ["a"], False)), ["a", "b", "c"])
         with self.assertRaises(ValueError):
             repository.closure(rows, ["missing"], False)
+
+    def test_desktop_selection_is_separate(self):
+        for path in ("bin/xfdesktop", "bin/Thunar", "bin/mousepad", "bin/iceauth",
+                     "share/themes/Default/xfwm4/themerc", "share/fonts/dejavu/DejaVuSans.ttf",
+                     "lib/xfce4/panel/plugins/liblauncher.so"):
+            self.assertFalse(stage.selected("/usr/local/" + path))
+            self.assertTrue(stage.selected("/usr/local/" + path, desktop=True))
+        for path in ("/etc/machine-id", "/usr/local/etc/swiftbsd-panel.sh", "/usr/local/sbin/pkg"):
+            self.assertFalse(stage.selected(path, desktop=True))
+        self.assertTrue(set(repository.ROOTS) < set(repository.DESKTOP))
+        self.assertEqual(len(repository.DESKTOP), len(set(repository.DESKTOP)))
+
+    def test_desktop_config(self):
+        # Start deliberately unaligned, like a package ending with a symlink.
+        output = io.BytesIO()
+        output.write(b"symlink")
+        nodes = {}
+        for path in (b"/usr", b"/etc"):
+            item = tarfile.TarInfo("." + path.decode())
+            item.type = tarfile.DIRTYPE
+            nodes[path] = stage.BASE["Node"](item)
+        stage.desktop_config(nodes, output)
+        data = output.getvalue()
+        for path, node in nodes.items():
+            if node.member.isfile():
+                self.assertEqual(node.start % 4096, 0, path)
+                self.assertEqual(node.member.mode, 0o444)
+                self.assertLessEqual(node.start + node.size, len(data))
+        identifier = nodes[b"/etc/machine-id"]
+        self.assertRegex(data[identifier.start:identifier.start + identifier.size], rb"^[0-9a-f]{32}\n$")
+        self.assertIn(b"/usr/local/etc/swiftbsd-panel.sh", nodes)
+        with self.assertRaises(ValueError):
+            stage.desktop_config(nodes, output)
+
+    def test_cached_images(self):
+        tested = 0
+        header, entry = stage.BASE["HEADER"], stage.BASE["ENTRY"]
+        for abi, (expected, _) in stage.MACHINES.items():
+            image = stage.BUILD / "xfce" / abi / "xfce.img"
+            if not image.is_file():
+                continue
+            tested += 1
+            with image.open("rb") as source:
+                magic, machine, size, count, table, strings = header.unpack(source.read(header.size))
+                self.assertEqual((magic, machine, size), (b"SBF1", expected, image.stat().st_size))
+                self.assertLess(size, stage.BASE["LIMIT"])
+                self.assertEqual(strings, table + entry.size * count)
+                source.seek(table)
+                index = source.read()
+            required = {b"/etc/machine-id", b"/usr/local/etc/swiftbsd-panel.sh",
+                        b"/usr/local/bin/xfce4-session", b"/usr/local/bin/mousepad", b"/bin/sh"}
+            for record in entry.iter_unpack(index[:strings - table]):
+                _, _, mode, _, _, _, _, address, length, _, start, _, amount = record
+                if stat.S_ISREG(mode):
+                    path = index[address - table:address - table + length]
+                    self.assertEqual(start % 4096, 0, path)
+                    self.assertLessEqual(start + amount, table, path)
+                    required.discard(path)
+            self.assertFalse(required)
+        if not tested:
+            self.skipTest("no staged Xfce images")
 
     def test_member_filter(self):
         item = tarfile.TarInfo("./usr")
@@ -59,13 +121,18 @@ class Probe(unittest.TestCase):
                 with repository.decompress(source, 129 * repository.MIB) as tar:
                     key = tar.extractfile("packagesite.yaml.pub").read()
                     signature = tar.extractfile("packagesite.yaml.sig").read()
-            selection = json.loads((cache / "selection.json").read_text())
-            self.assertEqual(digest, selection["packagesite_sha256"])
+            packages = {}
+            for lock in ("selection.json", "desktop-selection.json"):
+                if (cache / lock).is_file():
+                    selection = json.loads((cache / lock).read_text())
+                    self.assertEqual(digest, selection["packagesite_sha256"])
+                    for package in selection["packages"]:
+                        self.assertEqual(package, packages.setdefault(package["name"], package))
             with self.assertRaisesRegex(ValueError, "unknown key"):
                 repository.authenticate(b"altered", key + b" ", signature, cache)
             with self.assertRaises(subprocess.CalledProcessError):
                 repository.authenticate(b"altered", key, signature, cache)
-            for package in selection["packages"]:
+            for package in packages.values():
                 path = cache / (package["name"] + ".pkg")
                 if path.is_file():
                     with path.open("rb") as data:

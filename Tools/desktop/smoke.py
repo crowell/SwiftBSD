@@ -32,11 +32,15 @@ def command(args, directory, serial):
     out = BUILD if arm else BUILD / "x86_64"
     executable = "qemu-system-aarch64" if arm else "qemu-system-x86_64"
     qemu = args.qemu or shutil.which(executable) or out / "utm-qemu"
-    kernel = args.kernel or out / (("x11.elf" if arm else "X11.img") if args.x11
-                                   else ("base.elf" if arm else "Full.img"))
-    if args.accel == "hvf" and not args.kernel:
-        kernel = out / "x11-hvf.elf"
-    volume = directory / "probe.img"
+    default = "base.elf" if arm else "Full.img"
+    if args.x11:
+        default = "x11.elf" if arm else "X11.img"
+    if args.xfce:
+        default = "xfce.elf" if arm else "Xfce.img"
+    if args.accel == "hvf":
+        default = "xfce-hvf.elf" if args.xfce else "x11-hvf.elf"
+    kernel = args.kernel or out / default
+    volume = directory / ("xfce.img" if args.xfce else "probe.img")
     for path in (kernel, volume):
         if not path.is_file() or "," in str(path):
             raise ValueError(f"missing or unsupported path: {path}")
@@ -49,11 +53,11 @@ def command(args, directory, serial):
     address = "0x80000000" if arm else "0x40000000"
     flags += ["-device", f"loader,file={volume},addr={address},force-raw=on"]
     if arm:
-        if args.accel == "hvf":
-            flags += ["-machine", "virt,gic-version=3", "-cpu", "host", "-kernel", kernel,
-                      "-device", "virtio-rng-device"]
-        else:
-            flags += ["-machine", "virt,gic-version=2", "-cpu", "max", "-kernel", kernel]
+        hvf = args.accel == "hvf"
+        flags += ["-machine", "virt,gic-version=3" if hvf else "virt,gic-version=2",
+                  "-cpu", "host" if hvf else "max", "-kernel", kernel]
+        if hvf or args.xfce:
+            flags += ["-device", "virtio-rng-device"]
     else:
         flags += ["-machine", "pc", "-cpu", "max,-avx,-fsgsbase",
                   "-drive", f"file={kernel},format=raw,if=ide,snapshot=on"]
@@ -67,7 +71,8 @@ def command(args, directory, serial):
 
 
 class Console:
-    def __init__(self, session, reader, sender):
+    def __init__(self, session, reader, sender, started):
+        self.started = started
         self.session = session
         self.reader = reader
         self.sender = sender
@@ -95,7 +100,7 @@ class Console:
 
         return True
 
-    def run(self, line, expected=b"", diagnostic=False):
+    def run(self, line, expected=b"", diagnostic=False, quiet=False):
         start = len(self.log)
         self.send(line)
         self.send("echo result=$?")
@@ -106,8 +111,9 @@ class Console:
             print(result.decode("utf-8", "replace"))
         elif b"\nresult=0\n" not in result or expected not in result:
             raise RuntimeError(f"guest command failed: {line}")
-        else:
+        elif not quiet:
             print("PASS", line)
+        return result
 
 
 def input_events(console, directory, before):
@@ -144,7 +150,7 @@ def input_events(console, directory, before):
     print("PASS X pointer tracking, button and keyboard events")
 
 
-def graphics(console, directory, args):
+def start_xorg(console):
     console.send("""cat >/tmp/xorg.conf <<EOF
 Section "ServerFlags"
 Option "AutoAddDevices" "false"
@@ -171,6 +177,9 @@ EOF""")
     console.send("server=$!")
     console.until(b"scfb: SaveScreen done\n")
     console.run("xdpyinfo", b"1024x768 pixels")
+
+
+def xeyes(console, directory):
     console.run("xsetroot -solid '#237b96'")
     console.send("xeyes -geometry 420x220+300+240 &")
     console.send("eyes=$!")
@@ -191,19 +200,45 @@ EOF""")
     console.session.shot.replace(screenshot)
     print("PASS Xorg framebuffer", screenshot)
     input_events(console, directory, frame)
-    if args.diagnose:
-        diagnose(console)
+
+
+def graphics(console, directory, args):
+    if args.xfce:
+        from session import prepare, launch, exercise
+        prepare(console)
+    start_xorg(console)
+    if args.xfce:
+        launch(console, directory)
+        if not args.hold:
+            exercise(console, directory)
+    else:
+        xeyes(console, directory)
+        if args.diagnose:
+            diagnose(console)
     if args.hold:
         if args.vnc is not None:
             print(f"VNC listening on 127.0.0.1 port {5900 + args.vnc}")
-        print("Press Enter in this terminal to stop Xorg and shut down.", flush=True)
-        while not select.select([sys.stdin], [], [], 0.5)[0]:
-            if console.session.guest.poll() is not None:
-                raise RuntimeError("guest closed while showing Xorg")
-        sys.stdin.readline()
-        console.session.deadline = time.monotonic() + 120
-    console.run("kill $eyes")
-    console.run("kill $server && wait $server", b"Server terminated successfully")
+        print("Close QEMU or press Enter in this terminal to shut down.", flush=True)
+        # An unattended serial FIFO can fill up during interactive use and
+        # stall the guest. Drain it even without a controlling terminal.
+        watch = [console.reader]
+        if sys.stdin.isatty():
+            watch.append(sys.stdin)
+        while console.session.guest.poll() is None:
+            ready = select.select(watch, [], [], 0.25)[0]
+            if console.reader in ready:
+                data = os.read(console.reader, 65536)
+                if b"FAIL " in data or b"Fatal server error:" in data:
+                    raise RuntimeError(data[-500:].decode("utf-8", "replace"))
+            if sys.stdin in ready:
+                sys.stdin.readline()
+                console.session.deadline = time.monotonic() + 120
+                break
+        else:
+            return
+    if not args.xfce:
+        console.run("kill $eyes")
+        console.run("kill $server && wait $server", b"Server terminated successfully")
 
 
 def diagnose(console):
@@ -223,15 +258,19 @@ def smoke(args, directory, work):
 
         reader, sender = fifo("uart.out"), fifo("uart.in")
         argv = command(args, directory, work / "uart")
+        started = time.monotonic()
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
-        session.deadline = time.monotonic() + 120
-        console = Console(session, reader, sender)
+        session.deadline = time.monotonic() + (240 if args.xfce else 120)
+        console = Console(session, reader, sender, started)
         try:
             console.until(b"RETURN for /bin/sh")
+            if args.accel == "hvf" and b"Timer preemption online" not in console.log:
+                raise RuntimeError("GICv3 virtual timer did not initialize")
             console.send("")
             console.until(b" # ")
+            print(f"Single-user shell ready after {time.monotonic() - started:.2f} s", flush=True)
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
             console.send("export PATH=/usr/local/bin:/usr/local/libexec:/bin:/usr/bin:/sbin:/usr/sbin")
             for line, prefix in CHECKS:
@@ -240,6 +279,10 @@ def smoke(args, directory, work):
                 graphics(console, directory, args)
             elif args.diagnose:
                 diagnose(console)
+            if args.hold and guest.poll() is not None:
+                if guest.returncode:
+                    raise RuntimeError("QEMU stopped with an error")
+                return
             console.send("/sbin/reboot -pq")
             console.until(b"System halted")
             if guest.wait(timeout=10):
@@ -247,12 +290,18 @@ def smoke(args, directory, work):
         except Exception:
             print(console.log[-3000:].decode("utf-8", "replace"), file=sys.stderr)
             raise
+        finally:
+            if args.xfce:
+                log = work / "session.log"
+                log.write_bytes(bytes(console.log))
+                log.replace(directory / "session.log")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=repository.ABI)
     parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
+    parser.add_argument("--xfce", action="store_true", help="boot the staged Xfce session and verify its windows")
     parser.add_argument("--x11", action="store_true", help="start Xorg and verify real client pixels")
     parser.add_argument("--diagnose", action="store_true", help="also print unscored Xfce session failures")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
@@ -262,7 +311,7 @@ def main():
     args = parser.parse_args()
     if args.vnc is not None and (not args.hold or not 0 <= args.vnc <= 99):
         parser.error("--vnc requires --hold and a display number between 0 and 99")
-    if args.hold:
+    if args.hold or args.xfce:
         args.x11 = True
     if args.accel == "hvf" and (args.arch != "arm64" or not args.x11):
         parser.error("HVF needs --x11 on arm64")
