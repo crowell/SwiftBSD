@@ -50,6 +50,7 @@ enum UserSpace {
 struct Filesystem {
     var ready = [UInt16](repeating: 0, count: 19)
     var interrupted: Int?
+    func eventDenied(_ fd: Int) -> Bool { false }
     var pollResult = ResultCode.value(0)
 
     mutating func readiness(_ fd: Int, _ events: UInt16) -> UInt16? {

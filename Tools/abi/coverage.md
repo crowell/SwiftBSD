@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 362 | 9 | 43 |
-| native | arm64 | 414 | 359 | 9 | 46 |
+| native | amd64 | 414 | 370 | 9 | 35 |
+| native | arm64 | 414 | 367 | 9 | 38 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -347,9 +347,9 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 511 | `msgctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 512 | `shmctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 513 | `lpathconf` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 515 | `__cap_rights_get` | absent | absent | — |
-| 516 | `cap_enter` | absent | absent | — |
-| 517 | `cap_getmode` | absent | absent | — |
+| 515 | `__cap_rights_get` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 516 | `cap_enter` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 517 | `cap_getmode` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 518 | `pdfork` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 519 | `pdkill` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 520 | `pdgetpid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -364,11 +364,11 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 530 | `posix_fallocate` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 531 | `posix_fadvise` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 532 | `wait6` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 533 | `cap_rights_limit` | absent | absent | — |
-| 534 | `cap_ioctls_limit` | absent | absent | — |
-| 535 | `cap_ioctls_get` | absent | absent | — |
-| 536 | `cap_fcntls_limit` | absent | absent | — |
-| 537 | `cap_fcntls_get` | absent | absent | — |
+| 533 | `cap_rights_limit` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 534 | `cap_ioctls_limit` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 535 | `cap_ioctls_get` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 536 | `cap_fcntls_limit` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 537 | `cap_fcntls_get` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 538 | `bindat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 539 | `connectat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 540 | `chflagsat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |

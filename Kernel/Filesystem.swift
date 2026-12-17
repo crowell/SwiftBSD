@@ -1146,6 +1146,7 @@ struct Filesystem {
     }
 
     private struct Descriptor {
+        var capability = Capability()
         let slot: Int
         var closeOnExec: Bool
         var closeOnFork = false
@@ -1357,6 +1358,7 @@ struct Filesystem {
         #endif
         var files = Slots<File?>(repeating: nil)
         var records = Records()
+        var commandLists = Capability.Lists()
         // A process can have independent opened descriptions, each with
         // multiple aliases. Defer close events until the task table is intact.
         var closedJails: UInt64 = 0
@@ -1576,6 +1578,45 @@ struct Filesystem {
         }
     }
 
+    // Bound to the open descriptor, never to the inode or open description.
+    private(set) var capabilityMode = false
+    private(set) var hasLimits = false
+
+    func capability(_ raw: UInt64) -> Capability? {
+        let i = Int(UInt32(truncatingIfNeeded: raw))
+        guard i < descriptors.count else { return nil }
+        return descriptors[i]?.capability
+    }
+
+    private mutating func inheritCapability(_ parent: Capability, at fd: Int) {
+        guard parent.restricted else { return }
+        Table.access { $0.commandLists.retain(parent) }
+        descriptors[fd]?.capability = parent
+    }
+
+    func permittedIoctl(_ rights: Capability, _ command: UInt64) -> Bool {
+        Table.access { $0.commandLists.permits(rights, command: command) }
+    }
+
+    mutating func capabilityCall(_ r: UserFrame) -> ResultCode {
+        if r.x8 == 516 {
+            capabilityMode = true
+            return .value(0)
+        }
+        if r.x8 == 517 {
+            return UserSpace.write(r.x0, 4) { $0.put(0, capabilityMode ? 1 : 0, width: 4) } ? .value(0) : .error(14)
+        }
+        let raw = r.x8 == 515 ? r.x1 : r.x0
+        let original = capability(raw)
+        var rights = original ?? Capability()
+        let result = Table.access { $0.commandLists.call(r, valid: original != nil, rights: &rights) }
+        if case .value = result, r.x8 == 533 || r.x8 == 534 || r.x8 == 536 {
+            descriptors[Int(UInt32(truncatingIfNeeded: raw))]?.capability = rights
+            if rights.restricted { hasLimits = true }
+        }
+        return result
+    }
+
     var groups = GroupSet(0)
     #if XFCE
     var descriptorLimit = 64
@@ -1732,6 +1773,7 @@ struct Filesystem {
             }
         }
         descriptors[fd] = nil
+        if hasLimits { Table.access { $0.commandLists.release(handle.capability) } }
         Table.release(handle.slot)
     }
 
@@ -1758,7 +1800,10 @@ struct Filesystem {
                 descriptors[fd] = nil
                 queueFDs -= 1
             } else if handle.closeOnFork { descriptors[fd] = nil }
-            else { Table.retain(handle.slot) }
+            else {
+                Table.retain(handle.slot)
+                if hasLimits { Table.access { $0.commandLists.retain(handle.capability) } }
+            }
         }
     }
 
@@ -1854,7 +1899,9 @@ struct Filesystem {
             if fixed { close(i) }
             Table.retain(handle.slot)
             if case .kqueue = node(source) { queueFDs += 1 }
-            descriptors[i] = Descriptor(slot: handle.slot, closeOnExec: cloexec, closeOnFork: clofork)
+            if hasLimits { Table.access { $0.commandLists.retain(handle.capability) } }
+            descriptors[i] = Descriptor(capability: handle.capability, slot: handle.slot,
+                                        closeOnExec: cloexec, closeOnFork: clofork)
             return .value(UInt64(i))
         }
         return .error(24)
@@ -1912,6 +1959,13 @@ struct Filesystem {
                          leaf: (Directory, Span<UInt8>) -> Void = { _, _ in }) -> Lookup {
         guard source.count < 1024 else { return .error(63) }
         if source.isEmpty && !allowEmpty { return .error(2) }
+        // Restrict traversal through any limited dirfd even before
+        // cap_enter. Absolute paths outside capability mode ignore dirfd.
+        let relative = source.isEmpty || source[0] != 47
+        let restricted = relative && fd >= 0 && fd < descriptors.count &&
+            descriptors[fd]?.capability.restricted == true
+        let beneath = beneath || capabilityMode || restricted
+        if capabilityMode && fd == -100 { return .error(94) }
         var current = Node.dir(cwd)
         var searched = false
         if !source.isEmpty && source[0] == 47 {
@@ -1920,6 +1974,7 @@ struct Filesystem {
         } else if fd != -100 { // AT_FDCWD
             guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                   let file = Table.file(handle.slot) else { return .error(9) }
+            if !source.isEmpty && !handle.capability.allows(0x400) { return .error(93) }
             current = file.node
             searched = file.flags & 0x40000 != 0
         }
@@ -3052,6 +3107,8 @@ struct Filesystem {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot) else { return .error(9) }
         if operation == 0 { return .value(0) }
+        let required: UInt64 = operation & 8 != 0 ? 0x100 : (operation & 1 != 0 ? 14 : 13)
+        guard handle.capability.allows(required) else { return .error(93) }
         if operation & 1 != 0 && file.flags & 3 == 0 { return .error(9) }
         if operation & 2 != 0 && file.flags & 3 == 1 { return .error(9) }
         guard !file.stream, file.node.mode & 0o170000 == 0o100000 else { return .error(45) }
@@ -3773,6 +3830,9 @@ struct Filesystem {
     func transferable(_ fd: Int) -> ResultCode {
         guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
               let file = Table.file(descriptor.slot) else { return .error(9) }
+        // The local transport stores only a file slot. Until it carries
+        // the masks too, never turn a limited descriptor into a full one.
+        guard !descriptor.capability.restricted else { return .error(93) }
         switch file.node {
         case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process, .mq, .shm: break
         case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
@@ -3806,6 +3866,7 @@ struct Filesystem {
 
     private mutating func eventStatus(_ fd: Int, writing: Bool) -> Kqueue.Status? {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+              handle.capability.allows(0, 32),
               let file = Table.file(handle.slot) else { return nil }
         if case .pty(let i, let master) = file.node {
             return Pseudoterminal.withPair(i) { $0.status(master: master, writing: writing) }
@@ -3869,11 +3930,17 @@ struct Filesystem {
         return result
     }
 
+    func eventDenied(_ fd: Int) -> Bool {
+        guard fd >= 0, fd < descriptors.count, let d = descriptors[fd] else { return false }
+        return !d.capability.allows(0, 32)
+    }
+
     // Shared, non-blocking readiness query for select and poll. A nil
     // result reports an interrupted terminal read to the syscall boundary.
     mutating func readiness(_ fd: Int, _ events: UInt16) -> UInt16? {
         if fd < 0 { return 0 }
         guard fd < descriptors.count, let handle = descriptors[fd],
+              handle.capability.allows(0, 32),
               let file = Table.file(handle.slot) else { return 0x20 } // POLLNVAL
         if let fifo = file.fifo { return fifo.poll(events) }
         switch file.node {
@@ -4393,6 +4460,7 @@ struct Filesystem {
                         install(.inet(Int(child), uid: UInt32(truncatingIfNeeded: uid),
                                       gid: UInt32(truncatingIfNeeded: groups.effective)),
                                 flags: Self.socketFlags(options), at: target, slot: slot)
+                        inheritCapability(handle.capability, at: target)
                         return .value(UInt64(target))
                     }
                     return Network.call(r, index: i, nonblocking: file.flags & 4 != 0)
@@ -4444,8 +4512,18 @@ struct Filesystem {
         case 209: return poll(r)
         case 5: return open(.path(r.x0, -100), flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2,
                             uid: uid, mayYield: mayYield)
-        case 499: return open(.path(r.x1, fd), flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3,
-                              uid: uid, mayYield: mayYield)
+        case 499:
+            let parent = hasLimits && fd >= 0 && fd < descriptors.count ? descriptors[fd]?.capability : nil
+            let limited = parent?.restricted == true && UserSpace.read(r.x1, 1, { $0[0] != 47 }) == true
+            let result = open(.path(r.x1, fd), flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3,
+                              uid: uid, mayYield: mayYield && !limited)
+            if limited, let parent, case .value(let number) = result {
+                inheritCapability(parent, at: Int(number))
+            } else if limited, case .error(35) = result {
+                // A blocked FIFO open would outlive the dirfd and its rights.
+                return .error(45)
+            }
+            return result
         case 160, 161, 564: return getHandle(r, uid: uid)
         case 298: return open(.handle(r.x0), flags: UInt32(truncatingIfNeeded: r.x1),
                               mode: 0, uid: uid, mayYield: mayYield)
@@ -4573,9 +4651,13 @@ struct Filesystem {
             let flags = r.x8 == 602 ? UInt32(truncatingIfNeeded: r.x4) : 0
             guard flags <= 2 else { return .error(22) } // NOREPLACE and EXCHANGE are exclusive
             let toFD = Int(Int32(truncatingIfNeeded: r.x2))
-            return rename(lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, changingName: true),
-                          lookup(at ? r.x3 : r.x1, at: at ? toFD : -100, uid: uid, changingName: true),
-                          uid: uid, flags: flags)
+            let source = lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, changingName: true)
+            let target = lookup(at ? r.x3 : r.x1, at: at ? toFD : -100, uid: uid, changingName: true)
+            if at, hasLimits, case .found = target, let rights = capability(r.x2),
+               !rights.allows(1 << 28), UserSpace.read(r.x3, 1, { $0[0] != 47 }) == true {
+                return .error(93) // CAP_UNLINKAT when replacing a directory entry
+            }
+            return rename(source, target, uid: uid, flags: flags)
         case 60: // umask
             let previous = mask
             mask = r.x0 & 0o777
@@ -5109,9 +5191,11 @@ extension Filesystem {
         case 30, 541:
             let flags = r.x8 == 541 ? r.x3 & 0xffff_ffff : (file.flags & 4 != 0 ? 0x2000_0000 : 0)
             guard flags & ~0x7000_0000 == 0 else { return .error(22) }
-            return localDescriptor(flags: flags, uid: uid) {
+            let accepted = localDescriptor(flags: flags, uid: uid) {
                 $0.accept(index, address: r.x1, length: r.x2)
             }
+            if case .value(let target) = accepted { inheritCapability(handle.capability, at: Int(target)) }
+            return accepted
         case 54 where r.x1 != 0x4004_667f: return nil
         case 3, 4, 27, 28, 29, 120, 121, 133:
             return localIO(index, r, uid: uid, pid: pid, realUID: realUID, realGID: realGID)

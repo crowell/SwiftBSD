@@ -865,7 +865,21 @@ struct Scheduler {
                 task.complete(.error(1), r)
                 continue
             }
+            // A sleeping operation with a pinned open file already passed
+            // the check. Its original descriptor may now refer elsewhere.
+            if task.process.fs.capabilityMode || task.process.fs.hasLimits,
+               !retrying || (task.sending == nil && task.timerRead == nil &&
+                             task.processWait == nil && task.process.fs.waitingFIFO == nil),
+               let denial = task.process.fs.capabilityDenial(r, pid: task.process.pid) {
+                #if ABI_OBSERVE
+                trace.complete(r.x8, denial)
+                #endif
+                task.complete(denial, r)
+                continue
+            }
             switch r.x8 {
+            case 515...517, 533...537:
+                result = task.process.fs.capabilityCall(r)
             case 338, 436, 506, 507, 508, 597, 598:
                 let attachable = task.peers == 0 && task.borrowedVM == nil && !aio.pending
                 result = jails.call(r, process: &task.process, attachable: attachable)

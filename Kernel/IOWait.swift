@@ -85,7 +85,7 @@ enum IOWait {
             for i in 0..<3 where masks[i] & bit != 0 { requested |= events[i] }
             if requested == 0 { continue }
             guard let ready = fs.readiness(fd, requested) else { return .error(4) }
-            if ready & 0x20 != 0 { return .error(9) }
+            if ready & 0x20 != 0 { return .error(fs.eventDenied(fd) ? 93 : 9) }
             for i in 0..<3 where masks[i] & bit != 0 && ready & events[i] != 0 {
                 output[i] |= bit
                 total += 1
