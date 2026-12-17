@@ -28,6 +28,9 @@ class Format(NamedTuple):
 DATA = Format(16 << 20, 65536, b"1", 96)
 PACKAGES = Format(320 << 20, 1 << 20, b"2", 128)
 DESKTOP = Format(1536 << 20, 2 << 20, b"3", 320)
+POOL_BLOCK = 65536
+POOL_BLOCKS = 11776
+POOL_SLOTS = 2048
 DIRECTORIES = (b"bin", b"lib", b"libexec", b"share", b"man", b"include", b"pkgdb", b"cache",
                b"repo", b"local", b"sbin", b"etc")
 
@@ -37,13 +40,20 @@ def generation(disk, start, layout=DATA):
     disk.seek(start * 512)
     header = disk.read(512)
     tag, gen, crc, check = struct.unpack_from("<8sQQQ", header)
-    if tag != layout.magic or not gen or zlib.crc32(header[:24]) != check:
+    pooled = layout == DESKTOP and tag == b"SBSDBNK4"
+    if (not pooled and tag != layout.magic) or not gen or zlib.crc32(header[:24]) != check:
         return 0
-    directory = disk.read(layout.slots * 512)
-    if len(directory) != layout.slots * 512 or zlib.crc32(directory) != crc:
+    slots = count = layout.slots
+    if pooled:
+        slots = POOL_SLOTS
+        count, crc = crc >> 32, crc & 0xffffffff
+        if not 1 <= count <= slots:
+            return 0
+    directory = disk.read(count * 512)
+    if len(directory) != count * 512 or zlib.crc32(directory) != crc:
         return 0
     parents, dirs, names, extents = {}, set(), set(), set()
-    for slot in range(layout.slots):
+    for slot in range(count):
         record = directory[slot * 512:(slot + 1) * 512]
         length, parent, kind = record[:3]
         if not length:
@@ -61,7 +71,17 @@ def generation(disk, start, layout=DATA):
         name = record[64:64 + length]
         capacity = layout.slot_bytes
         payload = slot * capacity
-        if layout == DESKTOP and record[5]:
+        if pooled:
+            first, = struct.unpack_from("<Q", record, 48)
+            end = first + (size + POOL_BLOCK - 1) // POOL_BLOCK
+            if record[5] or first >= POOL_BLOCKS or end > POOL_BLOCKS or (size == 0 and first):
+                return 0
+            if not extents.isdisjoint(range(first, end)):
+                return 0
+            extents.update(range(first, end))
+            payload = first * POOL_BLOCK
+            capacity = (POOL_BLOCKS - first) * POOL_BLOCK
+        elif layout == DESKTOP and record[5]:
             extent = record[5]
             if extent > 6 or extent in extents or kind != 0 or size <= layout.slot_bytes:
                 return 0
@@ -82,9 +102,18 @@ def generation(disk, start, layout=DATA):
         if kind == 1:
             dirs.add(32 + slot)
         if size:
-            disk.seek((start + 1 + layout.slots) * 512 + payload)
-            data = disk.read(size)
-            if len(data) != size or zlib.crc32(data) != crc or (kind == 2 and b"\0" in data):
+            disk.seek((start + 1 + slots) * 512 + payload)
+            digest = 0
+            while size:
+                n = min(size, POOL_BLOCK)
+                data = disk.read(n)
+                if len(data) != n or (kind == 2 and b"\0" in data):
+                    return 0
+                if pooled:
+                    data = struct.pack("<I", zlib.crc32(data))
+                digest = zlib.crc32(data, digest)
+                size -= n
+            if digest != crc:
                 return 0
     for parent in parents.values():
         path = set()

@@ -75,9 +75,9 @@ struct PackagePayload {
     static let base: UInt64 = 0xc000_0000
     #endif
     static let size = DataVolume.extentBase + DataVolume.extents.count * DataVolume.extentBytes
-    typealias Views<T> = InlineArray<454, T>
+    typealias Views<T> = InlineArray<13952, T>
     static func offset(_ index: Int) -> Int {
-        if DataVolume.slots.contains(index) || DataVolume.extents.contains(index) {
+        if DataVolume.extents.contains(index) {
             return DataVolume.offset(index)
         }
         let slot = index < 32 ? index : index - DataVolume.slots.count
@@ -88,9 +88,27 @@ struct PackagePayload {
         if offset >= DataVolume.extentBase {
             return DataVolume.extents.lowerBound + (offset - DataVolume.extentBase) / DataVolume.extentBytes
         }
-        if offset >= 16 << 20 { return 32 + (offset - (16 << 20)) / DataVolume.slotBytes }
         let slot = offset >> 17
         return slot < 32 ? slot : slot + DataVolume.slots.count
+    }
+
+    func move(_ source: Int, to destination: Int, size: Int) {
+        if size == 0 { return }
+        let src = DataVolume.offset(DataVolume.fileCount + source)
+        let dst = DataVolume.offset(DataVolume.fileCount + destination)
+        precondition(size > 0 && size <= Self.size - max(src, dst))
+        // RAM.copy uses the freestanding, overlap-safe memmove.
+        RAM.copy(from: Self.base + UInt64(src), to: Self.base + UInt64(dst), count: UInt64(size))
+    }
+
+    func clear(_ range: Range<Int>) {
+        precondition(range.lowerBound >= 0 && range.upperBound <= Self.size)
+        RAM.zero(Self.base + UInt64(range.lowerBound), UInt64(range.count))
+    }
+
+    func store(_ data: Span<UInt8>, at offset: Int) {
+        precondition(offset >= 0 && offset <= Self.size && data.count <= Self.size - offset)
+        RAM.copy(data, to: Self.base + UInt64(offset))
     }
     #else
     typealias Views<T> = InlineArray<160, T>
@@ -707,7 +725,7 @@ enum UserSpace {
         } else {
             #if XFCE
             guard DataVolume.extents.contains(index) else { return false }
-            capacity = DataVolume.extentBytes
+            capacity = PackagePayload.size - DataVolume.offset(index)
             #else
             return false
             #endif

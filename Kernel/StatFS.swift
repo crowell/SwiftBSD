@@ -75,8 +75,15 @@ enum Mounts {
                 #else
                 let flags: UInt64 = 0x100c
                 #endif
+                #if PACKAGES && XFCE
+                let blocks = DataVolume.extents.count
+                let unused = UInt64(blocks - Filesystem.usedBlocks)
+                #else
+                let blocks = usage.capacity
+                let unused = free
+                #endif
                 volume(143, "swiftbsd", "/dev/vtbd0", "/data", flags: Filesystem.dataFailed ? flags | 1 : flags,
-                       block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
+                       block: UInt64(usage.slotBytes), blocks: UInt64(blocks), free: unused,
                        files: UInt64(usage.capacity + 1), available: free)
                 return
             }

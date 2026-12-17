@@ -162,8 +162,14 @@ struct ProcessResources {
         switch resource {
         case 0: return UInt64(Int64.max) // no CPU-time cap
         #if XFCE
+        #if PACKAGES
+        case 1: return UInt64(DataVolume.capacity)
+        case 5, 6: return 640 << 20
+        case 10: return 1024 << 20
+        #else
         case 1: return 131072
         case 5, 6, 10: return 256 << 20
+        #endif
         case 8: return 64
         case 15: return 128 * 16384
         #else
