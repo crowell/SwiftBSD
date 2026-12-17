@@ -526,11 +526,12 @@ enum UserSpace {
         return true
     }
 
-    static func string<T>(_ va: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
-        guard va < end else { return nil }
+    static func string<T>(_ va: UInt64, limit: UInt64 = page, tooLong: T? = nil,
+                          _ body: (Span<UInt8>) -> T) -> T? {
+        guard va < end, limit <= end else { return nil }
         var count: UInt64 = 0
-        while count < page {
-            let length = min(page - count, page - ((va + count) & mask))
+        while count < limit {
+            let length = min(limit - count, page - ((va + count) & mask))
             guard let found = read(va + count, length, { bytes in
                 for i in 0..<bytes.count where bytes[i] == 0 { return i }
                 return -1
@@ -538,7 +539,7 @@ enum UserSpace {
             if found >= 0 { return read(va, count + UInt64(found), body) }
             count += length
         }
-        return nil
+        return tooLong
     }
 
     static func read<T>(_ va: UInt64, _ count: UInt64, _ body: (Span<UInt8>) -> T) -> T? {

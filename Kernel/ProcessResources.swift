@@ -104,6 +104,29 @@ struct ProcessResources {
 
     mutating func call(_ r: UserFrame, pid: UInt64, uid: UInt64) -> ResultCode? {
         switch r.x8 {
+        case 487, 561: // cpuset_getaffinity, cpuset_getdomain for the calling task
+            let domain = r.x8 == 561
+            if domain && !(8...32).contains(r.x3) { return .error(34) }
+            let level = r.x0 & 0xffff_ffff
+            let which = r.x1 & 0xffff_ffff
+            guard (1...3).contains(level) else { return .error(22) }
+            guard which == 1 || which == 2 || which == 9 else { return .error(45) }
+            guard r.x2 == .max || r.x2 == pid else { return .error(r.x2 > 17 ? 3 : 45) }
+            guard r.x3 != 0 else { return .error(34) }
+            // CPU 0 is the only online processor. FreeBSD zero-extends the
+            // kernel mask to the caller's cpusetsize, including old ABIs.
+            guard UserSpace.write(r.x4, r.x3, { bytes in
+                bytes.update(repeating: 0)
+                bytes[0] = 1
+            }) else { return .error(14) }
+            if domain {
+                // A single memory domain. FreeBSD defaults to first-touch.
+                guard UserSpace.write(r.x5, 4, { bytes in
+                    bytes.update(repeating: 0)
+                    bytes[0] = 2
+                }) else { return .error(14) }
+            }
+            return .value(0)
         case 96, 100: return priority(r, pid: pid, uid: uid)
         case 194, 195: return limit(r, uid: uid)
         case 523:

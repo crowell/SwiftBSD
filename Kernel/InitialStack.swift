@@ -19,6 +19,7 @@ struct ExecArguments {
     // null pointers (32 + 640 + 64 + 8 + 24 bytes).
     // Charge the pointers against this budget without storing a second vector.
     fileprivate private(set) var storage = InlineArray<15616, UInt8>(repeating: 0)
+    var capacity: Int { storage.count }
     fileprivate private(set) var used = 0
     fileprivate private(set) var argc = 0
     fileprivate private(set) var envc = 0

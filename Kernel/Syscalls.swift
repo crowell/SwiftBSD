@@ -50,7 +50,9 @@ struct Process {
         while true {
             guard let pointer = UserSpace.read(slot, 8, { $0.littleWord(at: 0) }) else { return 14 }
             if pointer == 0 { return !environment && slot == vector ? 22 : nil }
-            guard let fits = UserSpace.string(pointer, { args.append($0, environment: environment) })
+            guard let fits = UserSpace.string(pointer, limit: UInt64(args.capacity), tooLong: false, {
+                args.append($0, environment: environment)
+            })
             else { return 14 }
             if !fits { return 7 } // E2BIG
             slot += 8  // bounded by UserSpace.read

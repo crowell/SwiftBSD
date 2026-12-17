@@ -46,7 +46,9 @@ if world:
     # files in /etc and exercise programs absent from the compact image.
     commands = commands.replace(b'/bin/cat /etc/motd', b'/bin/cat /etc/shells')
     commands = commands.replace(b'/usr/bin/rot13 < /etc/motd', b'echo FreeBSD | /usr/bin/rot13')
-    commands += (b"/usr/bin/grep '^root:' /etc/passwd | /usr/bin/awk -F: '{print $1, $7}'\n"
+    commands += (b"/bin/sh -c 'x=$(printf \"%05000d\" 0); /bin/echo \"$x\" | /usr/bin/wc -c'\n"
+                 b"/bin/cpuset -g && echo affinity=$?\n"
+                 b"/usr/bin/grep '^root:' /etc/passwd | /usr/bin/awk -F: '{print $1, $7}'\n"
                  b"printf 'walnut\\napple\\ncherry\\n' | /usr/bin/sort -S 1K | /usr/bin/tr -d '\\n'; echo\n"
                  b"/sbin/sysctl hw.availpages\n"
                  b"LD_SHOW_AUXV=1 ps -axo pid,nice,class,comm\n"
@@ -122,7 +124,9 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             sys.exit("Unexpected user exit status")
         required = [b"hello SwiftBSD", b"FreeBSD shell", b"42", b"/"]
     if world:
-        required += [b"FreeBSD base mounted read-only", b"hw.pagesize: 4096", b"full-tree",
+        if b"5001" not in [line.strip() for line in lines]:
+            sys.exit("Long execve argument did not survive page boundaries")
+        required += [b"affinity=0", b"pid -1 mask: 0", b"FreeBSD base mounted read-only", b"hw.pagesize: 4096", b"full-tree",
                      b"base-ok", b"SerrOFQ", b"applecherrywalnut", b"root /bin/sh",
                      b"hw.availpages: 65536", b"AT_EXECPATH:\t/bin/ps", b"AT_CANARYLEN:\t64",
                      b"base on / (swiftbsd, local, nosuid, read-only)"]
