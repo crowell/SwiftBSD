@@ -820,10 +820,14 @@ struct Filesystem {
     }
 
     private struct Table {
-        #if XFCE
+        // The persistent volume has a fixed 64 KiB slot format. Keep both
+        // its payload stride and the volatile/data boundary in sync.
+        #if XFCE && !STORAGE
         static let volatileSlots = 0..<128
+        static let capacity = 131072
         #else
         static let volatileSlots = 0..<32
+        static let capacity = 65536
         #endif
         #if STORAGE
         typealias Volume = DataVolume.Files
@@ -894,10 +898,8 @@ struct Filesystem {
         #endif
         #if XFCE
         var files = InlineArray<384, File?>(repeating: nil)
-        static let capacity = 131072
         #else
         var files = InlineArray<128, File?>(repeating: nil)
-        static let capacity = 65536
         #endif
 
         private mutating func setSize(_ index: Int, _ length: Int) {
@@ -1033,13 +1035,10 @@ struct Filesystem {
 
     var groups = GroupSet(0)
     #if XFCE
-    var descriptorLimit = 48
+    var descriptorLimit = 64
+    private var descriptors = InlineArray<64, Descriptor?>(repeating: nil)
     #else
     var descriptorLimit = 19
-    #endif
-    #if XFCE
-    private var descriptors = InlineArray<48, Descriptor?>(repeating: nil)
-    #else
     private var descriptors = InlineArray<19, Descriptor?>(repeating: nil)
     #endif
     private var mask: UInt64 = 0o022

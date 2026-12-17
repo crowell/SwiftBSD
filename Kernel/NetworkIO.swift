@@ -75,10 +75,11 @@ struct NetworkIO {
                 #if XFCE
                 // The only supported local control is one FreeBSD SCM_CREDS.
                 // Discard user-provided identity data. The kernel supplies it.
-                guard local, (100...104).contains(controlLength),
-                      UserSpace.read(control, controlLength, {
-                          $0.field(0) == 100 && $0.field(4) == 0xffff && $0.field(8) == 3
-                      }) == true else { return 45 }
+                guard local, (100...104).contains(controlLength) else { return 45 }
+                guard let valid = UserSpace.read(control, controlLength, {
+                    $0.field(0) == 100 && $0.field(4) == 0xffff && $0.field(8) == 3
+                }) else { return 14 }
+                guard valid else { return 45 }
                 #else
                 return 45
                 #endif

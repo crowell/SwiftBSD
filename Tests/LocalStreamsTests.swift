@@ -29,7 +29,7 @@ struct LocalStreamsTests {
         func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
                   _ d: UInt64 = 0, _ e: UInt64 = 0, _ f: UInt64 = 0) -> ResultCode? {
             let frame = UserFrame(x0: a, x1: b, x2: c, x3: d, x4: e, x5: f, x8: number)
-            return fs.localCall(frame, uid: uid, pid: pid) ?? fs.call(frame, uid: uid)
+            return fs.localCall(frame, uid: uid, pid: pid, realUID: 648, realGID: 51) ?? fs.call(frame, uid: uid)
         }
         let path = Array("/tmp/.X11-unix".utf8) + [0]
         UserSpace.memory.replaceSubrange(64..<(64 + path.count), with: path)
@@ -109,6 +109,48 @@ struct LocalStreamsTests {
         put(1000, 0)
         precondition(call(28, 4, 960) == .value(8))
         precondition(call(27, 6, 960) == .value(8) && UserSpace.word(1000) == 0)
+        #if XFCE
+        precondition(call(90, 3, 63) == .value(63) && call(90, 3, 64) == .error(9))
+        precondition(call(6, 63) == .value(0))
+        // One LP64 SCM_CREDS. Neither the bytes supplied by the user nor
+        // the connect-time identity should be trusted by the receiver.
+        put(984, 1); put(992, 1088); put(1000, 104)
+        put(1088, 100, 4); put(1092, 0xffff, 4); put(1096, 1, 4)
+        precondition(call(28, 4, 960) == .error(45)) // SCM_RIGHTS
+        put(1096, 3, 4); put(1104, 0xffff_ffff)
+        put(992, 8191)
+        precondition(call(28, 4, 960) == .error(14))
+        put(992, 1088)
+        precondition(call(4, 4, 928, 1) == .value(1))
+        precondition(call(28, 4, 960) == .value(4))
+        pid = 44
+        precondition(call(28, 4, 960) == .value(4))
+        pid = 42
+        put(992, 1200)
+        precondition(call(27, 6, 960, 2) == .value(1) && UserSpace.word(1000) == 0)
+        precondition(call(3, 6, 1280, 1) == .value(1)) // unlabelled prefix
+        put(992, 8191); put(1000, 104)
+        precondition(call(27, 6, 960) == .error(14))
+        put(992, 1200)
+        for flags: UInt64 in [2, 0] { // MSG_PEEK and consume
+            put(1000, 104)
+            precondition(call(27, 6, 960, flags) == .value(4))
+            precondition(UserSpace.word(1000) == 104 && UserSpace.word(1200, 4) == 100)
+            precondition(UserSpace.word(1204, 4) == 0xffff && UserSpace.word(1208, 4) == 3)
+            precondition(UserSpace.word(1216, 4) == 42 && UserSpace.word(1220, 4) == 648)
+            precondition(UserSpace.word(1224, 4) == 501 && UserSpace.word(1228, 4) == 51)
+            precondition(UserSpace.word(1232, 2) == 2 && UserSpace.word(1236, 4) == 77)
+            precondition(UserSpace.word(1240, 4) == 78)
+        }
+        put(1000, 20)
+        precondition(call(27, 6, 960) == .value(4) && UserSpace.word(1216, 4) == 44)
+        precondition(UserSpace.word(1000, 4) == 20 && UserSpace.word(1004, 4) == 0x20) // MSG_CTRUNC
+        put(992, 1088); put(1000, 104)
+        for _ in 0..<8 { precondition(call(28, 4, 960) == .value(4)) }
+        precondition(call(28, 4, 960) == .error(55))
+        for _ in 0..<8 { precondition(call(3, 6, 1280, 8) == .value(4)) }
+        precondition(call(3, 6, 1280, 8) == .error(35))
+        #endif
         precondition(call(98, 5, 128, length) == .value(0))
         precondition(call(41, 3) == .value(7))
         precondition(call(6, 3) == .value(0) && fs.readiness(7, 1) == 1)
@@ -121,12 +163,35 @@ struct LocalStreamsTests {
         precondition(call(3, 4, 912, 8) == .value(0))
         precondition(call(4, 6, 912, 8) == .error(32))
         precondition(call(10, 130) == .value(0))
+        #if XFCE
+        // libICE locks a temporary authority file by hard linking it.
+        let lock = Array("/tmp/ice-c".utf8) + [0]
+        let alias = Array("/tmp/ice-l".utf8) + [0]
+        UserSpace.memory.replaceSubrange(1408..<(1408 + lock.count), with: lock)
+        UserSpace.memory.replaceSubrange(1440..<(1440 + alias.count), with: alias)
+        precondition(call(5, 1408, 0x0a02, 0o600) == .value(7))
+        precondition(call(4, 7, 928, 4) == .value(4))
+        uid = 502
+        precondition(call(9, 1408, 1440) == .error(1))
+        uid = 501
+        precondition(call(9, 1408, 1440) == .value(0))
+        precondition(call(9, 1408, 1440) == .error(17))
+        precondition(call(552, .max - 99, 1440, 1600) == .value(0) && UserSpace.word(1616) == 2)
+        let inode = UserSpace.word(1608)
+        precondition(call(10, 1408) == .value(0) && call(6, 7) == .value(0))
+        precondition(call(552, .max - 99, 1440, 1600) == .value(0) && UserSpace.word(1616) == 1)
+        precondition(UserSpace.word(1608) == inode && UserSpace.word(1712) == 4)
+        precondition(call(10, 1440) == .value(0))
+        let pairCapacity = 64
+        #else
+        let pairCapacity = 16
+        #endif
         fs.onExit()
-        // No endpoint leaks. Sixteen pairs share the queue pool with pipes.
+        // No endpoint leaks. Socket pairs share the queue pool with pipes.
         // A failed extra allocation must leave the pool usable.
         for _ in 0..<2 {
             var pairs: [Int] = []
-            for _ in 0..<16 {
+            for _ in 0..<pairCapacity {
                 guard let pair = Pipes.allocate(socket: true) else { preconditionFailure() }
                 pairs.append(pair.0)
                 pairs.append(pair.1)

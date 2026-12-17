@@ -101,6 +101,46 @@ struct LocalPeer {
     }
 }
 
+#if XFCE
+// SCM_CREDS accompanies the first byte of a successful sendmsg. A control
+// record is a receive boundary, so earlier data cannot acquire a later
+// sender's credentials. Bound the metadata independently of the byte queue.
+private struct LocalControls {
+    private struct Record {
+        var offset: Int
+        let sender: LocalPeer
+    }
+    private var records = InlineArray<8, Record?>(repeating: nil)
+    private var count = 0
+
+    var full: Bool { count == records.count }
+    var first: LocalPeer? { records[0]?.offset == 0 ? records[0]?.sender : nil }
+
+    mutating func append(_ sender: LocalPeer, at offset: Int) {
+        records[count] = Record(offset: offset, sender: sender)
+        count += 1
+    }
+
+    func limit(_ bytes: UInt64) -> UInt64 {
+        guard let next = records[first == nil ? 0 : 1] else { return bytes }
+        return min(bytes, UInt64(next.offset))
+    }
+
+    mutating func consume(_ bytes: Int) {
+        if count == 0 || bytes == 0 { return }
+        let skip = first == nil ? 0 : 1
+        for i in skip..<count {
+            records[i]?.offset -= bytes
+            if skip == 1 { records[i - 1] = records[i] }
+        }
+        if skip == 1 {
+            count -= 1
+            records[count] = nil
+        }
+    }
+}
+#endif
+
 // The filesystem owns one entry per open description, plus a reservation
 // for each queued connection. Paired stream bytes live in Pipes. No input
 // from a network interface or an external address can reach this table.
@@ -111,7 +151,7 @@ struct LocalStreams {
         var local = LocalAddress()
         var remote = LocalAddress()
         #if XFCE
-        var control: LocalPeer?
+        var controls = LocalControls()
         #endif
         var peer: LocalPeer?
         var listener: LocalPeer?
@@ -261,7 +301,14 @@ struct LocalStreams {
         default: break
         }
         guard let endpoint = streams[index].endpoint else { return .error(57) }
-        if r.x8 == 134 { return Pipes.shutdown(endpoint, UInt32(truncatingIfNeeded: r.x1)) }
+        if r.x8 == 134 {
+            let how = UInt32(truncatingIfNeeded: r.x1)
+            let result = Pipes.shutdown(endpoint, how)
+            #if XFCE
+            if case .value = result, how != 1 { streams[index].controls = LocalControls() }
+            #endif
+            return result
+        }
         let receiving = r.x8 == 3 || r.x8 == 27 || r.x8 == 29 || r.x8 == 120
         var io = NetworkIO()
         if let error = io.load(r, receiving: receiving, local: true) { return .error(error) }
@@ -271,12 +318,12 @@ struct LocalStreams {
             #if XFCE
             if io.controlLength != 0 {
                 guard let sender, io.size != 0 else { return .error(22) }
-                // Attach to the first byte of an empty receive queue.
                 let target = endpoint ^ 1
-                guard Pipes.count(target) == 0 else { return .error(35) }
                 for i in 0..<streams.count where streams[i].used && streams[i].endpoint == target {
+                    guard !streams[i].controls.full else { return .error(55) } // ENOBUFS
+                    let offset = Int(Pipes.count(target))
                     let sent = Pipes.send(endpoint, io)
-                    if case .value(let n) = sent, n > 0 { streams[i].control = sender }
+                    if case .value(let n) = sent, n > 0 { streams[i].controls.append(sender, at: offset) }
                     return sent
                 }
                 return .error(32)
@@ -287,7 +334,11 @@ struct LocalStreams {
         // CMSG_CLOEXEC is harmless because no descriptors are passed.
         guard io.flags & ~0x40082 == 0 else { return .error(45) }
         if io.size == 0 { return .value(0) }
+        #if XFCE
+        let n = streams[index].controls.limit(min(io.size, Pipes.count(endpoint)))
+        #else
         let n = min(io.size, Pipes.count(endpoint))
+        #endif
         if n == 0 && Pipes.poll(endpoint, 1) & 1 == 0 { return .error(35) }
         if io.name != 0 && !streams[index].remote.store(io.name, length: io.nameLength) { return .error(14) }
         if io.header != 0 {
@@ -295,7 +346,7 @@ struct LocalStreams {
             guard UserSpace.write(io.header + 40, 8, { $0.update(repeating: 0) }) else { return .error(14) }
         }
         #if XFCE
-        if let cred = streams[index].control, n > 0, io.header != 0 {
+        if let cred = streams[index].controls.first, n > 0, io.header != 0 {
             let length = io.control == 0 ? 0 : min(104, io.controlLength)
             if length != 0 && !UserSpace.write(io.control, length, { cred.message(&$0) }) { return .error(14) }
             guard UserSpace.write(io.header + 40, 8, {
@@ -304,7 +355,7 @@ struct LocalStreams {
             }) else { return .error(14) }
         }
         let result = Pipes.receive(endpoint, io, Int(n))
-        if case .value(let size) = result, size > 0, io.flags & 2 == 0 { streams[index].control = nil }
+        if case .value(let size) = result, size > 0, io.flags & 2 == 0 { streams[index].controls.consume(Int(size)) }
         return result
         #else
         return Pipes.receive(endpoint, io, Int(n))

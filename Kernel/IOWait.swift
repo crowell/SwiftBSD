@@ -51,7 +51,7 @@ enum IOWait {
 
     private static func scanSelect(_ r: UserFrame, fs: inout Filesystem, expired: Bool) -> ResultCode? {
         #if XFCE
-        let capacity = 48
+        let capacity = 64
         #else
         let capacity = 19
         #endif

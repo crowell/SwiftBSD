@@ -12,7 +12,7 @@ struct ProcessResources {
 
     private var processes = Limit(17)
     #if XFCE
-    private var descriptors = Limit(48)
+    private var descriptors = Limit(64)
     #else
     private var descriptors = Limit(19)
     #endif
@@ -68,7 +68,7 @@ struct ProcessResources {
         #if XFCE
         case 1: return 131072
         case 5, 10: return 256 << 20
-        case 8: return 48
+        case 8: return 64
         case 15: return 128 * 16384
         #else
         case 1: return 65536            // largest writable /tmp file
