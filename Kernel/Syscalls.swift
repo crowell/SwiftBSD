@@ -146,6 +146,7 @@ struct Process {
     }
 
     private mutating func mmap(_ r: UserFrame) -> ResultCode {
+        if let error = ExtendedError.mappingError(r) { return .error(error) }
         // The FreeBSD ABI passes flags and the file descriptor as int.
         let flags = r.x3 & 0xffff_ffff
         let prot = r.x2 & 0xffff_ffff

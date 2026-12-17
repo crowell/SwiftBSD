@@ -26,6 +26,7 @@ struct Scheduler {
         var wakePending = false
         var name: ProcessInfo.Command?
         var priority: UInt8 = 83
+        var extended = ExtendedError()
     }
 
     private var threads = ProcessInfo.ThreadSlots<Thread?>(repeating: nil)
@@ -45,13 +46,14 @@ struct Scheduler {
         var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
         var wakePending = false
+        var extended = ExtendedError()
         var thread: Thread {
             get {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
                        alternate: process.signals.alternate, saved: process.signals.saved,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
-                       name: threadName, priority: process.resources.normalPriority)
+                       name: threadName, priority: process.resources.normalPriority, extended: extended)
             }
             set {
                 threadID = newValue.tid
@@ -68,6 +70,7 @@ struct Scheduler {
                 eventWait = newValue.eventWait
                 umtx = newValue.umtx
                 wakePending = newValue.wakePending
+                extended = newValue.extended
             }
         }
         var execed = false
@@ -77,6 +80,13 @@ struct Scheduler {
         #endif
         var jobEvent: UInt16?
         var alarm = IntervalTimer()
+
+        mutating func complete(_ result: ResultCode, _ request: UserFrame) {
+            if case .error(let code) = result, !extended.report(request, code: code) {
+                process.signals.post(11) // SIGSEGV on failed exterr_copyout
+            }
+            result.apply(to: &frame)
+        }
 
         mutating func stop(_ signal: UInt16) {
             stopped = true
@@ -135,6 +145,7 @@ struct Scheduler {
         for i in (root + 1)..<slots.count where slots[i] == nil && i + 1 != pid {
             guard UserSpace.clone(into: i) else { return .error(12) }
             var child = Task(process: parent.process, frame: parent.frame)
+            child.extended = parent.extended
             child.process.ppid = pid
             child.process.pid = UInt64(i + 1)
             child.process.fs.onFork()
@@ -376,6 +387,9 @@ struct Scheduler {
             #else
             _ = step
             #endif
+            // Interrupted calls may have been completed under another
+            // task's page table. Delay copyout until this thread is active.
+            if task.extended.deferredClear && !task.extended.clear() { task.process.signals.post(11) }
             if !task.retry, let signal = task.process.signals.deliver(&task.frame) {
                 if SignalState.stops(UInt64(signal)) {
                     task.stop(signal)
@@ -415,6 +429,7 @@ struct Scheduler {
                     return
                 }
                 result = status
+            case 592: result = task.extended.control(r)
             case 392: result = uuids.generate(r.x0, count: r.x1 & 0xffff_ffff)
             case 431: // thr_exit, publish the join word before waking libthr
                 if r.x0 != 0 && ThreadStart.store(1, at: r.x0) {
@@ -465,7 +480,7 @@ struct Scheduler {
                         let error = SystemInfo.sleepError(sleep) { task.timeout = $0; return 1 }
                         guard let deadline = task.timeout, deadline > clock_ticks() else {
                             task.timeout = nil
-                            ResultCode.error(error == 0 ? 60 : error).apply(to: &task.frame)
+                            task.complete(.error(error == 0 ? 60 : error), r)
                             continue
                         }
                     }
@@ -483,10 +498,10 @@ struct Scheduler {
                     return
                 }
             case 417, 421...423: // sigreturn, getcontext, setcontext, swapcontext
-                if let reply = task.process.signals.context(&task.frame) { reply.apply(to: &task.frame) }
+                if let reply = task.process.signals.context(&task.frame) { task.complete(reply, r) }
                 continue
             case 59:
-                if let failure = task.process.exec(&task.frame) { failure.apply(to: &task.frame) }
+                if let failure = task.process.exec(&task.frame) { task.complete(failure, r) }
                 else {
                     #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
                     let parent = task.process.ppid
@@ -502,6 +517,7 @@ struct Scheduler {
                     task.threadID = nil
                     task.threadName = nil
                     task.wakePending = false
+                    task.extended = ExtendedError()
                     task.execed = true
                     terminalEvents(&task)
                     wakeIO()
@@ -534,11 +550,11 @@ struct Scheduler {
                 let mask = r.x8 == 522 ? r.x5 : r.x8 == 545 ? r.x3 : 0
                 if mask != 0 && !retrying {
                     if let error = task.process.signals.suspend(mask) {
-                        error.apply(to: &task.frame)
+                        task.complete(error, r)
                         continue
                     }
                     if task.process.signals.ready {
-                        ResultCode.error(4).apply(to: &task.frame)
+                        task.complete(.error(4), r)
                         continue
                     }
                 }
@@ -600,7 +616,7 @@ struct Scheduler {
             #if ABI_GAPS
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif
-            result.apply(to: &task.frame)
+            task.complete(result, r)
         }
     }
 
@@ -765,6 +781,7 @@ extension Scheduler {
             thread.umtx.interrupt(60)
             thread.timeout = nil
         case .parked:
+            thread.extended.deferredClear = true
             ResultCode.error(60).apply(to: &thread.frame)
             thread.timeout = nil
         default: break
@@ -978,6 +995,7 @@ extension Scheduler {
                 thread.umtx.interrupt(errno)
             } else {
                 let result: ResultCode = thread.frame.x8 == 244 ? .value(errno) : .error(errno)
+                if case .error = result { thread.extended.deferredClear = true }
                 result.apply(to: &thread.frame)
                 thread.retry = false
             }
