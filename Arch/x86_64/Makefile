@@ -220,3 +220,11 @@ $(OUT)/XfceGaps.elf: $(DEVICE_OBJS) $(OUT)/xfce-gaps.o $(OUT)/display.o
 gaps-xfce: $(OUT)/XfceGaps.img $(XFCE_IMAGE) $(MACHINE)
 	python3 -u Tools/desktop/smoke.py x86_64 --system --kernel $< --qemu "$(QEMU_X86)"
 	python3 -B Tools/abi/gaps.py .build/xfce/amd64/session.log
+
+.PHONY: observe-abi
+$(OUT)/observe.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DABI_OBSERVE -emit-object $(KERNEL) -o $@
+$(OUT)/Observe.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/observe.o
+observe-abi: $(OUT)/Observe.img $(OUT)/abi.img $(MACHINE)
+	python3 Tests/threads.py run-abi $(X86_DEVICES) $(X86_VOLUME) -nic none >$(OUT)/observe.log || { tail -40 $(OUT)/observe.log; exit 1; }
+	python3 -B Tools/abi/observe.py amd64 $(OUT)/observe.log --json $(OUT)/observe.json

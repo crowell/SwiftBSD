@@ -493,3 +493,16 @@ gaps-xfce-x86_64:
 check-stack: .build/xfce-system.o
 	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/xfce-system.o
 	python3 -B Tools/check-stack.py --objdump $(SWIFTBIN)llvm-objdump $< .build/x86_64/xfce-system.o
+
+# Keep the syscall survey out of release and ordinary benchmark images.
+.PHONY: observe-abi observe-abi-arm64 observe-abi-amd64
+.build/observe.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DABI_OBSERVE -emit-object $(KERNEL) -o $@
+.build/observe.elf: .build/observe.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+observe-abi-arm64: .build/observe.elf .build/abi.img $(QEMU_DEP)
+	python3 Tests/threads.py run-abi $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none >.build/observe.log || { tail -40 .build/observe.log; exit 1; }
+	python3 -B Tools/abi/observe.py arm64 .build/observe.log --json .build/observe.json
+observe-abi-amd64:
+	$(MAKE) -f Arch/x86_64/Makefile observe-abi
+observe-abi: observe-abi-arm64 observe-abi-amd64

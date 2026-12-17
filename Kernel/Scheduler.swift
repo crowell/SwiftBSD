@@ -3,6 +3,9 @@
 // Keep the suspended frame in supervisor RAM. Retrying a blocked call never
 // re-enters user mode or depends on the instruction that issued the trap.
 struct Scheduler {
+    #if ABI_OBSERVE
+    private var trace = CallTrace()
+    #endif
     private enum State {
         case ready, io, waiting, suspended, timer(UInt64), zombie(UInt16)
         case umtx, parked, semaphore(Int), signalWait, message
@@ -711,6 +714,9 @@ struct Scheduler {
             let retrying = task.retry
             task.retry = false
             let r = task.frame
+            #if ABI_OBSERVE
+            if !retrying { trace.enter(r, root: task.process.uid == 0) }
+            #endif
             let result: ResultCode
             // Submit returns to user mode first. On the next entry, give
             // aio_cancel and aio_error a chance to observe pending work.
@@ -1110,6 +1116,9 @@ struct Scheduler {
                 default: break
                 }
             }
+            #if ABI_OBSERVE
+            trace.complete(r.x8, result)
+            #endif
             #if ABI_GAPS
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif

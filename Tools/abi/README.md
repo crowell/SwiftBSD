@@ -138,3 +138,23 @@ on request, vary normal priorities and quantum under ULE, and allow root to
 select FIFO and round-robin scheduling. SwiftBSD checks its own stricter W^X
 policy, immediate reclamation and fixed scheduling behavior. A passing probe
 covers the exercised inputs only. This suite does not replace upstream Kyua.
+
+## Measure the calls the ABI workload reaches
+
+Run `make -j2 observe-abi` to boot diagnostic kernels with the same ABI
+images used by `make check-reference`. Every guest program must still pass.
+The ARM64 report is `.build/observe.json` and the amd64 report is
+`.build/x86_64/observe.json`. Each has one row per native release slot.
+
+* `dispatch` is the static inventory across all kernel profiles.
+* `entered` counts a decoded request from the guest, including the shell,
+  runtime linker, setup and shutdown. Retrying a blocked call adds no hits.
+* `value` and `errno` record whether at least one request took the ordinary
+  return path with a value or error. Both can be true. Calls such as successful
+  exec, signal return and exit can bypass that path.
+* `unsupported` marks any ordinary return of ENOSYS or EOPNOTSUPP. A probe
+  can intentionally test a rejected option on a supported call.
+
+These are observations about a workload. They cannot establish conformance
+or attribute a call to an individual test. The masks contain only syscall
+numbers and are printed on shutdown. Normal builds omit the instrumentation.
