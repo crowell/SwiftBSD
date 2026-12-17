@@ -18,6 +18,7 @@ struct Scheduler {
         var retry = false
         var timeout: UInt64?
         var mask: SignalState.Mask
+        var alternate = SignalState.AlternateStack()
         var saved: SignalState.Mask?
         var pending = SignalState.Mask()
         var eventWait = Kqueue.Wait()
@@ -44,7 +45,8 @@ struct Scheduler {
         var thread: Thread {
             get {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
-                       timeout: timeout, mask: process.signals.block, saved: process.signals.saved,
+                       timeout: timeout, mask: process.signals.block,
+                       alternate: process.signals.alternate, saved: process.signals.saved,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending)
             }
             set {
@@ -54,6 +56,7 @@ struct Scheduler {
                 retry = newValue.retry
                 timeout = newValue.timeout
                 process.signals.block = newValue.mask
+                process.signals.alternate = newValue.alternate
                 process.signals.saved = newValue.saved
                 process.signals.pending = newValue.pending
                 eventWait = newValue.eventWait

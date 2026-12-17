@@ -46,11 +46,15 @@ enum SignalFrame {
     }
 
     static func deliver(_ r: inout UserFrame, handler: UInt64, signal: UInt64,
-                        maskLo: UInt64, maskHi: UInt64, trampoline: UInt64) -> Bool {
-        guard signal > 0, signal <= 128, r.sp >= stackBytes, r.sp & 15 == 0,
+                        maskLo: UInt64, maskHi: UInt64, trampoline: UInt64,
+                        stack: (base: UInt64, size: UInt64, flags: UInt64) = (0, 0, 4),
+                        alternateTop: UInt64? = nil) -> Bool {
+        let top = (alternateTop ?? r.sp) & ~UInt64(15)
+        guard signal > 0, signal <= 128, top >= stackBytes, r.sp & 15 == 0,
               handler & 3 == 0, trampoline & 3 == 0,
               UserSpace.accessible(handler, 4), UserSpace.accessible(trampoline, 4) else { return false }
-        let frame = r.sp - stackBytes
+        let frame = top - stackBytes
+        if (alternateTop != nil || stack.flags == 1) && frame < stack.base { return false }
         guard UserSpace.write(frame, stackBytes, { bytes in
             bytes.update(repeating: 0)
             bytes.storeWord(signal, at: 0) // si_signo, SI_NOINFO
@@ -61,8 +65,10 @@ enum SignalFrame {
             bytes.storeWord((r.fpsr & 0xffff_ffff) | (r.fpcr << 32), at: infoSize + 800)
             bytes.storeWord(1, at: infoSize + 808) // PCB_FP_STARTED
             bytes.storeWord(1, at: infoSize + 816) // _MC_FP_VALID
-            bytes.storeWord(r.sp - 8, at: infoSize + 824) // mc_ptr
-            bytes.storeWord(4, at: infoSize + 920) // SS_DISABLE
+            bytes.storeWord(top - 8, at: infoSize + 824) // mc_ptr
+            bytes.storeWord(stack.base, at: infoSize + 904) // uc_stack
+            bytes.storeWord(stack.size, at: infoSize + 912)
+            bytes.storeWord(stack.flags, at: infoSize + 920)
             bytes.storeWord(endContext, at: bytes.count - 8)
         }) else { return false }
         r.x0 = signal

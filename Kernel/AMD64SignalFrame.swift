@@ -50,12 +50,17 @@ enum SignalFrame {
     }
 
     static func deliver(_ r: inout UserFrame, handler: UInt64, signal: UInt64,
-                        maskLo: UInt64, maskHi: UInt64, trampoline: UInt64) -> Bool {
+                        maskLo: UInt64, maskHi: UInt64, trampoline: UInt64,
+                        stack: (base: UInt64, size: UInt64, flags: UInt64) = (0, 0, 4),
+                        alternateTop: UInt64? = nil) -> Bool {
         // Keep the interrupted function's red zone intact and leave room
         // below the aligned frame for the trampoline's CALL return address.
-        guard signal > 0, signal <= 128, r.sp >= 128 + frameSize + 16,
+        let top = alternateTop ?? r.sp
+        let redZone: UInt64 = alternateTop == nil ? 128 : 0
+        guard signal > 0, signal <= 128, top >= redZone + frameSize + 16,
               UserSpace.accessible(handler, 1), UserSpace.accessible(trampoline, 1) else { return false }
-        let frame = (r.sp - 128 - frameSize) & ~UInt64(15)
+        let frame = (top - redZone - frameSize) & ~UInt64(15)
+        if (alternateTop != nil || stack.flags == 1) && frame - 8 < stack.base { return false }
         guard UserSpace.accessible(frame - 8, 8, writing: true),
               UserSpace.write(frame, frameSize, { bytes in
             bytes.update(repeating: 0)
@@ -63,6 +68,7 @@ enum SignalFrame {
             bytes.storeWord(signal, at: info) // si_signo, SI_NOINFO
             bytes.storeWord(maskLo, at: context)
             bytes.storeWord(maskHi, at: context + 8)
+            bytes.storeWord(stack.flags & 1, at: context + 16) // mc_onstack
             registers(&r, fp: r.fpcr != 0) { bytes.storeWord($0, at: context + $1) }
             bytes.storeWord(0x001b_001b_0000_0003, at: context + 160) // DS, ES, HASSEGS | HASBASES
             bytes.storeWord(r.pc, at: context + 176)
@@ -74,7 +80,9 @@ enum SignalFrame {
             bytes.storeWord(0x10002, at: context + 224) // _MC_FPFMT_XMM
             bytes.storeWord(r.fpcr == 0 ? 0x20000 : 0x20002, at: context + 232)
             bytes.storeWord(r.tls, at: context + 752) // mc_fsbase
-            bytes.storeWord(4, at: context + 840) // SS_DISABLE
+            bytes.storeWord(stack.base, at: context + 824) // uc_stack
+            bytes.storeWord(stack.size, at: context + 832)
+            bytes.storeWord(stack.flags, at: context + 840)
         }) else { return false }
         r.x0 = signal
         r.x1 = frame + UInt64(info)

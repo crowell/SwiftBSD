@@ -18,6 +18,53 @@ struct SignalState {
             else { hi &= ~(1 << (signal - 65)) }
         }
     }
+    // Per-thread sigaltstack. Derive SS_ONSTACK from the interrupted SP,
+    // including nested handlers and returns that bypass the trampoline.
+    struct AlternateStack {
+        private var base: UInt64 = 0
+        private var size: UInt64 = 0
+        private var enabled = false
+
+        func snapshot(_ sp: UInt64) -> (base: UInt64, size: UInt64, flags: UInt64) {
+            let inside = sp >= base && sp - base < size
+            return (base, size, enabled ? (inside ? 1 : 0) : 4)
+        }
+
+        mutating func configure(_ r: UserFrame) -> ResultCode {
+            let old = snapshot(r.sp)
+            if r.x0 != 0 {
+                guard let (address, length, flags) = UserSpace.read(r.x0, 24, {
+                    ($0.littleWord(at: 0), $0.littleWord(at: 8), $0.littleWord(at: 16) & 0xffff_ffff)
+                }) else { return .error(14) }
+                guard old.flags != 1 else { return .error(1) } // EPERM
+                guard flags == 0 || flags == 4 else { return .error(22) }
+                if flags == 0 {
+                    #if arch(arm64)
+                    let minimum: UInt64 = 4096
+                    #else
+                    let minimum: UInt64 = 2048
+                    #endif
+                    guard length >= minimum else { return .error(12) } // ENOMEM
+                    // Pages may be mapped later. Check the actual frame at delivery.
+                    guard address < UserSpace.end, length <= UserSpace.end - address else { return .error(22) }
+                    base = address
+                    size = length
+                }
+                enabled = flags == 0
+            }
+            // Like FreeBSD, disabling preserves the last extent. Commit the
+            // new settings before copying out the snapshot, even for aliases.
+            if r.x1 != 0 && !UserSpace.write(r.x1, 24, {
+                $0.storeWord(old.base, at: 0)
+                $0.storeWord(old.size, at: 8)
+                $0.storeWord(old.flags, at: 16)
+            }) { return .error(14) }
+            return .value(0)
+        }
+    }
+
+    var alternate = AlternateStack()
+
     private struct Action {
         var handler: UInt64 = 0
         var flags: UInt64 = 0
@@ -114,8 +161,11 @@ struct SignalState {
             if action.handler == 0 { return UInt16(signal) }
             let old = saved ?? block
             saved = nil
+            let stack = alternate.snapshot(r.sp)
+            let switchStack = action.flags & 1 != 0 && stack.flags == 0 // SA_ONSTACK
             guard SignalFrame.deliver(&r, handler: action.handler, signal: signal,
-                                      maskLo: old.lo, maskHi: old.hi, trampoline: UserSpace.trampoline)
+                                      maskLo: old.lo, maskHi: old.hi, trampoline: UserSpace.trampoline,
+                                      stack: stack, alternateTop: switchStack ? stack.base + stack.size : nil)
             else { return 11 }
             if action.flags & 4 != 0 { actions[index] = Action() }
             block.lo |= action.mask.lo
@@ -134,11 +184,13 @@ struct SignalState {
     }
 
     mutating func onExec() {
+        alternate = AlternateStack()
         for i in 0..<actions.count where actions[i].handler != 1 { actions[i] = Action() }
     }
 
     mutating func call(_ r: UserFrame) -> ResultCode? {
         switch r.x8 {
+        case 53: return alternate.configure(r) // sigaltstack
         case 343: // sigpending
             return UserSpace.write(r.x0, 16) {
                 $0.storeWord(all.lo, at: 0)

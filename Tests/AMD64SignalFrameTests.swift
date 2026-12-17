@@ -134,6 +134,22 @@ struct AMD64SignalFrameTests {
         precondition(deliver(&r))
         r.tls = 0
         precondition(SignalFrame.restore(&r, address: uc) != nil && r.tls == 0x0e00_3000)
+        // An unaligned alternate stack must save the interrupted SP and
+        // restore it without writing beyond the registered range.
+        r.sp = 0x41a8
+        precondition(SignalFrame.deliver(&r, handler: 0x1400, signal: 30,
+            maskLo: 0, maskHi: 0, trampoline: 0x1800, stack: (0x2003, 4096, 0), alternateTop: 0x3003))
+        let alternate = r.x2
+        precondition(r.sp == 0x3000 - 976)
+        precondition(UserSpace.word(alternate + 824) == 0x2003)
+        precondition(UserSpace.word(alternate + 832) == 4096 && UserSpace.word(alternate + 840) == 0)
+        precondition(UserSpace.word(alternate + 16) == 0) // mc_onstack
+        precondition(SignalFrame.restore(&r, address: alternate) != nil && r.sp == 0x41a8)
+        // A nested signal cannot spill into an adjacent writable mapping.
+        r.sp = 0x2b00
+        precondition(!SignalFrame.deliver(&r, handler: 0x1400, signal: 30,
+            maskLo: 0, maskHi: 0, trampoline: 0x1800, stack: (0x2800, 4096, 1)))
+        precondition(r.sp == 0x2b00)
         print("FreeBSD amd64 signal frame tests passed")
     }
 }

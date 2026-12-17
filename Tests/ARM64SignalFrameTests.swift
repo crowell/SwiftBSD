@@ -139,6 +139,22 @@ struct ARM64SignalFrameTests {
             r.sp = sp
             precondition(!deliver())
         }
+        // An unaligned alternate stack must save the interrupted SP and
+        // restore it without writing beyond the registered range.
+        r.sp = 16000
+        precondition(SignalFrame.deliver(&r, handler: 4500, signal: 30,
+            maskLo: 0, maskHi: 0, trampoline: 4700, stack: (0x2003, 4096, 0), alternateTop: 0x3003))
+        let alternate = r.x2
+        precondition(r.sp == 0x3000 - 1056)
+        precondition(UserSpace.word(alternate + 904) == 0x2003)
+        precondition(UserSpace.word(alternate + 912) == 4096 && UserSpace.word(alternate + 920) == 0)
+        precondition(UserSpace.word(alternate + 824) == 0x2ff8) // mc_ptr on this stack
+        precondition(SignalFrame.restore(&r, address: alternate) != nil && r.sp == 16000)
+        // A nested signal cannot spill into an adjacent writable mapping.
+        r.sp = 0x2b00
+        precondition(!SignalFrame.deliver(&r, handler: 4500, signal: 30,
+            maskLo: 0, maskHi: 0, trampoline: 4700, stack: (0x2800, 4096, 1)))
+        precondition(r.sp == 0x2b00)
         print("ARM64 signal frame tests passed")
     }
 }

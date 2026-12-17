@@ -36,7 +36,7 @@ def build(clang, archive, image, probes=THREADS):
         subprocess.run(["tar", "-xJf", "-", "-C", root, "./usr/include", "./usr/lib",
                         "./lib", "./libexec"], stdin=source, check=True)
         for name, path in probes:
-            links = ["-pthread"] if name == "pthread" else []
+            links = ["-pthread"] if name in ("pthread", "altstack") else []
             subprocess.run([clang, f"--target={cpu}-unknown-freebsd15.2", f"--sysroot={root}",
                             "-fuse-ld=lld", *links, "-fPIE", "-pie", "-Wall", "-Werror",
                             path, "-o", root / (name + "-probe")], check=True)
