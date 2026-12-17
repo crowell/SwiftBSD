@@ -193,6 +193,16 @@ struct PackageStore {
             return true
         }
 
+        mutating func release(_ start: Int, _ count: Int) {
+            if count == 0 { return }
+            cursor = min(cursor, start)
+            for i in start..<(start + count) {
+                let mask: UInt64 = 1 << (i & 63)
+                precondition(bits[i >> 6] & mask != 0)
+                bits[i >> 6] &= ~mask
+            }
+        }
+
         mutating func allocate(_ count: Int, _ limit: Int) -> Int? {
             var run = 0
             while cursor < limit {
@@ -203,6 +213,30 @@ struct PackageStore {
             }
             return nil
         }
+    }
+
+    // The current map can be adjusted in place for small changes. Only
+    // treat it as reusable after a successful commit. A direct writer
+    // needs a new contiguous prefix and still plans the whole bank.
+    var mapped = false
+    var occupied = Space()
+
+    mutating func forget(_ i: Int) {
+        if mapped { occupied.release(Int(saved[i].first), Int(saved[i].count)) }
+        saved[i] = Place()
+    }
+
+    mutating func place(_ i: Int, _ n: Int, _ limit: Int) -> Bool {
+        let old = Int(saved[i].count), start = Int(saved[i].first)
+        if old == n { return true }
+        occupied.release(start, old)
+        if occupied.take(start, n, limit) {
+            saved[i].planned = UInt32(start)
+        } else {
+            guard let slot = occupied.allocate(n, limit), occupied.take(slot, n, limit) else { return false }
+            saved[i].planned = UInt32(slot)
+        }
+        return true
     }
 
     mutating func plan(_ files: DataVolume.FileView, _ active: Range<Int>, _ limit: Int) -> Bool {

@@ -474,6 +474,26 @@ struct PackagePoolTests {
             checkVolume { _, entries, _ in
                 precondition(entries[310].name.count == 0 && entries[35].size == 1)
             }
+            // A rejected newer bank can describe blocks beyond the
+            // older bank's active prefix. Reusing one of those slots
+            // must never free blocks from the recovered live map.
+            files[310].name = TemporaryFile.Name("bad".utf8Span.span)
+            files[310].parent = -4
+            precondition(disk.resize(310, 1, &files, bytes) == nil)
+            files[310].size = 1
+            disk.changed(310)
+            precondition(disk.commit(files, bytes))
+            let second = VirtioBlock.sectors / 2 + 1
+            let tail = VirtioBlock.writes[second + 257]!
+            let first = tail.span.littleWord(at: (310 - 32 - 256) * 512 + 48)
+            let payload = second + 1 + UInt64(DataVolume.records) + first * 128
+            VirtioBlock.writes[payload]![0] ^= 1
+            checkVolume { restored, entries, data in
+                precondition(entries[310].name.count == 0)
+                restored.changed(35)
+                precondition(restored.commit(entries, data))
+                restored.discard(310, &entries)
+            }
         }
         print("Expanded v7 sparse directory growth, mapped changes and trimming passed")
     }

@@ -289,6 +289,13 @@ struct DataVolume {
                 generation = candidate.generation
                 return true
             }
+            #if PACKAGES && XFCE
+            // A bad checksum can reject a bank after its block locations
+            // were decoded. The fallback may have a shorter directory.
+            if Self.expanded && candidate.generation > 0 {
+                for i in Self.slots { store.saved[i] = PackageStore.Place() }
+            }
+            #endif
         }
         for i in Self.slots { files[i] = TemporaryFile() }
         return false
@@ -725,6 +732,31 @@ struct DataVolume {
         bank + UInt64(1 + records + block * (slotBytes / 512))
     }
 
+    // Skip an entire group of 128 inodes already current in this bank.
+    private func nextRecord(_ cursor: inout Int, _ limit: Int, skipping mask: UInt8) -> Int? {
+        while cursor < limit {
+            let i = cursor
+            let j = (i - Self.slots.lowerBound) / 128
+            if parts[j].banks & mask == 0 {
+                cursor += 1
+                return i
+            }
+            cursor = Self.slots.lowerBound + (j + 1) * 128
+        }
+        return nil
+    }
+
+    private mutating func updateLayout(_ files: FileView, _ candidates: Range<Int>, _ bit: UInt8) -> Bool {
+        guard store.mapped && staged == nil && store.overwritten == 0 else { return false }
+        var cursor = candidates.lowerBound
+        while let i = nextRecord(&cursor, candidates.upperBound, skipping: bit) {
+            let file = files[i]
+            if !PackageStore.live(file) { store.forget(i); continue }
+            if !store.place(i, PackagePool.count(file.size), Self.blockCount) { return false }
+        }
+        return true
+    }
+
     // Refill the cache or copy an unchanged nonresident file across banks.
     // Always validate the complete payload before publishing the new copy.
     private mutating func transfer(_ i: Int, _ size: Int, caching first: Int,
@@ -874,7 +906,7 @@ struct DataVolume {
         if Self.expanded {
             if staged == i { store.staged = nil }
             store.used -= PackagePool.count(files[i].size)
-            store.saved[i] = PackageStore.Place()
+            store.forget(i)
         }
         pool.release(i, files[i].run)
         files[i].extent = 0
@@ -935,20 +967,32 @@ struct DataVolume {
         #if PACKAGES && XFCE
         let candidates = active
         let bit: UInt8 = start == 1 ? 1 : 2
+        var last = candidates.upperBound
+        while last > candidates.lowerBound && entries[last - 1].name.count == 0 { last -= 1 }
+        let directoryLength = max(1, last - candidates.lowerBound) * 512
         if Self.expanded {
             // Growing a short last chunk into a full one or trimming a
             // suffix requires fresh zeroed padding, even across sparse gaps.
-            var last = candidates.upperBound
-            while last > candidates.lowerBound && entries[last - 1].name.count == 0 { last -= 1 }
-            let length = max(1, last - candidates.lowerBound) * 512
             for j in 0..<parts.count {
-                let n = min(directory.count, max(0, length - j * directory.count))
+                let n = min(directory.count, max(0, directoryLength - j * directory.count))
                 if n != parts[j].length { parts[j] = DirectoryPart(length: n) }
             }
-            guard store.plan(entries, candidates, Self.blockCount) else { return false }
-            for i in candidates where PackageStore.live(entries[i]) {
-                if store.saved[i].first != store.saved[i].planned { invalidateDirectory(i) }
+            let incremental = updateLayout(entries, candidates, bit)
+            store.mapped = false
+            if !incremental {
+                guard store.plan(entries, candidates, Self.blockCount) else { return false }
+                store.occupied = PackageStore.Space()
+            }
+            var cursor = candidates.lowerBound
+            while let i = nextRecord(&cursor, candidates.upperBound, skipping: incremental ? bit : 0) {
                 let item = entries[i]
+                guard PackageStore.live(item) else {
+                    if !incremental { store.forget(i) }
+                    continue
+                }
+                if !incremental && !store.occupied.take(Int(store.saved[i].planned),
+                    PackagePool.count(item.size), Self.blockCount) { return false }
+                if store.saved[i].first != store.saved[i].planned { invalidateDirectory(i) }
                 if staged == i {
                     guard store.saved[i].planned == 0 else { return false }
                     var sum = UInt32.max
@@ -967,7 +1011,6 @@ struct DataVolume {
                 }
             }
         }
-        var directoryLength = 512
         #else
         let candidates = Self.slots
         let directoryLength = directory.count
@@ -978,10 +1021,14 @@ struct DataVolume {
         #else
         let pos = 0
         #endif
-        for i in candidates where entries[i].name.count > 0 {
+        var cursor = candidates.lowerBound
+        while cursor < candidates.upperBound {
+            let i = cursor
+            cursor += 1
             let absolute = (i - Self.slots.lowerBound) * 512
             #if PACKAGES && XFCE
-            while absolute - pos >= directory.count {
+            if absolute >= directoryLength { break }
+            if absolute - pos == directory.count {
                 guard let crc = writeDirectory(directory.span, to: start, at: pos, after: directoryCRC) else { return false }
                 directoryCRC = crc
                 pos += directory.count
@@ -989,10 +1036,13 @@ struct DataVolume {
                     directory = Directory(repeating: 0)
                 }
             }
-            directoryLength = absolute + 512
-            if Self.expanded && parts[pos / directory.count].banks & bit != 0 { continue }
+            if Self.expanded && parts[pos / directory.count].banks & bit != 0 {
+                cursor = i + directory.count / 512
+                continue
+            }
             #endif
             let item = entries[i]
+            if item.name.count == 0 { continue }
             let backing = item.backing(i)
             let kind: UInt8 = item.isDirectory ? 1 : item.isSymlink ? 2 : item.linked != nil ? 3 : 0
             guard item.attributes.uid < UInt32.max, item.attributes.gid < UInt32.max,
@@ -1156,17 +1206,21 @@ struct DataVolume {
         // even when the final header write fails.
         let flushed: UInt8 = start == 1 ? 1 : 2
         #if XFCE
-        if Self.expanded {
-            for j in 0..<PackagePool.count(directoryLength) { parts[j].banks |= flushed }
-        }
         store.staged = nil
         store.overwritten = 0
-        for i in candidates where entries[i].name.count > 0 || (Self.expanded && PackageStore.live(entries[i])) {
+        cursor = candidates.lowerBound
+        while let i = nextRecord(&cursor, candidates.upperBound, skipping: Self.expanded ? bit : 0) {
+            let item = entries[i]
+            guard item.name.count > 0 || (Self.expanded && PackageStore.live(item)) else { continue }
             if Self.expanded {
                 store.saved[i].first = store.saved[i].planned
-                store.saved[i].count = UInt32(PackagePool.count(entries[i].size))
+                store.saved[i].count = UInt32(PackagePool.count(item.size))
             }
-            for b in entries[i].run { pool.blocks[b].banks |= flushed }
+            for b in item.run { pool.blocks[b].banks |= flushed }
+        }
+        if Self.expanded {
+            store.mapped = true
+            for j in 0..<PackagePool.count(directoryLength) { parts[j].banks |= flushed }
         }
         #else
         for i in Self.slots {
