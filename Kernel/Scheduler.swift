@@ -767,6 +767,7 @@ struct Scheduler {
         detachMap(&task)
         task.traceMask = nil
         task.state = .zombie(status)
+        Kqueue.exited(pid, status)
         if task.waitByPID && task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
         for i in 0..<slots.count {
             if slots[i]?.process.ppid == pid {
@@ -1249,8 +1250,17 @@ struct Scheduler {
                 else if task.process.jid != 0 { result = jails.sysctl(r, jid: task.process.jid) }
                 else { result = task.process.dispatch(r) }
             case 560: // kevent, consume changes only on the initial syscall
+                let pid = task.process.pid, jid = task.process.jid
+                let restricted = task.process.fs.capabilityMode
                 let check = task.process.fs.kevent(r, wait: &task.eventWait, wakeAt: &task.timeout,
-                                                    retry: retrying, now: clock_ticks(), hz: SystemInfo.frequency)
+                                                   retry: retrying, now: clock_ticks(), hz: SystemInfo.frequency) { id in
+                    if restricted { return .restricted }
+                    if id == pid { return .live }
+                    guard id > 0, id <= slots.count, let target = slots.span[Int(id) - 1],
+                          jid == 0 || jid == target.process.jid else { return .missing }
+                    if case .zombie(let status) = target.state { return .exited(status) }
+                    return .live
+                }
                 if !retrying && r.x2 != 0 { wakeIO() }
                 guard let check else {
                     task.state = .io

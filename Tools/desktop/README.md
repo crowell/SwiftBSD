@@ -36,14 +36,14 @@ networking has no port forwards. The disk defaults to `.local/data.raw`
 and can be changed with `--data-disk PATH` or `DATA_DISK=path`. Only `/data`
 persists, with 96 entries and up to 64 KiB per file. Use one VM at a time per disk.
 
-For a 3 GiB [package desktop](../../README.md#install-from-xfce-terminal),
-use `python3 Tools/run.py --packages --online --apps --fetch`. It has its
-own per-architecture data disk, writable additions to `/usr/local` and
-a persistent package database. Try `pkg install -y zip jq` in Xfce
-Terminal. This mode enables QEMU user networking even for headless tests
-and starts a temporary host repository on IPv4 loopback. Only the host
-downloads and verifies the full signed quarterly catalogue. Omit `--online`
-to use just the staged packages.
+For the 3 GiB [package desktop](../../README.md#install-from-xfce-terminal),
+use `python3 Tools/run.py --packages --apps --fetch`. It has a dedicated
+disk per architecture, writable additions to `/usr/local` and a persistent
+package database. In Xfce Terminal try `pkg update -f` and
+`pkg install -y neovim vim`. The guest connects directly to FreeBSD
+quarterly, selects its own mirrors and checks repository signatures.
+Select `--local` for the small offline repository. Headless tests use
+that repository unless explicitly started with `--online`.
 
 The single-user profile starts a shell directly from init. Both profiles
 use the guest shell to start the packaged Xorg server and execute

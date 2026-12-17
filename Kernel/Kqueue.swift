@@ -12,6 +12,10 @@ struct Kqueue {
         var ready = false
         var revision: UInt64?
     }
+    enum ProcessState { case live, exited(UInt16), missing, restricted }
+    typealias ProcessProbe = (UInt64) -> ProcessState
+    private static let process: Int16 = -5
+    private static let exit: UInt32 = 0x8000_0000
     typealias Probe = (Int, Bool) -> Status?
     private static let read: Int16 = -1, write: Int16 = -2, timer: Int16 = -7, user: Int16 = -11
     private static let add: UInt16 = 1, delete: UInt16 = 2, enable: UInt16 = 4, disable: UInt16 = 8
@@ -105,6 +109,25 @@ struct Kqueue {
             }
         }
     }
+    // Latch the wait status while the PID still denotes this process.
+    // Reaping and reuse of that slot cannot replace a pending event.
+    static func exited(_ pid: UInt64, _ status: UInt16) {
+        access { pool in
+            for i in 0..<pool.queues.count where pool.queues[i].id != 0 {
+                pool.queues[i].recordExit(pid, status)
+            }
+        }
+    }
+
+    private mutating func recordExit(_ pid: UInt64, _ status: UInt16) {
+        for i in 0..<notes.count {
+            guard let note = notes[i], !note.triggered, note.event.filter == Self.process,
+                  note.event.ident == pid else { continue }
+            notes[i]?.event.data = UInt64(status)
+            notes[i]?.triggered = true
+        }
+    }
+
     static func readable(_ index: Int, now: UInt64, next: inout UInt64?, probe: Probe) -> Bool {
         access { pool in pool.queues[index].hasEvent(now, &next, probe) }
     }
@@ -125,7 +148,8 @@ struct Kqueue {
         return (value / units) * hz + fraction
     }
 
-    private mutating func change(_ event: Event, _ now: UInt64, _ hz: UInt64, _ probe: Probe) -> UInt64 {
+    private mutating func change(_ event: Event, _ now: UInt64, _ hz: UInt64,
+                                 _ target: ProcessProbe, _ probe: Probe) -> UInt64 {
         let flags = event.flags
         guard flags & ~0x2ff == 0, flags & 3 != 3, flags & 12 != 12 else { return 22 }
         var match: Int?, empty: Int?
@@ -154,6 +178,17 @@ struct Kqueue {
                 guard event.ident < 0x8000_0000, let status = probe(Int(event.ident), event.filter == Self.write)
                 else { return 9 }
                 guard event.options == 0, flags & Self.clear == 0 || status.revision != nil else { return 45 }
+            case Self.process:
+                guard event.options == Self.exit else { return 45 }
+                note.event.flags |= Self.clear
+                switch target(event.ident) {
+                case .missing: return 3
+                case .restricted: return 94
+                case .live: break
+                case .exited(let status):
+                    note.event.data = UInt64(status)
+                    note.triggered = true
+                }
             case Self.timer:
                 let units: UInt64
                 switch event.options {
@@ -203,6 +238,9 @@ struct Kqueue {
             }
             if status.eof { event.flags |= 0x8000 }
             event.data = status.data
+        case process:
+            guard note.triggered else { return nil }
+            event.flags |= 0x8000 | once // EV_EOF and EV_ONESHOT
         case timer:
             guard let due = note.due, now >= due else { return nil }
             let elapsed = now - due
@@ -220,15 +258,15 @@ struct Kqueue {
     }
 
     static func call(_ index: Int, _ r: UserFrame, wait: inout Wait, wakeAt: inout UInt64?,
-                     retry: Bool, now: UInt64, hz: UInt64, probe: Probe) -> ResultCode? {
+                     retry: Bool, now: UInt64, hz: UInt64, target: ProcessProbe, probe: Probe) -> ResultCode? {
         access { pool in
             pool.queues[index].scan(r, wait: &wait, wakeAt: &wakeAt, retry: retry,
-                                   now: now, hz: hz, probe: probe)
+                                   now: now, hz: hz, target: target, probe: probe)
         }
     }
 
     private mutating func scan(_ r: UserFrame, wait: inout Wait, wakeAt: inout UInt64?,
-                               retry: Bool, now: UInt64, hz: UInt64, probe: Probe) -> ResultCode? {
+                               retry: Bool, now: UInt64, hz: UInt64, target: ProcessProbe, probe: Probe) -> ResultCode? {
         let changes = r.x2 & 0xffff_ffff, outputs = r.x4 & 0xffff_ffff
         guard changes <= 1024, outputs <= 0x7fff_ffff else { return .error(22) }
         guard r.x1 <= .max - changes * 64, r.x3 <= .max - min(outputs, 1024) * 64 else { return .error(14) }
@@ -253,7 +291,7 @@ struct Kqueue {
             }
             for i in 0..<changes {
                 guard var event = Event.load(r.x1 + i * 64) else { return .error(14) }
-                let error = change(event, now, hz, probe)
+                let error = change(event, now, hz, target, probe)
                 if error == 0 && event.flags & Self.receipt == 0 { continue }
                 guard n < outputs else { return .error(error == 0 ? 22 : error) }
                 event.flags = 0x4000

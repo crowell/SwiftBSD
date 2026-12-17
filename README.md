@@ -33,46 +33,54 @@ Use trusted content only. This is an experimental OS. See the
 ## Install from Xfce Terminal
 
 ```sh
-python3 Tools/run.py --packages --online --apps --fetch
+python3 Tools/run.py --packages --apps --fetch
 ```
 
 Add `--bootstrap-swift` on first setup if needed. On Apple silicon this
 boots ARM64 with HVF. Add `--arch x86_64` for Intel emulation. The 3 GiB
 guest runs FreeBSD rc, starts Xfce and opens Terminal and Dillo.
-In the guest terminal try
+The launcher should print **FreeBSD quarterly via guest HTTPS**.
+In Xfce Terminal try
 
 ```sh
-pkg install -y zip jq
-echo '[21,21]' | jq -M add
-pkg install -y fd-find
-fd -j 1 '^xfce4-terminal$' /usr/local/bin
-pkg check -s -a
+pkg update -f
+pkg search -q '^neovim-'
+pkg install -y neovim vim
+nvim --version
+vim --version
+df -hi /data
 ```
 
-Press Return **in the host terminal** for an orderly shutdown. Launch
-again to reuse the installed files and package database on
-`.local/xfce-pkg-arm64.raw` or `.local/xfce-pkg-x86_64.raw`. Add `--smoke`
-for a headless install, execution, reboot and removal test on a disposable disk.
+**If pkg prints “Updating Local repository catalogue”**, shut down the
+old guest by pressing Return in the host terminal. Update your checkout
+and run the command above. The new interactive package desktop uses
+`FreeBSD-ports` by default. It has its own persistent disk at
+`.local/xfce-repo-arm64.raw` or `.local/xfce-repo-x86_64.raw`.
+Use `--local` to reopen the older `.local/xfce-pkg-<arch>.raw` disk with
+just the staged subset. Adding `--include zip --fetch` also selects local
+mode. Back up older disks before opening them with this version. New
+snapshots use an expanded directory format.
 
-With `--online`, the host verifies a fresh signed FreeBSD 15 quarterly
-catalogue at startup. A guest shell wrapper requests exact names and their
-dependencies through an ephemeral loopback HTTP service. The host fetches
-archives over HTTPS and checks them against the signed catalogue before
-serving them. FreeBSD pkg-static handles the transaction inside the guest.
-This trusts the host and local transport. Only `pkg install` selects a live
-subset. Other repository operations, including search and update, see the
-staged subset. Omit `--online` to use only staged packages. Add
-`--include zip --fetch` to stage an extra package.
+The guest runs the release's pkg-static binary directly. Its FreeBSD
+configuration selects quarterly mirrors over IPv4 HTTPS and authenticates
+the catalogue with the guest's trusted fingerprints. Package downloads
+use QEMU user networking. No host package service is involved. The host
+still prepares the initial FreeBSD, Xfce and pkg image. The guest skips
+kernel modules and the optional reverse file index used by `pkg rwhich`.
+The temporary directory for pkg is on the package disk.
 
-Use small, trusted packages. Scripts run as root. The desktop image is
-read-only and its preinstalled files cannot be replaced. The writable
-overlay supports 320 persistent entries, including directories and the
-package database. Six files may grow beyond 2 MiB, up to 16 MiB each.
-Keep the kernel and disk tools together when using these larger files.
-Older builds can reject the snapshot or fall back to an earlier one.
-Large packages, upgrades and packages needing unsupported
-filesystem features or services can fail. The experimental guest is
-unsuitable for running untrusted software.
+Press Return **in the host terminal** to sync and shut down. Launch
+again to reuse installed software. Use `--online --smoke` for the live
+test on a disposable disk. A plain `--smoke` uses staged packages only.
+
+**Capacity and compatibility.** The disk has 736 MiB shared by 8,192
+entries, including directories, the database and cached archives. There
+is no separate 16 MiB file ceiling. Allocation uses 64 KiB blocks and
+a file needs a contiguous run. Use `df -hi /data` to check both space
+and free entries. The base and bundled Xfce libraries are read-only.
+Some packages need more memory, write access outside the overlay,
+unsupported services or additional kernel features. Package scripts
+run as root. Only use software you trust.
 
 ## Install FreeBSD packages in a serial guest
 

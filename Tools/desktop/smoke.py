@@ -233,6 +233,28 @@ def xeyes(console, directory):
     input_events(console, directory, frame)
 
 
+def editors(console):
+    # Exercise the package client and normal interactive editors on an
+    # Xfce Terminal PTY. Commands only exit after saving an actual buffer.
+    import shlex
+    for command in (
+        'pkg install -qy neovim vim >/tmp/edit-install 2>&1 || exit 1',
+        'nvim -u NONE -i NONE -n -c \'call setline(1, "Neovim")\' -c "wq! /data/nvim-test" || exit 2',
+        'vim -Nu NONE -i NONE -n -c \'call setline(1, "Vim")\' -c "wq! /data/vim-test" || exit 3',
+    ):
+        console.run("echo " + shlex.quote(command) + " >>/tmp/edit-test", quiet=True)
+    console.send("""xfce4-terminal --disable-server -x /bin/sh -c 'sh /tmp/edit-test; echo $? >/tmp/edit-status' &""")
+    console.run("i=0; while ! test -s /tmp/edit-status && test $i -lt 420; do sleep 1; i=$((i+1)); done")
+    console.run('cat /tmp/edit-install /tmp/edit-status && test "$(cat /tmp/edit-status)" = 0')
+    check_editors(console)
+    print("PASS FreeBSD pkg installed Neovim and Vim and both saved files in Xfce Terminal")
+
+
+def check_editors(console):
+    console.run("pkg info -e neovim && pkg info -e vim")
+    console.run("cat /data/nvim-test /data/vim-test", b"\nNeovim\nVim\n")
+
+
 def graphics(console, directory, args, http=None):
     if args.xfce:
         from session import prepare, launch, exercise, check_http
@@ -274,6 +296,7 @@ def graphics(console, directory, args, http=None):
                 # v3 slot. Retain it for an independent process after reboot.
                 console.run("pkg install -y fd-find && pkg check -s fd-find")
                 console.run("fd --color=never -j 1 -t f '^xfce4-terminal$' /usr/local/bin", b"\n/usr/local/bin/xfce4-terminal\n")
+                editors(console)
             console.run("sync")
         if http is not None:
             check_http(console, directory, http)
@@ -339,7 +362,7 @@ def smoke(args, directory, work):
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
-        session.deadline = time.monotonic() + (600 if args.online else 360 if args.xfce else 120)
+        session.deadline = time.monotonic() + (1000 if args.online else 360 if args.xfce else 120)
         console = Console(session, reader, sender, started)
         try:
             if args.system:
@@ -374,6 +397,7 @@ def smoke(args, directory, work):
                 console.run("echo '[21,21]' | /usr/local/bin/jq -M add", b"\n42\n")
                 if args.online:
                     catalogue_check(console)
+                    check_editors(console)
                     console.run("/usr/local/bin/fd --color=never -j 1 -t f '^jq$' /usr/local/bin", b"\n/usr/local/bin/jq\n")
                     console.run("pkg delete -y fd-find")
                 console.run("pkg delete -y jq && pkg autoremove -y && sync")

@@ -164,7 +164,7 @@ owns these pages. Other profiles do not reserve this window.
 
 The Xfce package profile uses serial `SwiftBSD-pkg3` and a 1536 MiB
 sparse disk. The supervisor window holds 16 MiB of temporary data and
-736 MiB shared by 2,048 persistent entries. Each regular file or symlink
+736 MiB shared by 8,192 persistent entries. Each regular file or symlink
 occupies a contiguous run of 64 KiB blocks. Empty files and directories
 consume no payload. Appends normally claim adjacent blocks. If that fails,
 the allocator relocates the file or compacts its neighbours. Mappings pin
@@ -173,15 +173,18 @@ the blocks they reference. A required move of a mapped file returns
 total free space across pinned runs is larger.
 
 The v3 drive identity and bank offsets stay fixed. The kernel can read
-both the original `SBSDBNK3` fixed slots and the six-extent variant. It
-publishes `SBSDBNK4` snapshots in the inactive bank. After the first write
+the original `SBSDBNK3` fixed slots, the six-extent variant and the
+2,048-record `SBSDBNK4` format. It publishes `SBSDBNK5` snapshots in the inactive bank. After the first write
 use the updated kernel and validator. Older versions may reject the new
 snapshots or fall back to a stale one.
 
-A bank 4 header authenticates the directory prefix length in the high
+A bank 4 or 5 header records the directory prefix length in the high
 32 bits of the directory checksum field. The low 32 bits hold its CRC32.
 Each 512-byte record stores the first payload block at byte 48, measured
-from the end of the reserved 2,048-record directory. The payload checksum
+from the end of the reserved directory. The kernel streams at most 64 KiB
+of directory data at once and updates the CRC as each chunk passes. A
+slot index rebuilt on mount hashes parent IDs and names. Lookups compare
+the exact parent and bytes of each candidate. The payload checksum
 is the CRC32 of the ordered little-endian block CRC32 values. The final
 partial block covers exactly the file length. The kernel invalidates both
 bank copies of changed blocks and recomputes only their checksums.
@@ -212,13 +215,26 @@ and pointer packets through `/dev/sysmouse`. Its Unix socket lives under
 `/tmp/.X11-unix`. The [Xorg tests](Tools/desktop/README.md)
 exercise real FreeBSD packages on a dedicated single-user image.
 
-The Xfce kernels use 640 MiB frame pools. The ARM64 pool
+The Xfce kernels without package storage use 640 MiB frame pools. The ARM64 pool
 starts at `0x48000000` and ends at the 256 MiB supervisor alias at
 `0x70000000`. The x86_64 pool spans `[0x18000000, 0x40000000)`
 with a separate virtual alias at `0x80000000`. Each kernel adds an mmap arena at `[0x0a200000, 0x10000000)` while
 keeping the stack, signal trampoline and privileged device mappings in
 place. The HVF link selects GICv3 and the virtual timer interrupt on PPI 27.
 A polled virtio entropy queue supplies randomness when RNDR is unavailable.
+
+The package desktop has 768 MiB of user frames. Large anonymous mappings
+fit in the 640 MiB virtual interval from `0x18000000` to `0x40000000`,
+separate from the supervisor and device gap. The active address space
+has a supervisor alias at 4 GiB. On amd64 the low 640 MiB of physical
+frames are also accessible at physical address plus 5 GiB. The read-only
+image starts at `0x48000000` on amd64 and `0x80000000` on ARM64.
+Each process tracks the highest installed leaf to bound fork and exit
+scans. Anonymous PROT_NONE reservations defer physical commitment.
+Private scratch pages can alternate between RW and RX for runtimes
+such as LuaJIT. Writable and executable permissions remain mutually
+exclusive. ARM64 exposes CTR_EL0 and cache maintenance by virtual
+address, and synchronizes code when granting execute permission.
 
 A thread gets its own trap frame, TLS pointer, signal mask and wait state.
 The scheduler rotates runnable threads inside each process while sharing
