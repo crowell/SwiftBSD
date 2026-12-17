@@ -30,6 +30,67 @@ struct AnonymousMemory {
     // the physical frame pool has a separate direct map above 4 GiB.
     static let highStart: UInt64 = 0x1800_0000
     static let upperBound: UInt64 = 0x4000_0000
+
+    // Sparse reservations sit above all kernel, device and alias mappings.
+    // Keep virtual ownership independent of the backing page table pool.
+    static let sparseStart: UInt64 = 8 << 30
+    static let sparseEnd: UInt64 = 12 << 30
+    private var reservations = InlineArray<16, Range<UInt64>?>(repeating: nil)
+
+    mutating func reserveSparse(_ length: UInt64, flags: UInt64) -> UInt64? {
+        guard length > 0, length <= Self.sparseEnd - Self.sparseStart,
+              flags == 0x1002 || flags == 0x1000 else { return nil }
+        let size = (length + 4095) & ~4095
+        var start = Self.sparseStart
+        var vacant: Int?
+        // Jump to the end of each collision. There are at most 16.
+        while start <= Self.sparseEnd - size {
+            var next = start
+            for i in 0..<reservations.count {
+                guard let used = reservations[i] else { vacant = i; continue }
+                if start < used.upperBound && start + size > used.lowerBound { next = max(next, used.upperBound) }
+            }
+            if next == start {
+                guard let vacant else { return nil }
+                reservations[vacant] = start..<(start + size)
+                return start
+            }
+            start = next
+        }
+        return nil
+    }
+
+    func sparseRange(_ address: UInt64, _ length: UInt64) -> Range<UInt64>? {
+        guard address >= Self.sparseStart, address < Self.sparseEnd, address & 4095 == 0,
+              length > 0, length <= Self.sparseEnd - address else { return nil }
+        let limit = (address + length + 4095) & ~4095
+        for i in 0..<reservations.count {
+            if let entry = reservations[i], entry.contains(address), limit <= entry.upperBound {
+                return address..<limit
+            }
+        }
+        return nil
+    }
+
+    mutating func releaseSparse(_ range: Range<UInt64>) -> Bool {
+        for i in 0..<reservations.count {
+            guard let old = reservations[i], old.contains(range.lowerBound),
+                  range.upperBound <= old.upperBound else { continue }
+            if old.lowerBound == range.lowerBound {
+                reservations[i] = range.upperBound == old.upperBound ? nil : range.upperBound..<old.upperBound
+            } else {
+                if range.upperBound < old.upperBound {
+                    var slot = 0
+                    while slot < reservations.count && reservations[slot] != nil { slot += 1 }
+                    guard slot < reservations.count else { return false }
+                    reservations[slot] = range.upperBound..<old.upperBound
+                }
+                reservations[i] = old.lowerBound..<range.lowerBound
+            }
+            return true
+        }
+        return false
+    }
     #elseif XFCE
     static let highStart: UInt64 = 0x0a20_0000
     static let upperBound: UInt64 = 0x1000_0000

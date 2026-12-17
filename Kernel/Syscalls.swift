@@ -302,10 +302,29 @@ struct Process {
             anon = memory
             return .value(va)
         }
+        #if PACKAGES && XFCE
+        if prot == 0, r.x1 >= 512 << 20, fd == 0xffff_ffff, r.x5 == 0,
+           options == 0x1002 || options == 0x1000 {
+            guard !wireFuture, let start = anon.reserveSparse(r.x1, flags: options) else { return .error(12) }
+            self.memory.mapped(r.x1, reservation: true)
+            return .value(start)
+        }
+        if options == 0x1012 && r.x0 >= AnonymousMemory.sparseStart {
+            guard fd == 0xffff_ffff, r.x5 == 0, !wireFuture,
+                  let range = anon.sparseRange(r.x0, r.x1) else { return .error(22) }
+            if prot == 0 {
+                self.memory.resident -= UserSpace.resetSparse(range)
+                return .value(r.x0)
+            }
+            guard prot == 1 || prot == 3 || prot == 5 else { return .error(22) }
+            guard UserSpace.prepareSparse(range) else { return .error(12) }
+        }
+        #endif
         if options == 0x1012 { // fixed anonymous overlay of a reservation
             var error: UInt64 = 22
             guard fd == 0xffff_ffff, r.x5 == 0,
                   UserSpace.installMapping(r.x0, r.x1, prot, nil, replacing: true,
+                                           removed: { self.memory.resident -= $0 },
                                            outOfMemory: { error = 12 })
             else { return .error(error) }
             self.memory.mapped(r.x1, reservation: prot == 0, replacing: true)
@@ -418,6 +437,23 @@ struct Process {
         case 75: return UserSpace.advise(r.x0, r.x1, behavior: r.x2 & 0xffff_ffff)
         case 78: return UserSpace.queryMapping(r.x0, r.x1, flags: 0, vector: r.x2)
         case 73, 74:
+            #if PACKAGES && XFCE
+            if r.x0 >= AnonymousMemory.sparseStart {
+                guard let range = anon.sparseRange(r.x0, r.x1) else { return .error(22) }
+                if r.x8 == 73 {
+                    guard anon.releaseSparse(range) else { return .error(12) }
+                    memory.resident -= UserSpace.resetSparse(range)
+                    memory.virtual -= range.upperBound - range.lowerBound
+                    return .value(0)
+                }
+                if r.x2 == 0 {
+                    UserSpace.hideSparse(range)
+                    return .value(0)
+                }
+                guard r.x2 == 1 || r.x2 == 3 || r.x2 == 5 else { return .error(22) }
+                guard UserSpace.prepareSparse(range, pageInSwap: r.x2 == 5) else { return .error(12) }
+            }
+            #endif
             var error: UInt64 = 22
             var added: UInt64 = 0
             let ok = UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2,

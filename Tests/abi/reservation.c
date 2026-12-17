@@ -44,6 +44,18 @@ main(void)
     CHECK(waitpid(pid, &status, 0) == pid && status == 0);
     CHECK(mprotect(p + 8 * page, page, rw) == 0);
     CHECK(p[8 * page] == 0 && p[page] == 42);
+    // A JIT decommits a run by replacing it with PROT_NONE. Unlike
+    // mprotect, this discards data. Recommit through both interfaces.
+    const int rx = PROT_READ | PROT_EXEC;
+    CHECK(mmap(p + page, 3 * page, PROT_NONE, flags | MAP_FIXED, -1, 0) == p + page);
+    CHECK(mprotect(p + page, page, rx) == 0 && p[page] == 0);
+    CHECK(mmap(p + 2 * page, page, rx, flags | MAP_FIXED, -1, 0) == p + 2 * page);
+    CHECK(p[2 * page] == 0 && p[4 * page] == 7);
+    CHECK(mprotect(p + page, 3 * page, rw) == 0);
+    p[2 * page] = 13;
+    CHECK(mprotect(p + page, 3 * page, rx) == 0 && p[2 * page] == 13);
+    CHECK(mmap(p + 2 * page, 2 * page, rw, flags | MAP_FIXED, -1, 0) == p + 2 * page);
+    CHECK(p[2 * page] == 0 && p[4 * page] == 7);
     CHECK(munmap(p, 16 * page) == 0);
     puts("reservation probe passed");
     return 0;

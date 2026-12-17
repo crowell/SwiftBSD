@@ -323,6 +323,9 @@ enum UserSpace {
             RAM.set(volume + i * 8, (0x4000_0000 + i * block) | 0x81 | nx)
         }
         #endif
+        #if XFCE && PACKAGES
+        setupSparse()
+        #endif
         enable_mmu(root)
         initializeTables()
         initialize_user()
@@ -378,6 +381,9 @@ enum UserSpace {
         for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
             RAM.set(high + 8 * (i & 511), i * block | normal | 1 | pxn | uxn)
         }
+        #endif
+        #if XFCE && PACKAGES
+        setupSparse()
         #endif
         enable_mmu(root)
         initializeTables()
@@ -463,7 +469,7 @@ enum UserSpace {
 
     static func guardBranches(_ address: UInt64, _ count: UInt64) -> ResultCode {
         if count == 0 { return .value(0) }
-        guard address < end, count <= end - address else { return .error(22) }
+        guard address < end, inTables(address, count) else { return .error(22) }
         // As in FreeBSD pmap_bti_set(), validate even on CPUs without BTI.
         guard arm64_has_bti() != 0 else { return .value(0) }
         let limit = (address + count + mask) & ~mask
@@ -554,6 +560,9 @@ enum UserSpace {
         #endif
         let flags: UInt64 = 3
         #endif
+        #if XFCE && PACKAGES
+        switchSparse(leaves, active: false)
+        #endif
         // Break before make. Invalidate both views before changing the PAs.
         #if XFCE
         // Preserve the EL1-only GIC, UART, RTC and virtio block mappings.
@@ -574,6 +583,9 @@ enum UserSpace {
             RAM.set(userDirectory + i * 8, table | flags)
             RAM.set(kernelDirectory + i * 8, (table + tableBytes) | 3)
         }
+        #if XFCE && PACKAGES
+        switchSparse(next, active: true)
+        #endif
         RAM.set(current, next)
         #if arch(arm64)
         RAM.set(current + 8, guardBase(index))
@@ -582,7 +594,183 @@ enum UserSpace {
         sync_code()
     }
 
-    private static func slot(_ va: UInt64) -> UInt64 { leaves + va / page * 8 }
+    #if XFCE && PACKAGES
+    // The kernel/MMIO hole in the low user arena never has user or alias
+    // directory entries. Its 128 unused pairs of leaf tables can instead
+    // serve any 128 distinct 2 MiB slices of the high sparse arena. The
+    // physical frames and COW accounting stay in the normal VM paths.
+    private static let sparseDirectory = root + 0x10000
+    private static let sparseSlots = (AnonymousMemory.highStart - stackTop) / block
+    private static let sparseLists = sparseDirectory + 8 * page
+
+    private static func sparseList(_ table: UInt64) -> UInt64 {
+        sparseLists + (table - tables) / (2 * tableBytes) * sparseSlots * 8
+    }
+
+    private static func setupSparse() {
+        precondition(sparseLists + pidMax * sparseSlots * 8 <= current)
+        RAM.zero(sparseDirectory, 8 * page + pidMax * sparseSlots * 8)
+        for i in 0..<UInt64(8) {
+            let entry = sparseDirectory + i * page
+            #if arch(x86_64)
+            RAM.set(low + (8 + i) * 8, entry | (i < 4 ? 7 : 3 | nx))
+            #else
+            RAM.set(root + (8 + i) * 8, entry | 3)
+            #endif
+        }
+    }
+
+    private static func sparseEntry(_ va: UInt64) -> UInt64 {
+        precondition(va >= AnonymousMemory.sparseStart && va < AnonymousMemory.sparseEnd)
+        return sparseDirectory + ((va - AnonymousMemory.sparseStart) / block) * 8
+    }
+
+    private static func setSparse(_ address: UInt64, _ table: UInt64) {
+        let entry = sparseEntry(address)
+        #if arch(x86_64)
+        let access: UInt64 = 7
+        #else
+        let access: UInt64 = 3
+        #endif
+        RAM.set(entry, table == 0 ? 0 : table | access)
+        RAM.set(entry + 4 * page, table == 0 ? 0 : (table + tableBytes) | 3)
+    }
+
+    private static func switchSparse(_ table: UInt64, active: Bool) {
+        if table == 0 || pageCount(table) <= stackTop / page { return }
+        let list = sparseList(table)
+        for i in 0..<sparseSlots {
+            let va = RAM.get(list + i * 8)
+            if va != 0 { setSparse(va, active ? table + (stackTop / block + i) * page : 0) }
+        }
+    }
+
+    static func prepareSparse(_ range: Range<UInt64>, pageInSwap: Bool = true) -> Bool {
+        let list = sparseList(leaves)
+        let first = range.lowerBound & ~(block - 1)
+        var needed: UInt64 = 0
+        var va = first
+        while va < range.upperBound {
+            if RAM.get(sparseEntry(va)) == 0 { needed += 1 }
+            va += block
+        }
+        if needed == 0 { return true }
+        var available: UInt64 = 0
+        for i in 0..<sparseSlots where RAM.get(list + i * 8) == 0 { available += 1 }
+        guard needed <= available else { return false }
+        // A failed commit must not strand empty tables. Only inspect
+        // existing leaves under pressure. MAP_FIXED and RX need a frame
+        // for a swapped page, whereas ordinary mprotect can keep it.
+        if (range.upperBound - range.lowerBound) / page > UInt64(free) {
+            var required = 0
+            va = range.lowerBound
+            while va < range.upperBound {
+                if RAM.get(sparseEntry(va)) == 0 || RAM.get(slot(va)) == uncommitted ||
+                   (pageInSwap && onSwap(RAM.get(slot(va) + tableBytes) & addressMask)) {
+                    required += 1
+                    if required > free { return false }
+                }
+                va += page
+            }
+        }
+        var i: UInt64 = 0
+        va = first
+        while va < range.upperBound {
+            if RAM.get(sparseEntry(va)) == 0 {
+                while RAM.get(list + i * 8) != 0 { i += 1 }
+                let offset = stackTop / block + i
+                let table = leaves + offset * page
+                for j in 0..<UInt64(512) { RAM.set(table + j * 8, uncommitted) }
+                RAM.set(list + i * 8, va)
+                let bound = boundWord(leaves)
+                RAM.set(bound, max(RAM.get(bound), (offset + 1) * 512))
+                setSparse(va, table)
+            }
+            va += block
+        }
+        flush_tlb()
+        return true
+    }
+
+    // mprotect(PROT_NONE) preserves committed data and requires no new
+    // leaf tables, even when the reservation spans gigabytes. Only private
+    // anonymous pages can be committed in this arena.
+    static func hideSparse(_ range: Range<UInt64>) {
+        let list = sparseList(leaves)
+        for i in 0..<sparseSlots {
+            let start = RAM.get(list + i * 8)
+            if start == 0 || start >= range.upperBound || start + block <= range.lowerBound { continue }
+            var va = max(start, range.lowerBound)
+            let limit = min(start + block, range.upperBound)
+            while va < limit {
+                let leaf = slot(va)
+                let bits = RAM.get(leaf)
+                if bits & 1 != 0 { RAM.set(leaf, UserPage.inaccessible | (bits & wired)) }
+                va += page
+            }
+        }
+        flush_tlb()
+    }
+
+    // Remove only materialized pages. A partial unmap leaves the rest of
+    // its slice and any adjacent reservations intact. Empty tables return
+    // to this process's pool, with both views detached before reuse.
+    static func resetSparse(_ range: Range<UInt64>) -> UInt64 {
+        var removed: UInt64 = 0
+        let list = sparseList(leaves)
+        for i in 0..<sparseSlots {
+            let start = RAM.get(list + i * 8)
+            if start == 0 || start >= range.upperBound || start + block <= range.lowerBound { continue }
+            let table = leaves + (stackTop / block + i) * page
+            var empty = true
+            for j in 0..<UInt64(512) {
+                let leaf = table + j * 8
+                if RAM.get(leaf) == uncommitted { continue }
+                if !range.contains(start + j * page) { empty = false; continue }
+                release(leaf)
+                RAM.set(leaf, uncommitted)
+                removed += page
+            }
+            if empty {
+                setSparse(start, 0)
+                RAM.set(list + i * 8, 0)
+                RAM.zero(table, page)
+            }
+        }
+        flush_tlb()
+        return removed
+    }
+    #endif
+
+    private static func slot(_ va: UInt64) -> UInt64 {
+        #if XFCE && PACKAGES
+        if va >= AnonymousMemory.sparseStart {
+            let table = RAM.get(sparseEntry(va)) & addressMask
+            precondition(table != 0)
+            return table + (va / page & 511) * 8
+        }
+        #endif
+        return leaves + va / page * 8
+    }
+
+    // Keep low kernel addresses inaccessible even when their unused leaf
+    // storage is serving a high mapping. Validate every directory before
+    // consulting slot() on any range supplied from userspace.
+    private static func inTables(_ address: UInt64, _ length: UInt64) -> Bool {
+        #if XFCE && PACKAGES
+        if address >= AnonymousMemory.sparseStart {
+            guard address < AnonymousMemory.sparseEnd, length <= AnonymousMemory.sparseEnd - address else { return false }
+            var va = address & ~(block - 1)
+            while va < address + length {
+                if RAM.get(sparseEntry(va)) == 0 { return false }
+                va += block
+            }
+            return true
+        }
+        if address < AnonymousMemory.highStart && (address >= stackTop || length > stackTop - address) { return false }
+        #endif
+        return address < end && length <= end - address
+    }
 
     // AnonymousMemory only queries page-aligned addresses within the arena.
     static func occupied(_ va: UInt64) -> Bool {
@@ -620,7 +808,8 @@ enum UserSpace {
         let backing = pa | bits | policy
         let permanent = pa == zeroPage || Platform.inImage(pa)
         precondition(!permanent || (pa == zeroPage ? prot != 5 : (prot == 1 || prot == 5)))
-        RAM.set(slot + tableBytes, permanent ? readProtected(backing) : backing)
+        let readOnlyAlias = permanent || (prot == 5 && policy & anonymous != 0)
+        RAM.set(slot + tableBytes, readOnlyAlias ? readProtected(backing) : backing)
         if pa == zeroPage && prot == 3 { RAM.set(slot, entry(pa, 1) | copyOnWrite) }
         else { RAM.set(slot, mappedEntry(slot, pa, prot)) }
     }
@@ -894,7 +1083,13 @@ enum UserSpace {
         let backing = RAM.get(leaf + tableBytes)
         precondition(backing & (anonymous | external | UserPage.executable) == anonymous)
         let active = leaf >= leaves && leaf - leaves < tableBytes
-        let va = active ? (leaf - leaves) / 8 * page : 0
+        var va = active ? (leaf - leaves) / 8 * page : 0
+        #if XFCE && PACKAGES
+        if va >= stackTop && va < AnonymousMemory.highStart {
+            let base = RAM.get(sparseList(leaves) + (va - stackTop) / block * 8)
+            va = base + (va & (block - 1))
+        }
+        #endif
         RAM.copy(from: backing & addressMask, to: fresh, count: page)
         RAM.set(leaf, 0)
         RAM.set(leaf + tableBytes, 0)
@@ -922,12 +1117,15 @@ enum UserSpace {
 
     // An allocation that would fail can reclaim private anonymous pages
     // without reducing the COW credits reserved for future user writes.
-    private static func reclaim(_ requested: Int) -> Bool {
+    private static func reclaim(_ requested: Int, excluding replaced: Range<UInt64>) -> Bool {
         guard SwapDevice.remaining >= requested - free else { return false }
         for index in 0..<Int(pidMax) {
             let table = base(index)
             for i in (AnonymousMemory.lowerBound / page)..<pageCount(table) {
-                pageOut(table + i * 8)
+                // The caller already counted these frames as recoverable.
+                let leaf = table + i * 8
+                if replaced.contains(leaf) { continue }
+                pageOut(leaf)
                 if free >= requested { return true }
                 if SwapDevice.remaining == 0 { return false }
             }
@@ -1012,6 +1210,8 @@ enum UserSpace {
     private static func discard(_ table: UInt64) {
         for i in 0..<pageCount(table) where RAM.get(table + i * 8) != 0 { release(table + i * 8) }
         #if XFCE && PACKAGES
+        if table == leaves { switchSparse(table, active: false) }
+        RAM.zero(sparseList(table), sparseSlots * 8)
         RAM.set(boundWord(table), 0)
         #endif
         if table == leaves { flush_tlb() }
@@ -1058,6 +1258,7 @@ enum UserSpace {
         #endif
         #if XFCE && PACKAGES
         RAM.set(boundWord(target), pageCount(source))
+        RAM.copy(from: sparseList(source), to: sparseList(target), count: sparseSlots * 8)
         #endif
         for i in 0..<pageCount(source) {
             let from = source + i * 8
@@ -1133,7 +1334,7 @@ enum UserSpace {
 
     // Retry a store only for a present, logically writable COW page.
     static func splitWrite(_ address: UInt64) -> Bool {
-        guard address < end else { return false }
+        guard inTables(address, 1) else { return false }
         let leaf = slot(address)
         let bits = RAM.get(leaf)
         guard bits & copyOnWrite != 0, permits(bits, writing: false) else { return false }
@@ -1353,6 +1554,9 @@ enum UserSpace {
         while va < limit {
             let pa = acquire()
             RAM.zero(pa, page)
+            #if arch(arm64)
+            if prot == 5 && tag & anonymous != 0 { clean_code(pa, page) }
+            #endif
             bind(slot(va), pa, prot, inherit: tag)
             va += page
         }
@@ -1374,12 +1578,17 @@ enum UserSpace {
         }
     }
 
-    // Validate the whole range before a fixed overlay. Only reservations
-    // have no backing to release. Ordinary pages later protected with
-    // PROT_NONE retain their contents and cannot use this fast path.
-    private static func mappingLimit(_ address: UInt64, _ count: UInt64, replacing: Bool) -> UInt64? {
-        guard address >= AnonymousMemory.lowerBound, address < AnonymousMemory.upperBound,
-              address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address else { return nil }
+    // Check every leaf before a fixed overlay. A file segment may replace
+    // only a reservation. MAP_FIXED anonymous memory can additionally
+    // discard private scratch pages, including pages hidden by mprotect.
+    private static func mappingLimit(_ address: UInt64, _ count: UInt64, replacing: Bool,
+                                     anonymousOverlay: Bool = false,
+                                     backed: (Bool) -> Void = { _ in }) -> UInt64? {
+        guard address >= AnonymousMemory.lowerBound, address & mask == 0, count > 0,
+              inTables(address, count) else { return nil }
+        #if !XFCE || !PACKAGES
+        guard address < AnonymousMemory.upperBound, count <= AnonymousMemory.upperBound - address else { return nil }
+        #endif
         let limit = (address + count + mask) & ~mask
         #if XFCE
         if address < AnonymousMemory.highStart && limit > trampoline { return nil }
@@ -1387,11 +1596,18 @@ enum UserSpace {
         var va = address
         while va < limit {
             let bits = RAM.get(slot(va))
-            guard replacing ? (bits == UserPage.guardEntry || bits == uncommitted) : bits == 0 else { return nil }
+            if !replacing {
+                guard bits == 0 else { return nil }
+            } else if bits != UserPage.guardEntry && bits != uncommitted {
+                let old = RAM.get(slot(va) + tableBytes)
+                guard anonymousOverlay, bits != 0,
+                      old & (anonymous | heap | external) == anonymous else { return nil }
+                backed(charged(old))
+            }
             va += page
         }
         #if XFCE && PACKAGES
-        if limit > stackTop {
+        if limit > stackTop && limit <= end {
             let bound = boundWord(leaves)
             RAM.set(bound, max(RAM.get(bound), limit / page))
         }
@@ -1483,9 +1699,17 @@ enum UserSpace {
     // overlays private file segments and zero-filled BSS using MAP_FIXED.
     static func installMapping(_ address: UInt64, _ count: UInt64, _ prot: UInt64,
                                _ data: Span<UInt8>?, replacing: Bool, shared: Bool = false,
+                               removed: (UInt64) -> Void = { _ in },
                                outOfMemory: () -> Void = {}) -> Bool {
-        guard UserPage.allows(prot, alias: 0) || (prot == 5 && data != nil),
-              let limit = mappingLimit(address, count, replacing: replacing) else { return false }
+        var prior: UInt64 = 0
+        var refunded = 0
+        guard address < end || (data == nil && replacing),
+              UserPage.allows(prot, alias: 0) || prot == 5,
+              let limit = mappingLimit(address, count, replacing: replacing,
+                                       anonymousOverlay: data == nil, backed: { charged in
+                  prior += page
+                  if charged { refunded += 1 }
+              }) else { return false }
         let pages = Int((limit - address) / page)
         if let data {
             if shared {
@@ -1504,13 +1728,36 @@ enum UserSpace {
                 }
             }
             if prot == 5 { sync_code() }
-        } else if prot == 0 {
-            reserve(address, limit, marker: uncommitted)
         } else {
-            guard pages <= free || reclaim(pages) else { outOfMemory(); return false }
-            if pages >= 16 { mapZero(address, limit, prot, tag: anonymous) }
+            let needed = prot == 0 ? 0 : pages - refunded
+            guard needed <= free || (address < end && reclaim(needed, excluding: slot(address)..<slot(limit)))
+            else { outOfMemory(); return false }
+            if prior != 0 {
+                // No fallible work remains. Drop both aliases before recycling
+                // frames, even if a replacement uses the same physical page.
+                var va = address
+                while va < limit {
+                    let leaf = slot(va)
+                    let bits = RAM.get(leaf)
+                    if bits != UserPage.guardEntry && bits != uncommitted {
+                        #if arch(arm64)
+                        clearGuard((leaf - leaves) / 8 * page)
+                        #endif
+                        release(leaf)
+                    }
+                    va += page
+                }
+                flush_tlb()
+                removed(prior)
+            }
+            if prot == 0 {
+                reserve(address, limit, marker: uncommitted)
+                return true
+            }
+            if pages >= 16 && prot != 5 { mapZero(address, limit, prot, tag: anonymous) }
             else { map(address, limit, prot, tag: anonymous) }
             flush_tlb()
+            if prot == 5 { sync_code() }
         }
         return true
     }
@@ -1520,7 +1767,7 @@ enum UserSpace {
     static func queryMapping(_ address: UInt64, _ count: UInt64, flags: UInt64,
                              vector: UInt64?) -> ResultCode {
         guard flags & 3 != 3 else { return .error(22) } // ASYNC and INVALIDATE
-        guard address < end, count <= end - address else { return .error(12) }
+        guard inTables(address, max(count, 1)) else { return .error(12) }
         let start = address & ~mask
         let limit = (address + count + mask) & ~mask
         var va = start
@@ -1608,7 +1855,7 @@ enum UserSpace {
         let stop = (last + mask) & ~mask
         guard unlocking || canWire(stop - start, limit: limit) else { return .error(12) }
         if start == stop { return .value(0) }
-        guard stop <= end else { return .error(12) }
+        guard inTables(start, stop - start) else { return .error(12) }
         // Validate the entire interval before modifying a single page.
         var va = start
         while va < stop {
@@ -1621,12 +1868,26 @@ enum UserSpace {
     }
 
     static func lockAll(unlocking: Bool) {
+        #if XFCE && PACKAGES
+        // The low hole stores the leaf tables of high mappings. Resolve
+        // COW at their real addresses so both TLB aliases are invalidated.
+        setLocks(0, stackTop, unlocking: unlocking)
+        setLocks(AnonymousMemory.highStart, end, unlocking: unlocking)
+        let list = sparseList(leaves)
+        for i in 0..<sparseSlots {
+            let start = RAM.get(list + i * 8)
+            if start != 0 { setLocks(start, start + block, unlocking: unlocking) }
+        }
+        #else
         setLocks(0, end, unlocking: unlocking)
+        #endif
     }
 
     static func advise(_ address: UInt64, _ count: UInt64, behavior: UInt64) -> ResultCode {
         if behavior == 10 { return .error(45) } // MADV_PROTECT needs procctl
-        guard behavior < 10, address <= end, count <= end - address else { return .error(22) }
+        guard behavior < 10, (count == 0 && address <= end) || inTables(address, count)
+        else { return .error(22) }
+        if count == 0 { return .value(0) }
         if (behavior == 3 || behavior == 4) && SwapDevice.active && count != 0 {
             var va = address & ~mask
             while va < address + count {
@@ -1670,8 +1931,11 @@ enum UserSpace {
     static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?,
                        failure: (UInt64) -> Void = { _ in }, committed: (UInt64) -> Void = { _ in },
                        removed: (Bool) -> Void = { _ in }) -> Bool {
-        guard address >= page, address < AnonymousMemory.upperBound,
-              address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
+        #if !XFCE || !PACKAGES
+        guard address < AnonymousMemory.upperBound, count <= AnonymousMemory.upperBound - address else { return false }
+        #endif
+        guard address >= page, inTables(address, count),
+              address & mask == 0, count > 0,
               prot == nil || prot == 0 || prot == 1 || prot == 3 || prot == 5 else { return false }
         let limit = (address + count + mask) & ~mask
         if address < AnonymousMemory.lowerBound && prot != 1 {
@@ -1723,7 +1987,7 @@ enum UserSpace {
                 }
                 #endif
                 // FreeBSD vm_map_protect skips regular guard entries.
-                if bits != UserPage.guardEntry && !UserPage.allows(prot, alias: backing) {
+                if bits != UserPage.guardEntry && bits != uncommitted && !UserPage.allows(prot, alias: backing) {
                     // FreeBSD runtimes switch private scratch pages between
                     // RW and RX. Never allow both, or promote an image, heap,
                     // device, shared page or special fork mapping this way.
@@ -1737,7 +2001,7 @@ enum UserSpace {
         while va < limit {
             if prot == nil {
                 #if arch(arm64)
-                clearGuard(va)
+                clearGuard((slot(va) - leaves) / 8 * page)
                 #endif
                 let bits = RAM.get(slot(va))
                 if bits != 0 {
@@ -1775,7 +2039,9 @@ enum UserSpace {
             va = address
             while va < limit {
                 if RAM.get(slot(va)) == uncommitted {
-                    if prot != 0 {
+                    if prot == 5 {
+                        map(va, va + page, prot, tag: anonymous)
+                    } else if prot != 0 {
                         unsafe frames.reserveZero()
                         bind(slot(va), zeroPage, prot, inherit: anonymous)
                     }
@@ -1814,7 +2080,7 @@ enum UserSpace {
     }
 
     static func executable(_ address: UInt64) -> Bool {
-        guard address < end else { return false }
+        guard inTables(address, 1) else { return false }
         let bits = RAM.get(slot(address))
         #if arch(x86_64)
         return permits(bits, writing: false) && bits & nx == 0
@@ -1824,7 +2090,7 @@ enum UserSpace {
     }
 
     static func accessible(_ va: UInt64, _ count: UInt64, writing: Bool = false) -> Bool {
-        guard va < end, count <= end - va else { return false }
+        guard inTables(va, count) else { return false }
         var current = va
         while current < va + count {
             #if GRAPHICS && FRAMEBUFFER
@@ -1863,7 +2129,7 @@ enum UserSpace {
 
     static func string<T>(_ va: UInt64, limit: UInt64 = page, tooLong: T? = nil,
                           _ body: (Span<UInt8>) -> T) -> T? {
-        guard va < end, limit <= end else { return nil }
+        guard inTables(va, 1), limit <= end else { return nil }
         var count: UInt64 = 0
         while count < limit {
             let length = min(limit - count, page - ((va + count) & mask))

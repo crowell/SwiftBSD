@@ -2,12 +2,93 @@
 // Run immediately after UserSpace.initialize(), before the first executable.
 // These checks use the guest's real leaf tables, physical frames and MMU.
 enum MemoryChecks {
+    #if XFCE && PACKAGES
+    // Exercise a two-gigabyte reservation without backing the unused part.
+    // The low hole must remain unreachable after its leaf tables are reused.
+    private static func sparse(initial: Int) {
+        var arena = AnonymousMemory()
+        let page: UInt64 = 4096
+        let size: UInt64 = 2 << 30
+        let gap: UInt64 = 0x0800_0000
+        guard let base = arena.reserveSparse(size, flags: 0x1002),
+              let whole = arena.sparseRange(base, size),
+              !UserSpace.prepareSparse(whole),
+              !UserSpace.accessible(base, 1), UserSpace.availableFrames == initial
+        else { Console.failure("VM sparse reservation") }
+        UserSpace.hideSparse(whole)
+        let last = base + size - page
+        let code = base + (2 << 20) - page
+        // This request fits the table budget exactly, but not the frame
+        // budget. A later commit at the other end still needs a free slot.
+        let low = AnonymousMemory.highStart
+        let pressure = UserSpace.end - low
+        guard UserSpace.populate(low, pressure, 3),
+              !UserSpace.prepareSparse(base..<(base + (256 << 20))),
+              UserSpace.change(low, pressure, nil), UserSpace.availableFrames == initial
+        else { Console.failure("VM sparse frame pressure") }
+        guard let first = arena.sparseRange(base, page),
+              let pair = arena.sparseRange(code, 2 * page),
+              let final = arena.sparseRange(last, page),
+              UserSpace.prepareSparse(first), UserSpace.prepareSparse(final),
+              UserSpace.prepareSparse(pair),
+              UserSpace.installMapping(base, page, 3, nil, replacing: true),
+              UserSpace.change(last, page, 3),
+              UserSpace.write(base, 1, { $0[0] = 0x55 }),
+              UserSpace.write(last, 1, { $0[0] = 0x66 }),
+              !UserSpace.installMapping(code, 2 * page, 7, nil, replacing: true),
+              UserSpace.installMapping(code, 2 * page, 5, nil, replacing: true),
+              UserSpace.executable(code), !UserSpace.accessible(code, 1, writing: true),
+              UserSpace.change(code, 2 * page, 3), !UserSpace.executable(code),
+              UserSpace.write(code + page - 1, 2, { $0[0] = 12; $0[1] = 13 }),
+              UserSpace.change(code, 2 * page, 5),
+              UserSpace.read(code + page - 1, 2, { $0[0] == 12 && $0[1] == 13 }) == true,
+              UserSpace.executable(code + page), UserSpace.availableFrames == initial - 4
+        else { Console.failure("VM sparse crossing") }
+        guard !UserSpace.accessible(gap, 1), !UserSpace.executable(gap + code - base),
+              !UserSpace.change(gap, page, 3), !UserSpace.splitWrite(gap),
+              case .error = UserSpace.lock(gap, page, limit: .max),
+              case .error = UserSpace.advise(gap, page, behavior: 5),
+              case .error = UserSpace.queryMapping(gap, page, flags: 0, vector: nil),
+              UserSpace.read(base, 1, { $0[0] }) == 0x55,
+              !UserSpace.prepareSparse(whole), UserSpace.availableFrames == initial - 4,
+              UserSpace.clone(into: 1), UserSpace.availableFrames == initial - 8
+        else { Console.failure("VM sparse isolation") }
+        UserSpace.activate(1)
+        guard UserSpace.splitWrite(base), UserSpace.write(base, 1, { $0[0] = 42 }),
+              UserSpace.read(last, 1, { $0[0] }) == 0x66,
+              !UserSpace.splitWrite(code), UserSpace.executable(code)
+        else { Console.failure("VM sparse fork") }
+        UserSpace.lockAll(unlocking: false)
+        guard UserSpace.lockedBytes == 4 * page, !UserSpace.splitWrite(last),
+              UserSpace.write(last, 1, { $0[0] = 7 })
+        else { Console.failure("VM sparse wiring") }
+        UserSpace.lockAll(unlocking: true)
+        UserSpace.hideSparse(whole)
+        guard !UserSpace.accessible(base, 1), !UserSpace.executable(code),
+              UserSpace.change(base, page, 3), UserSpace.read(base, 1, { $0[0] }) == 42,
+              UserSpace.resetSparse(whole) == 4 * page, UserSpace.availableFrames == initial - 4
+        else { Console.failure("VM sparse hide") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.read(base, 1, { $0[0] }) == 0x55,
+              UserSpace.read(last, 1, { $0[0] }) == 0x66,
+              arena.releaseSparse(pair), UserSpace.resetSparse(pair) == 2 * page,
+              !UserSpace.executable(code), arena.sparseRange(code, page) == nil,
+              arena.sparseRange(base, page) != nil, arena.sparseRange(last, page) != nil,
+              UserSpace.read(base, 1, { $0[0] }) == 0x55,
+              UserSpace.resetSparse(first) == page, UserSpace.resetSparse(final) == page,
+              UserSpace.availableFrames == initial
+        else { Console.failure("VM sparse release") }
+    }
+    #endif
+
     #if XFCE
     static func run() {
         let initial = UserSpace.availableFrames
         swap(base: AnonymousMemory.highStart, initial: initial)
         text(base: AnonymousMemory.highStart, initial: initial)
         #if PACKAGES
+        sparse(initial: initial)
         let first = AnonymousMemory.highStart
         let length: UInt64 = 192 << 20
         let last = first + length - 1
@@ -78,11 +159,11 @@ enum MemoryChecks {
               UserSpace.change(base, 4 * page, 3), !UserSpace.accessible(base, 1),
               UserSpace.availableFrames == initial else { Console.failure("VM guard") }
 
-        // Only a wholly reserved range can be overlaid. PROT_NONE on a
-        // new anonymous mapping has no charge until access is requested.
+        // A file segment cannot overwrite a committed page. PROT_NONE
+        // on a new anonymous mapping costs no frames until first use.
         let payload: InlineArray<2, UInt8> = [0x41, 0x09]
         guard UserSpace.installMapping(data, page, 3, nil, replacing: true),
-              !UserSpace.installMapping(base, 2 * page, 3, nil, replacing: true),
+              !UserSpace.installMapping(base, 2 * page, 3, payload.span, replacing: true),
               UserSpace.installMapping(code, page, 5, payload.span, replacing: true),
               UserSpace.change(extra, page, nil), place(1) == extra,
               UserSpace.populate(extra, page, 0), UserSpace.availableFrames == initial - 2,
@@ -90,9 +171,25 @@ enum MemoryChecks {
               UserSpace.clone(into: 1), UserSpace.availableFrames == initial - 3
         else { Console.failure("VM uncommitted fork") }
         UserSpace.destroy(1)
-        guard UserSpace.installMapping(extra, page, 3, nil, replacing: true),
+        // A JIT can commit RX pages, write through a private RW mapping,
+        // publish them, then decommit with MAP_FIXED. Never overwrite
+        // file text or partially discard a range on a failed preflight.
+        var removed: UInt64 = 0
+        guard UserSpace.installMapping(extra, page, 5, nil, replacing: true),
+              UserSpace.executable(extra), !UserSpace.accessible(extra, 1, writing: true),
+              UserSpace.change(extra, page, 3), !UserSpace.executable(extra),
+              UserSpace.write(extra, 1, { $0[0] = 0x77 }),
+              UserSpace.change(extra, page, 5), UserSpace.executable(extra),
+              !UserSpace.installMapping(extra, page, 7, nil, replacing: true),
+              !UserSpace.installMapping(code, page * 2, 0, nil, replacing: true),
+              UserSpace.executable(extra), UserSpace.read(extra, 1, { $0[0] }) == 0x77,
               UserSpace.change(extra, page, 0), UserSpace.availableFrames == initial - 3,
-              !UserSpace.installMapping(extra, page, 3, nil, replacing: true)
+              UserSpace.installMapping(extra, page, 0, nil, replacing: true, removed: { removed += $0 }),
+              removed == page, UserSpace.availableFrames == initial - 2,
+              UserSpace.change(extra, page, 5), UserSpace.executable(extra),
+              UserSpace.read(extra, 1, { $0[0] }) == 0,
+              UserSpace.installMapping(extra, page, 3, nil, replacing: true, removed: { removed += $0 }),
+              removed == 2 * page, UserSpace.availableFrames == initial - 3
         else { Console.failure("VM overlay") }
         guard Scheduler.checkClockFailure(data) else { Console.failure("VM failed clock wait") }
 
