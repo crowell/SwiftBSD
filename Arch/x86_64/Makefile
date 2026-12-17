@@ -160,3 +160,8 @@ desktop smoke-desktop: $(OUT)/Desktop.img $(OUT)/site.img $(MACHINE)
 system desktop smoke-desktop smoke-system:
 	python3 Tools/data-disk.py "$(DATA_DISK)"
 	$(COMMAND) $(X86_DEVICES) $(X86_VOLUME) $(X86_NET) $(DISK_FLAGS) $(X86_BLOCK) $(GRAPHICS)
+
+.PHONY: check-notes
+check-notes: $(OUT)/Desktop.img $(OUT)/site.img $(MACHINE)
+	python3 Tests/Display.py --persistence --capture $(OUT)/notes.ppm $(ARM_COMMAND) --amd64 \
+	    $(X86_DEVICES) $(X86_VOLUME) $(X86_NET) $(DISK_FLAGS) $(X86_BLOCK) -vga none $(SCREEN)

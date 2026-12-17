@@ -364,7 +364,7 @@ struct Scheduler {
                     return
                 }
                 switch r.x8 {
-                case 3, 4, 6, 29, 90, 92, 121, 133, 134, 575: wakeIO()
+                case 3, 4, 6, 27...30, 90, 92, 98, 121, 133, 134, 541, 575: wakeIO()
                 default: break
                 }
             }

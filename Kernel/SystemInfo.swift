@@ -159,6 +159,9 @@ struct SystemInfo {
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
         case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
         case devctlQueue = 0x0006_0401_0400
+        #if NETWORK
+        case inet = 0x0001_0405_0400
+        #endif
         case jailed = 0x0400_0400_0400, jailVnet = 0x0400_0400_0401
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
 
@@ -193,6 +196,9 @@ struct SystemInfo {
             case .ncpu: body("hw.ncpu")
             case .availPages: body("hw.availpages")
             case .devctlQueue: body("hw.bus.devctl_queue")
+            #if NETWORK
+            case .inet: body("kern.features.inet")
+            #endif
             case .jailed: body("security.jail.jailed")
             case .jailVnet: body("security.jail.vnet")
             case .rootMountHold: body("vfs.root_mount_hold")
@@ -210,6 +216,9 @@ struct SystemInfo {
         }
 
         static func named(_ name: Span<UInt8>) -> Key? {
+            #if NETWORK
+            if Key.inet.withName({ name.equals($0) }) { return .inet }
+            #endif
             if Key.devctlQueue.withName({ name.equals($0) }) { return .devctlQueue }
             if Key.jailed.withName({ name.equals($0) }) { return .jailed }
             if Key.jailVnet.withName({ name.equals($0) }) { return .jailVnet }
@@ -248,6 +257,9 @@ struct SystemInfo {
             case .availPages: body(7, "L")
             case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
+            #if NETWORK
+            case .inet: body(2, "I")
+            #endif
             case .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
                  .pidMax, .osreldate, .maxProc, .maxFiles,
                  .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
@@ -355,6 +367,9 @@ struct SystemInfo {
             return complete ? result : .error(5)
         case .console: return string("ttyu0,/ttyu0,")
         case .devctlQueue, .jailed, .jailVnet: return number(0)
+        #if NETWORK
+        case .inet: return number(1) // libc feature_present("inet")
+        #endif
         case .rootMountHold: return string("")
         case .localBase: return string("/usr/local")
         case .secureLevel: return number(0xffff_ffff) // -1, securelevels disabled

@@ -11,7 +11,7 @@ data-disk:
 
 # No port forwarding. The optional VNC listener is loopback-only.
 NET = -netdev user,id=net0
-NET_FLAGS = $(DEVICE_FLAGS) -DNETWORK
+NET_FLAGS = $(DEVICE_FLAGS) -DNETWORK -DINTERFACES
 SYSTEM_FLAGS = $(NET_FLAGS) -DSTORAGE -DMULTIUSER
 VNC ?= 1
 SCREEN = -device ramfb -vnc 127.0.0.1:$(VNC)

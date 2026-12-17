@@ -3,6 +3,9 @@
 Pass the graphical boot command after this script. The default uses a full
 FreeBSD login, --compact the smaller interactive sh image. No listener is
 opened. QMP runs over dedicated pipes and the UART is a capture file.
+For --persistence supply file=@DISK@ in the drive declaration. Both cold
+boots then use a private disposable volume. Optionally separate the two
+QEMU commands with --amd64 to test cross-architecture storage.
 """
 import argparse
 import json
@@ -10,6 +13,7 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -58,12 +62,15 @@ class Session:
                     raise RuntimeError(message)
                 return message["return"]
 
-    def wait(self, expected):
+    def output(self):
+        return self.log.read_bytes().replace(b"\r", b"")
+
+    def wait(self, expected, after=0):
         while time.monotonic() < self.deadline:
-            output = self.log.read_bytes().replace(b"\r", b"")
+            output = self.output()
             if b"FAIL " in output or b"Login incorrect" in output or self.guest.poll() is not None:
                 raise RuntimeError("guest failure waiting for %r" % expected)
-            if expected in output:
+            if expected in output[after:]:
                 print("UART observed", expected, flush=True)
                 return
             time.sleep(0.04)
@@ -110,7 +117,7 @@ class Session:
             time.sleep(0.06)
         raise RuntimeError(f"unexpected pixels at {x},{y} (expected {color:#08x} present={present})")
 
-    def test(self, compact, screenshot):
+    def test(self, compact, screenshot, note=None):
         self.wait(b"Desktop 1024x768 online")
         if compact:
             self.wait(b"$ ")
@@ -123,8 +130,15 @@ class Session:
         self.pixels(60, 157, 640, 384, 0xe2edf8)
         self.click(441, 709)  # Raise Notes, type privately and drag it.
         self.pixels(478, 358, 1, 1, 0xfff6db)
-        self.type("hi")
+        if note:
+            self.pixels(680, 265, 1, 1, 0xffd186)
+        if note != "load":
+            self.type("hi")
         self.pixels(411, 309, 17, 16, 0x3d3942)
+        if note == "save":
+            self.type(" desktop\r")
+            self.click(706, 275)
+            self.pixels(485, 268, 158, 18, 0x86eed5)
         self.pointer(489, 275, True)
         self.pointer(320, 184, True)
         self.pointer(320, 184, False)
@@ -137,22 +151,41 @@ class Session:
         self.wait(b"\ngraphical\n")
         if b"hi" + b"echo graphical" in self.log.read_bytes():
             raise RuntimeError("notes leaked to terminal")
+        if note:
+            self.type("cat /data/notes.txt\r")
+            self.wait(b"\nhi desktop\n")
+        before = len(self.output())
         self.type("uname -sr\r")
-        self.wait(b"\nFreeBSD 15.")
+        self.wait(b"\nFreeBSD 15.2-RELEASE\n", after=before)
+        self.wait(b"$ " if compact else b"root@swiftbsd:~ # ", after=before)
         self.pixels(51, 110, 640, 29, 0x83e5d0)
+        if not compact and b"IPv4 online" in self.output():
+            for cmd, expected in [
+                ("ifconfig vtnet0", b"inet 10.0.2.15"),
+                ("df -h /data", b"/dev/vtbd0"),
+                ("/rescue/ping -4 -n -c 1 10.0.2.2", b"1 packets received"),
+            ]:
+                before = len(self.output())
+                self.type(cmd + "\r")
+                self.wait(expected, after=before)
+                self.wait(b"root@swiftbsd:~ # ", after=before)
         if screenshot:
-            time.sleep(0.15)
+            time.sleep(0.25)
             self.capture()
             screenshot.write_bytes(self.shot.read_bytes())
         self.type("exit\r" if compact else "/sbin/reboot -pq\r")
         result = self.guest.wait(timeout=max(1, self.deadline - time.monotonic()))
+        if not compact and b"System halted" not in self.output():
+            raise RuntimeError("missing poweroff acknowledgement")
         if result or b"FAIL " in self.log.read_bytes():
             raise RuntimeError(f"guest exit {result}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compact", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compact", action="store_true")
+    mode.add_argument("--persistence", action="store_true")
     parser.add_argument("--capture", type=Path, help="save actual PPM framebuffer after the test commands")
     parser.add_argument("qemu", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -160,17 +193,35 @@ def main():
         parser.error("supply the complete QEMU invocation")
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
-        log = directory / "uart"
-        log.touch()
-        with subprocess.Popen(command(args.qemu, log), stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE) as guest:
-            try:
-                Session(guest, directory, log).test(args.compact, args.capture)
-            finally:
-                if guest.poll() is None:
-                    guest.kill()
-                print(log.read_bytes()[-2000:].decode("ascii", "replace"))
+        if args.persistence:
+            disk = directory / "data.raw"
+            second = args.qemu
+            if "--amd64" in args.qemu:
+                split = args.qemu.index("--amd64")
+                args.qemu, second = args.qemu[:split], args.qemu[split + 1:]
+            for cmd in (args.qemu, second):
+                if sum("file=@DISK@" in part.split(",") for part in cmd) != 1:
+                    parser.error("persistence test requires a disposable file=@DISK@ volume")
+            subprocess.run([sys.executable, "Tools/data-disk.py", disk], check=True)
+            boots = [(args.qemu, "save"), (second, "load")]
+        else:
+            boots = [(args.qemu, None)]
+        for argv, note in boots:
+            log = directory / (note or "uart")
+            log.touch()
+            if note:
+                argv = [arg.replace("@DISK@", str(disk)) for arg in argv]
+            with subprocess.Popen(command(argv, log), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE) as guest:
+                try:
+                    Session(guest, directory, log).test(args.compact, args.capture, note)
+                finally:
+                    if guest.poll() is None:
+                        guest.kill()
+                    print(log.read_bytes()[-2000:].decode("ascii", "replace"))
     print("PASS graphical boot, keyboard, pointer, window drag, notes, shell and shutdown")
+    if args.persistence:
+        print("PASS notes saved on first boot, reloaded on second boot and read by FreeBSD cat")
 
 
 if __name__ == "__main__":

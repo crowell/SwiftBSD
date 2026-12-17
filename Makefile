@@ -310,8 +310,8 @@ system desktop smoke-desktop smoke-system:
 system-x86_64 desktop-x86_64 network-x86_64 smoke-system-x86_64 smoke-desktop-x86_64 smoke-network-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile $(patsubst %-x86_64,%,$@)
 
-.build/test-Network: Tests/NetworkTests.swift $(wildcard Kernel/Network*.swift) | .build
-	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -DNETWORK -module-cache-path .build/host-cache $^ -o $@
+.build/test-Network: Tests/NetworkTests.swift Tests/InterfacesTests.swift Kernel/Interfaces.swift $(wildcard Kernel/Network*.swift) | .build
+	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -DNETWORK -DINTERFACES -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-network check-network check-system check-desktop
 test-network: .build/test-Network
 	$<
@@ -337,3 +337,10 @@ system-uefi desktop-uefi smoke-system-uefi smoke-desktop-uefi system-image-uefi 
 test-desktop: .build/test-DisplayNotes
 	$<
 test: test-desktop
+
+.PHONY: check-notes
+check-notes: override DATA_DISK = @DISK@
+check-notes: .build/desktop.elf .build/site.img $(QEMU_DEP)
+	$(MAKE) -f Arch/x86_64/Makefile check-notes \
+	    ARM_COMMAND="$(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET) $(DISK_FLAGS) $(ARM_BLOCK) $(ARM_SCREEN)" \
+	    DATA_DISK=@DISK@ QEMU_X86="$(QEMU_X86)"

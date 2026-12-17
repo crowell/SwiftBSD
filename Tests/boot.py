@@ -62,7 +62,8 @@ if login:
                  b"test -s /var/run/os-release && test -L /etc/motd && test -s /etc/motd && test -s /var/msgs/bounds && echo late-rc-ok\n"
                  b"/sbin/rcorder /etc/rc.d/* 2>/dev/null | /usr/bin/grep '^/etc/rc.d/mountcritlocal$'\n")
 if system:
-    commands += (b"/rescue/ping -4 -n -c 1 10.0.2.2 && echo ping-ok\n"
+    commands += (b"/sbin/ifconfig vtnet0 | grep -q 'inet 10.0.2.15 ' && echo nic-ok\n"
+                 b"/rescue/ping -4 -n -c 1 10.0.2.2 && echo ping-ok\n"
                  b"echo swiftbsd-data-ok > /data/check && sync && cat /data/check && rm /data/check\n")
 if init:
     commands = b'\necho "pid=$$ parent=$PPID"\n' + commands + b'/usr/bin/id\n/bin/ps -axo pid,ppid,comm\n/sbin/reboot -pq\n'
@@ -120,7 +121,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         b"uid=0(root) gid=0(wheel) groups=0(wheel),5(operator)"]
             required += [b"Starting file system checks:", b"site-ok", b"Mounting late filesystems:.", b"late-rc-ok", b"/etc/rc.d/mountcritlocal"]
             if system:
-                required += [b"Mounted /data on virtio-blk", b"IPv4 online", b"ping-ok", b"swiftbsd-data-ok"]
+                required += [b"Mounted /data on virtio-blk", b"IPv4 online", b"nic-ok", b"ping-ok", b"swiftbsd-data-ok"]
             records = [b"1 0 init", b"2 1 login", b"3 2 sh", b"4 3 ps"]
         required += [b"got=woke result=0", b"timeout=142", b"foreground-ok", b"fg-exit=0", b"stop-kill=137"]
         for record in records:

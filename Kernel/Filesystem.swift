@@ -970,6 +970,16 @@ struct Filesystem {
         for i in 0..<descriptors.count where descriptors[i]?.closeOnExec == true { close(i) }
     }
 
+    #if NETWORK
+    private static func socketFlags(_ type: UInt64) -> UInt32 {
+        var flags: UInt32 = 2
+        if type & 0x1000_0000 != 0 { flags |= closeOnExec }
+        if type & 0x2000_0000 != 0 { flags |= 4 }
+        if type & 0x4000_0000 != 0 { flags |= closeOnFork }
+        return flags
+    }
+    #endif
+
     private mutating func socketpair(_ r: UserFrame, uid: UInt64) -> ResultCode {
         // FreeBSD 15.2 kern_socketpair strips SOCK_* flags before socreate.
         guard UInt32(truncatingIfNeeded: r.x0) == 1 else { return .error(47) } // AF_LOCAL
@@ -1646,7 +1656,7 @@ struct Filesystem {
             switch r.x8 {
             case 29, 133: return r.x3 & 0x80 == 0
             case 27, 28: return r.x2 & 0x80 == 0
-            case 3, 4, 98, 121: return true
+            case 3, 4, 30, 98, 121, 541: return true
             default: return false
             }
         #endif
@@ -1727,7 +1737,7 @@ struct Filesystem {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         #if NETWORK
         switch r.x8 {
-        case 3, 4, 27...32, 54, 98, 104...106, 118, 121, 133, 134:
+        case 3, 4, 27...32, 54, 98, 104...106, 118, 121, 133, 134, 541:
             if fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                let file = Table.file(handle.slot) {
                 #if INTERFACES
@@ -1741,6 +1751,21 @@ struct Filesystem {
                 }
                 #endif
                 if r.x8 != 54, case .inet(let i, _, _) = file.node {
+                    if r.x8 == 30 || r.x8 == 541 {
+                        let options = r.x8 == 30 ? (file.flags & 4 == 0 ? 0 : UInt64(0x2000_0000)) : r.x3 & 0xffff_ffff
+                        guard options & ~0x7000_0000 == 0 else { return .error(22) }
+                        // Check both capacities before removing an incoming connection.
+                        var target: Int?
+                        for n in 0..<descriptorLimit where descriptors[n] == nil { target = n; break }
+                        guard let target else { return .error(24) }
+                        guard let slot = Table.available() else { return .error(23) }
+                        let result = Network.call(r, index: i, nonblocking: file.flags & 4 != 0)
+                        guard case .value(let child) = result else { return result }
+                        install(.inet(Int(child), uid: UInt32(truncatingIfNeeded: uid),
+                                      gid: UInt32(truncatingIfNeeded: groups.effective)),
+                                flags: Self.socketFlags(options), at: target, slot: slot)
+                        return .value(UInt64(target))
+                    }
                     return Network.call(r, index: i, nonblocking: file.flags & 4 != 0)
                 }
             }
@@ -1752,10 +1777,7 @@ struct Filesystem {
         case 97: // socket
             let family = r.x0 & 0xffff_ffff
             let type = r.x1 & 0xffff_ffff
-            var flags: UInt32 = 2
-            if type & 0x1000_0000 != 0 { flags |= Self.closeOnExec }
-            if type & 0x2000_0000 != 0 { flags |= 4 }
-            if type & 0x4000_0000 != 0 { flags |= Self.closeOnFork }
+            let flags = Self.socketFlags(type)
             var available: Int?
             for i in 0..<descriptorLimit where descriptors[i] == nil { available = i; break }
             guard let available else { return .error(24) }
