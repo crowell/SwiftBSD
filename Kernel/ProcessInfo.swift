@@ -1,5 +1,5 @@
-// The scheduler owns process identity and lifetime. Only the executable name
-// is copied at exec time. No kernel pointers or Swift layouts cross the ABI.
+// The scheduler owns process identity and lifetime. Copy the command and
+// resolved exec path without exposing kernel pointers or Swift layouts.
 struct ProcessInfo {
     typealias Terminal = (device: UInt64, foreground: UInt64)
     typealias Rows = ProcessSlots<Record?>
@@ -115,6 +115,38 @@ struct ProcessInfo {
         }
     }
 
+    // Capture the resolved spelling, independent of argv[0] and ki_comm.
+    // Keeping this out of Record avoids a 1 KiB copy per row in ps.
+    struct Image {
+        var bytes = InlineArray<1024, UInt8>(repeating: 0)
+        var size = 0
+
+        init() {}
+        init(_ path: Span<UInt8>, leaf: Span<UInt8> = .init()) {
+            let slash = path.count > 1 && leaf.count > 0
+            let offset = path.count + (slash ? 1 : 0)
+            guard !path.isEmpty, path[0] == 47, offset + leaf.count < bytes.count else { return }
+            for i in 0..<path.count { bytes[i] = path[i] }
+            if slash { bytes[path.count] = 47 }
+            for i in 0..<leaf.count { bytes[offset + i] = leaf[i] }
+            size = offset + leaf.count + 1
+        }
+
+        func copyOut(_ r: UserFrame) -> ResultCode {
+            guard size > 0 else { return .error(2) }
+            var count = UInt64(size)
+            if r.x2 != 0 {
+                guard let capacity = UserSpace.read(r.x3, 8, { $0.littleWord(at: 0) }) else { return .error(14) }
+                count = min(count, capacity)
+                if count > 0 && !UserSpace.write(r.x2, count, { output in
+                    for i in 0..<output.count { output[i] = bytes[i] }
+                }) { return .error(14) }
+            }
+            guard UserSpace.write(r.x3, 8, { $0.storeWord(count, at: 0) }) else { return .error(14) }
+            return count == UInt64(size) ? .value(0) : .error(12)
+        }
+    }
+    var image = Image()
     private(set) var name = Command(repeating: 0)
 
     #if ABI_GAPS
@@ -154,6 +186,7 @@ struct ProcessInfo {
         #if ABI_GAPS
         gaps = InlineArray<20, UInt64>(repeating: 0)
         #endif
+        image = Image(path)
         var start = 0
         for i in 0..<path.count where path[i] == 47 { start = i + 1 }
         name = Command(repeating: 0)
@@ -185,7 +218,7 @@ struct ProcessInfo {
                       groups: ids, groupCount: 1 + copied, groupOverflow: copied < groups.count)
     }
 
-    static func call(_ r: UserFrame,
+    static func call(_ r: UserFrame, pathname: (UInt64) -> Image? = { _ in nil },
                      populate: (inout Rows, inout ThreadSlots<Thread?>, Bool) -> Void) -> ResultCode? {
         guard r.x8 == 202 else { return nil } // __sysctl
         let n = r.x1 & 0xffff_ffff
@@ -195,6 +228,12 @@ struct ProcessInfo {
              n == 4 ? bytes.littleWord(at: 8) >> 32 : 0)
         }) else { return .error(14) }
         guard mib.0 == (14 << 32 | 1) else { return nil } // CTL_KERN, KERN_PROC
+        if mib.1 == 12 { // KERN_PROC_PATHNAME
+            guard n == 4 else { return .error(22) }
+            guard r.x4 == 0 else { return .error(1) }
+            guard let image = pathname(mib.2) else { return .error(3) }
+            return image.copyOut(r)
+        }
         let includeThreads = mib.1 == 0 || mib.1 & 0x10 != 0 // KERN_PROC_ALL, INC_THREAD
         let selector = mib.1 & ~0x10
         switch selector {

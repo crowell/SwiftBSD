@@ -2959,6 +2959,10 @@ struct Filesystem {
                 output[start + leaf.count] = 0
             } ? .value(0) : .error(14)
         }
+        return directoryPath(directory, copy)
+    }
+
+    private func directoryPath(_ directory: Directory, _ copy: (Span<UInt8>) -> ResultCode) -> ResultCode {
         if directory == root { return copy("/".utf8Span.span) }
         if let result = directory.fixedPath({ visiblePath($0, copy) }) { return result }
         // Build backwards in a fixed buffer. Follow the current parent
@@ -3475,14 +3479,31 @@ struct Filesystem {
     // Keep pathname errors distinct from failures after entering the image
     // loader. Follow FreeBSD exec_check_permissions before exposing bytes.
     func executableResult<T>(_ path: UInt64, uid: UInt64 = 0,
+                             resolved: (Span<UInt8>, Span<UInt8>) -> Void = { _, _ in },
                              _ body: (Span<UInt8>) -> T) -> ExecutableResult<T> {
         let entry: Node
-        switch lookup(path, uid: uid) {
+        var parent = Directory.root
+        var name = TemporaryFile.Name()
+        let result = UserSpace.string(path, limit: 1024, tooLong: Lookup.error(63)) { source in
+            resolve(source, uid: uid, leaf: { dir, component in
+                parent = dir
+                name = TemporaryFile.Name(component)
+            })
+        }
+        switch result ?? .error(14) {
         case .missing: return .error(2) // ENOENT
         case .error(let error): return .error(error)
         case .found(let node): entry = node
         }
         if let error = executionError(entry, uid: uid) { return .error(error) }
+        // Resolve before borrowing the image contents. A package path can
+        // itself traverse the file table containing the executable.
+        if name.count > 0 {
+            _ = directoryPath(parent) { prefix in
+                resolved(prefix, name.bytes.span.extracting(0..<name.count))
+                return .value(0)
+            }
+        }
         guard let value = entry.contents(body) else { return .error(5) }
         return .value(value)
     }

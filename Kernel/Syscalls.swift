@@ -140,7 +140,9 @@ struct Process {
                 updated.rename(path)
                 directLinker = path.equals("/libexec/ld-elf.so.1")
                 return true }) == true else { return .error(14) }
-            loaded = fs.executableResult(r.x0, uid: uid) { bytes -> UserFrame? in
+            loaded = fs.executableResult(r.x0, uid: uid, resolved: { directory, leaf in
+                updated.image = ProcessInfo.Image(directory, leaf: leaf)
+            }) { bytes -> UserFrame? in
                 guard let error = UserSpace.string(r.x0, { path in
                     args.stageScript(bytes, path: path) ?? args.stageExecPath(path)
                 }) else { errno = 14; return nil }

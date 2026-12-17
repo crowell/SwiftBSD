@@ -240,7 +240,12 @@ struct Scheduler {
     #endif
 
     private mutating func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
-        ProcessInfo.call(r) { rows, peers, includeThreads in
+        ProcessInfo.call(r, pathname: { pid in
+            if pid == 0xffff_ffff || pid == current.process.pid { return current.process.info.image }
+            guard pid > 0, pid <= slots.count, let target = slots.span[Int(pid) - 1],
+                  current.process.jid == 0 || target.process.jid == current.process.jid else { return nil }
+            return target.process.info.image
+        }) { rows, peers, includeThreads in
             for i in 0..<slots.count where current.process.jid == 0 || slots.span[i]?.process.jid == current.process.jid {
                 rows[i] = slots.span[i]?.record(running: false)
             }

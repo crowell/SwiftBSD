@@ -2,6 +2,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysctl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -30,7 +31,18 @@ int
 main(void)
 {
     const char *root = "/tmp/pathcalls";
-    char buf[PATH_MAX];
+    char buf[PATH_MAX], self[PATH_MAX];
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    size_t len = 0;
+    CHECK(sysctl(mib, 4, NULL, &len, NULL, 0) == 0 && len > 1 && len <= sizeof(self));
+    CHECK(sysctl(mib, 4, self, &len, NULL, 0) == 0 && self[0] == '/' && self[len-1] == 0);
+    mib[3] = getpid();
+    size_t cap = sizeof(buf);
+    CHECK(sysctl(mib, 4, buf, &cap, NULL, 0) == 0 && cap == len && !memcmp(buf, self, len));
+    cap = 1;
+    CHECK(sysctl(mib, 4, buf, &cap, NULL, 0) == -1 && errno == ENOMEM && buf[0] == '/');
+    mib[3] = 999999;
+    CHECK(sysctl(mib, 4, buf, &cap, NULL, 0) == -1 && errno == ESRCH);
     CHECK(mkdir(root, 0700) == 0);
     int dir = open(root, O_RDONLY | O_DIRECTORY);
     CHECK(dir >= 0 && mkdirat(dir, "sub", 0700) == 0);
