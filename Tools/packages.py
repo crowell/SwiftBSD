@@ -88,6 +88,9 @@ def desktop_client(put):
     put("/packages/online.conf",
         b'PKG_DBDIR: "/data/pkgdb"\nPKG_CACHEDIR: "/data/cache"\n'
         b'REPOS_DIR: ["/etc/pkg", "/packages/ports"]\n'
+        # Building a reverse index of every file in ports can take
+        # minutes under TCG. Normal install and search use the main index.
+        b'PKG_RWHICH_DATABASE: no\n'
         b'PKG_ENV: { TMPDIR: "/data/cache" }\nIP_VERSION: 4\n')
 
 

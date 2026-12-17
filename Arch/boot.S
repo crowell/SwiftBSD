@@ -91,6 +91,10 @@ enable_mmu:
     orr x0, x0, #1
     orr x0, x0, #4
     orr x0, x0, #0x1000
+    // FreeBSD arm64 userland reads CTR_EL0 and performs cache maintenance
+    // by VA. The CPU checks EL0 translation and permissions on each VA.
+    orr x0, x0, #(1 << 15) // UCT
+    orr x0, x0, #(1 << 26) // UCI
     orr x0, x0, #0x80000  // WXN
     msr sctlr_el1, x0
     isb

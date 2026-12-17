@@ -61,7 +61,7 @@ $(OUT)/%.elf: $(ARCH)/kernel.ld
 $(OUT)/%.bin: $(OUT)/%.elf
 	$(OBJCOPY) -O binary $< $@
 
-$(OUT)/XfcePackages.img: LOADER_FLAGS = -DXFCE -DPACKAGES
+$(OUT)/XfcePackages.img $(OUT)/VMPackages.img: LOADER_FLAGS = -DXFCE -DPACKAGES
 $(OUT)/Xfce.img $(OUT)/XfceSystem.img $(OUT)/XfceGaps.img $(OUT)/VMXfce.img: LOADER_FLAGS = -DXFCE
 $(OUT)/%.img: $(OUT)/%.bin $(ARCH)/loader.S $(ARCH)/preflight.inc $(ARCH)/Makefile
 	chunks=$$(( ($$(wc -c < $<) + 32767) / 32768 )); \
@@ -114,10 +114,11 @@ $(OUT)/site.img: Tools/pack-base.py $(OUT)/rescue Config/rc.conf Config/fstab Co
 multi-user smoke-login: $(OUT)/Multi.img $(OUT)/site.img $(MACHINE)
 	$(COMMAND) $(subst 768M,2G,$(BOOT)) -device loader,file=$(OUT)/site.img,addr=0x40000000,force-raw=on
 
-.PHONY: check-vm check-vm-full check-vm-xfce
+.PHONY: check-vm check-vm-full check-vm-xfce check-vm-packages
+$(OUT)/vm-packages.o: VM_FLAGS = -DXFCE -DPACKAGES -DVIRTIO -DSTORAGE
 $(OUT)/vm-xfce.o: VM_FLAGS = -DXFCE
 $(OUT)/vm-full.o: VM_FLAGS = -DFULL_BASE -DSINGLE_USER
-$(OUT)/vm.o $(OUT)/vm-full.o $(OUT)/vm-xfce.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h $(ARCH)/Makefile | $(OUT)
+$(OUT)/vm.o $(OUT)/vm-full.o $(OUT)/vm-xfce.o $(OUT)/vm-packages.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h $(ARCH)/Makefile | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS $(VM_FLAGS) -emit-object $(filter %.swift,$^) -o $@
 $(OUT)/VM.elf: $(PLATFORM) $(OUT)/vm.o
 check-vm: $(OUT)/VM.img $(MACHINE)
@@ -125,6 +126,9 @@ check-vm: $(OUT)/VM.img $(MACHINE)
 $(OUT)/VMXfce.elf: $(PLATFORM) $(OUT)/vm-xfce.o
 check-vm-xfce: $(OUT)/VMXfce.img $(MACHINE)
 	python3 Tests/boot.py --vm $(subst 768M,2G,$(BOOT))
+$(OUT)/VMPackages.elf: $(PLATFORM) $(OUT)/virtio.o $(OUT)/vm-packages.o
+check-vm-packages: $(OUT)/VMPackages.img $(MACHINE)
+	python3 Tests/boot.py --vm $(subst 768M,3G,$(BOOT))
 $(OUT)/VMFull.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/vm-full.o
 check-vm-full: $(OUT)/VMFull.img $(OUT)/base.img $(MACHINE)
 	python3 Tests/boot.py --vm-full $(subst 768M,2G,$(BOOT)) \

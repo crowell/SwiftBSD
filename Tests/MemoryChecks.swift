@@ -5,6 +5,30 @@ enum MemoryChecks {
     #if XFCE
     static func run() {
         let initial = UserSpace.availableFrames
+        #if PACKAGES
+        let first = AnonymousMemory.highStart
+        let length: UInt64 = 192 << 20
+        let last = first + length - 1
+        var arena = AnonymousMemory()
+        guard !UserSpace.populate(first - 4096, 8192, 3),
+              !UserSpace.accessible(first - 1, 1),
+              arena.allocate(hint: 0, length: length, protection: 3, flags: 0x1002,
+                             descriptor: .max, offset: 0) == first,
+              UserSpace.populate(first, length, 3),
+              UserSpace.write(first, 1, { $0[0] = 42 }),
+              UserSpace.write(last, 1, { $0[0] = 1 }),
+              UserSpace.clone(into: 31) else { Console.failure("VM package arena") }
+        UserSpace.activate(31)
+        guard UserSpace.read(first, 1, { $0[0] }) == 42,
+              UserSpace.write(last, 1, { $0[0] = 2 }),
+              UserSpace.read(last, 1, { $0[0] }) == 2
+        else { Console.failure("VM package fork") }
+        UserSpace.activate(0)
+        UserSpace.destroy(31)
+        guard UserSpace.read(last, 1, { $0[0] }) == 1,
+              UserSpace.change(first, length, nil), UserSpace.availableFrames == initial
+        else { Console.failure("VM package cleanup") }
+        #endif
         let page = UserSpace.end - 4096
         // The final leaf exercises the end of each table, including both
         // sides of the reserved DMA region and the last PID.
@@ -78,12 +102,15 @@ enum MemoryChecks {
               UserSpace.write(extra, 1, { $0[0] = 0x22 })
         else { Console.failure("VM reuse") }
 
-        // Reducing protections never grants the opposite permission. A failed
-        // request spanning data and code must leave both mappings unchanged.
+        // A runtime may publish private scratch memory as code. RWX and
+        // making the original image writable must still fail atomically.
         guard !UserSpace.change(code, page, 3), UserSpace.change(code, page, 0),
               !UserSpace.accessible(code, 1), !UserSpace.change(code, page, 3),
               UserSpace.change(code, page, 5), UserSpace.read(code, 1, { $0[0] }) == 0x41,
-              !UserSpace.change(data, page, 5), !UserSpace.change(data, 2 * page, 3),
+              !UserSpace.change(data, page, 7), UserSpace.change(data, page, 5),
+              UserSpace.executable(data), !UserSpace.write(data, 1, { $0[0] = 0 }),
+              !UserSpace.change(data, 2 * page, 3), UserSpace.executable(data),
+              UserSpace.change(data, page, 3), !UserSpace.executable(data),
               !UserSpace.accessible(code, 1, writing: true),
               UserSpace.write(data, 1, { $0[0] = 0x74 })
         else { Console.failure("VM permissions") }

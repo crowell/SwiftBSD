@@ -1482,7 +1482,7 @@ enum UserSpace {
             let pa = old & addressMask
             // MADV_FREE can discard anonymous memory only. Never discard an
             // ELF page, private file data, guard, trampoline or device page.
-            if old & anonymous != 0 && pa != zeroPage && RAM.get(leaf) & wired == 0 {
+            if old & (anonymous | UserPage.executable) == anonymous && pa != zeroPage && RAM.get(leaf) & wired == 0 {
                 let bits = RAM.get(leaf)
                 let prot: UInt64 = bits == UserPage.inaccessible ? 0 :
                     (permits(bits, writing: true) || bits & copyOnWrite != 0 ? 3 : 1)
@@ -1553,7 +1553,11 @@ enum UserSpace {
                 #endif
                 // FreeBSD vm_map_protect skips regular guard entries.
                 if bits != UserPage.guardEntry && !UserPage.allows(prot, alias: backing) {
-                    return false
+                    // FreeBSD runtimes switch private scratch pages between
+                    // RW and RX. Never allow both, or promote an image, heap,
+                    // device, shared page or special fork mapping this way.
+                    guard backing & (anonymous | heap | external | UserPage.zeroOnFork) == anonymous,
+                          bits & sharedReadOnly == 0, prot == 5 || prot == 3 else { return false }
                 }
                 va += page
             }
@@ -1570,6 +1574,13 @@ enum UserSpace {
                     release(slot(va))
                 }
             } else if RAM.get(slot(va)) != UserPage.guardEntry && RAM.get(slot(va)) != uncommitted {
+                #if arch(arm64)
+                // Clean before removing write access and invalidate the
+                // instruction cache once, after publishing all new leaves.
+                if prot == 5 && RAM.get(slot(va) + tableBytes) & anonymous != 0 {
+                    clean_code(alias + va, page)
+                }
+                #endif
                 // Retain software tags through break-before-make.
                 let tags = RAM.get(slot(va)) & (wired | sharedReadOnly)
                 RAM.set(slot(va), tags | UserPage.inaccessible)
@@ -1604,11 +1615,15 @@ enum UserSpace {
                             RAM.copy(from: pa, to: fresh, count: page)
                             bind(slot(va), fresh, prot, inherit: backing)
                         } else if unsafe pa == zeroPage || frames.shared(frameIndex(pa)) {
+                            RAM.set(slot(va) + tableBytes, backing & ~UserPage.executable)
                             RAM.set(slot(va), entry(pa, 1) | copyOnWrite)
                         } else {
                             bind(slot(va), pa, prot, inherit: backing)
                         }
                     } else {
+                        if prot == 5 && backing & anonymous != 0 {
+                            RAM.set(slot(va) + tableBytes, readProtected(backing | UserPage.executable))
+                        }
                         let marker = RAM.get(slot(va)) & sharedReadOnly
                         RAM.set(slot(va), marker | mappedEntry(slot(va), pa, prot))
                     }
@@ -1617,6 +1632,7 @@ enum UserSpace {
                 va += page
             }
             flush_tlb()
+            if prot == 5 { sync_code() }
         }
         return true
     }

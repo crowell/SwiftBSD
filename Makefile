@@ -243,10 +243,11 @@ check-all:
 
 # Link the VM invariants only into dedicated test images. Then run the normal
 # user-mode demo to ensure the test left all pages and frames usable.
-.PHONY: check-vm check-vm-full check-vm-xfce
+.PHONY: check-vm check-vm-full check-vm-xfce check-vm-packages
+.build/vm-packages.o: VM_FLAGS = -DXFCE -DPACKAGES -DVIRTIO -DSTORAGE
 .build/vm-xfce.o: VM_FLAGS = -DXFCE
 .build/vm-full.o: VM_FLAGS = -DFULL_BASE -DSINGLE_USER
-.build/vm.o .build/vm-full.o .build/vm-xfce.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h Makefile | .build
+.build/vm.o .build/vm-full.o .build/vm-xfce.o .build/vm-packages.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h Makefile | .build
 	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS $(VM_FLAGS) -emit-object $(filter %.swift,$^) -o $@
 .build/vm.elf .build/vm-xfce.elf: .build/%.elf: .build/%.o Arch/kernel.ld $(OBJS)
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(OBJS) $<
@@ -257,6 +258,12 @@ check-vm: .build/vm.elf $(QEMU_DEP)
 check-vm-xfce: .build/vm-xfce.elf $(QEMU_DEP)
 	python3 Tests/boot.py --vm $(QEMU) $(subst 512M,2G,$(QFLAGS)) -kernel $<
 	$(MAKE) -f Arch/x86_64/Makefile check-vm-xfce
+
+.build/vm-packages.elf: .build/vm-packages.o Arch/kernel.ld $(OBJS) .build/virtio.o
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+check-vm-packages: .build/vm-packages.elf $(QEMU_DEP)
+	python3 Tests/boot.py --vm $(QEMU) $(subst 512M,3G,$(QFLAGS)) -kernel $<
+	$(MAKE) -f Arch/x86_64/Makefile check-vm-packages
 
 .build/vm-full.elf: .build/vm-full.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
