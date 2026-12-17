@@ -15,6 +15,12 @@ struct ProcessInfo {
         var tty: Terminal?
         var state: State
         fileprivate let command: Command
+        fileprivate let nice: Int32
+        fileprivate let loginClass: InlineArray<18, UInt8>
+        fileprivate let realUID, savedUID, realGID, savedGID: UInt64
+        fileprivate let groups: InlineArray<16, UInt32>
+        fileprivate let groupCount: Int
+        fileprivate let groupOverflow: Bool
 
         func matches(_ selector: UInt64, _ argument: UInt64) -> Bool {
             switch selector {
@@ -23,8 +29,10 @@ struct ProcessInfo {
             case 2: return group == argument    // PGRP
             case 3: return session == argument  // SESSION
             case 4: return tty?.device == argument // TTY
-            // This kernel's effective, real and saved user and group IDs agree.
-            case 5, 6, 10, 11: return uid == argument
+            case 5: return uid == argument      // UID
+            case 6: return realUID == argument  // RUID
+            case 10: return realGID == argument // RGID
+            case 11: return groups[0] == argument // GID
             default: return false
             }
         }
@@ -53,9 +61,13 @@ struct ProcessInfo {
             }
             put(88, session)
             put(100, tty?.device ?? .max) // ki_tdev_freebsd11
-            for i in 0..<5 { put(168 + i * 4, uid) }
-            put(188, 1, 2)     // one credential group
-            put(192, uid)
+            put(168, uid)
+            put(172, realUID)
+            put(176, savedUID)
+            put(180, realGID)
+            put(184, savedGID)
+            put(188, UInt64(groupCount), 2)
+            for i in 0..<groupCount { put(192 + 4 * i, UInt64(groups[i])) }
             put(368, 0x10000000 | (tty == nil ? 0 : 2)) // P_INMEM, P_CONTROLT
             put(376, (pid == session ? 2 : 0) | (tty == nil ? 0 : 1)) // KI_SLEADER, KI_CTTY
             switch state {
@@ -65,14 +77,19 @@ struct ProcessInfo {
                 put(304, UInt64(status), 2) // ki_xstat
                 put(388, 5, 1) // SZOMB
             }
+            put(389, UInt64(truncatingIfNeeded: nice), 1)
             for i in 0..<command.count where base + 447 + i < bytes.count {
                 bytes[base + 447 + i] = command[i]
+            }
+            for i in 0..<loginClass.count where base + 484 + i < bytes.count {
+                bytes[base + 484 + i] = loginClass[i]
             }
             put(560, tty?.device ?? .max, 8) // ki_tdev or NODEV
             if state != .running {
                 put(392, .max, 1) // NOCPU_OLD
                 put(568, .max) // NOCPU
             }
+            if groupOverflow { put(588, 0x8000_0000) } // KI_CRF_GRP_OVERFLOW
             put(596, 1)        // ki_numthreads
             put(600, pid)      // thr_self
             put(1072, 1)       // PS_INMEM
@@ -89,9 +106,25 @@ struct ProcessInfo {
     }
 
     func record(pid: UInt64, ppid: UInt64, uid: UInt64, group: UInt64, session: UInt64,
-                tty: Terminal? = nil, state: State) -> Record {
-        Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session,
-               tty: tty, state: state, command: name)
+                tty: Terminal? = nil, state: State, nice: Int32 = 0, loginClass: Span<UInt8> = .init(),
+                realUID: UInt64? = nil, savedUID: UInt64? = nil, gid: UInt64? = nil,
+                realGID: UInt64? = nil, savedGID: UInt64? = nil, groups: Span<UInt32> = .init()) -> Record {
+        var login = InlineArray<18, UInt8>(repeating: 0)
+        for i in 0..<min(loginClass.count, login.count - 1) {
+            if loginClass[i] == 0 { break }
+            login[i] = loginClass[i]
+        }
+        // kinfo_proc retains the legacy effective-GID-first representation.
+        let effective = gid ?? uid
+        var ids = InlineArray<16, UInt32>(repeating: 0)
+        ids[0] = UInt32(truncatingIfNeeded: effective)
+        let copied = min(groups.count, ids.count - 1)
+        for i in 0..<copied { ids[i + 1] = groups[i] }
+        return Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session,
+                      tty: tty, state: state, command: name, nice: nice, loginClass: login,
+                      realUID: realUID ?? uid, savedUID: savedUID ?? uid,
+                      realGID: realGID ?? effective, savedGID: savedGID ?? effective,
+                      groups: ids, groupCount: 1 + copied, groupOverflow: copied < groups.count)
     }
 
     static func call(_ r: UserFrame, rows: Span<Record?>) -> ResultCode? {

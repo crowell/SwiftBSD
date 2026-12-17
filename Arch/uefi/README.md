@@ -7,11 +7,16 @@ application also requires Clang, `llvm-objcopy`, `lld-link` and Python 3.
 | Command | Result |
 | --- | --- |
 | `make -f Arch/uefi/Makefile run` | Boot the demo and shut down |
-| `make -f Arch/uefi/Makefile shell` | Boot into the serial shell, use `exit 0` to finish |
+| `make -f Arch/uefi/Makefile shell` | Boot the serial shell and finish with `exit 0` |
 | `make -f Arch/uefi/Makefile smoke` | Test the interactive image through OVMF and QEMU |
 | `make -f Arch/uefi/Makefile image` | Build the interactive disk at `.build/uefi/SwiftBSD.img` |
+| `make -f Arch/uefi/Makefile single-user` | Start the compact system with FreeBSD `/sbin/init -s` |
+| `make -f Arch/uefi/Makefile smoke-init` | Test the compact single-user boot |
+| `make -f Arch/uefi/Makefile world-image` | Build the full disk at `.build/uefi/Full.img` |
+| `make -f Arch/uefi/Makefile world` | Start the full FreeBSD base in single-user mode |
+| `make -f Arch/uefi/Makefile smoke-world` | Test full-base boot, shell commands and shutdown |
 
-The 80 MiB image uses GPT, 512-byte sectors and one FAT32 EFI system
+The compact 80 MiB image uses GPT, 512-byte sectors and one FAT32 EFI system
 partition. Its only file is `EFI/BOOT/BOOTX64.EFI`, which embeds the flat
 kernel and RAM filesystem. The build leaves a standalone copy under
 `.build/uefi/SwiftBSD/EFI/BOOT/`. No disk mounting or device writes are needed.
@@ -21,6 +26,25 @@ The default firmware paths point into UTM on macOS. With another OVMF
 installation, override `OVMF_CODE` and `OVMF_VARS` with a matching x64
 firmware and variable store. The latter defaults to raw outside UTM.
 Set `OVMF_VARS_FORMAT=qcow2` for a QCOW2 variable store.
+
+## Full FreeBSD base
+
+The full image places `BASE.IMG` at the root of the same EFI system
+partition. The EFI application embeds the kernel from
+`.build/x86_64/Full.elf`. It opens the boot device through EFI Simple
+File System, reads `BASE.IMG` in chunks of up to 1 MiB and checks the
+SBF1 magic, amd64 machine ID, build-time length and exact end of file.
+These checks establish the image format and size. They do not authenticate
+the contents. The kernel makes the preloaded volume read-only.
+
+The loader requires an additional contiguous GiB of free physical memory
+from 1 GiB through 2 GiB exclusive. The full-image Q35 targets use
+2560 MiB of guest RAM. With 3 GiB, Q35 can place the PCI memory gap and
+OVMF allocations lower, overlapping the required range. If the allocation
+fails, the loader reports it before leaving firmware.
+
+At the single-user prompt, press Return for `/bin/sh`. Use
+`/sbin/reboot -pq` to shut down the emulated system.
 
 ## Physical Intel machines
 
@@ -39,5 +63,5 @@ Connect the serial console at 115200 baud, 8N1. The UART probe checks the
 scratch register and cannot confirm that a cable or terminal is connected.
 A USB serial adapter on the target PC cannot replace COM1. There is no
 display or USB keyboard driver after handoff. The kernel runs on a single
-CPU with volatile storage. Physical power-off is unsupported. Positive
-sleep intervals currently require QEMU TCG on x86_64.
+CPU with volatile storage. Physical power-off is unsupported. Timer
+preemption and positive sleep intervals currently require QEMU TCG on x86_64.

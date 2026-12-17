@@ -138,11 +138,13 @@ struct SystemInfo {
         case boottime = 0x10015, osreldate = 0x10018, ident = 0x10400, build = 0x10401
         case maxProc = 0x10006, maxFiles = 0x10007, argMax = 0x10008, groups = 0x10012
         case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
-        case pidMax = 0x10402, devname = 0x10403
+        case pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
 
         func withName<T>(_ body: (String) -> T) -> T {
             switch self {
+            case .console: body("kern.console")
+            case .secureLevel: body("kern.securelevel")
             case .ostype: body("kern.ostype")
             case .release: body("kern.osrelease")
             case .version: body("kern.version")
@@ -168,6 +170,8 @@ struct SystemInfo {
         }
 
         static func named(_ name: Span<UInt8>) -> Key? {
+            if name.equals("kern.console") { return .console }
+            if name.equals("kern.securelevel") { return .secureLevel }
             if Key.ostype.withName({ name.equals($0) }) { return .ostype }
             if Key.release.withName({ name.equals($0) }) { return .release }
             if Key.version.withName({ name.equals($0) }) { return .version }
@@ -195,7 +199,7 @@ struct SystemInfo {
         func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
             switch self {
             case .boottime: body(5, "S,timeval")
-            case .ncpu, .pagesize, .pidMax, .osreldate, .maxProc, .maxFiles,
+            case .secureLevel, .ncpu, .pagesize, .pidMax, .osreldate, .maxProc, .maxFiles,
                  .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
             default: body(3, "A")
             }
@@ -276,11 +280,13 @@ struct SystemInfo {
             }
         }
         switch key {
+        case .console: return string("ttyu0,/ttyu0,")
+        case .secureLevel: return number(0xffff_ffff) // -1, securelevels disabled
         case .maxFD: return number(19)
         case .maxProc, .maxUserProc: return number(UserSpace.pidMax)
         case .maxFiles: return number(128)
         case .argMax: return number(3392)
-        case .groups: return number(1)
+        case .groups: return number(64)
         case .byteOrder: return number(1234)
         case .ostype: return string("FreeBSD")
         case .release: return string("15.2-RELEASE")
@@ -292,7 +298,7 @@ struct SystemInfo {
             guard r.x5 == 8 else { return .error(22) }
             guard let device = UserSpace.read(r.x4, 8, { $0.littleWord(at: 0) }) else { return .error(14) }
             guard device == 34 else { return .error(2) }
-            return string("console")
+            return string("ttyu0")
         case .pidMax: return number(UserSpace.pidMax)
         case .osreldate: return number(1502000)
         case .boottime:

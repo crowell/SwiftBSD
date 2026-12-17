@@ -65,9 +65,13 @@ clean:
 .build/test-ARM64SignalFrame .build/test-AMD64SignalFrame: .build/test-%: Tests/%Tests.swift Kernel/%.swift Arch/platform.h | .build
 	$(HOST_SWIFTC) $(SAFE) $(SIGNAL_FLAG) -import-objc-header Arch/platform.h -module-cache-path .build/host-cache $(filter %.swift,$^) -o $@
 
-test: .build/test-ARM64SignalFrame .build/test-AMD64SignalFrame .build/test-FrameAllocator .build/test-Pipe .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
+test: .build/test-Credentials .build/test-ProcessResources .build/test-StatFS .build/test-ARM64SignalFrame .build/test-AMD64SignalFrame .build/test-FrameAllocator .build/test-Pipe .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
 	.build/test-AnonymousMemory
 	.build/test-Pipe
+	.build/test-StatFS
+	.build/test-StatFS --full
+	.build/test-ProcessResources
+	.build/test-Credentials
 	.build/test-FrameAllocator
 	.build/test-SystemInfo
 	.build/test-ProcessInfo
@@ -92,7 +96,7 @@ shell-x86_64:
 smoke-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke
 
-.build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift | .build
+.build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 
 .PHONY: uefi run-uefi shell-uefi smoke-uefi
@@ -177,3 +181,16 @@ check-world:
 	.build/test-Filesystem .build/x86_64/world.bin .build/x86_64/base.img
 	$(MAKE) smoke-world
 	$(MAKE) smoke-world-x86_64
+
+.build/multi-kernel.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DMULTIUSER $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+.build/multi.elf: .build/multi-kernel.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+
+.PHONY: world-uefi smoke-world-uefi image-world-uefi
+world-uefi:
+	$(MAKE) -f Arch/uefi/Makefile world
+smoke-world-uefi:
+	$(MAKE) -f Arch/uefi/Makefile smoke-world
+image-world-uefi:
+	$(MAKE) -f Arch/uefi/Makefile world-image

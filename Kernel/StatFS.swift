@@ -1,0 +1,100 @@
+// FreeBSD 15.2 sys/mount.h, LP64 struct statfs on arm64 and amd64.
+enum Mounts {
+    private static let recordSize: UInt64 = 2344
+    private static let count: UInt64 = 3
+
+    // Count each immutable inode once, even when it has many hard links.
+    // Only compute this on the first request for the root volume.
+    private static let rootFiles: UInt64 = {
+        if !BaseImage.active {
+            // Compact world plus fourteen directories, motd and the shared rescue image.
+            return UInt64(World.count) + 16
+        }
+        var total: UInt64 = 0
+        for i in 0..<BaseImage.count where BaseImage.stat(i)?.inode == UInt64(i + 1024) {
+            total += 1
+        }
+        return total
+    }()
+
+    private static func encode(_ id: UInt64, usage: (used: Int, capacity: Int, slotBytes: Int),
+                               into data: inout MutableSpan<UInt8>, at start: Int) {
+        func word(_ i: Int, _ value: UInt64) { data.storeWord(value, at: start + i) }
+        func text(_ i: Int, _ name: String) {
+            let bytes = name.utf8Span.span
+            for j in 0..<bytes.count { data[start + i + j] = bytes[j] }
+        }
+        // Type numbers are the low byte of FreeBSD's fnv_32_str(vfc_name).
+        func volume(_ type: UInt64, _ kind: String, _ source: String, _ path: String,
+                    flags: UInt64, block: UInt64, blocks: UInt64, free: UInt64,
+                    files: UInt64, available: UInt64) {
+            word(0, type << 32 | 0x20140518) // f_version and f_type
+            word(8, flags)
+            word(16, block)
+            word(24, min(block, 4096))
+            word(32, blocks)
+            word(40, free)
+            word(48, free)
+            word(56, files)
+            word(64, available)
+            word(184, 255) // f_namemax, f_owner = root
+            word(192, type << 32 | id)
+            text(280, kind)
+            text(296, source)
+            text(1320, path)
+        }
+        switch id {
+        case 1:
+            let full = BaseImage.active
+            let bytes = full ? Platform.withBase { $0.count } :
+                Platform.withWorld { $0.count } + Platform.withRescue { $0.count }
+            func root(_ source: String) {
+                volume(143, "swiftbsd", source, "/",
+                       flags: 0x5009, block: 4096, blocks: (UInt64(bytes) + 4095) / 4096,
+                       free: 0, files: rootFiles, available: 0)
+            }
+            if full { root("base") } else { root("world") }
+        case 2:
+            // Match FreeBSD devfs_statfs for the device-only mount.
+            volume(113, "devfs", "devfs", "/dev", flags: 0x100c,
+                   block: 512, blocks: 2, free: 2, files: 0, available: 0)
+        default:
+            // Each file or subdirectory reserves one fixed slot. Unlinked
+            // files remain charged while an open description references them.
+            let free = UInt64(usage.capacity - usage.used)
+            volume(135, "tmpfs", "tmpfs", "/tmp", flags: 0x100c,
+                   block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
+                   files: UInt64(usage.capacity + 1), available: free)
+        }
+    }
+
+    static func call(_ r: UserFrame, fs: borrowing Filesystem, uid: UInt64 = 0) -> ResultCode? {
+        let first, records, address: UInt64
+        switch r.x8 {
+        case 555, 556: // statfs, fstatfs
+            let mount = r.x8 == 555 ? fs.mountID(path: r.x0, uid: uid) : fs.mountID(descriptor: r.x0)
+            guard case .value(let id) = mount else { return mount }
+            guard id > 0, id <= count else { return .error(9) }
+            first = id
+            records = 1
+            address = r.x1
+        case 557: // getfsstat
+            let mode = r.x2 & 0xffff_ffff
+            guard mode == 1 || mode == 2, r.x1 <= Int64.max else { return .error(22) }
+            if r.x0 == 0 || r.x1 == 0 { return .value(count) }
+            first = 1
+            records = min(count, r.x1 / recordSize)
+            if records == 0 { return .value(0) }
+            address = r.x0
+        default: return nil
+        }
+        let usage = fs.temporaryUsage
+        guard UserSpace.write(address, records * recordSize, { bytes in
+            bytes.update(repeating: 0)
+            for i in 0..<records {
+                encode(first + i, usage: usage, into: &bytes, at: Int(i * recordSize))
+            }
+        }) else { return .error(14) }
+        return .value(r.x8 == 557 ? records : 0)
+    }
+}

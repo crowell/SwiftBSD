@@ -85,6 +85,7 @@ struct Process {
         guardAllocated = false
         fs.onExec()
         signals.onExec()
+        credentials.onExec()
         return nil
     }
 
@@ -92,13 +93,15 @@ struct Process {
     var session: UInt64 = 0
     var group: UInt64 = 0
     private var login = false
-    let uid: UInt64
+    private(set) var credentials: Credentials
+    var uid: UInt64 { credentials.uid }
+    var resources = ProcessResources()
     var signals = SignalState()
 
     init(path: StaticString, asInit: Bool = false) {
         pid = asInit ? 1 : 2
         ppid = asInit ? 0 : 1
-        uid = asInit ? 0 : 1000
+        credentials = Credentials(asInit ? 0 : 1000)
         if !asInit { session = 2; group = 2 }
         path.withUTF8Buffer { buffer in
             // The command is copied out of this borrowed literal.
@@ -190,8 +193,14 @@ struct Process {
     }
 
     mutating func dispatch(_ r: UserFrame) -> ResultCode {
+        if let result = credentials.call(r) { return result }
+        if let result = resources.call(r, pid: pid, uid: uid) {
+            fs.descriptorLimit = resources.descriptorLimit
+            return result
+        }
         if let result = signals.call(r) { return result }
         if let result = fs.call(r, uid: uid, mayYield: true) { return result }
+        if let result = Mounts.call(r, fs: fs, uid: uid) { return result }
         if let result = SystemInfo.call(r) { return result }
         switch r.x8 {
         case 4, 121:  // write, writev
@@ -205,7 +214,6 @@ struct Process {
         case 20: return .value(pid)
         case 81: return .value(group)
         case 39: return .value(ppid)
-        case 24, 25, 43, 47: return .value(uid)
         case 147:
             if group == pid { return .error(1) }
             group = pid
@@ -224,29 +232,6 @@ struct Process {
             } ? .value(0) : .error(14)
         case 390 where r.x0 == 0: return .error(2) // empty kernel environment
         case 22: return .error(22) // no unmountable filesystems
-        case 79, 595: // getgroups
-            guard Int32(truncatingIfNeeded: r.x0) >= 0 else { return .error(22) }
-            if r.x0 == 0 { return .value(1) }
-            let ok = UserSpace.write(r.x1, 4) { bytes in
-                for i in 0..<4 { bytes[i] = UInt8(truncatingIfNeeded: uid >> (i * 8)) }
-            }
-            return ok ? .value(1) : .error(14)
-        case 194: // getrlimit
-            let limit: UInt64
-            switch r.x0 {
-            case 0: limit = UInt64(Int64.max)
-            case 3: limit = 2 << 20
-            case 4: limit = 0
-            case 7: limit = UserSpace.pidMax
-            case 8: limit = 19
-            case 10: limit = 128 << 20
-            default: return .error(22)
-            }
-            return UserSpace.write(r.x1, 16) {
-                $0.storeWord(limit, at: 0)
-                $0.storeWord(limit, at: 8)
-            } ? .value(0) : .error(14)
-        case 253: return .value(0)     // issetugid
         case 54: return .error(25)     // ENOTTY
         case 73, 74:
             return UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2) ? .value(0) : .error(22)

@@ -39,7 +39,11 @@ func kernelMain() {
     Console.write("MMU online\n")
     #if SINGLE_USER
     guard World.withFile("/sbin/init", { bytes in
+        #if MULTIUSER
+        launch("/sbin/init", nil, nil, bytes, asInit: true)
+        #else
         launch("/sbin/init", "-s", nil, bytes, asInit: true)
+        #endif
         return true
     }) == true else { Console.failure("missing init") }
     #else

@@ -11,32 +11,38 @@ OVMF_VARS ?= $(UTM)/Resources/qemu/edk2-i386-vars.fd
 OVMF_VARS_FORMAT ?= $(if $(filter $(UTM)/%,$(OVMF_VARS)),qcow2,raw)
 QEMU_X86 ?= $(if $(shell command -v qemu-system-x86_64),qemu-system-x86_64,$(OUT)/utm-qemu)
 TARGET := -target x86_64-pc-windows-msvc
+BASE := .build/x86_64/base.img
+RAM := 1G
 
 .DELETE_ON_ERROR:
-.PHONY: all run image shell smoke refresh
+.PHONY: all run image shell smoke refresh world world-image smoke-world
 all: $(OUT)/esp/$(APP)
 image: $(OUT)/SwiftBSD.img
+world-image: $(OUT)/Full.img
 
 $(OUT):
 	mkdir -p $@
 
-.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf: refresh
+.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf .build/x86_64/Full.elf $(BASE): refresh
 	$(MAKE) -f Arch/x86_64/Makefile $@
 
 $(OUT)/esp.bin: .build/x86_64/SwiftBSD.elf
 $(OUT)/SwiftBSD.bin: .build/x86_64/Shell.elf
 $(OUT)/SingleUser.bin: .build/x86_64/Init.elf
-$(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin: | $(OUT)
+$(OUT)/Full.bin: .build/x86_64/Full.elf
+$(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin $(OUT)/Full.bin: | $(OUT)
 	$(OBJCOPY) -O binary $< $@
 
 $(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/x86_64/preflight.inc Arch/uefi/Makefile
 	$(CLANG) $(TARGET) -DPAYLOAD='"$(OUT)/$*.bin"' -c $< -o $@
 
-$(OUT)/loader.obj: Arch/uefi/loader.c Arch/uefi/Makefile | $(OUT)
-	$(CLANG) $(TARGET) -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
+$(OUT)/Full.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(BASE))))
+$(OUT)/Full.loader.obj: $(BASE)
+$(OUT)/%.loader.obj: Arch/uefi/loader.c Arch/uefi/Makefile | $(OUT)
+	$(CLANG) $(TARGET) $(LOADER_FLAGS) -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
 	    -Wall -Wextra -Werror -c $< -o $@
 
-$(OUT)/%/$(APP): $(OUT)/loader.obj $(OUT)/%.obj
+$(OUT)/%/$(APP): $(OUT)/%.loader.obj $(OUT)/%.obj
 	mkdir -p $(dir $@)
 	$(LLD_LINK) /machine:x64 /nodefaultlib /subsystem:efi_application \
 	    /entry:efi_main /dynamicbase /timestamp:0 /out:$@ $^
@@ -45,8 +51,9 @@ $(OUT)/utm-qemu: Tools/utm-qemu.c | $(OUT)
 	clang -Wall -Wextra -Werror $< -F$(UTM)/Frameworks -Wl,-rpath,$(UTM)/Frameworks \
 	    -framework qemu-x86_64-softmmu -o $@
 
+$(OUT)/Full.img: $(BASE)
 $(OUT)/%.img: $(OUT)/%/$(APP) Arch/uefi/pack.py
-	python3 Arch/uefi/pack.py $< $@
+	python3 Arch/uefi/pack.py $< $@ $(filter $(BASE),$^)
 
 .PRECIOUS: $(OUT)/%/$(APP)
 run: $(OUT)/esp.img
@@ -55,8 +62,13 @@ smoke: COMMAND = python3 Tests/boot.py
 .PHONY: single-user smoke-init
 single-user smoke-init: $(OUT)/SingleUser.img
 smoke-init: COMMAND = python3 Tests/boot.py --init
-run shell smoke single-user smoke-init: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
-	$(COMMAND) $(QEMU_X86) -machine q35 -nodefaults -cpu max,-avx,-fsgsbase -accel tcg -m 1G -smp 1 \
+world smoke-world: $(OUT)/Full.img
+# Keep the top of Q35 low RAM above the reserved 1..2 GiB volume.
+# At 3 GiB the PCI split puts OVMF allocations inside that range.
+world smoke-world: RAM = 2560M
+smoke-world: COMMAND = python3 Tests/boot.py --world
+run shell smoke single-user smoke-init world smoke-world: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+	$(COMMAND) $(QEMU_X86) -machine q35 -nodefaults -cpu max,-avx,-fsgsbase -accel tcg -m $(RAM) -smp 1 \
 	    -display none -serial stdio -monitor none -nic none -no-reboot \
 	    -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
 	    -drive if=pflash,unit=1,format=$(OVMF_VARS_FORMAT),snapshot=on,file=$(OVMF_VARS) \

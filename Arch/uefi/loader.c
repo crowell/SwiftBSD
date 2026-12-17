@@ -4,6 +4,11 @@
 #include <stddef.h>
 
 typedef uint64_t Status;
+typedef struct {
+    uint32_t a;
+    uint16_t b, c;
+    uint8_t d[8];
+} Guid;
 typedef struct Console {
     void *reset;
     Status (*print)(struct Console *, const uint16_t *);
@@ -13,7 +18,9 @@ typedef struct {
     Status (*allocate)(unsigned, unsigned, size_t, uint64_t *);
     Status (*release)(uint64_t, size_t);
     Status (*memory_map)(size_t *, void *, size_t *, size_t *, uint32_t *);
-    void *unused[21];
+    void *unused[11];
+    Status (*handle_protocol)(void *, const Guid *, void **);
+    void *unused2[9];
     Status (*exit_boot_services)(void *, size_t);
     void *get_next_monotonic_count;
     Status (*stall)(size_t);
@@ -26,6 +33,7 @@ typedef struct {
 } SystemTable;
 
 _Static_assert(offsetof(SystemTable, boot) == 96, "EFI_SYSTEM_TABLE");
+_Static_assert(offsetof(BootServices, handle_protocol) == 152, "EFI_HANDLE_PROTOCOL");
 _Static_assert(offsetof(BootServices, exit_boot_services) == 232, "EFI_BOOT_SERVICES");
 _Static_assert(offsetof(BootServices, stall) == 248, "EFI_STALL");
 
@@ -63,6 +71,83 @@ static Status unsupported(SystemTable *system, const uint16_t *message) {
     return 0x8000000000000003ULL; // EFI_UNSUPPORTED
 }
 
+// AllocateAddress, EfiLoaderData. Validate the address before any writes.
+static int reserve(BootServices *bs, uint64_t address, size_t count) {
+    uint64_t actual = address;
+    if (bs->allocate(2, 2, count, &actual) != 0) return 0;
+    if (actual == address) return 1;
+    bs->release(actual, count);
+    return 0;
+}
+
+#ifdef FULL_BASE
+// The preloaded SBF1 image is outside both the kernel arena and the PE.
+enum { volume = 0x40000000, volume_pages = (1 << 30) / 4096 };
+_Static_assert(BASE_BYTES >= 24 && BASE_BYTES < (1 << 30), "invalid base image size");
+
+typedef struct {
+    uint32_t revision;
+    void *parent, *system, *device;
+} LoadedImage;
+typedef struct File {
+    uint64_t revision;
+    Status (*open)(struct File *, struct File **, const uint16_t *, uint64_t, uint64_t);
+    Status (*close)(struct File *);
+    void *remove;
+    Status (*read)(struct File *, size_t *, void *);
+} File;
+typedef struct FileSystem {
+    uint64_t revision;
+    Status (*open_volume)(struct FileSystem *, File **);
+} FileSystem;
+_Static_assert(offsetof(LoadedImage, device) == 24, "EFI_LOADED_IMAGE_PROTOCOL");
+_Static_assert(offsetof(File, read) == 32, "EFI_FILE_PROTOCOL");
+
+static const uint16_t *load_base(void *image, BootServices *bs) {
+    static const Guid loaded_id = {0x5b1b31a1, 0x9562, 0x11d2, {0x8e,0x3f,0,0xa0,0xc9,0x69,0x72,0x3b}};
+    static const Guid fs_id = {0x964e5b22, 0x6459, 0x11d2, {0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b}};
+    void *interface;
+    if (bs->handle_protocol(image, &loaded_id, &interface) || !interface)
+        return L"SwiftBSD: cannot find EFI boot device.\r\n";
+    LoadedImage *loaded = interface;
+    if (bs->handle_protocol(loaded->device, &fs_id, &interface) || !interface)
+        return L"SwiftBSD: boot device needs EFI Simple File System.\r\n";
+    FileSystem *fs = interface;
+    File *dir, *file;
+    if (fs->open_volume(fs, &dir) || !dir)
+        return L"SwiftBSD: cannot open EFI boot volume.\r\n";
+    Status status = dir->open(dir, &file, L"\\BASE.IMG", 1, 0); // EFI_FILE_MODE_READ
+    dir->close(dir);
+    if (status || !file)
+        return L"SwiftBSD: missing BASE.IMG on EFI boot volume.\r\n";
+
+    // Trust the build-time length only. Each transfer fits in the reserved
+    // GiB. Check the prefix immediately, then require EOF at the exact size.
+    const uint16_t *error = L"SwiftBSD: unreadable or wrong-sized BASE.IMG.\r\n";
+    uint8_t *data = (uint8_t *)volume;
+    for (size_t offset = 0; offset < BASE_BYTES;) {
+        size_t size = BASE_BYTES - offset;
+        if (size > (1 << 20)) size = 1 << 20;
+        size_t got = size;
+        if (file->read(file, &got, data + offset) || got != size) goto done;
+        if (offset == 0) {
+            const uint32_t *header = (const uint32_t *)data;
+            if (header[0] != 0x31464253 || header[1] != 62 || header[2] != BASE_BYTES) {
+                error = L"SwiftBSD: need the matching amd64 SBF1 BASE.IMG.\r\n";
+                goto done;
+            }
+        }
+        offset += size;
+    }
+    size_t got = 1;
+    uint8_t extra;
+    if (!file->read(file, &got, &extra) && got == 0) error = NULL;
+done:
+    file->close(file);
+    return error;
+}
+#endif
+
 Status efi_main(void *image, SystemTable *system) {
     const Status invalid_key = 0x8000000000000002ULL;
     BootServices *bs = system->boot;
@@ -80,16 +165,23 @@ Status efi_main(void *image, SystemTable *system) {
         return unsupported(system, L"SwiftBSD: enable CPU RDRAND support for FreeBSD user programs.\r\n");
     }
 
-    // AllocateAddress, EfiLoaderData. This must succeed for the entire fixed
-    // arena before we write any kernel, page table or user memory.
-    uint64_t start = base;
-    Status status = bs->allocate(2, 2, pages, &start);
-    if (status != 0) {
-        if (out) out->print(out, L"SwiftBSD: need free RAM from 256 to 640 MiB\r\n");
-        return status;
+    if (!reserve(bs, base, pages))
+        return unsupported(system, L"SwiftBSD: need free RAM from 256 to 640 MiB.\r\n");
+#ifdef FULL_BASE
+    if (!reserve(bs, volume, volume_pages)) {
+        bs->release(base, pages);
+        return unsupported(system, L"SwiftBSD: need free RAM from 1 to 2 GiB for BASE.IMG.\r\n");
     }
+    if (out) out->print(out, L"SwiftBSD: loading BASE.IMG\r\n");
+    const uint16_t *error = load_base(image, bs);
+    if (error) {
+        bs->release(volume, volume_pages);
+        bs->release(base, pages);
+        return unsupported(system, error);
+    }
+#endif
     for (size_t i = 0; i < kernel.size; ++i)
-        ((uint8_t *)start)[i] = kernel.bytes[i];
+        ((uint8_t *)base)[i] = kernel.bytes[i];
     for (size_t i = 0; i < 5 * 512; ++i)
         root[i] = 0;
     map_gib(0);
@@ -102,16 +194,19 @@ Status efi_main(void *image, SystemTable *system) {
     for (unsigned retry = 0; retry < 3; ++retry) {
         size_t size = 1 << 20, key, stride;
         uint32_t version;
-        status = bs->memory_map(&size, (void *)0x17000000, &key, &stride, &version);
+        Status status = bs->memory_map(&size, (void *)0x17000000, &key, &stride, &version);
         if (status != 0) {
             if (!retry) {
-                bs->release(start, pages);
+#ifdef FULL_BASE
+                bs->release(volume, volume_pages);
+#endif
+                bs->release(base, pages);
                 return status;
             }
             break;
         }
         status = bs->exit_boot_services(image, key);
-        if (status == 0) enter_kernel((uintptr_t)root, start);
+        if (status == 0) enter_kernel((uintptr_t)root, base);
         if (status != invalid_key) break;
     }
     // Firmware may already be partially shut down. Do not call it again.

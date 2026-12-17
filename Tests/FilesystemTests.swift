@@ -89,7 +89,7 @@ struct FSTests {
             precondition(Filesystem.executable(path("/etc/..//rescue/./" + name)))
         }
         precondition(call(551, 1, 4000) == .value(0))
-        precondition(word(4024, 2) == 0o020666 && word(4128, 4) == 4096 && word(4223, 2) == 0xee00)
+        precondition(word(4024, 2) == 0o020600 && word(4128, 4) == 4096 && word(4223, 2) == 0xee00)
         precondition(call(552, atcwd, path("/etc"), 4000, 0x200) == .value(0))
         precondition(word(4008, 8) == 3 && word(4024, 2) == 0o40555)
         precondition(call(499, atcwd, path("/"), 0x120000) == .value(3))
@@ -458,6 +458,7 @@ struct FSTests {
         for i in owners.indices { owners[i].onExit() }
         fs.onExit()
         temporaryDirectories()
+        try fullFilesystem()
         print("Filesystem tests passed")
     }
 
@@ -471,7 +472,8 @@ struct FSTests {
         }
         func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0,
                   _ c: UInt64 = 0, _ d: UInt64 = 0) -> ResultCode? {
-            fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: number), uid: user)
+            fs.groups = GroupSet(user)
+            return fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: number), uid: user)
         }
         let atcwd: UInt64 = 0xffff_ff9c
         let word = UserSpace.word
@@ -598,5 +600,146 @@ struct FSTests {
         precondition(call(3, 5, 3000, 1) == .error(5))
         precondition(call(3, 5, 0, 0) == .value(0))
         fs.onExit()
+    }
+
+    // Build a small SBF1 directory with cycles and exact hop limits that
+    // cannot be exercised by the pinned distribution image alone.
+    static func linkFixture() -> Data {
+        var children: [(String, String?)] = [
+            ("absolute", "/tmp"), ("cycle", "cycle"), ("dev", nil),
+            ("long", String(repeating: "x", count: 1022)), ("relative", "tmp"), ("tmp", nil)
+        ]
+        for i in 0...32 { children.append(("link\(i)", i == 32 ? "tmp" : "link\(i + 1)")) }
+        children.sort { $0.0 < $1.0 }
+        let count = children.count + 1
+        let table = 2048
+        let strings = table + count * 48
+        var bytes = [UInt8](repeating: 0, count: strings)
+        func put(_ offset: Int, _ value: Int, width: Int = 4) {
+            for i in 0..<width { bytes[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+        }
+        put(0, 0x31464253)
+        put(4, Int(Platform.machine))
+        put(12, count)
+        put(16, table)
+        put(20, strings)
+        var payload = 24
+        var directorySize = 64
+        for i in 0..<count {
+            let (name, target): (String, String?) = i == 0 ? ("", nil) : children[i - 1]
+            let record = table + i * 48
+            let path = Array(("/" + name).utf8)
+            put(record + 4, 1024 + i)
+            put(record + 8, target == nil ? 0o40755 : 0o120755)
+            put(record + 20, i == 0 ? 4 : (target == nil ? 2 : 1))
+            put(record + 28, bytes.count)
+            put(record + 32, path.count, width: 2)
+            put(record + 34, path.count - 1, width: 2)
+            if let target {
+                put(record + 36, payload)
+                put(record + 44, target.utf8.count)
+                for byte in target.utf8 { bytes[payload] = byte; payload += 1 }
+            } else {
+                put(record + 36, i == 0 ? 1 : count)
+                put(record + 40, i == 0 ? children.count : 0)
+                put(record + 44, 64)
+            }
+            if i != 0 { directorySize += (24 + path.count + 7) & ~7 }
+            bytes.append(contentsOf: path)
+        }
+        precondition(payload <= table)
+        put(table + 44, directorySize)
+        put(8, bytes.count)
+        return Data(bytes)
+    }
+
+    static func fullFilesystem() throws {
+        var fs = Filesystem()
+        defer { fs.onExit(); Platform.base = Data() }
+        let atcwd: UInt64 = 0xffff_ff9c
+        let word = UserSpace.word
+        let text = UserSpace.text
+        func path(_ name: String) -> UInt64 {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+            return 1
+        }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0,
+                  _ c: UInt64 = 0, _ d: UInt64 = 0, uid: UInt64 = 1000) -> ResultCode? {
+            fs.groups = GroupSet(uid)
+            return fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: number), uid: uid)
+        }
+
+        Platform.base = linkFixture()
+        precondition(BaseImage.active && !fs.canExecute(path("/bin/sh")))
+        precondition(call(33, path("/cycle")) == .error(62))
+        precondition(call(33, path("/long/suffix")) == .error(63))
+        precondition(call(33, path("/link0")) == .error(62))
+        precondition(call(33, path("/link1")) == .value(0)) // exactly 32 hops
+        precondition(call(136, path("/absolute/a"), 0o755) == .value(0))
+        precondition(call(5, path("/relative/a/f"), 0x202, 0o600) == .value(3))
+        precondition(fs.mountID(path: path("/absolute/a")) == .value(3))
+        precondition(fs.mountID(descriptor: 3) == .value(3) && fs.mountID(descriptor: 0) == .value(2))
+        precondition(fs.temporaryUsage == (2, 32, 65536))
+        precondition(call(10, path("/tmp/a/f")) == .value(0) && fs.temporaryUsage.used == 2)
+        precondition(call(6, 3) == .value(0) && fs.temporaryUsage.used == 1)
+        precondition(call(137, path("/relative/a")) == .value(0) && fs.temporaryUsage.used == 0)
+        precondition(call(58, path("/cycle"), 3000, 5) == .value(5))
+        precondition(call(5, path("/cycle"), 0x100) == .error(31))
+
+        // The optional second argument points at the real base.img. Map
+        // it read-only instead of allocating a second copy of the archive.
+        guard CommandLine.arguments.count > 2 else { return }
+        let url = URL(fileURLWithPath: CommandLine.arguments[2])
+        Platform.base = try Data(contentsOf: url, options: .alwaysMapped)
+        precondition(BaseImage.active && BaseImage.count > 30_000)
+        precondition(call(33, path("/etc/motd")) == .error(2))
+        precondition(call(5, path("/etc/master.passwd")) == .error(13))
+        precondition(call(33, path("/root/.profile")) == .error(13))
+        precondition(call(5, path("/etc/master.passwd"), uid: 0) == .value(3))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(5, path("/etc/passwd"), 1, uid: 0) == .error(30))
+        precondition(call(5, path("/etc/termcap"), 0xa01) == .error(17))
+        precondition(call(552, atcwd, path("/etc/termcap"), 4000, 0x200) == .value(0))
+        precondition(word(4024, 2) & 0o170000 == 0o120000 && word(4112, 8) == 23 && word(4064, 8) > 0)
+        precondition(call(552, atcwd, path("/etc/termcap"), 4000) == .value(0))
+        let termcap = word(4008, 8)
+        precondition(word(4024, 2) & 0o170000 == 0o100000 && word(4112, 8) > 100_000)
+        precondition(call(552, atcwd, path("/usr/share/misc/termcap"), 4000) == .value(0))
+        precondition(word(4008, 8) == termcap)
+        precondition(call(5, path("/etc")) == .value(3))
+        UserSpace.memory[3004] = 0xff
+        precondition(call(500, 3, path("termcap"), 3000, 4) == .value(4))
+        precondition(word(3000, 5) == 0xff7273752f) // truncated /usr, no terminating NUL
+        precondition(call(58, path("/etc/passwd"), 3000, 100) == .error(22))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(12, path("/usr/lib/include/sys")) == .value(0))
+        precondition(call(326, 3000, 1024) == .value(0) && text(3000) == "/usr/include/sys")
+        precondition(fs.canExecute(path("../../bin/tar")))
+        precondition(!fs.canExecute(path("/etc/passwd")))
+        precondition(fs.withExecutable(path("/rescue/echo")) { $0.count > 1_000_000 } == true)
+        precondition(call(552, atcwd, path("/rescue/echo"), 4000) == .value(0))
+        let rescue = word(4008, 8)
+        precondition(word(4016, 8) > 100)
+        precondition(call(552, atcwd, path("/rescue/sh"), 4000) == .value(0) && word(4008, 8) == rescue)
+        precondition(call(5, path("/")) == .value(3))
+        precondition(fs.mountID(descriptor: 3) == .value(1))
+        precondition(call(551, 3, 4000) == .value(0))
+        let size = word(4112, 8)
+        precondition(call(554, 3, 3000, 1000) == .value(size))
+        var names: [String] = []
+        var offset = 3000
+        while offset < 3000 + Int(size) {
+            names.append(text(offset + 24))
+            let length = Int(word(offset + 16, 2))
+            precondition(length >= 32 && length % 8 == 0)
+            offset += length
+        }
+        precondition(names.prefix(3) == [".", "..", "COPYRIGHT"])
+        precondition(names.contains("boot") && names.contains("dev") && names.contains("tmp"))
+        precondition(call(554, 3, 3000, 1000) == .value(0))
+        precondition(call(5, path("/dev/zero")) == .value(4))
+        precondition(call(136, path("/tmp/smoke"), 0o700) == .value(0))
+        precondition(call(137, path("/tmp/smoke")) == .value(0))
     }
 }

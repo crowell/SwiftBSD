@@ -23,9 +23,15 @@ struct Scheduler {
             case .zombie(let code): status = .zombie(code)
             default: status = .sleeping
             }
-            return process.info.record(pid: process.pid, ppid: process.ppid, uid: process.uid,
-                                       group: process.group, session: process.session,
-                                       tty: process.fs.controllingTTY, state: status)
+            let ids = process.credentials
+            return ids.groups.withSupplementary { groups in
+                process.info.record(pid: process.pid, ppid: process.ppid, uid: process.uid,
+                                    group: process.group, session: process.session,
+                                    tty: process.fs.controllingTTY, state: status,
+                                    nice: process.resources.nice, loginClass: process.resources.loginClass.span,
+                                    realUID: ids.realUID, savedUID: ids.savedUID, gid: ids.groups.effective,
+                                    realGID: ids.realGID, savedGID: ids.savedGID, groups: groups)
+            }
         }
     }
 
@@ -40,6 +46,9 @@ struct Scheduler {
     }
 
     private mutating func fork(_ parent: Task) -> ResultCode {
+        var count: UInt64 = 1
+        for i in 0..<slots.count where slots[i]?.process.uid == parent.process.uid { count += 1 }
+        guard count < parent.process.resources.processLimit else { return .error(35) }
         let pid = parent.process.pid
         for i in (root + 1)..<slots.count where slots[i] == nil && i + 1 != pid {
             guard UserSpace.clone(into: i) else { return .error(12) }
@@ -185,7 +194,7 @@ struct Scheduler {
             task.firstRun = false
             if let (va, size) = task.process.inheritZero { UserSpace.clearOnFork(va, size) }
         }
-        for _ in 0..<32 {
+        for _ in 0..<task.process.resources.sliceBudget {
             if !task.retry, let signal = task.process.signals.deliver(&task.frame) {
                 finish(&task, signal)
                 return

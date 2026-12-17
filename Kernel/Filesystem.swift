@@ -16,6 +16,7 @@ private struct SerialLine {
     var foreground: UInt64?
     private var inputFlags: UInt64 = 0x100        // ICRNL
     private var outputFlags: UInt64 = 0
+    private var controlFlags: UInt64 = 0xb00      // CS8 | CREAD
     private var localFlags: UInt64 = 0x10b        // ICANON | ECHO | ECHOE | ECHOKE
     private var controls: InlineArray<20, UInt8> = [
         4, 255, 255, 127, 23, 21, 18, 8, 3, 28, 26, 25, 17, 19, 22, 15, 1, 0, 20, 255
@@ -101,6 +102,16 @@ private struct SerialLine {
             return value
         }
         switch command {
+        case 0x8010_6678: // FIODGNAME, used by ttyname_r(3)
+            guard let (length, destination) = UserSpace.read(address, 16, {
+                (word($0, 0), word($0, 8) | word($0, 12) << 32)
+            }) else { return .error(14) }
+            let name = "ttyu0".utf8Span.span
+            guard length > name.count && length <= Int32.max else { return .error(22) }
+            return UserSpace.write(destination, UInt64(name.count + 1)) { bytes in
+                for i in 0..<name.count { bytes[i] = name[i] }
+                bytes[name.count] = 0
+            } ? .value(0) : .error(14)
         case 0x2000_7461: // TIOCSCTTY
             guard let session else { return .error(1) }
             if foreground == nil { foreground = session }
@@ -119,7 +130,7 @@ private struct SerialLine {
             return UserSpace.write(address, 44) { data in
                 data.put(0, inputFlags, width: 4)
                 data.put(4, outputFlags, width: 4)
-                data.put(8, 0xb00, width: 4) // CS8 | CREAD
+                data.put(8, controlFlags, width: 4)
                 data.put(12, localFlags, width: 4)
                 for i in 0..<20 { data[16 + i] = controls[i] }
                 data.put(36, 115200, width: 4)
@@ -127,10 +138,18 @@ private struct SerialLine {
             } ? .value(0) : .error(14)
         case 0x802c_7414, 0x802c_7415, 0x802c_7416: // TIOCSETA, TIOCSETAW, TIOCSETAF
             return UserSpace.read(address, 44) { data -> ResultCode in
-                guard word(data, 8) & ~UInt64(1) == 0xb00, word(data, 36) == 115200,
-                      word(data, 40) == 115200 else { return .error(22) }
+                let control = word(data, 8)
+                // A three-wire UART has no carrier detect. 3wire getty uses
+                // CLOCAL, inheriting the console baud rate with sp#0.
+                let rx = word(data, 36), tx = word(data, 40)
+                if control & 1 == 0 {
+                    guard control & ~UInt64(0xc000) == 0xb00,
+                          (rx == 0 || rx == 115200), (tx == 0 || tx == 115200)
+                    else { return .error(22) }
+                }
                 let flags = word(data, 12)
                 if flags & 0x100 == 0 && (data[32] != 1 || data[33] != 0) { return .error(22) }
+                if control & 1 == 0 { controlFlags = control }
                 inputFlags = word(data, 0)
                 outputFlags = word(data, 4)
                 localFlags = flags
@@ -141,6 +160,38 @@ private struct SerialLine {
             } ?? .error(14)
         default: return .error(25) // ENOTTY
         }
+    }
+}
+
+// The effective owner class takes precedence over group and other bits.
+// Descriptors retain the access granted at open, including across login.
+private struct FilePermissions {
+    var uid: UInt64 = 0
+    var gid: UInt64 = 0
+    var mode: UInt64 = 0o600
+
+    func access(_ requested: UInt64, user: UInt64, groups: borrowing GroupSet, directory: Bool) -> UInt64? {
+        if user == 0 {
+            return requested & 1 != 0 && !directory && mode & 0o111 == 0 ? 13 : nil
+        }
+        let shift = user == uid ? 6 : groups.contains(gid) ? 3 : 0
+        let granted = (mode >> shift) & 7
+        return requested & ~granted == 0 ? nil : 13
+    }
+
+    mutating func chown(_ owner: UInt64, _ group: UInt64, user: UInt64, groups: borrowing GroupSet) -> ResultCode {
+        // uid_t and gid_t are 32-bit. All ones means leave unchanged.
+        let u = owner & 0xffff_ffff
+        let g = group & 0xffff_ffff
+        let nextOwner = u == 0xffff_ffff ? uid : u
+        let nextGroup = g == 0xffff_ffff ? gid : g
+        if user != 0 {
+            guard user == uid && nextOwner == uid else { return .error(1) }
+            if nextGroup != gid, !groups.contains(nextGroup) { return .error(1) }
+        }
+        uid = nextOwner
+        gid = nextGroup
+        return .value(0)
     }
 }
 
@@ -162,15 +213,8 @@ private struct TemporaryFile {
     var isDirectory = false
     var name = Name()
     var opens = 0
-    var uid: UInt64 = 0
-    var permissions: UInt64 = 0
+    var attributes = FilePermissions()
     var size = 0
-
-    mutating func chmod(_ mode: UInt64, uid user: UInt64) -> ResultCode {
-        guard user == 0 || user == uid else { return .error(1) }
-        permissions = mode & (isDirectory ? 0o1777 : 0o777)
-        return .value(0)
-    }
 }
 
 struct Filesystem {
@@ -329,7 +373,7 @@ struct Filesystem {
             case .usrShare: _ = entry("misc", .dir(.usrMisc))
             case .dev:
                 guard entry("console", .console), entry("null", .null), entry("random", .random),
-                      entry("tty", .tty), entry("urandom", .random) else { return }
+                      entry("tty", .tty), entry("ttyu0", .console), entry("urandom", .random) else { return }
                 _ = entry("zero", .zero)
             case .rescue:
                 // Hard links to the shared, immutable rescue executable.
@@ -457,36 +501,33 @@ struct Filesystem {
             case .dir(.root): metadata?.mode ?? 0o040555
             case .binary, .world(_, true): 0o100555
             case .motd, .world(_, false): 0o100444
-            case .console, .null, .tty, .zero: 0o020666
+            case .console: Table.access { 0o020000 | $0.terminal.mode }
+            case .null, .tty, .zero: 0o020666
             case .random: 0o020444
             case .pipe: 0o010000
             case .dir(.tmp): 0o041777
-            case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].permissions }
+            case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
             case .dir: 0o040555
-            case .temporary(let i): Table.withVolume { 0o100000 | $0[i].permissions }
+            case .temporary(let i): Table.withVolume { 0o100000 | $0[i].attributes.mode }
             }
         }
 
-        func access(_ requested: UInt64, uid: UInt64) -> UInt64? {
+        var permissions: FilePermissions? {
+            if self == .console { return Table.access { $0.terminal } }
+            if let i = temporaryIndex { return Table.withVolume { $0[i].attributes } }
+            return nil
+        }
+
+        func access(_ requested: UInt64, uid: UInt64, groups: borrowing GroupSet) -> UInt64? {
             if let info = metadata {
                 if requested & 2 != 0 { return 30 } // EROFS
-                if uid == 0 {
-                    return requested & 1 != 0 && directory == nil && info.mode & 0o111 == 0 ? 13 : nil
-                }
-                // Each process currently has one primary group, equal to its uid.
-                let shift = uid == info.uid ? 6 : uid == info.gid ? 3 : 0
-                let granted = (info.mode >> shift) & 7
-                return requested & ~granted == 0 ? nil : 13
+                let file = FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode)
+                return file.access(requested, user: uid, groups: groups, directory: directory != nil)
+            }
+            if let permissions {
+                return permissions.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
             if self == .random && requested & 2 != 0 { return 13 }
-            if let i = temporaryIndex {
-                return Table.withVolume { volume in
-                    let owner = volume[i].uid == uid
-                    let root: UInt64 = volume[i].isDirectory || volume[i].permissions & 0o111 != 0 ? 7 : 6
-                    let granted = uid == 0 ? root : (volume[i].permissions >> (owner ? 6 : 0)) & 7
-                    return requested & ~granted == 0 ? nil : 13
-                }
-            }
             if requested & 2 != 0 && !device && self != .dir(.tmp) { return 30 }
             return requested & 1 != 0 && mode & 1 == 0 ? 13 : nil
         }
@@ -535,20 +576,18 @@ struct Filesystem {
                 owner = uid
                 blockSize = 4096
             }
-            if self == .random { links = 2 }
-            if let i = temporaryIndex {
-                owner = Table.withVolume { $0[i].uid }
-                if Table.withVolume({ $0[i].name.count }) == 0 { links = 0 }
-            }
+            if self == .random || self == .console { links = 2 }
+            if let i = temporaryIndex, Table.withVolume({ $0[i].name.count }) == 0 { links = 0 }
             let info = metadata
+            let attributes = permissions
             return UserSpace.write(address, 224) { data in // sys/sys/stat.h
                 data.update(repeating: 0)
                 data.put(0, deviceID) // st_dev
                 data.put(8, inode)
                 data.put(16, info?.links ?? links)
                 data.put(24, mode, width: 2)
-                data.put(28, info?.uid ?? owner, width: 4)
-                data.put(32, info?.gid ?? owner, width: 4)
+                data.put(28, info?.uid ?? attributes?.uid ?? owner, width: 4)
+                data.put(32, info?.gid ?? attributes?.gid ?? owner, width: 4)
                 if device { data.put(40, inode) }  // st_rdev
                 data.put(64, info?.mtime ?? 0)
                 data.put(112, length)
@@ -575,6 +614,8 @@ struct Filesystem {
 
     private struct Table {
         typealias Volume = InlineArray<32, TemporaryFile>
+        // /dev/console and /dev/ttyu0 name the same serial device.
+        var terminal = FilePermissions()
         var volume = Volume(repeating: TemporaryFile())
         var files = InlineArray<128, File?>(repeating: nil)
         // Keep the two MiB of payload separate from metadata. A flat,
@@ -666,6 +707,8 @@ struct Filesystem {
         }
     }
 
+    var groups = GroupSet(0)
+    var descriptorLimit = 19
     private var descriptors = InlineArray<19, Descriptor?>(repeating: nil)
     private var mask: UInt64 = 0o022
     private var cwd: Directory = .root
@@ -742,7 +785,7 @@ struct Filesystem {
         guard flags & ~(Self.closeOnExec | Self.closeOnFork | 4) == 0 else { return .error(22) }
         var first: Int?
         var second: Int?
-        for fd in 0..<descriptors.count where descriptors[fd] == nil {
+        for fd in 0..<descriptorLimit where descriptors[fd] == nil {
             if first == nil { first = fd } else { second = fd; break }
         }
         guard let first, let second else { return .error(24) }
@@ -765,9 +808,9 @@ struct Filesystem {
 
     private mutating func duplicate(_ source: Int, _ target: Int, fixed: Bool, cloexec: Bool, clofork: Bool = false) -> ResultCode {
         guard let handle = descriptors[source] else { return .error(9) }
-        guard target >= 0 && target < descriptors.count else { return .error(fixed ? 9 : 22) }
+        guard target >= 0 && target < descriptorLimit else { return .error(fixed ? 9 : 22) }
         if fixed && target == source { return .value(UInt64(source)) }
-        for i in target..<descriptors.count where fixed || descriptors[i] == nil {
+        for i in target..<descriptorLimit where fixed || descriptors[i] == nil {
             if fixed { close(i) }
             Table.retain(handle.slot)
             descriptors[i] = Descriptor(slot: handle.slot, closeOnExec: cloexec, closeOnFork: clofork)
@@ -836,7 +879,7 @@ struct Filesystem {
                 if case .scratch(let index) = dir, Table.withVolume({ $0[index].name.count }) == 0 {
                     return .error(2)
                 }
-                if let e = current.access(1, uid: uid) { return .error(e) }
+                if let e = current.access(1, uid: uid, groups: groups) { return .error(e) }
                 let start = i
                 while i < path.count && path.bytes[i] != 47 { i += 1 }
                 guard i - start <= 255 else { return .error(63) }
@@ -940,14 +983,14 @@ struct Filesystem {
     private func create(in dir: Directory, name: TemporaryFile.Name, mode: UInt64,
                         uid: UInt64, directory: Bool) -> Lookup {
         guard let parent = dir.temporaryParent else { return .error(30) }
-        if let e = Node.dir(dir).access(3, uid: uid) { return .error(e) }
+        if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
         return Table.withVolume { volume in
             for i in 0..<volume.count where volume[i].opens == 0 && volume[i].name.count == 0 {
                 volume[i].name = name
                 volume[i].parent = parent
-                volume[i].uid = uid
                 volume[i].isDirectory = directory
-                volume[i].permissions = mode & ~mask & (directory ? 0o1777 : 0o777)
+                let bits = mode & ~mask & (directory ? 0o1777 : 0o777)
+                volume[i].attributes = FilePermissions(uid: uid, gid: groups.effective, mode: bits)
                 volume[i].size = 0
                 return .found(directory ? .dir(.scratch(i)) : .temporary(i))
             }
@@ -959,11 +1002,11 @@ struct Filesystem {
     // sticky directory only root, the directory owner or the entry owner
     // may remove it. The file's own write bit does not control unlink.
     private func removalError(_ index: Int, uid: UInt64) -> UInt64? {
-        let (parent, owner) = Table.withVolume { ($0[index].parent, $0[index].uid) }
+        let (parent, owner) = Table.withVolume { ($0[index].parent, $0[index].attributes.uid) }
         let dir = Node.dir(.temporary(parent))
-        if let e = dir.access(3, uid: uid) { return e }
+        if let e = dir.access(3, uid: uid, groups: groups) { return e }
         if uid == 0 || uid == owner || dir.mode & 0o1000 == 0 { return nil }
-        if parent >= 0 && Table.withVolume({ $0[parent].uid }) == uid { return nil }
+        if parent >= 0 && Table.withVolume({ $0[parent].attributes.uid }) == uid { return nil }
         return 1
     }
 
@@ -1007,7 +1050,7 @@ struct Filesystem {
         case .error(let e): return .error(e)
         case .missing(let dir, let newName):
             guard let destination = dir.temporaryParent else { return .error(30) }
-            if let e = Node.dir(dir).access(3, uid: uid) { return .error(e) }
+            if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
             parent = destination
             name = newName
         case .found(let entry):
@@ -1027,7 +1070,7 @@ struct Filesystem {
                 ancestor = Table.withVolume { $0[ancestor].parent }
             }
             if Table.withVolume({ $0[index].parent }) != parent,
-               let e = from.access(2, uid: uid) { return .error(e) }
+               let e = from.access(2, uid: uid, groups: groups) { return .error(e) }
         }
         Table.withVolume { volume in
             if let replaced {
@@ -1060,7 +1103,7 @@ struct Filesystem {
         // Only immutable, verified world programs can become process images.
         switch entry {
         case .base:
-            guard entry.mode & 0o170000 == 0o100000, entry.access(1, uid: uid) == nil else { return nil }
+            guard entry.mode & 0o170000 == 0o100000, entry.access(1, uid: uid, groups: groups) == nil else { return nil }
             return entry.contents(body)
         case .binary, .world(_, true): return entry.contents(body)
         default: return nil
@@ -1073,7 +1116,7 @@ struct Filesystem {
         // O_NOCTTY, O_DIRECTORY, O_CLOEXEC and O_VERIFY.
         guard flags & 3 != 3, flags & ~0x0832_8f0f == 0 else { return .error(22) }
         var free: Int?
-        for i in 0..<descriptors.count where descriptors[i] == nil { free = i; break }
+        for i in 0..<descriptorLimit where descriptors[i] == nil { free = i; break }
         guard let target = free else { return .error(24) }
         guard let slot = Table.available() else { return .error(23) }
         let entry: Node
@@ -1094,7 +1137,7 @@ struct Filesystem {
             if flags & 0x20000 != 0 && node.directory == nil { return .error(20) }
             let requested: UInt64 = (flags & 3 == 1 ? 0 : 4) | (flags & 0x403 != 0 ? 2 : 0)
             if node.directory != nil && requested & 2 != 0 { return .error(21) }
-            if let e = node.access(requested, uid: uid) { return .error(e) }
+            if let e = node.access(requested, uid: uid, groups: groups) { return .error(e) }
             if node == .tty && line.foreground == nil { return .error(6) }
             entry = node == .tty ? .console : node
         }
@@ -1260,6 +1303,56 @@ struct Filesystem {
         }
     }
 
+    // All chmod, chown and chflags variants change the same backing
+    // metadata whether selected by pathname, directory fd or open fd.
+    private func changeAttributes(_ r: UserFrame, fd: Int, uid: UInt64) -> ResultCode {
+        let at = r.x8 == 490 || r.x8 == 491 || r.x8 == 540
+        let entry: Node
+        if r.x8 == 35 || r.x8 == 123 || r.x8 == 124 {
+            guard let opened = node(fd) else { return .error(9) }
+            entry = opened
+        } else {
+            let flags = at ? UInt32(truncatingIfNeeded: r.x8 == 491 ? r.x4 : r.x3) : 0
+            guard flags & ~0x4200 == 0 else { return .error(22) }
+            let follow = flags & 0x200 == 0 && r.x8 != 254 && r.x8 != 274 && r.x8 != 391
+            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, allowEmpty: flags & 0x4000 != 0,
+                          uid: uid, follow: follow) {
+            case .missing: return .error(2)
+            case .error(let error): return .error(error)
+            case .found(let found): entry = found
+            }
+        }
+
+        let value = at ? r.x2 : r.x1
+        if case .pipe = entry { return .error(22) }
+        if r.x8 == 34 || r.x8 == 35 || r.x8 == 391 || r.x8 == 540 {
+            // FreeBSD setfflags requires privilege on devices. devfs
+            // accepts clearing flags but does not store nonzero flags.
+            if value == UInt64.max { return .error(45) }
+            if entry.device {
+                guard uid == 0 else { return .error(1) }
+                return value == 0 ? .value(0) : .error(22)
+            }
+            return .error(entry.temporaryIndex == nil ? 30 : 45)
+        }
+
+        guard var attributes = entry.permissions else { return .error(30) }
+        if r.x8 == 16 || r.x8 == 123 || r.x8 == 254 || r.x8 == 491 {
+            let result = attributes.chown(value, at ? r.x3 : r.x2, user: uid, groups: groups)
+            if case .error = result { return result }
+        } else {
+            guard uid == 0 || uid == attributes.uid else { return .error(1) }
+            let mask: UInt64 = entry.device ? 0o7777 : entry.directory != nil ? 0o1777 : 0o777
+            attributes.mode = value & mask
+        }
+        if let i = entry.temporaryIndex {
+            Table.withVolume { $0[i].attributes = attributes }
+        } else {
+            Table.access { $0.terminal = attributes }
+        }
+        return .value(0)
+    }
+
     mutating func call(_ r: UserFrame, uid: UInt64 = 0, mayYield: Bool = false) -> ResultCode? {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         switch r.x8 {
@@ -1315,20 +1408,17 @@ struct Filesystem {
             case .found(let entry):
                 return remove(entry, directory: r.x8 == 137 || (at && r.x2 == 0x800), uid: uid)
             }
-        case 15, 479, 490: // chmod, truncate, fchmodat
-            let at = r.x8 == 490
-            if at && r.x3 & ~UInt64(0x200) != 0 { return .error(22) }
-            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, follow: !at || r.x3 == 0) {
+        case 15, 16, 34, 35, 123, 124, 254, 274, 391, 490, 491, 540:
+            return changeAttributes(r, fd: fd, uid: uid)
+        case 479: // truncate
+            switch lookup(r.x0, uid: uid) {
             case .missing: return .error(2)
             case .error(let e): return .error(e)
             case .found(let entry):
+                if entry.directory != nil { return .error(21) }
                 guard let index = entry.temporaryIndex else { return .error(30) }
-                if r.x8 == 479 {
-                    if entry.directory != nil { return .error(21) }
-                    if let e = entry.access(2, uid: uid) { return .error(e) }
-                    return Table.resize(index, r.x1)
-                }
-                return Table.withVolume { $0[index].chmod(at ? r.x2 : r.x1, uid: uid) }
+                if let e = entry.access(2, uid: uid, groups: groups) { return .error(e) }
+                return Table.resize(index, r.x1)
             }
         case 551: return node(fd)?.stat(r.x1) ?? .error(9)
         case 12, 13, 33, 58, 376, 489, 500, 552: // chdir, access, readlink and *at
@@ -1352,7 +1442,7 @@ struct Filesystem {
                 switch r.x8 {
                 case 12, 13:
                     guard let dir = entry.directory else { return .error(20) }
-                    if let e = entry.access(1, uid: uid) { return .error(e) }
+                    if let e = entry.access(1, uid: uid, groups: groups) { return .error(e) }
                     setWorkingDirectory(dir)
                     return .value(0)
                 case 552: return entry.stat(r.x2)
@@ -1361,7 +1451,7 @@ struct Filesystem {
                 default:
                     let mode = UInt32(truncatingIfNeeded: at ? r.x2 : r.x1)
                     if mode > 7 { return .error(22) }
-                    if let e = entry.access(UInt64(mode), uid: uid) { return .error(e) }
+                    if let e = entry.access(UInt64(mode), uid: uid, groups: groups) { return .error(e) }
                     return .value(0)
                 }
             }
@@ -1378,7 +1468,7 @@ struct Filesystem {
                 if r.x2 == 4 { descriptors[i]?.closeOnExec = true } else { close(i) }
             }
             return .value(0)
-        case 3, 4, 6, 41, 54, 90, 92, 95, 121, 124, 475, 476, 478, 480, 554:
+        case 3, 4, 6, 41, 54, 90, 92, 95, 121, 475, 476, 478, 480, 554:
             guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                   let file = Table.file(handle.slot) else { return .error(9) }
             switch r.x8 {
@@ -1403,13 +1493,9 @@ struct Filesystem {
                 if r.x8 != 476 { Table.access { $0.files[handle.slot]?.offset = next } }
                 return result
             case 95: return file.node.stream ? .error(22) : .value(0) // no pending writes
-            case 124, 480: // fchmod, ftruncate
-                guard let i = file.node.temporaryIndex else { return .error(r.x8 == 124 ? 30 : 22) }
-                if r.x8 == 480 {
-                    guard file.flags & 3 != 0 else { return .error(22) }
-                    return Table.resize(i, r.x1)
-                }
-                return Table.withVolume { $0[i].chmod(r.x1, uid: uid) }
+            case 480: // ftruncate
+                guard let i = file.node.temporaryIndex, file.flags & 3 != 0 else { return .error(22) }
+                return Table.resize(i, r.x1)
             case 475: // pread
                 guard file.flags & 3 != 1 else { return .error(9) }
                 guard !file.node.stream else { return .error(29) }
@@ -1426,6 +1512,12 @@ struct Filesystem {
                 Table.access { $0.files[handle.slot]?.offset = next }
                 return .value(UInt64(next))
             case 54:
+                if r.x1 == 0x8004_667e { // FIONBIO
+                    guard let enabled = UserSpace.read(r.x2, 4, { $0[0] | $0[1] | $0[2] | $0[3] != 0 })
+                    else { return .error(14) }
+                    Table.access { $0.files[handle.slot]?.flags = (file.flags & ~4) | (enabled ? 4 : 0) }
+                    return .value(0)
+                }
                 if r.x1 == 0x4004_667f, case .pipe(let i, _) = file.node { // FIONREAD
                     return UserSpace.write(r.x2, 4) { $0.put(0, Pipes.count(i), width: 4) } ? .value(0) : .error(14)
                 }
