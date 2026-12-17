@@ -221,6 +221,7 @@ struct Scheduler {
 
     private var slots = ProcessSlots<Task?>(repeating: nil)
     private var jails = Jails()
+    private var trail = AuditTrail()
     private var accounting = Filesystem.KernelLog()
     // At most 32 process slots. No scan of inactive timers on the hot path.
     private var armed: UInt64 = 0
@@ -868,7 +869,9 @@ struct Scheduler {
                 wakeIO()
             }
             if task.process.jid != 0 && !Jails.permits(r) {
-                task.complete(.error(1), r)
+                // FreeBSD disables global audit administration inside a jail.
+                let audit = r.x8 == 445 || r.x8 == 446 || r.x8 == 453
+                task.complete(.error(audit ? 78 : 1), r)
                 continue
             }
             // A sleeping operation with a pinned open file already passed
@@ -895,6 +898,8 @@ struct Scheduler {
             case 525...529:
                 result = resourceControl(r, task: &task)
             #endif
+            case 445, 446, 453:
+                result = trail.call(r, process: task.process)
             case 45, 335:
                 let tid = task.tid
                 result = task.userTrace.call(r, process: task.process, tid: tid, name: task.threadName)
@@ -1450,7 +1455,7 @@ struct Scheduler {
 
     mutating func run(_ process: Process, pc: UInt64, stack: UInt64,
                       environment: inout KernelEnvironment) -> UInt64 {
-        defer { accounting.close(); jails.shutdown() }
+        defer { trail.close(); accounting.close(); jails.shutdown() }
         root = Int(process.pid) - 1
         var active = root
         // One queue per process, shared by its threads. Keep these outside

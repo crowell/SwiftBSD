@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 381 | 8 | 25 |
-| native | arm64 | 414 | 378 | 8 | 28 |
+| native | amd64 | 414 | 384 | 8 | 22 |
+| native | arm64 | 414 | 381 | 8 | 25 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -287,15 +287,15 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 442 | `thr_suspend` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 443 | `thr_wake` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 444 | `kldunloadf` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 445 | `audit` | absent | absent | — |
-| 446 | `auditon` | absent | absent | — |
+| 445 | `audit` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 446 | `auditon` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 447 | `getauid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 448 | `setauid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 449 | `getaudit` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 450 | `setaudit` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 451 | `getaudit_addr` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 452 | `setaudit_addr` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
-| 453 | `auditctl` | absent | absent | — |
+| 453 | `auditctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 454 | `_umtx_op` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 455 | `thr_new` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 456 | `sigqueue` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |

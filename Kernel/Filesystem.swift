@@ -2459,14 +2459,15 @@ struct Filesystem {
             return open(path, fs: fs, uid: uid, readWrite: false)
         }
 
-        mutating func open(_ path: UInt64, fs: borrowing Filesystem, uid: UInt64, readWrite: Bool) -> ResultCode {
-            switch fs.lookup(path, uid: uid, follow: false) {
+        mutating func open(_ path: UInt64, fs: borrowing Filesystem, uid: UInt64, readWrite: Bool,
+                           audit: Bool = false) -> ResultCode {
+            switch fs.lookup(path, uid: uid, follow: audit) {
             case .missing: return .error(2)
             case .error(let e): return .error(e)
             case .found(let node):
                 if node.directory != nil { return .error(21) }
                 if node.isSymlink { return .error(31) }
-                guard node.mode & 0o170000 == 0o100000 else { return .error(13) }
+                guard node.mode & 0o170000 == 0o100000 else { return .error(audit ? 22 : 13) }
                 if let e = node.access(readWrite ? 6 : 2, uid: uid, groups: fs.groups) { return .error(e) }
                 guard case .temporary(let i) = node else { return .error(30) }
                 guard FileTime.now != nil else { return .error(5) }
