@@ -1,8 +1,12 @@
 // FreeBSD 15.2 guest. The receiver has never opened the transferred file.
+#include <sys/types.h>
+#include <sys/capsicum.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -62,6 +66,34 @@ main(void)
     CHECK(fcntl(file, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK));
     CHECK(read(file, &payload, 1) == 1 && payload == 'b');
     CHECK(close(file) == 0 && close(pair[0]) == 0);
+    // Casper passes a connected channel and a limited process descriptor.
+    // Exercise a socket with a read-only grant, even after the sender closes.
+    int channel[2];
+    CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, pair) == 0);
+    CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, channel) == 0);
+    cap_rights_t rights, got;
+    CHECK(cap_rights_limit(channel[0], cap_rights_init(&rights, CAP_READ)) == 0);
+    memset(control.bytes, 0, sizeof(control.bytes));
+    msg.msg_controllen = CMSG_SPACE(sizeof(int));
+    c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &channel[0], sizeof(int));
+    CHECK(sendmsg(pair[0], &msg, 0) == 1 && close(channel[0]) == 0);
+    CHECK(recvmsg(pair[1], &msg, 0) == 1 && !(msg.msg_flags & MSG_CTRUNC));
+    c = CMSG_FIRSTHDR(&msg);
+    CHECK(c && c->cmsg_type == SCM_RIGHTS);
+    memcpy(&file, CMSG_DATA(c), sizeof(int));
+    CHECK(cap_rights_get(file, &got) == 0 && memcmp(&got, &rights, sizeof(got)) == 0);
+    CHECK(write(file, "x", 1) == -1 && errno == ENOTCAPABLE);
+    CHECK(write(channel[1], "a", 1) == 1 && read(file, &payload, 1) == 1 && payload == 'a');
+    CHECK(close(channel[1]) == 0 && close(file) == 0);
+    CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+
+    // FreeBSD tail uses cap_fileargs for named inputs, including empty files.
+    CHECK(system(": >/tmp/right-empty && /usr/bin/tail /tmp/right-empty") == 0);
+    CHECK(unlink("/tmp/right-empty") == 0);
     puts("rights probe passed");
     return 0;
 }

@@ -105,10 +105,13 @@ struct LocalPeer {
 // Numbers in the receiving process are chosen only during recvmsg.
 struct LocalDescriptors {
     private var values = InlineArray<8, Int>(repeating: 0)
+    private var grants = InlineArray<8, Capability>(repeating: Capability())
     private(set) var count = 0
     var full: Bool { count == values.count }
     subscript(_ i: Int) -> Int { values[i] }
-    mutating func append(_ value: Int) {
+    func grant(_ i: Int) -> Capability { grants[i] }
+    mutating func append(_ value: Int, _ grant: Capability = Capability()) {
+        grants[count] = grant
         values[count] = value
         count += 1
     }
@@ -119,10 +122,11 @@ struct LocalMessage {
     private var credentials: LocalPeer?
     private var rightsFirst = false
 
-    // LP64 cmsghdr is 12 bytes with data aligned to 8. Accept one of
-    // each supported type in either order, with optional final padding.
+    // LP64 cmsghdr is 12 bytes with data aligned to 8. FreeBSD libnv
+    // sends one adjacent SCM_RIGHTS record per descriptor. Coalesce
+    // those records in order, with at most one SCM_CREDS before or after.
     mutating func load(_ io: NetworkIO, sender: LocalPeer,
-                       resolve: (Int) -> ResultCode) -> UInt64? {
+                       resolve: (Int) -> (ResultCode, Capability)) -> UInt64? {
         guard io.controlLength <= 152 else { return 40 } // EMSGSIZE
         guard io.controlLength >= 16 else { return 22 }
         let error = UserSpace.read(io.control, io.controlLength) { bytes -> UInt64 in
@@ -135,15 +139,17 @@ struct LocalMessage {
                 guard record.extracting(4..<8).localWord == 0xffff else { return 22 }
                 switch record.extracting(8..<12).localWord {
                 case 1: // SCM_RIGHTS
-                    guard rights.count == 0, length > 16, length % 4 == 0 else { return 22 }
-                    guard length <= 48 else { return 40 }
-                    rightsFirst = start == 0
+                    guard length > 16, length % 4 == 0 else { return 22 }
+                    if rights.count == 0 { rightsFirst = start == 0 }
+                    else if rightsFirst && credentials != nil { return 22 }
+                    guard rights.count + (length - 16) / 4 <= 8 else { return 40 }
                     var offset = 16
                     while offset < length {
                         let fd = Int(record.extracting(offset..<(offset + 4)).localWord)
-                        switch resolve(fd) {
+                        let (result, grant) = resolve(fd)
+                        switch result {
                         case .error(let e): return e
-                        case .value(let slot): rights.append(Int(slot))
+                        case .value(let slot): rights.append(Int(slot), grant)
                         }
                         offset += 4
                     }
@@ -219,6 +225,7 @@ private struct LocalControls {
     private var count = 0
 
     var full: Bool { count == records.count }
+    var empty: Bool { count == 0 }
     var first: LocalMessage? { records[0]?.offset == 0 ? records[0]?.message : nil }
 
     mutating func append(_ message: LocalMessage, at offset: Int) {
@@ -256,6 +263,7 @@ struct LocalStreams {
         var local = LocalAddress()
         var remote = LocalAddress()
         var controls = LocalControls()
+        var inTransit = 0
         var peer: LocalPeer?
         var listener: LocalPeer?
         var endpoint: Int?
@@ -286,6 +294,19 @@ struct LocalStreams {
         streams[a].peer = peer
         streams[b].peer = peer
         return (a, b)
+    }
+
+    // A queued socket can be a leaf only. It must be connected, have
+    // no queued rights, and not be the destination itself. Block additional
+    // controls to that socket until delivery or discard. This excludes
+    // cycles without relying on a UNIX socket garbage collector.
+    mutating func mayPass(_ socket: Int, over transport: Int) -> Bool {
+        guard let source = streams[transport].endpoint, let target = streams[socket].endpoint else { return false }
+        return socket != transport && target != (source ^ 1) && streams[socket].controls.empty
+    }
+
+    mutating func transit(_ socket: Int, adding: Bool) {
+        streams[socket].inTransit += adding ? 1 : -1
     }
 
     // Closing a listener also disposes of all unaccepted connections.
@@ -446,6 +467,7 @@ struct LocalStreams {
             guard io.size != 0 else { return .error(22) }
             let target = endpoint ^ 1
             for i in 0..<streams.count where streams[i].used && streams[i].endpoint == target {
+                guard streams[i].inTransit == 0 else { return .error(45) }
                 guard !streams[i].controls.full else { return .error(55) }
                 let offset = Int(Pipes.count(target))
                 let sent = Pipes.send(endpoint, io)

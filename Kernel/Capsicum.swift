@@ -285,7 +285,13 @@ extension Filesystem {
             // shared mapping to gain write access through mprotect.
             if let rights = capability(r.x4), rights.restricted {
                 mask |= 13
-                if r.x3 & 1 != 0 { mask |= 14 }
+                // Immutable images and read-only package mappings cannot
+                // be promoted to shared writes by mprotect.
+                var readOnly = immutableFile(r.x4)
+                #if PACKAGES
+                if let file = packageFile(r.x4), !file.writable { readOnly = true }
+                #endif
+                if r.x3 & 1 != 0 && !readOnly { mask |= 14 }
             }
             return need(r.x4, mask)
         case 478: return need(fd, r.x1 == 0 && r.x2 == 1 ? 4 : 12)

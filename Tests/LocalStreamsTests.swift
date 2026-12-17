@@ -114,7 +114,27 @@ struct LocalStreamsTests {
         put(272, 368); put(280, 1); put(368, 448); put(376, 1)
         put(516, 0xffff, 4); put(520, 1, 4)
         precondition(send(0) == .error(45) && send(3) == .error(45)) // console and socket cycles
-        precondition(send(.max) == .error(9))
+        precondition(send(4) == .error(45) && send(.max) == .error(9))
+
+        // Transfer a connected socket, retaining its ioctl grant even
+        // after the original descriptor is closed and its slot reused.
+        precondition(call(135, 1, 1, 0, 64) == .value(0))
+        func limit(_ fd: UInt64, _ command: UInt64) -> ResultCode {
+            put(1400, command)
+            return fs.capabilityCall(UserFrame(x0: fd, x1: 1400, x2: 1, x3: 0, x4: 0, x5: 0, x8: 534))
+        }
+        precondition(limit(5, 0x1234) == .value(0))
+        precondition(send(5) == .value(1))
+        // fd 4 now holds a reference to fd 5. A reversed transfer
+        // into fd 5 would leave a cycle once both ends were closed.
+        put(528, 4, 4)
+        precondition(call(28, 6, 256) == .error(45))
+        precondition(call(6, 5) == .value(0))
+        precondition(limit(6, 0x5678) == .value(0))
+        precondition(receive() == .value(1) && UserSpace.word(1040, 4) == 5)
+        precondition(fs.permittedIoctl(fs.capability(5)!, 0x1234))
+        precondition(!fs.permittedIoctl(fs.capability(5)!, 0x5678))
+        precondition(call(6, 5) == .value(0) && call(6, 6) == .value(0))
 
         // Two references to an unlinked file, sharing its open offset.
         let path = Array("/tmp/rights".utf8) + [0]

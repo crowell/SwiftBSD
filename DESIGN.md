@@ -242,9 +242,14 @@ The implemented libthr subset includes private waits and wakes, mutex and
 reader/writer locks, condition variables, semaphores, TLS, directed signals,
 suspend and wake, creation, exit and join. Process-shared locks,
 robust mutexes and full directed signal semantics are incomplete.
-The local transport supports credential messages and bounded SCM_RIGHTS
-for regular files, pipes and selected device descriptors. Socket descriptors
-remain excluded to avoid reference cycles. Volatile mounts support hard
+The local transport supports credential messages and up to eight descriptors
+per SCM_RIGHTS transfer, including regular files, pipes, process descriptors
+and selected device descriptors. Each transfer preserves Capsicum rights
+and ioctl allowlists. To avoid ownership cycles, a transferred UNIX stream
+socket must be connected, separate from the transport and free of queued
+controls. It cannot receive new controls in transit.
+
+Volatile mounts support hard
 links, symbolic links, FIFOs, POSIX.1e ACLs, advisory locks, byte-range
 record locks and explicit timestamp updates. A file handle for a volatile
 inode carries a generation number so slot reuse invalidates stale handles.

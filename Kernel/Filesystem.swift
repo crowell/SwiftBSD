@@ -1730,11 +1730,26 @@ struct Filesystem {
         }
 
         #if NETWORK && LOCAL_SOCKETS
-        // Drain before closing an endpoint. Passable files can never own
-        // socket queues, so this release path cannot form reference cycles.
+        // A queued right owns both its file slot and its Capsicum ioctl
+        // list. Delivery moves these references to the new descriptor.
+        static func transit(_ rights: borrowing LocalDescriptors, _ i: Int, adding: Bool, discard: Bool = false) {
+            let slot = rights[i], grant = rights.grant(i)
+            access { table in
+                if case .local(let stream, _, _) = table.files[slot]?.node {
+                    table.local.transit(stream, adding: adding)
+                }
+                if adding { table.commandLists.retain(grant) }
+                else if discard { table.commandLists.release(grant) }
+            }
+            if adding { retain(slot) }
+            else if discard { release(slot) }
+        }
+
+        // Drain before closing an endpoint. In-flight sockets have no
+        // queued controls themselves, bounding the release recursion.
         static func discardControls(_ index: Int) {
             while let rights = access({ $0.local.discard(index) }) {
-                for i in 0..<rights.count { release(rights[i]) }
+                for i in 0..<rights.count { transit(rights, i, adding: false, discard: true) }
             }
         }
         #endif
@@ -4226,13 +4241,16 @@ struct Filesystem {
 
     // pddupfd and SCM_RIGHTS both transfer an existing description without
     // re-opening a pathname. Neither can acquire a privileged device.
-    func transferable(_ fd: Int) -> ResultCode {
+    func transferable(_ fd: Int, over transport: Int? = nil) -> ResultCode {
         guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
               let file = Table.file(descriptor.slot) else { return .error(9) }
-        // The local transport stores only a file slot. Until it carries
-        // the masks too, never turn a limited descriptor into a full one.
-        guard !descriptor.capability.restricted else { return .error(93) }
+        // Only SCM_RIGHTS carries the complete descriptor capability.
+        guard transport != nil || !descriptor.capability.restricted else { return .error(93) }
         switch file.node {
+        #if NETWORK && LOCAL_SOCKETS
+        case .local(let socket, _, _):
+            guard let transport, Table.access({ $0.local.mayPass(socket, over: transport) }) else { return .error(45) }
+        #endif
         case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process, .mq, .shm: break
         case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
         default: return .error(45)
@@ -5561,7 +5579,9 @@ extension Filesystem {
         if r.x8 == 28 && io.controlLength != 0 {
             let sender = LocalPeer(uid: uid, pid: pid, groups: groups,
                                    realUID: realUID ?? uid, realGID: realGID ?? groups.effective)
-            if let error = operation.message.load(io, sender: sender, resolve: { transferable($0) }) {
+            if let error = operation.message.load(io, sender: sender, resolve: { fd in
+                (transferable(fd, over: index), capability(UInt64(fd)) ?? Capability())
+            }) {
                 return .error(error)
             }
         } else if r.x8 == 27 && io.controlLength != 0 && io.flags & 2 == 0 {
@@ -5575,11 +5595,14 @@ extension Filesystem {
         for i in 0..<rights.count {
             switch operation.effect {
             case .none: break
-            case .retain: Table.retain(rights[i])
-            case .discard: Table.release(rights[i])
+            case .retain: Table.transit(rights, i, adding: true)
+            case .discard: Table.transit(rights, i, adding: false, discard: true)
             case .deliver:
                 // Move the queue's reference only after all copyouts succeed.
-                descriptors[operation.targets[i]] = Descriptor(slot: rights[i],
+                Table.transit(rights, i, adding: false)
+                let grant = rights.grant(i)
+                if grant.restricted { hasLimits = true }
+                descriptors[operation.targets[i]] = Descriptor(slot: rights[i], capability: grant,
                     closeOnExec: io.flags & 0x40000 != 0, closeOnFork: io.flags & 0x400000 != 0)
             }
         }
