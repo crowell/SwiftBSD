@@ -5,9 +5,19 @@ import Synchronization
 // FreeBSD LP64 sysctls and timekeeping for the single-CPU kernel.
 struct SystemInfo {
     private struct Clock {
-        let frequency = clock_frequency()
-        let epoch = readRTC()
-        let ticks = clock_ticks()
+        let frequency: UInt64
+        let epoch: UInt64?
+        let ticks: UInt64
+
+        init() {
+            frequency = clock_frequency()
+            #if arch(x86_64)
+            epoch = readPCClock(frequency, sample: clock_rtc, counter: clock_ticks)
+            #else
+            epoch = clock_rtc()
+            #endif
+            ticks = clock_ticks()
+        }
     }
     private static let clock = Clock()
     static func start() { _ = clock }
@@ -313,16 +323,21 @@ struct SystemInfo {
         return UInt64(((elapsed * 24 + hour) * 60 + minute) * 60 + second)
     }
 
-    private static func readRTC() -> UInt64? {
-        #if arch(x86_64)
-        for _ in 0..<4096 {
-            let sample = clock_rtc()
-            if sample != 0 && sample == clock_rtc() { return unixSeconds(sample) }
+    // A CMOS update can outlast thousands of polls. Bound startup by the
+    // calibrated TSC (100 ms), with an independent limit for a stalled TSC.
+    // Reject busy, torn and undecodable samples without caching a transient
+    // failure as the wall-clock origin. Never manufacture an epoch.
+    static func readPCClock(_ hz: UInt64, sample: () -> UInt64, counter: () -> UInt64) -> UInt64? {
+        guard (1000...16_000_000_000).contains(hz) else { return nil }
+        let start = counter(), timeout = hz / 10
+        var previous: UInt64 = 0
+        for _ in 0..<1_000_000 {
+            let current = sample()
+            if current != 0, current == previous, let seconds = unixSeconds(current) { return seconds }
+            previous = current
+            if counter() &- start >= timeout { break }
         }
         return nil
-        #else
-        return clock_rtc()
-        #endif
     }
 
     // uuidgen(2) returns native-endian struct uuid records. One instance

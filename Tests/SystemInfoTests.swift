@@ -266,7 +266,34 @@ struct SystemInfoTests {
         precondition(SystemInfo.wall.at(.max) != nil)
     }
 
+    private static func rtcStartup() {
+        var reads: UInt64 = 0
+        let epoch: UInt64 = 0x0220_0001_0100_0000
+        let value = SystemInfo.readPCClock(1_000_000, sample: {
+            reads += 1
+            switch reads {
+            case 1...16_384: return 0 // CMOS update in progress
+            case 16_385, 16_386: return 0x0221_0002_2900_0000 // invalid leap day
+            case 16_387: return 0x0219_9912_3123_5959
+            case 16_388: return epoch
+            case 16_389: return 0 // invalidate the previous sample
+            default: return epoch
+            }
+        }, counter: { reads })
+        precondition(value == 946684800 && reads == 16_391)
+
+        // A permanently busy device must time out, including across TSC wrap.
+        reads = 0
+        let missing = SystemInfo.readPCClock(1_000_000, sample: {
+            reads += 1
+            return 0
+        }, counter: { (UInt64.max - 10) &+ 1000 * reads })
+        precondition(missing == nil && reads == 100)
+        precondition(SystemInfo.readPCClock(1_000_000, sample: { 0 }, counter: { 0 }) == nil)
+    }
+
     static func main() {
+        rtcStartup()
         precondition(SystemInfo.unixSeconds(0x0219_7001_0100_0000) == 0)
         precondition(SystemInfo.unixSeconds(0x0220_0002_2900_0000) == 951782400)
         precondition(SystemInfo.unixSeconds(0x0020_0001_0192_0000) == 946728000) // noon
