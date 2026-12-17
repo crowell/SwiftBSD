@@ -126,7 +126,46 @@ struct CredentialTests {
         precondition(cred.call(.init(x0: 0, x1: 0, x2: 0, x8: 253)) == .value(1))
     }
 
+    private static func auditIdentity() {
+        var cred = Credentials(0)
+        func call(_ n: UInt64, _ address: UInt64 = 640, _ length: UInt64 = 48) -> ResultCode? {
+            cred.call(.init(x0: address, x1: length, x2: 0, x8: n))
+        }
+        func get(_ offset: Int) -> UInt8 { UserSpace.data.withLock { $0[640 + offset] } }
+        precondition(call(451) == .value(0))
+        for i in 0..<48 { precondition(get(i) == (i < 4 ? 255 : i == 16 ? 4 : 0)) }
+        precondition(call(451, 0, 47) == .error(84))
+        precondition(call(451, 977, 48) == .error(14))
+        precondition(call(452, 977, 0) == .error(14))
+        precondition(call(449, 1001) == .error(14) && call(450, 1001) == .error(14))
+        precondition(call(447, 1021) == .error(14) && call(448, 1021) == .error(14))
+        UserSpace.data.withLock {
+            $0[640] = 56
+            $0[656] = 16
+            $0[657] = 1
+            $0[687] = 99
+        }
+        precondition(call(452) == .error(22))
+        UserSpace.data.withLock { $0[657] = 0 }
+        precondition(call(452, 640, 1) == .value(0))
+        precondition(call(449) == .error(7) && call(253) == .value(0))
+        let parent = cred
+        UserSpace.data.withLock { $0[640] = 12 }
+        precondition(call(448) == .value(0))
+        cred.onExec()
+        precondition(call(451) == .value(0) && get(0) == 12 && get(47) == 99)
+        precondition(call(23, 1001) == .value(0))
+        precondition(call(451, 0, 47) == .error(84))
+        precondition(call(447, 0) == .error(1) && call(448, 0) == .error(14))
+        for n: UInt64 in 447...452 { precondition(call(n) == .error(1)) }
+        cred = parent
+        precondition(call(451) == .value(0) && get(0) == 56 && get(47) == 99)
+        precondition(call(450) == .value(0))
+        precondition(call(451) == .value(0) && get(16) == 4 && get(20) == 16 && get(47) == 0)
+    }
+
     static func main() {
+        auditIdentity()
         setCredentials()
         savedIDs(group: false)
         savedIDs(group: true)

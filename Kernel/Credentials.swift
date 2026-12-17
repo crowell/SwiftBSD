@@ -41,7 +41,58 @@ struct GroupSet {
     }
 }
 
+// Process identity metadata only. The six BSM calls in audit_syscalls.c
+// operate on the credential, independently of submitting/logging events.
+// All fields of auditinfo_addr are scalar values. Store its 12 little-endian
+// words, preserving both halves of ai_flags without exposing Swift layout.
+private struct AuditIdentity {
+    private typealias Record = InlineArray<12, UInt32>
+    // audit_cred_proc1 initializes AU_DEFAUDITID and AU_IPv4.
+    private var record: Record = [.max, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+
+    // Legacy auditinfo carries only the IPv4 machine word and session
+    // ID after the common auid, two masks and terminal port.
+    private static let legacy: InlineArray<6, Int> = [0, 1, 2, 3, 5, 9]
+
+    mutating func call(_ r: UserFrame, root: Bool) -> ResultCode {
+        let idOnly = r.x8 == 447 || r.x8 == 448
+        let old = r.x8 == 449 || r.x8 == 450
+        let size: UInt64 = idOnly ? 4 : old ? 24 : 48
+        switch r.x8 {
+        case 447, 449, 451:
+            if r.x8 == 451 && UInt32(truncatingIfNeeded: r.x1) < size { return .error(84) }
+            guard root else { return .error(1) }
+            if old && record[4] == 16 { return .error(7) } // E2BIG for IPv6
+            return UserSpace.write(r.x0, size) { out in
+                for i in 0..<out.count {
+                    let word = record[old ? Self.legacy[i / 4] : i / 4]
+                    out[i] = UInt8(truncatingIfNeeded: word >> (8 * (i % 4)))
+                }
+            } ? .value(0) : .error(14)
+        default:
+            // FreeBSD 15.2 checks length only on the getter. The setter
+            // always copies a complete structure before checking privilege.
+            var next = Record(repeating: 0)
+            if old { next[4] = 4 }
+            guard UserSpace.read(r.x0, size, { bytes in
+                for i in 0..<bytes.count {
+                    let field = old ? Self.legacy[i / 4] : i / 4
+                    next[field] |= UInt32(bytes[i]) << (8 * (i % 4))
+                }
+                return true
+            }) == true else { return .error(14) }
+            guard idOnly || next[4] == 4 || next[4] == 16 else { return .error(22) }
+            guard root else { return .error(1) }
+            if idOnly { record[0] = next[0] }
+            else { record = next }
+            return .value(0)
+        }
+    }
+}
+
 struct Credentials {
+    private var audit = AuditIdentity()
+
     private struct Identity: Equatable {
         private static let unchanged: UInt64 = 0xffff_ffff
         var real, effective, saved: UInt64
@@ -191,6 +242,7 @@ struct Credentials {
         let oldUser = user, oldGroup = group
         let root = uid == 0
         switch r.x8 {
+        case 447...452: return audit.call(r, root: root)
         case 591: return setCredentials(r, flags: arg)
         case 24: return .value(user.real)
         case 25: return .value(user.effective)
