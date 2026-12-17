@@ -79,7 +79,7 @@ struct BaseExecutables {
                     // simulation of the page mapper, rtld or syscall support.
                     for i in 0..<image.phnum {
                         guard let segment = image.segment(at: i, in: bytes), segment.memorySize > 0 else { continue }
-                        if image.base + segment.address + segment.memorySize > ELFImage.linkerBase {
+                        if image.base + segment.address + segment.memorySize > image.interpreterBase {
                             oversized.append(path)
                             break
                         }

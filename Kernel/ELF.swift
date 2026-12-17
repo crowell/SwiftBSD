@@ -43,6 +43,10 @@ struct ELFImage {
     let base: UInt64
     let interpreted: Bool
     static let linkerBase: UInt64 = 0x0180_0000
+    // A few release programs reserve 64 MiB of BSS. The alternate
+    // location is in the mmap arena, whose allocator checks occupied PTEs.
+    static let highLinkerBase: UInt64 = 0x0440_0000
+    let interpreterBase: UInt64
     let entry: UInt64
     let phdr: UInt64
     let phnum: Int
@@ -79,7 +83,8 @@ struct ELFImage {
         return false
     }
 
-    static func parse(_ bytes: Span<UInt8>, machine: UInt16 = 183, linker: Bool = false) -> ELFImage? {
+    static func parse(_ bytes: Span<UInt8>, machine: UInt16 = 183, linker: Bool = false,
+                      highLinker: Bool = false) -> ELFImage? {
         // AArch64 instructions are fixed-width and aligned. An amd64 entry
         // can start on any byte of an executable mapping.
         let instruction: UInt64
@@ -97,7 +102,9 @@ struct ELFImage {
 
         let type = bytes.elf16(16)
         guard type == 3 || (type == 2 && !linker) else { return nil }
-        let base: UInt64 = type == 2 ? 0 : (linker ? linkerBase : 0x0020_0000)
+        guard !highLinker || linker else { return nil }
+        let location = highLinker ? highLinkerBase : linkerBase
+        let base: UInt64 = type == 2 ? 0 : (linker ? location : 0x0020_0000)
         var dynamic: Int?
         var interpreted = false
         let entry = bytes.elf64(24)
@@ -150,7 +157,9 @@ struct ELFImage {
         }
         guard hasEntry, let table, declaredTable == nil || declaredTable == table else { return nil }
         guard (dynamic != nil) == (interpreted || linker), type != 3 || dynamic != nil else { return nil }
-        let image = ELFImage(base: base, interpreted: interpreted, entry: entry + base,
+        let interpreter = interpreted ? (end + base > linkerBase ? highLinkerBase : linkerBase) :
+            (linker ? location : 0)
+        let image = ELFImage(base: base, interpreted: interpreted, interpreterBase: interpreter, entry: entry + base,
                              phdr: table + base, phnum: count, tableOffset: Int(offset))
         if let dynamic, !image.validDynamic(bytes, at: dynamic) { return nil }
         return image

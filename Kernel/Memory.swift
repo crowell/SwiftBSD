@@ -600,8 +600,13 @@ enum UserSpace {
     // The linker occupies a separate range above all main executable segments.
     private static func required(_ image: ELFImage, _ bytes: Span<UInt8>, linker: Bool,
                                  memory: inout MemoryUsage) -> Int? {
-        var previous = linker ? ELFImage.linkerBase : page
-        let ceiling = image.interpreted ? ELFImage.linkerBase : AnonymousMemory.lowerBound
+        var previous = linker ? image.base : page
+        let ceiling: UInt64
+        if linker && image.base == ELFImage.highLinkerBase {
+            ceiling = trampoline
+        } else {
+            ceiling = image.interpreted ? image.interpreterBase : AnonymousMemory.lowerBound
+        }
         var count = 0
         for i in 0..<image.phnum {
             guard let segment = image.segment(at: i, in: bytes), segment.memorySize > 0 else { continue }
@@ -640,7 +645,8 @@ enum UserSpace {
         guard codeSize > 0, codeSize <= page else { return nil }
         var needed = pages + Int((stackTop - stack) / page) + 1
         if let linker {
-            guard let library, let extra = required(linker, library, linker: true, memory: &memory) else { return nil }
+            guard image.interpreted, image.interpreterBase == linker.base, !linker.interpreted,
+                  let library, let extra = required(linker, library, linker: true, memory: &memory) else { return nil }
             needed += extra
         }
         guard needed <= free || needed <= free + committedPages() else { return nil }
@@ -670,7 +676,16 @@ enum UserSpace {
             let prot = 1 | (UInt64(segment.flags) & 2) | (UInt64(segment.flags) & 1) << 2
             let start = Int(segment.offset)
             let data = bytes.extracting(start..<(start + Int(segment.fileSize)))
-            mapBytes(va, limit, prot, data, direct: ImagePages(va, prot, data))
+            // Only the page containing the end of file data needs eager
+            // zero filling. Reserve full writable BSS pages on the zero
+            // page with the same per-page COW budget as anonymous memory.
+            let fileLimit = (va + segment.fileSize + mask) & ~mask
+            if prot == 3 && limit - fileLimit >= 16 * page {
+                mapZero(fileLimit, limit, prot)
+                mapBytes(va, fileLimit, prot, data, direct: nil)
+            } else {
+                mapBytes(va, limit, prot, data, direct: ImagePages(va, prot, data))
+            }
         }
     }
 

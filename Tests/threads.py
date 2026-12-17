@@ -67,6 +67,13 @@ def run(argv, probes=THREADS):
     for name, _ in probes:
         commands.extend([f"/usr/bin/{name}-probe", f"echo {name}-status=$?"])
         expected.extend([f"{name} probe passed".encode(), f"{name}-status=0".encode()])
+    # Exercise real PT_INTERP placement for the six largest release ELF
+    # layouts. Trace library resolution without starting any RPC services.
+    if probes is ABI:
+        for path in ("/usr/libexec/ypxfr", "/usr/sbin/nfsdumpstate", "/usr/sbin/rpc.yppasswdd",
+                     "/usr/sbin/rpc.ypupdated", "/usr/sbin/yp_mkdb", "/usr/sbin/yppush"):
+            commands.extend([f"LD_TRACE_LOADED_OBJECTS=1 {path} -?", f"echo linked-{path}=$?"])
+            expected.append(f"linked-{path}=0".encode())
     commands.append("/sbin/reboot -pq")
     script = ("\n".join(commands) + "\n").encode("ascii")
     output = bytearray()
@@ -103,6 +110,8 @@ def run(argv, probes=THREADS):
                 guest.kill()
     lines = output.splitlines()
     missing = [marker.decode() for marker in expected if marker not in lines]
+    if probes is ABI and b"=> not found" in output:
+        raise SystemExit("Unresolved shared object in the runtime linker survey")
     if code or not sent or missing:
         raise SystemExit(f"Guest checks failed (QEMU status {code}, missing {missing})")
 

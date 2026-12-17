@@ -21,7 +21,8 @@ struct Executable {
             return Executable(image: image, start: image.entry, canary: canary, memory: memory)
         }
         return World.withFile("/libexec/ld-elf.so.1") { linker -> Executable? in
-            guard let rtld = ELFImage.parse(linker, machine: Platform.machine, linker: true),
+            guard let rtld = ELFImage.parse(linker, machine: Platform.machine, linker: true,
+                                            highLinker: image.interpreterBase == ELFImage.highLinkerBase),
                   let memory = UserSpace.loadWithUsage(image, bytes, linker: rtld, library: linker) else { return nil }
             return Executable(image: image, start: rtld.entry, canary: canary, memory: memory)
         } ?? nil

@@ -48,9 +48,10 @@ python3 Tools/bench-boot.py --runs 3
 ```
 
 `make audit-base` scans executables and scripts without running them. On
-both FreeBSD 15.2 base images, six dynamic programs cross the address
-reserved for the runtime linker. They are `ypxfr`, `nfsdumpstate`,
-`rpc.yppasswdd`, `rpc.ypupdated`, `yp_mkdb` and `yppush`. Another 48 script
+both FreeBSD 15.2 base images, six dynamic programs need the alternate
+runtime linker address. The guest ABI suite traces library resolution
+for `ypxfr`, `nfsdumpstate`, `rpc.yppasswdd`, `rpc.ypupdated`, `yp_mkdb`
+and `yppush` without starting the services. Another 48 script
 paths on each CPU request an interpreter other than `/bin/sh`. Some of those
 interpreters are absent from the base distribution. Passing the parser check
 alone says nothing about the system calls a program will use.

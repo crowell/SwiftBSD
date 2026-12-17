@@ -57,7 +57,8 @@ by the optimizer. It cannot establish a bound on nested call depth.
 | User virtual address | Purpose |
 | --- | --- |
 | `0x00200000` | Main PIE load base. Fixed executables retain their linked addresses. |
-| `0x01800000` | Runtime linker load base |
+| `0x01800000` | Normal runtime linker load base |
+| `0x04400000` | Alternate load base when the main image extends past 24 MiB |
 | `[0x02000000, 0x07000000)` | Anonymous and private file mappings, including shared libraries |
 | `0x07000000` | One read-only executable signal trampoline page |
 | `[0x07e00000, 0x08000000)` | Writable, non-executable stack |

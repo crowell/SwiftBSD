@@ -31,7 +31,7 @@ enum UserSpace {
         precondition(!bytes.isEmpty && image.entry < ELFImage.linkerBase)
         guard image.interpreted else { return linker == nil && library == nil ? MemoryUsage() : nil }
         guard let linker, let library else { return nil }
-        return !library.isEmpty && !linker.interpreted && linker.base == ELFImage.linkerBase ? MemoryUsage() : nil
+        return !library.isEmpty && !linker.interpreted && linker.base == image.interpreterBase ? MemoryUsage() : nil
     }
 }
 
@@ -121,6 +121,14 @@ struct ELFTests {
             let linker = ELFImage.parse(rtld.span, machine: machine, linker: true)!
             precondition(!linker.interpreted && linker.base == ELFImage.linkerBase)
             precondition(linker.entry == linker.base + 316 && linker.phdr == linker.base + 64)
+            precondition(app.interpreterBase == linker.base)
+            var large = pie
+            large.put(176 + 40, 64 << 20)
+            let wide = ELFImage.parse(large.span, machine: machine)!
+            let high = ELFImage.parse(rtld.span, machine: machine, linker: true, highLinker: true)!
+            precondition(wide.interpreterBase == ELFImage.highLinkerBase)
+            precondition(high.base == wide.interpreterBase && high.entry == high.base + 316)
+            precondition(ELFImage.parse(large.span, machine: machine, highLinker: true) == nil)
             precondition(ELFImage.parse(rtld.span, machine: machine) == nil)
             precondition(ELFImage.parse(pie.span, machine: machine, linker: true) == nil)
             precondition(ELFImage.parse(fixed.span, machine: machine, linker: true) == nil)
