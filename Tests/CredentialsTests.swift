@@ -84,7 +84,50 @@ struct CredentialTests {
         precondition(UserSpace.data.withLock { $0[64] == 11 && $0[68] == 11 })
     }
 
+    static func setCredentials() {
+        var cred = Credentials(0)
+        func set(_ flags: UInt64, address: UInt64 = 256, size: UInt64 = 48) -> ResultCode? {
+            cred.call(.init(x0: flags, x1: address, x2: size, x8: 591))
+        }
+        func put(_ offset: Int, _ value: UInt32) {
+            UserSpace.data.withLock { data in
+                for i in 0..<4 { data[256 + offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+            }
+        }
+        for i in 0..<6 { put(4 * i, UInt32(21 + i)) }
+        put(28, 3)
+        put(32, 512)
+        put(256, 71)
+        put(260, 62)
+        put(264, 71)
+        precondition(set(0xff, address: 0) == .error(14))
+        precondition(set(0x7f, size: 47) == .error(22))
+        precondition(set(0x100) == .error(22))
+        precondition(set(0xff) == .error(45))
+        put(28, 65)
+        precondition(set(0x7f) == .error(22))
+        put(28, 3)
+        put(36, 1)
+        precondition(set(0x7f) == .error(14))
+        put(36, 0)
+        put(12, .max)
+        precondition(set(0x7f) == .error(22))
+        precondition(cred.uid == 0 && cred.groups.effective == 0 && cred.groups.contains(0))
+        precondition(!cred.groups.contains(71))
+        put(12, 24)
+        precondition(set(0x7f) == .value(0))
+        precondition(cred.uid == 21 && cred.realUID == 22 && cred.savedUID == 23)
+        precondition(cred.groups.effective == 24 && cred.realGID == 25 && cred.savedGID == 26)
+        precondition(cred.groups.withSupplementary { $0.count == 2 && $0[0] == 62 && $0[1] == 71 })
+        put(28, 0)
+        precondition(set(0x40) == .error(1) && cred.groups.count == 2)
+        cred = Credentials(0)
+        precondition(set(0x40) == .value(0) && cred.groups.count == 0)
+        precondition(cred.call(.init(x0: 0, x1: 0, x2: 0, x8: 253)) == .value(1))
+    }
+
     static func main() {
+        setCredentials()
         savedIDs(group: false)
         savedIDs(group: true)
 

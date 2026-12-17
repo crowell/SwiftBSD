@@ -132,11 +132,66 @@ struct Credentials {
         changed = user.real != user.effective || group.real != group.effective
     }
 
+    private mutating func setGroups(_ address: UInt64, count: UInt64, first: Int) -> UInt64? {
+        guard count <= 64 + first else { return 22 }
+        var next = GroupSet(group.effective)
+        if count != 0 {
+            guard UserSpace.read(address, 4 * count, { bytes in
+                for i in 0..<Int(count) {
+                    var gid: UInt32 = 0
+                    for j in 0..<4 { gid |= UInt32(bytes[4 * i + j]) << (8 * j) }
+                    if i < first { next.effective = UInt64(gid) }
+                    else { next.insert(gid) }
+                }
+                return true
+            }) == true else { return 14 }
+        }
+        // Legacy setgroups also chooses the owner group of newly created
+        // files. As with setegid, never install the chown sentinel.
+        guard next.effective < UInt32.max else { return 22 }
+        groups = next
+        group.effective = next.effective
+        return nil
+    }
+
+    // LP64 sys/ucred.h. Stage the complete operation on a private copy.
+    // Changing the effective UID must not influence the remaining checks.
+    private mutating func setCredentials(_ r: UserFrame, flags: UInt64) -> ResultCode {
+        guard r.x2 == 48 else { return .error(22) }
+        var fields = InlineArray<10, UInt32>(repeating: 0)
+        guard UserSpace.read(r.x1, 48, { bytes in
+            for i in 0..<40 { fields[i / 4] |= UInt32(bytes[i]) << (8 * (i % 4)) }
+            return true
+        }) == true else { return .error(14) }
+        guard flags & ~0xff == 0 else { return .error(22) }
+        var next = self
+        if flags & 0x40 != 0 {
+            let count = UInt64(fields[7])
+            let address = UInt64(fields[8]) | UInt64(fields[9]) << 32
+            if let e = next.setGroups(address, count: count, first: 0) { return .error(e) }
+        }
+        guard flags & 0x80 == 0 else { return .error(45) } // MAC labels
+        guard uid == 0 else { return .error(1) }
+        // Selected fields are replacements, not setresuid's -1 sentinel.
+        for i in 0..<6 where flags & (1 << i) != 0 && fields[i] == .max { return .error(22) }
+        if flags & 1 != 0 { next.user.effective = UInt64(fields[0]) }
+        if flags & 2 != 0 { next.user.real = UInt64(fields[1]) }
+        if flags & 4 != 0 { next.user.saved = UInt64(fields[2]) }
+        if flags & 8 != 0 { next.group.effective = UInt64(fields[3]) }
+        if flags & 16 != 0 { next.group.real = UInt64(fields[4]) }
+        if flags & 32 != 0 { next.group.saved = UInt64(fields[5]) }
+        next.groups.effective = next.group.effective
+        next.changed = true // setsugid on every successful setcred
+        self = next
+        return .value(0)
+    }
+
     mutating func call(_ r: UserFrame) -> ResultCode? {
         let arg = r.x0 & 0xffff_ffff
         let oldUser = user, oldGroup = group
         let root = uid == 0
         switch r.x8 {
+        case 591: return setCredentials(r, flags: arg)
         case 24: return .value(user.real)
         case 25: return .value(user.effective)
         case 43: return .value(group.effective)
@@ -160,24 +215,7 @@ struct Credentials {
         case 80, 596:
             guard uid == 0 else { return .error(1) }
             let first = r.x8 == 80 && arg > 0 ? 1 : 0
-            guard arg <= 64 + first else { return .error(22) }
-            var next = GroupSet(group.effective)
-            if arg != 0 {
-                guard UserSpace.read(r.x1, 4 * arg, { bytes in
-                    for i in 0..<Int(arg) {
-                        var gid: UInt32 = 0
-                        for j in 0..<4 { gid |= UInt32(bytes[4 * i + j]) << (8 * j) }
-                        if i < first { next.effective = UInt64(gid) }
-                        else { next.insert(gid) }
-                    }
-                    return true
-                }) == true else { return .error(14) }
-            }
-            // Legacy setgroups also chooses the owner group of newly created
-            // files. As with setegid, never install the chown sentinel.
-            guard next.effective < UInt32.max else { return .error(22) }
-            groups = next
-            group.effective = next.effective
+            if let e = setGroups(r.x1, count: arg, first: first) { return .error(e) }
             changed = true // kern_setgroups always calls setsugid, even for an identical list.
         default: return nil
         }

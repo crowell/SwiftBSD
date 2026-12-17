@@ -5,7 +5,7 @@
 enum SignalFrame {
     private static let context = 16
     static let copySize: UInt64 = 816 // offsetof(ucontext_t, uc_link)
-    private static let contextSize = 880
+    static let contextSize = 880
     private static let info = context + contextSize
     private static let frameSize = UInt64(info + 80)
     private static let userFlags: UInt64 = 0x0cd5 // arithmetic flags and DF, as in switch.S

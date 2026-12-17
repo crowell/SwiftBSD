@@ -6,6 +6,19 @@ enum ThreadStart {
     }
 
     static func prepare(_ r: UserFrame, tid: UInt64, uid: UInt64, frame: inout UserFrame) -> ResultCode {
+        if r.x8 == 430 { // thr_create(ucontext_t *, long *, int)
+            guard UInt32(truncatingIfNeeded: r.x2) == 0 else { return .error(45) }
+            // As in kern_thr.c, copy the parent first, then set only the
+            // machine context. The mask comes from the parent thread.
+            var child = r
+            guard SignalFrame.restore(&child, address: r.x0) != nil else {
+                return .error(UserSpace.accessible(r.x0, UInt64(SignalFrame.contextSize)) ? 22 : 14)
+            }
+            // A TID output may alias the supplied context.
+            if r.x1 != 0 && !store(tid, at: r.x1) { return .error(14) }
+            frame = child
+            return .value(0)
+        }
         let size = r.x1 & 0xffff_ffff
         guard size >= 48, size <= 104 else { return .error(22) }
         var args = InlineArray<10, UInt64>(repeating: 0)

@@ -5,7 +5,7 @@
 enum SignalFrame {
     private static let infoSize = 80
     static let copySize: UInt64 = 896 // offsetof(ucontext_t, uc_link)
-    private static let contextSize = 960
+    static let contextSize = 960
     private static let stackBytes: UInt64 = 1056 // frame + pad + ARM64_CTX_END
     private static let endContext: UInt64 = 0x0000_0008_a5a5_a5a5
     private static let nzcv: UInt64 = 0xf000_0000

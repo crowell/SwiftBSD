@@ -763,6 +763,7 @@ struct Scheduler {
                 switch trap {
                 case .syscall: break
                 case .preempt:
+                    task.process.resources.sample(task.frame.pc)
                     if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }
                     return
                 case .retry:
@@ -951,7 +952,7 @@ struct Scheduler {
                 result = ThreadStart.store(task.tid, at: r.x0) ? .value(0) : .error(14)
             case 464: result = setThreadName(r, &task)
             case 166, 466: result = rtprio(r, &task)
-            case 455:
+            case 430, 455:
                 result = startThread(&task)
             case 454:
                 let pid = task.process.pid, tid = task.tid
@@ -1048,6 +1049,7 @@ struct Scheduler {
                     task.extended = ExtendedError()
                     task.enforceOnExec = false
                     task.barrier = MemoryBarrier()
+                    task.process.resources.stopProfiling()
                     aio.discard()
                     task.execed = true
                     terminalEvents(&task)

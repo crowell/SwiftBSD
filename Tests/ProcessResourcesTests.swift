@@ -108,7 +108,39 @@ struct ProcessResourcesTests {
         precondition(UserSpace.word(240) == 0 && UserSpace.word(248) == 10_000_000)
     }
 
+    private static func profiling() {
+        var resources = ProcessResources()
+        func request(_ scale: UInt64, at address: UInt64 = 40, size: UInt64 = 8) -> ResultCode? {
+            resources.call(.init(x0: address, x1: size, x2: 100, x8: 44, x3: scale), pid: 1, uid: 10)
+        }
+        precondition(request(1) == .error(45))
+        precondition(request(0) == .value(0))
+        resources.timerOnline = true
+        precondition(UserSpace.write(40, 8) { $0.storeWord(0xffff, at: 0) })
+        precondition(request(32768) == .value(0))
+        precondition(request(65537) == .error(22)) // existing profile retained
+        for pc: UInt64 in [99, 103, 104, 107, 115, 116, .max] { resources.sample(pc) }
+        precondition(UserSpace.word(40) == 0x0001_0000_0002_0000)
+        var child = resources
+        resources.stopProfiling()
+        resources.sample(100)
+        precondition(UserSpace.word(40) & 0xffff == 0)
+        child.sample(100)
+        precondition(UserSpace.word(40) & 0xffff == 1)
+        precondition(request(65536, size: 3) == .value(0))
+        resources.sample(102) // do not straddle the end of the supplied buffer
+        precondition(UserSpace.word(40) == 0x0001_0000_0002_0001)
+        precondition(request(65536, at: 252) == .value(0))
+        resources.sample(104) // copyout fault disables further samples
+        resources.sample(100)
+        precondition(UserSpace.word(248) == 0xaaaa_aaaa_aaaa_aaaa)
+        precondition(request(65536, at: .max) == .value(0))
+        resources.sample(106) // address addition would overflow
+        precondition(request(0) == .value(0))
+    }
+
     static func main() {
+        profiling()
         scheduling()
         var resources = ProcessResources()
         func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,

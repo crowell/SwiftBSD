@@ -24,6 +24,37 @@ struct ProcessResources {
     private var descriptors = Limit(19)
     #endif
     var timerOnline = false
+
+    // sys/kern/subr_prof.c. Each delivered user timer interrupt contributes
+    // one sample. Fork copies this state. Successful exec discards it.
+    private struct Profile {
+        let address, size, offset, scale: UInt64
+    }
+    private var profile: Profile?
+
+    private mutating func configureProfile(_ r: UserFrame) -> ResultCode {
+        let scale = r.x3 & 0xffff_ffff
+        guard scale <= 65536 else { return .error(22) }
+        guard scale == 0 || timerOnline else { return .error(45) }
+        profile = scale == 0 ? nil : Profile(address: r.x0, size: r.x1, offset: r.x2, scale: scale)
+        return .value(0)
+    }
+
+    mutating func stopProfiling() { profile = nil }
+
+    mutating func sample(_ pc: UInt64) {
+        guard let p = profile, pc >= p.offset else { return }
+        let (scaled, overflow) = (pc - p.offset).multipliedReportingOverflow(by: p.scale)
+        let i = (scaled >> 16) & ~UInt64(1)
+        guard !overflow, i < p.size, p.size - i >= 2 else { return }
+        let (address, wraps) = p.address.addingReportingOverflow(i)
+        guard !wraps, UserSpace.write(address, 2, { data in
+            let count = (UInt16(data[0]) | UInt16(data[1]) << 8) &+ 1
+            data[0] = UInt8(truncatingIfNeeded: count)
+            data[1] = UInt8(count >> 8)
+        }) else { stopProfiling(); return }
+    }
+
     private var timesharePriority: UInt8 = 84
     private(set) var nice: Int32 = 0
     private(set) var loginClass = InlineArray<33, UInt8>(repeating: 0) // MAXLOGNAME
@@ -183,6 +214,7 @@ struct ProcessResources {
 
     mutating func call(_ r: UserFrame, pid: UInt64, uid: UInt64) -> ResultCode? {
         switch r.x8 {
+        case 44: return configureProfile(r)
         case 89: return .value(descriptors.current) // getdtablesize
         case 327...330, 334: return schedule(r, pid: pid, uid: uid)
         case 332, 333: // sched_get_priority_max, sched_get_priority_min

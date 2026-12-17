@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 324 | 1 | 89 |
-| native | arm64 | 414 | 320 | 1 | 93 |
+| native | amd64 | 414 | 327 | 1 | 86 |
+| native | arm64 | 414 | 323 | 1 | 90 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -56,7 +56,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 39 | `getppid` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 41 | `dup` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 43 | `getegid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
-| 44 | `profil` | absent | absent | — |
+| 44 | `profil` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 45 | `ktrace` | absent | absent | — |
 | 47 | `getgid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 49 | `getlogin` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
@@ -275,7 +275,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 427 | `__acl_delete_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 428 | `__acl_aclcheck_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 429 | `sigwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 430 | `thr_create` | absent | absent | — |
+| 430 | `thr_create` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 431 | `thr_exit` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 432 | `thr_self` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 433 | `thr_kill` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -420,7 +420,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 588 | `kcmp` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 589 | `getrlimitusage` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 590 | `fchroot` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 591 | `setcred` | absent | absent | — |
+| 591 | `setcred` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 592 | `exterrctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 593 | `inotify_add_watch_at` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 594 | `inotify_rm_watch` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
