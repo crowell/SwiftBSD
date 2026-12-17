@@ -22,6 +22,7 @@ extension UserSpace {
     static func needsFileSync(_ index: Int) -> Bool { false }
 }
 
+#if !XFCE
 struct PackagePayload {
     private var data = [UInt8](repeating: 0xe5, count: 130 << 20)
     subscript(_ i: Int) -> UInt8 {
@@ -32,6 +33,8 @@ struct PackagePayload {
         body(data.span.extracting(range))
     }
 }
+
+#endif
 
 enum VirtioBlock {
     static var fixture = Data()
@@ -62,6 +65,7 @@ enum VirtioBlock {
     }
 }
 
+#if !XFCE
 @main
 struct PackageDiskTests {
     private static func failureIsolation() {
@@ -201,3 +205,4 @@ struct PackageDiskTests {
         print("Package volume snapshot and failure isolation tests passed")
     }
 }
+#endif

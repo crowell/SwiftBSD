@@ -1,0 +1,82 @@
+// The real desktop disk driver runs against the same simulated virtio
+// transport as v2. Materialize only the prefix this fixture accesses.
+import Foundation
+
+final class PackagePayload {
+    private var data = [UInt8](repeating: 0xe5, count: 40 << 20)
+
+    static func offset(_ index: Int) -> Int {
+        if DataVolume.extents.contains(index) { return DataVolume.offset(index) }
+        return (index < 32 ? index : index - DataVolume.slots.count) << 17
+    }
+    subscript(_ i: Int) -> UInt8 {
+        get { data[i] }
+        set { data[i] = newValue }
+    }
+    func withBytes<T>(_ range: Range<Int>, _ body: (Span<UInt8>) -> T) -> T {
+        let contents = data
+        return body(contents.span.extracting(range))
+    }
+    func store(_ source: Span<UInt8>, at offset: Int) {
+        for i in 0..<source.count { data[offset + i] = source[i] }
+    }
+    func clear(_ range: Range<Int>) {
+        for i in range { data[i] = 0 }
+    }
+    func move(_ source: Int, to destination: Int, size: Int) {
+        if size == 0 { return }
+        let src = Self.offset(DataVolume.fileCount + source)
+        let dst = Self.offset(DataVolume.fileCount + destination)
+        data.replaceSubrange(dst..<(dst + size), with: data[src..<(src + size)])
+    }
+}
+
+@main
+struct PackagePoolTests {
+    static func main() throws {
+        let path = URL(fileURLWithPath: CommandLine.arguments[1])
+        VirtioBlock.fixture = try Data(contentsOf: path, options: .alwaysMapped)
+        precondition(Filesystem.mountData())
+        var fs = Filesystem()
+        let name = Array("/data/datafile".utf8) + [0]
+        UserSpace.memory.replaceSubrange(1...name.count, with: name)
+        func call(_ nr: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0) -> ResultCode? {
+            fs.call(UserFrame(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: nr))
+        }
+        let size: UInt64 = (17 << 20) + 1
+        precondition(call(5, 1, 0x202, 0o600) == .value(3))
+        precondition(call(480, 3, size) == .value(0))
+        precondition(call(480, 3, UInt64(DataVolume.capacity) + 1) == .error(27))
+        let index = fs.packageFile(3)!.index
+        precondition(index == DataVolume.fileCount)
+        UserSpace.pinned = index + 17
+        precondition(call(480, 3, 1) == .error(16))
+        UserSpace.pinned = nil
+        UserSpace.memory[64] = 81
+        precondition(call(476, 3, 64, 1, size - 1) == .value(1))
+        precondition(call(95, 3) == .value(0))
+        precondition(call(476, 3, 64, 1, 0) == .value(1))
+        precondition(call(95, 3) == .value(0))
+
+        // Overwrite one byte. Only its 64 KiB block and metadata need
+        // updating, even when several MiB of the same file are live.
+        VirtioBlock.transferred = 0
+        UserSpace.memory[64] = 73
+        precondition(call(476, 3, 64, 1, 0) == .value(1))
+        precondition(call(95, 3) == .value(0))
+        precondition(VirtioBlock.transferred == 65536 + 6 * 512)
+        var files = DataVolume.Files(repeating: TemporaryFile())
+        var bytes = PackagePayload()
+        var disk = DataVolume()
+        let base = DataVolume.offset(index)
+        precondition(disk.mount(&files, &bytes))
+        precondition(files[35].size == size && bytes[base] == 73 && bytes[base + 1] == 0)
+        precondition(bytes[base + Int(size) - 1] == 81)
+        // Corruption of the newest payload must restore the older copy.
+        let block: UInt64 = DataVolume.sectors / 2 + 2 + UInt64(DataVolume.slots.count)
+        VirtioBlock.writes[block]![0] ^= 1
+        disk = DataVolume()
+        precondition(disk.mount(&files, &bytes) && bytes[base] == 81)
+        print("Desktop shared storage, dirty block and rollback tests passed")
+    }
+}

@@ -75,7 +75,39 @@ def test_extents(path):
         assert "usable generation 1" in tool(path, "--desktop", "--check")
 
 
-def test(driver):
+def test_pool(path):
+    # Reserve the full directory but checksum just its populated prefix.
+    # Exercise the last record and the last two blocks across a short tail.
+    bank = (768 << 20) + 512
+    capacity = 11776
+    data = bytes(range(256)) * 256
+    digest = zlib.crc32(struct.pack("<II", zlib.crc32(data), zlib.crc32(b"x")))
+    payload = bank + 2049 * 512 + (capacity - 2) * 65536
+    with path.open("r+b") as disk:
+        disk.seek(payload)
+        disk.write(data + b"x")
+        for slots, extent, overlap, valid in (
+                (2048, capacity - 2, True, False), (2048, capacity - 1, False, False),
+                (2048, 2**64 - 1, False, False), (2049, 0, False, False),
+                (4, capacity - 2, False, True), (2048, capacity - 2, False, True)):
+            table = bytearray(slots * 512)
+            for i in range(1 + int(overlap)):
+                struct.pack_into("<BBB5x6Q8xB", table, (slots - 1 - i) * 512,
+                                 1, 0, 0, 0o644, 0, 0, len(data) + 1, digest, extent, 65 + i)
+            header = struct.pack("<8sQQ", b"SBSDBNK4", 3, (slots << 32) | zlib.crc32(table))
+            disk.seek(bank)
+            disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
+            disk.write(table)
+            disk.flush()
+            expected = 3 if valid else 1
+            assert f"usable generation {expected}" in tool(path, "--desktop", "--check")
+        disk.seek(payload + len(data))
+        disk.write(b"y")
+        disk.flush()
+        assert "usable generation 1" in tool(path, "--desktop", "--check")
+
+
+def test(driver, pool=None):
     with tempfile.TemporaryDirectory(dir=".build") as root:
         v1, v2 = (Path(root, f"v{n}.raw") for n in (1, 2))
         v3 = Path(root, "xfce.raw")
@@ -83,7 +115,10 @@ def test(driver):
         assert v3.stat().st_size == 1536 << 20
         tool(v3, "--packages", ok=False)
         tool(v3, "--check", "--desktop")
+        if pool is not None:
+            subprocess.run([pool, v3], check=True)
         test_extents(v3)
+        test_pool(v3)
         with v3.open("r+b") as disk:
             disk.seek((768 << 20) + 512)
             disk.write(bytes(512))
@@ -147,4 +182,4 @@ def test(driver):
 
 
 if __name__ == "__main__":
-    test(sys.argv[1])
+    test(*sys.argv[1:])

@@ -162,22 +162,31 @@ followed by the writable file slots. ARM64 places the window at
 `0x68000000` and amd64 at `0x30000000`. The physical page allocator never
 owns these pages. Other profiles do not reserve this window.
 
-The 3 GiB Xfce package profile uses its own serial (`SwiftBSD-pkg3`)
-and a 1536 MiB sparse disk. In v3 each bank has 320 directory records
-and 320 ordinary 2 MiB payload slots. A regular file growing past 2 MiB
-moves to one of six 16 MiB extents after the ordinary slots. Truncating
-it back to 2 MiB or less releases its extent. A move while mapped fails
-with `EBUSY`. Extent exhaustion returns `ENOSPC`. The supervisor RAM
-window uses 16 MiB for temporary data, 640 MiB for ordinary slots and
-96 MiB for extents. Direct mappings pin the physical backing independently
-of the directory index.
+The Xfce package profile uses serial `SwiftBSD-pkg3` and a 1536 MiB
+sparse disk. The supervisor window holds 16 MiB of temporary data and
+736 MiB shared by 2,048 persistent entries. Each regular file or symlink
+occupies a contiguous run of 64 KiB blocks. Empty files and directories
+consume no payload. Appends normally claim adjacent blocks. If that fails,
+the allocator relocates the file or compacts its neighbours. Mappings pin
+the blocks they reference. A required move of a mapped file returns
+`EBUSY`. Insufficient contiguous space returns `ENOSPC` even if the
+total free space across pinned runs is larger.
 
-Record byte 5 selects the backing. Zero preserves the original v3 slot
-and 1 through 6 select the corresponding extent. Recovery rejects a
-snapshot with repeated, oversized or out-of-range claims. Existing v3
-images need no conversion. Use the updated kernel and validation tool
-once large files have been written. Earlier versions can reject these
-snapshots or fall back to a stale bank.
+The v3 drive identity and bank offsets stay fixed. The kernel can read
+both the original `SBSDBNK3` fixed slots and the six-extent variant. It
+publishes `SBSDBNK4` snapshots in the inactive bank. After the first write
+use the updated kernel and validator. Older versions may reject the new
+snapshots or fall back to a stale one.
+
+A bank 4 header authenticates the directory prefix length in the high
+32 bits of the directory checksum field. The low 32 bits hold its CRC32.
+Each 512-byte record stores the first payload block at byte 48, measured
+from the end of the reserved 2,048-record directory. The payload checksum
+is the CRC32 of the ordered little-endian block CRC32 values. The final
+partial block covers exactly the file length. The kernel invalidates both
+bank copies of changed blocks and recomputes only their checksums.
+Recovery rejects out-of-range or overlapping runs before publishing the
+mounted directory.
 
 A file mapping pins its slot through close, unlink and fork. The kernel
 checks the descriptor mode and file bounds, zeros the unused tail of a
