@@ -319,13 +319,15 @@ smoke-network: COMMAND = python3 Tests/Network.py
 desktop smoke-desktop: GRAPHICS = $(ARM_SCREEN)
 smoke-desktop: COMMAND = python3 Tests/Display.py --capture .build/desktop.ppm
 smoke-system: COMMAND = python3 Tests/boot.py --system
-smoke-desktop smoke-system: override DATA_DISK = .build/$@.raw
+smoke-desktop: override DATA_DISK = .build/$@.raw
+smoke-system: override DATA_DISK = $(or $(BENCH_DISK),.build/$@.raw)
 ACCEL ?= tcg
 ARM_ACCEL_SUFFIX = $(if $(filter hvf,$(ACCEL)),-hvf)
 ifeq ($(ACCEL),hvf)
 system smoke-system: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf -device virtio-rng-device
 endif
-system smoke-system: .build/system$(ARM_ACCEL_SUFFIX).elf .build/site.img $(QEMU_DEP)
+system: .build/system$(ARM_ACCEL_SUFFIX).elf .build/site.img $(QEMU_DEP)
+smoke-system: $(or $(BENCH_KERNEL),.build/system$(ARM_ACCEL_SUFFIX).elf) .build/site.img $(QEMU_DEP)
 desktop smoke-desktop: .build/desktop.elf .build/site.img $(QEMU_DEP)
 system desktop smoke-desktop smoke-system:
 	python3 Tools/data-disk.py "$(DATA_DISK)"

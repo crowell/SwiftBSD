@@ -81,6 +81,20 @@ and measures host elapsed time to the first FreeBSD login prompt. Image
 preparation and compilation are excluded. The full login, shell, network,
 storage and shutdown checks must pass before a time is reported.
 
+To measure a kernel change, save a known pair of TCG kernels before
+editing and pass that directory to the benchmark afterwards. The runner
+alternates the order of the two revisions on successive runs, boots the
+same userland in both and creates a fresh disposable disk for every boot.
+
+```sh
+make .build/system.elf
+make -f Arch/x86_64/Makefile .build/x86_64/System.img
+mkdir .build/baseline
+cp .build/system.elf .build/x86_64/System.img .build/baseline/
+# After changing the kernel
+python3 Tools/bench-boot.py --baseline .build/baseline --runs 3
+```
+
 On one Apple silicon host with QEMU 11.1.4 TCG, one guest CPU and 2 GiB
 of RAM, the following times were measured with the same site images.
 

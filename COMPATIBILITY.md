@@ -95,6 +95,7 @@ untested error path.
 | Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Extended attributes are volatile. Handles require root and expire with the read-only release mount. Descriptor execution is limited to ELF files. |
 | Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The system runs one CPU. Shared-address-space `rfork` remains unsupported. |
 | IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. Shared memory has eight segments of up to 8 MiB each and eight attachments per process. POSIX `shm_open2` remains absent. |
+| Heap | On amd64, `break` grows into unoccupied pages and checks resource limits. Shrink preserves unrelated mappings and protected image pages. FreeBSD 15.2 arm64 returns `ENOSYS` for this slot. The ARM64 probe expects that result and the dispatch inventory still lists the slot as absent. |
 | Asynchronous I/O | Regular-file operations and memory locking run on later kernel entries. The current implementation accepts up to 16 requests per process and eight vectors per request with `SIGEV_NONE`. |
 | Time | POSIX timers, timer descriptors, per-thread and process CPU time, and privileged changes to the guest wall clock. Clock adjustments and kernel environment changes disappear on reboot. |
 

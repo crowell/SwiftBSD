@@ -170,8 +170,10 @@ smoke-network: COMMAND = python3 Tests/Network.py
 desktop smoke-desktop: GRAPHICS = -vga none $(SCREEN)
 smoke-desktop: COMMAND = python3 Tests/Display.py --capture $(OUT)/desktop.ppm
 smoke-system: COMMAND = python3 Tests/boot.py --system
-smoke-desktop smoke-system: override DATA_DISK = $(OUT)/$@.raw
-system smoke-system: $(OUT)/System.img $(OUT)/site.img $(MACHINE)
+smoke-desktop: override DATA_DISK = $(OUT)/$@.raw
+smoke-system: override DATA_DISK = $(or $(BENCH_DISK),$(OUT)/$@.raw)
+system: $(OUT)/System.img $(OUT)/site.img $(MACHINE)
+smoke-system: $(or $(BENCH_KERNEL),$(OUT)/System.img) $(OUT)/site.img $(MACHINE)
 desktop smoke-desktop: $(OUT)/Desktop.img $(OUT)/site.img $(MACHINE)
 system desktop smoke-desktop smoke-system:
 	python3 Tools/data-disk.py "$(DATA_DISK)"
