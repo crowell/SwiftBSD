@@ -259,6 +259,10 @@ def graphics(console, directory, args, http=None):
                 console.run('cat /tmp/zip-install && test "$(cat /tmp/zip-status)" = 0')
                 console.run("echo quarterly >/tmp/msg && zip -jq /tmp/msg.zip /tmp/msg && tar -xOf /tmp/msg.zip msg", b"\nquarterly\n")
                 console.run("pkg info -e zip && pkg check -s -a && pkg delete -y zip")
+                # fd-find ships a Rust executable larger than an ordinary
+                # v3 slot. Retain it for an independent process after reboot.
+                console.run("pkg install -y fd-find && pkg check -s fd-find")
+                console.run("fd --color=never -j 1 -t f '^xfce4-terminal$' /usr/local/bin", b"\n/usr/local/bin/xfce4-terminal\n")
             console.run("sync")
         if http is not None:
             check_http(console, directory, http)
@@ -352,6 +356,9 @@ def smoke(args, directory, work):
                 console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
                 console.run("test ! -f /usr/local/bin/tree && test -x /usr/local/bin/xfce4-terminal")
                 console.run("echo '[21,21]' | /usr/local/bin/jq -M add", b"\n42\n")
+                if args.online:
+                    console.run("/usr/local/bin/fd --color=never -j 1 -t f '^jq$' /usr/local/bin", b"\n/usr/local/bin/jq\n")
+                    console.run("pkg delete -y fd-find")
                 console.run("pkg delete -y jq && pkg autoremove -y && sync")
                 console.send("/sbin/reboot -pq")
                 console.until(b"System halted")
@@ -371,7 +378,7 @@ def smoke(args, directory, work):
                 graphics(console, directory, args, http)
             elif args.diagnose:
                 diagnose(console)
-            if args.online and not args.hold and not {"tree", "jq", "oniguruma", "zip"} <= repo.served:
+            if args.online and not args.hold and not {"tree", "jq", "oniguruma", "zip", "fd-find"} <= repo.served:
                 raise RuntimeError("guest did not retrieve every archive from quarterly")
             if args.hold and guest.poll() is not None:
                 if guest.returncode:

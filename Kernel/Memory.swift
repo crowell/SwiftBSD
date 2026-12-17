@@ -1373,10 +1373,16 @@ enum UserSpace {
     static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?,
                        denied: () -> Void = {}, removed: (Bool) -> Void = { _ in }) -> Bool {
         guard address >= page, address < AnonymousMemory.upperBound,
-              address >= AnonymousMemory.lowerBound || prot == 1,
               address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
               prot == nil || prot == 0 || prot == 1 || prot == 3 || prot == 5 else { return false }
         let limit = (address + count + mask) & ~mask
+        if address < AnonymousMemory.lowerBound && prot != 1 {
+            // FreeBSD rtld requests RW on the main program's still-writable
+            // RELRO pages before resolving IFUNCs. Accept an unchanged range
+            // without weakening text, sealed RELRO or copy-on-write mappings.
+            return prot == 3 && limit <= AnonymousMemory.lowerBound &&
+                accessible(address, count, writing: true)
+        }
         #if XFCE
         if address < AnonymousMemory.highStart && limit > trampoline { return false }
         #endif

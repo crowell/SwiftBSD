@@ -416,6 +416,7 @@ struct SystemInfo {
         case ifoff = 0x0400_0401_0402
         case ifoffEnabled = 0x0400_0401_0402_0400, ifoffLoop = 0x0400_0401_0402_0401
         case ifoffOther = 0x0400_0401_0402_0402, ifoffBPF = 0x0400_0401_0402_0403
+        case cpuSetSize = 0x0001_0407_0400, cpuSetMinimum = 0x0001_0407_0401
         case racct = 0x0001_0406_0400
         case devctlQueue = 0x0006_0401_0400
         #if NETWORK
@@ -501,6 +502,8 @@ struct SystemInfo {
             case .devname: body("kern.devname")
             case .pidMax: body("kern.pid_max")
             case .machine: body("hw.machine")
+            case .cpuSetSize: body("kern.sched.cpusetsize")
+            case .cpuSetMinimum: body("kern.sched.cpusetsizemin")
             case .ncpu: body("hw.ncpu")
             case .availPages: body("hw.availpages")
             case .devctlQueue: body("hw.bus.devctl_queue")
@@ -600,6 +603,8 @@ struct SystemInfo {
             if Key.devname.withName({ name.equals($0) }) { return .devname }
             if Key.pidMax.withName({ name.equals($0) }) { return .pidMax }
             if Key.machine.withName({ name.equals($0) }) { return .machine }
+            if Key.cpuSetSize.withName({ name.equals($0) }) { return .cpuSetSize }
+            if Key.cpuSetMinimum.withName({ name.equals($0) }) { return .cpuSetMinimum }
             if Key.ncpu.withName({ name.equals($0) }) { return .ncpu }
             if Key.pagesize.withName({ name.equals($0) }) { return .pagesize }
             if Key.arch.withName({ name.equals($0) }) { return .arch }
@@ -617,7 +622,7 @@ struct SystemInfo {
             switch self {
             case .mac, .ifoff: body(1, "N")
             case .ifoffEnabled, .ifoffLoop, .ifoffOther, .ifoffBPF: body(2, "I")
-            case .macVersion: body(6, "IU")
+            case .cpuSetMinimum, .macVersion: body(6, "IU")
             case .macLabeled: body(9, "QU")
             case .availPages: body(7, "L")
             case .random: body(5, "")
@@ -631,7 +636,7 @@ struct SystemInfo {
                  .dropSynFin, .broadcastEcho, .dropRedirect, .logRedirect, .forward,
                  .sourceRoute, .acceptSource, .arpProxy: body(2, "I")
             #endif
-            case .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
+            case .cpuSetSize, .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
                  .pidMax, .osreldate, .maxProc, .maxFiles,
                  .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
             default: body(3, "A")
@@ -833,7 +838,10 @@ struct SystemInfo {
                     bytes[i] = UInt8(truncatingIfNeeded: word >> ((i % 8) * 8))
                 }
             }
-        case .ncpu: return number(1)
+        // FreeBSD 15.2 GENERIC uses a 1024-bit cpuset_t. CPU 0 fits
+        // in a one-byte mask, the size libthr requests for affinity.
+        case .cpuSetSize: return number(128)
+        case .cpuSetMinimum, .ncpu: return number(1)
         case .pagesize: return number(4096)
         #if arch(x86_64)
         case .machine, .arch: return string("amd64")
