@@ -209,9 +209,9 @@ struct Credentials {
     // Changing the effective UID must not influence the remaining checks.
     private mutating func setCredentials(_ r: UserFrame, flags: UInt64) -> ResultCode {
         guard r.x2 == 48 else { return .error(22) }
-        var fields = InlineArray<10, UInt32>(repeating: 0)
+        var fields = InlineArray<12, UInt32>(repeating: 0)
         guard UserSpace.read(r.x1, 48, { bytes in
-            for i in 0..<40 { fields[i / 4] |= UInt32(bytes[i]) << (8 * (i % 4)) }
+            for i in 0..<48 { fields[i / 4] |= UInt32(bytes[i]) << (8 * (i % 4)) }
             return true
         }) == true else { return .error(14) }
         guard flags & ~0xff == 0 else { return .error(22) }
@@ -221,7 +221,9 @@ struct Credentials {
             let address = UInt64(fields[8]) | UInt64(fields[9]) << 32
             if let e = next.setGroups(address, count: count, first: 0) { return .error(e) }
         }
-        guard flags & 0x80 == 0 else { return .error(45) } // MAC labels
+        if flags & 0x80 != 0 {
+            return MACLabel.relabel(UInt64(fields[10]) | UInt64(fields[11]) << 32)
+        }
         guard uid == 0 else { return .error(1) }
         // Selected fields are replacements, not setresuid's -1 sentinel.
         for i in 0..<6 where flags & (1 << i) != 0 && fields[i] == .max { return .error(22) }

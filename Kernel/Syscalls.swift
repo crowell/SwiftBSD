@@ -101,11 +101,20 @@ struct Process {
     }
 
     mutating func exec(_ r: inout UserFrame, freshSlot: Int? = nil) -> ResultCode? {
+        if r.x8 == 415 && r.x0 != 0 && r.x1 != 0 {
+            // exec_copyin_args validates the path before the MAC hook.
+            guard let fits = UserSpace.string(r.x0, limit: 1024, tooLong: false, { _ in true })
+            else { return .error(14) }
+            if !fits { return .error(7) }
+        }
         var args = ExecArguments()
         if let e = collect(r.x1, environment: false, into: &args) { return .error(e) }
         if let e = collect(r.x2, environment: true, into: &args) { return .error(e) }
+        // mac_execve_enter skips a NULL label, otherwise requires a
+        // credential labeling policy before any label pointer is read.
+        if r.x8 == 415 && r.x3 != 0 { return .error(22) }
         // Resolve the image and stage argv/envp before replacing the
-        // address space. Both entry points share the exec commit below.
+        // address space. All entry points share the exec commit below.
         var updated = info
         var footprint = MemoryUsage()
         var errno: UInt64 = 8

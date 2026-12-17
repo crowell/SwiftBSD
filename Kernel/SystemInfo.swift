@@ -412,6 +412,7 @@ struct SystemInfo {
         case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
         case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
+        case mac = 0x0400_0401, macVersion = 0x0400_0401_0400, macLabeled = 0x0400_0401_0401
         case devctlQueue = 0x0006_0401_0400
         #if NETWORK
         case inet = 0x0001_0405_0400
@@ -462,6 +463,9 @@ struct SystemInfo {
         func withName<T>(_ body: (String) -> T) -> T {
             switch self {
             case .console: body("kern.console")
+            case .mac: body("security.mac")
+            case .macVersion: body("security.mac.version")
+            case .macLabeled: body("security.mac.labeled")
             case .random: body("kern.arandom")
             case .secureLevel: body("kern.securelevel")
             case .ostype: body("kern.ostype")
@@ -535,6 +539,9 @@ struct SystemInfo {
             if Key.rootMountHold.withName({ name.equals($0) }) { return .rootMountHold }
             if Key.localBase.withName({ name.equals($0) }) { return .localBase }
             if name.equals("hw.availpages") { return .availPages }
+            if name.equals("security.mac") { return .mac }
+            if name.equals("security.mac.version") { return .macVersion }
+            if name.equals("security.mac.labeled") { return .macLabeled }
             if name.equals("kern.arandom") { return .random }
             if name.equals("kern.console") { return .console }
             if name.equals("kern.securelevel") { return .secureLevel }
@@ -564,6 +571,9 @@ struct SystemInfo {
 
         func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
             switch self {
+            case .mac: body(1, "N")
+            case .macVersion: body(6, "IU")
+            case .macLabeled: body(9, "QU")
             case .availPages: body(7, "L")
             case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
@@ -671,6 +681,9 @@ struct SystemInfo {
             }
         }
         switch key {
+        case .mac: return .error(21) // node, used by libc mac_is_present
+        case .macVersion: return number(6)
+        case .macLabeled: return number(0, 8) // no policy labels any object
         case .random: // KERN_ARND
             var complete = true
             let result = reply(min(space, 256)) { complete = random(&$0) }

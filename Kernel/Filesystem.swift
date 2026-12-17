@@ -1663,6 +1663,8 @@ struct Filesystem {
         }
     }
 
+    func hasDescriptor(_ fd: UInt64) -> Bool { node(Int(fd & 0xffff_ffff)) != nil }
+
     private func node(_ fd: Int) -> Node? {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd] else { return nil }
         return Table.file(handle.slot)?.node

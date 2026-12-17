@@ -1094,7 +1094,15 @@ struct Scheduler {
             case 417, 421...423: // sigreturn, getcontext, setcontext, swapcontext
                 if let reply = task.process.signals.context(&task.frame) { task.complete(reply, r) }
                 continue
-            case 59, 492: // execve, fexecve
+            case 384...389, 394, 409...411:
+                result = MACLabel.call(r, descriptor: { task.process.fs.hasDescriptor($0) }) { pid in
+                    if pid == task.process.pid { return true }
+                    guard pid > 0, pid <= slots.count,
+                          let target = slots.span[Int(pid - 1)] else { return false }
+                    if case .zombie = target.state { return false }
+                    return true
+                }
+            case 59, 415, 492: // execve, __mac_execve, fexecve
                 saveMap(task)
                 let slot = task.borrowedVM == nil ? nil : Int(task.process.pid) - 1
                 if let failure = task.process.exec(&task.frame, freshSlot: slot) {

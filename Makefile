@@ -59,6 +59,7 @@ clean:
 .build/test-%: Tests/%Tests.swift Kernel/%.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
 .build/test-Filesystem .build/test-PackageDisk .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/TimerFD.swift Kernel/SysVSemaphores.swift Kernel/PosixMQ.swift Kernel/PosixSHM.swift Kernel/ProcessSlots.swift Kernel/AccessControl.swift
+.build/test-Credentials .build/test-Filesystem .build/test-PackageDisk .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/MACLabel.swift
 .build/test-UserMutex: Kernel/SystemInfo.swift Kernel/FrameAllocator.swift
 test: .build/test-KernelModules
 .build/test-ProcessInfo .build/test-ProcessResources .build/test-FrameAllocator .build/test-SystemInfo .build/test-UserMutex: Kernel/ProcessSlots.swift

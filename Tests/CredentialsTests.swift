@@ -11,6 +11,18 @@ enum UserSpace {
         return body(buffer.span.extracting(Int(address)..<Int(address + count)))
     }
 
+    static func string<T>(_ address: UInt64, limit: UInt64, tooLong: T?,
+                          _ body: (Span<UInt8>) -> T) -> T? {
+        guard address > 0, address < 1024 else { return nil }
+        let buffer = data.withLock { $0 }
+        let start = Int(address)
+        let end = min(start + Int(limit), buffer.count)
+        guard let nul = buffer[start..<end].firstIndex(of: 0) else {
+            return end - start == limit ? tooLong : nil
+        }
+        return body(buffer.span.extracting(start..<nul))
+    }
+
     static func write(_ address: UInt64, _ count: UInt64,
                       _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
         guard address > 0, address < 1024, count <= 1024 - address else { return false }
@@ -103,7 +115,14 @@ struct CredentialTests {
         precondition(set(0xff, address: 0) == .error(14))
         precondition(set(0x7f, size: 47) == .error(22))
         precondition(set(0x100) == .error(22))
-        precondition(set(0xff) == .error(45))
+        precondition(set(0xff) == .error(14)) // NULL MAC label
+        put(40, 544)
+        put(288, 2)
+        put(296, 576)
+        precondition(set(0xff) == .error(22)) // no policy accepts this label
+        put(320, 0x4141)
+        precondition(set(0xff) == .error(63)) // missing terminator
+        precondition(cred.uid == 0 && !cred.groups.contains(71))
         put(28, 65)
         precondition(set(0x7f) == .error(22))
         put(28, 3)

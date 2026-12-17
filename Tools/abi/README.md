@@ -47,6 +47,24 @@ jq -r '.slots[] | select(.group == "native" and .status.arm64 == "absent") |
   errors. No route certifies correct behavior. Test argument passing, errors,
   pointer validation, struct layouts, flags and concurrency in both guests.
 
+### MAC labels in the default guest
+
+The [MAC probe](../../Tests/abi/mac.c) targets the FreeBSD 15.2 GENERIC
+configuration with `security.mac.labeled` equal to zero. The framework
+is discoverable through `mac_is_present(NULL)`, but no policy provides a
+label, a custom syscall or an access decision. Process and PID queries
+can omit absent optional elements. A required unknown element fails with
+`EINVAL`. An ordinary `mac_execve` with no label can replace the image.
+
+Eight routes remain in `DENIALS` because they have no successful operation
+under this configuration. File and link requests fail before reading the
+path. Descriptor requests copy in the label and check the descriptor before
+reporting unsupported labeling. Process relabeling and labeled `setcred`
+also validate the label first, preserving credentials on failure.
+`mac_syscall` checks the policy name and returns `ENOSYS` for an absent
+policy. SwiftBSD cannot load external MAC policies. These checks give no
+Biba, MLS, partition or other policy enforcement.
+
 ## Refreshing the baseline
 
 Use reviewed commit IDs from `baseline.json` to regenerate the existing

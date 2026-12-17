@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 352 | 1 | 61 |
-| native | arm64 | 414 | 349 | 1 | 64 |
+| native | amd64 | 414 | 355 | 9 | 50 |
+| native | arm64 | 414 | 352 | 9 | 53 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -238,17 +238,17 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 376 | `eaccess` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 377 | `afs3_syscall` | absent | absent | — |
 | 378 | `nmount` | absent | absent | — |
-| 384 | `__mac_get_proc` | absent | absent | — |
-| 385 | `__mac_set_proc` | absent | absent | — |
-| 386 | `__mac_get_fd` | absent | absent | — |
-| 387 | `__mac_get_file` | absent | absent | — |
-| 388 | `__mac_set_fd` | absent | absent | — |
-| 389 | `__mac_set_file` | absent | absent | — |
+| 384 | `__mac_get_proc` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 385 | `__mac_set_proc` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
+| 386 | `__mac_get_fd` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
+| 387 | `__mac_get_file` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
+| 388 | `__mac_set_fd` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
+| 389 | `__mac_set_file` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
 | 390 | `kenv` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 391 | `lchflags` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 392 | `uuidgen` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 393 | `sendfile` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 394 | `mac_syscall` | absent | absent | — |
+| 394 | `mac_syscall` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
 | 400 | `ksem_close` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 401 | `ksem_post` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 402 | `ksem_wait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -258,13 +258,13 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 406 | `ksem_unlink` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 407 | `ksem_getvalue` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 408 | `ksem_destroy` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 409 | `__mac_get_pid` | absent | absent | — |
-| 410 | `__mac_get_link` | absent | absent | — |
-| 411 | `__mac_set_link` | absent | absent | — |
+| 409 | `__mac_get_pid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 410 | `__mac_get_link` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
+| 411 | `__mac_set_link` | rejected | rejected | [Scheduler](../../Kernel/Scheduler.swift) |
 | 412 | `extattr_set_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 413 | `extattr_get_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 414 | `extattr_delete_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 415 | `__mac_execve` | absent | absent | — |
+| 415 | `__mac_execve` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 416 | `sigaction` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 417 | `sigreturn` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 421 | `getcontext` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
