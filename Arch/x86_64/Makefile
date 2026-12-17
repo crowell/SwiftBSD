@@ -246,6 +246,15 @@ smoke-sctp: override NET = -netdev user,id=net0,restrict=on
 smoke-sctp: $(OUT)/Net.img $(OUT)/sctp.img $(MACHINE)
 	python3 Tests/threads.py run-sctp $(X86_DEVICES) $(X86_VOLUME) $(X86_NET)
 
+.PHONY: smoke-biba
+$(OUT)/biba.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DMAC_BIBA -emit-object $(KERNEL) -o $@
+$(OUT)/Integrity.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/biba.o
+$(OUT)/biba.img: Tests/threads.py Tests/biba.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build-biba $(CLANG) $(OUT)/base.txz $@
+smoke-biba: $(OUT)/Integrity.img $(OUT)/biba.img $(MACHINE)
+	python3 Tests/threads.py run-biba $(X86_DEVICES) $(X86_VOLUME) -nic none
+
 .PHONY: smoke-rctl
 $(OUT)/rctl.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DRACCT -emit-object $(KERNEL) -o $@

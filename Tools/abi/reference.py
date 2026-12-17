@@ -99,7 +99,7 @@ def select_probes(cpu, volumes, only):
     # testing a subset. Renamed volumes must still contain one complete suite.
     producer = runpy.run_path(str(ROOT / "Tests/threads.py"))
     suites = {key.lower() + ".img": {name for name, _ in producer[key]}
-              for key in ("ABI", "THREADS", "IPC", "RCTL", "SCTP")}
+              for key in ("ABI", "THREADS", "IPC", "RCTL", "SCTP", "BIBA")}
     probes = {}
     for volume in volumes:
         extra = programs(volume, cpu)
@@ -180,7 +180,7 @@ def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False):
     return argv
 
 
-def run(cpu, argv, log, *, racct=False, large_disk=False):
+def run(cpu, argv, log, *, racct=False, biba=False, large_disk=False):
     deadline = time.monotonic() + 300
     buf = bytearray()
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -205,11 +205,17 @@ def run(cpu, argv, log, *, racct=False, large_disk=False):
             guest.stdin.flush()
         try:
             until(b"Autoboot in")
-            guest.stdin.write(b"3" if racct else b"2")
+            guest.stdin.write(b"3" if racct or biba else b"2")
             guest.stdin.flush()
-            if racct:
-                until(b"OK ")
-                send("set kern.racct.enable=1")
+            if racct or biba:
+                if racct:
+                    until(b"OK ")
+                    send("set kern.racct.enable=1")
+                if biba:
+                    until(b"OK ")
+                    send("load /boot/kernel/kernel")
+                    until(b"OK ")
+                    send("load /boot/kernel/mac_biba.ko")
                 until(b"OK ")
                 send("boot -s")
             until(b"RETURN for /bin/sh:")
@@ -222,8 +228,9 @@ def run(cpu, argv, log, *, racct=False, large_disk=False):
             send("stty -echo; uname -mrs")
             until(b"FreeBSD 15.2-RELEASE " + cpu.encode())
             size = "1600m" if large_disk else "64m"
+            labels = "tunefs -l enable /dev/md0 && " if biba else ""
             send(f"mdconfig -a -t swap -s {size} -u 0 && newfs -O 2 /dev/md0 && "
-                 "mount -o acls /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")
+                 f"{labels}mount -o acls /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")
             until(b"FS-READY")
             send("tar -xf /dev/vtbd1 -C /tmp && /bin/sh /tmp/run.sh || echo SETUP-''FAILED")
             until(b"REFERENCE-DONE")
@@ -260,6 +267,7 @@ def main():
     parser.add_argument("--also", type=Path, action="append", default=[],
                         help="include probes from an additional SwiftBSD volume")
     parser.add_argument("--only", nargs="+", default=[], help="run just these probe names")
+    parser.add_argument("--biba", action="store_true", help="preload mac_biba and enable multilabel on the test volume")
     parser.add_argument("--racct", action="store_true", help="enable kern.racct.enable at boot")
     parser.add_argument("--fetch", action="store_true", help="allow verified mini-memstick download")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
@@ -271,7 +279,8 @@ def main():
     if not qemu:
         parser.error("Install the matching QEMU emulator")
     firmware = args.firmware or Path(qemu).resolve().parents[1] / "share/qemu"
-    image = args.image or (BUILD if arm else BUILD / "x86_64") / ("rctl.img" if args.racct else "abi.img")
+    default = "biba.img" if args.biba else "rctl.img" if args.racct else "abi.img"
+    image = args.image or (BUILD if arm else BUILD / "x86_64") / default
     probes = select_probes(args.cpu, [image, *args.also], args.only)
     if args.only:
         print(f"Explicit reference subset: {', '.join(sorted(probes))}", flush=True)
@@ -284,7 +293,7 @@ def main():
         argv = command(args.cpu, qemu, firmware, disk, path, args.accel)
         log = CACHE / (args.cpu + ".log")
         print(f"Booting FreeBSD {args.cpu} with {len(probes)} probes, log {log}", flush=True)
-        return 0 if results(args.cpu, run(args.cpu, argv, log, racct=args.racct), probes) else 1
+        return 0 if results(args.cpu, run(args.cpu, argv, log, racct=args.racct, biba=args.biba), probes) else 1
 
 
 if __name__ == "__main__":

@@ -28,11 +28,8 @@ DENIALS = {
     # SwiftBSD has no quota backend or configurable
     # attribute backing store. These routes perform VFS validation only.
     148: "quotactl", 355: "extattrctl",
-    # FreeBSD GENERIC has no policies. These perform the ABI checks and
-    # reject the operation until an applicable policy is available.
-    385: "__mac_set_proc", 386: "__mac_get_fd", 387: "__mac_get_file",
-    388: "__mac_set_fd", 389: "__mac_set_file", 394: "mac_syscall",
-    410: "__mac_get_link", 411: "__mac_set_link",
+    # Neither the default nor Biba profile owns a policy-specific hook.
+    394: "mac_syscall",
 }
 
 

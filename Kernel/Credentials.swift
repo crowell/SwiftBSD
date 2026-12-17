@@ -2,6 +2,10 @@
 // Older getgroups/setgroups variants include it at index zero.
 struct GroupSet {
     var effective: UInt64
+    #if MAC_BIBA
+    // The file table receives the same access context as the credential.
+    var biba = Biba.Subject()
+    #endif
     private(set) var count = 0
     private var other = InlineArray<64, UInt32>(repeating: 0)
 
@@ -160,6 +164,9 @@ struct Credentials {
     // A descriptor acquired before a credential change is not sufficient.
     // Callers allow the current process separately, as FreeBSD does.
     func canDebug(_ target: borrowing Credentials) -> Bool {
+        #if MAC_BIBA
+        guard groups.biba.signalError(target.groups.biba) == nil else { return false }
+        #endif
         if uid == 0 { return true }
         guard !target.changed, uid == target.uid, uid == target.realUID, uid == target.savedUID,
               groups.contains(target.groups.effective), groups.contains(target.realGID),
@@ -200,9 +207,27 @@ struct Credentials {
         // Legacy setgroups also chooses the owner group of newly created
         // files. As with setegid, never install the chown sentinel.
         guard next.effective < UInt32.max else { return 22 }
+        #if MAC_BIBA
+        next.biba = groups.biba
+        #endif
         groups = next
         group.effective = next.effective
         return nil
+    }
+
+    private mutating func relabel(_ address: UInt64) -> ResultCode {
+        switch MACLabel.copyIn(address, setting: true) {
+        case .invalid(let code): return .error(code)
+        #if MAC_BIBA
+        case .request(let input):
+            guard let change = input.change else { return .error(22) }
+            let result = groups.biba.relabel(change)
+            if case .value = result { changed = true }
+            return result
+        #else
+        case .request: return .error(22)
+        #endif
+        }
     }
 
     // LP64 sys/ucred.h. Stage the complete operation on a private copy.
@@ -222,7 +247,8 @@ struct Credentials {
             if let e = next.setGroups(address, count: count, first: 0) { return .error(e) }
         }
         if flags & 0x80 != 0 {
-            return MACLabel.relabel(UInt64(fields[10]) | UInt64(fields[11]) << 32)
+            let result = next.relabel(UInt64(fields[10]) | UInt64(fields[11]) << 32)
+            if case .error = result { return result }
         }
         guard uid == 0 else { return .error(1) }
         // Selected fields are replacements, not setresuid's -1 sentinel.
@@ -245,6 +271,7 @@ struct Credentials {
         let root = uid == 0
         switch r.x8 {
         case 447...452: return audit.call(r, root: root)
+        case 385: return relabel(r.x0)
         case 591: return setCredentials(r, flags: arg)
         case 24: return .value(user.real)
         case 25: return .value(user.effective)

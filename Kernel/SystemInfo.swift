@@ -477,6 +477,9 @@ struct SystemInfo {
         case swapTotal = 0x20400, swapCount = 0x20401, swapInfo = 0x20402, firstSwap = 0x204020000
         case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
         case mac = 0x0400_0401, macVersion = 0x0400_0401_0400, macLabeled = 0x0400_0401_0401
+        #if MAC_BIBA
+        case biba = 0x0400_0401_0403, bibaEnabled = 0x0400_0401_0403_0400
+        #endif
         case ifoff = 0x0400_0401_0402
         case ifoffEnabled = 0x0400_0401_0402_0400, ifoffLoop = 0x0400_0401_0402_0401
         case ifoffOther = 0x0400_0401_0402_0402, ifoffBPF = 0x0400_0401_0402_0403
@@ -547,6 +550,10 @@ struct SystemInfo {
         func withName<T>(_ body: (String) -> T) -> T {
             switch self {
             case .console: body("kern.console")
+            #if MAC_BIBA
+            case .biba: body("security.mac.biba")
+            case .bibaEnabled: body("security.mac.biba.enabled")
+            #endif
             case .ifoff: body("security.mac.ifoff")
             case .ifoffEnabled: body("security.mac.ifoff.enabled")
             case .ifoffLoop: body("security.mac.ifoff.lo_enabled")
@@ -659,6 +666,10 @@ struct SystemInfo {
             if name.equals("vm.swap_info") { return .swapInfo }
             if name.equals("vm.swap_info.0") { return .firstSwap }
             if name.equals("hw.availpages") { return .availPages }
+            #if MAC_BIBA
+            if name.equals("security.mac.biba") { return .biba }
+            if name.equals("security.mac.biba.enabled") { return .bibaEnabled }
+            #endif
             if name.equals("security.mac.ifoff") { return .ifoff }
             if name.equals("security.mac.ifoff.enabled") { return .ifoffEnabled }
             if name.equals("security.mac.ifoff.lo_enabled") { return .ifoffLoop }
@@ -703,6 +714,10 @@ struct SystemInfo {
 
         func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
             switch self {
+            #if MAC_BIBA
+            case .biba: body(1, "N")
+            case .bibaEnabled: body(2, "I")
+            #endif
             case .mac, .ifoff, .swapInfo: body(1, "N")
             case .firstSwap: body(5, "S,xswdev")
             case .swapCount: body(2, "I")
@@ -873,7 +888,13 @@ struct SystemInfo {
                 }
             }
         case .macVersion: return number(6)
-        case .macLabeled: return number(0, 8) // no policy labels any object
+        #if MAC_BIBA
+        case .biba: return .error(21)
+        case .bibaEnabled: return number(1)
+        case .macLabeled: return number(5, 8) // MPC_OBJECT_CRED | MPC_OBJECT_VNODE
+        #else
+        case .macLabeled: return number(0, 8)
+        #endif
         case .random: // KERN_ARND
             var complete = true
             let result = reply(min(space, 256)) { complete = random(&$0) }

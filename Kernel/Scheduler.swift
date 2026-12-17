@@ -690,6 +690,12 @@ struct Scheduler {
         }
         for i in 0..<slots.count {
             guard let target = slots[i]?.process, matches(target) else { continue }
+            #if MAC_BIBA
+            if let code = process.credentials.groups.biba.signalError(target.credentials.groups.biba) {
+                if id > 0 { return .error(code) }
+                continue
+            }
+            #endif
             if process.uid != 0 && target.uid != process.uid { denied = true; continue }
             matched = true
             if case .zombie = slots[i]?.state { continue }
@@ -1189,7 +1195,28 @@ struct Scheduler {
             case 417, 421...423: // sigreturn, getcontext, setcontext, swapcontext
                 if let reply = task.process.signals.context(&task.frame) { task.complete(reply, r) }
                 continue
-            case 384...389, 394, 409...411:
+            #if MAC_BIBA
+            case 384, 409:
+                let subject = task.process.credentials.groups.biba
+                switch MACLabel.copyIn(r.x8 == 384 ? r.x0 : r.x1) {
+                case .invalid(let error): result = .error(error)
+                case .request(let input):
+                    let pid = r.x0 & 0xffff_ffff
+                    if r.x8 == 384 || pid == task.process.pid {
+                        result = Biba.output(input, subject.effective, subject.bounds)
+                    } else if pid > 0, pid <= slots.count, let target = slots.span[Int(pid - 1)],
+                              task.process.jid == 0 || task.process.jid == target.process.jid {
+                        let other = target.process.credentials.groups.biba
+                        if case .zombie = target.state { result = .error(3) }
+                        else if !other.effective.dominates(subject.effective) { result = .error(3) }
+                        else { result = Biba.output(input, other.effective, other.bounds) }
+                    } else { result = .error(3) }
+                }
+            case 386...389, 410, 411:
+                result = task.process.fs.macVnode(r, uid: task.process.uid)
+            case 394: result = MACLabel.invoke(r)
+            #else
+            case 384, 386...389, 394, 409...411:
                 result = MACLabel.call(r, descriptor: { task.process.fs.hasDescriptor($0) }) { pid in
                     if pid == task.process.pid { return true }
                     guard pid > 0, pid <= slots.count,
@@ -1197,6 +1224,7 @@ struct Scheduler {
                     if case .zombie = target.state { return false }
                     return true
                 }
+            #endif
             case 59, 415, 492: // execve, __mac_execve, fexecve
                 saveMap(task)
                 let slot = task.borrowedVM == nil ? nil : Int(task.process.pid) - 1
@@ -2257,6 +2285,9 @@ extension Scheduler {
         guard let target = slots[index], target.hasDescriptor else { return .error(3) }
         let caller = task.process.credentials
         let ids = target.process.credentials
+        #if MAC_BIBA
+        if let code = caller.groups.biba.signalError(ids.groups.biba) { return .error(code) }
+        #endif
         guard task.process.uid == 0 || task.process.uid == ids.realUID || task.process.uid == ids.savedUID ||
               caller.realUID == ids.realUID || caller.realUID == ids.savedUID ||
               (signal == 19 && task.process.session == target.process.session) else { return .error(1) }

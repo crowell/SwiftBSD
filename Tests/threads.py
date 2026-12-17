@@ -14,6 +14,7 @@ import time
 # Fixed guest program names, source files and serial success markers.
 FFCLOCK = (("ffclock", "Tests/abi/ffclock.c"),)
 SCTP = (("sctp", "Tests/sctp.c"),)
+BIBA = (("biba", "Tests/biba.c"),)
 RCTL = (("rctl", "Tests/rctl.c"),)
 THREADS = (("pthread", "Tests/threads.c"),)
 IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"), ("socketat", "Tests/socketat.c"))
@@ -110,6 +111,15 @@ def run(argv, probes=THREADS):
         for path in LINK_TARGETS:
             commands.extend([f"LD_TRACE_LOADED_OBJECTS=1 {path} -?", f"echo linked-{path}=$?"])
             expected.append(f"linked-{path}=0".encode())
+    if probes is BIBA:
+        # Independent stock tools exercise process inheritance across
+        # exec and shared label state between different callers.
+        commands.extend(["/usr/sbin/setpmac biba/10 /usr/sbin/getpmac -l biba",
+                         "echo biba-exec=$?", "echo test >/tmp/graded",
+                         "/usr/sbin/setfmac biba/15:2+1 /tmp/graded",
+                         "echo biba-file=$?", "/usr/sbin/getfmac -l biba /tmp/graded"])
+        expected.extend([b"biba/10(low-high)", b"biba-exec=0", b"biba-file=0",
+                         b"/tmp/graded: biba/15:1+2"])
     if probes is RCTL:
         # Target the shell to check rules set and read by separate rctl(8)
         # processes, including inheritance by subsequently forked commands.
@@ -176,7 +186,8 @@ def run(argv, probes=THREADS):
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     action, _, suite = command.partition("-")
-    probes = {"": THREADS, "ipc": IPC, "abi": ABI, "rctl": RCTL, "ffclock": FFCLOCK, "sctp": SCTP}.get(suite)
+    probes = {"": THREADS, "ipc": IPC, "abi": ABI, "rctl": RCTL, "biba": BIBA,
+              "ffclock": FFCLOCK, "sctp": SCTP}.get(suite)
     if not probes or any(not name.isascii() or not name.isalnum() for name, _ in probes):
         raise SystemExit("Expected a known nonempty suite with alphanumeric probe names")
     if len(sys.argv) == 5 and action == "build":
@@ -184,4 +195,4 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 3 and action == "run":
         run(sys.argv[2:], probes)
     else:
-        raise SystemExit("usage: threads.py build[-ipc|-abi|-rctl|-sctp] CLANG BASE.txz TEST.img | run[-ipc|-abi|-rctl|-ffclock|-sctp] QEMU [flags...]")
+        raise SystemExit("usage: threads.py build[-ipc|-abi|-biba|-rctl|-sctp] CLANG BASE.txz TEST.img | run[-ipc|-abi|-biba|-rctl|-ffclock|-sctp] QEMU [flags...]")

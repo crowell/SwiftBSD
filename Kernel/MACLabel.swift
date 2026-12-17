@@ -1,16 +1,26 @@
-// FreeBSD 15.2 MAC framework, with the GENERIC boot configuration.
-// No label policy is loaded. Never accept a requested label transition
-// or claim an element. The process getters can omit optional elements.
+// FreeBSD 15.2 MAC framework. The default GENERIC profile has no
+// labeling policies. The opt-in MAC_BIBA profile claims biba elements.
 enum MACLabel {
-    private enum Input {
+    enum Input {
         case invalid(UInt64)
-        case request(UInt64, optionalOnly: Bool)
+        case request(Request)
     }
 
-    // sys/mac.h struct mac. Read the whole request before looking up an
-    // fd or pid. The copyinstr limit includes the terminating NUL. A buffer
-    // may straddle pages even when the actual string fits on the first.
-    private static func copyIn(_ address: UInt64) -> Input {
+    struct Request {
+        let buffer: UInt64
+        let size: Int
+        // -1 means a mandatory element had no matching policy. Keep
+        // this distinct from a copy error for fd and pid precedence.
+        var copies = 0
+        #if MAC_BIBA
+        var change: Biba.Change?
+        #endif
+    }
+
+    // sys/mac.h struct mac. The copyinstr limit includes the terminating
+    // NUL. A short string can fit even when its declared buffer would
+    // straddle a page. Copy only the parsed, owned values across calls.
+    static func copyIn(_ address: UInt64, setting: Bool = false) -> Input {
         guard let (length, buffer) = UserSpace.read(address, 16, { bytes in
             var size: UInt64 = 0, pointer: UInt64 = 0
             for i in 0..<8 {
@@ -21,53 +31,60 @@ enum MACLabel {
         }) else { return .invalid(14) }
         guard length > 1, length <= 8192 else { return .invalid(22) }
         return UserSpace.string(buffer, limit: length, tooLong: Input.invalid(63)) { text in
-            // MAC_POLICY_EXTERNALIZE splits at every comma, including
-            // empty fields. Only names starting with '?' may be absent.
-            var optional = !text.isEmpty && text[0] == 63
-            for i in 0..<text.count where text[i] == 44 {
-                if i + 1 == text.count || text[i + 1] != 63 { optional = false; break }
+            var input = Request(buffer: buffer, size: Int(length))
+            #if MAC_BIBA
+            if setting {
+                input.change = Biba.Change.parse(text)
+                return .request(input)
             }
-            return Input.request(buffer, optionalOnly: optional)
+            #endif
+            var start = 0
+            for i in 0...text.count where i == text.count || text[i] == 44 {
+                let optional = i > start && text[start] == 63
+                #if MAC_BIBA
+                if text.extracting((start + (optional ? 1 : 0))..<i).equals("biba") {
+                    input.copies += 1
+                } else if !optional { input.copies = -1; break }
+                #else
+                if !optional { input.copies = -1; break }
+                #endif
+                start = i + 1
+            }
+            return .request(input)
         } ?? .invalid(14)
     }
 
-    // mac_set_proc_prepare rejects unlabeled credentials after copyin.
-    // setcred must make no changes to UID or groups in that case.
-    static func relabel(_ address: UInt64) -> ResultCode {
-        if case .invalid(let error) = copyIn(address) { return .error(error) }
-        return .error(22)
+    // Base and MAC/Biba provide no mpo_syscall hook. The framework
+    // copies the policy name even when no policy handles opaque calls.
+    static func invoke(_ r: UserFrame) -> ResultCode {
+        UserSpace.string(r.x0, limit: 32, tooLong: ResultCode.error(63)) {
+            _ in ResultCode.error(78)
+        } ?? .error(14)
     }
 
+    #if !MAC_BIBA
     static func call(_ r: UserFrame, descriptor: (UInt64) -> Bool,
                      visible: (UInt64) -> Bool) -> ResultCode {
         switch r.x8 {
         case 387, 389, 410, 411:
-            // kern___mac_{get,set}_path checks MPC_OBJECT_VNODE before
-            // touching either pointer, including for a missing path.
+            // The default profile checks MPC_OBJECT_VNODE before
+            // touching either pointer, even for a missing path.
             return .error(22)
-        case 394:
-            // The target policy name is copied in even when the registry
-            // is empty. No policy owns the opaque call argument.
-            return UserSpace.string(r.x0, limit: 32, tooLong: ResultCode.error(63)) {
-                _ in ResultCode.error(78)
-            } ?? .error(14)
-        case 385: return relabel(r.x0)
+        case 394: return invoke(r)
         case 384, 386, 388, 409: break
         default: return .error(78)
         }
         switch copyIn(r.x8 == 384 ? r.x0 : r.x1) {
         case .invalid(let error): return .error(error)
-        case .request(let buffer, let optional):
+        case .request(let input):
             let target = r.x0 & 0xffff_ffff
             if r.x8 == 386 || r.x8 == 388 {
-                // A bad fd has precedence over checking the object mask.
                 return .error(descriptor(target) ? 22 : 9)
             }
             if r.x8 == 409 && !visible(target) { return .error(3) }
-            guard optional else { return .error(22) }
-            // Externalizing no matching optional elements copies exactly
-            // the empty string. Leave bytes beyond its terminator intact.
-            return UserSpace.write(buffer, 1) { $0[0] = 0 } ? .value(0) : .error(14)
+            guard input.copies == 0 else { return .error(22) }
+            return UserSpace.write(input.buffer, 1) { $0[0] = 0 } ? .value(0) : .error(14)
         }
     }
+    #endif
 }

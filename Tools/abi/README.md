@@ -56,14 +56,40 @@ label, a custom syscall or an access decision. Process and PID queries
 can omit absent optional elements. A required unknown element fails with
 `EINVAL`. An ordinary `mac_execve` with no label can replace the image.
 
-Eight routes remain in `DENIALS` because they have no successful operation
-under this configuration. File and link requests fail before reading the
+File and link requests in the default guest fail before reading the
 path. Descriptor requests copy in the label and check the descriptor before
 reporting unsupported labeling. Process relabeling and labeled `setcred`
 also validate the label first, preserving credentials on failure.
 `mac_syscall` checks the policy name and returns `ENOSYS` for an absent
-policy. SwiftBSD cannot load external MAC policies. These checks give no
-Biba, MLS, partition or other policy enforcement.
+policy. It remains in `DENIALS` because none of the Swift policies own a
+private syscall hook. SwiftBSD cannot load external MAC policies.
+
+### Optional MAC/Biba labels
+
+Run `make check-biba REFERENCE_FLAGS=--fetch` on first use and omit the
+fetch flag with cached media. It builds SwiftBSD with `-DMAC_BIBA` for
+both CPUs. The reference runner preloads the release's `mac_biba.ko`
+before booting FreeBSD GENERIC and enables multilabel on its disposable
+UFS2 volume. The same [probe](../../Tests/biba.c) runs on all four
+guests. The SwiftBSD test also runs FreeBSD `setpmac`, `getpmac`,
+`setfmac` and `getfmac` across separate processes.
+
+The opt-in profile implements credential labels with integrity ranges,
+numeric grades, 256 compartments and the distinguished high, low and
+equal levels. It handles label selection, fork and exec inheritance,
+`setcred`, process label visibility and signal checks. Volatile scratch
+inodes hold effective labels shared by file descriptors and hard links.
+Link operations can act on a symlink separately from its target.
+The policy checks directory traversal, open and metadata access.
+A high-integrity process cannot open a lower-integrity file for reading.
+A lower-integrity process cannot open a higher-integrity file for writing.
+
+The SwiftBSD labeled object mask reports only credentials and vnodes.
+Read-only base labels are fixed and scratch labels disappear on reboot.
+The profile leaves existing opens valid across relabeling. It omits
+policy toggles, global privilege checks, label persistence, IPC, socket
+and network labels, and comprehensive enforcement of every kernel access
+path. Treat this as a compatibility experiment with no isolation guarantee.
 
 ### Optional interface policy
 

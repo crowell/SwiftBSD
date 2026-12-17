@@ -260,6 +260,9 @@ struct TemporaryFile {
         }
     }
 
+    #if MAC_BIBA
+    var biba = Biba.Level.high
+    #endif
     var parent = -1
     var device: UInt64 = 3
     var mountedRoot = false
@@ -906,7 +909,22 @@ struct Filesystem {
             return nil
         }
 
+        #if MAC_BIBA
+        var biba: Biba.Level {
+            if let i = temporaryIndex { return Table.withVolume { $0[$0[i].linked ?? i].biba } }
+            switch self {
+            case .null, .zero, .random: return .equal
+            default: return .high
+            }
+        }
+        #endif
+
         func access(_ requested: UInt64, uid: UInt64, groups: borrowing GroupSet) -> UInt64? {
+            #if MAC_BIBA
+            let object = biba, subject = groups.biba.effective
+            if requested & 5 != 0 && !object.dominates(subject) { return 13 }
+            if requested & 2 != 0 && !subject.dominates(object) { return 13 }
+            #endif
             if requested & 2 != 0 && mountReadOnly { return 30 }
             #if STORAGE
             if requested & 2 != 0 && mount == 4 && Filesystem.dataFailed { return 30 }
@@ -2002,6 +2020,41 @@ struct Filesystem {
         }
     }
 
+    #if MAC_BIBA
+    // MAC labels belong to the inode, never the descriptor or pathname.
+    // Only volatile scratch inodes have writable label backing. Immutable
+    // mounts report EOPNOTSUPP as vn_setlabel does without MNT_MULTILABEL.
+    func macVnode(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        let setting = r.x8 == 388 || r.x8 == 389 || r.x8 == 411
+        let request: MACLabel.Request
+        switch MACLabel.copyIn(r.x1, setting: setting) {
+        case .invalid(let error): return .error(error)
+        case .request(let input): request = input
+        }
+        let entry: Node
+        if r.x8 == 386 || r.x8 == 388 {
+            guard let target = node(Int(r.x0 & 0xffff_ffff)) else { return .error(9) }
+            guard target.mount != 5 else { return .error(22) }
+            entry = target
+        } else {
+            if setting && request.change == nil { return .error(22) }
+            switch lookup(r.x0, uid: uid, follow: r.x8 != 410 && r.x8 != 411) {
+            case .error(let error): return .error(error)
+            case .missing: return .error(2)
+            case .found(let target): entry = target
+            }
+        }
+        if !setting { return Biba.output(request, entry.biba) }
+        guard let change = request.change else { return .error(22) }
+        guard let i = entry.temporaryIndex, entry.mount == 3 else { return .error(45) }
+        guard change.range == nil, let level = change.level else { return .error(22) }
+        if let error = groups.biba.relabelError(entry.biba, level) { return .error(error) }
+        guard uid == 0 || uid == entry.permissions?.uid else { return .error(1) }
+        Table.withVolume { $0[i].biba = level }
+        return .value(0)
+    }
+    #endif
+
     func hasDescriptor(_ fd: UInt64) -> Bool { node(Int(fd & 0xffff_ffff)) != nil }
 
     private func node(_ fd: Int) -> Node? {
@@ -2328,6 +2381,9 @@ struct Filesystem {
                 } else { match = child }
             }
             if match.isSymlink, i < path.count || (follow && !changingName && !mkdir) {
+                #if MAC_BIBA
+                guard match.biba.dominates(groups.biba.effective) else { return .error(13) }
+                #endif
                 guard links < 32 else { return .error(62) } // ELOOP
                 links += 1
                 let end = i
@@ -2848,6 +2904,9 @@ struct Filesystem {
                     let device = table.volume[parent].device
                     table.volume[i].device = device
                 }
+                #if MAC_BIBA
+                table.volume[i].biba = groups.biba.effective
+                #endif
                 table.volume[i].isDirectory = directory
                 var bits = mode & ~mask & (directory ? 0o1777 : 0o777)
                 if !disk {
@@ -2913,6 +2972,9 @@ struct Filesystem {
         case .found(let node): entry = node
         }
         guard entry.directory == nil else { return .error(1) }
+        #if MAC_BIBA
+        guard groups.biba.effective.dominates(entry.biba) else { return .error(13) }
+        #endif
         switch lookup(path, at: destination, uid: uid, follow: false) {
         case .found: return .error(17)
         case .error(let e): return .error(e)
@@ -2991,6 +3053,9 @@ struct Filesystem {
     // may remove it. The file's own write bit does not control unlink.
     private func removalError(_ index: Int, uid: UInt64) -> UInt64? {
         if Self.protectsMount(index) { return 16 }
+        #if MAC_BIBA
+        if !groups.biba.effective.dominates(Node.temporary(index).biba) { return 13 }
+        #endif
         return deletionPermission(index, uid: uid)
     }
 
@@ -3837,6 +3902,9 @@ struct Filesystem {
         var list = FileACL()
         switch r.x8 {
         case 347, 349, 425:
+            #if MAC_BIBA
+            guard entry.biba.dominates(groups.biba.effective) else { return .error(13) }
+            #endif
             list = Table.access { defaults ? $0.attributes[acl: i].defaults : $0.attributes[acl: i].access }
             return list.write(r.x2, old: old, mode: defaults ? nil : attributes.mode)
         case 351, 352, 427:
@@ -3845,6 +3913,9 @@ struct Filesystem {
             if let e = FileACL.read(r.x2, old: old, into: &list) { return .error(e) }
             if r.x8 == 353 || r.x8 == 354 || r.x8 == 428 { return .value(0) }
         }
+        #if MAC_BIBA
+        guard groups.biba.effective.dominates(entry.biba) else { return .error(13) }
+        #endif
         guard uid == 0 || uid == attributes.uid else { return .error(1) }
         Table.access { table in
             if defaults {
@@ -3959,6 +4030,11 @@ struct Filesystem {
         case 0o040000, 0o100000, 0o120000: break
         default: return .error(45)
         }
+        #if MAC_BIBA
+        if op.changes {
+            guard groups.biba.effective.dominates(entry.biba) else { return .error(13) }
+        } else if !entry.biba.dominates(groups.biba.effective) { return .error(13) }
+        #endif
         let namespace = UInt32(truncatingIfNeeded: r.x1)
         if namespace == 1 {
             if let e = entry.access(op.changes ? 2 : 4, uid: uid, groups: groups) { return .error(e) }
@@ -4601,6 +4677,9 @@ struct Filesystem {
             }
         }
 
+        #if MAC_BIBA
+        guard groups.biba.effective.dominates(entry.biba) else { return .error(13) }
+        #endif
         let value = at ? r.x2 : r.x1
         #if NETWORK
         if case .inet = entry { return .error(22) }
@@ -4862,6 +4941,9 @@ struct Filesystem {
             }
             if skip { return .value(0) } // utimensat still checks path traversal
         }
+        #if MAC_BIBA
+        guard groups.biba.effective.dominates(entry.biba) else { return .error(13) }
+        #endif
         if entry.mount == 1 || entry.mountReadOnly { return .error(30) }
         if entry.mount == 5 { return .error(22) }
         #if STORAGE
@@ -5059,7 +5141,11 @@ struct Filesystem {
                 guard r.x2 <= Int.max else { return .error(22) }
             }
             switch handleLookup(r.x0, uid: uid) {
-            case .found(let entry): return r.x8 == 553 ? entry.stat(r.x1) : entry.readlink(r.x1, r.x2)
+            case .found(let entry):
+                #if MAC_BIBA
+                guard entry.biba.dominates(groups.biba.effective) else { return .error(13) }
+                #endif
+                return r.x8 == 553 ? entry.stat(r.x1) : entry.readlink(r.x1, r.x2)
             case .error(let error): return .error(error)
             case .missing: return .error(70)
             }
@@ -5230,7 +5316,12 @@ struct Filesystem {
                 return Table.resize(index, r.x1)
             }
         case 56: return revoke(r.x0, uid: uid)
-        case 551: return node(fd)?.stat(r.x1) ?? .error(9)
+        case 551:
+            guard let entry = node(fd) else { return .error(9) }
+            #if MAC_BIBA
+            if entry.mount != 5 && !entry.biba.dominates(groups.biba.effective) { return .error(13) }
+            #endif
+            return entry.stat(r.x1)
         case 12, 13, 33, 58, 61, 376, 489, 500, 552, 590: // chdir, chroot, access, readlink and *at
             let at = r.x8 == 489 || r.x8 == 500 || r.x8 == 552
             let flags = r.x8 == 489 || r.x8 == 552 ? UInt32(truncatingIfNeeded: r.x3) : 0
@@ -5250,6 +5341,11 @@ struct Filesystem {
             case .missing: return .error(2)
             case .error(let e): return .error(e)
             case .found(let entry):
+                #if MAC_BIBA
+                if r.x8 == 552 || r.x8 == 58 || r.x8 == 500 {
+                    guard entry.biba.dominates(groups.biba.effective) else { return .error(13) }
+                }
+                #endif
                 switch r.x8 {
                 case 61, 590: return changeRoot(entry, uid: uid)
                 case 12, 13:
