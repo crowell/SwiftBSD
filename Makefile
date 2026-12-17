@@ -62,3 +62,10 @@ test: .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .buil
 	.build/test-ELF .build/rescue
 	.build/test-InitialStack
 	.build/test-DeviceTree
+
+.PHONY: x86_64 run-x86_64
+x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile all
+
+run-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile run

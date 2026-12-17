@@ -112,8 +112,10 @@ enum InitialStack {
         entry(20, base + UInt64(pageSizes))
         entry(21, 8)                    // AT_PAGESIZESLEN in bytes
         entry(23, 3)                    // AT_STACKPROT (read/write)
+        #if arch(arm64)
         entry(25, 3)                    // AT_HWCAP (FP, ASIMD)
         entry(26, 0)                    // AT_HWCAP2
+        #endif
         entry(27, 0)                    // AT_BSDFLAGS
         entry(28, UInt64(argc))         // AT_ARGC
         entry(29, base + UInt64(argv))  // AT_ARGV

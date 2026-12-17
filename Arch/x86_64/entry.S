@@ -1,0 +1,158 @@
+// BIOS loader enters long mode with interrupts masked, identity mapping
+// active, writable stack space reserved by the kernel linker script.
+.section .text.boot,"ax",@progbits
+.global _start
+_start:
+    cld
+    xor %ebp, %ebp
+    mov $stack_top, %esp
+    mov $bss_start, %edi
+    mov $bss_end, %ecx
+    sub %edi, %ecx
+    xor %eax, %eax
+    rep stosb
+    fninit
+    ldmxcsr mxcsr_default(%rip)
+
+    // COM1: 115200 baud, 8N1, FIFO enabled, polling only.
+    mov $0x3f9, %dx
+    outb %al, %dx
+    mov $0x3fb, %dx
+    mov $0x80, %al
+    outb %al, %dx
+    mov $0x3f8, %dx
+    mov $1, %al
+    outb %al, %dx
+    inc %dx
+    xor %eax, %eax
+    outb %al, %dx
+    mov $0x3fb, %dx
+    mov $3, %al
+    outb %al, %dx
+    dec %dx
+    mov $7, %al
+    outb %al, %dx
+    mov $0x3fc, %dx
+    mov $3, %al
+    outb %al, %dx
+    call kernel_main
+    jmp power_off
+
+.text
+.global uart_write, uart_read
+uart_write:
+    mov $0x3fd, %dx
+1:  inb %dx, %al
+    test $0x20, %al
+    jz 1b
+    mov $0x3f8, %dx
+    mov %dil, %al
+    outb %al, %dx
+    ret
+uart_read:
+    mov $0x3fd, %dx
+1:  inb %dx, %al
+    test $1, %al
+    jz 1b
+    mov $0x3f8, %dx
+    inb %dx, %al
+    movzbl %al, %eax
+    ret
+
+.global enable_mmu, flush_tlb, sync_code
+enable_mmu:
+    mov %rdi, %cr3
+    ret
+flush_tlb:
+    mov %cr3, %rax
+    mov %rax, %cr3
+    ret
+sync_code:
+    push %rbx
+    xor %eax, %eax
+    cpuid
+    pop %rbx
+    ret
+
+.global guest_address, guest_size, writable_start
+guest_address:
+    mov $guest_begin, %eax
+    ret
+guest_size:
+    mov $guest_end, %eax
+    sub $guest_begin, %eax
+    ret
+writable_start:
+    mov $data_start, %eax
+    ret
+
+.global cpu_random
+cpu_random:
+    push %rbx
+    mov $1, %eax
+    cpuid
+    pop %rbx
+    test $0x40000000, %ecx      // RDRAND
+    jz 2f
+    mov $16, %ecx
+1:  rdrand %rax
+    jc 3f
+    pause
+    loop 1b
+2:  xor %eax, %eax              // Unsupported or hardware not ready
+3:  ret
+
+.global power_off
+power_off:
+    cli
+    mov $1, %eax
+    cpuid
+    test %ecx, %ecx             // QEMU pc exposes CPUID hypervisor bit
+    jns 1f
+    mov $0x604, %dx             // QEMU i440fx ACPI PM1_CNT, S5
+    mov $0x2000, %ax
+    outw %ax, %dx
+1:  hlt                         // Physical PC: halt
+    jmp 1b
+
+// Freestanding compiler intrinsics, SysV ABI. Leave DF clear.
+.global memcpy, memmove, memset, bzero
+memmove:
+    cmp %rsi, %rdi
+    jbe memcpy
+    mov %rdi, %rax
+    mov %rdx, %rcx
+    lea -1(%rdi,%rcx), %rdi
+    lea -1(%rsi,%rcx), %rsi
+    std
+    rep movsb
+    cld
+    ret
+memcpy:
+    mov %rdi, %rax
+    mov %rdx, %rcx
+    rep movsb
+    ret
+bzero:
+    mov %rsi, %rdx
+    xor %esi, %esi
+memset:
+    mov %rdi, %r8
+    mov %rdx, %rcx
+    mov %esi, %eax
+    rep stosb
+    mov %r8, %rax
+    ret
+
+.global __stack_chk_fail
+__stack_chk_fail:
+    mov $'!', %edi
+    call uart_write
+    jmp power_off
+.section .rodata,"a",@progbits
+.balign 8
+.global __stack_chk_guard
+__stack_chk_guard:
+    .quad 0x43a6d281f70a0d00   // Diagnostic sentinel only
+mxcsr_default:
+    .long 0x1f80

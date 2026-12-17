@@ -1,0 +1,228 @@
+// Raw BIOS disk. Sector 0 loads sectors 1..7 immediately after itself.
+// The remainder contains a flat kernel padded to 32 KiB transfer units.
+.section .text
+.code16
+.global _start
+_start:
+    ljmp $0, $canonical
+canonical:
+    cli
+    xorw %ax, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw $0x7c00, %sp
+    cld
+    sti
+    movb %dl, drive
+    movw $0x55aa, %bx
+    movb $0x41, %ah
+    int $0x13
+    jc disk_error
+    cmpw $0xaa55, %bx
+    jne disk_error
+    testb $1, %cl
+    jz disk_error
+    movw $loader_read, %si
+    call disk_read
+    jmp stage2
+
+disk_read:
+    movb drive, %dl
+    movb $0x42, %ah
+    int $0x13
+    jc disk_error
+    ret
+
+disk_error:
+    movw $bad_disk, %si
+fatal:
+    cld
+    lodsb
+    testb %al, %al
+    jz halt
+    movw $7, %bx
+    movb $0x0e, %ah
+    int $0x10
+    jmp fatal
+halt:
+    cli
+    hlt
+    jmp halt
+
+drive: .byte 0
+bad_disk: .asciz "SwiftBSD: BIOS disk read failed"
+.balign 4
+loader_read:
+    .byte 16, 0
+    .word 7, 0x7e00, 0
+    .quad 1
+
+// One active non-filesystem partition for BIOSes requiring a partition table.
+.org 446
+    .byte 0x80, 0, 2, 0, 0xda, 0xfe, 0xff, 0xff
+    .long 1, 7 + KERNEL_CHUNKS * 64
+.org 510
+    .word 0xaa55
+
+stage2:
+    movl $0x80000000, %eax
+    cpuid
+    cmpl $0x80000001, %eax
+    jb cpu_error
+    movl $0x80000001, %eax
+    cpuid
+    andl $0x20100000, %edx       // Long mode + NX
+    cmpl $0x20100000, %edx
+    jne cpu_error
+
+    // The kernel, its page tables, user pages and fork snapshot all live
+    // inside this fixed physical arena. Require one contiguous usable record.
+    xorl %ebx, %ebx
+memory_map:
+    movw $0x5000, %di
+    movl $0xe820, %eax
+    movl $0x534d4150, %edx       // SMAP
+    movl $24, %ecx
+    movl $1, 20(%di)
+    int $0x15
+    jc memory_error
+    cmpl $0x534d4150, %eax
+    jne memory_error
+    cmpl $20, %ecx
+    jb memory_error
+    cmpl $1, 16(%di)
+    jne next_entry
+    cmpl $0, 4(%di)
+    jne next_entry
+    movl (%di), %eax
+    cmpl $0x10000000, %eax
+    ja next_entry
+    cmpl $0, 12(%di)
+    jne memory_ready
+    addl 8(%di), %eax
+    jc memory_ready
+    cmpl $0x28000000, %eax
+    jae memory_ready
+next_entry:
+    testl %ebx, %ebx
+    jnz memory_map
+memory_error:
+    movw $bad_memory, %si
+    jmp fatal
+cpu_error:
+    movw $bad_cpu, %si
+    jmp fatal
+
+memory_ready:
+    movw $0x2401, %ax            // BIOS A20 support
+    int $0x15
+    inb $0x92, %al               // Fast A20, keep reset deasserted
+    andb $0xfe, %al
+    orb $2, %al
+    outb %al, $0x92
+
+read_chunk:
+    // Use a low bounce buffer. Traditional BIOS EDD cannot reliably
+    // transfer directly into extended memory or across a 64 KiB boundary.
+    movw $64, kernel_read + 2
+    movw $kernel_read, %si
+    call disk_read
+    cli
+    lgdt gdt_pointer
+    movl %cr0, %eax
+    orl $1, %eax
+    movl %eax, %cr0
+    ljmpl $0x28, $copy_chunk
+
+.code32
+copy_chunk:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    cld
+    movl $0x10000, %esi
+    movl destination, %edi
+    movl $8192, %ecx
+    rep movsl
+    movl %edi, destination
+    addl $64, kernel_read + 8
+    decl remaining
+    jz setup_paging
+    ljmp $0x30, $leave_protected
+
+.code16
+leave_protected:
+    movw $0x38, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %cr0, %eax
+    andl $-2, %eax
+    movl %eax, %cr0
+    ljmp $0, $real_mode
+real_mode:
+    xorw %ax, %ax
+    movw %ax, %ss
+    movw %ax, %ds
+    movw %ax, %es
+    sti
+    jmp read_chunk
+
+.code32
+setup_paging:
+    // Temporary identity map, 320 supervisor-only 2 MiB pages. Swift
+    // replaces it with per-region permissions before entering ring 3.
+    xorl %eax, %eax
+    movl $0x1000, %edi
+    movl $3072, %ecx
+    rep stosl
+    movl $0x2003, 0x1000
+    movl $0x3003, 0x2000
+    movl $0x3000, %edi
+    movl $0x83, %eax
+    movl $320, %ecx
+1:  movl %eax, (%edi)
+    addl $0x200000, %eax
+    addl $8, %edi
+    loop 1b
+    movl %cr4, %eax
+    orl $0x620, %eax             // PAE, OSFXSR, OSXMMEXCPT
+    movl %eax, %cr4
+    movl $0x1000, %eax
+    movl %eax, %cr3
+    movl $0xc0000080, %ecx
+    rdmsr
+    orl $0x900, %eax             // EFER.LME | EFER.NXE
+    wrmsr
+    movl %cr0, %eax
+    andl $-13, %eax              // Clear EM, TS
+    orl $0x80010002, %eax        // Paging, supervisor WP, MP
+    movl %eax, %cr0
+    ljmp $0x08, $long_mode
+
+.code64
+long_mode:
+    movl $0x10000000, %eax
+    jmp *%rax
+
+.balign 8
+gdt:
+    .quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff // Ring 0 code/data
+    .quad 0x00cff2000000ffff, 0x00affa000000ffff    // Ring 3 data/code
+    .quad 0x00cf9a000000ffff                        // 32-bit code
+    .quad 0x00009a000000ffff, 0x000092000000ffff    // 16-bit code/data
+gdt_pointer:
+    .word gdt_pointer - gdt - 1
+    .long gdt
+.balign 4
+kernel_read:
+    .byte 16, 0
+    .word 64, 0, 0x1000
+    .quad 8
+destination: .long 0x10000000
+remaining: .long KERNEL_CHUNKS
+bad_memory: .asciz "SwiftBSD: need usable RAM from 256 through 640 MiB"
+bad_cpu: .asciz "SwiftBSD: need x86-64 with NX"
+.org 4096

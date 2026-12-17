@@ -17,6 +17,13 @@ private enum RAM {
         return body(&span)
     }
 
+    // Boot image and snapshot ranges are disjoint from the active user pool.
+    static func copy(from source: UInt64, to destination: UInt64, count: UInt64) {
+        let src = unsafe UnsafePointer<UInt8>(bitPattern: UInt(source))!
+        let dst = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(destination))!
+        unsafe dst.update(from: src, count: Int(count))
+    }
+
     static func zero(_ address: UInt64, _ size: UInt64) {
         let p = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(address))!
         unsafe p.initialize(repeating: 0, count: Int(size))
@@ -32,9 +39,15 @@ private enum RAM {
 }
 
 enum Platform {
+    #if arch(x86_64)
+    static let machine: UInt16 = 62
+    #else
+    static let machine: UInt16 = 183
     static func discover() -> DeviceTree? {
         RAM.read(0x4000_0000, 2 << 20) { DeviceTree.parse($0) }
     }
+
+    #endif
 
     static func withRescue<T>(_ body: (Span<UInt8>) -> T) -> T {
         RAM.read(guest_address(), Int(guest_size()), body)
@@ -42,17 +55,55 @@ enum Platform {
 }
 
 enum UserSpace {
+    #if arch(x86_64)
+    private static let root: UInt64 = 0x1400_0000
+    private static let pool: UInt64 = 0x1800_0000
+    #else
     private static let root: UInt64 = 0x4400_0000
+    private static let pool: UInt64 = 0x4800_0000
+    #endif
     private static let low = root + 4096
     private static let high = low + 4096
     private static let leaves = high + 4096
-    private static let pool: UInt64 = 0x4800_0000
     private static let end: UInt64 = 0x0800_0000
     private static let stack = end - (2 << 20)
     private static let block: UInt64 = 2 << 20
     private static let page: UInt64 = 4096
     private static let mask = page - 1
 
+    #if arch(x86_64)
+    private static let reserved: UInt64 = 1 << 9
+    private static let nx: UInt64 = 1 << 63
+
+    static func initialize() {
+        // PML4 -> PDPT -> PD. The shared upper levels allow user access,
+        // with actual permissions checked by the final page or block.
+        RAM.zero(root, leaves - root + (end / block) * page)
+        RAM.set(root, low | 7)
+        RAM.set(low, high | 7)
+        for i in 0..<(end / block) {
+            RAM.set(high + i * 8, (leaves + i * page) | 7)
+        }
+        let start: UInt64 = 0x1000_0000
+        for i in (start / block)..<((pool + 2 * end) / block) {
+            let pa = i * block
+            var pte = pa | 0x81  // supervisor, 2 MiB
+            if pa >= writable_start() { pte |= 2 }
+            if pa != start { pte |= nx }
+            RAM.set(high + 8 * i, pte)
+        }
+        enable_mmu(root)
+        initialize_user()
+    }
+
+    private static func entry(_ va: UInt64, _ prot: UInt64) -> UInt64 {
+        (pool + va) | 5 | (prot & 2) | (prot & 4 == 0 ? nx : 0)
+    }
+
+    private static func permits(_ pte: UInt64, writing: Bool) -> Bool {
+        pte & 5 == 5 && (!writing || pte & 2 != 0)
+    }
+    #else
     private static let pxn: UInt64 = 1 << 53
     private static let uxn: UInt64 = 1 << 54
     private static let readOnly: UInt64 = 1 << 7
@@ -70,7 +121,7 @@ enum UserSpace {
         // Only the validated PL011 device block is visible below kernel RAM.
         RAM.set(low + 8 * (0x0900_0000 / block), 0x0900_0000 | 0x405 | pxn | uxn)
         let start: UInt64 = 0x4000_0000
-        for i in 0..<((pool + end - start) / block) {
+        for i in 0..<((pool + 2 * end - start) / block) {
             let pa = start + i * block
             var pte = pa | normal | 1 | uxn
             if pa < writable_start() { pte |= readOnly }
@@ -80,15 +131,24 @@ enum UserSpace {
         enable_mmu(root)
     }
 
+    private static func entry(_ va: UInt64, _ prot: UInt64) -> UInt64 {
+        var bits = (pool + va) | normal | pxn | user | 3
+        if prot & 4 == 0 { bits |= uxn }
+        if prot & 2 == 0 { bits |= readOnly }
+        return bits
+    }
+
+    private static func permits(_ pte: UInt64, writing: Bool) -> Bool {
+        pte & (user | 3) == user | 3 && (!writing || pte & readOnly == 0)
+    }
+    #endif
+
     private static func slot(_ va: UInt64) -> UInt64 { leaves + va / page * 8 }
 
     private static func map(_ start: UInt64, _ limit: UInt64, _ prot: UInt64) {
         var va = start
         while va < limit {
-            var entry = (pool + va) | normal | pxn | user | 3
-            if prot & 4 == 0 { entry |= uxn }
-            if prot & 2 == 0 { entry |= readOnly }
-            RAM.set(slot(va), prot == 0 ? reserved : entry)
+            RAM.set(slot(va), prot == 0 ? reserved : entry(va, prot))
             va += page
         }
     }
@@ -132,6 +192,12 @@ enum UserSpace {
         }
     }
 
+    static func prepare(_ image: ELFImage, _ args: ExecArguments) -> UInt64? {
+        RAM.edit(pool + end - page, Int(page)) { bytes in
+            InitialStack.make(&bytes, base: end - page, image: image, arguments: args)
+        }
+    }
+
     // Only called with a fresh reservation from AnonymousMemory.
     static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) {
         precondition(address >= AnonymousMemory.lowerBound && address < AnonymousMemory.upperBound)
@@ -166,10 +232,61 @@ enum UserSpace {
         var current = va & ~mask
         while current < va + count {
             let pte = RAM.get(slot(current))
-            if pte & (user | 3) != user | 3 || (writing && pte & readOnly != 0) { return false }
+            if !permits(pte, writing: writing) { return false }
             current += page
         }
         return true
+    }
+
+    // Copy only present and reserved pages. The child runs synchronously;
+    // the parent cannot be resumed until restoreParent has completed.
+    static func saveParent() {
+        let tableBytes = end / block * page
+        RAM.copy(from: leaves, to: leaves + tableBytes, count: tableBytes)
+        var va: UInt64 = 0
+        while va < end {
+            if RAM.get(slot(va)) != 0 {
+                RAM.copy(from: pool + va, to: pool + end + va, count: page)
+            }
+            va += page
+        }
+    }
+
+    static func restoreParent() {
+        let tableBytes = end / block * page
+        RAM.zero(leaves, tableBytes)
+        flush_tlb()
+        RAM.copy(from: leaves + tableBytes, to: leaves, count: tableBytes)
+        var va: UInt64 = 0
+        while va < end {
+            if RAM.get(slot(va)) != 0 {
+                RAM.copy(from: pool + end + va, to: pool + va, count: page)
+            }
+            va += page
+        }
+        flush_tlb()
+        sync_code()
+    }
+
+    static func clearOnFork(_ va: UInt64, _ count: UInt64) {
+        precondition(va >= AnonymousMemory.lowerBound && va < AnonymousMemory.upperBound)
+        precondition(count <= AnonymousMemory.upperBound - va)
+        RAM.zero(pool + va, (count + mask) & ~mask)
+    }
+
+    static func string<T>(_ va: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
+        guard va < end else { return nil }
+        var count: UInt64 = 0
+        while count < page {
+            let length = min(page - count, page - ((va + count) & mask))
+            guard let found = read(va + count, length, { bytes in
+                for i in 0..<bytes.count where bytes[i] == 0 { return i }
+                return -1
+            }) else { return nil }
+            if found >= 0 { return read(va, count + UInt64(found), body) }
+            count += length
+        }
+        return nil
     }
 
     static func read<T>(_ va: UInt64, _ count: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
@@ -180,6 +297,15 @@ enum UserSpace {
     static func write(_ va: UInt64, _ count: UInt64, _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
         guard accessible(va, count, writing: true) else { return false }
         RAM.edit(pool + va, Int(count), body)
+        return true
+    }
+}
+
+extension Span where Element == UInt8 {
+    func equals(_ text: String) -> Bool {
+        let utf8 = text.utf8Span.span
+        guard count == utf8.count else { return false }
+        for i in 0..<count where self[i] != utf8[i] { return false }
         return true
     }
 }

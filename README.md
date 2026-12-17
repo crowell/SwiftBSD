@@ -36,3 +36,10 @@ sentinel is diagnostic only. Do not rely on this kernel for isolation.
 Use `make shell` for an interactive serial shell (built-ins only at this
 stage), then type `exit` to shut down. `make smoke` checks the user-mode
 programs and sends an arithmetic command to the live shell over serial.
+
+## Intel and AMD PCs
+
+`make run-x86_64` builds and boots a raw BIOS disk in QEMU. `make x86_64`
+builds `.build/x86_64/SwiftBSD.img` without running it. It uses the amd64
+FreeBSD release, a two-stage BIOS loader, long mode, ring 3 and SYSCALL.
+The Swift sources are shared with ARM64. Physical hardware is untested.

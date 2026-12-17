@@ -5,6 +5,17 @@ enum ResultCode {
     case error(UInt64)
 
     func apply(to frame: inout UserFrame) {
+        #if arch(x86_64)
+        switch self {
+        case .value(let n):
+            frame.x8 = n  // rax
+            frame.x2 = 0  // rdx
+            frame.pstate &= ~1
+        case .error(let errno):
+            frame.x8 = errno
+            frame.pstate |= 1
+        }
+        #else
         let carry: UInt64 = 1 << 29
         switch self {
         case .value(let n):
@@ -15,10 +26,11 @@ enum ResultCode {
             frame.x0 = errno
             frame.pstate |= carry
         }
+        #endif
     }
 }
 
-private extension Span where Element == UInt8 {
+extension Span where Element == UInt8 {
     func littleWord(at offset: Int) -> UInt64 {
         var n: UInt64 = 0
         for i in 0..<8 { n |= UInt64(self[offset + i]) << (8 * i) }
@@ -27,6 +39,7 @@ private extension Span where Element == UInt8 {
 }
 
 struct Process {
+    private var pid: UInt64 = 2
     private var anon = AnonymousMemory()
     private var guardAllocated = false
 
@@ -82,8 +95,9 @@ struct Process {
         case 4, 121:  // write, writev
             guard r.x0 == 1 || r.x0 == 2 else { return .error(9) }
             return r.x8 == 4 ? output(r.x1, r.x2) : writev(r.x1, r.x2)
-        case 20, 81: return .value(2) // getpid, getpgrp
-        case 39: return .value(1)      // getppid
+        case 20: return .value(pid)
+        case 81: return .value(2) // getpgrp
+        case 39: return .value(pid == 2 ? 1 : 2)      // getppid
         case 24, 25, 43, 47: return .value(1000)
         case 253: return .value(0)     // issetugid
         case 5, 33, 58, 499, 500, 552: return .error(2) // no filesystem yet
@@ -93,7 +107,7 @@ struct Process {
         case 432:  // thr_self
             return UserSpace.write(r.x0, 8) { bytes in
                 bytes.update(repeating: 0)
-                bytes[0] = 2
+                bytes[0] = UInt8(pid)
             } ? .value(0) : .error(14)
         case 477:
             // libthr reserves this inaccessible page below the initial stack.
@@ -136,15 +150,34 @@ struct Process {
     }
 
     mutating func run(pc: UInt64, stack: UInt64) -> UInt64 {
+        var r = Self.entry(pc: pc, stack: stack)
+        return resume(&r)
+    }
+
+    static func entry(pc: UInt64, stack: UInt64) -> UserFrame {
         var r = UserFrame()
         r.pc = pc
+        #if arch(x86_64)
+        r.sp = stack - 8
+        r.pstate = 2
+        #else
         r.sp = stack
+        #endif
         r.x0 = stack
+        return r
+    }
+
+    private mutating func resume(_ r: inout UserFrame) -> UInt64 {
         while true {
             // Assembly saves and restores the complete frame synchronously.
             let esr = unsafe run_user(&r)
-            guard esr >> 26 == 0x15 && esr & 0xffff == 0 else {
-                Console.write("FAIL EL0 ")
+            #if arch(x86_64)
+            let syscall = esr == 0
+            #else
+            let syscall = esr >> 26 == 0x15 && esr & 0xffff == 0
+            #endif
+            guard syscall else {
+                Console.write("FAIL user fault ")
                 Console.fault(esr, r.pc, r.far)
             }
             #if TRACE
@@ -158,8 +191,38 @@ struct Process {
             Console.write("\n")
             #endif
             if r.x8 == 1 { return r.x0 & 255 }
+            #if arch(x86_64)
+            if r.x8 == 165 {
+                let result = Self.sysarch(&r)
+                result.apply(to: &r)
+                continue
+            }
+            #endif
             let result = dispatch(r)
             result.apply(to: &r)
         }
     }
 }
+
+#if arch(x86_64)
+extension Process {
+    fileprivate static func sysarch(_ r: inout UserFrame) -> ResultCode {
+        switch r.x0 {
+        case 129, 136: // AMD64_SET_FSBASE, AMD64_SET_TLSBASE
+            guard let base = UserSpace.read(r.x1, 8, { $0.littleWord(at: 0) }) else {
+                return .error(14)
+            }
+            guard base < 0x0800_0000 else { return .error(22) }
+            r.tls = base
+            return .value(0)
+        case 128, 135:
+            let base = r.tls
+            let ok = UserSpace.write(r.x1, 8) { bytes in
+                for i in 0..<8 { bytes[i] = UInt8(truncatingIfNeeded: base >> (i * 8)) }
+            }
+            return ok ? .value(0) : .error(14)
+        default: return .error(22)
+        }
+    }
+}
+#endif
