@@ -72,14 +72,28 @@ struct SignalState {
     }
     private var actions = InlineArray<128, Action>(repeating: Action())
     var block = Mask()
-    var pending = Mask()
+    var pending = PendingSignals()
     // Unlike a pthread_kill notification, a process signal blocked by
     // every thread remains available to the first thread to unblock it.
-    private var shared = Mask()
-    private var all: Mask { Mask(lo: pending.lo | shared.lo, hi: pending.hi | shared.hi) }
+    private var shared = PendingSignals()
+    private var all: Mask {
+        Mask(lo: pending.mask.lo | shared.mask.lo, hi: pending.mask.hi | shared.mask.hi)
+    }
+
+    func matching(_ requested: Mask) -> UInt64? {
+        let lo = all.lo & requested.lo, hi = all.hi & requested.hi
+        if lo != 0 { return UInt64(lo.trailingZeroBitCount + 1) }
+        if hi != 0 { return UInt64(hi.trailingZeroBitCount + 65) }
+        return nil
+    }
+
+    mutating func take(_ signal: UInt64) -> SignalNotice {
+        if pending.mask.contains(signal) { return pending.take(signal) }
+        return shared.take(signal)
+    }
     var saved: Mask?
 
-    private func ignored(_ signal: UInt64) -> Bool {
+    func ignored(_ signal: UInt64) -> Bool {
         let handler = actions[Int(signal - 1)].handler
         if handler != 0 { return handler == 1 }
         switch signal {
@@ -113,20 +127,21 @@ struct SignalState {
         return true
     }
 
-    mutating func post(_ signal: UInt64, deferred: Bool = false) {
+    @discardableResult
+    mutating func post(_ signal: UInt64, deferred: Bool = false, notice: SignalNotice = .init()) -> Bool {
         if signal == 19 {
             remove(17); remove(18); remove(21); remove(22)
         } else if Self.stops(signal) {
             remove(19)
         }
-        guard signal > 0, signal <= 128, !ignored(signal) else { return }
-        if deferred { shared.insert(signal) }
-        else { pending.insert(signal) }
+        guard signal > 0, signal <= 128, !ignored(signal) else { return true }
+        if deferred { return shared.add(signal, notice) }
+        return pending.add(signal, notice)
     }
 
     mutating func onFork() {
-        pending = Mask()
-        shared = Mask()
+        pending = PendingSignals()
+        shared = PendingSignals()
         saved = nil
     }
 
@@ -153,8 +168,7 @@ struct SignalState {
             let lo = all.lo & ~block.lo
             let signal = UInt64(lo != 0 ? lo.trailingZeroBitCount + 1 :
                                (all.hi & ~block.hi).trailingZeroBitCount + 65)
-            if pending.contains(signal) { pending.remove(signal) }
-            else { shared.remove(signal) }
+            let notice = take(signal)
             if ignored(signal) { continue }
             let index = Int(signal - 1)
             let action = actions[index]
@@ -165,7 +179,8 @@ struct SignalState {
             let switchStack = action.flags & 1 != 0 && stack.flags == 0 // SA_ONSTACK
             guard SignalFrame.deliver(&r, handler: action.handler, signal: signal,
                                       maskLo: old.lo, maskHi: old.hi, trampoline: UserSpace.trampoline,
-                                      stack: stack, alternateTop: switchStack ? stack.base + stack.size : nil)
+                                      stack: stack, alternateTop: switchStack ? stack.base + stack.size : nil,
+                                      origin: notice.origin, uid: UInt64(notice.uid), value: notice.value)
             else { return 11 }
             if action.flags & 4 != 0 { actions[index] = Action() }
             block.lo |= action.mask.lo

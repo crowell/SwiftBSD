@@ -1,0 +1,66 @@
+// LP64 FreeBSD cpuset and domain policies on a single-vCPU guest.
+#include <sys/param.h>
+#include <sys/cpuset.h>
+#include <sys/domainset.h>
+#include <sys/socket.h>
+#include <sys/thr.h>
+#include <sys/wait.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#define CHECK(expr) do { if (!(expr)) { \
+    fprintf(stderr, "affinity line %d (%s) errno %d\n", __LINE__, #expr, errno); \
+    return 1; } } while (0)
+
+int
+main(void)
+{
+    long tid;
+    cpusetid_t base, root, set, current;
+    cpuset_t mask;
+    domainset_t domains;
+    int policy, status;
+    CHECK(setfib(0) == 0);
+    CHECK(setfib(-1) == -1 && errno == EINVAL);
+    CHECK(setfib(1) == -1 && errno == EINVAL);
+    CHECK(thr_self(&tid) == 0);
+    CHECK(cpuset_getid(CPU_LEVEL_ROOT, CPU_WHICH_PID, -1, &root) == 0 && root == 0);
+    CHECK(cpuset_getid(CPU_LEVEL_CPUSET, CPU_WHICH_TID, tid, &base) == 0);
+    CHECK(cpuset_getid(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, &current) == -1 && errno == EINVAL);
+    CHECK(cpuset_setid(CPU_WHICH_TID, tid, base) == -1 && errno == EINVAL);
+    CHECK(cpuset_setid(CPU_WHICH_PID, -1, 0x7fffffff) == -1 && errno == ESRCH);
+    CHECK(cpuset(NULL) == -1 && errno == EFAULT);
+    CHECK(cpuset(&set) == 0 && set != base && set != root);
+    CHECK(cpuset_getid(CPU_LEVEL_CPUSET, CPU_WHICH_PID, getpid(), &current) == 0 && current == set);
+    CHECK(cpuset_getid(CPU_LEVEL_WHICH, CPU_WHICH_CPUSET, set, &current) == 0 && current == set);
+    memset(&mask, 0xff, sizeof(mask));
+    CHECK(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, tid, sizeof(mask), &mask) == 0);
+    CHECK(CPU_COUNT(&mask) == 1 && CPU_ISSET(0, &mask));
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(mask), &mask) == 0);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, tid, sizeof(mask), &mask) == 0);
+    CPU_ZERO(&mask);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(mask), &mask) == -1 && errno == EDEADLK);
+    CPU_SET(1, &mask);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(mask), &mask) == -1 && errno == EINVAL);
+    CHECK(cpuset_getdomain(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(domains), &domains, &policy) == 0);
+    CHECK(DOMAINSET_COUNT(&domains) == 1 && DOMAINSET_ISSET(0, &domains));
+    CHECK(cpuset_setdomain(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(domains), &domains, 0) == -1 && errno == EINVAL);
+    CHECK(cpuset_setdomain(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(domains), &domains, DOMAINSET_POLICY_ROUNDROBIN) == 0);
+    CHECK(cpuset_getdomain(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(domains), &domains, &policy) == 0);
+    CHECK(policy == DOMAINSET_POLICY_ROUNDROBIN);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        CHECK(cpuset_getid(CPU_LEVEL_CPUSET, CPU_WHICH_PID, -1, &current) == 0 && current == set);
+        CHECK(cpuset_setid(CPU_WHICH_PID, -1, base) == 0);
+        CHECK(cpuset_getid(CPU_LEVEL_CPUSET, CPU_WHICH_PID, -1, &current) == 0 && current == base);
+        _exit(0);
+    }
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    CHECK(cpuset_getid(CPU_LEVEL_CPUSET, CPU_WHICH_PID, -1, &current) == 0 && current == set);
+    CHECK(cpuset_setid(CPU_WHICH_PID, getpid(), base) == 0);
+    CHECK(cpuset_setid(CPU_WHICH_PID, -1, set) == -1 && errno == ESRCH);
+    puts("affinity probe passed");
+    return 0;
+}

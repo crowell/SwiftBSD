@@ -24,7 +24,7 @@ func clock_ticks() -> UInt64 { 0 }
 enum SystemInfo {
     static let frequency: UInt64 = 1_000_000
     static let bootEpoch: UInt64? = 1_700_000_000
-    static let monotonicTicks: UInt64 = 123456
+    static var monotonicTicks: UInt64 = 123456
 }
 #endif
 func cpu_random() -> UInt64 { UserSpace.randomWord }
@@ -511,12 +511,14 @@ struct FSTests {
         for i in owners.indices { owners[i].onExit() }
         fs.onExit()
         notifications()
+        timerDescriptors()
         semaphores()
         extendedAttributes()
         advisoryLocks()
         fileOperations()
         localSockets()
         temporaryDirectories()
+        pathCalls()
         terminalOwnership()
         timestamps()
         try fullFilesystem()
@@ -665,6 +667,51 @@ struct FSTests {
             precondition(fs.call(read) == .error(35) && !fs.shouldBlock(read))
             precondition(call(6, 3) == .value(0))
         }
+    }
+
+    static func timerDescriptors() {
+        var fs = Filesystem()
+        let saved = SystemInfo.monotonicTicks
+        defer { SystemInfo.monotonicTicks = saved; fs.onExit() }
+        func frame(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0) -> UserFrame {
+            .init(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: n)
+        }
+        func spec(_ period: UInt64, _ seconds: UInt64, _ nanos: UInt64) {
+            precondition(UserSpace.write(256, 32) { data in
+                data.put(0, 0); data.put(8, period); data.put(16, seconds); data.put(24, nanos)
+            })
+        }
+        let read = frame(3, 3, 512, 8)
+        precondition(fs.call(frame(585, 4)) == .value(3))
+        // 143 expirations in one microsecond. Keep the original 7 ns
+        // phase even though the clock advances in 1000 ns steps.
+        spec(7, 0, 5)
+        precondition(fs.call(frame(587, 3, 0, 256)) == .value(0))
+        precondition(fs.readiness(3, 5) == 0 && fs.pollTimer == 1)
+        SystemInfo.monotonicTicks += 1
+        precondition(fs.call(read) == .value(8) && UserSpace.word(512) == 143)
+        precondition(fs.call(frame(586, 3, 512)) == .value(0))
+        precondition(UserSpace.word(520) == 7 && UserSpace.word(536) == 6)
+        spec(0, UInt64(Int64.max), 999999999)
+        precondition(fs.call(frame(587, 3, 1, 256)) == .value(0))
+        fs.pollTimer = nil
+        precondition(fs.readiness(3, 1) == 0 && fs.pollTimer == UInt64.max)
+        precondition(fs.call(frame(586, 3, 512)) == .value(0) && UserSpace.word(528) == UInt64(Int64.max))
+        // A failed old-value copyout still arms the new timer. Hold its
+        // description while another thread closes and reuses descriptor 3.
+        spec(0, 0, 5000000)
+        precondition(fs.call(frame(587, 3, 0, 256, .max)) == .error(14))
+        guard let held = fs.timerSlot(read) else { preconditionFailure() }
+        var deadline: UInt64?
+        precondition(Filesystem.timerWait(held, retain: true, deadline: &deadline) && deadline == 5000)
+        precondition(fs.call(frame(6, 3)) == .value(0))
+        precondition(fs.call(frame(585, 5, 0x100004)) == .value(3))
+        SystemInfo.monotonicTicks += 5000
+        precondition(Filesystem.timerRead(held, read) == .value(8) && UserSpace.word(512) == 1)
+        Filesystem.releaseTimer(held)
+        precondition(fs.call(read) == .error(35))
+        fs.onExec()
+        precondition(fs.call(read) == .error(9))
     }
 
     static func semaphores() {
@@ -948,6 +995,62 @@ struct FSTests {
         for _ in 0..<4 { precondition(call(135, 1, 1, 0, 3000) == .value(0)) }
         precondition(call(135, 1, 1, 0, 3000) == .error(55))
         precondition(call(542, 3000) == .error(23))
+    }
+
+    static func pathCalls() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        func path(_ name: String, at: Int = 1) -> UInt64 {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(at..<(at + bytes.count), with: bytes)
+            return UInt64(at)
+        }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0, _ e: UInt64 = 0, uid: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: e, x5: 0, x8: number), uid: uid)
+        }
+        let text = UserSpace.text
+        precondition(call(5, path("/tmp"), 0x20000) == .value(3))
+        precondition(call(496, 3, path("pathdir"), 0o700) == .value(0))
+        precondition(call(499, 3, path("pathdir"), 0x20000) == .value(4))
+        precondition(call(499, 4, path("leaf"), 0xa02, 0o600) == .value(5))
+        precondition(call(499, 3, path("other"), 0xa02, 0o600) == .value(6))
+        precondition(call(574, 4, path("leaf"), 512, 1) == .error(22))
+        precondition(call(574, 4, path("leaf"), 512, 2) == .error(12))
+        precondition(call(574, 4, path("leaf"), 8191, 1024) == .error(14))
+        precondition(call(574, 4, path("leaf"), 512, 1024, 1) == .error(22))
+        precondition(call(574, 4, path("leaf"), 512, 1024, uid: 1234) == .error(13))
+        precondition(call(574, 4, path("./../pathdir//leaf"), 1, 1024) == .value(0))
+        precondition(text(1) == "/tmp/pathdir/leaf")
+        precondition(call(574, 99, path("/"), 512, 2) == .value(0) && text(512) == "/")
+        precondition(call(574, 99, path("leaf"), 512, 1024) == .error(9))
+        precondition(call(574, 5, path("leaf"), 512, 1024) == .error(20))
+        precondition(call(574, 3, path("absent"), 512, 1024) == .error(2))
+        precondition(call(568, 3, path("other"), 99) == .error(9))
+        precondition(call(568, 3, path("other"), 6, 0x400) == .error(22))
+        precondition(call(568, 3, path("other"), 6, 0x800) == .error(20))
+        precondition(call(568, 4, path("../other"), 6, 0x2000) == .error(93))
+        precondition(call(568, 3, path("pathdir"), 4, 0x800) == .error(66))
+
+        func swap(_ d1: UInt64, _ a: String, _ d2: UInt64, _ b: String,
+                  flags: UInt64 = 2) -> ResultCode? {
+            call(602, d1, path(a), d2, path(b, at: 200), flags)
+        }
+        precondition(swap(3, "other", 4, "leaf", flags: 3) == .error(22))
+        precondition(swap(3, "other", 4, "leaf", flags: 1) == .error(17))
+        precondition(swap(3, "other", 3, "other", flags: 1) == .error(17))
+        precondition(swap(3, "other", 3, "absent") == .error(2))
+        precondition(swap(3, "pathdir", 4, "leaf") == .error(22))
+        precondition(swap(4, "leaf", 3, "pathdir") == .error(22))
+        // A nonempty directory and a regular file may be exchanged.
+        precondition(swap(3, "pathdir", 3, "other") == .value(0))
+        precondition(call(574, 4, path("leaf"), 512, 1024) == .value(0))
+        precondition(text(512) == "/tmp/other/leaf")
+        precondition(swap(4, "leaf", 3, "pathdir") == .value(0))
+        precondition(call(568, 4, path("leaf"), 5) == .error(11))
+        precondition(call(568, 4, path("leaf"), 6, 0x2000) == .value(0))
+        precondition(call(568, 3, path("pathdir"), 5) == .value(0))
+        precondition(call(568, 3, path("other"), 4, 0x800) == .value(0))
     }
 
     static func temporaryDirectories() {

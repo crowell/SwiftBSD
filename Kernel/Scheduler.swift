@@ -5,7 +5,7 @@
 struct Scheduler {
     private enum State {
         case ready, io, waiting, suspended, timer(UInt64), zombie(UInt16)
-        case umtx, parked, semaphore(Int)
+        case umtx, parked, semaphore(Int), signalWait
     }
 
     // Only the current register set is installed in Task. Other threads
@@ -20,13 +20,16 @@ struct Scheduler {
         var mask: SignalState.Mask
         var alternate = SignalState.AlternateStack()
         var saved: SignalState.Mask?
-        var pending = SignalState.Mask()
+        var timerRead: Int?
+        var pending = PendingSignals()
         var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
         var wakePending = false
         var name: ProcessInfo.Command?
         var priority: UInt8 = 83
+        var waitingSignals: SignalState.Mask?
         var extended = ExtendedError()
+        var domainPolicy: UInt32 = 2 // first touch
         var threadUsage = ResourceUsage()
     }
 
@@ -43,20 +46,25 @@ struct Scheduler {
         var threadName: ProcessInfo.Command?
         var tid: UInt64 { threadID ?? (100000 + process.pid) }
         var cursor = 0
+        var timerRead: Int?
         var peers = 0
         var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
         var wakePending = false
+        var waitingSignals: SignalState.Mask?
         var extended = ExtendedError()
+        var domainPolicy: UInt32 = 2 // first touch
         var threadUsage = ResourceUsage()
         var thread: Thread {
             get {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
                        alternate: process.signals.alternate, saved: process.signals.saved,
+                       timerRead: timerRead,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
-                       name: threadName, priority: process.resources.normalPriority, extended: extended,
-                       threadUsage: threadUsage)
+                       name: threadName, priority: process.resources.normalPriority,
+                       waitingSignals: waitingSignals, extended: extended,
+                       domainPolicy: domainPolicy, threadUsage: threadUsage)
             }
             set {
                 threadID = newValue.tid
@@ -69,11 +77,14 @@ struct Scheduler {
                 process.signals.block = newValue.mask
                 process.signals.alternate = newValue.alternate
                 process.signals.saved = newValue.saved
+                timerRead = newValue.timerRead
                 process.signals.pending = newValue.pending
                 eventWait = newValue.eventWait
                 umtx = newValue.umtx
                 wakePending = newValue.wakePending
+                waitingSignals = newValue.waitingSignals
                 extended = newValue.extended
+                domainPolicy = newValue.domainPolicy
                 threadUsage = newValue.threadUsage
             }
         }
@@ -105,6 +116,8 @@ struct Scheduler {
         #endif
         var jobEvent: UInt16?
         var alarm = IntervalTimer()
+        var barrier = MemoryBarrier()
+        var setID: UInt64 = 1
         // PROC_PDEATHSIG is not inherited across fork. Our exec path never
         // elevates set-ID executables, so ordinary exec preserves it.
         var deathSignal: UInt64 = 0
@@ -202,6 +215,8 @@ struct Scheduler {
             guard UserSpace.clone(into: i) else { return .error(12) }
             var child = Task(process: parent.process, frame: parent.frame)
             child.extended = parent.extended
+            child.setID = parent.setID
+            child.domainPolicy = parent.domainPolicy
             child.enforceOnExec = parent.enforceOnExec
             child.process.memory.peak = child.process.memory.resident
             child.process.ppid = pid
@@ -327,43 +342,59 @@ struct Scheduler {
         }
     }
 
-    // A blocked task owns a complete trap frame. Interrupt the call before
-    // the signal frame is staged on the task's own user stack.
-    private mutating func post(_ signal: UInt64, to index: Int) {
-        guard var target = slots[index] else { return }
-        if case .zombie = target.state { return }
-        postProcess(signal, to: &target.process)
-        if target.process.signals.ready {
+    // A matching signal resumes the wait in its owning address space,
+    // before normal handler delivery. A different unblocked signal still
+    // interrupts the syscall. No change to the saved signal mask is needed.
+    private static func notify(_ t: inout Thread, using signals: borrowing SignalState) {
+        if let set = t.waitingSignals, signals.matching(set) != nil {
+            t.state = .ready
+            t.retry = true
+        } else if signals.ready {
+            interrupt(&t)
+        }
+    }
+
+    @discardableResult
+    private mutating func post(_ signal: UInt64, to index: Int, notice: SignalNotice = .init()) -> Bool {
+        guard var target = slots[index] else { return true }
+        if case .zombie = target.state { return true }
+        let accepted = postProcess(signal, to: &target.process, notice: notice)
+        if target.process.signals.ready || target.waitingSignals != nil {
             var thread = target.thread
-            Self.interrupt(&thread)
+            Self.notify(&thread, using: target.process.signals)
             target.thread = thread
         }
         slots[index] = target
+        return accepted
     }
 
-    private mutating func postProcess(_ signal: UInt64, to process: inout Process) {
+    @discardableResult
+    private mutating func postProcess(_ signal: UInt64, to process: inout Process,
+                                      notice: SignalNotice = .init()) -> Bool {
         if !process.signals.block.contains(signal) {
-            process.signals.post(signal)
-            return
+            return process.signals.post(signal, notice: notice)
         }
         if peerCount > 0 {
             for i in 0..<threads.count where threads[i]?.pid == process.pid {
-                guard var t = threads[i], !t.mask.contains(signal) else { continue }
-                Self.postPeer(signal, to: &t, using: &process.signals)
+                guard var t = threads[i], !t.mask.contains(signal) || t.waitingSignals?.contains(signal) == true
+                else { continue }
+                let accepted = Self.postPeer(signal, to: &t, using: &process.signals, notice: notice)
                 threads[i] = t
-                return
+                return accepted
             }
         }
-        process.signals.post(signal, deferred: true)
+        return process.signals.post(signal, deferred: true, notice: notice)
     }
 
-    private static func postPeer(_ signal: UInt64, to t: inout Thread, using signals: inout SignalState) {
+    private static func postPeer(_ signal: UInt64, to t: inout Thread, using signals: inout SignalState,
+                                 notice: SignalNotice) -> Bool {
         swap(&signals.pending, &t.pending)
         swap(&signals.block, &t.mask)
-        signals.post(signal)
-        if signals.ready { interrupt(&t) }
+        let accepted = signals.post(signal, notice: notice)
+        notify(&t, using: signals)
         swap(&signals.block, &t.mask)
         swap(&signals.pending, &t.pending)
+        return accepted
     }
 
     private mutating func notifyJobParent(_ pid: UInt64) {
@@ -374,7 +405,8 @@ struct Scheduler {
     }
 
     // True when a stop or resume needs to be reported to the parent.
-    private mutating func sendToSlot(_ signal: UInt64, _ i: Int) -> Bool {
+    // nil means the sigqueue payload could not be queued.
+    private mutating func sendToSlot(_ signal: UInt64, _ i: Int, notice: SignalNotice = .init()) -> Bool? {
         var changed = false
         if slots[i]?.process.signals.takeStop(signal) == true {
             if slots[i]?.stopped == false {
@@ -387,7 +419,7 @@ struct Scheduler {
                 changed = signal == 19
                 slots[i]?.jobEvent = changed ? 19 : nil
             }
-            post(signal, to: i)
+            guard post(signal, to: i, notice: notice) else { return nil }
         }
         return changed
     }
@@ -396,6 +428,10 @@ struct Scheduler {
         let id = Int64(Int32(truncatingIfNeeded: r.x0))
         let signal = r.x1 & 0xffff_ffff
         guard signal <= 128 else { return .error(22) }
+        let queued = r.x8 == 456
+        guard !queued || id > 0 else { return .error(22) }
+        let notice = SignalNotice(queued ? SignalNotice.queued : SignalNotice.user, from: process,
+                                  value: queued ? r.x2 : 0)
         func matches(_ target: Process) -> Bool {
             switch id {
             case 0: return target.group == process.group
@@ -406,7 +442,7 @@ struct Scheduler {
         }
         var matched = false, denied = false
         if matches(process) {
-            postProcess(signal, to: &process)
+            guard postProcess(signal, to: &process, notice: notice) else { return .error(35) }
             matched = true
         }
         for i in 0..<slots.count {
@@ -414,7 +450,7 @@ struct Scheduler {
             if process.uid != 0 && target.uid != process.uid { denied = true; continue }
             matched = true
             if case .zombie = slots[i]?.state { continue }
-            let changed = sendToSlot(signal, i)
+            guard let changed = sendToSlot(signal, i, notice: notice) else { return .error(35) }
             if changed {
                 if target.ppid == process.pid {
                     if process.signals.wantsJobEvents { postProcess(20, to: &process) }
@@ -467,7 +503,7 @@ struct Scheduler {
             if slots[i]?.process.ppid == pid {
                 slots[i]?.process.ppid = UInt64(root + 1)
                 if case .zombie = slots[i]?.state { continue }
-                if let signal = slots[i]?.deathSignal, signal != 0, sendToSlot(signal, i) {
+                if let signal = slots[i]?.deathSignal, signal != 0, sendToSlot(signal, i) == true {
                     notifyJobParent(UInt64(root + 1))
                 }
             }
@@ -559,6 +595,8 @@ struct Scheduler {
                     return
                 }
                 result = status
+            case 484...488, 561, 562: result = cpuSet(r, &task)
+            case 584: result = task.barrier.call(r)
             case 592: result = task.extended.control(r)
             case 392: result = uuids.generate(r.x0, count: r.x1 & 0xffff_ffff)
             case 400...408, 441:
@@ -644,7 +682,26 @@ struct Scheduler {
                 }
             case 443: result = wakeThread(r.x0, &task)
             case 433, 481: result = signalThread(r, &task)
-            case 37: result = kill(r, &task.process)
+            case 456 where r.x1 & 0x8000_0000 != 0: // __SIGQUEUE_TID
+                let id = Int32(truncatingIfNeeded: r.x0)
+                let signal = r.x1 & 0x7fff_ffff
+                guard id > 0 && signal <= 128 else { result = .error(22); break }
+                let notice = SignalNotice(SignalNotice.queued, from: task.process, value: r.x2)
+                result = send(signal, to: UInt64(id), in: &task, from: task.tid, notice: notice)
+            case 37, 456: result = kill(r, &task.process)
+            case 345, 346, 429: // sigtimedwait, sigwaitinfo, sigwait
+                guard let outcome = task.process.signals.wait(r, set: &task.waitingSignals,
+                                                              deadline: &task.timeout) else {
+                    task.state = .signalWait
+                    task.retry = true
+                    return
+                }
+                task.waitingSignals = nil
+                task.timeout = nil
+                // POSIX sigwait returns an error number, including EINTR
+                // for libc's cancellation and restart wrapper.
+                if r.x8 == 429, case .error(let code) = outcome { result = .value(code) }
+                else { result = outcome }
             case 341: // sigsuspend
                 if let error = task.process.signals.suspend(r.x0) { result = error }
                 else if task.process.signals.ready { result = .error(4) }
@@ -674,6 +731,7 @@ struct Scheduler {
                     task.wakePending = false
                     task.extended = ExtendedError()
                     task.enforceOnExec = false
+                    task.barrier = MemoryBarrier()
                     task.execed = true
                     terminalEvents(&task)
                     wakeIO()
@@ -744,7 +802,17 @@ struct Scheduler {
                 ResultCode.value(0).apply(to: &task.frame)
                 return
             default:
-                result = task.process.dispatch(r)
+                if let slot = task.timerRead {
+                    result = Filesystem.timerRead(slot, r)
+                } else {
+                    result = task.process.dispatch(r)
+                }
+                if r.x8 == 416, case .value = result, r.x1 != 0, peerCount > 0,
+                   task.process.signals.ignored(r.x0) {
+                    for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+                        threads[i]?.pending.remove(r.x0)
+                    }
+                }
                 if Filesystem.takeNotificationWake() { wakeIO() }
                 if case .error(32) = result {
                     let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
@@ -756,19 +824,34 @@ struct Scheduler {
                     #endif
                 }
                 if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
-                if case .error(35) = result, task.process.fs.shouldBlock(r) {
-                    task.state = .io
-                    task.retry = true
-                    return
+                if case .error(35) = result {
+                    if let slot = task.timerRead ?? task.process.fs.timerSlot(r) {
+                        if Filesystem.timerWait(slot, retain: task.timerRead == nil, deadline: &task.timeout) {
+                            task.timerRead = slot
+                            task.state = .io
+                            task.retry = true
+                            return
+                        }
+                    } else if task.process.fs.shouldBlock(r) {
+                        task.state = .io
+                        task.retry = true
+                        return
+                    }
+                }
+                if let slot = task.timerRead {
+                    Filesystem.releaseTimer(slot)
+                    task.timerRead = nil
+                    task.timeout = nil
                 }
                 switch r.x8 {
                 case 54:
+                    if r.x1 == 0x8004_667e { wakeIO() } // FIONBIO
                     if r.x1 == 0x8008_7467 { terminalEvents(&task) }
                     if (0x802c_7414...0x802c_7416).contains(r.x1) { wakeIO() }
                 case 4, 6, 90, 92, 121, 575:
                     terminalEvents(&task)
                     wakeIO()
-                case 3, 27...30, 98, 120, 131, 133, 134, 541: wakeIO()
+                case 3, 27...30, 98, 120, 131, 133, 134, 541, 587: wakeIO()
                 default: break
                 }
             }
@@ -903,6 +986,7 @@ extension Scheduler {
     private mutating func discardThreads(_ task: inout Task) {
         guard task.peers > 0 else { return }
         for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+            if let slot = threads[i]?.timerRead { Filesystem.releaseTimer(slot) }
             if case .semaphore(let index) = threads[i]?.state {
                 Filesystem.finishSemaphoreWait(index, acquired: false)
             }
@@ -930,7 +1014,7 @@ extension Scheduler {
             if ioReady(now, thread.timeout, &earliest, &inputReady) { thread.state = .ready }
             return
         case .timer(let end): deadline = end
-        case .umtx, .parked, .semaphore:
+        case .umtx, .parked, .semaphore, .signalWait:
             guard let end = thread.timeout else { return }
             deadline = end
         default: return
@@ -961,7 +1045,7 @@ extension Scheduler {
     private static func clockFailure(_ thread: inout Thread) {
         switch thread.state {
         case .timer: break
-        case .io, .umtx, .parked, .semaphore:
+        case .io, .umtx, .parked, .semaphore, .signalWait:
             guard thread.timeout != nil else { return }
             if case .io = thread.state, let mask = thread.saved {
                 thread.mask = mask
@@ -1014,7 +1098,7 @@ extension Scheduler {
             task.peers += 1
             peerCount += 1
             threads[i] = Thread(pid: task.process.pid, tid: id, frame: frame, mask: task.process.signals.block,
-                                priority: task.process.resources.normalPriority)
+                                priority: task.process.resources.normalPriority, domainPolicy: task.domainPolicy)
             return .value(0)
         }
         return .error(35)
@@ -1180,14 +1264,20 @@ extension Scheduler {
     // UMTX waiter accounting must finish in the owner's address space.
     private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4) {
         switch thread.state {
-        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore:
+        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore, .signalWait:
+            thread.waitingSignals = nil
+            if let slot = thread.timerRead {
+                Filesystem.releaseTimer(slot)
+                thread.timerRead = nil
+            }
             if case .semaphore(let i) = thread.state {
                 Filesystem.finishSemaphoreWait(i, acquired: false)
             }
             if thread.umtx.key != nil {
                 thread.umtx.interrupt(errno)
             } else {
-                let result: ResultCode = thread.frame.x8 == 244 ? .value(errno) : .error(errno)
+                let direct = thread.frame.x8 == 244 || thread.frame.x8 == 429
+                let result: ResultCode = direct ? .value(errno) : .error(errno)
                 if case .error = result { thread.extended.deferredClear = true }
                 result.apply(to: &thread.frame)
                 thread.retry = false
@@ -1203,35 +1293,156 @@ extension Scheduler {
         let id = r.x8 == 481 ? r.x1 : r.x0
         let signal = (r.x8 == 481 ? r.x2 : r.x1) & 0xffff_ffff
         guard signal <= 128 else { return .error(22) }
+        let notice = SignalNotice(SignalNotice.lwp, from: task.process)
         if pid == task.process.pid {
-            return send(signal, to: id, in: &task, from: task.tid)
+            return send(signal, to: id, in: &task, from: task.tid, notice: notice)
         }
         guard pid > 0, pid <= slots.count, var target = slots[Int(pid) - 1] else { return .error(3) }
         if case .zombie = target.state { return .error(3) }
         guard task.process.uid == 0 || task.process.uid == target.process.uid else { return .error(1) }
-        let result = send(signal, to: id, in: &target, from: task.tid)
+        let result = send(signal, to: id, in: &target, from: task.tid, notice: notice)
         slots[Int(pid) - 1] = target
         return result
     }
 
     private mutating func send(_ signal: UInt64, to id: UInt64, in task: inout Task,
-                               from caller: UInt64) -> ResultCode {
+                               from caller: UInt64, notice: SignalNotice) -> ResultCode {
         var found = false
         if id == task.tid || (id == .max && caller != task.tid) {
-            task.process.signals.post(signal)
-            if task.process.signals.ready && caller != task.tid {
+            guard task.process.signals.post(signal, notice: notice) else { return .error(35) }
+            if caller != task.tid {
                 var t = task.thread
-                Self.interrupt(&t)
+                Self.notify(&t, using: task.process.signals)
                 task.thread = t
             }
             found = true
         }
         for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
             guard var t = threads[i], id == .max || id == t.tid else { continue }
-            Self.postPeer(signal, to: &t, using: &task.process.signals)
+            guard Self.postPeer(signal, to: &t, using: &task.process.signals, notice: notice) else { return .error(35) }
             threads[i] = t
             found = true
         }
         return found ? .value(0) : .error(3)
+    }
+}
+
+// FreeBSD 15.2 CPU sets. Every valid mask on this uniprocessor is {0}.
+// Set IDs are shared across fork, with membership itself keeping a dynamic
+// set alive. No allocation or lookup is needed on a context switch.
+extension Scheduler {
+    private func existingSet(_ id: UInt64, _ activeID: UInt64) -> Bool {
+        if id <= 2 || id == activeID { return true }
+        for i in 0..<slots.count where slots[i]?.setID == id {
+            if case .zombie = slots[i]?.state { continue }
+            return true
+        }
+        return false
+    }
+
+    private mutating func cpuSet(_ r: UserFrame, _ task: inout Task) -> ResultCode {
+        let level = r.x0 & 0xffff_ffff
+        let which = r.x1 & 0xffff_ffff
+        let id = r.x2
+        let pid = task.process.pid
+        if r.x8 == 484 { // cpuset
+            var set: UInt64 = 3
+            while existingSet(set, task.setID) { set += 1 }
+            guard UserSpace.write(r.x0, 4, { $0.put(0, set, width: 4) }) else { return .error(14) }
+            task.setID = set
+            return .value(0)
+        }
+        if r.x8 == 485 { // cpuset_setid, PID selector only
+            guard level == 2 else { return .error(22) }
+            let set = id & 0xffff_ffff
+            guard existingSet(set, task.setID) else { return .error(3) }
+            guard set != 2 else { return .error(1) } // kernel set
+            if r.x1 == .max || r.x1 == pid {
+                task.setID = set
+            } else {
+                guard r.x1 > 0 && r.x1 <= slots.count else { return .error(3) }
+                let i = Int(r.x1 - 1)
+                guard let owner = slots[i]?.process.uid else { return .error(3) }
+                if case .zombie = slots[i]?.state { return .error(3) }
+                guard task.process.uid == 0 || owner == task.process.uid else { return .error(1) }
+                slots[i]?.setID = set
+            }
+            return .value(0)
+        }
+
+        guard (1...3).contains(level) else { return .error(22) }
+        let domain = r.x8 == 561 || r.x8 == 562
+        if domain && !(8...32).contains(r.x3) { return .error(34) }
+        if r.x8 == 486 && level == 3 && which != 3 { return .error(22) }
+        let thread = which == 1 || (which == 9 && (id == .max || id > 99999))
+        var target = pid
+        var peer: Int?
+        var process: Int?
+        var set = task.setID
+        var policy = task.domainPolicy
+        if which == 3 {
+            if id != .max { set = id }
+            guard existingSet(set, task.setID) else { return .error(3) }
+        } else if thread {
+            if id != .max && id != task.tid {
+                if peerCount > 0 {
+                    for i in 0..<threads.count where threads[i]?.tid == id && threads[i]?.pid == pid {
+                        peer = i
+                        policy = threads[i]!.domainPolicy
+                        break
+                    }
+                }
+                guard peer != nil else { return .error(3) }
+            }
+        } else if which == 2 || which == 9 {
+            if id != .max && id != pid {
+                guard id > 0 && id <= slots.count else { return .error(3) }
+                let i = Int(id - 1)
+                guard let owner = slots[i]?.process.uid else { return .error(3) }
+                if case .zombie = slots[i]?.state { return .error(3) }
+                guard task.process.uid == 0 || owner == task.process.uid else { return .error(1) }
+                process = i
+                target = id
+                set = slots[i]!.setID
+                policy = slots[i]!.domainPolicy
+            }
+        } else {
+            return .error(22)
+        }
+
+        switch r.x8 {
+        case 486:
+            return UserSpace.write(r.x3, 4) { $0.put(0, level == 1 ? 0 : set, width: 4) }
+                ? .value(0) : .error(14)
+        case 487, 561:
+            return ProcessResources.copyAffinity(r, policy: level == 3 && which != 3 ? policy : 2)
+        default:
+            guard r.x3 > 0 else { return .error(11) }
+            guard let invalid = UserSpace.read(r.x4, r.x3, { bytes -> UInt64 in
+                for i in 1..<bytes.count where bytes[i] != 0 { return 22 }
+                if bytes[0] == 0 { return 11 } // EDEADLK, empty CPU or domain mask
+                return bytes[0] == 1 ? 0 : 22
+            }) else { return .error(14) }
+            let requested = UInt32(truncatingIfNeeded: r.x5)
+            if domain && !(1...4).contains(requested) { return .error(22) }
+            if invalid != 0 { return .error(invalid) }
+            if level != 3 || which == 3 {
+                guard level != 1 && set != 0 && task.process.uid == 0 else { return .error(1) }
+                // Changing the base set's NUMA policy needs propagation
+                // through the full set hierarchy.
+                return domain ? .error(45) : .value(0)
+            }
+            if domain {
+                if let peer { threads[peer]?.domainPolicy = requested }
+                else if let process { slots[process]?.domainPolicy = requested }
+                else { task.domainPolicy = requested }
+                if !thread && peerCount != 0 {
+                    for i in 0..<threads.count where threads[i]?.pid == target {
+                        threads[i]?.domainPolicy = requested
+                    }
+                }
+            }
+            return .value(0)
+        }
     }
 }

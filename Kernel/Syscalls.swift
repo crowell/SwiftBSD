@@ -270,6 +270,8 @@ struct Process {
             #endif
             Console.write("System halted\n")
             power_off()
+        case 175: // setfib, net.fibs is one and all sockets use table zero
+            return UInt32(truncatingIfNeeded: r.x0) == 0 ? .value(0) : .error(22)
         case 20: return .value(pid)
         case 81: return .value(group)
         case 39: return .value(ppid)

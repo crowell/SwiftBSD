@@ -117,20 +117,20 @@ struct ProcessResourcesTests {
         }
         let word = UserSpace.word
         var affinity = UserFrame(x0: 3, x1: 1, x2: .max, x8: 487, x3: 128, x4: 64)
-        precondition(resources.call(affinity, pid: 2, uid: 1000) == .value(0))
+        precondition(ProcessResources.copyAffinity(affinity, policy: 2) == .value(0))
         precondition(word(64) == 1 && word(184) == 0 && word(192) == 0xaaaa_aaaa_aaaa_aaaa)
         affinity.x3 = 0
-        precondition(resources.call(affinity, pid: 2, uid: 1000) == .error(34))
+        precondition(ProcessResources.copyAffinity(affinity, policy: 2) == .error(34))
         affinity.x3 = .max
-        precondition(resources.call(affinity, pid: 2, uid: 1000) == .error(14))
+        precondition(ProcessResources.copyAffinity(affinity, policy: 2) == .error(14))
         var domain = UserFrame(x0: 3, x1: 2, x2: 2, x8: 561, x3: 32, x4: 64, x5: 96)
-        precondition(resources.call(domain, pid: 2, uid: 1000) == .value(0))
+        precondition(ProcessResources.copyAffinity(domain, policy: 2) == .value(0))
         precondition(word(64) == 1 && word(88) == 0 && word(96) == 2)
         domain.x5 = 255
-        precondition(resources.call(domain, pid: 2, uid: 1000) == .error(14))
+        precondition(ProcessResources.copyAffinity(domain, policy: 2) == .error(14))
         for size in [UInt64(7), 33] {
             domain.x3 = size
-            precondition(resources.call(domain, pid: 2, uid: 1000) == .error(34))
+            precondition(ProcessResources.copyAffinity(domain, policy: 2) == .error(34))
         }
         precondition(call(20, 0) == nil)
         precondition(call(89, 0) == .value(19))

@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 221 | 5 | 188 |
-| native | arm64 | 414 | 220 | 5 | 189 |
+| native | amd64 | 414 | 238 | 5 | 171 |
+| native | arm64 | 414 | 237 | 5 | 172 |
 | legacy | amd64 | 85 | 2 | 0 | 83 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -125,7 +125,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 169 | `semsys` | absent | absent | — |
 | 170 | `msgsys` | absent | absent | — |
 | 171 | `shmsys` | absent | absent | — |
-| 175 | `setfib` | absent | absent | — |
+| 175 | `setfib` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 176 | `ntp_adjtime` | absent | absent | — |
 | 181 | `setgid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 182 | `setegid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
@@ -213,8 +213,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 340 | `sigprocmask` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 341 | `sigsuspend` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 343 | `sigpending` | partial | partial | [Signals](../../Kernel/Signals.swift) |
-| 345 | `sigtimedwait` | absent | absent | — |
-| 346 | `sigwaitinfo` | absent | absent | — |
+| 345 | `sigtimedwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 346 | `sigwaitinfo` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 347 | `__acl_get_file` | absent | absent | — |
 | 348 | `__acl_set_file` | absent | absent | — |
 | 349 | `__acl_get_fd` | absent | absent | — |
@@ -274,7 +274,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 426 | `__acl_set_link` | absent | absent | — |
 | 427 | `__acl_delete_link` | absent | absent | — |
 | 428 | `__acl_aclcheck_link` | absent | absent | — |
-| 429 | `sigwait` | absent | absent | — |
+| 429 | `sigwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 430 | `thr_create` | absent | absent | — |
 | 431 | `thr_exit` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 432 | `thr_self` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -298,7 +298,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 453 | `auditctl` | absent | absent | — |
 | 454 | `_umtx_op` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 455 | `thr_new` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 456 | `sigqueue` | absent | absent | — |
+| 456 | `sigqueue` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 457 | `kmq_open` | absent | absent | — |
 | 458 | `kmq_setattr` | absent | absent | — |
 | 459 | `kmq_timedreceive` | absent | absent | — |
@@ -321,11 +321,11 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 480 | `ftruncate` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 481 | `thr_kill2` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 483 | `shm_unlink` | absent | absent | — |
-| 484 | `cpuset` | absent | absent | — |
-| 485 | `cpuset_setid` | absent | absent | — |
-| 486 | `cpuset_getid` | absent | absent | — |
-| 487 | `cpuset_getaffinity` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
-| 488 | `cpuset_setaffinity` | absent | absent | — |
+| 484 | `cpuset` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 485 | `cpuset_setid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 486 | `cpuset_getid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 487 | `cpuset_getaffinity` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 488 | `cpuset_setaffinity` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 489 | `faccessat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 490 | `fchmodat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 491 | `fchownat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -390,20 +390,20 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 558 | `fhstatfs` | absent | absent | — |
 | 559 | `mknodat` | absent | absent | — |
 | 560 | `kevent` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 561 | `cpuset_getdomain` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
-| 562 | `cpuset_setdomain` | absent | absent | — |
+| 561 | `cpuset_getdomain` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 562 | `cpuset_setdomain` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 563 | `getrandom` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 564 | `getfhat` | absent | absent | — |
 | 565 | `fhlink` | absent | absent | — |
 | 566 | `fhlinkat` | absent | absent | — |
 | 567 | `fhreadlink` | absent | absent | — |
-| 568 | `funlinkat` | absent | absent | — |
+| 568 | `funlinkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 569 | `copy_file_range` | rejected | rejected | [Filesystem](../../Kernel/Filesystem.swift) |
 | 570 | `__sysctlbyname` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 571 | `shm_open2` | absent | absent | — |
 | 572 | `shm_rename` | absent | absent | — |
 | 573 | `sigfastblock` | absent | absent | — |
-| 574 | `__realpathat` | absent | absent | — |
+| 574 | `__realpathat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 575 | `close_range` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 576 | `rpctls_syscall` | absent | absent | — |
 | 577 | `__specialfd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -413,10 +413,10 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 581 | `sched_getcpu` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 582 | `swapoff` | absent | absent | — |
 | 583 | `kqueuex` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 584 | `membarrier` | absent | absent | — |
-| 585 | `timerfd_create` | absent | absent | — |
-| 586 | `timerfd_gettime` | absent | absent | — |
-| 587 | `timerfd_settime` | absent | absent | — |
+| 584 | `membarrier` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 585 | `timerfd_create` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 586 | `timerfd_gettime` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 587 | `timerfd_settime` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 588 | `kcmp` | absent | absent | — |
 | 589 | `getrlimitusage` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 590 | `fchroot` | absent | absent | — |
@@ -430,7 +430,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 598 | `jail_remove_jd` | absent | absent | — |
 | 600 | `pdrfork` | absent | absent | — |
 | 601 | `pdwait` | absent | absent | — |
-| 602 | `renameat2` | absent | absent | — |
+| 602 | `renameat2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 603 | `pdopenpid` | absent | absent | — |
 | 604 | `pddupfd` | absent | absent | — |
 | 605 | `pdptrace` | absent | absent | — |

@@ -16,6 +16,7 @@ void flush_page(word user, word alias);
 void clean_code(word address, word length);
 #endif
 void sync_code(void);
+void memory_fence(void);
 word guest_address(void);
 word guest_size(void);
 word writable_start(void);

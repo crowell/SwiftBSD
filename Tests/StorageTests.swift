@@ -132,6 +132,16 @@ struct StorageTests {
             // payload must remain distinct through its last valid byte.
             precondition(fs.temporaryUsage == (0, 128, 131072))
             precondition(fs.dataUsage == (0, 96, 65536))
+            // __realpathat preserves the selected hard link. funlinkat
+            // compares the underlying inode, including through an alias.
+            let pin = text(64, "/tmp/original"), alias = text(96, "/tmp/alias")
+            precondition(call(5, pin, 0xa02, 0o600) == .value(3))
+            precondition(call(9, pin, alias) == .value(0))
+            precondition(fs.call(.init(x0: 0xffff_ff9c, x1: alias, x2: 512, x3: 1024,
+                                        x4: 0, x5: 0, x8: 574)) == .value(0))
+            precondition(UserSpace.text(512) == "/tmp/alias")
+            precondition(call(568, 0xffff_ff9c, alias, 3) == .value(0))
+            precondition(call(10, pin) == .value(0) && call(6, 3) == .value(0))
             for i in 0..<128 {
                 precondition(call(5, text(64, "/tmp/t\(i)"), 0xa02, 0o600) == .value(3))
                 precondition(call(478, 3, 131071) == .value(131071))

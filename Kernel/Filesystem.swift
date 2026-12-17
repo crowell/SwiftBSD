@@ -558,6 +558,7 @@ struct Filesystem {
         case ksem(Int)
         case notify(Int, uid: UInt32, gid: UInt32)
         case event(Int, semaphore: Bool)
+        case timer(Int)
         case pty(Int, master: Bool)
 
         var baseIndex: Int? {
@@ -635,6 +636,7 @@ struct Filesystem {
             case .ksem: 0
             case .notify(let i, _, _): UInt64(1536 + i)
             case .event(let i, _): UInt64(2048 + i)
+            case .timer(let i): Table.access { $0.timers[i]!.inode }
             case .channel(let index, _, _): UInt64(256 + index)
             }
         }
@@ -671,7 +673,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
             #endif
-            case .channel, .kqueue, .ksem, .event, .notify: 5
+            case .channel, .kqueue, .ksem, .event, .timer, .notify: 5
             default: 1
             }
         }
@@ -699,6 +701,7 @@ struct Filesystem {
             if case .kqueue = self { return true }
             if case .ksem = self { return true }
             if case .event = self { return true }
+            if case .timer = self { return true }
             if case .notify = self { return true }
             if case .channel = self { return true }
             return device
@@ -726,7 +729,7 @@ struct Filesystem {
             case .local: 0o140666
             #endif
             case .pty: 0o020600
-            case .kqueue: 0
+            case .kqueue, .timer: 0
             case .ksem(let i): Table.access { 0o100000 | $0.semaphores.attributes(i).mode }
             case .notify: 0o100400
             case .event: 0o010000
@@ -828,6 +831,9 @@ struct Filesystem {
         }
 
         func stat(_ address: UInt64) -> ResultCode {
+            if case .timer(let i) = self {
+                return Table.access { $0.timers[i]!.stat(address, links: $0.files[i]!.references) }
+            }
             if case .ksem(let i) = self { return Table.access { $0.semaphores.stat(i, address) } }
             let length = size
             var links: UInt64 = self == .binary ? 6 : directory?.links ?? 1
@@ -1061,6 +1067,20 @@ struct Filesystem {
         var semaphores = Ksem()
         var attributes = ExtendedAttributes()
 
+        mutating func moving(_ index: Int, to parent: Int, name: TemporaryFile.Name) {
+            let dir = volume[index].isDirectory
+            let cookie = notify.nextCookie()
+            #if XFCE
+            let inode = volume[index].linked ?? index
+            #else
+            let inode = index
+            #endif
+            notify.send(inode, Inotify.moveSelf, directory: dir)
+            notify.send(volume[index].parent, Inotify.movedFrom,
+                        directory: dir, name: volume[index].name, cookie: cookie)
+            notify.send(parent, Inotify.movedTo, directory: dir, name: name, cookie: cookie)
+        }
+
         // Record the inode event and a named event for each linked parent.
         // A detached slot has no directory through which to deliver events.
         mutating func report(_ index: Int, _ event: UInt32) {
@@ -1102,10 +1122,13 @@ struct Filesystem {
         var local = LocalStreams()
         #endif
         #if XFCE
-        var files = InlineArray<384, File?>(repeating: nil)
+        typealias Slots<Element> = InlineArray<384, Element>
         #else
-        var files = InlineArray<128, File?>(repeating: nil)
+        typealias Slots<Element> = InlineArray<128, Element>
         #endif
+        var files = Slots<File?>(repeating: nil)
+        var timers = Slots<TimerFD?>(repeating: nil)
+        var nextTimerInode: UInt64 = 2560
 
         mutating func modified(_ index: Int) {
             report(index, Inotify.modify)
@@ -1275,6 +1298,7 @@ struct Filesystem {
                 case .pty(let i, let master): Pseudoterminal.withPair(i) { $0.close(master: master) }
                 case .kqueue(let i): Kqueue.release(i)
                 case .ksem(let i): table.semaphores.close(i)
+                case .timer(let i): table.timers[i] = nil
                 case .notify(let i, _, _): table.notify.close(i)
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
@@ -1535,7 +1559,8 @@ struct Filesystem {
 
     private func resolve(_ source: Span<UInt8>, at fd: Int = -100, allowEmpty: Bool = false,
                          uid: UInt64, mkdir: Bool = false, changingName: Bool = false,
-                         follow: Bool = true, beneath: Bool = false) -> Lookup {
+                         follow: Bool = true, beneath: Bool = false,
+                         leaf: (Directory, Span<UInt8>) -> Void = { _, _ in }) -> Lookup {
         guard source.count < 1024 else { return .error(63) }
         if source.isEmpty && !allowEmpty { return .error(2) }
         var current = Node.dir(cwd)
@@ -1605,6 +1630,11 @@ struct Filesystem {
                 }
                 i = 0
             } else {
+                // Keep the actual spelling of the resolved leaf. Its inode
+                // alone cannot distinguish different hard links.
+                if i == path.count && match.directory == nil {
+                    leaf(dir, path.bytes.span.extracting(start..<i))
+                }
                 current = match
             }
         }
@@ -1724,22 +1754,50 @@ struct Filesystem {
         cwd = dir
     }
 
-    private func getcwd(_ address: UInt64, _ capacity: UInt64) -> ResultCode {
+    private func realpath(_ r: UserFrame, fd: Int, uid: UInt64) -> ResultCode {
+        guard UInt32(truncatingIfNeeded: r.x4) == 0 else { return .error(22) }
+        var parent = Directory.root
+        var name = TemporaryFile.Name()
+        let resolved = UserSpace.string(r.x1, limit: 1024, tooLong: Lookup.error(63)) { path in
+            resolve(path, at: fd, uid: uid) { dir, component in
+                parent = dir
+                name = TemporaryFile.Name(component)
+            }
+        }
+        // Release the input borrow before writing to a possibly aliased buffer.
+        switch resolved ?? .error(14) {
+        case .error(let e): return .error(e)
+        case .missing: return .error(2)
+        case .found(let entry):
+            // FreeBSD vn_fullpath_hardlink_any uses EINVAL below two
+            // bytes and ENOMEM for a path too long for the supplied buffer.
+            guard r.x3 >= 2 else { return .error(22) }
+            return copyPath(entry.directory ?? parent, leaf: name, address: r.x2,
+                            capacity: min(r.x3, 1024), short: 12)
+        }
+    }
+
+    private func copyPath(_ directory: Directory, leaf: TemporaryFile.Name = .init(),
+                          address: UInt64, capacity: UInt64, short: UInt64) -> ResultCode {
         func copy(_ name: Span<UInt8>) -> ResultCode {
-            let size = UInt64(name.count + 1)
-            guard capacity >= size else { return .error(34) }
+            let slash = leaf.count > 0 && directory != .root
+            let start = name.count + (slash ? 1 : 0)
+            let size = UInt64(start + leaf.count + 1)
+            guard capacity >= size else { return .error(short) }
             return UserSpace.write(address, size) { output in
                 for i in 0..<name.count { output[i] = name[i] }
-                output[name.count] = 0
+                if slash { output[name.count] = 47 }
+                for i in 0..<leaf.count { output[start + i] = leaf.bytes[i] }
+                output[start + leaf.count] = 0
             } ? .value(0) : .error(14)
         }
-        if let index = cwd.baseIndex { return BaseImage.path(index, copy) ?? .error(5) }
-        if let result = cwd.withStaticPath({ copy($0.utf8Span.span) }) { return result }
+        if let index = directory.baseIndex { return BaseImage.path(index, copy) ?? .error(5) }
+        if let result = directory.withStaticPath({ copy($0.utf8Span.span) }) { return result }
         // Build backwards in a fixed buffer. Follow the current parent
         // chain so renaming an ancestor is reflected in descendants' cwd.
         var buffer = InlineArray<1024, UInt8>(repeating: 0)
         var start = buffer.count
-        var dir = cwd
+        var dir = directory
         while case .scratch(let index) = dir {
             let name = Table.withVolume { $0[index].name }
             guard name.count > 0 else { return .error(2) }
@@ -1842,9 +1900,13 @@ struct Filesystem {
         }
     }
 
-    private func remove(_ entry: Node, directory: Bool, uid: UInt64) -> ResultCode {
+    private func remove(_ entry: Node, directory: Bool, pinned: Node?, uid: UInt64) -> ResultCode {
         if directory && entry.directory == nil { return .error(20) }
         if !directory && entry.directory != nil { return .error(1) }
+        // Hard links may name the same vnode through different slots.
+        if let pinned, pinned.mount != entry.mount || pinned.inode != entry.inode {
+            return .error(11) // EDEADLK
+        }
         guard let index = entry.temporaryIndex else { return .error(30) }
         if let e = removalError(index, uid: uid) { return .error(e) }
         if directory && !Self.empty(index) { return .error(66) } // ENOTEMPTY
@@ -1868,7 +1930,20 @@ struct Filesystem {
         return .value(0)
     }
 
-    private func rename(_ source: Lookup, _ target: Lookup, uid: UInt64) -> ResultCode {
+    // An exchange needs this check for each directory independently.
+    // Moving either one underneath itself would create a parent cycle.
+    private func moveError(_ index: Int, to parent: Int, uid: UInt64) -> UInt64? {
+        var ancestor = parent
+        while ancestor >= 0 {
+            if ancestor == index { return 22 }
+            ancestor = Table.withVolume { $0[ancestor].parent }
+        }
+        if Table.withVolume({ $0[index].parent }) == parent { return nil }
+        return Node.dir(.scratch(index)).access(2, uid: uid, groups: groups)
+    }
+
+    private func rename(_ source: Lookup, _ target: Lookup, uid: UInt64, flags: UInt32) -> ResultCode {
+        let exchange = flags == 2
         let from: Node
         switch source {
         case .missing: return .error(2)
@@ -1883,47 +1958,42 @@ struct Filesystem {
         switch target {
         case .error(let e): return .error(e)
         case .missing(let dir, let newName):
+            if exchange { return .error(2) }
             guard let destination = dir.temporaryParent else { return .error(30) }
             if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
             parent = destination
             name = newName
         case .found(let entry):
+            if flags == 1 { return .error(17) } // AT_RENAME_NOREPLACE, even for the same vnode
             guard let old = entry.temporaryIndex else { return .error(30) }
             if old == index { return .value(0) }
             #if XFCE
             if Table.withVolume({ ($0[old].linked ?? old) == ($0[index].linked ?? index) }) { return .value(0) }
             #endif
-            if from.directory == nil && entry.directory != nil { return .error(21) }
-            if from.directory != nil && entry.directory == nil { return .error(20) }
+            if !exchange {
+                if from.directory == nil && entry.directory != nil { return .error(21) }
+                if from.directory != nil && entry.directory == nil { return .error(20) }
+            }
             if let e = removalError(old, uid: uid) { return .error(e) }
-            if entry.directory != nil && !Self.empty(old) { return .error(66) }
+            if !exchange && entry.directory != nil && !Self.empty(old) { return .error(66) }
             (parent, name) = Table.withVolume { ($0[old].parent, $0[old].name) }
             replaced = old
         }
         guard Table.onDisk(parent) == Table.onDisk(index) else { return .error(18) } // EXDEV
-        if from.directory != nil {
-            var ancestor = parent
-            while ancestor >= 0 {
-                if ancestor == index { return .error(22) }
-                ancestor = Table.withVolume { $0[ancestor].parent }
-            }
-            if Table.withVolume({ $0[index].parent }) != parent,
-               let e = from.access(2, uid: uid, groups: groups) { return .error(e) }
+        if from.directory != nil, let e = moveError(index, to: parent, uid: uid) { return .error(e) }
+        if exchange, let other = replaced {
+            if Table.onDisk(index) { return .error(45) }
+            let (directory, destination) = Table.withVolume { ($0[other].isDirectory, $0[index].parent) }
+            if directory, let e = moveError(other, to: destination, uid: uid) { return .error(e) }
         }
         Table.access { table in
             guard table.notify.active > 0, !Table.onDisk(index) else { return }
-            let dir = table.volume[index].isDirectory
-            let cookie = table.notify.nextCookie()
-            #if XFCE
-            let inode = table.volume[index].linked ?? index
-            #else
-            let inode = index
-            #endif
-            table.notify.send(inode, Inotify.moveSelf, directory: dir)
-            table.notify.send(table.volume[index].parent, Inotify.movedFrom,
-                              directory: dir, name: table.volume[index].name, cookie: cookie)
-            table.notify.send(parent, Inotify.movedTo, directory: dir, name: name, cookie: cookie)
-            if let replaced { table.removing(replaced, replacing: true) }
+            table.moving(index, to: parent, name: name)
+            if let replaced {
+                if exchange {
+                    table.moving(replaced, to: table.volume[index].parent, name: table.volume[index].name)
+                } else { table.removing(replaced, replacing: true) }
+            }
         }
         Table.edit(index) { volume in
             if !Table.onDisk(index), let now = FileTime.now {
@@ -1933,14 +2003,21 @@ struct Filesystem {
                 if let replaced { volume[replaced].times.changed = now }
             }
             if let replaced {
-                #if XFCE
-                if let target = volume[replaced].linked {
-                    volume[target].opens -= 1
-                    volume[replaced].linked = nil
+                if exchange {
+                    // Swap only directory entries in one table borrow. Open
+                    // descriptors, descendants and attributes stay on their inodes.
+                    volume[replaced].parent = volume[index].parent
+                    volume[replaced].name = volume[index].name
+                } else {
+                    #if XFCE
+                    if let target = volume[replaced].linked {
+                        volume[target].opens -= 1
+                        volume[replaced].linked = nil
+                    }
+                    #endif
+                    volume[replaced].name.count = 0
+                    volume[replaced].parent = -1
                 }
-                #endif
-                volume[replaced].name.count = 0
-                volume[replaced].parent = -1
             }
             volume[index].parent = parent
             volume[index].name = name
@@ -2387,9 +2464,72 @@ struct Filesystem {
         return .error(24)
     }
 
-    // eventfd transfers one native 64-bit word, even when split over iovecs.
-    // Stage the value outside the shared table, then commit in one step.
-    private static func eventIO(_ r: UserFrame, slot: Int, semaphore: Bool, count: UInt64) -> ResultCode {
+    private mutating func newTimer(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        let clock = UInt32(truncatingIfNeeded: r.x0), flags = UInt32(truncatingIfNeeded: r.x1)
+        guard clock == 0 || clock == 4 || clock == 5, flags & ~(Self.closeOnExec | 4) == 0
+        else { return .error(22) }
+        guard (1000...16_000_000_000).contains(SystemInfo.frequency),
+              let origin = clock == 0 ? SystemInfo.bootEpoch : 0, origin <= UInt32.max else { return .error(5) }
+        for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+            guard let slot = Table.available() else { return .error(23) }
+            Table.access { table in
+                table.timers[slot] = TimerFD(inode: table.nextTimerInode, uid: uid, gid: groups.effective, epoch: origin)
+                table.nextTimerInode &+= 1
+            }
+            install(.timer(slot), flags: flags, at: fd, slot: slot)
+            return .value(UInt64(fd))
+        }
+        return .error(24)
+    }
+
+    private func timerControl(_ fd: Int, _ r: UserFrame) -> ResultCode {
+        var spec: TimerFD.Spec?
+        if r.x8 == 587 {
+            guard let request = UserSpace.read(r.x2, 32, { bytes in
+                TimerFD.Spec(interval: FileTime(seconds: Self.fileWord(bytes, 0), nanos: Self.fileWord(bytes, 8)),
+                             value: FileTime(seconds: Self.fileWord(bytes, 16), nanos: Self.fileWord(bytes, 24)))
+            }) else { return .error(14) }
+            guard UInt32(truncatingIfNeeded: r.x1) & ~3 == 0, request.valid else { return .error(22) }
+            spec = request
+        }
+        guard let file = node(fd) else { return .error(9) }
+        guard case .timer(let slot) = file else { return .error(22) }
+        return Table.access { $0.timers[slot]!.control(spec, absolute: r.x1 & 1 != 0,
+                                                      output: r.x8 == 587 ? r.x3 : r.x1) }
+    }
+
+    // Sleep on the open description. Another thread may replace the fd
+    // while the scheduler is waiting for a post-fork or duplicated handle.
+    func timerSlot(_ r: UserFrame) -> Int? {
+        guard r.x8 == 3 || r.x8 == 120, case .timer(let slot) = node(Int(Int32(truncatingIfNeeded: r.x0)))
+        else { return nil }
+        return slot
+    }
+
+    static func timerWait(_ slot: Int, retain: Bool, deadline: inout UInt64?) -> Bool {
+        guard let file = Table.file(slot), file.flags & 4 == 0 else { return false }
+        if retain { Table.retain(slot) }
+        let sample = Table.access { $0.timers[slot]!.sample() }
+        deadline = sample.count == 0 ? sample.deadline : clock_ticks()
+        return true
+    }
+
+    static func releaseTimer(_ slot: Int) { Table.release(slot) }
+
+    static func timerRead(_ slot: Int, _ r: UserFrame) -> ResultCode {
+        eventIO(r, slot: slot, semaphore: false, count: 0, timer: true)
+    }
+
+    private mutating func timerSample(_ slot: Int) -> TimerFD.Sample {
+        let sample = Table.access { $0.timers[slot]!.sample() }
+        if let due = sample.deadline { pollTimer = min(pollTimer ?? due, due) }
+        return sample
+    }
+
+    // Both timerfd and eventfd transfer one native 64-bit word across
+    // iovecs. FreeBSD timerfd consumes it before attempting copyout.
+    private static func eventIO(_ r: UserFrame, slot: Int, semaphore: Bool, count: UInt64,
+                                timer: Bool = false) -> ResultCode {
         let writing = r.x8 == 4 || r.x8 == 121
         var value: UInt64 = writing ? 0 : (semaphore ? 1 : count)
         struct Chunk {
@@ -2411,7 +2551,8 @@ struct Filesystem {
             if case .error = moved { return moved }
             guard case .value(8) = moved else { return .error(22) }
         }
-        if !writing && count == 0 { return .error(35) }
+        if timer { value = Table.access { $0.timers[slot]!.consume() } }
+        if !writing && (timer ? value : count) == 0 { return .error(35) }
         for offset in 0..<8 where chunks[offset].length != 0 {
             let part = chunks[offset]
             if writing {
@@ -2425,6 +2566,7 @@ struct Filesystem {
                 }) else { return .error(14) }
             }
         }
+        if timer { return .value(8) }
         guard value != .max else { return .error(22) }
         if writing && .max - count <= value { return .error(35) }
         Table.access {
@@ -2458,6 +2600,11 @@ struct Filesystem {
                 return Kqueue.Status(data: n, ready: n != 0, revision: table.notify.queues[i].revision)
             }
         }
+        if case .timer(let i) = file.node {
+            guard !writing else { return nil }
+            let sample = timerSample(i)
+            return Kqueue.Status(data: sample.count, ready: sample.count > 0, revision: sample.revision)
+        }
         if case .event = file.node {
             let data = writing ? UInt64.max - 1 - file.counter : file.counter
             return Kqueue.Status(data: data, ready: data > 0, revision: file.eventRevision)
@@ -2483,9 +2630,12 @@ struct Filesystem {
                          retry: Bool, now: UInt64, hz: UInt64) -> ResultCode? {
         guard let file = node(Int(Int32(truncatingIfNeeded: r.x0))) else { return .error(9) }
         guard case .kqueue(let index) = file else { return .error(22) }
-        return Kqueue.call(index, r, wait: &wait, wakeAt: &wakeAt, retry: retry, now: now, hz: hz) {
+        pollTimer = nil
+        let result = Kqueue.call(index, r, wait: &wait, wakeAt: &wakeAt, retry: retry, now: now, hz: hz) {
             eventStatus($0, writing: $1)
         }
+        if result == nil, let due = pollTimer { wakeAt = min(wakeAt ?? due, due) }
+        return result
     }
 
     // Shared, non-blocking readiness query for select and poll. A nil
@@ -2515,10 +2665,12 @@ struct Filesystem {
         case .event(let index, _):
             guard let count = Table.file(index)?.counter else { return 0x20 }
             return events & ((count > 0 ? 0x41 : 0) | (count < UInt64.max - 1 ? 4 : 0))
+        case .timer(let index):
+            return events & 0x41 != 0 && timerSample(index).count != 0 ? events & 0x41 : 0
         case .kqueue(let index):
-            var timer = pollTimer
+            var timer: UInt64?
             let ready = Kqueue.readable(index, now: clock_ticks(), next: &timer) { eventStatus($0, writing: $1) }
-            pollTimer = timer
+            if let timer { pollTimer = min(pollTimer ?? timer, timer) }
             return ready ? events & 0x41 : 0
         case .channel(let index, _, _): return Pipes.poll(index, events)
         case .ksem: return events & ~UInt16(0x1ff) == 0 ? events & 0x45 : 0x20
@@ -2908,6 +3060,8 @@ struct Filesystem {
         case 356...358, 371...373, 412...414, 437...439:
             return extendedAttribute(r, fd: fd, uid: uid)
         case 577: return specialDescriptor(r, uid: uid)
+        case 585: return newTimer(r, uid: uid)
+        case 586, 587: return timerControl(fd, r)
         case 593, 594: return watch(r, fd: fd, uid: uid)
         case 362: return newQueue(0, uid: uid)
         case 583: return newQueue(r.x0 & 0xffff_ffff, uid: uid)
@@ -2996,24 +3150,36 @@ struct Filesystem {
                 }
             }
         #endif
-        case 128, 501: // rename, renameat
-            let at = r.x8 == 501
+        case 128, 501, 602: // rename, renameat, renameat2
+            let at = r.x8 != 128
+            let flags = r.x8 == 602 ? UInt32(truncatingIfNeeded: r.x4) : 0
+            guard flags <= 2 else { return .error(22) } // NOREPLACE and EXCHANGE are exclusive
             let toFD = Int(Int32(truncatingIfNeeded: r.x2))
             return rename(lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, changingName: true),
                           lookup(at ? r.x3 : r.x1, at: at ? toFD : -100, uid: uid, changingName: true),
-                          uid: uid)
+                          uid: uid, flags: flags)
         case 60: // umask
             let previous = mask
             mask = r.x0 & 0o777
             return .value(previous)
-        case 10, 137, 503: // unlink, rmdir, unlinkat
-            let at = r.x8 == 503
-            if at && r.x2 != 0 && r.x2 != 0x800 { return .error(22) }
-            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, changingName: true) {
+        case 10, 137, 503, 568: // unlink, rmdir, unlinkat, funlinkat
+            let at = r.x8 == 503 || r.x8 == 568
+            let flags = at ? UInt32(truncatingIfNeeded: r.x8 == 568 ? r.x3 : r.x2) : 0
+            guard flags & ~0x2800 == 0 else { return .error(22) }
+            let directory = r.x8 == 137 || flags & 0x800 != 0
+            let expected = r.x8 == 568 ? Int(Int32(truncatingIfNeeded: r.x2)) : -200 // FD_NONE
+            var pinned: Node?
+            if expected != -200 {
+                guard let open = node(expected) else { return .error(9) }
+                guard open.mount != 5 else { return .error(22) }
+                pinned = open
+            }
+            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid,
+                          changingName: true, beneath: flags & 0x2000 != 0) {
             case .missing: return .error(2)
-            case .error(let e): return .error(e)
+            case .error(let e): return .error(e == 22 && !directory ? 1 : e)
             case .found(let entry):
-                return remove(entry, directory: r.x8 == 137 || (at && r.x2 == 0x800), uid: uid)
+                return remove(entry, directory: directory, pinned: pinned, uid: uid)
             }
         case 15, 16, 34, 35, 123, 124, 254, 274, 391, 490, 491, 540:
             return changeAttributes(r, fd: fd, uid: uid)
@@ -3065,7 +3231,8 @@ struct Filesystem {
                     return .value(0)
                 }
             }
-        case 326: return getcwd(r.x0, r.x1)
+        case 326: return copyPath(cwd, address: r.x0, capacity: r.x1, short: 34)
+        case 574: return realpath(r, fd: fd, uid: uid)
         case 569: // EINVAL requests the ordinary read/write fallback in cat and cp.
             let output = Int(Int32(truncatingIfNeeded: r.x2))
             guard node(fd) != nil, node(output) != nil else { return .error(9) }
@@ -3093,6 +3260,10 @@ struct Filesystem {
                 if r.x8 == 54 && r.x1 == 0x4004_667f {
                     return UserSpace.write(r.x2, 4) { $0.put(0, file.node.size, width: 4) } ? .value(0) : .error(14)
                 }
+            }
+            if case .timer(let slot) = file.node {
+                if r.x8 == 3 || r.x8 == 120 { return Self.timerRead(slot, r) }
+                if r.x8 == 54 && r.x1 != 0x8004_667e { return .error(25) }
             }
             if case .ksem = file.node {
                 switch r.x8 {
@@ -3375,7 +3546,7 @@ extension Filesystem {
         guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
               let file = Table.file(descriptor.slot) else { return .error(9) }
         switch file.node {
-        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem: break
+        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer: break
         case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
         default: return .error(45)
         }

@@ -87,7 +87,8 @@ enum SignalFrame {
     static func deliver(_ r: inout UserFrame, handler: UInt64, signal: UInt64,
                         maskLo: UInt64, maskHi: UInt64, trampoline: UInt64,
                         stack: (base: UInt64, size: UInt64, flags: UInt64) = (0, 0, 4),
-                        alternateTop: UInt64? = nil) -> Bool {
+                        alternateTop: UInt64? = nil, origin: UInt64 = 0,
+                        uid: UInt64 = 0, value: UInt64 = 0) -> Bool {
         // Keep the interrupted function's red zone intact and leave room
         // below the aligned frame for the trampoline's CALL return address.
         let top = alternateTop ?? r.sp
@@ -100,7 +101,10 @@ enum SignalFrame {
               UserSpace.write(frame, frameSize, { bytes in
             bytes.update(repeating: 0)
             bytes.storeWord(handler, at: 0)
-            bytes.storeWord(signal, at: info) // si_signo, SI_NOINFO
+            bytes.storeWord(signal, at: info)
+            bytes.storeWord(origin, at: info + 8) // si_code and si_pid
+            bytes.storeWord(uid, at: info + 16)
+            bytes.storeWord(value, at: info + 32)
             encode(&r, in: &bytes, at: context, maskLo: maskLo, maskHi: maskHi,
                    onStack: stack.flags == 1, clearReturn: false)
             bytes.storeWord(stack.base, at: context + 824) // uc_stack

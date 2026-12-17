@@ -86,6 +86,10 @@ flush_tlb:
     mov %cr3, %rax
     mov %rax, %cr3
     ret
+.global memory_fence
+memory_fence:
+    mfence
+    ret
 sync_code:
     push %rbx
     xor %eax, %eax

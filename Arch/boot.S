@@ -113,6 +113,10 @@ clean_code:
     cmp x0, x1
     b.lo 1b
 2:  ret
+.global memory_fence
+memory_fence:
+    dmb ish
+    ret
 sync_code:
     dsb ish
     ic iallu
