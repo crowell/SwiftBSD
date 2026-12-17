@@ -92,6 +92,7 @@ struct Scheduler {
 
     private var slots = InlineArray<17, Task?>(repeating: nil)
     private var root = 0
+    private var uuids = SystemInfo.UUIDGenerator()
 
     private func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
         ProcessInfo.call(r) { rows in
@@ -333,6 +334,7 @@ struct Scheduler {
                     return
                 }
                 result = status
+            case 392: result = uuids.generate(r.x0, count: r.x1 & 0xffff_ffff)
             case 431: // thr_exit, publish the join word before waking libthr
                 if r.x0 != 0 && ThreadStart.store(1, at: r.x0) {
                     _ = wake(task.process.pid, UserMutex.Key(r.x0), .max)

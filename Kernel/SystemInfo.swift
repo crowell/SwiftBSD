@@ -68,6 +68,45 @@ struct SystemInfo {
         #endif
     }
 
+    // uuidgen(2) returns native-endian struct uuid records. One instance
+    // belongs to the scheduler, shared across fork and exec on this CPU.
+    // A per-boot multicast node avoids depending on a network interface.
+    struct UUIDGenerator {
+        private var identity: UInt64?
+        private var next: UInt64 = 0
+
+        mutating func generate(_ address: UInt64, count: UInt64) -> ResultCode {
+            guard count > 0 && count <= 2048 else { return .error(22) }
+            let hz = SystemInfo.frequency
+            guard hz != 0, hz <= UInt64.max / 10_000_000,
+                  let epoch = SystemInfo.bootEpoch else { return .error(5) }
+            if identity == nil {
+                let bits = cpu_random()
+                guard bits != 0 else { return .error(5) }
+                // RFC variant in byte 8, multicast bit in byte 10.
+                identity = (bits & ~UInt64(0xc0)) | 0x10080
+            }
+            guard let node = identity else { return .error(5) }
+            let ticks = SystemInfo.monotonicTicks
+            let seconds = epoch &+ ticks / hz
+            let now = 0x01b2_1dd2_1381_4000 &+ seconds &* 10_000_000 &+ (ticks % hz) * 10_000_000 / hz
+            // Keep batches disjoint even if the counter hasn't advanced.
+            let first = max(next, now & 0x0fff_ffff_ffff_ffff)
+            guard first + count <= 1 << 60 else { return .error(5) }
+            guard UserSpace.write(address, count * 16, { bytes in
+                for i in 0..<Int(count) {
+                    let stamp = (first + UInt64(i)) | (1 << 60)
+                    for j in 0..<8 {
+                        bytes[16 * i + j] = UInt8(truncatingIfNeeded: stamp >> (8 * j))
+                        bytes[16 * i + 8 + j] = UInt8(truncatingIfNeeded: node >> (8 * j))
+                    }
+                }
+            }) else { return .error(14) }
+            next = first + count
+            return .value(0)
+        }
+    }
+
     private static func store(_ address: UInt64, _ value: UInt64, _ size: UInt64 = 8) -> Bool {
         UserSpace.write(address, size) { bytes in
             for i in 0..<bytes.count { bytes[i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
