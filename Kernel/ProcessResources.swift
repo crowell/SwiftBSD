@@ -34,6 +34,13 @@ struct ProcessResources {
     // midpoint preserves the default budget and timer preemption still wins.
     var sliceBudget: Int { (32 - Int(nice)) * (84 + Int(timesharePriority)) / 168 }
 
+    // The active thread's RTP_PRIO_NORMAL value uses the opposite direction
+    // to POSIX sched_priority. Scheduler switches it with the register set.
+    var normalPriority: UInt8 {
+        get { 167 - timesharePriority }
+        set { timesharePriority = 167 - newValue }
+    }
+
     // FreeBSD 15.2 sys/priority.h and kern/ksched.c. SCHED_OTHER spans
     // PRI_MIN_TIMESHARE...PRI_MAX_TIMESHARE (56...223) in reverse order.
     private static func maximumPriority(_ policy: UInt32) -> UInt8? {

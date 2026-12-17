@@ -7,8 +7,13 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/event.h>
+#include <sys/param.h>
+#include <sys/rtprio.h>
+#include <sys/sysctl.h>
 #include <sys/thr.h>
+#include <sys/user.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,6 +35,42 @@ static _Thread_local volatile sig_atomic_t received;
 static long parked_tid;
 
 static void
+thread_info(void)
+{
+    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    struct kinfo_proc rows[2];
+    struct rtprio original, value = { RTP_PRIO_NORMAL, 13 };
+    size_t length = sizeof(rows);
+    long tid;
+
+    CHECK(thr_self(&tid) == 0);
+    CHECK(thr_set_name(parked_tid, "abcdefghijklmnopqrstuv") == 0);
+    CHECK(rtprio_thread(RTP_LOOKUP, 0, &original) == 0);
+    CHECK(rtprio_thread(RTP_SET, tid, &value) == 0);
+    value.prio = 5;
+    CHECK(rtprio_thread(RTP_SET, parked_tid, &value) == 0);
+    CHECK(rtprio(RTP_LOOKUP, 0, &value) == 0 && value.prio == 13);
+    CHECK(rtprio(RTP_LOOKUP, getpid(), &value) == 0 && value.prio == 5);
+    CHECK(sysctl(mib, 4, rows, &length, NULL, 0) == 0 && length == sizeof(rows[0]));
+    CHECK(rows[0].ki_numthreads == 2);
+    mib[2] |= KERN_PROC_INC_THREAD;
+    length = sizeof(rows);
+    CHECK(sysctl(mib, 4, rows, &length, NULL, 0) == 0 && length == sizeof(rows));
+    int i = rows[0].ki_tid == tid ? 1 : 0;
+    CHECK(rows[i].ki_tid == parked_tid && rows[1 - i].ki_tid == tid);
+    CHECK(strcmp(rows[i].ki_tdname, "abcdefghijklmnop") == 0);
+    CHECK(strcmp(rows[i].ki_moretdname, "qrs") == 0);
+    CHECK(rows[i].ki_pri.pri_user == PRI_MIN_TIMESHARE + 5);
+    CHECK(rows[1 - i].ki_pri.pri_user == PRI_MIN_TIMESHARE + 13);
+    CHECK(thr_set_name(parked_tid, NULL) == 0);
+    CHECK(sysctl(mib, 4, rows, &length, NULL, 0) == 0 && rows[i].ki_tdname[0] == 0);
+    value.prio = 27;
+    CHECK(rtprio(RTP_SET, getpid(), &value) == 0);
+    CHECK(rtprio_thread(RTP_LOOKUP, tid, &value) == 0 && value.prio == 27);
+    CHECK(rtprio_thread(RTP_SET, tid, &original) == 0);
+}
+
+static void
 handle(int signal)
 {
     received = signal;
@@ -49,6 +90,8 @@ parked(void *unused)
     CHECK(sem_post(&ready) == 0);
     // A wake sent after sem_post but before thr_suspend is remembered.
     CHECK(thr_suspend(&timeout) == 0);
+    struct rtprio value;
+    CHECK(rtprio_thread(RTP_LOOKUP, 0, &value) == 0 && value.prio == 27);
     CHECK(received == 0);
     CHECK(pthread_sigmask(SIG_UNBLOCK, &set, NULL) == 0);
     CHECK(received == SIGUSR1);
@@ -239,9 +282,11 @@ main(void)
     CHECK(sigaction(SIGUSR1, &action, NULL) == 0);
     CHECK(pthread_create(&threads[0], NULL, parked, NULL) == 0);
     CHECK(sem_wait(&ready) == 0);
+    thread_info();
     CHECK(pthread_kill(threads[0], SIGUSR1) == 0);
     CHECK(thr_wake(parked_tid) == 0);
     CHECK(pthread_join(threads[0], NULL) == 0 && received == 0);
+    CHECK(thr_set_name(parked_tid, "gone") == -1 && errno == ESRCH);
     sigemptyset(&set);
     sigaddset(&set, SIGUSR1);
     CHECK(pthread_sigmask(SIG_BLOCK, &set, NULL) == 0);

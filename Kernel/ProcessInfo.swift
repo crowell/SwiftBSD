@@ -3,7 +3,15 @@
 struct ProcessInfo {
     typealias Terminal = (device: UInt64, foreground: UInt64)
     typealias Rows = ProcessSlots<Record?>
-    fileprivate typealias Command = InlineArray<20, UInt8> // COMMLEN + NUL
+    typealias Command = InlineArray<20, UInt8> // MAXCOMLEN + NUL
+    typealias ThreadSlots<Element> = InlineArray<64, Element>
+    struct Thread {
+        let pid: UInt64
+        let tid: UInt64
+        let name: Command?
+        let priority: UInt8 // relative to PRI_MIN_TIMESHARE
+        let runnable: Bool
+    }
     enum State: Equatable {
         case running, runnable, sleeping, stopped
         case zombie(UInt16) // wait status, including signal bits
@@ -14,6 +22,8 @@ struct ProcessInfo {
         var group: UInt64, session: UInt64
         var tty: Terminal?
         var state: State
+        var thread: Thread
+        let threadCount: Int
         fileprivate let command: Command
         fileprivate let nice: Int32
         fileprivate let loginClass: InlineArray<18, UInt8>
@@ -79,6 +89,9 @@ struct ProcessInfo {
                 put(388, 5, 1) // SZOMB
             }
             put(389, UInt64(truncatingIfNeeded: nice), 1)
+            // ki_tdname holds 16 bytes plus NUL, the tail is in ki_moretdname.
+            let name = thread.name ?? command
+            for i in 0..<19 { put(i < 16 ? 394 + i : 502 + i - 16, UInt64(name[i]), 1) }
             for i in 0..<command.count where base + 447 + i < bytes.count {
                 bytes[base + 447 + i] = command[i]
             }
@@ -91,8 +104,10 @@ struct ProcessInfo {
                 put(568, .max) // NOCPU
             }
             if groupOverflow { put(588, 0x8000_0000) } // KI_CRF_GRP_OVERFLOW
-            put(596, 1)        // ki_numthreads
-            put(600, pid)      // thr_self
+            put(596, UInt64(threadCount))
+            put(600, thread.tid)
+            put(604, 3, 1) // PRI_TIMESHARE
+            for i in 605...607 { put(i, 56 + UInt64(thread.priority), 1) }
             put(1072, 1)       // PS_INMEM
         }
     }
@@ -145,7 +160,8 @@ struct ProcessInfo {
     func record(pid: UInt64, ppid: UInt64, uid: UInt64, group: UInt64, session: UInt64,
                 tty: Terminal? = nil, state: State, nice: Int32 = 0, loginClass: Span<UInt8> = .init(),
                 realUID: UInt64? = nil, savedUID: UInt64? = nil, gid: UInt64? = nil,
-                realGID: UInt64? = nil, savedGID: UInt64? = nil, groups: Span<UInt32> = .init()) -> Record {
+                realGID: UInt64? = nil, savedGID: UInt64? = nil, groups: Span<UInt32> = .init(),
+                thread: Thread? = nil, threadCount: Int = 1) -> Record {
         var login = InlineArray<18, UInt8>(repeating: 0)
         for i in 0..<min(loginClass.count, login.count - 1) {
             if loginClass[i] == 0 { break }
@@ -157,14 +173,17 @@ struct ProcessInfo {
         ids[0] = UInt32(truncatingIfNeeded: effective)
         let copied = min(groups.count, ids.count - 1)
         for i in 0..<copied { ids[i + 1] = groups[i] }
+        let active = thread ?? Thread(pid: pid, tid: 100000 + pid, name: nil, priority: 83, runnable: true)
         return Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session,
-                      tty: tty, state: state, command: name, nice: nice, loginClass: login,
+                      tty: tty, state: state, thread: active, threadCount: threadCount,
+                      command: name, nice: nice, loginClass: login,
                       realUID: realUID ?? uid, savedUID: savedUID ?? uid,
                       realGID: realGID ?? effective, savedGID: savedGID ?? effective,
                       groups: ids, groupCount: 1 + copied, groupOverflow: copied < groups.count)
     }
 
-    static func call(_ r: UserFrame, populate: (inout Rows) -> Void) -> ResultCode? {
+    static func call(_ r: UserFrame,
+                     populate: (inout Rows, inout ThreadSlots<Thread?>, Bool) -> Void) -> ResultCode? {
         guard r.x8 == 202 else { return nil } // __sysctl
         let n = r.x1 & 0xffff_ffff
         guard n == 3 || n == 4 else { return nil }
@@ -173,7 +192,7 @@ struct ProcessInfo {
              n == 4 ? bytes.littleWord(at: 8) >> 32 : 0)
         }) else { return .error(14) }
         guard mib.0 == (14 << 32 | 1) else { return nil } // CTL_KERN, KERN_PROC
-        // One thread per process. The INC_THREAD variants select the same rows.
+        let includeThreads = mib.1 == 0 || mib.1 & 0x10 != 0 // KERN_PROC_ALL, INC_THREAD
         let selector = mib.1 & ~0x10
         switch selector {
         case 0: guard n == 3 && mib.1 == 0 else { return .error(22) }
@@ -184,13 +203,14 @@ struct ProcessInfo {
         guard r.x4 == 0 else { return .error(1) } // read-only
         // Common libc and rc sysctls do not need a process table snapshot.
         var rows = Rows(repeating: nil)
-        populate(&rows)
+        var peers = ThreadSlots<Thread?>(repeating: nil)
+        populate(&rows, &peers, includeThreads)
         var running: Record?
         var count = 0
         for i in 0..<rows.count {
             guard let record = rows[i] else { continue }
             if record.state == .running { running = record }
-            if record.matches(selector, mib.2) { count += 1 }
+            if record.matches(selector, mib.2) { count += includeThreads ? record.threadCount : 1 }
         }
         if selector == 1 && count == 0 { return .error(3) } // ESRCH
         let size = UInt64(count * Record.size)
@@ -206,6 +226,16 @@ struct ProcessInfo {
                     guard let record = rows[i], record.matches(selector, mib.2) else { continue }
                     record.encode(&bytes, at: base, running: running)
                     base += Record.size
+                    guard includeThreads && record.threadCount > 1 else { continue }
+                    for j in 0..<peers.count {
+                        if base >= bytes.count { break }
+                        guard let peer = peers[j], peer.pid == record.pid else { continue }
+                        var row = record
+                        row.thread = peer
+                        if row.state != .stopped { row.state = peer.runnable ? .runnable : .sleeping }
+                        row.encode(&bytes, at: base, running: running)
+                        base += Record.size
+                    }
                 }
             }) { return .error(14) }
         }

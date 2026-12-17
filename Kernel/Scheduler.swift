@@ -24,9 +24,11 @@ struct Scheduler {
         var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
         var wakePending = false
+        var name: ProcessInfo.Command?
+        var priority: UInt8 = 83
     }
 
-    private var threads = InlineArray<64, Thread?>(repeating: nil)
+    private var threads = ProcessInfo.ThreadSlots<Thread?>(repeating: nil)
     private var peerCount = 0
     private var nextID: UInt64 = 100100
 
@@ -36,6 +38,7 @@ struct Scheduler {
         var state = State.ready
         var retry = false
         var threadID: UInt64?
+        var threadName: ProcessInfo.Command?
         var tid: UInt64 { threadID ?? (100000 + process.pid) }
         var cursor = 0
         var peers = 0
@@ -47,10 +50,13 @@ struct Scheduler {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
                        alternate: process.signals.alternate, saved: process.signals.saved,
-                       pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending)
+                       pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
+                       name: threadName, priority: process.resources.normalPriority)
             }
             set {
                 threadID = newValue.tid
+                threadName = newValue.name
+                process.resources.normalPriority = newValue.priority
                 frame = newValue.frame
                 state = newValue.state
                 retry = newValue.retry
@@ -92,7 +98,11 @@ struct Scheduler {
                                     tty: process.fs.controllingTTY, state: stopped ? .stopped : status,
                                     nice: process.resources.nice, loginClass: process.resources.loginClass.span,
                                     realUID: ids.realUID, savedUID: ids.savedUID, gid: ids.groups.effective,
-                                    realGID: ids.realGID, savedGID: ids.savedGID, groups: groups)
+                                    realGID: ids.realGID, savedGID: ids.savedGID, groups: groups,
+                                    thread: .init(pid: process.pid, tid: tid, name: threadName,
+                                                  priority: process.resources.normalPriority,
+                                                  runnable: status == .runnable || status == .running),
+                                    threadCount: peers + 1)
             }
         }
     }
@@ -104,9 +114,16 @@ struct Scheduler {
     private var uuids = SystemInfo.UUIDGenerator()
 
     private func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
-        ProcessInfo.call(r) { rows in
+        ProcessInfo.call(r) { rows, peers, includeThreads in
             for i in 0..<slots.count { rows[i] = slots[i]?.record(running: false) }
             rows[Int(current.process.pid) - 1] = current.record(running: true)
+            guard includeThreads && peerCount != 0 else { return }
+            for i in 0..<threads.count {
+                guard let t = threads[i] else { continue }
+                let ready: Bool
+                if case .ready = t.state { ready = true } else { ready = false }
+                peers[i] = .init(pid: t.pid, tid: t.tid, name: t.name, priority: t.priority, runnable: ready)
+            }
         }
     }
 
@@ -414,6 +431,8 @@ struct Scheduler {
                 return
             case 432:
                 result = ThreadStart.store(task.tid, at: r.x0) ? .value(0) : .error(14)
+            case 464: result = setThreadName(r, &task)
+            case 166, 466: result = rtprio(r, &task)
             case 455:
                 result = startThread(&task)
             case 454:
@@ -481,6 +500,7 @@ struct Scheduler {
                     #endif
                     discardThreads(&task)
                     task.threadID = nil
+                    task.threadName = nil
                     task.wakePending = false
                     task.execed = true
                     terminalEvents(&task)
@@ -809,7 +829,8 @@ extension Scheduler {
             nextID += 1
             task.peers += 1
             peerCount += 1
-            threads[i] = Thread(pid: task.process.pid, tid: id, frame: frame, mask: task.process.signals.block)
+            threads[i] = Thread(pid: task.process.pid, tid: id, frame: frame, mask: task.process.signals.block,
+                                priority: task.process.resources.normalPriority)
             return .value(0)
         }
         return .error(35)
@@ -829,6 +850,105 @@ extension Scheduler {
             found += 1
         }
         return found
+    }
+
+    private mutating func setThreadName(_ r: UserFrame, _ task: inout Task) -> ResultCode {
+        // FreeBSD copies first, truncating a long name at MAXCOMLEN. NULL
+        // clears the name, distinct from a new thread's inherited p_comm.
+        var name = ProcessInfo.Command(repeating: 0)
+        if r.x1 != 0 {
+            for i in 0..<name.count {
+                let (address, overflow) = r.x1.addingReportingOverflow(UInt64(i))
+                guard !overflow, let byte = UserSpace.read(address, 1, { $0[0] }) else { return .error(14) }
+                if byte == 0 { break }
+                if i < name.count - 1 { name[i] = byte }
+            }
+        }
+        let id = r.x0 & 0xffff_ffff
+        if id == task.tid { task.threadName = name; return .value(0) }
+        for i in 0..<threads.count where threads[i]?.tid == id && threads[i]?.pid == task.process.pid {
+            threads[i]?.name = name
+            return .value(0)
+        }
+        return .error(3)
+    }
+
+    // rtprio(0 PID) and rtprio_thread(0 LWP) both address the caller alone.
+    // An explicit PID selects the highest priority on lookup and all LWPs on set.
+    private mutating func rtprio(_ r: UserFrame, _ task: inout Task) -> ResultCode {
+        let id = r.x1 & 0xffff_ffff
+        let all = r.x8 == 166 && id != 0
+        var pid = task.process.pid
+        var peer: Int?
+        if all {
+            pid = id
+        } else if id != 0 && id != task.tid {
+            pid = 0
+            for i in 0..<slots.count where slots[i]?.tid == id {
+                pid = UInt64(i + 1)
+                break
+            }
+            if pid == 0 {
+                for i in 0..<threads.count where threads[i]?.tid == id {
+                    pid = threads[i]!.pid
+                    peer = i
+                    break
+                }
+            }
+        }
+        guard pid > 0 && pid <= slots.count else { return .error(3) }
+        let index = Int(pid - 1)
+        let own = pid == task.process.pid
+        if !own {
+            guard let state = slots[index]?.state else { return .error(3) }
+            if case .zombie = state { return .error(3) }
+        }
+        switch r.x0 & 0xffff_ffff {
+        case 0: // RTP_LOOKUP. Processes share a single visibility domain.
+            var priority = own ? task.process.resources.normalPriority : slots[index]!.process.resources.normalPriority
+            if let peer { priority = threads[peer]!.priority }
+            if all {
+                for i in 0..<threads.count where threads[i]?.pid == pid {
+                    priority = min(priority, threads[i]!.priority)
+                }
+            }
+            return UserSpace.write(r.x2, 4) { bytes in
+                bytes[0] = 3 // RTP_PRIO_NORMAL
+                bytes[1] = 0
+                bytes[2] = priority
+                bytes[3] = 0
+            } ? .value(0) : .error(14)
+        case 1:
+            let uid = task.process.uid
+            if !own && uid != 0 {
+                let target = slots[index]!.process.credentials.realUID
+                guard uid == target || task.process.credentials.realUID == target else { return .error(1) }
+            }
+            guard let request = UserSpace.read(r.x2, 4, { bytes in
+                (UInt16(bytes[0]) | UInt16(bytes[1]) << 8, UInt16(bytes[2]) | UInt16(bytes[3]) << 8)
+            }) else { return .error(14) }
+            switch request.0 & ~8 { // PRI_BASE strips the FIFO bit
+            case 2, 4:
+                guard uid == 0 else { return .error(1) }
+                return .error(request.1 > 31 ? 22 : 45) // no realtime or idle policies
+            case 3:
+                guard request.0 == 3, request.1 <= 167 else { return .error(22) }
+            default: return .error(22)
+            }
+            let value = UInt8(request.1)
+            if let peer {
+                threads[peer]?.priority = value
+            } else if own {
+                task.process.resources.normalPriority = value
+            } else {
+                slots[index]?.process.resources.normalPriority = value
+            }
+            if all {
+                for i in 0..<threads.count where threads[i]?.pid == pid { threads[i]?.priority = value }
+            }
+            return .value(0)
+        default: return .error(22)
+        }
     }
 
     private mutating func wakeThread(_ id: UInt64, _ task: inout Task) -> ResultCode {

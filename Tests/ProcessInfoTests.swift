@@ -50,6 +50,7 @@ struct ProcessInfoTests {
     static func main() {
         var info = ProcessInfo()
         var rows = ProcessInfo.Rows(repeating: nil)
+        var peer: ProcessInfo.Thread?
         info.rename(Array("/sbin/init".utf8).span)
         rows[0] = info.record(pid: 1, ppid: 0, uid: 0, group: 0, session: 0, state: .sleeping)
         info.rename(Array("/bin/sh".utf8).span)
@@ -63,9 +64,10 @@ struct ProcessInfoTests {
         func query(_ selector: UInt64 = 8, _ argument: UInt64? = nil) -> ResultCode? {
             request.x1 = argument == nil ? 3 : 4
             UserSpace.put(16, selector | (argument ?? 0) << 32)
-            return ProcessInfo.call(request) {
+            return ProcessInfo.call(request) { output, peers, includeThreads in
                 snapshots += 1
-                $0 = rows
+                output = rows
+                if includeThreads { peers[63] = peer }
             }
         }
         func name(_ row: UInt64) -> String {
@@ -99,7 +101,8 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64 + 2 * 1088 + 560) == 34)
         precondition(UserSpace.word(64 + 1088 + 388) & 255 == 3)
         precondition(UserSpace.word(64 + 2 * 1088 + 388) & 255 == 2)
-        precondition(UserSpace.word(64 + 2 * 1088 + 596) == (3 << 32 | 1))
+        precondition(UserSpace.word(64 + 2 * 1088 + 596) == (100003 << 32 | 1))
+        precondition(UserSpace.word(64 + 2 * 1088 + 394) == 0x7370) // ps
         precondition(UserSpace.word(64 + 3 * 1088) == 0xaaaa_aaaa_aaaa_aaaa)
         precondition(query(3, 2) == .value(0) && UserSpace.word(32) == 2176)
         precondition(query(4, 34) == .value(0) && UserSpace.word(32) == 2176)
@@ -204,6 +207,24 @@ struct ProcessInfoTests {
         precondition(query() == .error(14))
 
         request = UserFrame()
+        let main = ProcessInfo.Thread(pid: 3, tid: 100003, name: nil, priority: 83, runnable: true)
+        var threadName = ProcessInfo.Command(repeating: 0)
+        for i in 0..<19 { threadName[i] = UInt8(65 + i) }
+        peer = .init(pid: 3, tid: 100103, name: threadName, priority: 5, runnable: false)
+        rows[16] = info.record(pid: 3, ppid: 2, uid: 1000, group: 3, session: 2, state: .running,
+                               thread: main, threadCount: 2)
+        precondition(query(1, 3) == .value(0) && UserSpace.word(32) == 1088)
+        precondition(query(0) == .value(0) && UserSpace.word(32) == 5 * 1088)
+        request.x2 = 64
+        precondition(query(17, 3) == .value(0) && UserSpace.word(32) == 2176)
+        precondition(UserSpace.word(64 + 596) == (100003 << 32 | 2))
+        precondition(UserSpace.word(64 + 1088 + 596) == (100103 << 32 | 2))
+        precondition(UserSpace.word(64 + 1088 + 604) & 0xffff_ffff == 0x3d3d3d03)
+        precondition(UserSpace.word(64 + 1088 + 388) & 255 == 3)
+        precondition(UserSpace.word(64 + 1088 + 394) == 0x4847464544434241)
+        precondition(UserSpace.word(64 + 1088 + 502) & 0xffff_ffff == 0x535251)
+        peer = nil
+        request.x2 = 0
         let count = UInt64(rows.count)
         for i in 0..<rows.count {
             rows[i] = info.record(pid: UInt64(i + 1), ppid: UInt64(i), uid: 0, group: 0, session: 0,

@@ -1,5 +1,9 @@
 // FreeBSD 15.2 libc scheduling calls on SwiftBSD's single virtual CPU.
+#include <sys/types.h>
 #include <sys/resource.h>
+#include <sys/rtprio.h>
+#include <sys/thr.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <sched.h>
 #include <stdio.h>
@@ -18,6 +22,8 @@ int
 main(void)
 {
     struct rlimit files;
+    struct rtprio prio;
+    long tid;
     struct sched_param original, current, requested;
     struct timespec quantum;
     pid_t self = getpid();
@@ -41,6 +47,38 @@ main(void)
     requested.sched_priority = 37;
     CHECK(sched_setparam(self, &requested) == 0);
     CHECK(sched_getparam(0, &current) == 0 && current.sched_priority == 37);
+    CHECK(thr_self(&tid) == 0 && thr_set_name(tid, "sched") == 0);
+    CHECK(thr_set_name(0, NULL) == -1 && errno == ESRCH);
+    CHECK(thr_set_name(0, (const char *)-1) == -1 && errno == EFAULT);
+    CHECK(rtprio_thread(RTP_LOOKUP, tid, &prio) == 0);
+    CHECK(prio.type == RTP_PRIO_NORMAL && prio.prio == 130);
+    CHECK(rtprio_thread(RTP_SET, -1, NULL) == -1 && errno == ESRCH);
+    CHECK(rtprio_thread(RTP_SET, 0, NULL) == -1 && errno == EFAULT);
+    CHECK(rtprio_thread(RTP_LOOKUP, 0, NULL) == -1 && errno == EFAULT);
+    CHECK(rtprio_thread(2, tid, &prio) == -1 && errno == EINVAL);
+    prio.prio = 168;
+    CHECK(rtprio_thread(RTP_SET, tid, &prio) == -1 && errno == EINVAL);
+    prio = (struct rtprio){ RTP_PRIO_FIFO, 1 };
+    int denied = geteuid() == 0 ? EOPNOTSUPP : EPERM;
+    CHECK(rtprio_thread(RTP_SET, 0, &prio) == -1 && errno == denied);
+    CHECK(rtprio_thread(RTP_LOOKUP, 0, &prio) == 0 && prio.prio == 130);
+    if (geteuid() == 0) {
+        int status;
+        pid_t child = fork();
+        CHECK(child != -1);
+        if (child == 0) {
+            CHECK(thr_set_name(tid, "foreign") == -1 && errno == ESRCH);
+            CHECK(rtprio_thread(RTP_LOOKUP, tid, &prio) == 0 && prio.prio == 130);
+            CHECK(rtprio_thread(RTP_SET, tid, &prio) == 0);
+            CHECK(setuid(1001) == 0);
+            CHECK(rtprio_thread(RTP_SET, tid, &prio) == -1 && errno == EPERM);
+            CHECK(rtprio(RTP_SET, self, &prio) == -1 && errno == EPERM);
+            prio = (struct rtprio){ RTP_PRIO_IDLE, 1 };
+            CHECK(rtprio_thread(RTP_SET, 0, &prio) == -1 && errno == EPERM);
+            _exit(0);
+        }
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
     requested.sched_priority = -1;
     CHECK(sched_setparam(0, &requested) == -1 && errno == EINVAL);
     requested.sched_priority = 1;
