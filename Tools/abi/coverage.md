@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 194 | 5 | 215 |
-| native | arm64 | 414 | 193 | 5 | 216 |
+| native | amd64 | 414 | 196 | 5 | 213 |
+| native | arm64 | 414 | 195 | 5 | 214 |
 | legacy | amd64 | 85 | 2 | 0 | 83 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -422,8 +422,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 590 | `fchroot` | absent | absent | — |
 | 591 | `setcred` | absent | absent | — |
 | 592 | `exterrctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 593 | `inotify_add_watch_at` | absent | absent | — |
-| 594 | `inotify_rm_watch` | absent | absent | — |
+| 593 | `inotify_add_watch_at` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 594 | `inotify_rm_watch` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 595 | `getgroups` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 596 | `setgroups` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 597 | `jail_attach_jd` | absent | absent | — |

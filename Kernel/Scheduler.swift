@@ -83,21 +83,31 @@ struct Scheduler {
         // PROC_PDEATHSIG is not inherited across fork. Our exec path never
         // elevates set-ID executables, so ordinary exec preserves it.
         var deathSignal: UInt64 = 0
+        var enforceOnExec = false
 
         mutating func procctl(_ r: UserFrame) -> ResultCode {
             guard r.x0 & 0xffff_ffff == 0, r.x1 == 0 || r.x1 == process.pid else { return .error(22) }
             switch r.x2 & 0xffff_ffff {
-            case 11: // PROC_PDEATHSIG_CTL
+            case 11, 21: // PROC_PDEATHSIG_CTL and PROC_WXMAP_CTL
                 guard let n = UserSpace.read(r.x3, 4, { b in
                     UInt64(b[0]) | UInt64(b[1]) << 8 | UInt64(b[2]) << 16 | UInt64(b[3]) << 24
                 }) else { return .error(14) }
+                if r.x2 & 0xffff_ffff == 21 {
+                    // A process can request enforcement for its next exec.
+                    // Never weaken the current mapper to permit writable code.
+                    if n == 1 { return .error(45) }
+                    guard n == 2 else { return .error(22) }
+                    enforceOnExec = true
+                    return .value(0)
+                }
                 guard n <= 128 else { return .error(22) }
                 deathSignal = n
                 return .value(0)
             case 12: // PROC_PDEATHSIG_STATUS
                 return UserSpace.write(r.x3, 4) { $0.put(0, deathSignal, width: 4) } ? .value(0) : .error(14)
             case 22: // PROC_WXMAP_STATUS, W+X denied by the mapper for all processes
-                return UserSpace.write(r.x3, 4) { $0.put(0, 0x8000_0000, width: 4) } ? .value(0) : .error(14)
+                let flags: UInt64 = enforceOnExec ? 0x8000_0002 : 0x8000_0000
+                return UserSpace.write(r.x3, 4) { $0.put(0, flags, width: 4) } ? .value(0) : .error(14)
             default: return .error(45)
             }
         }
@@ -167,6 +177,7 @@ struct Scheduler {
             guard UserSpace.clone(into: i) else { return .error(12) }
             var child = Task(process: parent.process, frame: parent.frame)
             child.extended = parent.extended
+            child.enforceOnExec = parent.enforceOnExec
             child.process.ppid = pid
             child.process.pid = UInt64(i + 1)
             child.process.fs.onFork()
@@ -551,6 +562,7 @@ struct Scheduler {
                     task.threadName = nil
                     task.wakePending = false
                     task.extended = ExtendedError()
+                    task.enforceOnExec = false
                     task.execed = true
                     terminalEvents(&task)
                     wakeIO()
@@ -621,6 +633,7 @@ struct Scheduler {
                 return
             default:
                 result = task.process.dispatch(r)
+                if Filesystem.takeNotificationWake() { wakeIO() }
                 if case .error(32) = result {
                     let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
                                    (r.x8 == 28 && r.x2 & 0x20000 != 0) // MSG_NOSIGNAL

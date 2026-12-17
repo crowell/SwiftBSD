@@ -555,6 +555,7 @@ struct Filesystem {
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
         case kqueue(Int)
+        case notify(Int, uid: UInt32, gid: UInt32)
         case event(Int, semaphore: Bool)
         case pty(Int, master: Bool)
 
@@ -630,6 +631,7 @@ struct Filesystem {
             #endif
             case .pty(let i, let master): UInt64((master ? 72 : 64) + i)
             case .kqueue(let i): UInt64(1024 + i)
+            case .notify(let i, _, _): UInt64(1536 + i)
             case .event(let i, _): UInt64(2048 + i)
             case .channel(let index, _, _): UInt64(256 + index)
             }
@@ -639,6 +641,8 @@ struct Filesystem {
             if case .dir(let dir) = self { return dir }
             return nil
         }
+
+        var watchIndex: Int? { temporaryIndex ?? directory?.temporaryParent }
 
         var temporaryIndex: Int? {
             switch self {
@@ -665,7 +669,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
             #endif
-            case .channel, .kqueue, .event: 5
+            case .channel, .kqueue, .event, .notify: 5
             default: 1
             }
         }
@@ -692,6 +696,7 @@ struct Filesystem {
             #endif
             if case .kqueue = self { return true }
             if case .event = self { return true }
+            if case .notify = self { return true }
             if case .channel = self { return true }
             return device
         }
@@ -719,6 +724,7 @@ struct Filesystem {
             #endif
             case .pty: 0o020600
             case .kqueue: 0
+            case .notify: 0o100400
             case .event: 0o010000
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
             case .dir(.tmp), .dir(.varTmp): 0o041777
@@ -811,6 +817,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             if case .local(let i, _, _) = self { return Table.access { $0.local.count(i) } }
             #endif
+            if case .notify(let i, _, _) = self { return Table.access { $0.notify.queues[i].bytes } }
             if case .channel(let i, _, _) = self { return Pipes.count(i) }
             if case .temporary(let i) = self { return Table.withVolume { UInt64($0[i].size) } }
             return contents { UInt64($0.count) } ?? 0
@@ -865,6 +872,13 @@ struct Filesystem {
                 } else {
                     blocks = (length + 4095) / 4096
                 }
+            }
+            if case .notify(let i, let uid, let gid) = self {
+                links = 0
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                blocks = Table.access { UInt64($0.notify.queues[i].count) }
+                ioSize = 272
             }
             if self == .random || self == .console { links = 2 }
             #if GRAPHICS && FRAMEBUFFER && MULTIUSER
@@ -1036,6 +1050,45 @@ struct Filesystem {
         private var logMounted = false
         private var varTmpMounted = false
         var volume = Volume(repeating: TemporaryFile())
+        var notify = Inotify()
+
+        // Record the inode event and a named event for each linked parent.
+        // A detached slot has no directory through which to deliver events.
+        mutating func report(_ index: Int, _ event: UInt32) {
+            guard notify.active != 0, !Self.onDisk(index) else { return }
+            let directory = index < 0 || volume[index].isDirectory
+            notify.send(index, event, directory: directory)
+            if index < 0 { return }
+            if volume[index].name.count > 0 {
+                notify.send(volume[index].parent, event, directory: directory, name: volume[index].name)
+            }
+            #if XFCE
+            if !directory && volume[index].opens != 0 {
+                for i in 0..<volume.count where volume[i].linked == index {
+                    notify.send(volume[i].parent, event, directory: false, name: volume[i].name)
+                }
+            }
+            #endif
+        }
+
+        mutating func removing(_ i: Int, replacing: Bool = false) {
+            guard notify.active != 0, !Self.onDisk(i) else { return }
+            let directory = volume[i].isDirectory
+            #if XFCE
+            let inode = volume[i].linked ?? i
+            var last = i == inode || volume[inode].name.count == 0
+            for j in 0..<volume.count where j != i && volume[j].linked == inode { last = false }
+            if !directory { notify.send(inode, Inotify.attrib, directory: false) }
+            if last { notify.send(inode, Inotify.deleteSelf, directory: directory) }
+            #else
+            if !directory { notify.send(i, Inotify.attrib, directory: false) }
+            notify.send(i, Inotify.deleteSelf, directory: directory)
+            #endif
+            if !replacing {
+                notify.send(volume[i].parent, Inotify.delete, directory: directory, name: volume[i].name)
+            }
+        }
+
         #if NETWORK && LOCAL_SOCKETS
         var local = LocalStreams()
         #endif
@@ -1046,6 +1099,7 @@ struct Filesystem {
         #endif
 
         mutating func modified(_ index: Int) {
+            report(index, Inotify.modify)
             if !Self.onDisk(index), let now = FileTime.now { volume[index].times.touch(now) }
         }
 
@@ -1188,6 +1242,9 @@ struct Filesystem {
                     table.files[slot]?.references -= 1
                     return
                 }
+                if let i = file.node.watchIndex {
+                    table.report(i, file.flags & 3 == 0 ? Inotify.closeRead : Inotify.closeWrite)
+                }
                 // A channel endpoint and a temporary inode each take one
                 // reference per open description, independent of aliases.
                 switch file.node {
@@ -1207,6 +1264,7 @@ struct Filesystem {
                 #endif
                 case .pty(let i, let master): Pseudoterminal.withPair(i) { $0.close(master: master) }
                 case .kqueue(let i): Kqueue.release(i)
+                case .notify(let i, _, _): table.notify.close(i)
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
                 default: break
@@ -1686,6 +1744,7 @@ struct Filesystem {
                     if parent >= 0 { table.volume[parent].times.touch(now) }
                 }
                 table.volume[i].size = 0
+                if !disk { table.notify.send(parent, Inotify.create, directory: directory, name: name) }
                 return .found(directory ? .dir(.scratch(i)) : .temporary(i))
             }
             return .error(28) // ENOSPC
@@ -1753,6 +1812,7 @@ struct Filesystem {
         if directory && !Self.empty(index) { return .error(66) } // ENOTEMPTY
         // An open fd or a cwd still pins the slot. Once unlinked it
         // cannot be used to create children or reach a recycled parent.
+        Table.access { $0.removing(index) }
         Table.edit(index) { volume in
             let parent = volume[index].parent
             if parent >= 0, !Table.onDisk(index), let now = FileTime.now {
@@ -1811,6 +1871,21 @@ struct Filesystem {
             }
             if Table.withVolume({ $0[index].parent }) != parent,
                let e = from.access(2, uid: uid, groups: groups) { return .error(e) }
+        }
+        Table.access { table in
+            guard table.notify.active > 0, !Table.onDisk(index) else { return }
+            let dir = table.volume[index].isDirectory
+            let cookie = table.notify.nextCookie()
+            #if XFCE
+            let inode = table.volume[index].linked ?? index
+            #else
+            let inode = index
+            #endif
+            table.notify.send(inode, Inotify.moveSelf, directory: dir)
+            table.notify.send(table.volume[index].parent, Inotify.movedFrom,
+                              directory: dir, name: table.volume[index].name, cookie: cookie)
+            table.notify.send(parent, Inotify.movedTo, directory: dir, name: name, cookie: cookie)
+            if let replaced { table.removing(replaced, replacing: true) }
         }
         Table.edit(index) { volume in
             if !Table.onDisk(index), let now = FileTime.now {
@@ -1984,6 +2059,7 @@ struct Filesystem {
             guard Pseudoterminal.withPair(i, { $0.openSlave() }) else { return .error(6) }
         }
         install(entry, flags: flags, at: target, slot: slot, lock: lock)
+        if let i = entry.watchIndex { Table.access { $0.report(i, Inotify.open) } }
         return .value(UInt64(target))
     }
 
@@ -2065,7 +2141,10 @@ struct Filesystem {
             } ? .value(UInt64(n)) : .error(14)
         }
         let result = file.node.contents(copy) ?? .error(9)
-        if count != 0, case .value = result { file.node.accessed() }
+        if count != 0, case .value(let n) = result {
+            file.node.accessed()
+            if n != 0, let i = file.node.watchIndex { Table.access { $0.report(i, Inotify.access) } }
+        }
         return result
     }
 
@@ -2112,12 +2191,60 @@ struct Filesystem {
             return .error(14)
         }
         file.node.accessed()
+        if count > 0, let i = file.node.watchIndex { Table.access { $0.report(i, Inotify.access) } }
         return .value(UInt64(count))
     }
 
-    private mutating func specialDescriptor(_ r: UserFrame) -> ResultCode {
+    static func takeNotificationWake() -> Bool {
+        Table.access { table in
+            guard table.notify.wake else { return false }
+            table.notify.wake = false
+            return true
+        }
+    }
+
+    private func watch(_ r: UserFrame, fd: Int, uid: UInt64) -> ResultCode {
+        let mask = UInt32(truncatingIfNeeded: r.x3)
+        if r.x8 == 593 && !Inotify.valid(mask) { return .error(22) }
+        guard let descriptor = node(fd) else { return .error(9) }
+        guard case .notify(let index, _, _) = descriptor else { return .error(22) }
+        if r.x8 == 594 {
+            return Table.access { table in
+                let result = table.notify.queues[index].remove(UInt32(truncatingIfNeeded: r.x1))
+                if case .value = result { table.notify.wake = true }
+                return result
+            }
+        }
+        let dir = Int(Int32(truncatingIfNeeded: r.x1))
+        switch lookup(r.x2, at: dir, uid: uid, follow: mask & Inotify.noFollow == 0) {
+        case .error(let e): return .error(e)
+        case .missing: return .error(2)
+        case .found(let entry):
+            if let e = entry.access(4, uid: uid, groups: groups) { return .error(e) }
+            if mask & Inotify.onlyDirectory != 0 && entry.directory == nil { return .error(20) }
+            guard let i = entry.watchIndex, !Table.onDisk(i),
+                  entry.directory != nil || entry.mode & 0o170000 == 0o100000 else { return .error(45) }
+            return Table.access { $0.notify.queues[index].watch(i, mask) }
+        }
+    }
+
+    private mutating func specialDescriptor(_ r: UserFrame, uid: UInt64) -> ResultCode {
         let kind = UInt32(truncatingIfNeeded: r.x0)
-        if kind == 2 { return .error(45) } // SPECIALFD_INOTIFY
+        if kind == 2 { // SPECIALFD_INOTIFY
+            guard r.x2 == 4 else { return .error(22) }
+            guard let flags = UserSpace.read(r.x1, 4, { bytes in
+                UInt32(bytes[0]) | UInt32(bytes[1]) << 8 | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
+            }) else { return .error(14) }
+            guard flags & ~(Self.closeOnExec | 4) == 0 else { return .error(22) }
+            for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+                guard let slot = Table.available(), let i = Table.access({ $0.notify.allocate() })
+                else { return .error(23) }
+                install(.notify(i, uid: UInt32(truncatingIfNeeded: uid), gid: UInt32(truncatingIfNeeded: groups.effective)),
+                        flags: flags, at: fd, slot: slot)
+                return .value(UInt64(fd))
+            }
+            return .error(24)
+        }
         guard kind == 1, r.x2 == 8 else { return .error(22) }
         guard let request = UserSpace.read(r.x1, 8, { Self.fileWord($0, 0) }) else { return .error(14) }
         let flags = UInt32(request >> 32)
@@ -2196,6 +2323,13 @@ struct Filesystem {
         if case .pty(let i, let master) = file.node {
             return Pseudoterminal.withPair(i) { $0.status(master: master, writing: writing) }
         }
+        if case .notify(let i, _, _) = file.node {
+            if writing { return nil }
+            return Table.access { table in
+                let n = table.notify.queues[i].bytes
+                return Kqueue.Status(data: n, ready: n != 0, revision: table.notify.queues[i].revision)
+            }
+        }
         if case .event = file.node {
             let data = writing ? UInt64.max - 1 - file.counter : file.counter
             return Kqueue.Status(data: data, ready: data > 0, revision: file.eventRevision)
@@ -2247,6 +2381,8 @@ struct Filesystem {
         #endif
         case .pty(let i, let master):
             return Pseudoterminal.withPair(i) { $0.poll(master: master, events: events) }
+        case .notify(let i, _, _):
+            return Table.access { $0.notify.queues[i].count > 0 ? events & 0x41 : 0 }
         case .event(let index, _):
             guard let count = Table.file(index)?.counter else { return 0x20 }
             return events & ((count > 0 ? 0x41 : 0) | (count < UInt64.max - 1 ? 4 : 0))
@@ -2333,6 +2469,7 @@ struct Filesystem {
             default: return false
             }
         #endif
+        case .notify: return r.x8 == 3
         case .event: return r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121
         case .pty: return r.x8 == 3 || r.x8 == 4 || r.x8 == 121
         case .console: return r.x8 == 3
@@ -2396,6 +2533,7 @@ struct Filesystem {
         }
         if let i = entry.temporaryIndex {
             Table.edit(i) { $0[i].attributes = attributes }
+            Table.access { $0.report(i, Inotify.attrib) }
         } else {
             Table.access { $0.terminal = attributes }
         }
@@ -2540,6 +2678,7 @@ struct Filesystem {
             }
             volume[i].times.changed = stamp
         }
+        Table.access { $0.report(i, Inotify.attrib) }
         return .value(0)
     }
 
@@ -2633,7 +2772,8 @@ struct Filesystem {
                 return .value(UInt64(i))
             }
             return .error(24)
-        case 577: return specialDescriptor(r)
+        case 577: return specialDescriptor(r, uid: uid)
+        case 593, 594: return watch(r, fd: fd, uid: uid)
         case 362: return newQueue(0)
         case 583: return newQueue(r.x0 & 0xffff_ffff)
         case 135: return socketpair(r, uid: uid)
@@ -2715,6 +2855,7 @@ struct Filesystem {
                         $0[new].linked = index
                         $0[index].opens += 1
                     }
+                    Table.access { $0.notify.send(index, Inotify.attrib, directory: false) }
                     return .value(0)
                 default: return .error(5)
                 }
@@ -2812,6 +2953,12 @@ struct Filesystem {
         case 3, 4, 6, 41, 54, 90, 92, 95, 120, 121, 289, 290, 475, 476, 478, 480, 550, 554:
             guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                   let file = Table.file(handle.slot) else { return .error(9) }
+            if case .notify(let index, _, _) = file.node {
+                if r.x8 == 3 { return Table.access { $0.notify.queues[index].read(r.x1, r.x2) } }
+                if r.x8 == 54 && r.x1 == 0x4004_667f {
+                    return UserSpace.write(r.x2, 4) { $0.put(0, file.node.size, width: 4) } ? .value(0) : .error(14)
+                }
+            }
             if case .event(let index, let semaphore) = file.node,
                r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 {
                 return Self.eventIO(r, slot: index, semaphore: semaphore, count: file.counter)

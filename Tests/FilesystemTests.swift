@@ -510,6 +510,7 @@ struct FSTests {
         precondition(call(542, 3000, 0) == .value(0))
         for i in owners.indices { owners[i].onExit() }
         fs.onExit()
+        notifications()
         advisoryLocks()
         fileOperations()
         localSockets()
@@ -518,6 +519,76 @@ struct FSTests {
         timestamps()
         try fullFilesystem()
         print("Filesystem tests passed")
+    }
+
+    static func notifications() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        let word = UserSpace.word
+        let cwd: UInt64 = 0xffff_ff9c
+        func path(_ str: String) -> UInt64 {
+            let bytes = Array(str.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+            return 1
+        }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0, uid: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: number), uid: uid)
+        }
+        UserSpace.memory.replaceSubrange(400..<404, with: [UInt8(1), 0, 0, 0])
+        precondition(call(577, 2, 400, 4) == .error(22))
+        precondition(call(577, 2, 400, 8) == .error(22))
+        precondition(call(577, 2, 8190, 4) == .error(14))
+        UserSpace.memory[400] = 0
+        precondition(call(577, 2, 400, 4) == .value(3))
+        let read = UserFrame(x0: 3, x1: 512, x2: 1200, x3: 0, x4: 0, x5: 0, x8: 3)
+        precondition(fs.call(read) == .error(35) && fs.shouldBlock(read))
+        precondition(call(593, 4, cwd, path("/tmp"), 256) == .error(9))
+        precondition(call(593, 0, cwd, 1, 256) == .error(22))
+        for invalid in [UInt64(0), 0x3000_0100, 0x4000_0100, 0x8000] {
+            precondition(call(593, 3, cwd, 1, invalid) == .error(22))
+        }
+        precondition(call(593, 3, cwd, path("/etc"), 256) == .error(45))
+        precondition(call(593, 3, cwd, path("/tmp/missing"), 256) == .error(2))
+        precondition(call(593, 3, cwd, path("/tmp"), 0x8000_0100) == .value(1))
+        precondition(call(5, path("/tmp/name"), 0xa02, 0o600) == .value(4))
+        precondition(call(593, 3, cwd, 1, 2, uid: 1000) == .error(13))
+        precondition(call(593, 3, cwd, 1, 0x0100_0002) == .error(20))
+        precondition(call(594, 3, 1) == .error(22)) // one-shot watch retired
+        precondition(fs.readiness(3, 5) == 1 && Filesystem.takeNotificationWake())
+        precondition(!Filesystem.takeNotificationWake())
+        precondition(call(3, 3, 8190, 99) == .error(14)) // copyout failure leaves the queue intact
+        precondition(call(3, 3, 512, 23) == .error(22))
+        precondition(call(3, 3, 512, 39) == .value(24))
+        precondition(word(512, 4) == 1 && word(516, 4) == 256 && word(524, 4) == 8)
+        precondition(UserSpace.text(528) == "name" && word(532, 4) == 0)
+        precondition(call(3, 3, 512, 16) == .value(16) && word(516, 4) == 0x8000)
+        precondition(call(593, 3, cwd, 1, 6) == .value(2))
+        precondition(call(4, 4, 512, 1) == .value(1))
+        precondition(call(4, 4, 512, 1) == .value(1)) // same event coalesces
+        precondition(call(123, 4, 0o644) == .value(0))
+        precondition(fs.call(read) == .value(32))
+        precondition(word(516, 4) == 2 && word(532, 4) == 4)
+        precondition(call(6, 4) == .value(0) && call(10, 1) == .value(0))
+        precondition(fs.call(read) == .value(32) && word(532, 4) == 0x8000)
+
+        // A duplicated descriptor retains its queue after the original closes.
+        precondition(call(41, 3) == .value(4) && call(6, 3) == .value(0))
+        precondition(call(593, 4, cwd, path("/tmp"), 0x300) == .value(3))
+        for _ in 0..<18 {
+            precondition(call(136, path("/tmp/d"), 0o700) == .value(0))
+            precondition(call(137, 1) == .value(0))
+        }
+        precondition(call(3, 4, 512, 1200) == .value(32 * 20 + 16))
+        precondition(word(516, 4) == 0x4000_0100 && word(536, 4) == 0x4000_0200)
+        precondition(word(1152, 4) == 0xffff_ffff && word(1156, 4) == 0x4000)
+        precondition(fs.readiness(4, 5) == 0 && call(6, 4) == .value(0))
+        UserSpace.memory[400] = 4
+        for _ in 0..<20 {
+            precondition(call(577, 2, 400, 4) == .value(3))
+            precondition(fs.call(read) == .error(35) && !fs.shouldBlock(read))
+            precondition(call(6, 3) == .value(0))
+        }
     }
 
     static func advisoryLocks() {
