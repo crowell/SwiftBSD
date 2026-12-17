@@ -315,7 +315,7 @@ struct SystemInfo {
         // _SC_PHYS_PAGES is the total number of managed frames across
         // processes, independent of current use and reserved boot memory.
         case .availPages: return number(UInt64(FrameAllocator.capacity), 8)
-        case .argMax: return number(3328)
+        case .argMax: return number(15616)
         case .groups: return number(64)
         case .byteOrder: return number(1234)
         case .ostype: return string("FreeBSD")

@@ -200,9 +200,12 @@ image-world-uefi:
 
 .PHONY: multi-user multi-user-x86_64
 smoke-login: COMMAND = python3 Tests/boot.py --login
-multi-user smoke-login: .build/multi.elf .build/base.img $(QEMU_DEP)
+.build/site.img: Tools/pack-base.py .build/rescue Config/rc.conf Config/fstab
+	python3 Tools/pack-base.py --site Config .build/base.txz $@
+
+multi-user smoke-login: .build/multi.elf .build/site.img $(QEMU_DEP)
 	$(COMMAND) $(QEMU) $(subst 512M,2G,$(QFLAGS)) -kernel $< \
-	    -device loader,file=.build/base.img,addr=0x80000000,force-raw=on
+	    -device loader,file=.build/site.img,addr=0x80000000,force-raw=on
 multi-user-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile multi-user
 
@@ -224,6 +227,7 @@ check-login:
 check-all:
 	$(MAKE) check
 	$(MAKE) check-world
+	$(MAKE) check-site
 	$(MAKE) smoke-world-uefi
 	$(MAKE) check-login
 
@@ -248,3 +252,9 @@ audit-base: .build/base-executables .build/base.img
 .PHONY: check-intel
 check-intel:
 	$(MAKE) -f Arch/uefi/Makefile check-intel
+
+.PHONY: check-site
+check-site: .build/base.img .build/site.img
+	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/base.img .build/x86_64/site.img
+	python3 Tests/verify-site.py .build/base.img .build/site.img
+	python3 Tests/verify-site.py .build/x86_64/base.img .build/x86_64/site.img

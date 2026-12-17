@@ -16,6 +16,8 @@ ARCHIVES = {
     "832a89c513861f73a8e5c13ef36be481dc06e4d3375c82c306ec76c239437a17": 62,
 }
 LIMIT = 1 << 30
+SITE_FILES = ("rc.conf", "fstab")
+SITE_LIMIT = 64 * 1024
 HEADER = struct.Struct("<4sIIIII")
 ENTRY = struct.Struct("<8I2H3I")
 
@@ -75,6 +77,43 @@ def payloads(source, output):
     return nodes
 
 
+def site_files(directory, archive, output):
+    if {p.name for p in directory.iterdir()} != set(SITE_FILES):
+        raise ValueError("site directory must contain exactly rc.conf and fstab")
+    files = {}
+    for name in SITE_FILES:
+        path = directory / name
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"site file must be a regular file: {path}")
+        if path.samefile(archive) or (output.exists() and path.samefile(output)):
+            raise ValueError(f"site file aliases archive or output: {path}")
+        with path.open("rb") as source:
+            data = source.read(SITE_LIMIT + 1)
+        if len(data) > SITE_LIMIT:
+            raise ValueError(f"site file exceeds {SITE_LIMIT} bytes: {path}")
+        files[name] = data
+    return files
+
+
+def add_site(nodes, output, files):
+    # Fixed guest paths and metadata. Never replace an archive entry,
+    # including a symlink or a hard link, with local configuration.
+    for name in SITE_FILES:
+        member = tarfile.TarInfo(f"./etc/{name}")
+        path = absolute(member.name)
+        if path in nodes:
+            raise ValueError(f"site file would replace distribution entry {path!r}")
+        data = files[name]
+        member.uid = member.gid = member.mtime = 0
+        member.mode = 0o644
+        member.size = len(data)
+        output.write(bytes(-output.tell() % 4096))
+        if output.tell() + member.size >= LIMIT:
+            raise ValueError("site data exceeds the image limit")
+        nodes[path] = Node(member, output.tell(), member.size)
+        output.write(data)
+
+
 def index_nodes(nodes):
     # Resolve hard links after reading the complete archive. Sharing a Node
     # shares the canonical inode, metadata and bytes, but each path stays unique.
@@ -117,7 +156,7 @@ def index_nodes(nodes):
     return {path: i for i, path in enumerate(order)}
 
 
-def pack(source, output):
+def pack(source, output, site=None):
     digest = hashlib.sha256()
     for block in iter(lambda: source.read(1 << 20), b""):
         digest.update(block)
@@ -127,6 +166,8 @@ def pack(source, output):
     source.seek(0)
     output.write(bytes(HEADER.size))
     nodes = payloads(source, output)
+    if site is not None:
+        add_site(nodes, output, site)
     indices = index_nodes(nodes)
     output.write(bytes(-output.tell() % 8))
     table = output.tell()
@@ -158,14 +199,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--site", type=Path, metavar="DIR",
+                        help="add DIR/rc.conf and DIR/fstab under /etc")
     args = parser.parse_args()
-    if args.archive.resolve() == args.output.resolve():
+    if args.archive.resolve() == args.output.resolve() or (
+            args.output.exists() and args.archive.samefile(args.output)):
         parser.error("input and output must be distinct")
+    site = site_files(args.site, args.archive, args.output) if args.site is not None else None
     with args.archive.open("rb") as source:
         with tempfile.NamedTemporaryFile(dir=args.output.parent, delete=False) as output:
             temp = Path(output.name)
             try:
-                count, size = pack(source, output)
+                count, size = pack(source, output, site)
                 output.flush()
                 temp.replace(args.output)
             finally:

@@ -13,14 +13,12 @@ struct StackCanary {
 }
 
 // Copy argv then envp before replacing the old address space. Each appended
-// string costs its bytes, a NUL and an eight-byte pointer in the stack page.
+// string costs its bytes, a NUL and an eight-byte pointer on the stack.
 struct ExecArguments {
-    fileprivate static let auxBytes = 40 * 16   // AT_COUNT slots, sys/sys/elf_common.h
-    fileprivate static let ps = 4096 - 32       // struct ps_strings, sys/sys/exec.h
-
-    // Room below ps_strings, minus auxv, canary, one page size, argc and two nulls.
+    // Four pages less ps_strings, auxv, canary, one page size, argc and two
+    // null pointers (32 + 640 + 64 + 8 + 24 bytes).
     // Charge the pointers against this budget without storing a second vector.
-    fileprivate private(set) var storage = InlineArray<3328, UInt8>(repeating: 0)
+    fileprivate private(set) var storage = InlineArray<15616, UInt8>(repeating: 0)
     fileprivate private(set) var used = 0
     fileprivate private(set) var argc = 0
     fileprivate private(set) var envc = 0
@@ -124,9 +122,13 @@ struct ExecArguments {
     }
 }
 
-// FreeBSD arm64 crt1 reads argc at x0, followed by argv, envp and ELF auxv.
-// Use one page at the top of the stack. The stack grows down from its base.
+// FreeBSD crt1 receives a pointer to argc, followed by argv, envp and ELF
+// auxv. The supplied buffer ends at the top of the fixed user stack.
 enum InitialStack {
+    private static let page = 4096
+    private static let auxBytes = 40 * 16 // AT_COUNT slots, sys/sys/elf_common.h
+    static let maximumBytes = 4 * page
+
     static func make(_ bytes: inout MutableSpan<UInt8>, base: UInt64, image: ELFImage, canary: StackCanary,
                      program: StaticString, argument: StaticString?, second: StaticString?) -> UInt64? {
         var arguments = ExecArguments()
@@ -142,21 +144,27 @@ enum InitialStack {
 
     static func make(_ bytes: inout MutableSpan<UInt8>, base: UInt64, image: ELFImage, canary: StackCanary,
                      arguments: borrowing ExecArguments) -> UInt64? {
-        guard bytes.count == 4096, base & 4095 == 0, base <= UInt64.max - 4096,
+        guard bytes.count >= page, bytes.count <= maximumBytes, bytes.count % page == 0,
+              base % UInt64(page) == 0, base <= UInt64.max - UInt64(bytes.count),
               arguments.argc > 0 else { return nil }
-        let top = base + 4096
+        let top = base + UInt64(bytes.count)
         let argc = arguments.argc
         let envc = arguments.envc
-        let argv = 8
+        let guardBytes = canary.words.count * 8
+        let stringCount = arguments.used + (arguments.execPathSize ?? 0)
+        let vectors = (argc + envc + 3) * 8 // argc, pointers, two terminators
+        let ps = bytes.count - 32 // struct ps_strings, sys/sys/exec.h
+        let required = vectors + auxBytes + 8 + guardBytes + stringCount
+        guard required <= ps else { return nil }
+        // Start on the highest page boundary with room for all initial data.
+        // Leave the lower pages untouched and ps_strings fixed at top - 32.
+        let startOffset = (ps - required) & ~(page - 1)
+        let argv = startOffset + 8
         let envp = argv + (argc + 1) * 8
         var aux = envp + (envc + 1) * 8
-        let pageSizes = aux + ExecArguments.auxBytes
-        let ps = ExecArguments.ps
+        let pageSizes = aux + auxBytes
         let guardBase = pageSizes + 8
-        let guardBytes = canary.words.count * 8
         let strings = guardBase + guardBytes
-        let stringCount = arguments.used + (arguments.execPathSize ?? 0)
-        guard stringCount <= ps - strings else { return nil }
 
         func word(_ at: Int, _ value: UInt64) {
             for i in 0..<8 {
@@ -164,7 +172,7 @@ enum InitialStack {
             }
         }
 
-        word(0, UInt64(argc))
+        word(startOffset, UInt64(argc))
         let path = base + UInt64(strings)
         var slot = argv
         var start = 0
@@ -225,6 +233,6 @@ enum InitialStack {
         entry(35, top)                  // AT_USRSTACKBASE
         entry(36, 2 * 1024 * 1024)      // AT_USRSTACKLIM
         entry(0, 0)                     // AT_NULL
-        return base
+        return base + UInt64(startOffset)
     }
 }

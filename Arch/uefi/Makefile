@@ -12,6 +12,7 @@ OVMF_VARS_FORMAT ?= $(if $(filter $(UTM)/%,$(OVMF_VARS)),qcow2,raw)
 QEMU_X86 ?= $(if $(shell command -v qemu-system-x86_64),qemu-system-x86_64,$(OUT)/utm-qemu)
 TARGET := -target x86_64-pc-windows-msvc
 BASE := .build/x86_64/base.img
+SITE := .build/x86_64/site.img
 RAM := 1G
 CPU := max,-avx,-fsgsbase
 
@@ -24,7 +25,7 @@ world-image: $(OUT)/Full.img
 $(OUT):
 	mkdir -p $@
 
-.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf .build/x86_64/Full.elf .build/x86_64/Multi.elf $(BASE): refresh
+.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf .build/x86_64/Full.elf .build/x86_64/Multi.elf $(BASE) $(SITE): refresh
 	$(MAKE) -f Arch/x86_64/Makefile $@
 
 $(OUT)/esp.bin: .build/x86_64/SwiftBSD.elf
@@ -38,8 +39,9 @@ $(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin $(OUT)/Full.bin $(OUT)/
 $(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/x86_64/preflight.inc Arch/uefi/Makefile
 	$(CLANG) $(TARGET) -DPAYLOAD='"$(OUT)/$*.bin"' -c $< -o $@
 
-$(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(BASE))))
-$(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj: $(BASE)
+$(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(filter $(BASE) $(SITE),$^))))
+$(OUT)/Full.loader.obj: $(BASE)
+$(OUT)/Multi.loader.obj: $(SITE)
 $(OUT)/%.loader.obj: Arch/uefi/loader.c Arch/uefi/Makefile | $(OUT)
 	$(CLANG) $(TARGET) $(LOADER_FLAGS) -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
 	    -Wall -Wextra -Werror -c $< -o $@
@@ -53,9 +55,10 @@ $(OUT)/utm-qemu: Tools/utm-qemu.c | $(OUT)
 	clang -Wall -Wextra -Werror $< -F$(UTM)/Frameworks -Wl,-rpath,$(UTM)/Frameworks \
 	    -framework qemu-x86_64-softmmu -o $@
 
-$(OUT)/Full.img $(OUT)/Multi.img: $(BASE)
+$(OUT)/Full.img: $(BASE)
+$(OUT)/Multi.img: $(SITE)
 $(OUT)/%.img: $(OUT)/%/$(APP) Arch/uefi/pack.py
-	python3 Arch/uefi/pack.py $< $@ $(filter $(BASE),$^)
+	python3 Arch/uefi/pack.py $< $@ $(filter $(BASE) $(SITE),$^)
 
 .PRECIOUS: $(OUT)/%/$(APP)
 run: $(OUT)/esp.img

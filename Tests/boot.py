@@ -54,6 +54,9 @@ if world:
                  b'/sbin/sysctl hw.pagesize\n/usr/bin/basename /usr/bin/full-tree\n'
                  b'test -f /etc/rc.d/NETWORKING && test -f /usr/share/misc/termcap && '
                  b'test -L /etc/termcap && echo base-ok\n')
+if login:
+    commands += (b"test -r /etc/rc.conf && test -r /etc/fstab && echo site-ok\n"
+                 b"/sbin/rcorder /etc/rc.d/* 2>/dev/null | /usr/bin/grep '^/etc/rc.d/mountcritlocal$'\n")
 if init:
     commands = b'\necho "pid=$$ parent=$PPID"\n' + commands + b'/usr/bin/id\n/bin/ps -axo pid,ppid,comm\n/sbin/reboot -pq\n'
 else:
@@ -64,7 +67,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     output = b""
     sent = False
     user_sent = False
-    deadline = time.monotonic() + (180 if world else 120)
+    deadline = time.monotonic() + (300 if login else 180 if world else 120)
     try:
         while time.monotonic() < deadline:
             if not select.select([guest.stdout], [], [], 1)[0]:
@@ -108,6 +111,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         if login:
             required = [b"pid=3 parent=2", b"System halted",
                         b"uid=0(root) gid=0(wheel) groups=0(wheel),5(operator)"]
+            required += [b"Starting file system checks:", b"site-ok", b"/etc/rc.d/mountcritlocal"]
             records = [b"1 0 init", b"2 1 login", b"3 2 sh", b"4 3 ps"]
         required += [b"got=woke result=0", b"timeout=142", b"foreground-ok", b"fg-exit=0", b"stop-kill=137"]
         for record in records:

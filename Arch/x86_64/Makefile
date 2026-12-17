@@ -105,8 +105,11 @@ $(OUT)/multi-kernel.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
 $(OUT)/Multi.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/multi-kernel.o
 .PHONY: smoke-login
 smoke-login: COMMAND = python3 Tests/boot.py --login
-multi-user smoke-login: $(OUT)/Multi.img $(OUT)/base.img $(MACHINE)
-	$(COMMAND) $(subst 768M,2G,$(BOOT)) -device loader,file=$(OUT)/base.img,addr=0x40000000,force-raw=on
+$(OUT)/site.img: Tools/pack-base.py $(OUT)/rescue Config/rc.conf Config/fstab
+	python3 Tools/pack-base.py --site Config $(OUT)/base.txz $@
+
+multi-user smoke-login: $(OUT)/Multi.img $(OUT)/site.img $(MACHINE)
+	$(COMMAND) $(subst 768M,2G,$(BOOT)) -device loader,file=$(OUT)/site.img,addr=0x40000000,force-raw=on
 
 .PHONY: check-vm
 $(OUT)/vm.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h $(ARCH)/Makefile | $(OUT)
