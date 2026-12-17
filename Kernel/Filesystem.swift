@@ -3765,6 +3765,7 @@ struct Filesystem {
             guard let entry = node(i) else { continue }
             switch entry {
             case .console, .null, .zero, .random, .tty, .pty, .jail: break
+            case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
             default: return false
             }
         }

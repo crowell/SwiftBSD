@@ -23,6 +23,53 @@
 #define STR(k, v) KEY(k), {(v), sizeof(v)}
 #define FLAG(k) KEY(k), {NULL, 0}
 
+// Execute the release tools directly. In particular jls and jail use
+// libjail's sysctl metadata rather than supplying literal iovec layouts.
+static int
+run(char *const argv[], const char *first, const char *second)
+{
+    int fd[2], status;
+    if (pipe(fd) < 0) return 0;
+    pid_t child = fork();
+    if (child == 0) {
+        close(fd[0]);
+        if (dup2(fd[1], STDOUT_FILENO) < 0) _exit(111);
+        close(fd[1]);
+        execv(argv[0], argv);
+        _exit(112);
+    }
+    close(fd[1]);
+    char buf[1024];
+    size_t used = 0;
+    ssize_t n;
+    while (used < sizeof(buf) - 1 &&
+        (n = read(fd[0], buf + used, sizeof(buf) - 1 - used)) > 0)
+        used += n;
+    close(fd[0]);
+    buf[used] = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || status != 0)
+        return 0;
+    fputs(buf, stdout);
+    return strstr(buf, first) && strstr(buf, second);
+}
+
+static int
+utility_lifecycle(void)
+{
+    char *create[] = {"/usr/sbin/jail", "-c", "name=tooltest", "path=/",
+        "host.hostname=begin", "persist", NULL};
+    char *modify[] = {"/usr/sbin/jail", "-m", "name=tooltest",
+        "host.hostname=changed", NULL};
+    char *execute[] = {"/usr/sbin/jexec", "tooltest", "/bin/hostname", NULL};
+    char *remove[] = {"/usr/sbin/jail", "-r", "tooltest", NULL};
+    if (!run(create, "", "")) return 0;
+    int ok = run(modify, "", "") && run(execute, "changed\n", "");
+    if (!run(remove, "", "")) return 0;
+    char name[] = "tooltest";
+    struct iovec absent[] = {STR("name", name)};
+    return ok && jail_get(absent, nitems(absent), 0) == -1 && errno == ENOENT;
+}
+
 static int
 inside(int mode, int id, int jd, const char *path, int parent)
 {
@@ -67,6 +114,13 @@ main(void)
 {
     char dir[] = "/tmp/jails.XXXXXX", buf[256] = {0}, host[256] = {0};
     int id, jd = -1, persist = -1, parent = getpid(), marker;
+    char ident[64];
+    size_t size = sizeof(ident);
+    const char *stock = getenv("STOCK_FREEBSD_TEST");
+    if ((!stock || strcmp(stock, "1") != 0) &&
+        (sysctlbyname("kern.ident", ident, &size, NULL, 0) < 0 ||
+         size != sizeof("SwiftBSD") || memcmp(ident, "SwiftBSD", size) != 0))
+        return 1;
     CHECK(mkdtemp(dir) && chdir(dir) == 0);
     marker = open("marker", O_CREAT | O_EXCL | O_RDWR, 0600);
     CHECK(marker >= 0 && close(marker) == 0 && chdir("/") == 0);
@@ -85,6 +139,10 @@ main(void)
     CHECK(!strcmp(host, "initial") && persist == 1);
     struct iovec update[] = {INT("jid", id), STR("host.hostname", "swift.test")};
     CHECK(jail_set(update, nitems(update), JAIL_UPDATE) == id);
+    char *query[] = {"/usr/sbin/jls", "-j", "swift", "name", "host.hostname",
+        "path", "persist", NULL};
+    char *all[] = {"/usr/sbin/jls", NULL};
+    CHECK(run(query, "swift swift.test", dir) && run(all, "swift.test", dir));
     int next = 0, actual = 0;
     struct iovec list[] = {INT("lastjid", next), INT("jid", actual), FLAG("name")};
     CHECK(jail_get(list, nitems(list), 0) == id && actual == id);
@@ -110,7 +168,28 @@ main(void)
         if (!child) _exit(inside(i, id, jd, dir, parent));
         CHECK(waitpid(child, &status, 0) == child && status == 0);
     }
+    // Check the host's view of a live member and force removal while it
+    // sleeps. A single inherited pipe synchronizes the observation.
+    int ready[2], status;
+    CHECK(pipe(ready) == 0);
+    pid_t member = fork();
+    CHECK(member >= 0);
+    if (!member) {
+        close(ready[0]);
+        if (jail_attach(id) < 0 || write(ready[1], "!", 1) != 1) _exit(123);
+        sleep(5);
+        _exit(124);
+    }
+    close(ready[1]);
+    CHECK(read(ready[0], buf, 1) == 1 && close(ready[0]) == 0);
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, member};
+    struct kinfo_proc kp;
+    size = sizeof(kp);
+    CHECK(sysctl(mib, nitems(mib), &kp, &size, NULL, 0) == 0 && size == sizeof(kp));
+    CHECK(kp.ki_jid == id);
     CHECK(jail_remove_jd(jd) == 0);
+    CHECK(waitpid(member, &status, 0) == member && WIFSIGNALED(status) &&
+        WTERMSIG(status) == SIGKILL);
     pfd.fd = jd;
     CHECK(poll(&pfd, 1, 500) == 1 && (pfd.revents & POLLHUP));
     CHECK(jail_get(byfd, nitems(byfd), JAIL_USE_DESC) == -1 && errno == ENOENT);
@@ -139,6 +218,7 @@ main(void)
     CHECK(jail_set(drop, nitems(drop), JAIL_UPDATE) == fixed);
     CHECK(jail_get(hold, 2, 0) == -1 && errno == ENOENT);
     CHECK(chdir(dir) == 0 && unlink("marker") == 0 && chdir("/") == 0 && rmdir(dir) == 0);
+    CHECK(utility_lifecycle());
     puts("jails probe passed");
     return 0;
 }

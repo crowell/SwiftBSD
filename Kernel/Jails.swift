@@ -40,7 +40,7 @@ struct Jails {
     }
 
     private enum Key: Int {
-        case jid, last, name, path, host, persist, nopersist, desc, parent, children, maximum, dying, errmsg
+        case jid, last, name, path, host, persist, nopersist, desc, parent, children, maximum, dying, errmsg, ipv4, ipv6
         static func parse(_ name: Span<UInt8>) -> Key? {
             if name.equals("jid") { return .jid }
             if name.equals("lastjid") { return .last }
@@ -55,6 +55,8 @@ struct Jails {
             if name.equals("children.max") { return .maximum }
             if name.equals("dying") { return .dying }
             if name.equals("errmsg") { return .errmsg }
+            if name.equals("ip4.addr") { return .ipv4 }
+            if name.equals("ip6.addr") { return .ipv6 }
             return nil
         }
     }
@@ -79,7 +81,7 @@ struct Jails {
     private struct Request {
         let flags: UInt64
         let get: Bool
-        var options = InlineArray<13, Option?>(repeating: nil)
+        var options = InlineArray<15, Option?>(repeating: nil)
         var jid: UInt64 = 0
         var last: UInt64?
         var desc: UInt64 = 0
@@ -148,6 +150,8 @@ struct Jails {
                 guard let opt = options[i], let key = Key(rawValue: i) else { continue }
                 switch key {
                 case .errmsg: continue
+                case .ipv4, .ipv6:
+                    if !get && opt.length != 0 { return 45 }
                 case .name, .path, .host:
                     if get && (key != .name || byDescriptor || last != nil || jid != 0) { continue }
                     guard opt.length != 0 else { return 22 }
@@ -206,6 +210,10 @@ struct Jails {
                 case .nopersist: ok = o.put(p.persistent ? 0 : 1)
                 case .parent, .children, .maximum: ok = o.put(0)
                 case .dying: ok = o.put(p.dying ? 1 : 0)
+                case .ipv4, .ipv6:
+                    // Addressless jails have an empty address vector, even
+                    // if libjail has reserved space for a second read.
+                    ok = UserSpace.write(o.sizeField, 8) { $0.put(0, 0) }
                 default: continue
                 }
                 if !ok { return 14 }
@@ -283,9 +291,10 @@ struct Jails {
         switch r.x8 {
         case 1...4, 6, 7, 12, 17, 20, 24, 25, 33, 37, 39, 43, 47, 53, 58, 59,
              65, 73...75, 78, 81, 89, 116, 117, 120, 121, 165, 194, 202, 232, 234,
-             240, 244, 289, 326, 331, 340, 341, 343, 345, 346, 360, 361, 376,
+             240, 244, 253, 289, 326, 331, 340, 341, 343, 345, 346, 360, 361, 376,
              416, 417, 421...423, 429, 431, 432, 456, 475, 477, 478, 489, 500,
-             532, 551, 552, 554, 563, 570: return true
+             532, 551, 552, 554, 563, 570, 573, 592: return true
+        case 487, 561: return r.x2 == .max // only the calling task
         case 5, 499:
             // Read-only opens. No creation or truncation.
             let flags = r.x8 == 5 ? r.x1 : r.x2

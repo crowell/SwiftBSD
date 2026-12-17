@@ -432,6 +432,11 @@ struct SystemInfo {
         case arpProxy = 0x0004_0012_0400_0400
         #endif
         case jailed = 0x0400_0400_0400, jailVnet = 0x0400_0400_0401
+        // libjail discovers parameter types via CTL_SYSCTL_NAME2OID
+        // and CTL_SYSCTL_OIDFMT, then reads the size of string fields.
+        case jailID = 0x0400_0400_0402_0001, jailName, jailPath, jailHostname
+        case jailPersist, jailDying, jailParent, jailChildren, jailChildLimit
+        case jailIPv4, jailIPv6
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
 
         // Root may request the current behavior during rc. A different
@@ -501,6 +506,17 @@ struct SystemInfo {
             #endif
             case .jailed: body("security.jail.jailed")
             case .jailVnet: body("security.jail.vnet")
+            case .jailID: body("security.jail.param.jid")
+            case .jailName: body("security.jail.param.name")
+            case .jailPath: body("security.jail.param.path")
+            case .jailHostname: body("security.jail.param.host.hostname")
+            case .jailPersist: body("security.jail.param.persist")
+            case .jailDying: body("security.jail.param.dying")
+            case .jailParent: body("security.jail.param.parent")
+            case .jailChildren: body("security.jail.param.children.cur")
+            case .jailChildLimit: body("security.jail.param.children.max")
+            case .jailIPv4: body("security.jail.param.ip4.addr")
+            case .jailIPv6: body("security.jail.param.ip6.addr")
             case .rootMountHold: body("vfs.root_mount_hold")
             case .localBase: body("user.localbase")
             case .pagesize: body("hw.pagesize")
@@ -536,6 +552,11 @@ struct SystemInfo {
             if Key.devctlQueue.withName({ name.equals($0) }) { return .devctlQueue }
             if Key.jailed.withName({ name.equals($0) }) { return .jailed }
             if Key.jailVnet.withName({ name.equals($0) }) { return .jailVnet }
+            if name.count > 20 && name.extracting(0..<20).equals("security.jail.param.") {
+                for id in Key.jailID.rawValue...Key.jailIPv6.rawValue {
+                    if let key = Key(rawValue: id), key.withName({ name.equals($0) }) { return key }
+                }
+            }
             if Key.rootMountHold.withName({ name.equals($0) }) { return .rootMountHold }
             if Key.localBase.withName({ name.equals($0) }) { return .localBase }
             if name.equals("hw.availpages") { return .availPages }
@@ -577,6 +598,10 @@ struct SystemInfo {
             case .availPages: body(7, "L")
             case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
+            case .jailID, .jailParent, .jailChildren, .jailChildLimit: body(2, "I")
+            case .jailPersist, .jailDying: body(2, "B")
+            case .jailIPv4: body(5, "S,in_addr,a")
+            case .jailIPv6: body(5, "S,in6_addr,a")
             #if NETWORK
             case .inet, .fibs, .currentFib, .tcpLog, .udpLog, .tcpExtensions, .tcpKeepalive,
                  .dropSynFin, .broadcastEcho, .dropRedirect, .logRedirect, .forward,
@@ -675,7 +700,14 @@ struct SystemInfo {
                 return reply(UInt64(5 + name.count)) { bytes in
                     bytes.update(repeating: 0)
                     if !bytes.isEmpty { bytes[0] = kind }
-                    if bytes.count >= 4 { bytes[3] = key.fixedSetting != nil ? 0xc0 : 0x80 } // RW or RD
+                    if bytes.count >= 4 {
+                        switch key {
+                        case .jailID, .jailPath: bytes[2] = 8; bytes[3] = 0x80 // CTLFLAG_RDTUN
+                        case .jailName, .jailHostname, .jailPersist, .jailChildLimit, .jailIPv4, .jailIPv6:
+                            bytes[3] = 0xc0
+                        default: bytes[3] = key.fixedSetting != nil ? 0xc0 : 0x80
+                        }
+                    }
                     for i in 0..<name.count where i + 4 < bytes.count { bytes[i + 4] = name[i] }
                 }
             }
@@ -690,6 +722,12 @@ struct SystemInfo {
             return complete ? result : .error(5)
         case .console: return string("ttyu0,/ttyu0,")
         case .jailed: return number(jailHost.isEmpty ? 0 : 1)
+        case .jailName, .jailHostname: return string("256")
+        case .jailPath: return string("1024")
+        case .jailIPv4: return number(4, 8)
+        case .jailIPv6: return number(16, 8)
+        case .jailID, .jailParent, .jailChildren, .jailChildLimit, .jailPersist, .jailDying:
+            return number(0)
         case .devctlQueue, .jailVnet: return number(0)
         #if NETWORK
         case .inet, .fibs: return number(1)
