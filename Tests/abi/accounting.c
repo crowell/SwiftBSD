@@ -1,0 +1,159 @@
+// FreeBSD LP64 process, thread, descendant and resource-limit accounting.
+#include <sys/event.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CHECK(test) do {                                                \
+    errno = 0;                                                          \
+    if (!(test)) {                                                      \
+        fprintf(stderr, "accounting line %d failed (%s), errno %d\n",    \
+            __LINE__, #test, errno);                                    \
+        return 1;                                                       \
+    }                                                                   \
+} while (0)
+
+static int64_t
+cpu_us(const struct rusage *ru)
+{
+    return (ru->ru_utime.tv_sec + ru->ru_stime.tv_sec) * 1000000LL +
+        ru->ru_utime.tv_usec + ru->ru_stime.tv_usec;
+}
+
+static void
+work(void)
+{
+    volatile uint32_t n = 1;
+    for (int i = 0; i < 2000000; i++)
+        n = n * 17 + 5;
+}
+
+static int
+limits(void)
+{
+    rlim_t before, during, after;
+    CHECK(getrlimitusage(RLIMIT_NOFILE, 0, &before) == 0);
+    int fd = dup(STDOUT_FILENO);
+    CHECK(fd >= 0);
+    CHECK(getrlimitusage(RLIMIT_NOFILE, GETRLIMITUSAGE_EUID, &during) == 0 && during == before + 1);
+    CHECK(close(fd) == 0);
+    CHECK(getrlimitusage(RLIMIT_NOFILE, 0, &after) == 0 && before == after);
+    CHECK(getrlimitusage(RLIMIT_NOFILE, 2, &after) == -1 && errno == EINVAL);
+    CHECK(getrlimitusage(RLIMIT_FSIZE, 0, &after) == -1 && errno == ENXIO);
+    CHECK(getrlimitusage(RLIM_NLIMITS, 0, &after) == -1 && errno == EINVAL);
+    CHECK(getrlimitusage(RLIMIT_CPU, 0, &after) == 0 && after >= 0);
+    CHECK(getrlimitusage(RLIMIT_STACK, 0, &after) == 0 && after > 0);
+    CHECK(getrlimitusage(RLIMIT_RSS, 0, &after) == 0 && after > 0);
+    CHECK(getrlimitusage(RLIMIT_NPROC, 0, &after) == 0 && after > 0);
+    CHECK(getrlimitusage(RLIMIT_VMEM, 0, &before) == 0);
+    char *mapping = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(mapping != MAP_FAILED);
+    memset(mapping, 1, 65536);
+    CHECK(getrlimitusage(RLIMIT_VMEM, 0, &during) == 0 && during >= before + 65536);
+    CHECK(munmap(mapping, 65536) == 0);
+    CHECK(getrlimitusage(RLIMIT_VMEM, 0, &after) == 0 && after <= during - 65536);
+    return 0;
+}
+
+static void
+descendant(int ready)
+{
+    char token;
+    if (read(ready, &token, 1) != 1)
+        _exit(2);
+    pid_t pid = fork();
+    if (pid < 0)
+        _exit(3);
+    if (pid == 0) {
+        work();
+        _exit(0);
+    }
+    int status;
+    if (waitpid(pid, &status, 0) != pid || status != 0)
+        _exit(4);
+    work();
+    _exit(0x123);
+}
+
+static int
+child_usage(void)
+{
+    struct rusage before, after, reaped;
+    struct __wrusage report;
+    siginfo_t info;
+    int sync[2], status = -1;
+    CHECK(pipe(sync) == 0);
+    CHECK(getrusage(RUSAGE_CHILDREN, &before) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(sync[1]);
+        descendant(sync[0]);
+    }
+    CHECK(close(sync[0]) == 0);
+    CHECK(wait6(P_PID, pid, NULL, WNOHANG, NULL, NULL) == -1 && errno == EINVAL);
+    memset(&info, 0xff, sizeof(info));
+    CHECK(wait6(P_PID, pid, &status, WNOHANG | WEXITED, &report, &info) == 0);
+    CHECK(info.si_pid == pid && info.si_signo == SIGCHLD && info.si_code == CLD_EXITED && status == -1);
+    CHECK(write(sync[1], "s", 1) == 1 && close(sync[1]) == 0);
+    CHECK(wait6(P_PID, pid, &status, WEXITED | WNOWAIT, &report, &info) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0x23);
+    CHECK(info.si_signo == SIGCHLD && info.si_pid == pid && info.si_uid == geteuid());
+    CHECK(info.si_code == CLD_EXITED && info.si_status == 0x123);
+    CHECK(cpu_us(&report.wru_self) > 0 && cpu_us(&report.wru_children) > 0);
+    CHECK(getrusage(RUSAGE_CHILDREN, &after) == 0 && cpu_us(&after) == cpu_us(&before));
+    CHECK(wait4(pid, &status, 0, &reaped) == pid && WEXITSTATUS(status) == 0x23);
+    CHECK(cpu_us(&reaped) > 0);
+    CHECK(getrusage(RUSAGE_CHILDREN, &after) == 0 && cpu_us(&after) > cpu_us(&before));
+    CHECK(wait6(P_PID, pid, NULL, WNOHANG | WEXITED, NULL, NULL) == -1 && errno == ECHILD);
+    return 0;
+}
+
+static int
+job_control(void)
+{
+    siginfo_t info;
+    int status;
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        raise(SIGSTOP);
+        for (;;) pause();
+    }
+    CHECK(wait6(P_PID, pid, &status, WSTOPPED | WNOWAIT, NULL, &info) == pid);
+    CHECK(info.si_code == CLD_STOPPED && info.si_status == SIGSTOP);
+    CHECK(wait6(P_PGID, getpgrp(), &status, WSTOPPED, NULL, &info) == pid);
+    CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    CHECK(kill(pid, SIGCONT) == 0);
+    CHECK(wait6(P_UID, geteuid(), &status, WCONTINUED, NULL, &info) == pid);
+    CHECK(info.si_code == CLD_CONTINUED && info.si_status == SIGCONT && WIFCONTINUED(status));
+    CHECK(kill(pid, SIGKILL) == 0);
+    CHECK(wait6(P_ALL, 0, &status, WEXITED, NULL, &info) == pid);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    CHECK(info.si_code == CLD_KILLED && info.si_status == SIGKILL);
+    return 0;
+}
+
+int
+main(void)
+{
+    struct rusage before, after;
+    CHECK(getrusage(123, &before) == -1 && errno == EINVAL);
+    CHECK(getrusage(RUSAGE_THREAD, &before) == 0);
+    work();
+    CHECK(getrusage(RUSAGE_THREAD, &after) == 0 && cpu_us(&after) > cpu_us(&before));
+    CHECK(getrusage(RUSAGE_SELF, &before) == 0);
+    work();
+    CHECK(getrusage(RUSAGE_SELF, &after) == 0 && cpu_us(&after) > cpu_us(&before));
+    CHECK(limits() == 0);
+    CHECK(child_usage() == 0);
+    CHECK(job_control() == 0);
+    puts("accounting probe passed");
+    return 0;
+}

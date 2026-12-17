@@ -101,3 +101,40 @@ feature probe, or fail for unrelated reasons. The report omits unsupported
 flags that return other errors, differences on successful calls and
 nonstandard return paths. Serial output can also contain guest text and
 is not a trusted audit log.
+
+## Compare real kernels
+
+Run the same dynamically linked probe binaries on SwiftBSD and stock
+FreeBSD 15.2-RELEASE GENERIC. The first run needs the matching base archives
+and permission to fetch the official mini-memstick images.
+
+```sh
+make check-reference REFERENCE_FLAGS=--fetch
+make check-reference
+```
+
+The reference boots require standalone QEMU with its bundled EDK II
+firmware. Set `QEMU_FIRMWARE` to the directory containing the edk2 images
+if QEMU is installed elsewhere. ARM64 uses HVF on Apple silicon. Use
+`REFERENCE_FLAGS=--accel=tcg` for software emulation on both architectures.
+After `make check-abi`, rerun a subset on one stock kernel with
+
+```sh
+python3 -B Tools/abi/reference.py amd64 --only notify ksem
+```
+
+The runner checks the SHA-256 of the release disk, boots it through EFI
+with writes redirected to a temporary snapshot and disables guest networking.
+It copies the ELF files directly from the SwiftBSD test volume to a read-only
+tar disk. Inside FreeBSD, a single-user shell formats a fresh memory disk as
+UFS2, extracts the probes there and checks each binary's SHA-256. The
+semaphore test loads the release's optional `sem` kernel module. Each probe
+must exit zero and print its success line. The per-CPU serial logs under
+`.build/reference` include the kernel version, binary digests and statuses.
+
+The runner exports `STOCK_FREEBSD_TEST=1` in the reference shell for explicit
+differences. FreeBSD can defer MADV_FREE reclamation, permit writable code
+on request, vary normal priorities and quantum under ULE, and allow root to
+select FIFO and round-robin scheduling. SwiftBSD checks its own stricter W^X
+policy, immediate reclamation and fixed scheduling behavior. A passing probe
+covers the exercised inputs only. This suite does not replace upstream Kyua.

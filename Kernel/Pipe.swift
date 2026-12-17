@@ -63,6 +63,15 @@ enum Pipes {
         }
     }
 
+    // A pair's two buffers remain reserved until both endpoints close.
+    // Charge the first live endpoint only, excluding socket transports.
+    static func reserved(_ index: Int) -> UInt64 {
+        access { entries in
+            if entries[index].socket || (index & 1 != 0 && entries[index ^ 1].references != 0) { return 0 }
+            return UInt64(entries[index].bytes.count * 2)
+        }
+    }
+
     static func retain(_ index: Int) {
         access { entries in
             precondition(entries[index].references > 0)

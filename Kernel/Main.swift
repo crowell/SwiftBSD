@@ -8,6 +8,7 @@ private func launch(_ path: StaticString, _ arg: StaticString?, _ second: Static
     if executable.image.interpreted { Console.write(" via ld-elf.so.1") }
     Console.write(" entry="); Console.hex(executable.start); Console.write("\n")
     var process = Process(path: path, asInit: asInit)
+    process.memory = executable.memory
     process.resources.timerOnline = timerOnline
     var scheduler = Scheduler()
     let status = scheduler.run(process, pc: executable.start, stack: sp)

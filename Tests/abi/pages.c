@@ -3,6 +3,7 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #define CHECK(expr) do {                                                \
@@ -48,7 +49,7 @@ main(void)
     CHECK(madvise(p+n, n, MADV_FREE) == 0);
     CHECK(mprotect(p+n, n, PROT_READ | PROT_WRITE) == 0);
     // SwiftBSD reclaims immediately. FreeBSD may postpone this until pressure.
-    CHECK(p[n] == 0);
+    CHECK(p[n] == 0 || (getenv("STOCK_FREEBSD_TEST") && p[n] == 8));
     p[n] = 33;
     CHECK(p[n] == 33);
     CHECK(munmap(p+n, n) == 0);

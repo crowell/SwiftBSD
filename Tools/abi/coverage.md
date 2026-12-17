@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 196 | 5 | 213 |
-| native | arm64 | 414 | 195 | 5 | 214 |
+| native | amd64 | 414 | 221 | 5 | 188 |
+| native | arm64 | 414 | 220 | 5 | 189 |
 | legacy | amd64 | 85 | 2 | 0 | 83 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -95,7 +95,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 105 | `setsockopt` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 106 | `listen` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 116 | `gettimeofday` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |
-| 117 | `getrusage` | absent | absent | — |
+| 117 | `getrusage` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 118 | `getsockopt` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 120 | `readv` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 121 | `writev` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift), [Syscalls](../../Kernel/Syscalls.swift) |
@@ -224,16 +224,16 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 353 | `__acl_aclcheck_file` | absent | absent | — |
 | 354 | `__acl_aclcheck_fd` | absent | absent | — |
 | 355 | `extattrctl` | absent | absent | — |
-| 356 | `extattr_set_file` | absent | absent | — |
-| 357 | `extattr_get_file` | absent | absent | — |
-| 358 | `extattr_delete_file` | absent | absent | — |
+| 356 | `extattr_set_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 357 | `extattr_get_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 358 | `extattr_delete_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 359 | `aio_waitcomplete` | absent | absent | — |
 | 360 | `getresuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 361 | `getresgid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 362 | `kqueue` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 371 | `extattr_set_fd` | absent | absent | — |
-| 372 | `extattr_get_fd` | absent | absent | — |
-| 373 | `extattr_delete_fd` | absent | absent | — |
+| 371 | `extattr_set_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 372 | `extattr_get_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 373 | `extattr_delete_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 374 | `__setugid` | absent | absent | — |
 | 376 | `eaccess` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 377 | `afs3_syscall` | absent | absent | — |
@@ -249,21 +249,21 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 392 | `uuidgen` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 393 | `sendfile` | absent | absent | — |
 | 394 | `mac_syscall` | absent | absent | — |
-| 400 | `ksem_close` | absent | absent | — |
-| 401 | `ksem_post` | absent | absent | — |
-| 402 | `ksem_wait` | absent | absent | — |
-| 403 | `ksem_trywait` | absent | absent | — |
-| 404 | `ksem_init` | absent | absent | — |
-| 405 | `ksem_open` | absent | absent | — |
-| 406 | `ksem_unlink` | absent | absent | — |
-| 407 | `ksem_getvalue` | absent | absent | — |
-| 408 | `ksem_destroy` | absent | absent | — |
+| 400 | `ksem_close` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 401 | `ksem_post` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 402 | `ksem_wait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 403 | `ksem_trywait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 404 | `ksem_init` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 405 | `ksem_open` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 406 | `ksem_unlink` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 407 | `ksem_getvalue` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 408 | `ksem_destroy` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 409 | `__mac_get_pid` | absent | absent | — |
 | 410 | `__mac_get_link` | absent | absent | — |
 | 411 | `__mac_set_link` | absent | absent | — |
-| 412 | `extattr_set_link` | absent | absent | — |
-| 413 | `extattr_get_link` | absent | absent | — |
-| 414 | `extattr_delete_link` | absent | absent | — |
+| 412 | `extattr_set_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 413 | `extattr_get_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 414 | `extattr_delete_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 415 | `__mac_execve` | absent | absent | — |
 | 416 | `sigaction` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 417 | `sigreturn` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -280,10 +280,10 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 432 | `thr_self` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 433 | `thr_kill` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 436 | `jail_attach` | absent | absent | — |
-| 437 | `extattr_list_fd` | absent | absent | — |
-| 438 | `extattr_list_file` | absent | absent | — |
-| 439 | `extattr_list_link` | absent | absent | — |
-| 441 | `ksem_timedwait` | absent | absent | — |
+| 437 | `extattr_list_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 438 | `extattr_list_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 439 | `extattr_list_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 441 | `ksem_timedwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 442 | `thr_suspend` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 443 | `thr_wake` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 444 | `kldunloadf` | absent | absent | — |
@@ -363,7 +363,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 529 | `rctl_remove_rule` | absent | absent | — |
 | 530 | `posix_fallocate` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 531 | `posix_fadvise` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 532 | `wait6` | absent | absent | — |
+| 532 | `wait6` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 533 | `cap_rights_limit` | absent | absent | — |
 | 534 | `cap_ioctls_limit` | absent | absent | — |
 | 535 | `cap_ioctls_get` | absent | absent | — |
@@ -418,7 +418,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 586 | `timerfd_gettime` | absent | absent | — |
 | 587 | `timerfd_settime` | absent | absent | — |
 | 588 | `kcmp` | absent | absent | — |
-| 589 | `getrlimitusage` | absent | absent | — |
+| 589 | `getrlimitusage` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 590 | `fchroot` | absent | absent | — |
 | 591 | `setcred` | absent | absent | — |
 | 592 | `exterrctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |

@@ -162,7 +162,9 @@ struct Inotify {
     }
 
     mutating func nextCookie() -> UInt32 {
-        cookie = cookie == .max ? 1 : cookie + 1
+        // FreeBSD uses atomic_fetchadd_32, so the first pair carries zero.
+        // The single CPU serializes updates in the syscall path.
+        defer { cookie &+= 1 }
         return cookie
     }
 

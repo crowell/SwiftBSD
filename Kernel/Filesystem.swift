@@ -207,7 +207,7 @@ struct FilePermissions {
 
 // LP64 time_t is signed. Preserve its bit pattern across stat and use
 // signed order when an explicit mtime predates the original birth time.
-private struct FileTime {
+struct FileTime {
     var seconds: UInt64 = 0
     var nanos: UInt64 = 0
 
@@ -230,7 +230,7 @@ private struct FileTime {
     }
 }
 
-private struct FileTimes {
+struct FileTimes {
     var access = FileTime(), modified = FileTime(), changed = FileTime(), birth = FileTime()
 
     mutating func touch(_ now: FileTime) {
@@ -555,6 +555,7 @@ struct Filesystem {
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
         case kqueue(Int)
+        case ksem(Int)
         case notify(Int, uid: UInt32, gid: UInt32)
         case event(Int, semaphore: Bool)
         case pty(Int, master: Bool)
@@ -631,6 +632,7 @@ struct Filesystem {
             #endif
             case .pty(let i, let master): UInt64((master ? 72 : 64) + i)
             case .kqueue(let i): UInt64(1024 + i)
+            case .ksem: 0
             case .notify(let i, _, _): UInt64(1536 + i)
             case .event(let i, _): UInt64(2048 + i)
             case .channel(let index, _, _): UInt64(256 + index)
@@ -669,7 +671,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
             #endif
-            case .channel, .kqueue, .event, .notify: 5
+            case .channel, .kqueue, .ksem, .event, .notify: 5
             default: 1
             }
         }
@@ -695,6 +697,7 @@ struct Filesystem {
             if case .local = self { return true }
             #endif
             if case .kqueue = self { return true }
+            if case .ksem = self { return true }
             if case .event = self { return true }
             if case .notify = self { return true }
             if case .channel = self { return true }
@@ -724,6 +727,7 @@ struct Filesystem {
             #endif
             case .pty: 0o020600
             case .kqueue: 0
+            case .ksem(let i): Table.access { 0o100000 | $0.semaphores.attributes(i).mode }
             case .notify: 0o100400
             case .event: 0o010000
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
@@ -824,6 +828,7 @@ struct Filesystem {
         }
 
         func stat(_ address: UInt64) -> ResultCode {
+            if case .ksem(let i) = self { return Table.access { $0.semaphores.stat(i, address) } }
             let length = size
             var links: UInt64 = self == .binary ? 6 : directory?.links ?? 1
             var owner: UInt64 = 0
@@ -929,6 +934,7 @@ struct Filesystem {
         let exclusive: Bool
 
         init?(_ node: Node, exclusive: Bool) {
+            if case .ksem = node { return nil }
             guard node.mode & 0o170000 == 0o100000 else { return nil }
             self.mount = node.mount
             self.inode = node.inode
@@ -943,6 +949,7 @@ struct Filesystem {
         var flags: UInt32
         var offset = 0
         var references = 1
+        var chargeUID: UInt32 = 0
         var lock: AdvisoryLock?
         // eventfd belongs to the shared open description across dup and fork.
         var counter: UInt64 = 0
@@ -1051,6 +1058,8 @@ struct Filesystem {
         private var varTmpMounted = false
         var volume = Volume(repeating: TemporaryFile())
         var notify = Inotify()
+        var semaphores = Ksem()
+        var attributes = ExtendedAttributes()
 
         // Record the inode event and a named event for each linked parent.
         // A detached slot has no directory through which to deliver events.
@@ -1177,6 +1186,7 @@ struct Filesystem {
                     for i in 0..<table.volume.count where !onDisk(i) &&
                         table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
                         table.volume[i] = TemporaryFile()
+                        table.attributes.clear(i)
                         table.volume[i].name = TemporaryFile.Name(name)
                         table.volume[i].parent = parent
                         table.volume[i].isDirectory = true
@@ -1264,6 +1274,7 @@ struct Filesystem {
                 #endif
                 case .pty(let i, let master): Pseudoterminal.withPair(i) { $0.close(master: master) }
                 case .kqueue(let i): Kqueue.release(i)
+                case .ksem(let i): table.semaphores.close(i)
                 case .notify(let i, _, _): table.notify.close(i)
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
@@ -1299,12 +1310,13 @@ struct Filesystem {
     // The caller checks descriptor and description capacity before any
     // operation that can create or truncate a file.
     private mutating func install(_ node: Node, flags: UInt32, at fd: Int, slot: Int,
-                                  lock: AdvisoryLock? = nil) {
+                                  lock: AdvisoryLock? = nil, chargeUID: UInt64 = 0) {
         Table.access { table in
             if let i = node.temporaryIndex {
                 table.volume[i].opens += 1
             }
-            table.files[slot] = File(node: node, flags: flags & 15, lock: lock)
+            table.files[slot] = File(node: node, flags: flags & 15,
+                                     chargeUID: UInt32(truncatingIfNeeded: chargeUID), lock: lock)
         }
         descriptors[fd] = Descriptor(slot: slot, closeOnExec: flags & Self.closeOnExec != 0,
                                      closeOnFork: flags & Self.closeOnFork != 0)
@@ -1336,6 +1348,31 @@ struct Filesystem {
     }
 
     var pollTimer: UInt64?
+    // RLIMIT_NOFILE counts descriptors including aliases. The UID limits
+    // count allocations, once per open description even across fork and dup.
+    var openCount: UInt64 {
+        var n: UInt64 = 0
+        for i in 0..<descriptors.count where descriptors[i] != nil { n += 1 }
+        return n
+    }
+
+    static func usage(_ which: UInt32, uid: UInt64) -> UInt64 {
+        Table.access { table in
+            var n: UInt64 = 0
+            for i in 0..<table.files.count {
+                guard let file = table.files[i] else { continue }
+                switch file.node {
+                case .pty(_, true) where which == 11 && file.chargeUID == uid: n += 1
+                case .kqueue where which == 13 && file.chargeUID == uid: n += 1
+                case .channel(let index, let owner, _) where which == 15 && owner == uid:
+                    n += Pipes.reserved(index)
+                default: break
+                }
+            }
+            return n
+        }
+    }
+
     private var queueFDs = 0
     private mutating func close(_ fd: Int) {
         guard let handle = descriptors[fd] else { return }
@@ -1734,6 +1771,7 @@ struct Filesystem {
                 table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
                 table.changed(i)
                 table.volume[i] = TemporaryFile()
+                if !disk { table.attributes.clear(i) }
                 table.volume[i].name = name
                 table.volume[i].parent = parent
                 table.volume[i].isDirectory = directory
@@ -2228,6 +2266,96 @@ struct Filesystem {
         }
     }
 
+    mutating func semaphore(_ r: UserFrame, uid: UInt64, expired: Bool = false) -> Ksem.Action {
+        if r.x8 == 406 {
+            let owner = FilePermissions(uid: uid, gid: groups.effective)
+            return .done(Table.access { $0.semaphores.lookup(r, attributes: owner, groups: groups, value: 0) })
+        }
+        if r.x8 == 404 || r.x8 == 405 {
+            if r.x8 == 405 && UInt32(truncatingIfNeeded: r.x2) & ~0xa00 != 0 { return .done(.error(22)) }
+            let value = UInt32(truncatingIfNeeded: r.x8 == 404 ? r.x1 : r.x4)
+            guard value <= Int32.max else { return .done(.error(22)) }
+            let mode = (r.x8 == 404 ? 0o770 : r.x3) & ~mask & 0o777
+            let owner = FilePermissions(uid: uid, gid: groups.effective, mode: mode)
+            let anonymous = r.x8 == 404 || r.x1 == 0
+            for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+                guard let slot = Table.available() else { return .done(.error(anonymous ? 28 : 23)) }
+                // FreeBSD copies out the reserved descriptor before resolving
+                // the name. A bad pointer cannot publish an orphaned object.
+                guard UserSpace.write(r.x0, 8, { $0.put(0, UInt64(fd)) }) else { return .done(.error(14)) }
+                let result = Table.access { $0.semaphores.lookup(r, attributes: owner, groups: groups, value: value) }
+                guard case .value(let index) = result else { return .done(result) }
+                install(.ksem(Int(index)), flags: Self.closeOnExec | 2, at: fd, slot: slot)
+                return .done(.value(0))
+            }
+            return .done(.error(anonymous ? 28 : 24))
+        }
+        let fd = Int(Int32(truncatingIfNeeded: r.x0))
+        guard case .ksem(let i) = node(fd) else { return .done(.error(22)) }
+        let action = Table.access { $0.semaphores.operate(i, r, expired: expired) }
+        if r.x8 == 400 || r.x8 == 408, case .done(.value) = action { close(fd) }
+        return action
+    }
+
+    static func finishSemaphoreWait(_ i: Int, acquired: Bool) {
+        Table.access { $0.semaphores.finish(i, acquired: acquired) }
+    }
+
+    // FreeBSD sys/kern/vfs_extattr.c. File calls follow the final link,
+    // link calls operate on it, and fd calls operate on the open vnode.
+    private func extendedAttribute(_ r: UserFrame, fd: Int, uid: UInt64) -> ResultCode {
+        let op: ExtendedAttributes.Operation = switch r.x8 {
+        case 356, 371, 412: .set
+        case 357, 372, 413: .get
+        case 358, 373, 414: .delete
+        default: .list
+        }
+        if op == .list, r.x3 > Int.max { return .error(22) }
+        var name = TemporaryFile.Name()
+        if op != .list {
+            guard let fits = UserSpace.string(r.x2, limit: 256, tooLong: false, { bytes in
+                name = TemporaryFile.Name(bytes)
+                return true
+            }) else { return .error(14) }
+            guard fits else { return .error(63) }
+        }
+        let entry: Node
+        switch r.x8 {
+        case 371...373, 437:
+            guard let open = node(fd) else { return .error(9) }
+            guard open.mount != 5 else { return .error(22) }
+            entry = open
+        default:
+            let follow = r.x8 != 439 && !(412...414).contains(r.x8)
+            switch lookup(r.x0, uid: uid, follow: follow) {
+            case .found(let value): entry = value
+            case .missing: return .error(2)
+            case .error(let e): return .error(e)
+            }
+        }
+        if op == .set || op == .get, r.x4 > Int.max { return .error(22) }
+        if entry.mount == 1 && op.changes { return .error(30) }
+        guard entry.mount == 3, let i = entry.watchIndex else { return .error(45) }
+        switch entry.mode & 0o170000 {
+        case 0o040000, 0o100000, 0o120000: break
+        default: return .error(45)
+        }
+        let namespace = UInt32(truncatingIfNeeded: r.x1)
+        if namespace == 1 {
+            if let e = entry.access(op.changes ? 2 : 4, uid: uid, groups: groups) { return .error(e) }
+        } else if namespace != 2 || uid != 0 { return .error(1) }
+        return Table.access { table in
+            let result = table.attributes.apply(
+                op, index: i, namespace: UInt8(namespace), name: name.bytes.span.extracting(0..<name.count),
+                data: op == .list ? r.x2 : r.x3, count: op == .list ? r.x3 : r.x4)
+            if op.changes, case .value = result {
+                if i >= 0, let now = FileTime.now { table.volume[i].times.changed = now }
+                table.report(i, Inotify.attrib)
+            }
+            return result
+        }
+    }
+
     private mutating func specialDescriptor(_ r: UserFrame, uid: UInt64) -> ResultCode {
         let kind = UInt32(truncatingIfNeeded: r.x0)
         if kind == 2 { // SPECIALFD_INOTIFY
@@ -2306,11 +2434,11 @@ struct Filesystem {
         return .value(8)
     }
 
-    private mutating func newQueue(_ flags: UInt64) -> ResultCode {
+    private mutating func newQueue(_ flags: UInt64, uid: UInt64) -> ResultCode {
         guard flags & ~1 == 0 else { return .error(22) } // KQUEUE_CLOEXEC
         for fd in 0..<descriptorLimit where descriptors[fd] == nil {
             guard let slot = Table.available(), let index = Kqueue.allocate() else { return .error(23) }
-            install(.kqueue(index), flags: (flags == 1 ? Self.closeOnExec : 0) | 2, at: fd, slot: slot)
+            install(.kqueue(index), flags: (flags == 1 ? Self.closeOnExec : 0) | 2, at: fd, slot: slot, chargeUID: uid)
             queueFDs += 1
             return .value(UInt64(fd))
         }
@@ -2335,6 +2463,7 @@ struct Filesystem {
             return Kqueue.Status(data: data, ready: data > 0, revision: file.eventRevision)
         }
         if case .kqueue = file.node { return nil } // no recursion into the queue bank
+        if case .ksem = file.node { return nil }
         if case .channel(let index, _, _) = file.node {
             let status = Pipes.event(index, writing: writing)
             return Kqueue.Status(data: status.data, eof: status.eof,
@@ -2392,6 +2521,7 @@ struct Filesystem {
             pollTimer = timer
             return ready ? events & 0x41 : 0
         case .channel(let index, _, _): return Pipes.poll(index, events)
+        case .ksem: return events & ~UInt16(0x1ff) == 0 ? events & 0x45 : 0x20
         case .console:
             var ready = events & 4 // synchronous output
             if events & 0x41 != 0 {
@@ -2511,6 +2641,9 @@ struct Filesystem {
         if case .local = entry { return .error(22) }
         #endif
         if case .channel = entry { return .error(22) }
+        if case .ksem(let i) = entry {
+            return Table.access { $0.semaphores.change(i, r, uid: uid, groups: groups) }
+        }
         if r.x8 == 34 || r.x8 == 35 || r.x8 == 391 || r.x8 == 540 {
             // FreeBSD setfflags requires privilege on devices. devfs
             // accepts clearing flags but does not store nonzero flags.
@@ -2768,14 +2901,16 @@ struct Filesystem {
             for i in 0..<descriptorLimit where descriptors[i] == nil {
                 guard let slot = Table.available() else { return .error(23) }
                 guard let index = Pseudoterminal.allocate(uid: uid) else { return .error(35) }
-                install(.pty(index, master: true), flags: flags, at: i, slot: slot)
+                install(.pty(index, master: true), flags: flags, at: i, slot: slot, chargeUID: uid)
                 return .value(UInt64(i))
             }
             return .error(24)
+        case 356...358, 371...373, 412...414, 437...439:
+            return extendedAttribute(r, fd: fd, uid: uid)
         case 577: return specialDescriptor(r, uid: uid)
         case 593, 594: return watch(r, fd: fd, uid: uid)
-        case 362: return newQueue(0)
-        case 583: return newQueue(r.x0 & 0xffff_ffff)
+        case 362: return newQueue(0, uid: uid)
+        case 583: return newQueue(r.x0 & 0xffff_ffff, uid: uid)
         case 135: return socketpair(r, uid: uid)
         case 542: return pair(r.x0, flags: UInt32(truncatingIfNeeded: r.x1), uid: uid, socket: false)
         case 27, 28, 29, 105, 118, 133, 134:
@@ -2957,6 +3092,14 @@ struct Filesystem {
                 if r.x8 == 3 { return Table.access { $0.notify.queues[index].read(r.x1, r.x2) } }
                 if r.x8 == 54 && r.x1 == 0x4004_667f {
                     return UserSpace.write(r.x2, 4) { $0.put(0, file.node.size, width: 4) } ? .value(0) : .error(14)
+                }
+            }
+            if case .ksem = file.node {
+                switch r.x8 {
+                case 3, 4, 120, 121: return .error(45)
+                case 54: return .error(25)
+                case 480: return .error(22)
+                default: break
                 }
             }
             if case .event(let index, let semaphore) = file.node,
@@ -3232,7 +3375,7 @@ extension Filesystem {
         guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
               let file = Table.file(descriptor.slot) else { return .error(9) }
         switch file.node {
-        case .motd, .binary, .world, .temporary, .base, .null, .zero: break
+        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem: break
         case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
         default: return .error(45)
         }

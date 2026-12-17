@@ -136,6 +136,9 @@ struct StorageTests {
                 precondition(call(5, text(64, "/tmp/t\(i)"), 0xa02, 0o600) == .value(3))
                 precondition(call(478, 3, 131071) == .value(131071))
                 UserSpace.memory[512] = UInt8(i)
+                precondition(call(437, 3, 1) == .value(0))
+                precondition(call(371, 3, 1, text(128, "tag")) == .value(0))
+                precondition(call(437, 3, 1) == .value(4))
                 precondition(call(4, 3, 512, 1) == .value(1))
                 precondition(call(4, 3, 512, 1) == .error(27))
                 precondition(call(6, 3) == .value(0))
@@ -158,6 +161,9 @@ struct StorageTests {
         precondition(call(5, path, 0x202, 0o600) == .error(22) && VirtioBlock.operations.isEmpty)
         fs.groups.effective = 0
         precondition(call(5, path, 0x202, 0o600) == .value(3))
+        // The v1 disk format has no extended attribute storage.
+        precondition(call(371, 3, 1, text(128, "tag")) == .error(45))
+        precondition(call(438, path, 1) == .error(45))
         precondition(call(4, 3, text(128, "old"), 3) == .value(3))
         precondition(call(478, 3, 0) == .value(0))
         let success = name == "success"

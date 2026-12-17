@@ -42,6 +42,7 @@ struct Process {
     var ppid: UInt64
     var info = ProcessInfo()
     var fs = Filesystem()
+    var memory = MemoryUsage()
 
     private func collect(_ vector: UInt64, environment: Bool,
                          into args: inout ExecArguments) -> UInt64? {
@@ -66,6 +67,7 @@ struct Process {
         // Resolve the path and stage argv/envp while the previous space is valid.
         var updated = info
         var directLinker = false
+        var footprint = MemoryUsage()
         guard UserSpace.string(r.x0, { path in
             updated.rename(path)
             directLinker = path.equals("/libexec/ld-elf.so.1")
@@ -81,6 +83,7 @@ struct Process {
             if args.shellScript { updated.rename("/bin/sh".utf8Span.span) }
             guard let executable = Executable.load(bytes, shellScript: args.shellScript, directLinker: directLinker),
                   let sp = UserSpace.prepare(executable, args) else { return nil }
+            footprint = executable.memory
             return Self.entry(pc: executable.start, stack: sp)
         }
         switch loaded {
@@ -88,6 +91,8 @@ struct Process {
         case .value(nil): return .error(errno)
         case .value(let registers?): r = registers
         }
+        footprint.peak = max(memory.peak, footprint.peak)
+        memory = footprint
         info = updated
         anon = AnonymousMemory()
         guardAllocated = false
@@ -178,6 +183,7 @@ struct Process {
                                            flags: 0x1002, descriptor: .max, offset: 0)
             else { return .error(memory.error) }
             guard UserSpace.installFramebuffer(va, mapping) else { return .error(22) }
+            self.memory.mapped(mapping.count)
             anon = memory
             return .value(va)
         }
@@ -187,6 +193,7 @@ struct Process {
                                            flags: flags, descriptor: fd, offset: r.x5)
             else { return .error(memory.error) }
             guard UserSpace.reserveGuard(va, r.x1) else { return .error(12) }
+            self.memory.mapped(r.x1, guardOnly: true)
             anon = memory
             return .value(va)
         }
@@ -194,6 +201,7 @@ struct Process {
             guard fd == 0xffff_ffff, r.x5 == 0,
                   UserSpace.installMapping(r.x0, r.x1, prot, nil, replacing: true)
             else { return .error(22) }
+            self.memory.mapped(r.x1, replacing: true)
             return .value(r.x0)
         }
         if options == 2 || options == 0x12 { // MAP_PRIVATE, optionally MAP_FIXED
@@ -215,13 +223,17 @@ struct Process {
                 else { return .error(22) }
                 return .value(address)
             } ?? .error(9)
-            if case .value = result { anon = memory }
+            if case .value = result {
+                anon = memory
+                self.memory.mapped(r.x1, replacing: fixed)
+            }
             return result
         }
         guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
                                      flags: options, descriptor: fd, offset: r.x5)
         else { return .error(memory.error) }
         guard UserSpace.populate(va, r.x1, prot) else { return .error(12) }
+        self.memory.mapped(r.x1)
         anon = memory
         return .value(va)
     }
@@ -284,7 +296,10 @@ struct Process {
         case 75: return UserSpace.advise(r.x0, r.x1, behavior: r.x2 & 0xffff_ffff)
         case 78: return UserSpace.queryMapping(r.x0, r.x1, flags: 0, vector: r.x2)
         case 73, 74:
-            return UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2) ? .value(0) : .error(22)
+            let ok = UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2) { backed in
+                memory.unmapped(resident: backed)
+            }
+            return ok ? .value(0) : .error(22)
         case 477: return mmap(r)
         case 250: // minherit(INHERIT_ZERO) for libc arc4random state
             guard r.x2 == 3, UserSpace.inheritZero(r.x0, r.x1) else { return .error(22) }

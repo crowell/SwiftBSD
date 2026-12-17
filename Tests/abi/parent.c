@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #define CHECK(expr) do {                                                 \
@@ -58,13 +59,20 @@ main(void)
 {
     int done[2], status, value = -1;
     CHECK(procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &value) == -1 && errno == EINVAL);
-    CHECK(procctl(P_PID, 0, PROC_WXMAP_STATUS, &value) == 0 && (value & PROC_WXORX_ENFORCE));
+    int stock = getenv("STOCK_FREEBSD_TEST") != NULL;
+    CHECK(procctl(P_PID, 0, PROC_WXMAP_STATUS, &value) == 0);
+    if (!stock)
+        CHECK(value & PROC_WXORX_ENFORCE);
     value = PROC_WX_MAPPINGS_PERMIT;
-    CHECK(procctl(P_PID, 0, PROC_WXMAP_CTL, &value) == -1 && errno == EOPNOTSUPP);
+    if (stock)
+        CHECK(procctl(P_PID, 0, PROC_WXMAP_CTL, &value) == 0);
+    else
+        CHECK(procctl(P_PID, 0, PROC_WXMAP_CTL, &value) == -1 && errno == EOPNOTSUPP);
     value = PROC_WX_MAPPINGS_DISALLOW_EXEC;
     CHECK(procctl(P_PID, 0, PROC_WXMAP_CTL, &value) == 0);
     CHECK(procctl(P_PID, 0, PROC_WXMAP_STATUS, &value) == 0);
-    CHECK(value == (int)(PROC_WXORX_ENFORCE | PROC_WX_MAPPINGS_DISALLOW_EXEC));
+    int policy = stock ? PROC_WX_MAPPINGS_PERMIT : PROC_WXORX_ENFORCE;
+    CHECK(value == (policy | PROC_WX_MAPPINGS_DISALLOW_EXEC));
     CHECK(pipe(done) == 0);
     pid_t pid = fork();
     CHECK(pid >= 0);

@@ -536,7 +536,8 @@ enum UserSpace {
 
     // Count and validate every page before discarding the old process image.
     // The linker occupies a separate range above all main executable segments.
-    private static func required(_ image: ELFImage, _ bytes: Span<UInt8>, linker: Bool) -> Int? {
+    private static func required(_ image: ELFImage, _ bytes: Span<UInt8>, linker: Bool,
+                                 memory: inout MemoryUsage) -> Int? {
         var previous = linker ? ELFImage.linkerBase : page
         let ceiling = image.interpreted ? ELFImage.linkerBase : AnonymousMemory.lowerBound
         var count = 0
@@ -547,7 +548,10 @@ enum UserSpace {
             guard va >= previous, limit <= ceiling,
                   segment.flags == 4 || segment.flags == 5 || segment.flags == 6 else { return nil }
             previous = (limit + mask) & ~mask
-            count += Int((previous - (va & ~mask)) / page)
+            let length = previous - (va & ~mask)
+            memory.mapped(length)
+            if !linker && segment.flags == 6 { memory.data += length }
+            count += Int(length / page)
             if segment.flags == 4 || segment.flags == 5 {
                 let start = Int(segment.offset)
                 let data = bytes.extracting(start..<(start + Int(segment.fileSize)))
@@ -559,15 +563,25 @@ enum UserSpace {
 
     static func load(_ image: ELFImage, _ bytes: Span<UInt8>,
                      linker: ELFImage? = nil, library: Span<UInt8>? = nil) -> Bool {
-        guard let pages = required(image, bytes, linker: false) else { return false }
+        loadWithUsage(image, bytes, linker: linker, library: library) != nil
+    }
+
+    // Collect accounting in the loader's existing segment walk. No page
+    // table scans are required on a context switch, fork, or getrusage.
+    static func loadWithUsage(_ image: ELFImage, _ bytes: Span<UInt8>,
+                           linker: ELFImage? = nil, library: Span<UInt8>? = nil) -> MemoryUsage? {
+        var memory = MemoryUsage()
+        memory.stack = stackTop - stack
+        memory.mapped(memory.stack + page) // stack plus signal trampoline
+        guard let pages = required(image, bytes, linker: false, memory: &memory) else { return nil }
         let codeSize = trampoline_length()
-        guard codeSize > 0, codeSize <= page else { return false }
+        guard codeSize > 0, codeSize <= page else { return nil }
         var needed = pages + Int((stackTop - stack) / page) + 1
         if let linker {
-            guard let library, let extra = required(linker, library, linker: true) else { return false }
+            guard let library, let extra = required(linker, library, linker: true, memory: &memory) else { return nil }
             needed += extra
         }
-        guard needed <= free || needed <= free + committedPages() else { return false }
+        guard needed <= free || needed <= free + committedPages() else { return nil }
         discard(leaves)
         install(image, bytes)
         if let linker, let library { install(linker, library) }
@@ -583,7 +597,7 @@ enum UserSpace {
         clean_code(alias + trampoline, page)
         #endif
         sync_code()
-        return true
+        return memory
     }
 
     private static func install(_ image: ELFImage, _ bytes: Span<UInt8>) {
@@ -748,7 +762,8 @@ enum UserSpace {
         return .value(0)
     }
 
-    static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?) -> Bool {
+    static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?,
+                       removed: (Bool) -> Void = { _ in }) -> Bool {
         guard address >= page, address < AnonymousMemory.upperBound,
               address >= AnonymousMemory.lowerBound || prot == 1,
               address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
@@ -782,8 +797,13 @@ enum UserSpace {
         }
         va = address
         while va < limit {
-            if prot == nil { release(slot(va)) }
-            else if RAM.get(slot(va)) != UserPage.guardEntry {
+            if prot == nil {
+                let bits = RAM.get(slot(va))
+                if bits != 0 {
+                    removed(bits != UserPage.guardEntry)
+                    release(slot(va))
+                }
+            } else if RAM.get(slot(va)) != UserPage.guardEntry {
                 RAM.set(slot(va), 0)
                 // Break the supervisor mapping too before changing its PA.
                 if prot == 3 {

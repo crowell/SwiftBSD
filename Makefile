@@ -63,7 +63,7 @@ clean:
 .build/test-InitialStack: Kernel/ELF.swift
 .build/test-SystemInfo: SAFE += -DNETWORK
 .build/test-SystemInfo: Kernel/FrameAllocator.swift
-.build/test-ELF: Kernel/Executable.swift Kernel/World.swift Kernel/InitialStack.swift
+.build/test-ELF: Kernel/MemoryUsage.swift Kernel/Executable.swift Kernel/World.swift Kernel/InitialStack.swift
 .build/test-ARM64SignalFrame: SIGNAL_FLAG = -DTEST_ARM64_SIGNAL
 .build/test-AMD64SignalFrame: SIGNAL_FLAG = -DTEST_AMD64_SIGNAL
 .build/test-ARM64SignalFrame .build/test-AMD64SignalFrame: .build/test-%: Tests/%Tests.swift Kernel/%.swift Arch/platform.h | .build
@@ -101,7 +101,7 @@ shell-x86_64:
 smoke-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke
 
-.build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/Inotify.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift | .build
+.build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/Inotify.swift Kernel/Ksem.swift Kernel/ExtendedAttributes.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 
 .PHONY: uefi run-uefi shell-uefi smoke-uefi
@@ -334,7 +334,7 @@ system-x86_64 desktop-x86_64 network-x86_64 smoke-system-x86_64 smoke-desktop-x8
 	$(MAKE) -f Arch/x86_64/Makefile $(patsubst %-x86_64,%,$@)
 
 .build/test-LocalStreams-XFCE: SAFE += -O -DXFCE
-.build/test-LocalStreams .build/test-LocalStreams-XFCE: Tests/LocalStreamsTests.swift Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/Inotify.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/Credentials.swift Kernel/Pipe.swift Kernel/LocalStreams.swift Kernel/World.swift Kernel/BaseImage.swift $(wildcard Kernel/Network*.swift) | .build
+.build/test-LocalStreams .build/test-LocalStreams-XFCE: Tests/LocalStreamsTests.swift Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/Inotify.swift Kernel/Ksem.swift Kernel/ExtendedAttributes.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/Credentials.swift Kernel/Pipe.swift Kernel/LocalStreams.swift Kernel/World.swift Kernel/BaseImage.swift $(wildcard Kernel/Network*.swift) | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -DNETWORK -DLOCAL_SOCKETS -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-local
 test-local: .build/test-LocalStreams .build/test-LocalStreams-XFCE
@@ -381,7 +381,7 @@ check-notes: .build/desktop.elf .build/site.img $(QEMU_DEP)
 	    DATA_DISK=@DISK@ QEMU_X86="$(QEMU_X86)"
 
 .build/test-Storage-XFCE: SAFE += -DXFCE
-.build/test-Storage .build/test-Storage-XFCE: Tests/FilesystemTests.swift Tests/StorageTests.swift Kernel/Filesystem.swift Kernel/Inotify.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift Kernel/DataVolume.swift | .build
+.build/test-Storage .build/test-Storage-XFCE: Tests/FilesystemTests.swift Tests/StorageTests.swift Kernel/Filesystem.swift Kernel/Inotify.swift Kernel/Ksem.swift Kernel/ExtendedAttributes.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift Kernel/DataVolume.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DSTORAGE -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-storage
 test-storage: .build/test-Storage .build/test-Storage-XFCE
@@ -425,6 +425,11 @@ smoke-abi: .build/base.elf .build/abi.img $(QEMU_DEP)
 smoke-abi-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-abi
 check-abi: smoke-abi smoke-abi-x86_64
+
+.PHONY: check-reference
+check-reference: check-abi
+	python3 -B Tools/abi/reference.py arm64 $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 $(REFERENCE_FLAGS)
 
 # Run IPC tests on the local-socket kernel without package downloads,
 # graphical devices, networking or persistent storage.

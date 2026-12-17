@@ -46,7 +46,7 @@ handle(int sig, siginfo_t *info, void *context)
         stage = 2;
     } else {
         stage = 1;
-        if (kill(getpid(), SIGUSR2) != 0 || stage != 2)
+        if (pthread_kill(pthread_self(), SIGUSR2) != 0 || stage != 2)
             _exit(25);
         stage = 3;
     }
@@ -56,8 +56,19 @@ static void
 exercise(void *base)
 {
     stack_t seen;
+    // Thread-directed delivery is essential when a second pthread is alive.
     stage = 0;
-    CHECK(kill(getpid(), SIGUSR1) == 0 && stage == 3);
+    sigset_t prev, set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    CHECK(pthread_sigmask(SIG_BLOCK, &set, &prev) == 0);
+    CHECK(pthread_kill(pthread_self(), SIGUSR1) == 0);
+    sigdelset(&prev, SIGUSR1);
+    sigdelset(&prev, SIGUSR2);
+    while (!stage)
+        sigsuspend(&prev);
+    CHECK(pthread_sigmask(SIG_SETMASK, &prev, NULL) == 0);
+    CHECK(stage == 3);
     CHECK(sigaltstack(NULL, &seen) == 0 && seen.ss_flags == 0 &&
         seen.ss_sp == base && seen.ss_size == SIGSTKSZ);
 }

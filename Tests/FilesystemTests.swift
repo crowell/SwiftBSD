@@ -511,6 +511,8 @@ struct FSTests {
         for i in owners.indices { owners[i].onExit() }
         fs.onExit()
         notifications()
+        semaphores()
+        extendedAttributes()
         advisoryLocks()
         fileOperations()
         localSockets()
@@ -519,6 +521,80 @@ struct FSTests {
         timestamps()
         try fullFilesystem()
         print("Filesystem tests passed")
+    }
+
+    static func extendedAttributes() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0, _ e: UInt64 = 0, uid: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: e, x5: 0, x8: number), uid: uid)
+        }
+        func store(_ at: Int, _ text: String) {
+            let bytes = Array(text.utf8) + [0]
+            UserSpace.memory.replaceSubrange(at..<(at + bytes.count), with: bytes)
+        }
+        store(1, "/tmp/attr")
+        store(100, "one")
+        store(110, "two")
+        store(120, "")
+        store(200, String(repeating: "a", count: 256))
+        UserSpace.memory.replaceSubrange(512..<516, with: [UInt8(0xff), 0, 1, 2])
+        precondition(call(371, 3, 1, 100, 512, 4) == .error(9))
+        precondition(call(356, 1, 1, 100, 512, 4) == .error(2))
+        // O_RDONLY concerns file contents. Vnode permissions control attributes.
+        precondition(call(5, 1, 0xa00, 0o600) == .value(3))
+        precondition(call(371, 3, 1, 100, 512, 4) == .value(4))
+        precondition(call(357, 1, 1, 100, 600, 2) == .value(2))
+        precondition(UserSpace.word(600, 2) == 255)
+        precondition(call(371, 3, 1, 110, 512, 3) == .value(3))
+        precondition(call(437, 3, 1) == .value(8))
+        precondition(call(438, 1, 1, 600, 6) == .value(6))
+        precondition(UserSpace.memory[600..<606].elementsEqual([3, 111, 110, 101, 3, 116]))
+        precondition(call(371, 3, 1, 100, 512, 480) == .value(480))
+        precondition(call(372, 3, 1, 100) == .value(480))
+        precondition(call(372, 3, 1, 110, 600, 3) == .value(3))
+        precondition(UserSpace.word(600, 3) == 0x0100ff)
+        precondition(call(371, 3, 1, 100, 0, 0) == .value(0))
+        precondition(call(357, 1, 1, 100) == .value(0))
+        precondition(call(358, 1, 1, 100) == .value(0))
+        precondition(call(358, 1, 1, 100) == .error(87))
+        precondition(call(357, 1, 1, 110) == .value(3))
+
+        // Invalid inputs never destroy a previously stored value.
+        precondition(call(356, 1, 1, 110, 512, 8192) == .error(28))
+        precondition(call(356, 1, 1, 110, 512, .max) == .error(22))
+        precondition(call(357, 1, 1, 110, 0, .max) == .error(22))
+        precondition(call(437, 3, 1, 0, .max) == .error(22))
+        precondition(call(356, 1, 1, 110, 8191, 2) == .error(14))
+        precondition(call(356, 1, 1, 0, 512, 1) == .error(14))
+        precondition(call(356, 1, 1, 120, 512, 1) == .error(22))
+        precondition(call(356, 1, 1, 200, 512, 1) == .error(63))
+        precondition(call(356, 1, 1, 201, 512, 1) == .value(1))
+        precondition(call(357, 1, 1, 201, 201, 1) == .value(1))
+        precondition(call(357, 1, 1, 110, 8191, 2) == .error(14))
+        precondition(call(437, 3, 1, 8191, 2) == .error(14))
+        precondition(call(357, 1, 1, 110, 600, 3) == .value(3))
+        precondition(UserSpace.word(600, 3) == 0x0100ff)
+        precondition(call(357, 1, 1, 110, uid: 1000) == .error(13))
+        precondition(call(373, 3, 1, 110, uid: 1000) == .error(13))
+        precondition(call(437, 3, 2, uid: 1000) == .error(1))
+        precondition(call(437, 3, 3) == .error(1))
+        precondition(call(371, 3, 2, 110, 512, 1) == .value(1))
+        precondition(call(437, 3, 2) == .value(4))
+
+        // Unlink detaches a name, but an open vnode retains its attributes.
+        precondition(call(10, 1) == .value(0))
+        precondition(call(372, 3, 1, 110) == .value(3))
+        precondition(call(372, 3, 2, 110) == .value(1))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(5, 1, 0xa00, 0o600) == .value(3))
+        precondition(call(437, 3, 1) == .value(0) && call(437, 3, 2) == .value(0))
+        precondition(call(10, 1) == .value(0))
+        store(1, "/tmp")
+        precondition(call(356, 1, 1, 110, 512, 1) == .value(1))
+        precondition(call(357, 1, 1, 110) == .value(1))
+        precondition(call(358, 1, 1, 110) == .value(0))
     }
 
     static func notifications() {
@@ -589,6 +665,53 @@ struct FSTests {
             precondition(fs.call(read) == .error(35) && !fs.shouldBlock(read))
             precondition(call(6, 3) == .value(0))
         }
+    }
+
+    static func semaphores() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        func frame(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> UserFrame {
+            .init(x0: a, x1: b, x2: c, x3: 0o600, x4: 0, x5: 0, x8: n)
+        }
+        func call(_ request: UserFrame, uid: UInt64 = 1000) -> ResultCode {
+            guard case .done(let result) = fs.semaphore(request, uid: uid) else { preconditionFailure() }
+            return result
+        }
+        func name(_ index: Int) -> UInt64 {
+            let bytes = Array("/slot-\(index)".utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+            return 1
+        }
+        let create = frame(404, 256)
+        precondition(call(create) == .value(0) && UserSpace.word(256) == 3)
+        precondition(fs.call(frame(41, 3)) == .value(4))
+        guard case .block(let held) = fs.semaphore(frame(402, 3), uid: 1000) else { preconditionFailure() }
+        precondition(call(frame(408, 4)) == .error(16)) // EBUSY
+        precondition(fs.call(frame(6, 3)) == .value(0))
+        precondition(call(create) == .value(0) && UserSpace.word(256) == 3)
+        precondition(call(frame(401, 3)) == .value(0)) // new descriptor, no waiter
+        guard case .posted(let target) = fs.semaphore(frame(401, 4), uid: 1000) else { preconditionFailure() }
+        precondition(held == target)
+        Filesystem.finishSemaphoreWait(held, acquired: true)
+        precondition(call(frame(403, 4)) == .error(35) && call(frame(403, 3)) == .value(0))
+        fs.onExec() // dup did not inherit FD_CLOEXEC
+        precondition(call(frame(408, 3)) == .error(22) && call(frame(408, 4)) == .value(0))
+
+        // A wait alone pins an unlinked object, even after the last close.
+        precondition(call(frame(405, 256, name(0), 0xa00)) == .value(0))
+        precondition(call(frame(405, 256, name(0)), uid: 1001) == .error(1))
+        precondition(call(frame(406, name(0)), uid: 1001) == .error(1))
+        guard case .block(let pending) = fs.semaphore(frame(402, 3), uid: 1000) else { preconditionFailure() }
+        precondition(call(frame(406, name(0))) == .value(0) && call(frame(400, 3)) == .value(0))
+        for i in 0..<29 {
+            precondition(call(frame(405, 256, name(i), 0xa00)) == .value(0))
+            precondition(call(frame(400, 3)) == .value(0))
+        }
+        precondition(call(create) == .error(28))
+        precondition(call(frame(405, 256, name(29), 0xa00)) == .error(23))
+        Filesystem.finishSemaphoreWait(pending, acquired: false)
+        precondition(call(create) == .value(0) && call(frame(408, 3)) == .value(0))
+        for i in 0..<29 { precondition(call(frame(406, name(i))) == .value(0)) }
     }
 
     static func advisoryLocks() {

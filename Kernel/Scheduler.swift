@@ -5,7 +5,7 @@
 struct Scheduler {
     private enum State {
         case ready, io, waiting, suspended, timer(UInt64), zombie(UInt16)
-        case umtx, parked
+        case umtx, parked, semaphore(Int)
     }
 
     // Only the current register set is installed in Task. Other threads
@@ -27,6 +27,7 @@ struct Scheduler {
         var name: ProcessInfo.Command?
         var priority: UInt8 = 83
         var extended = ExtendedError()
+        var threadUsage = ResourceUsage()
     }
 
     private var threads = ProcessInfo.ThreadSlots<Thread?>(repeating: nil)
@@ -47,13 +48,15 @@ struct Scheduler {
         var umtx = UserMutex()
         var wakePending = false
         var extended = ExtendedError()
+        var threadUsage = ResourceUsage()
         var thread: Thread {
             get {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
                        alternate: process.signals.alternate, saved: process.signals.saved,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
-                       name: threadName, priority: process.resources.normalPriority, extended: extended)
+                       name: threadName, priority: process.resources.normalPriority, extended: extended,
+                       threadUsage: threadUsage)
             }
             set {
                 threadID = newValue.tid
@@ -71,8 +74,30 @@ struct Scheduler {
                 umtx = newValue.umtx
                 wakePending = newValue.wakePending
                 extended = newValue.extended
+                threadUsage = newValue.threadUsage
             }
         }
+        var processUsage = ResourceUsage()
+        var children = ResourceUsage()
+        var exitValue: UInt32 = 0
+
+        var usage: ResourceUsage {
+            var value = processUsage
+            value.peak = process.memory.peak
+            return value
+        }
+
+        func getUsage(_ r: UserFrame) -> ResultCode {
+            let source: ResourceUsage
+            switch Int32(truncatingIfNeeded: r.x0) {
+            case 0: source = usage
+            case -1: source = children
+            case 1: source = threadUsage
+            default: return .error(22)
+            }
+            return source.copyOut(r.x1) ? .value(0) : .error(14)
+        }
+
         var execed = false
         var stopped = false
         #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
@@ -178,6 +203,7 @@ struct Scheduler {
             var child = Task(process: parent.process, frame: parent.frame)
             child.extended = parent.extended
             child.enforceOnExec = parent.enforceOnExec
+            child.process.memory.peak = child.process.memory.resident
             child.process.ppid = pid
             child.process.pid = UInt64(i + 1)
             child.process.fs.onFork()
@@ -194,43 +220,69 @@ struct Scheduler {
         return .error(35)
     }
 
-    private mutating func wait(_ task: Task) -> ResultCode? {
-        let r = task.frame
-        let requested = Int64(Int32(truncatingIfNeeded: r.x0))
-        guard r.x2 & 0xffff_fff8 == 0 else { return .error(22) }
-        var live = false
-        for i in 0..<slots.count {
-            guard let child = slots[i], child.process.ppid == task.process.pid else { continue }
-            let group = child.process.group
-            guard requested == -1 || requested == child.process.pid ||
-                  (requested == 0 && group == task.process.group) ||
-                  (requested < -1 && -requested == group) else { continue }
-            live = true
-            let status: UInt16
-            let reap: Bool
-            if case .zombie(let code) = child.state {
-                status = code
-                reap = true
-            } else if let event = child.jobEvent, r.x2 & (child.stopped ? 2 : 4) != 0 {
-                status = event
-                reap = false
-            } else {
-                continue
-            }
-            if r.x1 != 0 && !UserSpace.write(r.x1, 4, { bytes in
-                bytes.update(repeating: 0)
-                bytes[0] = UInt8(truncatingIfNeeded: status)
-                bytes[1] = UInt8(status >> 8)
-            }) { return .error(14) }
-            if r.x3 != 0 && !UserSpace.write(r.x3, 144, { $0.update(repeating: 0) }) {
-                return .error(14)
-            }
-            if reap { slots[i] = nil }
-            else { slots[i]?.jobEvent = nil }
-            return .value(child.process.pid)
+    private func limitUsage(_ r: UserFrame, current: borrowing Task) -> ResultCode {
+        let flags = UInt32(truncatingIfNeeded: r.x1)
+        guard flags <= 1 else { return .error(22) }
+        let process = current.process
+        let uid = flags == 0 ? process.credentials.realUID : process.uid
+        let which = UInt32(truncatingIfNeeded: r.x0)
+        let value: UInt64
+        switch which {
+        case 0:
+            guard SystemInfo.frequency != 0 else { return .error(5) }
+            value = (current.processUsage.user &+ current.processUsage.system) / SystemInfo.frequency
+        case 1, 4: return .error(6) // RLIMIT_FSIZE and CORE have no live count
+        case 2: value = process.memory.data
+        case 3: value = process.memory.stack
+        case 5: value = process.memory.resident
+        case 6, 12, 14: value = 0 // No mlock, swap reservations or shared umtx
+        case 7:
+            var count: UInt64 = process.credentials.realUID == uid ? 1 : 0
+            for i in 0..<slots.count where slots[i]?.process.credentials.realUID == uid { count += 1 }
+            value = count
+        case 8: value = process.fs.openCount
+        case 9: return .error(6) // No per-UID socket-buffer accounting
+        case 10: value = process.memory.virtual
+        case 11, 13, 15: value = Filesystem.usage(which, uid: uid)
+        default: return .error(22)
         }
-        if !live { return .error(10) }
-        return r.x2 & 1 != 0 ? .value(0) : nil
+        return UserSpace.write(r.x2, 8) { $0.put(0, value) } ? .value(0) : .error(14)
+    }
+
+    private mutating func wait(_ task: inout Task) -> ResultCode? {
+        guard let request = WaitRequest(task.frame, group: task.process.group) else { return .error(22) }
+        var live: (pid: UInt64, uid: UInt64)?
+        for i in 0..<slots.count {
+            guard let child = slots[i], child.process.ppid == task.process.pid,
+                  request.matches(child.process) else { continue }
+            let status: UInt16
+            let exited: Bool
+            var total = child.usage
+            if case .zombie(let code) = child.state {
+                guard request.options & 16 != 0 else { continue }
+                status = code
+                exited = true
+                // FreeBSD adds descendants into p_ru at exit and separately
+                // reports p_cru in wait6. Only the rolled-up value is reaped.
+                total.add(child.children)
+            } else {
+                live = (child.process.pid, child.process.uid)
+                guard let event = child.jobEvent, request.options & (child.stopped ? 2 : 4) != 0 else { continue }
+                status = event
+                exited = false
+            }
+            // kern_wait6 consumes the event before the syscall's copyout.
+            if request.options & 8 == 0 {
+                if exited {
+                    task.children.add(total)
+                    slots[i] = nil
+                } else { slots[i]?.jobEvent = nil }
+            }
+            return request.report(child.process, code: status, exited: exited,
+                                  exitValue: child.exitValue, total: total, children: child.children)
+        }
+        guard let live else { return .error(10) }
+        return request.noEvent(pid: live.pid, uid: live.uid)
     }
 
     private mutating func groupCall(_ r: UserFrame, _ process: inout Process) -> ResultCode {
@@ -425,6 +477,28 @@ struct Scheduler {
     }
 
     private mutating func runSlice(_ task: inout Task) {
+        // Count only time in this slice. A sleeping task never receives
+        // another process's ticks. The trap interval includes the switch
+        // stub, everything else in the slice is charged to system time.
+        var since = clock_ticks()
+        let initialThread = task.tid
+        var yielded = false
+        defer {
+            let ticks = clock_ticks() &- since
+            task.processUsage.system &+= ticks
+            if task.tid == initialThread {
+                task.threadUsage.system &+= ticks
+                if case .ready = task.state, !yielded && !task.stopped {
+                    task.threadUsage.involuntary &+= 1
+                    task.processUsage.involuntary &+= 1
+                } else if case .zombie = task.state {
+                    // Exit is not a context switch charged to the child.
+                } else {
+                    task.threadUsage.voluntary &+= 1
+                    task.processUsage.voluntary &+= 1
+                }
+            }
+        }
         for step in 0..<task.process.resources.sliceBudget {
             #if NETWORK
             if step & 7 == 0 && Network.service() { wakeIO() }
@@ -444,10 +518,19 @@ struct Scheduler {
                 return
             }
             if !task.retry {
-                switch Process.trap(&task.frame, isChild: task.process.pid != root + 1) {
+                let before = clock_ticks()
+                task.processUsage.system &+= before &- since
+                task.threadUsage.system &+= before &- since
+                let trap = Process.trap(&task.frame, isChild: task.process.pid != root + 1)
+                since = clock_ticks()
+                task.processUsage.user &+= since &- before
+                task.threadUsage.user &+= since &- before
+                switch trap {
                 case .syscall: break
                 case .preempt: return
                 case .retry:
+                    task.threadUsage.faults &+= 1
+                    task.processUsage.faults &+= 1
                     // A resolved page fault consumes one step of this slice.
                     // Retry the store without rotating the entire run queue.
                     continue
@@ -462,12 +545,15 @@ struct Scheduler {
             let result: ResultCode
             switch r.x8 {
             case 1:
+                task.exitValue = UInt32(truncatingIfNeeded: r.x0)
                 finish(&task, UInt16(r.x0 & 255) << 8)
                 return
             case 2, 66:
                 result = fork(task)
-            case 7:
-                guard let status = wait(task) else {
+            case 117: result = task.getUsage(r)
+            case 589: result = limitUsage(r, current: task)
+            case 7, 532:
+                guard let status = wait(&task) else {
                     task.state = .waiting
                     task.retry = true
                     return
@@ -475,6 +561,31 @@ struct Scheduler {
                 result = status
             case 592: result = task.extended.control(r)
             case 392: result = uuids.generate(r.x0, count: r.x1 & 0xffff_ffff)
+            case 400...408, 441:
+                var deadline: UInt64?
+                if r.x8 == 441 && r.x1 != 0 {
+                    // Validate CLOCK_REALTIME abstime before resolving the
+                    // descriptor. A ready token wins over an expired timeout.
+                    var sleep = r
+                    sleep.x8 = 244
+                    sleep.x0 = 0
+                    sleep.x1 = 1
+                    sleep.x2 = r.x1
+                    deadline = 0
+                    let error = SystemInfo.sleepError(sleep) { deadline = $0; return 1 }
+                    if error != 0 { result = .error(error); break }
+                }
+                let uid = task.process.uid
+                switch task.process.fs.semaphore(r, uid: uid, expired: deadline == 0) {
+                case .done(let status): result = status
+                case .posted(let i):
+                    signalSemaphore(i)
+                    result = .value(0)
+                case .block(let i):
+                    task.state = .semaphore(i)
+                    task.timeout = deadline
+                    return
+                }
             case 431: // thr_exit, publish the join word before waking libthr
                 if r.x0 != 0 && ThreadStart.store(1, at: r.x0) {
                     _ = wake(task.process.pid, UserMutex.Key(r.x0), .max)
@@ -629,6 +740,7 @@ struct Scheduler {
                 }
                 result = error == 0 || r.x8 == 244 ? .value(error) : .error(error)
             case 321, 331: // yield, sched_yield
+                yielded = true
                 ResultCode.value(0).apply(to: &task.frame)
                 return
             default:
@@ -790,7 +902,12 @@ struct Scheduler {
 extension Scheduler {
     private mutating func discardThreads(_ task: inout Task) {
         guard task.peers > 0 else { return }
-        for i in 0..<threads.count where threads[i]?.pid == task.process.pid { threads[i] = nil }
+        for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+            if case .semaphore(let index) = threads[i]?.state {
+                Filesystem.finishSemaphoreWait(index, acquired: false)
+            }
+            threads[i] = nil
+        }
         peerCount -= task.peers
         task.peers = 0
     }
@@ -813,7 +930,7 @@ extension Scheduler {
             if ioReady(now, thread.timeout, &earliest, &inputReady) { thread.state = .ready }
             return
         case .timer(let end): deadline = end
-        case .umtx, .parked:
+        case .umtx, .parked, .semaphore:
             guard let end = thread.timeout else { return }
             deadline = end
         default: return
@@ -824,6 +941,9 @@ extension Scheduler {
         }
         switch thread.state {
         case .timer: ResultCode.value(0).apply(to: &thread.frame)
+        case .semaphore:
+            interrupt(&thread, errno: 60)
+            return
         case .umtx:
             thread.umtx.interrupt(60)
             thread.timeout = nil
@@ -841,7 +961,7 @@ extension Scheduler {
     private static func clockFailure(_ thread: inout Thread) {
         switch thread.state {
         case .timer: break
-        case .io, .umtx, .parked:
+        case .io, .umtx, .parked, .semaphore:
             guard thread.timeout != nil else { return }
             if case .io = thread.state, let mask = thread.saved {
                 thread.mask = mask
@@ -1033,11 +1153,37 @@ extension Scheduler {
         return .error(3)
     }
 
+    // Complete one wait directly on the held object. Its original descriptor
+    // may have been closed or replaced by another thread in the same task.
+    private mutating func signalSemaphore(_ index: Int) {
+        let now = clock_ticks()
+        func grant(_ t: inout Thread) -> Bool {
+            if let end = t.timeout, end <= now {
+                Self.interrupt(&t, errno: 60)
+                return false
+            }
+            Filesystem.finishSemaphoreWait(index, acquired: true)
+            ResultCode.value(0).apply(to: &t.frame)
+            t.state = .ready
+            t.timeout = nil
+            return true
+        }
+        for i in 0..<slots.count {
+            if case .semaphore(index) = slots[i]?.state, grant(&slots[i]!.thread) { return }
+        }
+        for i in 0..<threads.count {
+            if case .semaphore(index) = threads[i]?.state, grant(&threads[i]!) { return }
+        }
+    }
+
     // A signal that races a wakeup must still interrupt a pending retry.
     // UMTX waiter accounting must finish in the owner's address space.
     private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4) {
         switch thread.state {
-        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked:
+        case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore:
+            if case .semaphore(let i) = thread.state {
+                Filesystem.finishSemaphoreWait(i, acquired: false)
+            }
             if thread.umtx.key != nil {
                 thread.umtx.interrupt(errno)
             } else {

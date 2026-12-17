@@ -76,11 +76,16 @@ main(void)
     CHECK(renameat(dir, "item", dir, "moved") == 0);
     event(fd, watch, IN_MOVE_SELF, NULL);
     unsigned cookie = event(fd, parent, IN_MOVED_FROM, "item");
-    CHECK(cookie != 0 && event(fd, parent, IN_MOVED_TO, "moved") == cookie);
-    CHECK(unlinkat(dir, "moved", 0) == 0);
+    // FreeBSD uses the pre-increment value, which can be zero.
+    CHECK(event(fd, parent, IN_MOVED_TO, "moved") == cookie);
+    CHECK(renameat(dir, "moved", dir, "final") == 0);
+    event(fd, watch, IN_MOVE_SELF, NULL);
+    unsigned next = event(fd, parent, IN_MOVED_FROM, "moved");
+    CHECK(next != cookie && event(fd, parent, IN_MOVED_TO, "final") == next);
+    CHECK(unlinkat(dir, "final", 0) == 0);
     event(fd, watch, IN_DELETE_SELF, NULL);
     event(fd, watch, IN_IGNORED, NULL);
-    event(fd, parent, IN_DELETE, "moved");
+    event(fd, parent, IN_DELETE, "final");
     CHECK(inotify_rm_watch(fd, watch) == -1 && errno == EINVAL);
     CHECK(inotify_rm_watch(fd, parent) == 0);
     event(fd, parent, IN_IGNORED, NULL);
