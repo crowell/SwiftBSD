@@ -3,6 +3,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import re
+import secrets
 import runpy
 import sys
 import tarfile
@@ -32,7 +33,24 @@ XKB = "/usr/local/share/X11/xkb"
 KEYMAPS = "/usr/local/share/xkeyboard-config-2"
 
 
-def selected(path):
+DESKTOP_BIN = {
+    "xfdesktop", "xfsettingsd", "xfce4-settings-manager", "xfce4-appearance-settings",
+    "xfce4-about", "xfce4-popup-applicationsmenu", "mousepad", "Thunar", "thunar",
+    "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "dbus-monitor", "gdbus",
+    "xprop", "xwininfo", "fc-list", "fc-match", "gtk3-demo", "gtk-launch",
+}
+
+
+def selected(path, desktop=False):
+    if desktop and path.startswith("/usr/local/"):
+        name = path[len("/usr/local/"):]
+        if name in {"bin/" + program for program in DESKTOP_BIN} or name.startswith((
+                "lib/xorg/modules/input/", "lib/xfce4/", "lib/gdk-pixbuf-2.0/",
+                "etc/xdg/", "share/xfce4/", "share/xfwm4/", "share/themes/Default/xfwm4/",
+                "share/glib-2.0/schemas/", "share/applications/", "share/desktop-directories/",
+                "share/backgrounds/xfce/", "share/fonts/dejavu/", "share/dbus-1/services/",
+                "share/icons/hicolor/", "share/icons/Adwaita/")):
+            return True
     return (path in REQUIRED or path == XKB or path.startswith(KEYMAPS + "/")
             or path == "/usr/local/share/dbus-1/session.conf"
             or path.startswith("/usr/local/share/X11/xorg.conf.d/")
@@ -55,10 +73,10 @@ def parent_dirs(nodes, path):
     nodes[parent] = BASE["Node"](item)
 
 
-def append_member(nodes, output, archive, item, machine):
+def append_member(nodes, output, archive, item, machine, desktop=False):
     # Paths are keys in the guest's in-memory index. No archive entry
     # determines a host path or is extracted to the host filesystem.
-    if not item.name.startswith("/usr/local/") or not selected(item.name):
+    if not item.name.startswith("/usr/local/") or not selected(item.name, desktop):
         raise ValueError(f"unexpected guest file: {item.name}")
     item.name = "." + item.name
     path = BASE["absolute"](item.name)
@@ -87,7 +105,7 @@ def append_member(nodes, output, archive, item, machine):
     output.write(payload)
 
 
-def image(abi, directory, rows, output):
+def image(abi, directory, rows, output, desktop=False):
     machine, release = MACHINES[abi]
     with release.open("rb") as source:
         digest = hashlib.sha256()
@@ -103,8 +121,17 @@ def image(abi, directory, rows, output):
             repository.verify(source, row)
             with repository.decompress(source, 256 * repository.MIB) as archive:
                 for item in archive:
-                    if selected(item.name) and not item.isdir():
-                        append_member(nodes, output, archive, item, machine)
+                    if selected(item.name, desktop) and not item.isdir():
+                        append_member(nodes, output, archive, item, machine, desktop)
+    if desktop:
+        data = (secrets.token_hex(16) + "\n").encode("ascii")
+        entry = tarfile.TarInfo("./etc/machine-id")
+        entry.mode = 0o444
+        entry.size = len(data)
+        if b"/etc/machine-id" in nodes:
+            raise ValueError("release already provides machine-id")
+        nodes[b"/etc/machine-id"] = BASE["Node"](entry, output.tell(), len(data))
+        output.write(data)
     for path in REQUIRED:
         if path.encode() not in nodes:
             raise ValueError(f"missing probe file: {path}")
@@ -117,6 +144,7 @@ def main():
     parser.add_argument("--offline", action="store_true", help="require all necessary data to be cached")
     parser.add_argument("--image", action="store_true", help="download verified packages and write the guest image")
     parser.add_argument("--catalog-sha256", help="require this exact signed packagesite.yaml digest")
+    parser.add_argument("--xfce", action="store_true", help="stage a complete set of Xfce session components")
     args = parser.parse_args()
     abi = repository.ABI[args.arch]
     directory = BUILD / "xfce" / abi
@@ -124,13 +152,13 @@ def main():
         parser.error("the guest staging directory cannot contain symbolic links")
     directory.mkdir(parents=True, exist_ok=True)
     chosen = repository.stage(directory, abi, plan=not args.image, offline=args.offline,
-                              expected=args.catalog_sha256)
+                              expected=args.catalog_sha256, desktop=args.xfce)
     if args.image:
-        destination = directory / "probe.img"
+        destination = directory / ("xfce.img" if args.xfce else "probe.img")
         with tempfile.TemporaryDirectory(dir=directory) as work:
             pending = Path(work) / "probe.img"
             with pending.open("wb") as output:
-                count, size = image(abi, directory, chosen, output)
+                count, size = image(abi, directory, chosen, output, args.xfce)
             pending.replace(destination)
         print(f"{destination} contains {count} entries, {size} bytes")
 

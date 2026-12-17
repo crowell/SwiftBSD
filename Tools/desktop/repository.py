@@ -22,6 +22,13 @@ ROOTS = ("xfce4-conf", "xfce4-session", "xfce4-panel", "xfce4-wm",
          "xf86-input-keyboard", "xf86-input-mouse", "xev")
 
 
+DESKTOP = ROOTS + (
+    "xfce4-desktop", "xfce4-settings", "xf86-input-keyboard", "xf86-input-mouse",
+    "xprop", "xwininfo", "dejavu", "gsettings-desktop-schemas",
+    "hicolor-icon-theme", "adwaita-icon-theme", "mousepad", "thunar",
+)
+
+
 def decompress(source, limit):
     """Bound both zstd's decoding window and the uncompressed tar size."""
     source.seek(0)
@@ -152,7 +159,7 @@ def verify(source, row):
         raise ValueError(f"{row['name']}: package digest mismatch")
 
 
-def stage(directory, abi, plan=False, offline=False, expected=None):
+def stage(directory, abi, plan=False, offline=False, expected=None, desktop=False):
     base = f"https://pkg.FreeBSD.org/FreeBSD:15:{abi}/quarterly/"
     with cached(directory / "packagesite.pkg", base + "packagesite.pkg", 32 * MIB, offline) as archive:
         payload, digest = signed_index(archive, directory)
@@ -162,7 +169,7 @@ def stage(directory, abi, plan=False, offline=False, expected=None):
     if "xfce" not in rows:
         raise ValueError(f"no Xfce catalogue for {abi}")
     full = closure(rows, ["xfce", "xorg-server", "xf86-video-scfb", "xinit"], False)
-    chosen = closure(rows, ROOTS, True)
+    chosen = closure(rows, DESKTOP if desktop else ROOTS, True)
     print(f"{abi} signed index SHA256 {digest}")
     for title, subset in (("Full dependency graph", full), ("Probe", chosen)):
         size = sum(p["pkgsize"] for p in subset.values())
@@ -176,7 +183,7 @@ def stage(directory, abi, plan=False, offline=False, expected=None):
     lock = {"abi": abi, "packagesite_sha256": digest,
             "packages": [{k: row[k] for k in ("name", "version", "path", "sum", "pkgsize")}
                          for row in chosen.values()]}
-    path = directory / "selection.json"
+    path = directory / ("desktop-selection.json" if desktop else "selection.json")
     if path.is_symlink() or (path.exists() and lock != json.loads(path.read_text())):
         raise ValueError("catalogue changed relative to the cached selection, use a fresh workspace")
     if not path.exists():
