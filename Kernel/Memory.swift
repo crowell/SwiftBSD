@@ -308,13 +308,17 @@ enum UserSpace {
         return pool + UInt64(index) * page
     }
 
+    // Bit 58 is software-owned in these arm64 and amd64 leaf formats.
+    // Keep the tag only in the supervisor alias, across fork and COW.
+    private static let anonymous: UInt64 = 1 << 58
+
     private static func bind(_ slot: UInt64, _ pa: UInt64, _ prot: UInt64, inherit: UInt64 = 0) {
         #if arch(x86_64)
         let bits = nx | 3
         #else
         let bits = normal | pxn | uxn | 3
         #endif
-        let policy = (inherit & UserPage.zeroOnFork) | (prot == 5 ? UserPage.executable : 0)
+        let policy = (inherit & (UserPage.zeroOnFork | anonymous)) | (prot == 5 ? UserPage.executable : 0)
         let backing = pa | bits | policy
         let permanent = pa == zeroPage || pa >= Platform.imageStart
         precondition(!permanent || (pa == zeroPage ? prot != 5 : (prot == 1 || prot == 5)))
@@ -597,22 +601,22 @@ enum UserSpace {
     // Leave the unused part of large stacks and malloc arenas untouched.
     // A read sees zeros. The first user store or kernel copyout materializes
     // a private page through the same checked path as a forked mapping.
-    private static func mapZero(_ start: UInt64, _ limit: UInt64, _ prot: UInt64) {
+    private static func mapZero(_ start: UInt64, _ limit: UInt64, _ prot: UInt64, tag: UInt64 = 0) {
         precondition(prot == 0 || prot == 1 || prot == 3)
         var va = start
         while va < limit {
             unsafe frames.reserveZero()
-            bind(slot(va), zeroPage, prot)
+            bind(slot(va), zeroPage, prot, inherit: tag)
             va += page
         }
     }
 
-    private static func map(_ start: UInt64, _ limit: UInt64, _ prot: UInt64) {
+    private static func map(_ start: UInt64, _ limit: UInt64, _ prot: UInt64, tag: UInt64 = 0) {
         var va = start
         while va < limit {
             let pa = acquire()
             RAM.zero(pa, page)
-            bind(slot(va), pa, prot)
+            bind(slot(va), pa, prot, inherit: tag)
             va += page
         }
     }
@@ -679,11 +683,69 @@ enum UserSpace {
             if prot == 5 { sync_code() }
         } else {
             guard pages <= free else { return false }
-            if pages >= 16 { mapZero(address, limit, prot) }
-            else { map(address, limit, prot) }
+            if pages >= 16 { mapZero(address, limit, prot, tag: anonymous) }
+            else { map(address, limit, prot, tag: anonymous) }
             flush_tlb()
         }
         return true
+    }
+
+    // FreeBSD rounds the region outwards. VM queries must never use an
+    // unvalidated address to index the page tables, even for a zero length.
+    static func queryMapping(_ address: UInt64, _ count: UInt64, flags: UInt64,
+                             vector: UInt64?) -> ResultCode {
+        guard flags & 3 != 3 else { return .error(22) } // ASYNC and INVALIDATE
+        guard address < end, count <= end - address else { return .error(12) }
+        let start = address & ~mask
+        let limit = (address + count + mask) & ~mask
+        var va = start
+        repeat {
+            guard RAM.get(slot(va)) != 0 else { return .error(12) }
+            #if GRAPHICS && FRAMEBUFFER
+            if RAM.get(slot(va) + tableBytes) & video != 0 { return .error(45) }
+            #endif
+            va += page
+        } while va < limit
+        // All file mappings here are private snapshots. There is no shared
+        // dirty vnode data for msync to send to a pager.
+        guard let vector, start < limit else { return .value(0) }
+        guard write(vector, (limit - start) / page, { bytes in
+            for i in 0..<bytes.count {
+                // This pager keeps every non-guard page resident, including
+                // immutable, zero and PROT_NONE pages. Report MINCORE_INCORE.
+                bytes[i] = RAM.get(slot(start + UInt64(i) * page)) == UserPage.guardEntry ? 0 : 1
+            }
+        }) else { return .error(14) }
+        return .value(0)
+    }
+
+    static func advise(_ address: UInt64, _ count: UInt64, behavior: UInt64) -> ResultCode {
+        if behavior == 10 { return .error(45) } // MADV_PROTECT needs procctl
+        guard behavior < 10, address <= end, count <= end - address else { return .error(22) }
+        // The remaining advice concerns read-ahead, pageout, writeback and
+        // core dumping. All pages are resident and private on this pager.
+        guard behavior == 5 else { return .value(0) }
+        var va = address & ~mask
+        let limit = (address + count + mask) & ~mask
+        while va < limit {
+            let leaf = slot(va)
+            let old = RAM.get(leaf + tableBytes)
+            let pa = old & addressMask
+            // MADV_FREE can discard anonymous memory only. Never discard an
+            // ELF page, private file data, guard, trampoline or device page.
+            if old & anonymous != 0 && pa != zeroPage {
+                let bits = RAM.get(leaf)
+                let prot: UInt64 = bits == UserPage.inaccessible ? 0 :
+                    (permits(bits, writing: true) || bits & copyOnWrite != 0 ? 3 : 1)
+                release(leaf)
+                flush_page(va, alias + va)
+                unsafe frames.reserveZero()
+                bind(leaf, zeroPage, prot, inherit: old)
+                flush_page(va, alias + va)
+            }
+            va += page
+        }
+        return .value(0)
     }
 
     static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?) -> Bool {

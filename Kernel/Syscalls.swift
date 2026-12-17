@@ -279,6 +279,9 @@ struct Process {
         case 390 where r.x0 == 0: return .error(2) // empty kernel environment
         case 22: return .error(22) // no unmountable filesystems
         case 54: return .error(25)     // ENOTTY
+        case 65: return UserSpace.queryMapping(r.x0, r.x1, flags: r.x2, vector: nil)
+        case 75: return UserSpace.advise(r.x0, r.x1, behavior: r.x2 & 0xffff_ffff)
+        case 78: return UserSpace.queryMapping(r.x0, r.x1, flags: 0, vector: r.x2)
         case 73, 74:
             return UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2) ? .value(0) : .error(22)
         case 477: return mmap(r)
