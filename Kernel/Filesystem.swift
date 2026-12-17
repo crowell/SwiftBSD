@@ -2074,14 +2074,43 @@ struct Filesystem {
         case .error(let error): return .error(error)
         case .found(let node): entry = node
         }
-        let mode = entry.mode
-        guard entry.mount == 1, mode & 0o170000 == 0o100000, mode & 0o111 != 0 else {
-            return .error(13) // EACCES, including noexec and non-regular files
-        }
-        guard entry.size != 0 else { return .error(8) } // ENOEXEC
-        if let error = entry.access(1, uid: uid, groups: groups) { return .error(error) }
+        if let error = executionError(entry, uid: uid) { return .error(error) }
         guard let value = entry.contents(body) else { return .error(5) }
         return .value(value)
+    }
+
+    private func executionError(_ entry: Node, uid: UInt64) -> UInt64? {
+        let mode = entry.mode
+        guard entry.mount == 1, mode & 0o170000 == 0o100000, mode & 0o111 != 0 else {
+            return 13 // EACCES, including noexec and non-regular files
+        }
+        guard entry.size != 0 else { return 8 } // ENOEXEC
+        return entry.access(1, uid: uid, groups: groups)
+    }
+
+    // fexecve checks current credentials against the pinned vnode. Neither
+    // the file offset nor a subsequent change to a symlink affects it.
+    func descriptorExecutable<T>(_ descriptor: UInt64, uid: UInt64,
+                                 _ body: (Span<UInt8>, Span<UInt8>) -> T) -> ExecutableResult<T> {
+        let fd = Int(Int32(truncatingIfNeeded: descriptor))
+        guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot), file.flags & 3 == 0 else { return .error(9) }
+        let entry = file.node
+        if entry.mount == 5 { return .error(22) }
+        if let error = executionError(entry, uid: uid) { return .error(error) }
+        let result: T?
+        switch entry {
+        case .base(let index):
+            result = BaseImage.path(index) { path in entry.contents { body(path, $0) } } ?? nil
+        case .world(let index, _):
+            result = World.withEntry(index, body)
+        case .binary:
+            // Multiple rescue aliases share a single immutable vnode.
+            result = entry.contents { body(Span(), $0) }
+        default: return .error(13)
+        }
+        guard let result else { return .error(5) }
+        return .value(result)
     }
 
     func withExecutable<T>(_ path: UInt64, uid: UInt64 = 0, _ body: (Span<UInt8>) -> T) -> T? {
@@ -2831,6 +2860,83 @@ struct Filesystem {
         return value
     }
 
+    // FreeBSD copy_file_range(2). A non-NULL off_t pointer replaces
+    // only that side's shared open-file offset for this operation.
+    private func copyRange(_ r: UserFrame, input: Int) -> ResultCode {
+        func offset(_ address: UInt64) -> UInt64? {
+            address == 0 ? 0 : UserSpace.read(address, 8) { Self.fileWord($0, 0) }
+        }
+        guard let inOffset = offset(r.x1), let outOffset = offset(r.x3) else { return .error(14) }
+        let flags = UInt32(truncatingIfNeeded: r.x5)
+        guard flags & ~0x0080_0000 == 0 else { return .error(22) }
+        guard input >= 0, input < descriptors.count, let src = descriptors[input],
+              let reader = Table.file(src.slot), reader.flags & 3 != 1 else { return .error(9) }
+        if reader.node.mount == 5 { return .error(22) }
+        let output = Int(Int32(truncatingIfNeeded: r.x2))
+        guard output >= 0, output < descriptors.count, let dst = descriptors[output],
+              let writer = Table.file(dst.slot), writer.flags & 3 != 0 else { return .error(9) }
+        if writer.node.mount == 5 { return .error(22) }
+        if r.x1 == 0 && r.x3 == 0 && src.slot == dst.slot { return .error(22) }
+        if writer.flags & 8 != 0 { return .error(9) } // O_APPEND
+        let from = r.x1 == 0 ? UInt64(reader.offset) : inOffset
+        let to = r.x3 == 0 ? UInt64(writer.offset) : outOffset
+        let length = min(r.x4, UInt64(Int.max))
+        var copied: UInt64 = 0
+        if length > 0 {
+            guard from <= Int.max, to <= Int.max else { return .error(22) }
+            if reader.node == writer.node && max(from, to) - min(from, to) < length {
+                return .error(22) // Same vnode with overlapping requested ranges.
+            }
+            if reader.node.directory != nil || writer.node.directory != nil { return .error(21) }
+            guard reader.node.mode & 0o170000 == 0o100000,
+                  case .temporary(let index) = writer.node else { return .error(22) }
+            let limit = min(length, UInt64(Int.max) - max(from, to))
+            if limit > 0 && flags != 0 { return .error(45) } // COPY_FILE_RANGE_CLONE
+            let size = reader.node.size
+            if limit > 0 && from < size {
+                let capacity = UInt64(Table.capacity(index))
+                guard to < capacity else { return .error(27) }
+                copied = min(limit, min(size - from, capacity - to))
+                if let e = Self.copyBytes(reader.node, at: Int(from), to: index,
+                                          offset: Int(to), length: Int(copied)) { return .error(e) }
+                #if STORAGE
+                guard Table.access({ $0.commitPending() }) else { return .error(5) }
+                #endif
+                reader.node.accessed()
+                if let i = reader.node.watchIndex { Table.access { $0.report(i, Inotify.access) } }
+            }
+        }
+        Table.access { table in
+            if r.x1 == 0 { table.files[src.slot]?.offset += Int(copied) }
+            if r.x3 == 0 { table.files[dst.slot]?.offset += Int(copied) }
+        }
+        if r.x1 != 0 && !UserSpace.write(r.x1, 8, { $0.put(0, from + copied) }) { return .error(14) }
+        if r.x3 != 0 && !UserSpace.write(r.x3, 8, { $0.put(0, to + copied) }) { return .error(14) }
+        return .value(copied)
+    }
+
+    // End each source borrow before writing. Both operands can occupy the
+    // same filesystem table, even different portions of the same file.
+    private static func copyBytes(_ source: Node, at start: Int, to index: Int,
+                                  offset: Int, length: Int) -> UInt64? {
+        var buffer = InlineArray<4096, UInt8>(repeating: 0)
+        var done = 0
+        while done < length {
+            let n = min(length - done, buffer.count)
+            let read = source.contents { bytes in
+                guard start + done + n <= bytes.count else { return false }
+                for i in 0..<n { buffer[i] = bytes[start + done + i] }
+                return true
+            }
+            guard read == true else { return 5 }
+            if case .error(let e) = Table.write(index, buffer.span.extracting(0..<n), at: offset + done) {
+                return e
+            }
+            done += n
+        }
+        return nil
+    }
+
     private func fileAdvice(_ fd: Int, _ r: UserFrame) -> ResultCode {
         let allocating = r.x8 == 530
         let offset = r.x1, length = r.x2
@@ -3233,10 +3339,7 @@ struct Filesystem {
             }
         case 326: return copyPath(cwd, address: r.x0, capacity: r.x1, short: 34)
         case 574: return realpath(r, fd: fd, uid: uid)
-        case 569: // EINVAL requests the ordinary read/write fallback in cat and cp.
-            let output = Int(Int32(truncatingIfNeeded: r.x2))
-            guard node(fd) != nil, node(output) != nil else { return .error(9) }
-            return .error(22)
+        case 569: return copyRange(r, input: fd)
         case 575: // close_range
             let first = Int(UInt32(truncatingIfNeeded: r.x0))
             let last = Int(UInt32(truncatingIfNeeded: r.x1))

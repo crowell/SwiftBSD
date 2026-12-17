@@ -712,7 +712,7 @@ struct Scheduler {
             case 417, 421...423: // sigreturn, getcontext, setcontext, swapcontext
                 if let reply = task.process.signals.context(&task.frame) { task.complete(reply, r) }
                 continue
-            case 59:
+            case 59, 492: // execve, fexecve
                 if let failure = task.process.exec(&task.frame) { task.complete(failure, r) }
                 else {
                     #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER

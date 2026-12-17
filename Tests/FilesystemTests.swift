@@ -132,6 +132,21 @@ struct FSTests {
         expectExecError(fs, path("/bin/sh/child"), 20)
         expectExecError(fs, path(String(repeating: "x", count: 256)), 63)
         expectExecError(fs, .max, 14)
+        // An execute bit on a writable mount cannot turn it into a code source.
+        precondition(call(5, path("/tmp/noexec"), 0xa02, 0o755) == .value(3))
+        precondition(call(5, path("/tmp/noexec"), 0) == .value(4))
+        func rejectDescriptor(_ fd: UInt64, _ expected: UInt64) {
+            let result = fs.descriptorExecutable(fd, uid: 0) { _, _ -> Bool in
+                preconditionFailure("rejected descriptor reached the executable loader")
+            }
+            guard case .error(let e) = result else { preconditionFailure() }
+            precondition(e == expected)
+        }
+        rejectDescriptor(3, 9)
+        rejectDescriptor(4, 13)
+        precondition(call(6, 3) == .value(0) && call(6, 4) == .value(0))
+        rejectDescriptor(3, 9)
+        precondition(call(10, path("/tmp/noexec")) == .value(0))
         let failedLoad = fs.executableResult(path("/bin/sh")) { _ -> UInt64? in nil }
         guard case .value(nil) = failedLoad else { preconditionFailure("Loader error lost") }
         for name in ["ls", "cat", "echo", "pwd", "test", "sh"] {
@@ -156,7 +171,7 @@ struct FSTests {
         precondition(call(499, 4, path("motd"), 0) == .value(5))
         precondition(call(551, 5, 4000) == .value(0))
         precondition(word(4024, 2) == 0o100444 && word(4112, 8) == 21)
-        precondition(call(569, 5, 0, 1) == .error(22))
+        precondition(fs.call(.init(x0: 5, x1: 0, x2: 1, x3: 0, x4: 21, x5: 0, x8: 569)) == .error(22))
         precondition(call(3, 5, 0, 4096) == .error(14))
         precondition(call(3, 5, 3000, 4) == .value(4))
         precondition(call(3, 5, 3004, 4096) == .value(17))
@@ -516,6 +531,7 @@ struct FSTests {
         extendedAttributes()
         advisoryLocks()
         fileOperations()
+        copyRange()
         localSockets()
         temporaryDirectories()
         pathCalls()
@@ -801,6 +817,53 @@ struct FSTests {
         precondition(fs.call(frame(10, 1)) == .value(0))
         precondition(fs.call(frame(5, 1, 0x226, 0o600)) == .value(4))
         precondition(fs.call(frame(10, 1)) == .value(0))
+    }
+
+    static func copyRange() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0, _ e: UInt64 = 0, _ f: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: e, x5: f, x8: number))
+        }
+        func path(_ name: String) -> UInt64 {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+            return 1
+        }
+        func word(_ offset: Int, _ value: UInt64) {
+            for i in 0..<8 { UserSpace.memory[offset + i] = UInt8(truncatingIfNeeded: value >> (i * 8)) }
+        }
+        precondition(call(5, path("/etc/motd")) == .value(3))
+        precondition(call(5, path("/tmp/dst"), 0xa02, 0o600) == .value(4))
+        precondition(call(41, 4) == .value(5))
+        precondition(call(569, 3, 0, 3, 0, 1) == .error(9))
+        precondition(call(569, 3, 8190, 4, 0, 1) == .error(14))
+        precondition(call(569, 3, 0, 4, 8190, 1) == .error(14))
+        precondition(call(569, 3, 0, 4, 0, 1, 1) == .error(22))
+        precondition(call(569, 3, 0, 4, 0, 1, 0x0080_0000) == .error(45))
+        precondition(call(569, 4, 0, 5, 0, 1) == .error(22))
+        word(128, 0)
+        word(136, 65532)
+        // Length is size_t. Clamp to both EOF and destination space.
+        precondition(call(569, 3, 128, 4, 136, .max) == .value(4))
+        precondition(UserSpace.word(128) == 4 && UserSpace.word(136) == 65536)
+        precondition(call(569, 3, 128, 4, 136, 1) == .error(27))
+        precondition(call(478, 3, 0, 1) == .value(0) && call(478, 4, 0, 1) == .value(0))
+        precondition(call(475, 4, 512, 6, 65530) == .value(6))
+        precondition(UserSpace.word(512, 6) == 0x636c65570000) // zero hole and "Welc"
+        // Disjoint ranges on the same vnode, including a multi-page copy.
+        word(128, 57344)
+        precondition(call(569, 4, 128, 5, 0, 8192) == .value(8192))
+        precondition(UserSpace.word(128) == 65536 && call(478, 4, 0, 1) == .value(8192))
+        precondition(call(475, 4, 512, 4, 8188) == .value(4))
+        precondition(UserSpace.word(512, 4) == 0x636c6557)
+        word(128, .max)
+        precondition(call(569, 3, 128, 4, 0, 1) == .error(22))
+        precondition(call(569, 3, 128, 4, 0, 0) == .value(0))
+        word(128, UInt64(Int.max))
+        precondition(call(569, 3, 128, 4, 0, .max) == .value(0))
+        precondition(call(10, path("/tmp/dst")) == .value(0))
     }
 
     static func fileOperations() {
@@ -1379,6 +1442,24 @@ struct FSTests {
         expectExecError(fs, path("/etc/passwd"), 13)
         expectExecError(fs, path("/root/not-present"), 13, uid: 1000)
         expectExecError(fs, path("/sbin/shutdown"), 13, uid: 1000)
+        // Pin the resolved target as root. Replacing the symlink cannot
+        // grant a different user permission to run the original binary.
+        let alias = Array("/tmp/exec-link".utf8) + [0]
+        UserSpace.memory.replaceSubrange(200..<(200 + alias.count), with: alias)
+        precondition(call(57, path("/sbin/shutdown"), 200, uid: 0) == .value(0))
+        precondition(call(5, 200, 0, uid: 0) == .value(3))
+        precondition(call(10, 200, uid: 0) == .value(0))
+        precondition(call(57, path("/bin/sh"), 200, uid: 0) == .value(0))
+        fs.groups = GroupSet(1000)
+        guard case .error(13) = fs.descriptorExecutable(3, uid: 1000, { _, _ in true }) else {
+            preconditionFailure("descriptor must recheck current credentials")
+        }
+        fs.groups.insert(0)
+        guard case .value(true) = fs.descriptorExecutable(3, uid: 1000, { path, bytes in
+            path.equals("/sbin/shutdown") && bytes.count > 0
+        }) else { preconditionFailure("descriptor must retain the old target") }
+        precondition(call(6, 3, uid: 0) == .value(0) && call(10, 200, uid: 0) == .value(0))
+        fs.groups = GroupSet(1000)
         fs.groups.insert(0)
         precondition(fs.withExecutable(path("/sbin/shutdown"), uid: 1000) { $0.count > 0 } == true)
         precondition(fs.withExecutable(path("/rescue/echo")) { $0.count > 1_000_000 } == true)

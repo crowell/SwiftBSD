@@ -60,31 +60,49 @@ struct Process {
         }
     }
 
+    private static func loadImage(_ bytes: Span<UInt8>, _ args: borrowing ExecArguments,
+                                  directLinker: Bool, footprint: inout MemoryUsage) -> UserFrame? {
+        guard let executable = Executable.load(bytes, shellScript: args.shellScript, directLinker: directLinker),
+              let sp = UserSpace.prepare(executable, args) else { return nil }
+        footprint = executable.memory
+        return entry(pc: executable.start, stack: sp)
+    }
+
     mutating func exec(_ r: inout UserFrame) -> ResultCode? {
         var args = ExecArguments()
         if let e = collect(r.x1, environment: false, into: &args) { return .error(e) }
         if let e = collect(r.x2, environment: true, into: &args) { return .error(e) }
-        // Resolve the path and stage argv/envp while the previous space is valid.
+        // Resolve the image and stage argv/envp before replacing the
+        // address space. Both entry points share the exec commit below.
         var updated = info
-        var directLinker = false
         var footprint = MemoryUsage()
-        guard UserSpace.string(r.x0, { path in
-            updated.rename(path)
-            directLinker = path.equals("/libexec/ld-elf.so.1")
-            return true }) == true
-        else { return .error(14) }
         var errno: UInt64 = 8
-        let loaded = fs.executableResult(r.x0, uid: uid) { bytes -> UserFrame? in
-            guard let error = UserSpace.string(r.x0, { path in
-                args.stageScript(bytes, path: path) ?? args.stageExecPath(path)
-            })
-            else { errno = 14; return nil }
-            if let error { errno = error; return nil }
-            if args.shellScript { updated.rename("/bin/sh".utf8Span.span) }
-            guard let executable = Executable.load(bytes, shellScript: args.shellScript, directLinker: directLinker),
-                  let sp = UserSpace.prepare(executable, args) else { return nil }
-            footprint = executable.memory
-            return Self.entry(pc: executable.start, stack: sp)
+        let loaded: Filesystem.ExecutableResult<UserFrame?>
+        if r.x8 == 492 {
+            loaded = fs.descriptorExecutable(r.x0, uid: uid) { path, bytes in
+                // FreeBSD's script activator needs /dev/fd/N. Until that
+                // namespace exists, accept only native ELF descriptors.
+                if bytes.count >= 2 && bytes[0] == 35 && bytes[1] == 33 { return nil }
+                if let error = args.stageExecPath(path) { errno = error; return nil }
+                if path.isEmpty { updated.rename("rescue".utf8Span.span) }
+                else { updated.rename(path) }
+                return Self.loadImage(bytes, args, directLinker: path.equals("/libexec/ld-elf.so.1"),
+                                      footprint: &footprint)
+            }
+        } else {
+            var directLinker = false
+            guard UserSpace.string(r.x0, { path in
+                updated.rename(path)
+                directLinker = path.equals("/libexec/ld-elf.so.1")
+                return true }) == true else { return .error(14) }
+            loaded = fs.executableResult(r.x0, uid: uid) { bytes -> UserFrame? in
+                guard let error = UserSpace.string(r.x0, { path in
+                    args.stageScript(bytes, path: path) ?? args.stageExecPath(path)
+                }) else { errno = 14; return nil }
+                if let error { errno = error; return nil }
+                if args.shellScript { updated.rename("/bin/sh".utf8Span.span) }
+                return Self.loadImage(bytes, args, directLinker: directLinker, footprint: &footprint)
+            }
         }
         switch loaded {
         case .error(let code): return .error(code)
