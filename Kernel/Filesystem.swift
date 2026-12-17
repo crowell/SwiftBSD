@@ -256,7 +256,14 @@ struct TemporaryFile {
     var linked: Int?
     var aliases = 0
     var links: Int { aliases + (name.count == 0 ? 0 : 1) }
-    var reusable: Bool { opens == 0 && links == 0 }
+    func reusable(_ index: Int) -> Bool {
+        guard opens == 0 && links == 0 else { return false }
+        #if PACKAGES
+        return !UserSpace.fileBusy(index)
+        #else
+        return true
+        #endif
+    }
     var handleGeneration: UInt64 = 0
     #if NETWORK && LOCAL_SOCKETS
     var socket = false
@@ -1201,7 +1208,10 @@ struct Filesystem {
         // barrier. Failure leaves the previous bank available on cold boot.
         private mutating func snapshot(_ index: Int, payload: Bool) { disk.changed(index) }
 
-        mutating func commitPending() -> Bool { !failed }
+        // Batched writes have no per-operation I/O to complete. Returning
+        // a latched failure here would turn unrelated syscalls into EIO,
+        // including console writes and even the reboot dispatch.
+        func commitPending() -> Bool { true }
 
         mutating func flush() -> Bool {
             // Include a mapping removed since the previous barrier, and
@@ -1370,6 +1380,7 @@ struct Filesystem {
             guard length <= Int.max else { return .error(22) }
             guard length <= capacity(index) else { return .error(27) }
             #if PACKAGES
+            if onDisk(index) && Filesystem.dataFailed { return .error(5) }
             if UserSpace.fileBusy(index) && length < withVolume({ $0[index].size }) {
                 return .error(16)
             }
@@ -1383,6 +1394,9 @@ struct Filesystem {
             let limit = capacity(index)
             guard offset <= limit, input.count <= limit - offset else { return .error(27) }
             return access { table in
+                #if PACKAGES
+                if onDisk(index) && table.failed { return .error(5) }
+                #endif
                 if offset > table.volume[index].size { table.setSize(index, offset) }
                 table.changed(index, payload: true)
                 let start = Self.start(index) + offset
@@ -1431,7 +1445,7 @@ struct Filesystem {
                 BaseImage.visit(directory) { name, child in
                     guard let info = BaseImage.stat(child), info.mode & 0o170000 == 0o040000 else { return true }
                     for i in 0..<table.volume.count where !onDisk(i) &&
-                        table.volume[i].reusable {
+                        table.volume[i].reusable(i) {
                         table.volume[i] = TemporaryFile()
                         table.attributes.clear(i)
                         table.volume[i].name = TemporaryFile.Name(name)
@@ -2281,7 +2295,7 @@ struct Filesystem {
             var used = 0, count = 0
             for i in 0..<volume.count where Table.onDisk(i) == disk {
                 count += 1
-                if !volume[i].reusable { used += 1 }
+                if !volume[i].reusable(i) { used += 1 }
             }
             return (used, count, disk ? Table.diskCapacity : Table.volatileCapacity)
         }
@@ -2395,10 +2409,7 @@ struct Filesystem {
         return Table.access { table in
             let disk = Table.onDisk(parent)
             for i in 0..<table.volume.count where Table.onDisk(i) == disk &&
-                table.volume[i].reusable {
-                #if PACKAGES
-                if UserSpace.fileBusy(i) { continue }
-                #endif
+                table.volume[i].reusable(i) {
                 table.changed(i)
                 table.volume[i] = TemporaryFile()
                 if !disk { table.attributes.clear(i) }
@@ -2709,7 +2720,8 @@ struct Filesystem {
         guard number < descriptors.count, let handle = descriptors[Int(number)],
               let file = Table.file(handle.slot), case .temporary(let i) = file.node,
               file.node.mode & 0o170000 == 0o100000 else { return nil }
-        return (i, UInt64(file.node.size), file.flags & 3 != 1, file.flags & 3 == 2)
+        let writable = file.flags & 3 == 2 && !(Table.onDisk(i) && Self.dataFailed)
+        return (i, UInt64(file.node.size), file.flags & 3 != 1, writable)
     }
     #endif
 
@@ -3945,6 +3957,9 @@ struct Filesystem {
             return .error(entry.temporaryIndex == nil ? 30 : 45)
         }
 
+        #if PACKAGES
+        if entry.mount == 4 && Self.dataFailed { return .error(30) }
+        #endif
         guard var attributes = entry.permissions else { return .error(30) }
         if r.x8 == 16 || r.x8 == 123 || r.x8 == 254 || r.x8 == 491 {
             let result = attributes.chown(value, at ? r.x3 : r.x2, user: uid, groups: groups)
@@ -4098,6 +4113,9 @@ struct Filesystem {
         guard file.fifo == nil, case .temporary(let index) = file.node else {
             return finish(.error(file.stream && !file.node.device ? 29 : 19), offset, length)
         }
+        #if PACKAGES
+        if Table.onDisk(index) && Self.dataFailed { return finish(.error(5), offset, length) }
+        #endif
         // Match the VFS fallback for media with fixed allocation. Zero
         // existing bytes in the range, never extend or shrink the file.
         let end = min(file.node.size, offset + length)

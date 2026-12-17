@@ -58,7 +58,7 @@ clean:
 
 .build/test-%: Tests/%Tests.swift Kernel/%.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
-.build/test-Filesystem .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/TimerFD.swift Kernel/SysVSemaphores.swift Kernel/PosixMQ.swift Kernel/PosixSHM.swift Kernel/ProcessSlots.swift Kernel/AccessControl.swift
+.build/test-Filesystem .build/test-PackageDisk .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/TimerFD.swift Kernel/SysVSemaphores.swift Kernel/PosixMQ.swift Kernel/PosixSHM.swift Kernel/ProcessSlots.swift Kernel/AccessControl.swift
 .build/test-UserMutex: Kernel/SystemInfo.swift Kernel/FrameAllocator.swift
 test: .build/test-KernelModules
 .build/test-ProcessInfo .build/test-ProcessResources .build/test-FrameAllocator .build/test-SystemInfo .build/test-UserMutex: Kernel/ProcessSlots.swift
@@ -388,7 +388,8 @@ check-notes: .build/desktop.elf .build/site.img $(QEMU_DEP)
 	    DATA_DISK=@DISK@ QEMU_X86="$(QEMU_X86)"
 
 .build/test-Storage-XFCE: SAFE += -DXFCE
-.build/test-Storage .build/test-Storage-XFCE: Tests/FilesystemTests.swift Tests/StorageTests.swift Kernel/Filesystem.swift Kernel/AsyncIO.swift Kernel/Inotify.swift Kernel/Ksem.swift Kernel/ExtendedAttributes.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift Kernel/DataVolume.swift | .build
+STORAGE_TEST_SOURCES = Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/AsyncIO.swift Kernel/Inotify.swift Kernel/Ksem.swift Kernel/ExtendedAttributes.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift Kernel/DataVolume.swift
+.build/test-Storage .build/test-Storage-XFCE: Tests/StorageTests.swift $(STORAGE_TEST_SOURCES) | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DSTORAGE -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-storage
 test-storage: .build/test-Storage .build/test-Storage-XFCE
@@ -541,7 +542,7 @@ check-packages-reference: .build/pkg/aarch64/root.img .build/pkg/amd64/root.img
 .build/pkg/amd64/root.img: $(PACKAGE_INPUTS)
 	$(MAKE) -f Arch/x86_64/Makefile $@
 
-.build/test-PackageDisk: Tests/PackageDiskTests.swift Kernel/DataVolume.swift | .build
+.build/test-PackageDisk: Tests/PackageDiskTests.swift $(STORAGE_TEST_SOURCES) | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DSTORAGE -DPACKAGES -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-package-disk
 test-package-disk: .build/test-PackageDisk

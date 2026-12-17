@@ -8,13 +8,6 @@ extension Span where Element == UInt8 {
         for i in 0..<8 { value |= UInt64(self[offset + i]) << (8 * i) }
         return value
     }
-
-    func equals(_ string: String) -> Bool {
-        let text = string.utf8Span.span
-        guard count == text.count else { return false }
-        for i in 0..<count where self[i] != text[i] { return false }
-        return true
-    }
 }
 
 extension MutableSpan where Element == UInt8 {
@@ -23,33 +16,10 @@ extension MutableSpan where Element == UInt8 {
     }
 }
 
-struct FilePermissions {
-    var uid: UInt64 = 0, gid: UInt64 = 0, mode: UInt64 = 0o600
-}
-
-struct FileTime {
-    var seconds: UInt64 = 0, nanos: UInt64 = 0
-}
-
-struct FileTimes {
-    var access = FileTime(), modified = FileTime(), changed = FileTime(), birth = FileTime()
-}
-
-struct TemporaryFile {
-    var times = FileTimes()
-    struct Name {
-        var bytes = InlineArray<255, UInt8>(repeating: 0)
-        var count = 0
-        init() {}
-        init(_ name: Span<UInt8>) {
-            count = name.count
-            for i in 0..<count { bytes[i] = name[i] }
-        }
-    }
-    var name = Name()
-    var attributes = FilePermissions()
-    var parent = -4, size = 0
-    var isDirectory = false, isSymlink = false
+extension UserSpace {
+    static var pinned: Int?
+    static func fileBusy(_ index: Int) -> Bool { index == pinned }
+    static func needsFileSync(_ index: Int) -> Bool { false }
 }
 
 struct PackagePayload {
@@ -69,7 +39,8 @@ enum VirtioBlock {
     static var transferred = 0
     static var writes = [UInt64: [UInt8]]()
     static func start() -> Bool { true }
-    static func flush() -> Bool { true }
+    static var failFlush = false
+    static func flush() -> Bool { !failFlush }
 
     static func read(_ sector: UInt64, into data: inout MutableSpan<UInt8>) -> Bool {
         precondition(data.count > 0 && data.count <= 65536 && data.count % 512 == 0)
@@ -93,6 +64,47 @@ enum VirtioBlock {
 
 @main
 struct PackageDiskTests {
+    private static func failureIsolation() {
+        VirtioBlock.writes = [:]
+        precondition(Filesystem.mountData())
+        var fs = Filesystem()
+        func path(_ address: Int, _ value: String) -> UInt64 {
+            let bytes = Array(value.utf8) + [0]
+            UserSpace.memory.replaceSubrange(address..<(address + bytes.count), with: bytes)
+            return UInt64(address)
+        }
+        func call(_ nr: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> ResultCode? {
+            fs.call(UserFrame(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: nr))
+        }
+        let disk = path(1, "/data/file"), tmp = path(32, "/tmp/test")
+        let text = path(64, "old")
+        precondition(call(5, disk, 0x202, 0o600) == .value(3))
+        precondition(call(4, 3, text, 3) == .value(3))
+        precondition(call(5, tmp, 0x202, 0o600) == .value(4))
+        UserSpace.pinned = fs.packageFile(4)?.index
+        precondition(call(10, tmp) == .value(0) && call(6, 4) == .value(0))
+        precondition(fs.temporaryUsage.used == 1)
+        UserSpace.pinned = nil
+        precondition(fs.temporaryUsage.used == 0)
+
+        VirtioBlock.failFlush = true
+        precondition(call(95, 3) == .error(5) && Filesystem.dataFailed)
+        let transferred = VirtioBlock.transferred
+        precondition(call(95, 3) == .error(5) && !Filesystem.sync())
+        precondition(call(4, 3, text, 3) == .error(5))
+        precondition(call(480, 3, 0) == .error(5))
+        precondition(call(5, disk, 2) == .error(30))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(5, disk) == .value(3))
+        precondition(call(3, 3, 128, 8) == .value(3))
+        precondition(Array(UserSpace.memory[128..<131]) == Array("old".utf8))
+        precondition(call(5, tmp, 0x202, 0o600) == .value(4))
+        precondition(call(4, 4, text, 3) == .value(3) && call(95, 4) == .value(0))
+        precondition(call(4, 1, text, 3) == nil) // falls through to UART output
+        precondition(VirtioBlock.transferred == transferred)
+        fs.onExit()
+    }
+
     static func main() throws {
         var disk = DataVolume()
         var files = DataVolume.Files(repeating: TemporaryFile())
@@ -185,6 +197,7 @@ struct PackageDiskTests {
         precondition(files[159].times.modified.seconds == 71 && files[159].times.modified.nanos == 999999999)
         precondition(files[159].size == size && files[50].isSymlink)
         precondition(bytes[file + 65538] == 3 && bytes[(2 << 20) - 1] == 0xe5)
-        print("Package volume snapshot tests passed")
+        failureIsolation()
+        print("Package volume snapshot and failure isolation tests passed")
     }
 }
