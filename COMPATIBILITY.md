@@ -90,6 +90,22 @@ The reference probes assert specific results, errors and side effects. A
 single probe can use many calls, and a successful return can still hide an
 untested error path.
 
+The `b4bea2e` survey used the 414 native slots in FreeBSD 15.2. The
+ABI volume contains 41 tests. The separate pthread and IPC volumes add four
+more for the stock comparisons. All 45 passed on SwiftBSD and FreeBSD
+GENERIC on each architecture. Only the ABI volume contributes to the two
+runtime columns below.
+
+| CPU | Partial routes across profiles | Explicitly rejected | No route | Entered in ABI guest | Returned a value at least once |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| amd64 | 307 | 1 | 106 | 244 | 226 |
+| arm64 | 303 | 1 | 110 | 242 | 223 |
+
+The rejected call is `unmount`. Both diagnostic guests saw unsupported
+operations on `read`, `flock`, `sched_setscheduler`, `rtprio_thread`, `mmap`
+and `procctl`. A single unsupported option can set that flag even if other
+uses of the same call succeeded. ARM64 also saw the expected `break` result.
+
 | Area | Exercised behavior and limits |
 | --- | --- |
 | Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Extended attributes are volatile. Handles require root and expire with the read-only release mount. Descriptor execution is limited to ELF files. |

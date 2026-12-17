@@ -109,8 +109,17 @@ optimized value is a median of three. The last column is the benchmark
 script's median and range for three boots per CPU, one guest at a time.
 Host load and emulator choice affect these measurements.
 
-The largest cost was eagerly copying every resident page on each
-fork during rc. The kernel now shares those pages until first write, reuses
+During the FreeBSD 15.2 syscall work, the interleaved benchmark produced
+these medians and ranges on the same host configuration. Each cell covers
+three verified serial boots. These timings exclude Xorg and the desktop.
+
+| Target | Before at `cbc815f` | After at `b4bea2e` |
+| --- | ---: | ---: |
+| ARM64 virt | 2.95 s (2.85–2.97 s) | 2.70 s (2.67–2.81 s) |
+| x86_64 BIOS | 3.98 s (3.92–4.01 s) | 3.73 s (3.64–3.73 s) |
+
+The original kernel copied every resident page at each fork during rc.
+The kernel now shares those pages until first write, reuses
 immutable executable pages, and avoids clearing untouched stacks and heaps.
 See [memory layout and fault handling](DESIGN.md#memory-layout).
 
