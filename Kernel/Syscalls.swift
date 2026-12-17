@@ -68,12 +68,14 @@ struct Process {
         else { return .error(14) }
         var errno: UInt64 = 8
         let loaded = fs.withExecutable(r.x0, uid: uid) { bytes -> UserFrame? in
-            guard let error = UserSpace.string(r.x0, { args.stageScript(bytes, path: $0) })
+            guard let error = UserSpace.string(r.x0, { path in
+                args.stageScript(bytes, path: path) ?? args.stageExecPath(path)
+            })
             else { errno = 14; return nil }
             if let error { errno = error; return nil }
             if args.shellScript { updated.rename("/bin/sh".utf8Span.span) }
             guard let executable = Executable.load(bytes, shellScript: args.shellScript),
-                  let sp = UserSpace.prepare(executable.image, args) else { return nil }
+                  let sp = UserSpace.prepare(executable, args) else { return nil }
             return Self.entry(pc: executable.start, stack: sp)
         }
         guard let loaded else { return .error(2) }
@@ -165,6 +167,7 @@ struct Process {
             return .value(r.x0)
         }
         if options == 2 || options == 0x12 { // MAP_PRIVATE, optionally MAP_FIXED
+            if prot & 4 != 0 && !fs.permitsExecution(fd) { return .error(13) }
             let fixed = options == 0x12
             let result = fs.withContents(fd) { bytes -> ResultCode in
                 guard r.x5 < UInt64(bytes.count), r.x5 & 4095 == 0 else { return .error(22) }
@@ -255,19 +258,9 @@ struct Process {
             return .value(0)
         case 563: // getrandom
             guard r.x2 == 0 else { return .error(22) }
-            var failed = false
-            let ok = UserSpace.write(r.x0, r.x1) { bytes in
-                var bits: UInt64 = 0
-                for i in 0..<bytes.count {
-                    if i % 8 == 0 {
-                        bits = cpu_random()
-                        if bits == 0 { failed = true; return }
-                    }
-                    bytes[i] = UInt8(truncatingIfNeeded: bits)
-                    bits >>= 8
-                }
-            }
-            if failed { return .error(5) }
+            var complete = true
+            let ok = UserSpace.write(r.x0, r.x1) { complete = SystemInfo.random(&$0) }
+            if !complete { return .error(5) }
             return ok ? .value(r.x1) : .error(14)
         default: return .error(78)  // ENOSYS, including unavailable Capsicum
         }

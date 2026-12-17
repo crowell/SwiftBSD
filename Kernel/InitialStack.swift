@@ -1,19 +1,36 @@
+// FreeBSD kern_exec.c places eight longs on the stack for libc's SSP.
+// Read all of them before the loader replaces the current address space.
+struct StackCanary {
+    fileprivate private(set) var words = InlineArray<8, UInt64>(repeating: 0)
+
+    init?(using entropy: () -> UInt64) {
+        for i in 0..<words.count {
+            let word = entropy()
+            guard word != 0 else { return nil } // cpu_random failure sentinel
+            words[i] = word
+        }
+    }
+}
+
 // Copy argv then envp before replacing the old address space. Each appended
 // string costs its bytes, a NUL and an eight-byte pointer in the stack page.
 struct ExecArguments {
     fileprivate static let auxBytes = 40 * 16   // AT_COUNT slots, sys/sys/elf_common.h
     fileprivate static let ps = 4096 - 32       // struct ps_strings, sys/sys/exec.h
 
-    // Room below ps_strings, minus auxv, one page size, argc and two nulls.
+    // Room below ps_strings, minus auxv, canary, one page size, argc and two nulls.
     // Charge the pointers against this budget without storing a second vector.
-    fileprivate private(set) var storage = InlineArray<3392, UInt8>(repeating: 0)
+    fileprivate private(set) var storage = InlineArray<3328, UInt8>(repeating: 0)
     fileprivate private(set) var used = 0
     fileprivate private(set) var argc = 0
     fileprivate private(set) var envc = 0
     private(set) var shellScript = false
+    // nil omits AT_EXECPATH, zero reuses the verified argv[0]. Otherwise
+    // the independent path follows the argument and environment strings.
+    fileprivate var execPathSize: Int?
 
     mutating func append(_ bytes: Span<UInt8>, environment: Bool) -> Bool {
-        guard environment ? argc > 0 : envc == 0 else { return false }
+        guard execPathSize == nil, environment ? argc > 0 : envc == 0 else { return false }
         let pointers = (argc + envc + 1) * 8
         guard bytes.count < storage.count - pointers - used else { return false }
         for i in 0..<bytes.count {
@@ -24,6 +41,33 @@ struct ExecArguments {
         used += bytes.count + 1
         if environment { envc += 1 } else { argc += 1 }
         return true
+    }
+
+    // Call after resolving the executable and rewriting any script arguments,
+    // before replacing the old address space. argv[0] alone is caller-chosen.
+    mutating func stageExecPath(_ path: Span<UInt8>) -> UInt64? {
+        guard argc > 0 else { return 22 }
+        execPathSize = nil
+        if shellScript {
+            execPathSize = 0 // stageScript installed the verified /bin/sh
+            return nil
+        }
+        guard !path.isEmpty, path[0] == 47 else { return nil }
+        guard path.count < 1024 else { return 63 } // MAXPATHLEN
+        var same = path.count < used && storage[path.count] == 0
+        for i in 0..<path.count {
+            guard path[i] != 0 else { return 22 }
+            if same && path[i] != storage[i] { same = false }
+        }
+        if same {
+            execPathSize = 0
+            return nil
+        }
+        guard path.count < storage.count - (argc + envc) * 8 - used else { return 7 }
+        for i in 0..<path.count { storage[used + i] = path[i] }
+        storage[used + path.count] = 0
+        execPathSize = path.count + 1
+        return nil
     }
 
     // FreeBSD sys/kern/imgact_shell.c treats the entire trimmed tail of the
@@ -83,7 +127,7 @@ struct ExecArguments {
 // FreeBSD arm64 crt1 reads argc at x0, followed by argv, envp and ELF auxv.
 // Use one page at the top of the stack. The stack grows down from its base.
 enum InitialStack {
-    static func make(_ bytes: inout MutableSpan<UInt8>, base: UInt64, image: ELFImage,
+    static func make(_ bytes: inout MutableSpan<UInt8>, base: UInt64, image: ELFImage, canary: StackCanary,
                      program: StaticString, argument: StaticString?, second: StaticString?) -> UInt64? {
         var arguments = ExecArguments()
         guard arguments.literal(program) else { return nil }
@@ -91,10 +135,12 @@ enum InitialStack {
         if let second, !arguments.literal(second) { return nil }
         guard arguments.literal("PATH=/bin:/usr/bin:/rescue", environment: true) else { return nil }
         guard arguments.literal("TERM=vt100", environment: true) else { return nil }
-        return make(&bytes, base: base, image: image, arguments: arguments)
+        // At boot the kernel supplies the executable path as argv[0].
+        if arguments.storage[0] == 47 { arguments.execPathSize = 0 }
+        return make(&bytes, base: base, image: image, canary: canary, arguments: arguments)
     }
 
-    static func make(_ bytes: inout MutableSpan<UInt8>, base: UInt64, image: ELFImage,
+    static func make(_ bytes: inout MutableSpan<UInt8>, base: UInt64, image: ELFImage, canary: StackCanary,
                      arguments: borrowing ExecArguments) -> UInt64? {
         guard bytes.count == 4096, base & 4095 == 0, base <= UInt64.max - 4096,
               arguments.argc > 0 else { return nil }
@@ -106,8 +152,11 @@ enum InitialStack {
         var aux = envp + (envc + 1) * 8
         let pageSizes = aux + ExecArguments.auxBytes
         let ps = ExecArguments.ps
-        let strings = pageSizes + 8
-        guard arguments.used <= ps - strings else { return nil }
+        let guardBase = pageSizes + 8
+        let guardBytes = canary.words.count * 8
+        let strings = guardBase + guardBytes
+        let stringCount = arguments.used + (arguments.execPathSize ?? 0)
+        guard stringCount <= ps - strings else { return nil }
 
         func word(_ at: Int, _ value: UInt64) {
             for i in 0..<8 {
@@ -119,10 +168,10 @@ enum InitialStack {
         let path = base + UInt64(strings)
         var slot = argv
         var start = 0
-        for i in 0..<arguments.used {
+        for i in 0..<stringCount {
             let byte = arguments.storage[i]
             bytes[strings + i] = byte
-            if byte == 0 {
+            if byte == 0, i < arguments.used {
                 word(slot, path + UInt64(start))
                 start = i + 1
                 slot += 8
@@ -137,9 +186,9 @@ enum InitialStack {
         word(ps + 16, base + UInt64(envp))
         word(ps + 24, UInt64(envc))
         word(pageSizes, 4096)
+        for i in 0..<canary.words.count { word(guardBase + i * 8, canary.words[i]) }
 
         // FreeBSD 15.2 sys/kern/imgact_elf.c, freebsd_copyout_auxargs.
-        // No AT_CANARY, shared time page or vDSO until those exist.
         func entry(_ key: UInt64, _ value: UInt64) {
             word(aux, key)
             word(aux + 8, value)
@@ -153,8 +202,12 @@ enum InitialStack {
         entry(9, image.entry)           // AT_ENTRY
         entry(7, image.interpreted ? ELFImage.linkerBase : 0) // AT_BASE
         entry(24, 0)                    // AT_EHDRFLAGS
-        entry(15, path)                 // AT_EXECPATH
+        if let size = arguments.execPathSize {
+            entry(15, size == 0 ? path : path + UInt64(arguments.used)) // AT_EXECPATH
+        }
         entry(18, 1502000)              // AT_OSRELDATE
+        entry(16, base + UInt64(guardBase)) // AT_CANARY
+        entry(17, UInt64(guardBytes))   // AT_CANARYLEN
         entry(19, 1)                    // AT_NCPUS
         entry(20, base + UInt64(pageSizes))
         entry(21, 8)                    // AT_PAGESIZESLEN in bytes

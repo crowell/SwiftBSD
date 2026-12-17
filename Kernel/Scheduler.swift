@@ -250,7 +250,7 @@ struct Scheduler {
                 if case .value(0) = check, ms != 0 {
                     let now = clock_ticks()
                     if ms > 0 && task.timeout == nil {
-                        let hz = clock_frequency()
+                        let hz = SystemInfo.frequency
                         guard hz >= 1000 && hz <= 16_000_000_000 else {
                             ResultCode.error(5).apply(to: &task.frame)
                             continue
@@ -324,7 +324,7 @@ struct Scheduler {
             }
             // The UART is polled. Bound input latency while a timer is pending.
             if let deadline = earliest {
-                let until = pendingIO ? min(deadline, now &+ clock_frequency() / 100) : deadline
+                let until = pendingIO ? min(deadline, now &+ SystemInfo.frequency / 100) : deadline
                 if clock_wait(until) == 0 {
                     for i in 0..<slots.count {
                         if case .timer = slots[i]?.state {

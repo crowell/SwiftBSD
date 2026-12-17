@@ -369,17 +369,17 @@ enum UserSpace {
         }
     }
 
-    static func prepare(_ image: ELFImage, _ path: StaticString, _ arg: StaticString?,
+    static func prepare(_ executable: Executable, _ path: StaticString, _ arg: StaticString?,
                         _ second: StaticString?) -> UInt64? {
         RAM.edit(alias + end - page, Int(page)) { bytes in
-            InitialStack.make(&bytes, base: end - page, image: image,
+            InitialStack.make(&bytes, base: end - page, image: executable.image, canary: executable.canary,
                               program: path, argument: arg, second: second)
         }
     }
 
-    static func prepare(_ image: ELFImage, _ args: ExecArguments) -> UInt64? {
+    static func prepare(_ executable: Executable, _ args: ExecArguments) -> UInt64? {
         RAM.edit(alias + end - page, Int(page)) { bytes in
-            InitialStack.make(&bytes, base: end - page, image: image, arguments: args)
+            InitialStack.make(&bytes, base: end - page, image: executable.image, canary: executable.canary, arguments: args)
         }
     }
 

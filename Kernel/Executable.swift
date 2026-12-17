@@ -3,6 +3,7 @@
 struct Executable {
     let image: ELFImage
     let start: UInt64
+    let canary: StackCanary
 
     static func load(_ bytes: Span<UInt8>, shellScript: Bool = false) -> Executable? {
         if shellScript {
@@ -12,15 +13,16 @@ struct Executable {
     }
 
     private static func loadELF(_ bytes: Span<UInt8>) -> Executable? {
-        guard let image = ELFImage.parse(bytes, machine: Platform.machine) else { return nil }
+        guard let image = ELFImage.parse(bytes, machine: Platform.machine),
+              let canary = StackCanary(using: cpu_random) else { return nil }
         if !image.interpreted {
             guard UserSpace.load(image, bytes) else { return nil }
-            return Executable(image: image, start: image.entry)
+            return Executable(image: image, start: image.entry, canary: canary)
         }
         return World.withFile("/libexec/ld-elf.so.1") { linker -> Executable? in
             guard let rtld = ELFImage.parse(linker, machine: Platform.machine, linker: true),
                   UserSpace.load(image, bytes, linker: rtld, library: linker) else { return nil }
-            return Executable(image: image, start: rtld.entry)
+            return Executable(image: image, start: rtld.entry, canary: canary)
         } ?? nil
     }
 }

@@ -11,6 +11,7 @@ enum ResultCode: Equatable { case value(UInt64), error(UInt64) }
 private let counter = Mutex<UInt64>(50_000)
 private let canWait = Mutex(true)
 func clock_ticks() -> UInt64 { counter.withLock { $0 } }
+func cpu_random() -> UInt64 { 0x0807060504030201 }
 func clock_frequency() -> UInt64 { 1_000_000 }
 func clock_wait(_ deadline: UInt64) -> UInt64 {
     guard canWait.withLock({ $0 }) else { return 0 }
@@ -164,6 +165,14 @@ struct SystemInfoTests {
         precondition(SystemInfo.call(r) == .error(2))
         r.x0 = .max
         precondition(SystemInfo.call(r) == .error(14))
+        r = UserFrame(x0: 8, x1: 2, x2: 128, x3: 64, x8: 202)
+        UserSpace.put(8, 1 | 37 << 32)
+        UserSpace.put(64, 512)
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 256)
+        precondition(UserSpace.word(128) == cpu_random() && UserSpace.word(376) == cpu_random())
+        UserSpace.put(64, 3)
+        UserSpace.put(128, 0)
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(128) == 0x030201)
         print("System information and clock tests passed")
     }
 }

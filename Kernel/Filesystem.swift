@@ -1134,6 +1134,13 @@ struct Filesystem {
         withExecutable(path) { _ in true } ?? false
     }
 
+    // Executable private mappings may originate only in the immutable root.
+    // In particular, a writable tmpfs file is never a source of instructions.
+    func permitsExecution(_ descriptor: UInt64) -> Bool {
+        guard let entry = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return false }
+        return entry.mount == 1 && entry.mode & 0o170000 == 0o100000
+    }
+
     func withContents<T>(_ fd: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         let index = Int(Int32(truncatingIfNeeded: fd))
         guard index >= 0, index < descriptors.count, let descriptor = descriptors[index],

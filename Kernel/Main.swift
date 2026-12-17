@@ -2,7 +2,7 @@ private func launch(_ path: StaticString, _ arg: StaticString?, _ second: Static
                     _ bytes: Span<UInt8>, asInit: Bool = false) {
     UserSpace.activate(asInit ? 0 : 1)
     guard let executable = Executable.load(bytes),
-          let sp = UserSpace.prepare(executable.image, path, arg, second)
+          let sp = UserSpace.prepare(executable, path, arg, second)
     else { Console.failure("loading FreeBSD ELF") }
     Console.write("FreeBSD user "); Console.write(path)
     if executable.image.interpreted { Console.write(" via ld-elf.so.1") }

@@ -145,6 +145,7 @@ struct FSTests {
                 }
                 precondition(call(499, atcwd, path(fullPath), 0x300000) == .value(3))
                 precondition(call(551, 3, 4000) == .value(0) && word(4112, 8) == data.count)
+                precondition(fs.permitsExecution(3))
                 precondition(fs.withContents(3) { $0.count } == data.count)
                 let n = min(data.count, 4)
                 precondition(call(3, 3, 3000, 4) == .value(UInt64(n)))
@@ -225,6 +226,7 @@ struct FSTests {
         fs = Filesystem()
         precondition(call(60, 0o027) == .value(0o022))
         precondition(call(5, path("/tmp/a"), 0x602, 0o666) == .value(3))
+        precondition(!fs.permitsExecution(3) && !fs.permitsExecution(0))
         precondition(call(551, 3, 4000) == .value(0) && word(4024, 2) == 0o100640)
         precondition(call(5, path("/tmp/a"), 0xa01) == .error(17))
         precondition(call(5, path("/etc/a"), 0x201) == .error(30))

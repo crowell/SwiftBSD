@@ -5,6 +5,7 @@ import Synchronization
 // production ELF, interpreter selection and initial stack logic under test.
 enum Platform {
     static let world = Mutex([UInt8]())
+    static let entropy = Mutex<UInt64>(0)
     static var machine: UInt16 {
         world.withLock { UInt16($0[4]) | UInt16($0[5]) << 8 }
     }
@@ -14,9 +15,19 @@ enum Platform {
     }
 }
 
+// Host-only deterministic sequence. A wrap to zero simulates hardware failure.
+func cpu_random() -> UInt64 {
+    Platform.entropy.withLock { word in
+        word &+= 1
+        return word
+    }
+}
+
 enum UserSpace {
+    static let loads = Mutex(0)
     static func load(_ image: ELFImage, _ bytes: Span<UInt8>,
                      linker: ELFImage? = nil, library: Span<UInt8>? = nil) -> Bool {
+        loads.withLock { $0 += 1 }
         precondition(!bytes.isEmpty && image.entry < ELFImage.linkerBase)
         guard image.interpreted else { return linker == nil && library == nil }
         guard let linker, let library else { return false }
@@ -154,13 +165,17 @@ struct ELFTests {
                 var args = ExecArguments()
                 precondition(args.append(path, environment: false))
                 precondition(args.stageScript(bytes, path: path) == nil)
+                precondition(args.stageExecPath(path) == nil)
                 if args.shellScript { scripts.insert(name) } else { programs += 1 }
+                let lastWord = Platform.entropy.withLock { $0 }
                 guard let app = Executable.load(bytes, shellScript: args.shellScript) else { return false }
+                precondition(Platform.entropy.withLock { $0 } == lastWord + 8)
                 precondition(app.image.interpreted && app.start == linker.entry)
                 var page = [UInt8](repeating: 0, count: 4096)
                 let base: UInt64 = 0x07ff_f000
                 var stack = page.mutableSpan
-                precondition(InitialStack.make(&stack, base: base, image: app.image, arguments: args) == base)
+                precondition(InitialStack.make(&stack, base: base, image: app.image,
+                                               canary: app.canary, arguments: args) == base)
                 func word(_ offset: Int) -> UInt64 {
                     page[offset..<(offset + 8)].reversed().reduce(0) { $0 << 8 | UInt64($1) }
                 }
@@ -174,6 +189,10 @@ struct ELFTests {
                     if word(slot) == 0 { break }
                     values[word(slot)] = word(slot + 8)
                 }
+                precondition(values[17] == 64)
+                precondition(values[15] == word(8)) // argv[0] is verified, including /bin/sh
+                let guardOffset = Int(values[16]! - base)
+                for i in 0..<8 { precondition(word(guardOffset + 8 * i) == lastWord + UInt64(i + 1)) }
                 return values[3] == app.image.phdr && values[7] == linker.base && values[9] == app.image.entry
             }
             precondition(loaded == true, "failed to stage world entry \(i)")
@@ -186,6 +205,14 @@ struct ELFTests {
         dynamicTests()
         let bytes = fixture()
         let image = ELFImage.parse(bytes.span)!
+        // Failure on the eighth entropy draw must precede replacing any mappings.
+        Platform.world.withLock { $0 = [0, 0, 0, 0, 183, 0] }
+        Platform.entropy.withLock { $0 = .max - 7 }
+        precondition(Executable.load(bytes.span) == nil)
+        precondition(UserSpace.loads.withLock { $0 } == 0)
+        precondition(Executable.load(bytes.span)?.start == image.entry)
+        precondition(UserSpace.loads.withLock { $0 } == 1)
+        precondition(Platform.entropy.withLock { $0 } == 8)
         precondition(image.entry == 0x400114 && image.phdr == 0x400040 && image.phnum == 3)
         let segment = image.segment(at: 2, in: bytes.span)!
         precondition(segment.address == 0x400110 && segment.offset == 272 && segment.flags == 5)

@@ -7,6 +7,22 @@ struct SystemInfo {
     }
     private static let clock = Clock()
     static func start() { _ = clock }
+    static var frequency: UInt64 { clock.frequency }
+
+    // The platform retries the hardware generator and uses zero to report
+    // failure. Callers must propagate the failure instead of supplying a seed.
+    static func random(_ bytes: inout MutableSpan<UInt8>) -> Bool {
+        var bits: UInt64 = 0
+        for i in 0..<bytes.count {
+            if i % 8 == 0 {
+                bits = cpu_random()
+                if bits == 0 { return false }
+            }
+            bytes[i] = UInt8(truncatingIfNeeded: bits)
+            bits >>= 8
+        }
+        return true
+    }
 
     // The PC RTC is in UTC. Decode both binary and BCD, 12 and 24 hour mode.
     static func unixSeconds(_ cmos: UInt64) -> UInt64? {
@@ -138,12 +154,13 @@ struct SystemInfo {
         case boottime = 0x10015, osreldate = 0x10018, ident = 0x10400, build = 0x10401
         case maxProc = 0x10006, maxFiles = 0x10007, argMax = 0x10008, groups = 0x10012
         case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
-        case pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
+        case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
 
         func withName<T>(_ body: (String) -> T) -> T {
             switch self {
             case .console: body("kern.console")
+            case .random: body("kern.arandom")
             case .secureLevel: body("kern.securelevel")
             case .ostype: body("kern.ostype")
             case .release: body("kern.osrelease")
@@ -170,6 +187,7 @@ struct SystemInfo {
         }
 
         static func named(_ name: Span<UInt8>) -> Key? {
+            if name.equals("kern.arandom") { return .random }
             if name.equals("kern.console") { return .console }
             if name.equals("kern.securelevel") { return .secureLevel }
             if Key.ostype.withName({ name.equals($0) }) { return .ostype }
@@ -198,6 +216,7 @@ struct SystemInfo {
 
         func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
             switch self {
+            case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
             case .secureLevel, .ncpu, .pagesize, .pidMax, .osreldate, .maxProc, .maxFiles,
                  .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
@@ -280,12 +299,16 @@ struct SystemInfo {
             }
         }
         switch key {
+        case .random: // KERN_ARND
+            var complete = true
+            let result = reply(min(space, 256)) { complete = random(&$0) }
+            return complete ? result : .error(5)
         case .console: return string("ttyu0,/ttyu0,")
         case .secureLevel: return number(0xffff_ffff) // -1, securelevels disabled
         case .maxFD: return number(19)
         case .maxProc, .maxUserProc: return number(UserSpace.pidMax)
         case .maxFiles: return number(128)
-        case .argMax: return number(3392)
+        case .argMax: return number(3328)
         case .groups: return number(64)
         case .byteOrder: return number(1234)
         case .ostype: return string("FreeBSD")
