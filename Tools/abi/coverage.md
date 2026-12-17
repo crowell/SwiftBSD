@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 385 | 8 | 21 |
-| native | arm64 | 414 | 382 | 8 | 24 |
+| native | amd64 | 414 | 385 | 11 | 18 |
+| native | arm64 | 414 | 382 | 11 | 21 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -115,7 +115,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 138 | `utimes` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 140 | `adjtime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 147 | `setsid` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 148 | `quotactl` | absent | absent | — |
+| 148 | `quotactl` | rejected | rejected | [Filesystem](../../Kernel/Filesystem.swift) |
 | 154 | `nlm_syscall` | absent | absent | — |
 | 155 | `nfssvc` | absent | absent | — |
 | 160 | `lgetfh` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -138,7 +138,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 202 | `__sysctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 203 | `mlock` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 204 | `munlock` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 205 | `undelete` | absent | absent | — |
+| 205 | `undelete` | rejected | rejected | [Filesystem](../../Kernel/Filesystem.swift) |
 | 206 | `futimes` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 207 | `getpgid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 209 | `poll` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift), [Scheduler](../../Kernel/Scheduler.swift) |
@@ -223,7 +223,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 352 | `__acl_delete_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 353 | `__acl_aclcheck_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 354 | `__acl_aclcheck_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 355 | `extattrctl` | absent | absent | — |
+| 355 | `extattrctl` | rejected | rejected | [Filesystem](../../Kernel/Filesystem.swift) |
 | 356 | `extattr_set_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 357 | `extattr_get_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 358 | `extattr_delete_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |

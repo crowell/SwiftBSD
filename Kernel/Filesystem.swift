@@ -2766,6 +2766,10 @@ struct Filesystem {
     // may remove it. The file's own write bit does not control unlink.
     private func removalError(_ index: Int, uid: UInt64) -> UInt64? {
         if Self.protectsMount(index) { return 16 }
+        return deletionPermission(index, uid: uid)
+    }
+
+    private func deletionPermission(_ index: Int, uid: UInt64) -> UInt64? {
         let (parent, owner) = Table.withVolume { ($0[index].parent, $0[$0[index].linked ?? index].attributes.uid) }
         let dir = Node.dir(.temporary(parent))
         if let e = dir.access(3, uid: uid, groups: groups) { return e }
@@ -3588,6 +3592,42 @@ struct Filesystem {
             table.report(i, Inotify.attrib)
         }
         return .value(0)
+    }
+
+    // FreeBSD kern_undelete uses DELETE | DOWHITEOUT. Only an actual
+    // whiteout may be removed. Our ordinary tmpfs and data entries are
+    // never whiteouts, including names previously removed by unlink.
+    private func undelete(_ path: UInt64, uid: UInt64) -> ResultCode {
+        switch lookup(path, uid: uid, changingName: true, follow: false) {
+        case .missing: return .error(2)
+        case .error(16): return .error(21) // slash-only DELETE has no leaf (EISDIR)
+        case .error(let e): return .error(e)
+        case .found(let entry):
+            if let i = entry.temporaryIndex {
+                if let e = deletionPermission(i, uid: uid) { return .error(e) }
+            } else if entry.mount == 1 { return .error(30) }
+            return .error(17) // EEXIST, including a dangling symlink
+        }
+    }
+
+    // FreeBSD kern_quotactl and kern_extattrctl. The filesystem, not
+    // the syscall layer, interprets the command, namespace and quota
+    // payload. No SwiftBSD mount currently provides a quota backend or
+    // a configurable external attribute store. Match vfs_stdquotactl
+    // and vfs_stdextattrctl only after the VFS lookups have succeeded.
+    private func filesystemControl(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        if r.x8 == 355 {
+            // copyinstr(attrname), LOOKUP(filename), LOOKUP(path), in
+            // this order, even for an unknown command or namespace.
+            if r.x4 != 0 {
+                guard let fits = UserSpace.string(r.x4, limit: 256, tooLong: false, { _ in true })
+                else { return .error(14) }
+                if !fits { return .error(63) }
+            }
+            if r.x2 != 0, case .error(let e) = mountID(path: r.x2, uid: uid) { return .error(e) }
+        }
+        if case .error(let e) = mountID(path: r.x0, uid: uid) { return .error(e) }
+        return .error(45)
     }
 
     // FreeBSD sys/kern/vfs_extattr.c. File calls follow the final link,
@@ -4719,6 +4759,8 @@ struct Filesystem {
                 return .value(UInt64(i))
             }
             return .error(24)
+        case 148, 355: return filesystemControl(r, uid: uid)
+        case 205: return undelete(r.x0, uid: uid)
         case 347...354, 425...428:
             return accessList(r, fd: fd, uid: uid)
         case 356...358, 371...373, 412...414, 437...439:
