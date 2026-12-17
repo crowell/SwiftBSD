@@ -38,6 +38,10 @@ func kernelMain() {
     Console.write("FreeBSD base mounted read-only\n")
     #endif
     SystemInfo.start()
+    #if STORAGE
+    if Filesystem.mountData() { Console.write("Mounted /data on virtio-blk\n") }
+    else { Console.write("Data disk unavailable or invalid, /data offline\n") }
+    #endif
     #if GRAPHICS
     Display.start()
     #endif

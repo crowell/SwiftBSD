@@ -58,7 +58,7 @@ if world:
                  b'test -L /etc/termcap && echo base-ok\n')
 if login:
     commands += (b"test -r /etc/rc.conf && test -r /etc/fstab && echo site-ok\n"
-                 b"test -s /var/run/os-release && test -s /var/run/motd && test -s /var/msgs/bounds && echo late-rc-ok\n"
+                 b"test -s /var/run/os-release && test -L /etc/motd && test -s /etc/motd && test -s /var/msgs/bounds && echo late-rc-ok\n"
                  b"/sbin/rcorder /etc/rc.d/* 2>/dev/null | /usr/bin/grep '^/etc/rc.d/mountcritlocal$'\n")
 if init:
     commands = b'\necho "pid=$$ parent=$PPID"\n' + commands + b'/usr/bin/id\n/bin/ps -axo pid,ppid,comm\n/sbin/reboot -pq\n'

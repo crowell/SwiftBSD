@@ -16,7 +16,7 @@ ARCHIVES = {
     "832a89c513861f73a8e5c13ef36be481dc06e4d3375c82c306ec76c239437a17": 62,
 }
 LIMIT = 1 << 30
-SITE_FILES = ("rc.conf", "fstab")
+SITE_FILES = ("rc.conf", "fstab", "resolv.conf")
 SITE_LIMIT = 64 * 1024
 HEADER = struct.Struct("<4sIIIII")
 ENTRY = struct.Struct("<8I2H3I")
@@ -79,7 +79,7 @@ def payloads(source, output):
 
 def site_files(directory, archive, output):
     if {p.name for p in directory.iterdir()} != set(SITE_FILES):
-        raise ValueError("site directory must contain exactly rc.conf and fstab")
+        raise ValueError("site directory must contain exactly " + ", ".join(SITE_FILES))
     files = {}
     for name in SITE_FILES:
         path = directory / name
@@ -98,16 +98,24 @@ def site_files(directory, archive, output):
 def add_site(nodes, output, files):
     # Fixed guest paths and metadata. Never replace an archive entry,
     # including a symlink or a hard link, with local configuration.
-    for name in SITE_FILES:
+    for name in (*SITE_FILES, "motd"):
         member = tarfile.TarInfo(f"./etc/{name}")
         path = absolute(member.name)
         if path in nodes:
             raise ValueError(f"site file would replace distribution entry {path!r}")
-        data = files[name]
         member.uid = member.gid = member.mtime = 0
-        member.mode = 0o644
+        if name == "motd":
+            # rc.d/motd normally creates this link. Install it before
+            # mounting /etc read-only, leaving the actual file to rc.
+            member.type = tarfile.SYMTYPE
+            member.mode = 0o777
+            member.linkname = "/var/run/motd"
+            data = member.linkname.encode("ascii")
+        else:
+            data = files[name]
+            member.mode = 0o644
+            output.write(bytes(-output.tell() % 4096))
         member.size = len(data)
-        output.write(bytes(-output.tell() % 4096))
         if output.tell() + member.size >= LIMIT:
             raise ValueError("site data exceeds the image limit")
         nodes[path] = Node(member, output.tell(), member.size)
@@ -200,7 +208,7 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--site", type=Path, metavar="DIR",
-                        help="add DIR/rc.conf and DIR/fstab under /etc")
+                        help="add rc.conf, fstab and resolv.conf from DIR and the motd symlink under /etc")
     args = parser.parse_args()
     if args.archive.resolve() == args.output.resolve() or (
             args.output.exists() and args.archive.samefile(args.output)):

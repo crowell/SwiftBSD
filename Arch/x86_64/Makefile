@@ -105,7 +105,7 @@ $(OUT)/multi-kernel.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
 $(OUT)/Multi.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/multi-kernel.o
 .PHONY: smoke-login
 smoke-login: COMMAND = python3 Tests/boot.py --login
-$(OUT)/site.img: Tools/pack-base.py $(OUT)/rescue Config/rc.conf Config/fstab
+$(OUT)/site.img: Tools/pack-base.py $(OUT)/rescue Config/rc.conf Config/fstab Config/resolv.conf
 	python3 Tools/pack-base.py --site Config $(OUT)/base.txz $@
 
 multi-user smoke-login: $(OUT)/Multi.img $(OUT)/site.img $(MACHINE)
@@ -117,3 +117,21 @@ $(OUT)/vm.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h $(ARCH)/Makefile
 $(OUT)/VM.elf: $(PLATFORM) $(OUT)/vm.o
 check-vm: $(OUT)/VM.img $(MACHINE)
 	python3 Tests/boot.py --vm $(BOOT)
+
+include Tools/devices.mk
+X86_DEVICES = $(QEMU_X86) $(subst -nic none,,$(subst 768M,2G,$(QFLAGS)))
+X86_BLOCK = -device virtio-blk-pci,disable-modern=on,addr=0x05,$(BLOCK_ID)
+X86_VOLUME = -drive file=$<,format=raw,if=ide,snapshot=on \
+    -device loader,file=$(word 2,$^),addr=0x40000000,force-raw=on
+DEVICE_OBJS = $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/virtio.o
+$(OUT)/virtio.o: Arch/virtio.S | $(OUT)
+	$(CLANG) -target x86_64-none-none-elf -c $< -o $@
+$(OUT)/storage.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) $(STORAGE_FLAGS) -emit-object $(KERNEL) -o $@
+$(OUT)/Storage.elf: $(DEVICE_OBJS) $(OUT)/storage.o
+.PHONY: storage
+storage: $(OUT)/Storage.img $(OUT)/base.img $(MACHINE) data-disk
+	$(X86_DEVICES) $(X86_VOLUME) -nic none $(DISK_FLAGS) $(X86_BLOCK)
+.PHONY: check-storage
+check-storage: $(OUT)/Storage.img $(OUT)/base.img $(MACHINE)
+	python3 Tests/storage.py $(ARM_COMMAND) --amd64 $(X86_DEVICES) $(X86_VOLUME) -nic none $(DISK_FLAGS) $(X86_BLOCK)

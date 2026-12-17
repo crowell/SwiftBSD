@@ -1,4 +1,4 @@
-"""Compare the two installed site files and every original distribution entry."""
+"""Verify the three site files, the motd link and every distribution entry."""
 from contextlib import ExitStack
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
@@ -46,7 +46,7 @@ def index(image):
 def check(stock, installed):
     base_arch, before = index(stock)
     site_arch, after = index(installed)
-    additions = {b"/etc/rc.conf", b"/etc/fstab"}
+    additions = {b"/etc/rc.conf", b"/etc/fstab", b"/etc/resolv.conf", b"/etc/motd"}
     if (base_arch != site_arch or additions & before.keys()
             or after.keys() != before.keys() | additions):
         raise ValueError("Unexpected differences in site image paths or architecture")
@@ -66,11 +66,17 @@ def check(stock, installed):
 
     for path in additions:
         metadata, (offset, length) = after[path]
-        expected = Path("Config", path.decode().split("/")[-1]).read_bytes()
-        if (metadata != (b"/etc", path, stat.S_IFREG | 0o644, 0, 0, 1, 0)
+        if path == b"/etc/motd":
+            expected = b"/var/run/motd"
+            mode = stat.S_IFLNK | 0o777
+        else:
+            expected = Path("Config", path.decode().split("/")[-1]).read_bytes()
+            mode = stat.S_IFREG | 0o644
+        if (metadata != (b"/etc", path, mode, 0, 0, 1, 0)
                 or offset < payload_end or installed[offset:offset + length] != expected):
             raise ValueError(f"Unexpected local configuration {path!r}")
-    print(f"PASS machine {base_arch} preserved {len(before)} entries and added only rc.conf and fstab")
+    print(f"PASS machine {base_arch} preserved {len(before)} entries "
+          "and added only rc.conf, fstab, resolv.conf and the motd link")
 
 
 if __name__ == "__main__":

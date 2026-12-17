@@ -175,7 +175,7 @@ private struct SerialLine {
 
 // The effective owner class takes precedence over group and other bits.
 // Descriptors retain the access granted at open, including across login.
-private struct FilePermissions {
+struct FilePermissions {
     var uid: UInt64 = 0
     var gid: UInt64 = 0
     var mode: UInt64 = 0o600
@@ -205,9 +205,9 @@ private struct FilePermissions {
     }
 }
 
-// /tmp, /var/run and /var/tmp share a bounded kernel-resident volume.
+// Slots 0..<32 back volatile roots. A mounted /data uses a separate range.
 // Unlinked files keep their slot until the last open description closes.
-private struct TemporaryFile {
+struct TemporaryFile {
     struct Name {
         var bytes = InlineArray<255, UInt8>(repeating: 0)
         var count = 0
@@ -233,7 +233,7 @@ struct Filesystem {
     private static let closeOnExec: UInt32 = 0x0010_0000
 
     private enum Directory: Equatable {
-        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp, run, varTmp, log, msgs
+        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp, run, varTmp, log, msgs, data
         case scratch(Int), base(Int)
 
         var inode: UInt64 {
@@ -256,6 +256,7 @@ struct Filesystem {
             case .varTmp: 17
             case .log: 18
             case .msgs: 19
+            case .data: 20
             case .scratch(let index): UInt64(512 + index)
             case .base(let index): BaseImage.stat(index)?.inode ?? 0
             }
@@ -270,12 +271,14 @@ struct Filesystem {
             case .varTmp: -3
             case .log: -5
             case .msgs: -6
+            case .data: -4
             case .scratch(let index): index
             default: nil
             }
         }
 
         static func temporary(_ index: Int) -> Directory {
+            if index == -4 { return .data }
             if index == -6 { return .msgs }
             if index == -5 { return .log }
             if index == -3 { return .varTmp }
@@ -302,10 +305,10 @@ struct Filesystem {
 
         var links: UInt64 {
             switch self {
-            case .root: return 11
+            case .root: return Filesystem.dataMounted ? 12 : 11
             case .usr: return 5
             case .usrShare: return 3
-            case .tmp, .run, .log, .msgs, .varTmp, .scratch:
+            case .tmp, .run, .log, .msgs, .varTmp, .data, .scratch:
                 let parent = temporaryParent
                 return Table.withVolume { volume in
                     var n: UInt64 = 2
@@ -337,6 +340,7 @@ struct Filesystem {
             case .run: body("/var/run")
             case .log: body("/var/log")
             case .msgs: body("/var/msgs")
+            case .data: body("/data")
             case .varTmp: body("/var/tmp")
             case .scratch, .base: nil
             }
@@ -379,6 +383,7 @@ struct Filesystem {
         func child(_ name: Span<UInt8>) -> Node? {
             if name.equals(".") { return .dir(self) }
             if name.equals("..") { return .dir(parent) }
+            if self == .root && name.equals("data") && Filesystem.dataMounted { return .dir(.data) }
             if let index = baseIndex {
                 guard let i = BaseImage.lookup(index, name) else { return nil }
                 return imageChild(name, index: i)
@@ -400,6 +405,7 @@ struct Filesystem {
                 body(name.utf8Span.span, child)
             }
             guard entry(".", .dir(self)), entry("..", .dir(parent)) else { return }
+            if self == .root && Filesystem.dataMounted && !entry("data", .dir(.data)) { return }
             if let index = baseIndex {
                 BaseImage.visit(index) { name, child in
                     guard let node = imageChild(name, index: child) else { return false }
@@ -427,7 +433,7 @@ struct Filesystem {
                 guard entry("cat", .binary), entry("echo", .binary), entry("ls", .binary),
                       entry("pwd", .binary), entry("sh", .binary) else { return }
                 _ = entry("test", .binary)
-            case .tmp, .run, .log, .msgs, .varTmp, .scratch:
+            case .tmp, .run, .log, .msgs, .varTmp, .data, .scratch:
                 guard let parentIndex = temporaryParent else { return }
                 for i in 0..<Table.withVolume({ $0.count }) {
                     // End the borrow before calling the visitor. For
@@ -531,11 +537,13 @@ struct Filesystem {
         var mount: UInt64 {
             switch self {
             case .dir(.dev), .console, .null, .tty, .zero, .random: 2
-            case .dir(.tmp), .dir(.run), .dir(.log), .dir(.msgs), .dir(.varTmp), .dir(.scratch), .temporary: 3
+            case .dir(.data): 4
+            case .dir(.scratch(let i)), .temporary(let i): Table.onDisk(i) ? 4 : 3
+            case .dir(.tmp), .dir(.run), .dir(.log), .dir(.msgs), .dir(.varTmp): 3
             #if NETWORK
-            case .inet: 4
+            case .inet: 5
             #endif
-            case .channel: 4
+            case .channel: 5
             default: 1
             }
         }
@@ -569,7 +577,7 @@ struct Filesystem {
             #endif
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
             case .dir(.tmp), .dir(.varTmp): 0o041777
-            case .dir(.run), .dir(.log), .dir(.msgs): 0o040755
+            case .dir(.run), .dir(.log), .dir(.msgs), .dir(.data): 0o040755
             case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
             case .dir: 0o040555
             case .temporary(let i): Table.withVolume { 0o100000 | $0[i].attributes.mode }
@@ -591,7 +599,7 @@ struct Filesystem {
             if let permissions {
                 return permissions.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
-            if self == .dir(.run) || self == .dir(.msgs) || self == .dir(.log) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
+            if self == .dir(.data) || self == .dir(.run) || self == .dir(.msgs) || self == .dir(.log) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
             if self == .random && requested & 2 != 0 { return 13 }
             if requested & 2 != 0 && !device && self != .dir(.tmp) && self != .dir(.varTmp) { return 30 }
             return requested & 1 != 0 && mode & 1 == 0 ? 13 : nil
@@ -700,7 +708,29 @@ struct Filesystem {
     }
 
     private struct Table {
+        static let volatileSlots = 0..<32
+        #if STORAGE
+        typealias Volume = DataVolume.Files
+        var bytes = DataVolume.Payload(repeating: 0)
+        var disk = DataVolume()
+        #else
         typealias Volume = InlineArray<32, TemporaryFile>
+        var bytes = InlineArray<2097152, UInt8>(repeating: 0)
+        #endif
+        static func onDisk(_ parent: Int) -> Bool { parent == -4 || parent >= volatileSlots.upperBound }
+
+        mutating func changed(_ index: Int) {
+            #if STORAGE
+            if Self.onDisk(index) { disk.dirty = true }
+            #endif
+        }
+
+        static func edit<T>(_ index: Int, _ body: (inout Volume) -> T) -> T {
+            access { table in
+                table.changed(index)
+                return body(&table.volume)
+            }
+        }
         // /dev/console and /dev/ttyu0 name the same serial device.
         var terminal = FilePermissions()
         private var runtimeMounted = false
@@ -708,10 +738,6 @@ struct Filesystem {
         private var varTmpMounted = false
         var volume = Volume(repeating: TemporaryFile())
         var files = InlineArray<128, File?>(repeating: nil)
-        // Keep the two MiB of payload separate from metadata. A flat,
-        // zero-initialized array avoids constructing a 64 KiB stack value
-        // for every slot during initialization or lookup.
-        var bytes = InlineArray<2097152, UInt8>(repeating: 0)
         static let capacity = 65536
 
         private mutating func setSize(_ index: Int, _ length: Int) {
@@ -721,6 +747,7 @@ struct Filesystem {
             if length > old {
                 for i in old..<length { bytes[start + i] = 0 }
             }
+            changed(index)
             volume[index].size = length
         }
 
@@ -736,6 +763,7 @@ struct Filesystem {
             guard offset <= capacity, input.count <= capacity - offset else { return .error(27) }
             return access { table in
                 if offset > table.volume[index].size { table.setSize(index, offset) }
+                table.changed(index)
                 let start = index * capacity + offset
                 for i in 0..<input.count { table.bytes[start + i] = input[i] }
                 table.volume[index].size = max(table.volume[index].size, offset + input.count)
@@ -780,7 +808,7 @@ struct Filesystem {
                 }
                 BaseImage.visit(directory) { name, child in
                     guard let info = BaseImage.stat(child), info.mode & 0o170000 == 0o040000 else { return true }
-                    for i in 0..<table.volume.count where table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
+                    for i in volatileSlots where table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
                         table.volume[i].name = TemporaryFile.Name(name)
                         table.volume[i].parent = parent
                         table.volume[i].isDirectory = true
@@ -854,7 +882,10 @@ struct Filesystem {
     private mutating func install(_ node: Node, flags: UInt32, at fd: Int, slot: Int) {
         Table.access { table in
             if let i = node.temporaryIndex {
-                if flags & 0x400 != 0 { table.volume[i].size = 0 }
+                if flags & 0x400 != 0 && !table.volume[i].isDirectory {
+                    table.volume[i].size = 0
+                    table.changed(i)
+                }
                 table.volume[i].opens += 1
             }
             table.files[slot] = File(node: node, flags: flags & 15)
@@ -1075,11 +1106,35 @@ struct Filesystem {
         return .value(entry.mount)
     }
 
-    var temporaryUsage: (used: Int, capacity: Int, slotBytes: Int) {
+    static var dataMounted: Bool {
+        #if STORAGE
+        Table.access { $0.disk.mounted }
+        #else
+        false
+        #endif
+    }
+
+    #if STORAGE
+    static func mountData() -> Bool {
+        Table.access { $0.disk.mount(&$0.volume, &$0.bytes) }
+    }
+
+    static func sync() -> Bool {
+        Table.access { table in
+            !table.disk.dirty || table.disk.commit(table.volume, table.bytes)
+        }
+    }
+
+    var dataUsage: (used: Int, capacity: Int, slotBytes: Int) { usage(DataVolume.slots) }
+    #endif
+
+    var temporaryUsage: (used: Int, capacity: Int, slotBytes: Int) { usage(Table.volatileSlots) }
+
+    private func usage(_ slots: Range<Int>) -> (used: Int, capacity: Int, slotBytes: Int) {
         Table.withVolume { volume in
             var used = 0
-            for i in 0..<volume.count where volume[i].name.count > 0 || volume[i].opens > 0 { used += 1 }
-            return (used, volume.count, Table.capacity)
+            for i in slots where volume[i].name.count > 0 || volume[i].opens > 0 { used += 1 }
+            return (used, slots.count, Table.capacity)
         }
     }
 
@@ -1131,8 +1186,9 @@ struct Filesystem {
                         uid: UInt64, directory: Bool) -> Lookup {
         guard let parent = dir.temporaryParent else { return .error(30) }
         if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
-        return Table.withVolume { volume in
-            for i in 0..<volume.count where volume[i].opens == 0 && volume[i].name.count == 0 {
+        return Table.edit(parent) { volume in
+            let slots = Table.onDisk(parent) ? Table.volatileSlots.upperBound..<volume.count : Table.volatileSlots
+            for i in slots where volume[i].opens == 0 && volume[i].name.count == 0 {
                 volume[i].name = name
                 volume[i].parent = parent
                 volume[i].isDirectory = directory
@@ -1174,7 +1230,7 @@ struct Filesystem {
         if directory && !Self.empty(index) { return .error(66) } // ENOTEMPTY
         // An open fd or a cwd still pins the slot. Once unlinked it
         // cannot be used to create children or reach a recycled parent.
-        Table.withVolume { volume in
+        Table.edit(index) { volume in
             volume[index].name.count = 0
             volume[index].parent = -1
         }
@@ -1210,6 +1266,7 @@ struct Filesystem {
             (parent, name) = Table.withVolume { ($0[old].parent, $0[old].name) }
             replaced = old
         }
+        guard Table.onDisk(parent) == Table.onDisk(index) else { return .error(18) } // EXDEV
         if from.directory != nil {
             var ancestor = parent
             while ancestor >= 0 {
@@ -1219,7 +1276,7 @@ struct Filesystem {
             if Table.withVolume({ $0[index].parent }) != parent,
                let e = from.access(2, uid: uid, groups: groups) { return .error(e) }
         }
-        Table.withVolume { volume in
+        Table.edit(index) { volume in
             if let replaced {
                 volume[replaced].name.count = 0
                 volume[replaced].parent = -1
@@ -1538,7 +1595,7 @@ struct Filesystem {
             attributes.mode = value & mask
         }
         if let i = entry.temporaryIndex {
-            Table.withVolume { $0[i].attributes = attributes }
+            Table.edit(i) { $0[i].attributes = attributes }
         } else {
             Table.access { $0.terminal = attributes }
         }
@@ -1546,6 +1603,15 @@ struct Filesystem {
     }
 
     mutating func call(_ r: UserFrame, uid: UInt64 = 0, mayYield: Bool = false) -> ResultCode? {
+        let result = perform(r, uid: uid, mayYield: mayYield)
+        #if STORAGE
+        // Commit only after all file-table and userspace borrows have ended.
+        if !Self.sync() && result != nil { return .error(5) }
+        #endif
+        return result
+    }
+
+    private mutating func perform(_ r: UserFrame, uid: UInt64, mayYield: Bool) -> ResultCode? {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         #if NETWORK
         switch r.x8 {
@@ -1748,6 +1814,11 @@ struct Filesystem {
                 Table.access { $0.files[handle.slot]?.offset = next }
                 return .value(UInt64(next))
             case 54:
+                if r.x1 == 0x4004_667a && file.node.device { // FIODTYPE
+                    return UserSpace.write(r.x2, 4) {
+                        $0.put(0, file.node == .console ? 4 : 0, width: 4)
+                    } ? .value(0) : .error(14)
+                }
                 if r.x1 == 0x8004_667e { // FIONBIO
                     guard let enabled = UserSpace.read(r.x2, 4, { $0[0] | $0[1] | $0[2] | $0[3] != 0 })
                     else { return .error(14) }

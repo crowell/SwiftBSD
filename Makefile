@@ -200,7 +200,7 @@ image-world-uefi:
 
 .PHONY: multi-user multi-user-x86_64
 smoke-login: COMMAND = python3 Tests/boot.py --login
-.build/site.img: Tools/pack-base.py .build/rescue Config/rc.conf Config/fstab
+.build/site.img: Tools/pack-base.py .build/rescue Config/rc.conf Config/fstab Config/resolv.conf
 	python3 Tools/pack-base.py --site Config .build/base.txz $@
 
 multi-user smoke-login: .build/multi.elf .build/site.img $(QEMU_DEP)
@@ -258,3 +258,25 @@ check-site: .build/base.img .build/site.img
 	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/base.img .build/x86_64/site.img
 	python3 Tests/verify-site.py .build/base.img .build/site.img
 	python3 Tests/verify-site.py .build/x86_64/base.img .build/x86_64/site.img
+
+include Tools/devices.mk
+ARM_DEVICES = $(QEMU) -machine virt,gic-version=2 -cpu max -accel tcg -smp 1 -m 2G \
+    -display none -serial stdio -monitor none -global virtio-mmio.force-legacy=true
+ARM_BLOCK = -device virtio-blk-device,$(BLOCK_ID)
+ARM_VOLUME = -device loader,file=$(word 2,$^),addr=0x80000000,force-raw=on
+ARM_OBJS = $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o .build/virtio.o
+.build/storage.o: $(KERNEL) Arch/platform.h Makefile Tools/devices.mk | .build
+	$(SWIFTC) $(SWIFTFLAGS) $(STORAGE_FLAGS) -emit-object $(KERNEL) -o $@
+.build/storage.elf: .build/storage.o $(ARM_OBJS) Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+.PHONY: storage storage-x86_64 check-storage
+storage: .build/storage.elf .build/base.img $(QEMU_DEP) data-disk
+	$(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none $(DISK_FLAGS) $(ARM_BLOCK)
+storage-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile storage
+QEMU_X86 ?= $(if $(shell command -v qemu-system-x86_64),qemu-system-x86_64,.build/x86_64/utm-qemu)
+check-storage: .build/storage.elf .build/base.img $(QEMU_DEP)
+	$(MAKE) -f Arch/x86_64/Makefile check-storage \
+	    ARM_COMMAND="$(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none $(DISK_FLAGS) $(ARM_BLOCK)" \
+	    DATA_DISK=@DISK@ QEMU_X86="$(QEMU_X86)"
+check-storage: override DATA_DISK = @DISK@

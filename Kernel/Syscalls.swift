@@ -217,10 +217,17 @@ struct Process {
         switch r.x8 {
         case 4, 121:  // write, writev
             return r.x8 == 4 ? output(r.x1, r.x2) : writev(r.x1, r.x2)
-        case 36: return .value(0) // sync on volatile filesystems
+        case 36: // sync
+            #if STORAGE
+            if !Filesystem.sync() { return .error(5) }
+            #endif
+            return .value(0)
         case 55:
             guard uid == 0 else { return .error(1) }
             guard r.x0 & 0x4008 != 0 else { return .error(45) }
+            #if STORAGE
+            if !Filesystem.sync() { return .error(5) }
+            #endif
             Console.write("System halted\n")
             power_off()
         case 20: return .value(pid)

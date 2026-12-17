@@ -1,7 +1,13 @@
 // FreeBSD 15.2 sys/mount.h, LP64 struct statfs on arm64 and amd64.
 enum Mounts {
     private static let recordSize: UInt64 = 2344
-    private static let count: UInt64 = 3
+    private static var count: UInt64 {
+        #if STORAGE
+        Filesystem.dataMounted ? 4 : 3
+        #else
+        3
+        #endif
+    }
 
     // Count each immutable inode once, even when it has many hard links.
     // Only compute this on the first request for the root volume.
@@ -62,6 +68,12 @@ enum Mounts {
             // Each file or subdirectory reserves one fixed slot. Unlinked
             // files remain charged while an open description references them.
             let free = UInt64(usage.capacity - usage.used)
+            if id == 4 {
+                volume(143, "swiftbsd", "/dev/vtbd0", "/data", flags: 0x100c,
+                       block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
+                       files: UInt64(usage.capacity + 1), available: free)
+                return
+            }
             volume(135, "tmpfs", "tmpfs", "/tmp", flags: 0x100c,
                    block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
                    files: UInt64(usage.capacity + 1), available: free)
@@ -89,10 +101,18 @@ enum Mounts {
         default: return nil
         }
         let usage = fs.temporaryUsage
+        #if STORAGE
+        let disk = fs.dataUsage
+        #endif
         guard UserSpace.write(address, records * recordSize, { bytes in
             bytes.update(repeating: 0)
             for i in 0..<records {
-                encode(first + i, usage: usage, into: &bytes, at: Int(i * recordSize))
+                #if STORAGE
+                let current = first + i == 4 ? disk : usage
+                #else
+                let current = usage
+                #endif
+                encode(first + i, usage: current, into: &bytes, at: Int(i * recordSize))
             }
         }) else { return .error(14) }
         return .value(r.x8 == 557 ? records : 0)
