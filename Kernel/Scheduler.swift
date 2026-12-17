@@ -14,6 +14,9 @@ struct Scheduler {
         var retry = false
         var execed = false
         var stopped = false
+        #if GRAPHICS && STORAGE && MULTIUSER
+        var desktopSession = false
+        #endif
         var jobEvent: UInt16?
 
         mutating func stop(_ signal: UInt16) {
@@ -224,6 +227,9 @@ struct Scheduler {
     }
 
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
+        #if GRAPHICS && STORAGE && MULTIUSER
+        if task.desktopSession { Display.rootSession(false) }
+        #endif
         task.process.fs.onExit()
         let pid = task.process.pid
         UserSpace.destroy(Int(pid) - 1)
@@ -288,7 +294,20 @@ struct Scheduler {
                 continue
             case 59:
                 if let failure = task.process.exec(&task.frame) { failure.apply(to: &task.frame) }
-                else { task.execed = true; wakeIO() }
+                else {
+                    #if GRAPHICS && STORAGE && MULTIUSER
+                    let parent = task.process.ppid
+                    let login = parent > 0 && parent <= slots.count &&
+                        slots[Int(parent - 1)]?.process.info.named("login") == true
+                    if task.process.uid == 0 && login && task.process.info.named("sh") &&
+                       task.process.fs.controllingTTY != nil && !task.desktopSession {
+                        task.desktopSession = true
+                        Display.rootSession(true)
+                    }
+                    #endif
+                    task.execed = true
+                    wakeIO()
+                }
                 continue
             case 82, 207, 310:
                 result = groupCall(r, &task.process)
@@ -333,7 +352,11 @@ struct Scheduler {
                 return
             default:
                 result = task.process.dispatch(r)
-                if case .error(32) = result { task.process.signals.post(13) }
+                if case .error(32) = result {
+                    let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
+                                   (r.x8 == 28 && r.x2 & 0x20000 != 0) // MSG_NOSIGNAL
+                    if !noSignal { task.process.signals.post(13) }
+                }
                 if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
                 if case .error(35) = result, task.process.fs.shouldBlock(r) {
                     task.state = .io
@@ -410,6 +433,12 @@ struct Scheduler {
             var task = slots[active]!
             slots[active] = nil
             runSlice(&task)
+            #if GRAPHICS && STORAGE && MULTIUSER
+            if task.desktopSession && task.process.uid != 0 {
+                task.desktopSession = false
+                Display.rootSession(false)
+            }
+            #endif
             if case .zombie(let status) = task.state, active == root {
                 for i in 0..<slots.count where slots[i] != nil {
                     slots[i]?.process.fs.onExit()

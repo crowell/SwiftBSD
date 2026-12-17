@@ -1,0 +1,194 @@
+#if NETWORK
+// FreeBSD LP64 uses little-endian socklen_t/int fields but big-endian
+// addresses and ports. Decode explicitly instead of aliasing user structs.
+private extension Span where Element == UInt8 {
+    func field(_ offset: Int, _ n: Int = 4) -> UInt64 {
+        var result: UInt64 = 0
+        for i in 0..<n { result |= UInt64(self[offset + i]) << (i * 8) }
+        return result
+    }
+}
+
+private extension MutableSpan where Element == UInt8 {
+    mutating func field(_ offset: Int, _ value: UInt64, _ n: Int = 4) {
+        for i in 0..<n { self[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+}
+
+extension NetworkAddress {
+    static func load(_ address: UInt64, length: UInt64, into result: inout NetworkAddress) -> UInt64? {
+        guard length & 0xffff_ffff == 16 else { return 22 }
+        guard let portAndIP = UserSpace.read(address, 16, { bytes -> NetworkAddress? in
+            guard bytes[1] == 2 else { return nil }
+            return NetworkAddress(ip: UInt64(UInt32(bytes.field(4)).byteSwapped),
+                                  port: UInt64(UInt16(bytes.field(2, 2)).byteSwapped))
+        }) else { return 14 }
+        guard let portAndIP else { return 47 }
+        result = portAndIP
+        return nil
+    }
+
+    func store(_ address: UInt64, length: UInt64) -> Bool {
+        guard let size = UserSpace.read(length, 4, { $0.field(0) }) else { return false }
+        let n = min(16, size)
+        return UserSpace.write(address, n) { bytes in
+            let bits = UInt64(0x0210) | (UInt64(UInt16(port).byteSwapped) << 16)
+                | (UInt64(UInt32(ip).byteSwapped) << 32)
+            bytes.field(0, bits, bytes.count)
+        } && UserSpace.write(length, 4) { $0.field(0, n) }
+    }
+}
+
+// Snapshot all iovecs before writing output so aliased output buffers cannot
+// change later pointers. No address is kept across a blocking syscall retry.
+struct NetworkIO {
+    struct Vector {
+        var address: UInt64 = 0
+        var size: UInt64 = 0
+    }
+    private(set) var vectors = InlineArray<16, Vector>(repeating: Vector())
+    private(set) var count = 0
+    private(set) var size: UInt64 = 0
+    private(set) var flags: UInt64 = 0
+    private(set) var name: UInt64 = 0
+    private(set) var nameLength: UInt64 = 0
+    private(set) var header: UInt64 = 0
+    private var control: UInt64 = 0
+    private var controlLength: UInt64 = 0
+
+    mutating func load(_ r: UserFrame, receiving: Bool) -> UInt64? {
+        var pointer = r.x1
+        var entries = r.x2 & 0xffff_ffff
+        if r.x8 == 27 || r.x8 == 28 { // recvmsg, sendmsg
+            header = r.x1
+            flags = r.x2 & 0xffff_ffff
+            guard UserSpace.read(header, 48, { bytes -> Void in
+                name = bytes.field(0, 8)
+                nameLength = receiving ? header + 8 : bytes.field(8)
+                pointer = bytes.field(16, 8)
+                entries = bytes.field(24)
+                control = bytes.field(32, 8)
+                controlLength = bytes.field(40)
+            }) != nil else { return 14 }
+            if !receiving && controlLength > 0 { return 45 }
+        } else if r.x8 != 121 { // read, write, recvfrom, sendto
+            if r.x8 == 29 || r.x8 == 133 {
+                flags = r.x3 & 0xffff_ffff
+                name = r.x4
+                nameLength = r.x5
+            }
+            count = 1
+            size = r.x2
+            vectors[0] = Vector(address: pointer, size: size)
+            return size > Int.max ? 22 : nil
+        }
+        guard entries <= vectors.count else { return r.x8 == 121 ? 22 : 40 }
+        count = Int(entries)
+        if count == 0 { return nil }
+        guard UserSpace.read(pointer, entries * 16, { bytes -> Void in
+            for i in 0..<count {
+                vectors[i] = Vector(address: bytes.field(i * 16, 8), size: bytes.field(i * 16 + 8, 8))
+            }
+        }) != nil else { return 14 }
+        for i in 0..<count {
+            guard vectors[i].size <= UInt64(Int.max) - size else { return 22 }
+            size += vectors[i].size
+        }
+        return nil
+    }
+
+    func copyIn(_ packet: inout NetworkFrame, at start: Int) -> Bool {
+        var offset = start
+        for i in 0..<count {
+            let n = min(vectors[i].size, UInt64(packet.count - offset))
+            if n == 0 { continue }
+            guard UserSpace.read(vectors[i].address, n, { bytes -> Void in
+                for j in 0..<bytes.count { packet.bytes[offset + j] = bytes[j] }
+            }) != nil else { return false }
+            offset += Int(n)
+        }
+        return true
+    }
+
+    func copyOut(_ socket: inout NetworkSocket, length: Int) -> Bool {
+        var offset = 0
+        for i in 0..<count {
+            let n = min(vectors[i].size, UInt64(length - offset))
+            if n == 0 { continue }
+            guard UserSpace.write(vectors[i].address, n, { bytes in
+                for j in 0..<bytes.count { bytes[j] = socket.bytes[(socket.head + offset + j) % socket.bytes.count] }
+            }) else { return false }
+            offset += Int(n)
+        }
+        let message = socket.messages[socket.first]
+        let source = socket.proto == 6 ? socket.peer : message.source
+        if name != 0 && !source.store(name, length: nameLength) { return false }
+        guard header != 0 else { return true }
+
+        var resultFlags: UInt64 = socket.proto != 6 && length < message.size ? 0x10 : 0 // MSG_TRUNC
+        var ancillary: UInt64 = 0
+        if socket.timestamp && socket.proto != 6 && control != 0 {
+            if controlLength >= 32 {
+                let seconds = message.timestamp / 1_000_000_000
+                let fraction = message.timestamp % 1_000_000_000
+                let epoch = socket.monotonic ? 0 : SystemInfo.bootEpoch
+                guard let epoch, UserSpace.write(control, 32, { bytes in
+                    bytes.field(0, 32)
+                    bytes.field(4, 0xffff) // SOL_SOCKET
+                    bytes.field(8, socket.monotonic ? 6 : 2, 8) // SCM_MONOTONIC or SCM_TIMESTAMP, zero pad
+                    bytes.field(16, epoch + seconds, 8)
+                    bytes.field(24, socket.monotonic ? fraction : fraction / 1000, 8)
+                }) else { return false }
+                ancillary = 32
+            } else { resultFlags |= 0x20 } // MSG_CTRUNC
+        }
+        return UserSpace.write(header + 40, 8) { bytes in
+            bytes.field(0, ancillary)
+            bytes.field(4, resultFlags)
+        }
+    }
+}
+
+extension NetworkSocket {
+    mutating func option(_ r: UserFrame) -> ResultCode {
+        let level = r.x1 & 0xffff_ffff
+        let name = r.x2 & 0xffff_ffff
+        if r.x8 == 105 { // setsockopt
+            guard r.x4 & 0xffff_ffff == 4 else { return .error(22) }
+            guard let value = UserSpace.read(r.x3, 4, { $0.field(0) }) else { return .error(14) }
+            switch (level, name) {
+            case (0, 4):
+                guard value > 0 && value <= 255 else { return .error(22) }
+                ttl = UInt8(value)
+            case (0xffff, 0x200) where proto == 17: reusePort = value != 0
+            case (0xffff, 0x400) where proto != 6: timestamp = value != 0
+            case (0xffff, 0x1017) where proto != 6:
+                guard value == 3 || value == 0 else { return .error(22) }
+                monotonic = value == 3
+            default: return .error(42)
+            }
+            return .value(0)
+        }
+        let value: UInt64
+        switch (level, name) {
+        case (0, 4): value = UInt64(ttl)
+        case (0xffff, 0x200) where proto == 17: value = reusePort ? 1 : 0
+        case (0xffff, 0x400): value = timestamp ? 1 : 0
+        case (0xffff, 0x1001): value = proto == 6 ? 1460 : proto == 17 ? 1472 : 1480
+        case (0xffff, 0x1002): value = UInt64(bytes.count)
+        case (0xffff, 0x1007): value = error
+        case (0xffff, 0x1008): value = proto == 6 ? 1 : proto == 17 ? 2 : 3
+        case (0xffff, 0x1016): value = UInt64(proto)
+        case (0xffff, 0x1017): value = monotonic ? 3 : 0
+        case (0xffff, 0x1019): value = 2
+        default: return .error(42)
+        }
+        guard let size = UserSpace.read(r.x4, 4, { $0.field(0) }) else { return .error(14) }
+        let n = min(size, 4)
+        guard UserSpace.write(r.x3, n, { $0.field(0, value, Int(n)) }),
+              UserSpace.write(r.x4, 4, { $0.field(0, n) }) else { return .error(14) }
+        if name == 0x1007 { error = 0 }
+        return .value(0)
+    }
+}
+#endif

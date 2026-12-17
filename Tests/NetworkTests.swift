@@ -1,0 +1,261 @@
+// The actual packet decoders, timers and socket ABI run with a memory-backed
+// driver and one page of mock user memory. Only the guest uses the live NIC.
+struct UserFrame {
+    var x0: UInt64 = 0, x1: UInt64 = 0, x2: UInt64 = 0
+    var x3: UInt64 = 0, x4: UInt64 = 0, x5: UInt64 = 0, x8: UInt64 = 0
+}
+enum ResultCode: Equatable { case value(UInt64), error(UInt64) }
+func cpu_random() -> UInt64 { 0xffff_fffe }
+enum SystemInfo {
+    static let frequency: UInt64 = 1000
+    static let monotonicTicks: UInt64 = 1
+    static let bootEpoch: UInt64? = 123
+}
+enum UserSpace {
+    static var page = [UInt8](repeating: 0, count: 4096)
+    static func read<T>(_ va: UInt64, _ n: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
+        guard va > 0, va < 4096, n <= 4096 - va else { return nil }
+        return body(page.span.extracting(Int(va)..<Int(va + n)))
+    }
+    static func write(_ va: UInt64, _ n: UInt64, _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
+        guard va > 0, va < 4096, n <= 4096 - va else { return false }
+        let range = Int(va)..<Int(va + n)
+        var bytes = Array(page[range])
+        var span = bytes.mutableSpan
+        body(&span)
+        page.replaceSubrange(range, with: bytes)
+        return true
+    }
+    static func put(_ va: Int, _ value: UInt64) {
+        for i in 0..<8 { page[va + i] = UInt8(truncatingIfNeeded: value >> (i * 8)) }
+    }
+    static func get(_ va: Int, _ n: Int = 8) -> UInt64 {
+        var value: UInt64 = 0
+        for i in 0..<n { value |= UInt64(page[va + i]) << (i * 8) }
+        return value
+    }
+}
+
+struct NetworkDriver {
+    let mac: UInt64 = 0x5254_0012_3456
+    var online = false
+    var input: NetworkFrame?
+    var output: [NetworkFrame] = []
+    mutating func start() -> Bool { online = true; return true }
+    mutating func receive(_ packet: inout NetworkFrame) -> Bool {
+        guard let next = input else { return false }
+        packet = next
+        input = nil
+        return true
+    }
+    mutating func transmit(_ packet: NetworkFrame) -> Bool {
+        output.append(packet)
+        return true
+    }
+}
+
+@main
+struct NetworkTests {
+    static let routerMAC: UInt64 = 0x5255_0a00_0202
+    static let guest = NetworkAddress.guest
+    static let router = NetworkAddress.router
+
+    static func main() {
+        frames()
+        datagrams()
+        tcp()
+        timeout()
+        #if INTERFACES
+        InterfacesTests.run()
+        #endif
+        print("IPv4, ICMP, UDP, TCP and FreeBSD socket tests passed")
+    }
+
+    static func frames() {
+        var wire = NetworkFrame()
+        wire.count = 45
+        wire.put(34, 53)
+        wire.put(36, 9876)
+        wire.put(38, 11)
+        wire.put(42, 0x010203, 3)
+        wire.finish(from: router, to: guest, proto: 17)
+        let packet = wire
+        wire.count = 60
+        precondition(wire.validateIPv4() == 34 && wire.count == 45)
+        for size in 0..<45 {
+            wire = packet
+            wire.count = size
+            precondition(wire.validateIPv4() == nil)
+        }
+        for byte in 14..<45 {
+            wire = packet
+            wire.bytes[byte] ^= 1
+            precondition(wire.validateIPv4() == nil)
+        }
+        wire = packet
+        wire.put(40, 0)  // IPv4 UDP permits an absent checksum
+        precondition(wire.validateIPv4() == 34)
+        wire.put(38, 12)
+        precondition(wire.validateIPv4() == nil)
+        wire = packet
+        wire.put(20, 0x2000)
+        wire.put(24, 0)
+        wire.put(24, wire.checksum(14, 34))
+        precondition(wire.validateIPv4() == nil) // valid header, fragmented
+        wire = packet
+        wire.count = 54
+        wire.bytes[46] = 0x60
+        wire.finish(from: guest, to: router, proto: 6)
+        precondition(wire.validateIPv4() == nil) // incomplete TCP options
+    }
+
+    static func datagrams() {
+        var net = NetworkStack()
+        func call(_ i: Int, _ frame: UserFrame) -> ResultCode {
+            net.call(frame, index: i, nonblocking: false)
+        }
+        precondition(net.open(type: 2, protocolNumber: 0, uid: 0) == .error(50))
+        precondition(net.driver.start())
+        precondition(net.open(type: 3, protocolNumber: 1, uid: 1) == .error(1))
+        precondition(net.open(type: 2, protocolNumber: 17, uid: 0) == .value(0))
+        precondition(net.open(type: 2, protocolNumber: 0, uid: 1) == .value(1))
+        let put = UserSpace.put
+        let bind = UserFrame(x1: 16, x2: 16, x8: 104)
+        put(16, 0x0100_007f_3500_0210) // 127.0.0.1:53
+        precondition(call(1, bind) == .error(13))
+        precondition(call(0, bind) == .value(0))
+        put(64, 0x6162_6364_6566_6768)
+        var send = UserFrame(x1: 64, x2: 8, x4: 16, x5: 16, x8: 133)
+        precondition(call(1, send) == .value(8))
+        precondition(call(1, send) == .error(35))
+        precondition(net.service(now: 100))
+        precondition(net.driver.output.isEmpty && net.sockets[0].poll(5) == 5)
+        var read = UserFrame(x1: .max, x2: 3, x3: 2, x4: 120, x5: 112, x8: 29)
+        put(112, 16)
+        precondition(call(0, read) == .error(14) && net.sockets[0].available == 8)
+        read.x1 = 100
+        precondition(call(0, read) == .value(3) && UserSpace.get(100, 3) == 0x666768)
+        precondition(UserSpace.get(112) == 16 && UserSpace.get(124, 4) == 0x0100_007f)
+        precondition(net.sockets[0].available == 8) // MSG_PEEK
+        read.x3 = 0
+        precondition(call(0, read) == .value(3) && call(0, read) == .error(35))
+        send.x2 = 1473
+        precondition(call(1, send) == .error(40))
+        send.x2 = .max
+        precondition(call(1, send) == .error(22))
+        send.x2 = 0
+        precondition(call(1, send) == .value(0) && net.service(now: 101))
+        precondition(net.sockets[0].poll(1) == 1 && call(0, read) == .value(0))
+
+        // Raw ICMP loopback, timestamped recvmsg and scatter/gather.
+        precondition(net.open(type: 3, protocolNumber: 1, uid: 0) == .value(2))
+        put(64, 8)
+        send.x2 = 8
+        precondition(call(2, send) == .value(8) && net.service(now: 1_000_000_123))
+        var option = UserFrame(x1: 0xffff, x2: 0x400, x3: 144, x4: 4, x8: 105)
+        put(144, 1)
+        precondition(call(2, option) == .value(0))
+        option.x2 = 0x1017
+        put(144, 3)
+        precondition(call(2, option) == .value(0))
+        let message = UserFrame(x1: 200, x8: 27)
+        put(216, 300)
+        put(224, 17)
+        precondition(call(2, message) == .error(40))
+        put(224, 2)
+        put(232, 400)
+        put(240, 32)
+        put(300, 512)
+        put(308, 20)
+        put(316, 600)
+        put(324, 4)
+        precondition(call(2, message) == .value(24))
+        precondition(UserSpace.get(512, 1) == 0x45 && UserSpace.get(600, 2) == 0)
+        precondition(UserSpace.get(244, 4) == 0x10 && UserSpace.get(240, 4) == 32)
+        precondition(UserSpace.get(408) == 6 && UserSpace.get(416) == 1 && UserSpace.get(424) == 123)
+        for i in 0...2 { net.release(i) }
+        precondition(net.open(type: 2, protocolNumber: 0, uid: 1) == .value(0))
+    }
+
+    static func connect(_ net: inout NetworkStack, nonblocking: Bool) {
+        precondition(net.driver.start())
+        precondition(net.open(type: 1, protocolNumber: 6, uid: 1) == .value(0))
+        UserSpace.put(16, 0x0202_000a_5000_0210) // 10.0.2.2:80
+        let request = UserFrame(x1: 16, x2: 16, x8: 98)
+        precondition(net.call(request, index: 0, nonblocking: nonblocking) == .error(nonblocking ? 36 : 35))
+        precondition(net.call(request, index: 0, nonblocking: nonblocking) == .error(nonblocking ? 37 : 35))
+        _ = net.service(now: 1)
+        precondition(net.driver.output.count == 1)
+        let arp = net.driver.output[0]
+        precondition(arp.get(12) == 0x0806 && arp.get(20) == 1 && arp.get(38, 4) == router)
+    }
+
+    static func tcp() {
+        var net = NetworkStack()
+        connect(&net, nonblocking: false)
+        var arp = NetworkFrame()
+        arp.arp(routerMAC, to: guest, replyTo: net.driver.mac)
+        arp.put(28, router, 4)
+        net.driver.input = arp
+        precondition(net.service(now: 2))
+        precondition(net.driver.output.count == 2)
+        var syn = net.driver.output[1]
+        precondition(syn.get(0, 6) == routerMAC && syn.validateIPv4() == 34 && syn.bytes[47] == 2)
+
+        var peer = NetworkSocket()
+        peer.local = NetworkAddress(ip: router, port: 80)
+        peer.peer = NetworkAddress(ip: guest, port: syn.get(34))
+        peer.sendNext = 10
+        peer.receiveNext = .max
+        var packet = NetworkFrame()
+        packet.ethernet(from: routerMAC, to: net.driver.mac)
+        peer.segment(&packet, flags: 0x12)
+        packet.put(54, 0x0200) // malformed MSS option cannot advance the handshake
+        packet.finish(from: router, to: guest, proto: 6)
+        net.driver.input = packet
+        precondition(net.service(now: 3) && net.sockets[0].tcp == .connecting)
+        packet.put(54, 0x0204_0200, 4)
+        packet.finish(from: router, to: guest, proto: 6)
+        net.driver.input = packet
+        precondition(net.service(now: 3) && net.sockets[0].maximumPayload == 512)
+        precondition(net.call(UserFrame(x1: 16, x2: 16, x8: 98), index: 0, nonblocking: false) == .value(0))
+        precondition(net.sockets[0].poll(5) == 4)
+        let write = UserFrame(x1: 64, x2: 8, x8: 4)
+        precondition(net.call(write, index: 0, nonblocking: false) == .value(8))
+        _ = net.service(now: 4)
+        precondition(net.sockets[0].poll(5) == 0 && net.sockets[0].sendNext == 7)
+        let sent = net.driver.output.count
+        _ = net.service(now: 500_000_003)
+        precondition(net.driver.output.count == sent)
+        _ = net.service(now: 500_000_004)
+        precondition(net.driver.output.count == sent + 1 && net.sockets[0].sendNext == 7)
+        peer.sendNext = 11
+        peer.receiveNext = 7
+        packet.put(54, 0x1234)
+        peer.segment(&packet, flags: 0x19, length: 2)
+        net.driver.input = packet
+        precondition(net.service(now: 500_000_005))
+        net.driver.input = packet // duplicate data must not be delivered twice
+        precondition(net.service(now: 500_000_006))
+        let read = UserFrame(x1: 64, x2: 8, x8: 3)
+        precondition(net.call(read, index: 0, nonblocking: false) == .value(2))
+        precondition(UserSpace.get(64, 2) == 0x3412)
+        precondition(net.call(read, index: 0, nonblocking: false) == .value(0))
+        net.release(0)
+        _ = net.service(now: 500_000_007)
+        precondition(net.driver.output.last?.bytes[47] == 0x11)
+    }
+
+    static func timeout() {
+        var net = NetworkStack()
+        connect(&net, nonblocking: true)
+        for second in UInt64(1)...8 { _ = net.service(now: second * 1_000_000_000) }
+        precondition(net.sockets[0].poll(4) & 8 != 0)
+        let status = UserFrame(x1: 0xffff, x2: 0x1007, x3: 128, x4: 136, x8: 118)
+        UserSpace.put(136, 4)
+        precondition(net.call(status, index: 0, nonblocking: true) == .value(0))
+        precondition(UserSpace.get(128, 4) == 60)
+        precondition(net.call(status, index: 0, nonblocking: true) == .value(0))
+        precondition(UserSpace.get(128, 4) == 0)
+    }
+}

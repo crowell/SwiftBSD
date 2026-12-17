@@ -715,6 +715,12 @@ struct FSTests {
         precondition(call(5, path("/dev/urandom")) == .value(5))
         precondition(call(3, 4, 3000, 9) == .value(9) && word(3000, 8) == UserSpace.randomWord)
         precondition(word(3008, 1) == 0x11 && call(3, 5, 0, 9) == .error(14))
+        user = 0
+        precondition(call(54, 3, 0x4004_667a, 3016) == .value(0) && word(3016, 4) == 0)
+        precondition(call(5, path("/dev/random"), 1) == .value(6))
+        precondition(call(4, 6, 0, 8) == .error(14))
+        precondition(call(4, 6, path("A"), 1) == .value(1))
+        precondition(call(3, 5, 3000, 8) == .value(8) && word(3000, 8) == UserSpace.randomWord ^ 65)
         UserSpace.randomWord = 0
         precondition(call(3, 5, 3000, 1) == .error(5))
         precondition(call(3, 5, 0, 0) == .value(0))

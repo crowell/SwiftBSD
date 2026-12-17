@@ -1,0 +1,193 @@
+#if NETWORK
+struct NetworkSocket {
+    // A slot outlives its last descriptor only while draining queued output.
+    enum TCP: Equatable { case idle, connecting, connected, failed(UInt64) }
+    struct Datagram {
+        var source = NetworkAddress()
+        var size = 0
+        var timestamp: UInt64 = 0 // monotonic nanoseconds
+    }
+
+    var proto: UInt8 = 0
+    var owner: UInt64 = 0
+    var reusePort = false
+    var local = NetworkAddress()
+    var peer = NetworkAddress()
+    var ttl: UInt8 = 64
+    var timestamp = false
+    var monotonic = false
+    var readClosed = false
+    var writeClosed = false
+    var detached = false
+    var error: UInt64 = 0
+    var bytes = InlineArray<16384, UInt8>(repeating: 0)
+    var head = 0
+    var used = 0
+    var messages = InlineArray<8, Datagram>(repeating: Datagram())
+    var first = 0
+    var queued = 0
+    var outgoing = NetworkFrame()
+    var retryAt: UInt64 = 0
+    var attempts = 0
+
+    var tcp = TCP.idle
+    var connectingCall = false
+    var sendNext: UInt32 = 0
+    var receiveNext: UInt32 = 0
+    var window = 0
+    var maximumPayload = 536 // default IPv4 MSS without an advertised option
+    var ackNeeded = false
+    var finSent = false
+    var finReceived = false
+
+    var available: Int { proto == 6 ? used : queued == 0 ? 0 : messages[first].size }
+    var readable: Bool { proto == 6 ? used != 0 : queued != 0 }
+    var writable: Bool {
+        !writeClosed && outgoing.count == 0 && (proto != 6 || (tcp == .connected && window > 0))
+    }
+    var eof: Bool { readClosed || finReceived }
+    var sourceIP: UInt64 { local.ip == 0 ? NetworkAddress.guest : local.ip }
+
+    func poll(_ events: UInt16) -> UInt16 {
+        var ready: UInt16 = error == 0 ? 0 : 8
+        if eof || readable || error != 0 { ready |= events & 0x41 }
+        if eof { ready |= events & 0x4000 }
+        if writable || error != 0 { ready |= events & 4 }
+        if case .failed = tcp { ready |= 0x10 }
+        if finReceived && finSent { ready |= 0x10 }
+        return ready
+    }
+
+    mutating func enqueue(_ packet: NetworkFrame, from start: Int,
+                          source: NetworkAddress, now: UInt64) {
+        let n = packet.count - start
+        guard !readClosed, queued < messages.count, n <= bytes.count - used else { return }
+        if proto != 6 {
+            messages[(first + queued) % messages.count] = Datagram(source: source, size: n, timestamp: now)
+            queued += 1
+        }
+        for i in 0..<n { bytes[(head + used + i) % bytes.count] = packet.bytes[start + i] }
+        used += n
+    }
+
+    mutating func consume(_ length: Int) {
+        let n = proto == 6 ? length : available
+        head = (head + n) % bytes.count
+        used -= n
+        if proto != 6 {
+            first = (first + 1) % messages.count
+            queued -= 1
+        } else if n > 0 {
+            ackNeeded = true // advertise newly available receive space
+        }
+    }
+
+    // One outstanding segment. A new write waits for its cumulative ACK.
+    // Advertise no window scaling, timestamps or selective ACK extensions.
+    func segment(_ packet: inout NetworkFrame, flags: UInt8, length: Int = 0) {
+        let p = NetworkFrame.transport
+        let syn = flags & 2 != 0
+        packet.count = p + (syn ? 24 : 20) + length
+        packet.put(p, local.port)
+        packet.put(p + 2, peer.port)
+        packet.put(p + 4, UInt64(sendNext), 4)
+        packet.put(p + 8, UInt64(receiveNext), 4)
+        packet.bytes[p + 12] = syn ? 0x60 : 0x50
+        packet.bytes[p + 13] = flags
+        packet.put(p + 14, UInt64(bytes.count - used))
+        packet.put(p + 18, 0)
+        if syn { packet.put(p + 20, 0x0204_05b4, 4) } // MSS 1460
+        packet.finish(from: sourceIP, to: peer.ip, proto: 6, ttl: ttl)
+    }
+
+    mutating func queue(_ packet: consuming NetworkFrame, advance: Int = 0) {
+        outgoing = packet
+        attempts = 0
+        retryAt = 0
+        sendNext &+= UInt32(advance)
+    }
+
+    mutating func fail(_ reason: UInt64) {
+        error = reason
+        outgoing.count = 0
+        ackNeeded = false
+        if proto == 6 {
+            tcp = .failed(reason)
+            readClosed = true
+            writeClosed = true
+        }
+    }
+
+    // Inspect options only in the SYN+ACK. The frame validator already
+    // proved the range is contained in the TCP header.
+    private func peerMSS(_ packet: NetworkFrame, _ start: Int, _ end: Int) -> Int? {
+        var offset = start
+        var mss = 536
+        while offset < end {
+            let kind = packet.bytes[offset]
+            if kind == 0 { break }
+            if kind == 1 { offset += 1; continue }
+            guard offset + 2 <= end else { return nil }
+            let length = Int(packet.bytes[offset + 1])
+            guard length >= 2, offset + length <= end else { return nil }
+            if kind == 2 {
+                guard length == 4 else { return nil }
+                mss = min(1460, Int(packet.get(offset + 2)))
+                guard mss > 0 else { return nil }
+            }
+            offset += length
+        }
+        return mss
+    }
+
+    mutating func receiveTCP(_ packet: NetworkFrame, at p: Int) {
+        let seq = UInt32(packet.get(p + 4, 4))
+        let ack = UInt32(packet.get(p + 8, 4))
+        let flags = packet.bytes[p + 13]
+        let start = p + Int(packet.bytes[p + 12] >> 4) * 4
+        let size = packet.count - start
+        let advertised = Int(packet.get(p + 14))
+        if tcp == .connecting {
+            guard flags & 16 != 0, ack == sendNext else { return }
+            if flags & 4 != 0 { fail(61); return }
+            guard flags & 3 == 2, size == 0, let mss = peerMSS(packet, p + 20, start) else { return }
+            maximumPayload = mss
+            tcp = .connected
+            window = advertised
+            outgoing.count = 0
+            receiveNext = seq &+ 1
+            ackNeeded = true
+            return
+        }
+        guard tcp == .connected else { return }
+        guard seq == receiveNext else { ackNeeded = true; return }
+        if flags & 4 != 0 { fail(54); return }
+        guard flags & 0x12 == 0x10 else { return }
+        if ack == sendNext {
+            outgoing.count = 0
+            window = advertised
+        } else if outgoing.count == 0 || ack != outgoing.get(NetworkFrame.transport + 4, 4) {
+            return
+        }
+        if size > 0 || flags & 1 != 0 {
+            ackNeeded = true
+            guard !finReceived, size <= bytes.count - used else { return }
+            if size != 0 { enqueue(packet, from: start, source: peer, now: 0) }
+            receiveNext &+= UInt32(size)
+            if flags & 1 != 0 {
+                receiveNext &+= 1
+                finReceived = true
+            }
+        }
+    }
+
+    mutating func finishWrite() {
+        writeClosed = true
+        guard proto == 6, tcp == .connected, !finSent, outgoing.count == 0 else { return }
+        var packet = NetworkFrame()
+        segment(&packet, flags: 0x11) // FIN + ACK
+        finSent = true
+        queue(packet, advance: 1)
+    }
+}
+#endif

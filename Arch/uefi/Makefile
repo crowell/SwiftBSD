@@ -25,7 +25,7 @@ world-image: $(OUT)/Full.img
 $(OUT):
 	mkdir -p $@
 
-.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf .build/x86_64/Full.elf .build/x86_64/Multi.elf $(BASE) $(SITE): refresh
+.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf .build/x86_64/Full.elf .build/x86_64/Multi.elf .build/x86_64/System.elf .build/x86_64/Desktop.elf $(BASE) $(SITE): refresh
 	$(MAKE) -f Arch/x86_64/Makefile $@
 
 $(OUT)/esp.bin: .build/x86_64/SwiftBSD.elf
@@ -33,15 +33,17 @@ $(OUT)/SwiftBSD.bin: .build/x86_64/Shell.elf
 $(OUT)/SingleUser.bin: .build/x86_64/Init.elf
 $(OUT)/Full.bin: .build/x86_64/Full.elf
 $(OUT)/Multi.bin: .build/x86_64/Multi.elf
-$(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin $(OUT)/Full.bin $(OUT)/Multi.bin: | $(OUT)
+$(OUT)/System.bin: .build/x86_64/System.elf
+$(OUT)/Desktop.bin: .build/x86_64/Desktop.elf
+$(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin $(OUT)/Full.bin $(OUT)/Multi.bin $(OUT)/System.bin $(OUT)/Desktop.bin: | $(OUT)
 	$(OBJCOPY) -O binary $< $@
 
 $(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/x86_64/preflight.inc Arch/uefi/Makefile
 	$(CLANG) $(TARGET) -DPAYLOAD='"$(OUT)/$*.bin"' -c $< -o $@
 
-$(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(filter $(BASE) $(SITE),$^))))
+$(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj $(OUT)/System.loader.obj $(OUT)/Desktop.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(filter $(BASE) $(SITE),$^))))
 $(OUT)/Full.loader.obj: $(BASE)
-$(OUT)/Multi.loader.obj: $(SITE)
+$(OUT)/Multi.loader.obj $(OUT)/System.loader.obj $(OUT)/Desktop.loader.obj: $(SITE)
 $(OUT)/%.loader.obj: Arch/uefi/loader.c Arch/uefi/Makefile | $(OUT)
 	$(CLANG) $(TARGET) $(LOADER_FLAGS) -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
 	    -Wall -Wextra -Werror -c $< -o $@
@@ -56,7 +58,7 @@ $(OUT)/utm-qemu: Tools/utm-qemu.c | $(OUT)
 	    -framework qemu-x86_64-softmmu -o $@
 
 $(OUT)/Full.img: $(BASE)
-$(OUT)/Multi.img: $(SITE)
+$(OUT)/Multi.img $(OUT)/System.img $(OUT)/Desktop.img: $(SITE)
 $(OUT)/%.img: $(OUT)/%/$(APP) Arch/uefi/pack.py
 	python3 Arch/uefi/pack.py $< $@ $(filter $(BASE) $(SITE),$^)
 
@@ -78,9 +80,20 @@ multi-user smoke-login login-image check-intel: $(OUT)/Multi.img
 check-intel: CPU = Broadwell-noTSX,-hypervisor,-avx,-fsgsbase,-pcid,-tsc-deadline,-invpcid
 check-intel: COMMAND = python3 Tests/cooperative.py
 smoke-login: COMMAND = python3 Tests/boot.py --login
-run shell smoke single-user smoke-init world smoke-world multi-user smoke-login check-intel: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+include Tools/devices.mk
+.PHONY: system desktop smoke-system smoke-desktop system-image desktop-image
+system smoke-system system-image: $(OUT)/System.img
+desktop smoke-desktop desktop-image: $(OUT)/Desktop.img
+system desktop smoke-system smoke-desktop: RAM = 2560M
+system desktop smoke-system smoke-desktop: DEVICES = $(NET) -device virtio-net-pci,netdev=net0,disable-modern=on,addr=0x06 $(DISK_FLAGS) -device virtio-blk-pci,disable-modern=on,addr=0x05,$(BLOCK_ID)
+desktop smoke-desktop: GRAPHICS = $(SCREEN)
+smoke-system smoke-desktop: override DATA_DISK = $(OUT)/$@.raw
+smoke-system: COMMAND = python3 Tests/boot.py --system
+smoke-desktop: COMMAND = python3 Tests/Display.py --capture $(OUT)/desktop.ppm
+run shell smoke single-user smoke-init world smoke-world multi-user smoke-login check-intel system desktop smoke-system smoke-desktop: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+	$(if $(DEVICES),python3 Tools/data-disk.py "$(DATA_DISK)")
 	$(COMMAND) $(QEMU_X86) -machine q35 -nodefaults -cpu $(CPU) -accel tcg -m $(RAM) -smp 1 \
-	    -display none -serial stdio -monitor none -nic none -no-reboot \
+	    -display none -serial stdio -monitor none $(if $(DEVICES),$(DEVICES),-nic none) $(GRAPHICS) -no-reboot \
 	    -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
 	    -drive if=pflash,unit=1,format=$(OVMF_VARS_FORMAT),snapshot=on,file=$(OVMF_VARS) \
 	    -drive if=virtio,format=raw,readonly=on,file=$(filter %.img,$^)

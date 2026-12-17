@@ -99,6 +99,13 @@ struct ProcessInfo {
 
     private var name = Command(repeating: 0)
 
+    #if GRAPHICS && STORAGE && MULTIUSER
+    func named(_ command: String) -> Bool {
+        let count = command.utf8Span.span.count
+        return count < name.count && name[count] == 0 && name.span.extracting(0..<count).equals(command)
+    }
+    #endif
+
     mutating func rename(_ path: Span<UInt8>) {
         var start = 0
         for i in 0..<path.count where path[i] == 47 { start = i + 1 }

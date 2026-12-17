@@ -135,3 +135,28 @@ storage: $(OUT)/Storage.img $(OUT)/base.img $(MACHINE) data-disk
 .PHONY: check-storage
 check-storage: $(OUT)/Storage.img $(OUT)/base.img $(MACHINE)
 	python3 Tests/storage.py $(ARM_COMMAND) --amd64 $(X86_DEVICES) $(X86_VOLUME) -nic none $(DISK_FLAGS) $(X86_BLOCK)
+
+X86_NET = $(NET) -device virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0
+$(OUT)/display.o: Arch/display.S | $(OUT)
+	$(CLANG) -target x86_64-none-none-elf -c $< -o $@
+$(OUT)/net.o: PROFILE = $(NET_FLAGS)
+$(OUT)/system.o: PROFILE = $(SYSTEM_FLAGS)
+$(OUT)/desktop.o: PROFILE = $(SYSTEM_FLAGS) -DGRAPHICS
+$(OUT)/net.o $(OUT)/system.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+$(OUT)/Desktop.elf: $(DEVICE_OBJS) $(OUT)/desktop.o $(OUT)/display.o
+$(OUT)/System.elf: $(DEVICE_OBJS) $(OUT)/system.o
+$(OUT)/Net.elf: $(DEVICE_OBJS) $(OUT)/net.o
+.PHONY: system desktop network smoke-network smoke-desktop smoke-system
+network smoke-network: $(OUT)/Net.img $(OUT)/base.img $(MACHINE)
+	$(COMMAND) $(X86_DEVICES) $(X86_VOLUME) $(X86_NET)
+smoke-network: COMMAND = python3 Tests/Network.py
+desktop smoke-desktop: GRAPHICS = -vga none $(SCREEN)
+smoke-desktop: COMMAND = python3 Tests/Display.py --capture $(OUT)/desktop.ppm
+smoke-system: COMMAND = python3 Tests/boot.py --system
+smoke-desktop smoke-system: override DATA_DISK = $(OUT)/$@.raw
+system smoke-system: $(OUT)/System.img $(OUT)/site.img $(MACHINE)
+desktop smoke-desktop: $(OUT)/Desktop.img $(OUT)/site.img $(MACHINE)
+system desktop smoke-desktop smoke-system:
+	python3 Tools/data-disk.py "$(DATA_DISK)"
+	$(COMMAND) $(X86_DEVICES) $(X86_VOLUME) $(X86_NET) $(DISK_FLAGS) $(X86_BLOCK) $(GRAPHICS)

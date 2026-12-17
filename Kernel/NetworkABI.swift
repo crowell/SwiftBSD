@@ -1,0 +1,172 @@
+#if NETWORK
+extension NetworkStack {
+    private func occupied(_ port: UInt64, proto: UInt8) -> Bool {
+        for i in 0..<sockets.count where sockets[i].proto == proto && sockets[i].local.port == port {
+            return true
+        }
+        return false
+    }
+
+    private mutating func bind(_ index: Int, _ local: NetworkAddress) -> UInt64? {
+        let proto = sockets[index].proto
+        guard sockets[index].local == NetworkAddress() else { return 22 }
+        guard local.ip == 0 || local.local else { return 49 }
+        var port = local.port
+        if proto == 1 {
+            port = 0
+        } else if port != 0 {
+            guard port >= 1024 || sockets[index].owner == 0 else { return 13 }
+            for i in 0..<sockets.count where sockets[i].proto == proto && sockets[i].local.port == port {
+                let ip = sockets[i].local.ip
+                if ip != 0 && local.ip != 0 && ip != local.ip { continue }
+                guard sockets[index].reusePort, sockets[i].reusePort,
+                      sockets[index].owner == sockets[i].owner else { return 48 }
+            }
+        } else {
+            let random = cpu_random()
+            guard random != 0 else { return 5 }
+            // At most sockets.count - 1 candidates can already be in use.
+            for attempt in 0..<sockets.count {
+                port = 49152 + ((random &+ UInt64(attempt)) & 16383)
+                if !occupied(port, proto: proto) { break }
+            }
+        }
+        sockets[index].local = NetworkAddress(ip: local.ip, port: port)
+        return nil
+    }
+
+    private mutating func connect(_ r: UserFrame, index: Int, nonblocking: Bool) -> ResultCode {
+        let proto = sockets[index].proto
+        if r.x8 == 98 && proto == 6 {
+            switch sockets[index].tcp {
+            case .connecting: return .error(nonblocking ? 37 : 35)
+            case .connected:
+                guard sockets[index].connectingCall else { return .error(56) }
+                sockets[index].connectingCall = false
+                return .value(0)
+            case .failed(let reason): return .error(reason)
+            case .idle: break
+            }
+        }
+        var address = NetworkAddress()
+        if let error = NetworkAddress.load(r.x1, length: r.x2, into: &address) { return .error(error) }
+        if r.x8 == 104 {
+            if let error = bind(index, address) { return .error(error) }
+            return .value(0)
+        }
+        guard address.unicast, proto == 1 || address.port != 0 else { return .error(49) }
+        if proto == 6 && address.local { return .error(61) } // no listening sockets
+        if sockets[index].local == NetworkAddress(), let error = bind(index, NetworkAddress()) {
+            return .error(error)
+        }
+        let source = address.ip == NetworkAddress.loopback ? NetworkAddress.loopback : NetworkAddress.guest
+        guard sockets[index].local.ip == 0 || sockets[index].local.ip == source else { return .error(49) }
+        let random = proto == 6 ? cpu_random() : 1
+        guard random != 0 else { return .error(5) }
+        sockets[index].local.ip = source
+        if proto == 1 { address.port = 0 }
+        sockets[index].peer = address
+        guard proto == 6 else { return .value(0) }
+        var syn = NetworkFrame()
+        sockets[index].tcp = .connecting
+        sockets[index].connectingCall = !nonblocking
+        sockets[index].sendNext = UInt32(truncatingIfNeeded: random)
+        sockets[index].segment(&syn, flags: 2)
+        sockets[index].queue(syn, advance: 1)
+        return .error(nonblocking ? 36 : 35) // EINPROGRESS, or retry after wakeup
+    }
+
+    mutating func call(_ r: UserFrame, index: Int, nonblocking: Bool) -> ResultCode {
+        guard driver.online else { return .error(50) }
+        switch r.x8 {
+        case 3, 27, 29:
+            return sockets[index].receive(r)
+        case 4, 28, 121, 133:
+            if sockets[index].proto == 17 && sockets[index].local.port == 0,
+               let error = bind(index, NetworkAddress()) { return .error(error) }
+            return sockets[index].send(r)
+        case 31, 32:
+            let address = r.x8 == 31 ? sockets[index].peer : sockets[index].local
+            if r.x8 == 31 && address.ip == 0 { return .error(57) }
+            return address.store(r.x1, length: r.x2) ? .value(0) : .error(14)
+        case 98, 104:
+            return connect(r, index: index, nonblocking: nonblocking)
+        case 105, 118:
+            return sockets[index].option(r)
+        case 134:
+            let how = r.x1 & 0xffff_ffff
+            guard how <= 2 else { return .error(22) }
+            guard sockets[index].peer.ip != 0 else { return .error(57) }
+            if how != 1 {
+                sockets[index].readClosed = true
+                sockets[index].used = 0
+                sockets[index].queued = 0
+            }
+            if how != 0 { sockets[index].finishWrite() }
+            return .value(0)
+        default: return .error(45)
+        }
+    }
+}
+
+private extension NetworkSocket {
+    mutating func send(_ r: UserFrame) -> ResultCode {
+        var io = NetworkIO()
+        if let reason = io.load(r, receiving: false) { return .error(reason) }
+        guard io.flags & ~0x20080 == 0 else { return .error(45) } // NOSIGNAL, DONTWAIT
+        if error != 0 { defer { error = 0 }; return .error(error) }
+        guard !writeClosed else { return .error(32) }
+        if proto == 6 && tcp != .connected { return .error(57) }
+        var target = peer
+        if io.name != 0 {
+            guard peer.ip == 0 else { return .error(56) }
+            if let reason = NetworkAddress.load(io.name, length: io.nameLength, into: &target) {
+                return .error(reason)
+            }
+        }
+        guard target.unicast, proto == 1 || target.port != 0 else { return .error(39) }
+        let source = target.ip == NetworkAddress.loopback ? NetworkAddress.loopback : NetworkAddress.guest
+        guard local.ip == 0 || local.ip == source else { return .error(49) }
+        let start = NetworkFrame.transport + (proto == 6 ? 20 : proto == 17 ? 8 : 0)
+        let n = proto == 6 ? min(Int(io.size), min(maximumPayload, window)) : Int(io.size)
+        var packet = NetworkFrame()
+        guard n <= packet.bytes.count - start, proto != 1 || n >= 8 else { return .error(40) }
+        if proto == 6 && io.size == 0 { return .value(0) }
+        guard writable else { return .error(35) }
+        packet.count = start + n
+        guard io.copyIn(&packet, at: start) else { return .error(14) }
+        if proto == 6 {
+            segment(&packet, flags: 0x18, length: n) // PSH + ACK
+            queue(packet, advance: n)
+        } else {
+            if proto == 17 {
+                packet.put(34, local.port)
+                packet.put(36, target.port)
+                packet.put(38, UInt64(n + 8))
+            } else if packet.get(34) != 0x0800 {
+                return .error(45) // raw ICMP sends limited to Echo Request
+            }
+            packet.finish(from: source, to: target.ip, proto: proto, ttl: ttl)
+            queue(packet)
+        }
+        return .value(UInt64(n))
+    }
+
+    mutating func receive(_ r: UserFrame) -> ResultCode {
+        var io = NetworkIO()
+        if let reason = io.load(r, receiving: true) { return .error(reason) }
+        guard io.flags & ~0x82 == 0 else { return .error(45) } // PEEK, DONTWAIT
+        if proto == 6 && io.size == 0 { return .value(0) }
+        if !readable {
+            if error != 0 { defer { error = 0 }; return .error(error) }
+            if eof { return .value(0) }
+            if proto == 6 && tcp != .connected { return .error(57) }
+            return .error(35)
+        }
+        let n = min(available, Int(io.size))
+        guard io.copyOut(&self, length: n) else { return .error(14) }
+        if io.flags & 2 == 0 { consume(n) }
+        return .value(UInt64(n))
+    }
+}
+#endif

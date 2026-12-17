@@ -469,6 +469,9 @@ struct Filesystem {
         case world(Int, Bool), temporary(Int), base(Int)
         #if NETWORK
         case inet(Int, uid: UInt32, gid: UInt32)
+        #if INTERFACES
+        case control(Int, uid: UInt32, gid: UInt32)
+        #endif
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
 
@@ -517,6 +520,9 @@ struct Filesystem {
             case .temporary(let index): UInt64(512 + index)
             #if NETWORK
             case .inet(let i, _, _): UInt64(384 + i)
+            #if INTERFACES
+            case .control(let i, _, _): UInt64(448 + i)
+            #endif
             #endif
             case .channel(let index, _, _): UInt64(256 + index)
             }
@@ -542,6 +548,9 @@ struct Filesystem {
             case .dir(.tmp), .dir(.run), .dir(.log), .dir(.msgs), .dir(.varTmp): 3
             #if NETWORK
             case .inet: 5
+            #if INTERFACES
+            case .control: 5
+            #endif
             #endif
             case .channel: 5
             default: 1
@@ -558,6 +567,9 @@ struct Filesystem {
         var stream: Bool {
             #if NETWORK
             if case .inet = self { return true }
+            #if INTERFACES
+            if case .control = self { return true }
+            #endif
             #endif
             if case .channel = self { return true }
             return device
@@ -571,9 +583,12 @@ struct Filesystem {
             case .motd, .world(_, false): 0o100444
             case .console: Table.access { 0o020000 | $0.terminal.mode }
             case .null, .tty, .zero: 0o020666
-            case .random: 0o020444
+            case .random: 0o020644
             #if NETWORK
             case .inet: 0o140666
+            #if INTERFACES
+            case .control: 0o140666
+            #endif
             #endif
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
             case .dir(.tmp), .dir(.varTmp): 0o041777
@@ -600,7 +615,7 @@ struct Filesystem {
                 return permissions.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
             if self == .dir(.data) || self == .dir(.run) || self == .dir(.msgs) || self == .dir(.log) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
-            if self == .random && requested & 2 != 0 { return 13 }
+            if self == .random && requested & 2 != 0 && uid != 0 { return 13 }
             if requested & 2 != 0 && !device && self != .dir(.tmp) && self != .dir(.varTmp) { return 30 }
             return requested & 1 != 0 && mode & 1 == 0 ? 13 : nil
         }
@@ -635,6 +650,9 @@ struct Filesystem {
             }
             #if NETWORK
             if case .inet(let i, _, _) = self { return Network.count(i) }
+            #if INTERFACES
+            if case .control(let i, _, _) = self { return Interfaces.count(i) }
+            #endif
             #endif
             if case .channel(let i, _, _) = self { return Pipes.count(i) }
             if case .temporary(let i) = self { return Table.withVolume { UInt64($0[i].size) } }
@@ -650,13 +668,24 @@ struct Filesystem {
             var ioSize: UInt64 = 4096
             var blocks = (length + 511) / 512
             #if NETWORK
-            if case .inet(_, let uid, let gid) = self {
+            switch self {
+            #if INTERFACES
+            case .control(_, let uid, let gid):
                 links = 0
                 owner = UInt64(uid)
                 group = UInt64(gid)
                 deviceID = .max
                 ioSize = 16384
                 blocks = 0
+            #endif
+            case .inet(_, let uid, let gid):
+                links = 0
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                deviceID = .max
+                ioSize = 16384
+                blocks = 0
+            default: break
             }
             #endif
             if case .channel(let i, let uid, let gid) = self {
@@ -733,6 +762,7 @@ struct Filesystem {
         }
         // /dev/console and /dev/ttyu0 name the same serial device.
         var terminal = FilePermissions()
+        var randomInput: UInt64 = 0
         private var runtimeMounted = false
         private var logMounted = false
         private var varTmpMounted = false
@@ -850,6 +880,9 @@ struct Filesystem {
                 switch file.node {
                 #if NETWORK
                 case .inet(let i, _, _): Network.release(i)
+                #if INTERFACES
+                case .control(let i, _, _): Interfaces.close(i)
+                #endif
                 #endif
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
@@ -1101,6 +1134,9 @@ struct Filesystem {
         guard let entry = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return .error(9) }
         #if NETWORK
         if case .inet = entry { return .error(9) }
+        #if INTERFACES
+        if case .control = entry { return .error(9) }
+        #endif
         #endif
         if case .channel = entry { return .error(9) }
         return .value(entry.mount)
@@ -1124,6 +1160,52 @@ struct Filesystem {
             !table.disk.dirty || table.disk.commit(table.volume, table.bytes)
         }
     }
+
+    #if GRAPHICS && MULTIUSER
+    // Only called by the unlocked local root desktop. Operate on one
+    // literal name in /data, without interpreting any user path.
+    private static func validNote(_ text: Span<UInt8>) -> Bool {
+        for i in 0..<text.count where text[i] != 10 && !(32...126).contains(text[i]) { return false }
+        return true
+    }
+
+    static func readNote(_ into: inout MutableSpan<UInt8>) -> ResultCode {
+        guard dataMounted else { return .error(19) }
+        guard let entry = Directory.data.child("notes.txt".utf8Span.span) else { return .error(2) }
+        guard case .temporary(let i) = entry, entry.permissions?.uid == 0 else { return .error(13) }
+        return Table.access { table in
+            let size = table.volume[i].size
+            guard size <= min(552, into.count) else { return .error(27) }
+            let start = i * Table.capacity
+            let text = table.bytes.span.extracting(start..<(start + size))
+            guard validNote(text) else { return .error(22) }
+            for j in 0..<size { into[j] = text[j] }
+            return .value(UInt64(size))
+        }
+    }
+
+    static func saveNote(_ text: Span<UInt8>) -> ResultCode {
+        guard dataMounted else { return .error(19) }
+        guard text.count <= 552 else { return .error(27) }
+        guard validNote(text) else { return .error(22) }
+        let name = "notes.txt".utf8Span.span
+        let i: Int
+        if let entry = Directory.data.child(name) {
+            guard case .temporary(let index) = entry, let attr = entry.permissions,
+                  attr.uid == 0 && attr.mode & 0o200 != 0 else { return .error(13) }
+            guard entry.size <= 552 else { return .error(27) }
+            i = index
+        } else {
+            guard case .found(.temporary(let index)) = Filesystem(console: false).create(
+                in: .data, name: TemporaryFile.Name(name), mode: 0o600, uid: 0, directory: false)
+            else { return .error(28) }
+            i = index
+        }
+        _ = Table.resize(i, 0)
+        let result = Table.write(i, text, at: 0)
+        return sync() ? result : .error(5)
+    }
+    #endif
 
     var dataUsage: (used: Int, capacity: Int, slotBytes: Int) { usage(DataVolume.slots) }
     #endif
@@ -1392,6 +1474,21 @@ struct Filesystem {
         return (result, file.offset)
     }
 
+    // Accept supplemental bytes from root but never count them as entropy.
+    // Every output word still requires a fresh successful hardware read.
+    private static func feedRandom(_ address: UInt64, _ count: UInt64, _ position: Int) -> ResultCode {
+        if count == 0 { return .value(0) }
+        guard count <= Int.max else { return .error(22) }
+        return UserSpace.read(address, count) { bytes in
+            Table.access { table in
+                var input = table.randomInput
+                for i in 0..<bytes.count { input = ((input << 7) | (input >> 57)) ^ UInt64(bytes[i]) }
+                table.randomInput = input
+            }
+            return ResultCode.value(count)
+        } ?? .error(14)
+    }
+
     private static func readDevice(_ node: Node, _ address: UInt64, _ count: UInt64) -> ResultCode {
         guard count <= Int.max else { return .error(22) }
         if count == 0 || node == .null { return .value(0) }
@@ -1408,6 +1505,11 @@ struct Filesystem {
                 if i & 7 == 0 {
                     bits = cpu_random()
                     if bits == 0 { return }
+                    bits ^= Table.access { table in
+                        let input = table.randomInput
+                        table.randomInput = 0
+                        return input
+                    }
                 }
                 data[i] = UInt8(truncatingIfNeeded: bits)
                 bits >>= 8
@@ -1484,6 +1586,9 @@ struct Filesystem {
         case nil: return 0x20 // POLLNVAL
         #if NETWORK
         case .inet(let index, _, _): return Network.poll(index, events)
+        #if INTERFACES
+        case .control(let index, _, _): return Interfaces.poll(index, events)
+        #endif
         #endif
         case .channel(let index, _, _): return Pipes.poll(index, events)
         case .console:
@@ -1533,6 +1638,10 @@ struct Filesystem {
               let file = Table.file(handle.slot), file.flags & 4 == 0 else { return false }
         switch file.node {
         #if NETWORK
+        #if INTERFACES
+        case .control:
+            return r.x8 == 3 || (r.x8 == 27 && r.x2 & 0x80 == 0) || (r.x8 == 29 && r.x3 & 0x80 == 0)
+        #endif
         case .inet:
             switch r.x8 {
             case 29, 133: return r.x3 & 0x80 == 0
@@ -1572,6 +1681,9 @@ struct Filesystem {
         let value = at ? r.x2 : r.x1
         #if NETWORK
         if case .inet = entry { return .error(22) }
+        #if INTERFACES
+        if case .control = entry { return .error(22) }
+        #endif
         #endif
         if case .channel = entry { return .error(22) }
         if r.x8 == 34 || r.x8 == 35 || r.x8 == 391 || r.x8 == 540 {
@@ -1615,10 +1727,22 @@ struct Filesystem {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         #if NETWORK
         switch r.x8 {
-        case 3, 4, 27...32, 98, 104...106, 118, 121, 133, 134:
+        case 3, 4, 27...32, 54, 98, 104...106, 118, 121, 133, 134:
             if fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
-               let file = Table.file(handle.slot), case .inet(let i, _, _) = file.node {
-                return Network.call(r, index: i, nonblocking: file.flags & 4 != 0)
+               let file = Table.file(handle.slot) {
+                #if INTERFACES
+                if case .control(let i, _, _) = file.node {
+                    if r.x8 != 54 || r.x1 != 0x8004_667e {
+                        return Interfaces.call(r, index: i, nonblocking: file.flags & 4 != 0)
+                    }
+                }
+                if r.x8 == 54 && r.x1 & 0xff00 == 0x6900, case .inet = file.node {
+                    return Interfaces.ioctl(r.x1, r.x2)
+                }
+                #endif
+                if r.x8 != 54, case .inet(let i, _, _) = file.node {
+                    return Network.call(r, index: i, nonblocking: file.flags & 4 != 0)
+                }
             }
         default: break
         }
@@ -1626,7 +1750,7 @@ struct Filesystem {
         switch r.x8 {
         #if NETWORK
         case 97: // socket
-            guard r.x0 & 0xffff_ffff == 2 else { return .error(47) }
+            let family = r.x0 & 0xffff_ffff
             let type = r.x1 & 0xffff_ffff
             var flags: UInt32 = 2
             if type & 0x1000_0000 != 0 { flags |= Self.closeOnExec }
@@ -1636,6 +1760,18 @@ struct Filesystem {
             for i in 0..<descriptorLimit where descriptors[i] == nil { available = i; break }
             guard let available else { return .error(24) }
             guard let slot = Table.available() else { return .error(23) }
+            #if INTERFACES
+            if family == 1 || family == 38 {
+                let opened = Interfaces.open(family: family, type: type & ~0x7000_0000,
+                                             protocolNumber: r.x2 & 0xffff_ffff, uid: uid)
+                guard case .value(let index) = opened else { return opened }
+                install(.control(Int(index), uid: UInt32(truncatingIfNeeded: uid),
+                                 gid: UInt32(truncatingIfNeeded: groups.effective)),
+                        flags: flags, at: available, slot: slot)
+                return .value(UInt64(available))
+            }
+            #endif
+            guard family == 2 else { return .error(47) }
             let opened = Network.open(type: type & ~0x7000_0000, protocolNumber: r.x2 & 0xffff_ffff, uid: uid)
             guard case .value(let index) = opened else { return opened }
             install(.inet(Int(index), uid: UInt32(truncatingIfNeeded: uid), gid: UInt32(truncatingIfNeeded: groups.effective)),
@@ -1780,6 +1916,10 @@ struct Filesystem {
                 if case .channel(let i, _, _) = file.node {
                     if r.x8 == 4 { return Pipes.write(i, r.x1, r.x2) }
                     return Pipes.writev(i, r.x1, r.x2)
+                }
+                if file.node == .random {
+                    if r.x8 == 4 { return Self.feedRandom(r.x1, r.x2, 0) }
+                    return Self.vectors(r, start: 0, Self.feedRandom)
                 }
                 if file.node == .null || file.node == .zero {
                     if r.x8 == 4 { return r.x2 <= Int.max ? .value(r.x2) : .error(22) }

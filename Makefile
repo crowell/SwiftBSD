@@ -280,3 +280,60 @@ check-storage: .build/storage.elf .build/base.img $(QEMU_DEP)
 	    ARM_COMMAND="$(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none $(DISK_FLAGS) $(ARM_BLOCK)" \
 	    DATA_DISK=@DISK@ QEMU_X86="$(QEMU_X86)"
 check-storage: override DATA_DISK = @DISK@
+
+ARM_NET = $(NET) -device virtio-net-device,netdev=net0
+ARM_SCREEN = $(SCREEN) -device virtio-keyboard-device -device virtio-tablet-device
+.build/net.o: PROFILE = $(NET_FLAGS)
+.build/system.o: PROFILE = $(SYSTEM_FLAGS)
+.build/desktop.o: PROFILE = $(SYSTEM_FLAGS) -DGRAPHICS
+.build/desktop.o .build/net.o .build/system.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
+	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+.build/desktop.elf: .build/display.o
+.build/desktop.elf .build/system.elf .build/net.elf: .build/%.elf: .build/%.o $(ARM_OBJS) Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+
+.PHONY: system desktop smoke-desktop smoke-network smoke-system network
+network smoke-network: .build/net.elf .build/base.img $(QEMU_DEP)
+	$(COMMAND) $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET)
+smoke-network: COMMAND = python3 Tests/Network.py
+desktop smoke-desktop: GRAPHICS = $(ARM_SCREEN)
+smoke-desktop: COMMAND = python3 Tests/Display.py --capture .build/desktop.ppm
+smoke-system: COMMAND = python3 Tests/boot.py --system
+smoke-desktop smoke-system: override DATA_DISK = .build/$@.raw
+system smoke-system: .build/system.elf .build/site.img $(QEMU_DEP)
+desktop smoke-desktop: .build/desktop.elf .build/site.img $(QEMU_DEP)
+system desktop smoke-desktop smoke-system:
+	python3 Tools/data-disk.py "$(DATA_DISK)"
+	$(COMMAND) $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET) $(DISK_FLAGS) $(ARM_BLOCK) $(GRAPHICS)
+
+.PHONY: system-x86_64 desktop-x86_64 network-x86_64 smoke-system-x86_64 smoke-desktop-x86_64 smoke-network-x86_64
+system-x86_64 desktop-x86_64 network-x86_64 smoke-system-x86_64 smoke-desktop-x86_64 smoke-network-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile $(patsubst %-x86_64,%,$@)
+
+.build/test-Network: Tests/NetworkTests.swift $(wildcard Kernel/Network*.swift) | .build
+	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -DNETWORK -module-cache-path .build/host-cache $^ -o $@
+.PHONY: test-network check-network check-system check-desktop
+test-network: .build/test-Network
+	$<
+test: test-network
+check-network: test-network
+	$(MAKE) smoke-network
+	$(MAKE) smoke-network-x86_64
+check-system:
+	$(MAKE) smoke-system
+	$(MAKE) smoke-system-x86_64
+check-desktop:
+	$(MAKE) smoke-desktop
+	$(MAKE) smoke-desktop-x86_64
+
+.PHONY: system-uefi desktop-uefi smoke-system-uefi smoke-desktop-uefi system-image-uefi desktop-image-uefi
+system-uefi desktop-uefi smoke-system-uefi smoke-desktop-uefi system-image-uefi desktop-image-uefi:
+	$(MAKE) -f Arch/uefi/Makefile $(patsubst %-uefi,%,$@)
+
+.build/test-DisplayNotes: Tests/DisplayNotesTests.swift Kernel/DisplayNotes.swift Kernel/DisplayTerminal.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -module-cache-path .build/host-cache \
+	    -DGRAPHICS -DMULTIUSER -DSTORAGE $^ -o $@
+.PHONY: test-desktop
+test-desktop: .build/test-DisplayNotes
+	$<
+test: test-desktop
