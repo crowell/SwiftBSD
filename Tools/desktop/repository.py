@@ -23,7 +23,7 @@ ROOTS = ("xfce4-conf", "xfce4-session", "xfce4-panel", "xfce4-wm",
 
 
 DESKTOP = ROOTS + (
-    "xfce4-desktop", "xfce4-settings", "xf86-input-keyboard", "xf86-input-mouse",
+    "xfce4-desktop", "xfce4-settings", "iceauth", "librsvg2-rust",
     "xprop", "xwininfo", "dejavu", "gsettings-desktop-schemas",
     "hicolor-icon-theme", "adwaita-icon-theme", "mousepad", "thunar",
 )

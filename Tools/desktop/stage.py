@@ -34,7 +34,7 @@ KEYMAPS = "/usr/local/share/xkeyboard-config-2"
 
 
 DESKTOP_BIN = {
-    "xfdesktop", "xfsettingsd", "xfce4-settings-manager", "xfce4-appearance-settings",
+    "iceauth", "dbus-update-activation-environment", "xfdesktop", "xfsettingsd", "xfce4-settings-manager", "xfce4-appearance-settings",
     "xfce4-about", "xfce4-popup-applicationsmenu", "mousepad", "Thunar", "thunar",
     "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "dbus-monitor", "gdbus",
     "xprop", "xwininfo", "fc-list", "fc-match", "gtk3-demo", "gtk-launch",
