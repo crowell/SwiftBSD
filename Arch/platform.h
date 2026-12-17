@@ -23,3 +23,8 @@ void initialize_user(void);
 #endif
 word world_address(void);
 word world_size(void);
+word clock_ticks(void);
+word clock_frequency(void);
+word clock_rtc(void);
+unsigned char uart_ready(void);
+word clock_wait(word deadline);

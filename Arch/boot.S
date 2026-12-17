@@ -91,6 +91,9 @@ sync_code:
 memmove:
     cmp x0, x1
     b.ls memcpy
+    sub x3, x0, x1
+    cmp x3, x2
+    b.hs memcpy
     cbz x2, 2f
 1:  sub x2, x2, #1
     ldrb w3, [x1, x2]
@@ -170,4 +173,12 @@ world_size:
     ldr x0, =world_end
     ldr x1, =world_begin
     sub x0, x0, x1
+    ret
+
+.global uart_ready
+uart_ready:
+    mov x1, #0x09000000
+    ldr w0, [x1, #24]
+    ubfx w0, w0, #4, #1
+    eor w0, w0, #1
     ret

@@ -1,0 +1,151 @@
+import Synchronization
+
+// Stand in for the machine counter, C register frame and checked copyin/out.
+// Host tests cannot access the guest's memory or I/O ports.
+struct UserFrame {
+    var x0: UInt64 = 0, x1: UInt64 = 0, x2: UInt64 = 0, x3: UInt64 = 0
+    var x4: UInt64 = 0, x5: UInt64 = 0, x8: UInt64 = 0
+}
+enum ResultCode: Equatable { case value(UInt64), error(UInt64) }
+
+private let counter = Mutex<UInt64>(50_000)
+func clock_ticks() -> UInt64 { counter.withLock { $0 } }
+func clock_frequency() -> UInt64 { 1_000_000 }
+func clock_wait(_ deadline: UInt64) -> UInt64 {
+    counter.withLock { $0 = deadline }
+    return 1
+}
+func clock_rtc() -> UInt64 {
+    #if arch(x86_64)
+    return 0x0220_0001_0100_0000
+    #else
+    return 946684800 // 2000-01-01 UTC
+    #endif
+}
+
+extension Span where Element == UInt8 {
+    func littleWord(at offset: Int) -> UInt64 {
+        var value: UInt64 = 0
+        for i in 0..<8 { value |= UInt64(self[offset + i]) << (i * 8) }
+        return value
+    }
+    func equals(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        guard bytes.count == count else { return false }
+        for i in 0..<count where self[i] != bytes[i] { return false }
+        return true
+    }
+}
+
+enum UserSpace {
+    static let maximumDepth: UInt64 = 2
+    private static let page = Mutex([UInt8](repeating: 0, count: 4096))
+    static func read<T>(_ va: UInt64, _ count: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
+        guard va > 0, va < 4096, count <= 4096 - va else { return nil }
+        let copy = page.withLock { $0 }
+        return body(copy.span.extracting(Int(va)..<Int(va + count)))
+    }
+    static func write(_ va: UInt64, _ count: UInt64, _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
+        guard va > 0, va < 4096, count <= 4096 - va else { return false }
+        page.withLock { page in
+            let range = Int(va)..<Int(va + count)
+            var bytes = Array(page[range])
+            var span = bytes.mutableSpan
+            body(&span)
+            page.replaceSubrange(range, with: bytes)
+        }
+        return true
+    }
+    static func word(_ at: UInt64) -> UInt64 {
+        read(at, 8) { $0.littleWord(at: 0) }!
+    }
+    static func put(_ at: UInt64, _ value: UInt64) {
+        precondition(write(at, 8) { data in
+            for i in 0..<8 { data[i] = UInt8(truncatingIfNeeded: value >> (i * 8)) }
+        })
+    }
+}
+
+@main
+struct SystemInfoTests {
+    static func main() {
+        precondition(SystemInfo.unixSeconds(0x0219_7001_0100_0000) == 0)
+        precondition(SystemInfo.unixSeconds(0x0220_0002_2900_0000) == 951782400)
+        precondition(SystemInfo.unixSeconds(0x0020_0001_0192_0000) == 946728000) // noon
+        precondition(SystemInfo.unixSeconds(0x0614_0001_0100_0000) == 946684800) // binary
+        precondition(SystemInfo.unixSeconds(0x0221_0002_2900_0000) == nil)
+        precondition(SystemInfo.unixSeconds(0x0220_001a_0100_0000) == nil)
+        precondition(SystemInfo.unixSeconds(.max) == nil)
+        SystemInfo.start()
+        counter.withLock { $0 += 2_125_000 }
+        var r = UserFrame(x0: 4, x1: 128, x8: 232)
+        precondition(SystemInfo.call(r) == .value(0))
+        precondition(UserSpace.word(128) == 2 && UserSpace.word(136) == 125_000_000)
+        r.x0 = 0
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(128) == 946684802)
+        r.x8 = 234
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(136) == 1001)
+        r.x0 = 13
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(128) == 1)
+        r.x0 = 999
+        precondition(SystemInfo.call(r) == .error(22))
+        r = UserFrame(x0: 128, x1: 160, x8: 116)
+        UserSpace.put(160, .max)
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(136) == 125_000)
+        precondition(UserSpace.word(160) == 0)
+        r.x0 = 4081
+        precondition(SystemInfo.call(r) == .error(14))
+
+        r = UserFrame(x0: 256, x8: 240)
+        precondition(SystemInfo.call(r) == .value(0))
+        UserSpace.put(264, 1_000_000_000)
+        precondition(SystemInfo.call(r) == .error(22))
+        UserSpace.put(264, 1)
+        precondition(SystemInfo.call(r) == .value(0) && clock_ticks() == 2_175_001)
+        r = UserFrame(x0: 4, x1: 1, x2: 256, x8: 244)
+        precondition(SystemInfo.call(r) == .value(0)) // past absolute deadline
+        UserSpace.put(256, UInt64(Int64.max))
+        precondition(SystemInfo.call(r) == .value(22))
+        r.x2 = .max
+        precondition(SystemInfo.call(r) == .value(14))
+
+        r = UserFrame(x0: 8, x1: 2, x3: 64, x8: 202)
+        UserSpace.put(8, 1 | (1 << 32)) // kern.ostype
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 8)
+        r.x2 = 128
+        precondition(SystemInfo.call(r) == .value(0))
+        precondition(UserSpace.read(128, 8) { $0.equals("FreeBSD\0") } == true)
+        UserSpace.put(64, 3)
+        UserSpace.put(128, 0)
+        precondition(SystemInfo.call(r) == .error(12))
+        precondition(UserSpace.read(128, 4) { $0.equals("Fre\0") } == true)
+        r.x1 = 25
+        precondition(SystemInfo.call(r) == .error(22))
+        r.x1 = 2
+        r.x4 = 32
+        precondition(SystemInfo.call(r) == .error(1))
+        UserSpace.put(8, 3 << 32) // name2oid
+        UserSpace.put(64, 16)
+        let name = Array("hw.pagesize".utf8)
+        r.x5 = UInt64(name.count)
+        precondition(UserSpace.write(32, r.x5) { b in
+            for i in name.indices { b[i] = name[i] }
+        })
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(128) == 6 | (7 << 32))
+        r = UserFrame(x0: 32, x1: r.x5, x2: 128, x3: 64, x8: 570)
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 4)
+        precondition(UserSpace.word(128) & 0xffff_ffff == 4096)
+        let pidName = Array("kern.pid_max".utf8)
+        r.x1 = UInt64(pidName.count)
+        precondition(UserSpace.write(32, r.x1) { b in
+            for i in pidName.indices { b[i] = pidName[i] }
+        })
+        precondition(SystemInfo.call(r) == .value(0))
+        precondition(UserSpace.word(128) & 0xffff_ffff == 3)
+        r.x1 -= 1
+        precondition(SystemInfo.call(r) == .error(2))
+        r.x0 = .max
+        precondition(SystemInfo.call(r) == .error(14))
+        print("System information and clock tests passed")
+    }
+}

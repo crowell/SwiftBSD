@@ -106,6 +106,15 @@ enum UserSpace {
             if pa != start { pte |= nx }
             RAM.set(high + 8 * i, pte)
         }
+        // The local APIC sits in PDPT slot 3. Only its 4 KiB register page
+        // is visible, supervisor-only, NX, PCD + PWT (UC in the default PAT).
+        let apic: UInt64 = 0xfee0_0000
+        let directory = leaves + (end / block) * page
+        let table = directory + page
+        RAM.zero(directory, 2 * page)
+        RAM.set(low + 3 * 8, directory | 3)
+        RAM.set(directory + ((apic / block) & 511) * 8, table | 3)
+        RAM.set(table, apic | nx | 0x1b)
         enable_mmu(root)
         initialize_user()
     }
@@ -133,6 +142,7 @@ enum UserSpace {
             RAM.set(low + i * 8, (leaves + i * page) | 3)
         }
         // Only the validated PL011 device block is visible below kernel RAM.
+        RAM.set(low + 8 * (0x0800_0000 / block), 0x0800_0000 | 0x405 | pxn | uxn)
         RAM.set(low + 8 * (0x0900_0000 / block), 0x0900_0000 | 0x405 | pxn | uxn)
         let start: UInt64 = 0x4000_0000
         for i in 0..<((pool + 2 * end - start) / block) {
@@ -281,29 +291,43 @@ enum UserSpace {
         return true
     }
 
-    // Copy only present and reserved pages. The child runs synchronously;
-    // the parent cannot be resumed until restoreParent has completed.
-    static func saveParent() {
+    // Each sleeping parent has a 64 MiB snapshot slot. Its first 256 KiB
+    // contains the page descriptors. The remainder packs only mapped pages.
+    private static let snapshotSize: UInt64 = 64 << 20
+    static let maximumDepth: UInt64 = 2
+
+    static func saveParent(depth: UInt64) -> Bool {
+        guard depth < maximumDepth else { return false }
+        let base = pool + end + depth * snapshotSize
         let tableBytes = end / block * page
-        RAM.copy(from: leaves, to: leaves + tableBytes, count: tableBytes)
+        RAM.copy(from: leaves, to: base, count: tableBytes)
+        var offset = tableBytes
         var va: UInt64 = 0
         while va < end {
             if RAM.get(slot(va)) != 0 {
-                RAM.copy(from: pool + va, to: pool + end + va, count: page)
+                guard offset < snapshotSize else { return false }
+                RAM.copy(from: pool + va, to: base + offset, count: page)
+                offset += page
             }
             va += page
         }
+        return true
     }
 
-    static func restoreParent() {
+    static func restoreParent(depth: UInt64) {
+        precondition(depth < maximumDepth)
+        let base = pool + end + depth * snapshotSize
         let tableBytes = end / block * page
         RAM.zero(leaves, tableBytes)
         flush_tlb()
-        RAM.copy(from: leaves + tableBytes, to: leaves, count: tableBytes)
+        RAM.copy(from: base, to: leaves, count: tableBytes)
+        var offset = tableBytes
         var va: UInt64 = 0
         while va < end {
             if RAM.get(slot(va)) != 0 {
-                RAM.copy(from: pool + end + va, to: pool + va, count: page)
+                precondition(offset < snapshotSize)
+                RAM.copy(from: base + offset, to: pool + va, count: page)
+                offset += page
             }
             va += page
         }

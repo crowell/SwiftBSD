@@ -20,12 +20,13 @@ image: $(OUT)/SwiftBSD.img
 $(OUT):
 	mkdir -p $@
 
-.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf: refresh
+.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf: refresh
 	$(MAKE) -f Arch/x86_64/Makefile $@
 
 $(OUT)/esp.bin: .build/x86_64/SwiftBSD.elf
 $(OUT)/SwiftBSD.bin: .build/x86_64/Shell.elf
-$(OUT)/esp.bin $(OUT)/SwiftBSD.bin: | $(OUT)
+$(OUT)/SingleUser.bin: .build/x86_64/Init.elf
+$(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin: | $(OUT)
 	$(OBJCOPY) -O binary $< $@
 
 $(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/uefi/Makefile
@@ -51,7 +52,10 @@ $(OUT)/%.img: $(OUT)/%/$(APP) Arch/uefi/pack.py
 run: $(OUT)/esp.img
 shell smoke: $(OUT)/SwiftBSD.img
 smoke: COMMAND = python3 Tests/boot.py
-run shell smoke: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+.PHONY: single-user smoke-init
+single-user smoke-init: $(OUT)/SingleUser.img
+smoke-init: COMMAND = python3 Tests/boot.py --init
+run shell smoke single-user smoke-init: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
 	$(COMMAND) $(QEMU_X86) -machine q35 -nodefaults -cpu max,-avx,-fsgsbase -accel tcg -m 1G -smp 1 \
 	    -display none -serial stdio -monitor none -nic none -no-reboot \
 	    -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \

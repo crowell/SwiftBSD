@@ -13,7 +13,16 @@ ARCHIVES = {
 PROGRAMS = {
     "/bin/sh", "/bin/echo", "/bin/cat", "/bin/ls", "/bin/pwd", "/bin/sleep",
     "/bin/date", "/usr/bin/true", "/usr/bin/false", "/usr/bin/printf",
-    "/usr/bin/uname", "/sbin/init", "/libexec/ld-elf.so.1",
+    "/bin/chmod", "/bin/cp", "/bin/df", "/bin/expr", "/bin/hostname",
+    "/bin/mkdir", "/bin/mv", "/bin/ps", "/bin/rm", "/bin/rmdir", "/bin/sync",
+    "/usr/bin/env", "/usr/bin/head", "/usr/bin/sed", "/usr/bin/sort",
+    "/usr/bin/tail", "/usr/bin/tr", "/usr/bin/wc", "/usr/bin/which",
+    "/sbin/reboot", "/sbin/halt", "/usr/bin/id", "/usr/bin/whoami",
+    "/usr/bin/grep", "/usr/bin/uname", "/sbin/init", "/libexec/ld-elf.so.1",
+}
+DATA = {
+    "/etc/group", "/etc/passwd", "/etc/ttys", "/etc/shells", "/etc/login.conf",
+    "/usr/share/misc/termcap", "/usr/share/misc/termcap.db",
 }
 LIMIT = 20 << 20
 HEADER = struct.Struct("<4sIII")
@@ -66,16 +75,24 @@ def collect(source):
             raise ValueError("base.txz does not match a pinned FreeBSD 15.2 release")
         archive.seek(0)
         candidates = {}
+        links = {}
         with tarfile.open(fileobj=archive, mode="r|xz", bufsize=1 << 20) as stream:
             for member in stream:
                 path = member.name.removeprefix(".")
                 parent, _, name = path.rpartition("/")
                 library = parent in ("/lib", "/usr/lib") and ".so." in name
-                if member.isfile() and (path in PROGRAMS or library) and member.size <= LIMIT:
+                if member.islnk():
+                    links[path] = member.linkname.removeprefix(".")
+                if member.isfile() and (path in PROGRAMS or path in DATA or library
+                                        or parent in ("/sbin", "/usr/bin", "/bin")) and member.size <= LIMIT:
                     candidates[path] = stream.extractfile(member).read()
+    for path, target in links.items():
+        if path in PROGRAMS and target in candidates:
+            candidates[path] = candidates[target]
 
     pending = set(PROGRAMS)
-    result = {}
+    result = {path: candidates[path] for path in DATA}
+    result["/etc/termcap"] = result["/usr/share/misc/termcap"]
     while pending:
         path = pending.pop()
         if path in result:

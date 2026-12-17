@@ -5,13 +5,13 @@ HOST_SWIFTC ?= swiftc
 CLANG ?= $(SWIFTBIN)clang
 LD_LLD ?= $(SWIFTBIN)ld.lld
 QEMU ?= $(if $(shell command -v qemu-system-aarch64),qemu-system-aarch64,.build/utm-qemu)
-QFLAGS = -machine virt -cpu max -accel tcg -smp 1 -m 512M -nographic -monitor none -nic none
+QFLAGS = -machine virt,gic-version=2 -cpu max -accel tcg -smp 1 -m 512M -nographic -monitor none -nic none
 SAFE = -swift-version 6 -strict-memory-safety -warnings-as-errors -parse-as-library
 SWIFTFLAGS = $(SAFE) -target aarch64-none-none-elf -enable-experimental-feature Embedded \
     -wmo -Osize -no-allocations -Xllvm -mattr=+strict-align -module-cache-path .build/cache \
     -import-objc-header Arch/platform.h -module-name SwiftBSD
 KERNEL = $(wildcard Kernel/*.swift)
-OBJS = .build/boot.o .build/switch.o .build/guest.o
+OBJS = .build/time.o .build/boot.o .build/switch.o .build/guest.o
 QEMU_DEP = $(if $(filter .build/utm-qemu,$(QEMU)),$(QEMU))
 UTM = /Applications/UTM.app/Contents/Frameworks
 .PHONY: all run verify clean test shell smoke
@@ -38,7 +38,7 @@ verify: | .build
 .build/shell.o: $(KERNEL) Arch/platform.h Makefile | .build
 	$(SWIFTC) $(SWIFTFLAGS) -DINTERACTIVE $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 
-.build/%.elf: .build/%.o Arch/kernel.ld $(OBJS)
+.build/kernel.elf .build/shell.elf .build/init.elf: .build/%.elf: .build/%.o Arch/kernel.ld $(OBJS)
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(OBJS) $<
 
 .build/utm-qemu: Tools/utm-qemu.c | .build
@@ -60,8 +60,10 @@ clean:
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
 .build/test-InitialStack: Kernel/ELF.swift
 
-test: .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
+test: .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
 	.build/test-AnonymousMemory
+	.build/test-SystemInfo
+	.build/test-ProcessInfo
 	.build/test-ELF .build/rescue
 	.build/test-InitialStack
 	.build/test-DeviceTree
@@ -83,3 +85,38 @@ smoke-x86_64:
 
 .build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/World.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
+
+.PHONY: uefi run-uefi shell-uefi smoke-uefi
+uefi:
+	$(MAKE) -f Arch/uefi/Makefile image
+run-uefi:
+	$(MAKE) -f Arch/uefi/Makefile run
+shell-uefi:
+	$(MAKE) -f Arch/uefi/Makefile shell
+smoke-uefi:
+	$(MAKE) -f Arch/uefi/Makefile smoke
+
+.PHONY: single-user
+.build/init.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+
+single-user: .build/init.elf $(QEMU_DEP)
+	$(QEMU) $(QFLAGS) -kernel $<
+
+.PHONY: smoke-init single-user-x86_64 smoke-init-x86_64 isolation isolation-x86_64
+smoke-init: .build/init.elf $(QEMU_DEP)
+	python3 Tests/boot.py --init $(QEMU) $(QFLAGS) -kernel $<
+single-user-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile single-user
+smoke-init-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-init
+isolation: .build/kernel.elf $(QEMU_DEP)
+	python3 Tests/isolation.py arm64 --qemu $(QEMU)
+isolation-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile isolation
+
+.PHONY: single-user-uefi smoke-init-uefi
+single-user-uefi:
+	$(MAKE) -f Arch/uefi/Makefile single-user
+smoke-init-uefi:
+	$(MAKE) -f Arch/uefi/Makefile smoke-init

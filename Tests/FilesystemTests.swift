@@ -17,7 +17,17 @@ enum Platform {
         body([127, 69, 76, 70].span)
     }
 }
+func uart_ready() -> UInt8 { UserSpace.input.isEmpty ? 0 : 1 }
+func uart_read() -> UInt8 { UserSpace.input.removeFirst() }
+func uart_write(_ byte: UInt8) { UserSpace.output.append(byte) }
+
 enum UserSpace {
+    static var input: [UInt8] = []
+    static var output: [UInt8] = []
+    static func read<T>(_ address: UInt64, _ length: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
+        guard address > 0, address < memory.count, length <= memory.count - Int(address) else { return nil }
+        return body(memory.span.extracting(Int(address)..<Int(address + length)))
+    }
     static var memory = [UInt8](repeating: 0xee, count: 8192)
     static func string<T>(_ address: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         guard address > 0, address < memory.count,
@@ -69,7 +79,7 @@ struct FSTests {
         let word = UserSpace.word
         let text = UserSpace.text
         let atcwd: UInt64 = 0xffff_ff9c
-        precondition(call(42, 0) == nil && call(3, 0) == nil && call(4, 1) == nil)
+        precondition(call(42, 0) == nil && call(3, 0) == .value(0) && call(4, 1) == nil)
         precondition(!Filesystem.executable(path("/rescue")) && !Filesystem.executable(path("/etc/motd")))
         for name in ["ls", "cat", "echo", "pwd", "test", "sh"] {
             precondition(Filesystem.executable(path("/etc/..//rescue/./" + name)))
@@ -85,10 +95,10 @@ struct FSTests {
         precondition(call(554, 3, 8200, 32, 3500) == .error(14))
         precondition(call(554, 3, 3000, 64, 3500) == .value(64))
         precondition(word(3500, 8) == 0 && word(3008, 8) == 32 && text(3024) == "." && text(3056) == "..")
-        precondition(call(554, 3, 3000, 4096, 3500) == .value(224))
-        precondition(word(3500, 8) == 64 && word(3032, 8) == 3 && word(3016, 2) == 32 && word(3018, 1) == 4)
-        precondition(word(3020, 2) == 3 && text(3024) == "bin" && text(3056) == "etc")
-        precondition(call(554, 3, 3000, 4096, 3500) == .value(0) && word(3500, 8) == 288)
+        precondition(call(554, 3, 3000, 4096, 3500) == .value(256))
+        precondition(word(3500, 8) == 64 && word(3064, 8) == 3 && word(3016, 2) == 32 && word(3018, 1) == 4)
+        precondition(word(3020, 2) == 3 && text(3024) == "bin" && text(3056) == "dev")
+        precondition(call(554, 3, 3000, 4096, 3500) == .value(0) && word(3500, 8) == 320)
         precondition(call(499, 3, path("etc"), 0x20000) == .value(4))
         precondition(call(499, 4, path("motd"), 0) == .value(5))
         precondition(call(551, 5, 4000) == .value(0))
@@ -124,7 +134,7 @@ struct FSTests {
         for i in 0..<World.count {
             _ = World.withEntry(i) { name, data in
                 let fullPath = String(decoding: (0..<name.count).map { name[$0] }, as: UTF8.self)
-                let executable = !fullPath.hasPrefix("/lib/") && !fullPath.hasPrefix("/usr/lib/")
+                let executable = ["/bin/", "/sbin/", "/usr/bin/", "/libexec/"].contains { fullPath.hasPrefix($0) }
                 precondition(fs.canExecute(path(fullPath)) == executable)
                 if executable {
                     precondition(fs.withExecutable(path(fullPath)) { $0.count } == data.count)
@@ -132,7 +142,9 @@ struct FSTests {
                 precondition(call(499, atcwd, path(fullPath), 0x300000) == .value(3))
                 precondition(call(551, 3, 4000) == .value(0) && word(4112, 8) == data.count)
                 precondition(fs.withContents(3) { $0.count } == data.count)
-                precondition(call(3, 3, 3000, 4) == .value(4) && word(3000, 4) == 0x464c457f)
+                let n = min(data.count, 4)
+                precondition(call(3, 3, 3000, 4) == .value(UInt64(n)))
+                for j in 0..<n { precondition(UserSpace.memory[3000 + j] == data[j]) }
                 precondition(call(6, 3) == .value(0))
                 precondition(fs.withContents(3) { $0.count } == nil)
             }
@@ -148,6 +160,59 @@ struct FSTests {
 
         for fd in 3...18 { precondition(call(5, path(".")) == .value(UInt64(fd))) }
         precondition(call(5, path(".")) == .error(24))
+        // init closes inherited descriptors, opens a nonblocking console,
+        // changes to blocking input, acquires the terminal and runs login_tty.
+        precondition(call(575, 0, 0xffff_ffff) == .value(0))
+        precondition(call(551, 0, 4000) == .error(9))
+        precondition(call(5, path("/dev/tty"), 2) == .error(6))
+        precondition(call(5, path("/dev/console"), 6) == .value(0))
+        precondition(call(92, 0, 3) == .value(6))
+        precondition(call(3, 0, 3000, 1) == .error(35))
+        precondition(call(41, 0) == .value(1))
+        precondition(call(92, 1, 4, 2) == .value(0) && call(92, 0, 3) == .value(2))
+        precondition(call(54, 0, 0x20007461) == .error(1))
+        fs.newSession(2)
+        precondition(call(54, 0, 0x20007461) == .value(0))
+        precondition(call(54, 0, 0x40047463, 3000) == .value(0) && word(3000, 4) == 2)
+        precondition(call(90, 0, 0) == .value(0) && call(90, 0, 2) == .value(2))
+        precondition(call(54, 2, 0x402c7413, 3000) == .value(0))
+        precondition(word(3000, 4) == 0x100 && word(3012, 4) == 0x10b)
+        precondition(word(3016, 1) == 4 && word(3040, 4) == 115200)
+        precondition(call(54, 2, 0x402c7413, 8190) == .error(14))
+        precondition(call(54, 0, 123) == .error(25))
+        UserSpace.input = [97, 98, 127, 99, 13, 4]
+        precondition(call(3, 0, 3000, 1) == .value(1) && word(3000, 1) == 97)
+        precondition(call(3, 0, 3000, 8) == .value(2) && word(3000, 2) == 0x0a63)
+        precondition(call(3, 0, 3000, 8) == .value(0))
+        precondition(UserSpace.output == [97, 98, 8, 32, 8, 99, 10])
+
+        precondition(call(54, 0, 0x40047477, 3000) == .value(0) && word(3000, 4) == 2)
+        UserSpace.memory[3000] = 3
+        precondition(call(54, 0, 0x80047476, 3000) == .value(0))
+        precondition(call(54, 0, 0x40047477, 3000) == .value(0) && word(3000, 4) == 3)
+        precondition(call(54, 0, 0x402c7413, 3000) == .value(0))
+        UserSpace.memory[3004] = 3   // OPOST, ONLCR
+        UserSpace.memory[3012] = 0   // no echo
+        UserSpace.memory[3013] = 0   // no ICANON
+        precondition(call(54, 0, 0x802c7415, 3000) == .value(0))
+        UserSpace.input = [122, 4]
+        UserSpace.output = []
+        precondition(call(3, 0, 3000, 8) == .value(1) && word(3000, 1) == 122)
+        precondition(call(3, 0, 3000, 8) == .value(1) && word(3000, 1) == 4)
+        precondition(UserSpace.output.isEmpty)
+        fs.writeConsole(10)
+        precondition(UserSpace.output == [13, 10])
+        precondition(call(5, path("/dev/null"), 2) == .value(3))
+        precondition(call(3, 3, 3000, 120) == .value(0))
+        precondition(call(4, 3, 3000, 120) == .value(120))
+        precondition(call(54, 3, 0x402c7413, 3000) == .error(25))
+        precondition(call(5, path("/etc/motd")) == .value(4))
+        precondition(call(92, 4, 17, 10) == .value(10))
+        precondition(call(3, 10, 3000, 1) == .value(1) && word(3000, 1) == 87)
+        precondition(call(3, 4, 3000, 1) == .value(1) && word(3000, 1) == 101)
+        fs.onExec()
+        precondition(call(3, 10, 3000, 1) == .error(9))
+        precondition(call(3, 4, 3000, 1) == .value(1) && word(3000, 1) == 108)
         print("Filesystem tests passed")
     }
 }

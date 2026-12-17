@@ -44,6 +44,7 @@ enum InitialStack {
         if let argument, !arguments.literal(argument) { return nil }
         if let second, !arguments.literal(second) { return nil }
         guard arguments.literal("PATH=/bin:/usr/bin:/rescue", environment: true) else { return nil }
+        guard arguments.literal("TERM=vt100", environment: true) else { return nil }
         return make(&bytes, base: base, image: image, arguments: arguments)
     }
 

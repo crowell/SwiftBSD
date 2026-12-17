@@ -127,6 +127,10 @@ memmove:
     cmp %rsi, %rdi
     jbe memcpy
     mov %rdi, %rax
+    sub %rsi, %rax
+    cmp %rdx, %rax
+    jae memcpy
+    mov %rdi, %rax
     mov %rdx, %rcx
     lea -1(%rdi,%rcx), %rdi
     lea -1(%rsi,%rcx), %rsi
@@ -137,6 +141,10 @@ memmove:
 memcpy:
     mov %rdi, %rax
     mov %rdx, %rcx
+    shr $3, %rcx
+    rep movsq
+    and $7, %edx
+    mov %edx, %ecx
     rep movsb
     ret
 bzero:
@@ -171,4 +179,12 @@ world_address:
 world_size:
     mov $world_end, %eax
     sub $world_begin, %eax
+    ret
+
+.text
+.global uart_ready
+uart_ready:
+    mov $0x3fd, %dx
+    inb %dx, %al
+    and $1, %eax
     ret

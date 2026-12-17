@@ -16,7 +16,7 @@ SWIFTFLAGS = -swift-version 6 -strict-memory-safety -warnings-as-errors -parse-a
     -import-objc-header Arch/platform.h -module-name SwiftBSD
 KERNEL = $(wildcard Kernel/*.swift)
 MACHINE = $(filter $(OUT)/utm-qemu,$(QEMU_X86))
-PLATFORM = $(OUT)/entry.o $(OUT)/guest.o $(OUT)/switch.o
+PLATFORM = $(OUT)/time.o $(OUT)/entry.o $(OUT)/guest.o $(OUT)/switch.o
 BOOT = $(QEMU_X86) $(QFLAGS) -drive file=$<,format=raw,if=ide,snapshot=on
 
 .DELETE_ON_ERROR:
@@ -45,7 +45,7 @@ $(OUT)/switch.o: Arch/amd64abi/switch.S | $(OUT)
 
 $(OUT)/shell.o: MODE = -DINTERACTIVE
 $(OUT)/trace.o: MODE = -DTRACE
-$(OUT)/kernel.o $(OUT)/shell.o $(OUT)/trace.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
+$(OUT)/kernel.o $(OUT)/shell.o $(OUT)/trace.o $(OUT)/init.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) $(MODE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 $(OUT)/BootTest.o: $(ARCH)/BootTest.swift Kernel/Console.swift Arch/platform.h $(ARCH)/Makefile | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) -emit-object $(ARCH)/BootTest.swift Kernel/Console.swift -o $@
@@ -76,3 +76,13 @@ boot-test run shell trace:
 
 smoke: $(OUT)/Shell.img $(MACHINE)
 	python3 Tests/boot.py $(BOOT)
+
+.PHONY: single-user smoke-init isolation
+$(OUT)/init.o: MODE = -DSINGLE_USER
+$(OUT)/Init.elf: $(PLATFORM) $(OUT)/init.o
+single-user: $(OUT)/Init.img $(MACHINE)
+	$(BOOT)
+smoke-init: $(OUT)/Init.img $(MACHINE)
+	python3 Tests/boot.py --init $(BOOT)
+isolation: $(OUT)/SwiftBSD.img $(MACHINE)
+	python3 Tests/isolation.py x86_64 --qemu $(QEMU_X86)

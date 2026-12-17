@@ -1,12 +1,12 @@
 private func launch(_ path: StaticString, _ arg: StaticString?, _ second: StaticString?,
-                    _ bytes: Span<UInt8>) {
+                    _ bytes: Span<UInt8>, asInit: Bool = false) {
     guard let executable = Executable.load(bytes),
           let sp = UserSpace.prepare(executable.image, path, arg, second)
     else { Console.failure("loading FreeBSD ELF") }
     Console.write("FreeBSD user "); Console.write(path)
     if executable.image.interpreted { Console.write(" via ld-elf.so.1") }
     Console.write(" entry="); Console.hex(executable.start); Console.write("\n")
-    var process = Process()
+    var process = Process(path: path, asInit: asInit)
     let status = process.run(pc: executable.start, stack: sp)
     Console.write("exit="); Console.hex(status); Console.write("\n")
     guard status == 0 else { Console.failure("user program returned an error") }
@@ -25,7 +25,14 @@ func kernelMain() {
     Console.write(" PL011="); Console.hex(hardware.uartBase); Console.write("\n")
     #endif
     UserSpace.initialize()
+    SystemInfo.start()
     Console.write("MMU online\n")
+    #if SINGLE_USER
+    guard World.withFile("/sbin/init", { bytes in
+        launch("/sbin/init", "-s", nil, bytes, asInit: true)
+        return true
+    }) == true else { Console.failure("missing init") }
+    #else
     Platform.withRescue { launch("/rescue/echo", "hello", "SwiftBSD", $0) }
     guard World.withFile("/bin/sh", { bytes in
         launch("/bin/sh", "-c", "echo FreeBSD shell; echo $((6 * 7)); pwd", bytes)
@@ -34,5 +41,6 @@ func kernelMain() {
         #endif
         return true
     }) == true else { Console.failure("missing /bin/sh") }
+    #endif
     power_off()
 }

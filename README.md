@@ -49,3 +49,19 @@ Kernel builds use Swift 6 strict memory safety, warnings as errors, checked
 arithmetic and bounds, and `-no-allocations`. The architecture code, physical
 RAM accessors, initial platform state and imported ABI are trusted. This
 prototype is for trusted programs in test VMs. It is not a security boundary.
+
+## Single-user boot
+
+Use `make single-user` (ARM64), `make single-user-x86_64` (BIOS) or
+`make single-user-uefi` (OVMF). These boot the unmodified FreeBSD
+`/sbin/init -s` as PID 1. Press Return at its shell prompt. Try
+`ps -axo pid,ppid,comm`, `uname -a`, `date -u` and `ls -1 /lib`.
+Use `/sbin/reboot -pq` inside this guest to power off QEMU. Leaving
+the single-user shell with `exit` asks init to start multi-user mode,
+which is not supported yet.
+
+The three corresponding automated tests are `make smoke-init`,
+`make smoke-init-x86_64` and `make smoke-init-uefi`. Use `make isolation`
+and `make isolation-x86_64` to exercise illegal user accesses in disposable
+test images. See [the EFI notes](Arch/uefi/README.md) for firmware paths,
+the GPT disk layout and limitations on physical machines.

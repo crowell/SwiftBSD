@@ -41,6 +41,7 @@ extension Span where Element == UInt8 {
 struct Process {
     // The first scheduler is synchronous. One parent can have one child.
     // It may wait for the resulting zombie or spawn again after reaping it.
+    private var info = ProcessInfo()
     private var fs = Filesystem()
     private var childStatus: UInt64?
     private var inheritZero: (UInt64, UInt64)?
@@ -64,6 +65,9 @@ struct Process {
         if let e = collect(r.x1, environment: false, into: &args) { return .error(e) }
         if let e = collect(r.x2, environment: true, into: &args) { return .error(e) }
         // Resolve the path and stage argv/envp while the previous space is valid.
+        var updated = info
+        guard UserSpace.string(r.x0, { path in updated.rename(path); return true }) == true
+        else { return .error(14) }
         let loaded = fs.withExecutable(r.x0) { bytes -> UserFrame? in
             guard let executable = Executable.load(bytes),
                   let sp = UserSpace.prepare(executable.image, args) else { return nil }
@@ -72,17 +76,20 @@ struct Process {
         guard let loaded else { return .error(2) }
         guard let registers = loaded else { return .error(8) }
         r = registers
+        info = updated
         anon = AnonymousMemory()
         inheritZero = nil
         guardAllocated = false
         fs.onExec()
+        signals.onExec()
         return nil
     }
 
     private mutating func fork(_ frame: UserFrame) -> ResultCode {
-        guard pid == 2, childStatus == nil else { return .error(35) } // EAGAIN
+        guard pid <= UserSpace.maximumDepth, childStatus == nil else { return .error(35) } // EAGAIN
         var child = self
-        child.pid = 3
+        child.info.pushParent(pid: pid, ppid: pid - 1, uid: uid, group: group, session: session)
+        child.pid = pid + 1
         var registers = frame
         ResultCode.value(0).apply(to: &registers)
         #if arch(x86_64)
@@ -90,16 +97,16 @@ struct Process {
         #else
         registers.x1 = 1
         #endif
-        UserSpace.saveParent()
+        guard UserSpace.saveParent(depth: pid - 1) else { return .error(12) }
         if let (va, size) = inheritZero { UserSpace.clearOnFork(va, size) }
         childStatus = child.resume(&registers)
-        UserSpace.restoreParent()
-        return .value(3)
+        UserSpace.restoreParent(depth: pid - 1)
+        return .value(pid + 1)
     }
 
     private mutating func wait(_ r: UserFrame) -> ResultCode {
         let requested = Int32(truncatingIfNeeded: r.x0)
-        guard let status = childStatus, requested == -1 || requested == 0 || requested == 3
+        guard let status = childStatus, requested == -1 || requested == 0 || requested == pid + 1
         else { return .error(10) }
         guard r.x3 == 0 else { return .error(78) } // rusage unsupported
         if r.x1 != 0 {
@@ -109,17 +116,32 @@ struct Process {
             }) else { return .error(14) }
         }
         childStatus = nil
-        return .value(3)
+        return .value(pid + 1)
     }
 
-    private var pid: UInt64 = 2
+    private var pid: UInt64
+    private var session: UInt64 = 0
+    private var group: UInt64 = 0
+    private var login = false
+    private let uid: UInt64
+    private var signals = SignalState()
+
+    init(path: StaticString, asInit: Bool = false) {
+        pid = asInit ? 1 : 2
+        uid = asInit ? 0 : 1000
+        if !asInit { session = 2; group = 2 }
+        path.withUTF8Buffer { buffer in
+            // The command is copied out of this borrowed literal.
+            unsafe info.rename(buffer.span)
+        }
+    }
     private var anon = AnonymousMemory()
     private var guardAllocated = false
 
     private func output(_ address: UInt64, _ count: UInt64) -> ResultCode {
         if count == 0 { return .value(0) }
         return UserSpace.read(address, count) { bytes in
-            for i in 0..<bytes.count { uart_write(bytes[i]) }
+            for i in 0..<bytes.count { fs.writeConsole(bytes[i]) }
             return ResultCode.value(count)
         } ?? .error(14)
     }
@@ -196,38 +218,79 @@ struct Process {
     }
 
     mutating func dispatch(_ r: UserFrame) -> ResultCode {
+        if let result = signals.call(r) { return result }
         if let result = fs.call(r) { return result }
+        if let result = info.call(r, pid: pid, ppid: pid - 1, uid: uid, group: group, session: session) {
+            return result
+        }
+        if let result = SystemInfo.call(r) { return result }
         switch r.x8 {
         case 7: return wait(r)
-        case 3 where r.x0 == 0:
-            if r.x2 == 0 { return .value(0) }
-            var count = 0
-            let ok = UserSpace.write(r.x1, min(r.x2, 1024)) { bytes in
-                while count < bytes.count {
-                    let input = uart_read()
-                    if input == 4 { break }
-                    if input == 8 || input == 127 {
-                        if count > 0 {
-                            count -= 1
-                            Console.write("\u{8} \u{8}")
-                        }
-                        continue
-                    }
-                    let byte: UInt8 = input == 13 ? 10 : input
-                    bytes[count] = byte
-                    count += 1
-                    uart_write(byte)
-                    if byte == 10 { break }
-                }
-            }
-            return ok ? .value(UInt64(count)) : .error(14)
         case 4, 121:  // write, writev
-            guard r.x0 == 1 || r.x0 == 2 else { return .error(9) }
             return r.x8 == 4 ? output(r.x1, r.x2) : writev(r.x1, r.x2)
+        case 36: return .value(0) // sync on volatile filesystems
+        case 55:
+            guard uid == 0 else { return .error(1) }
+            guard r.x0 & 0x4008 != 0 else { return .error(45) }
+            Console.write("System halted\n")
+            power_off()
         case 20: return .value(pid)
-        case 81: return .value(2) // getpgrp
-        case 39: return .value(pid == 2 ? 1 : 2)      // getppid
-        case 24, 25, 43, 47: return .value(1000)
+        case 81: return .value(group)
+        case 39: return .value(pid - 1)
+        case 24, 25, 43, 47: return .value(uid)
+        case 147:
+            if group == pid { return .error(1) }
+            group = pid
+            session = pid
+            fs.newSession(pid)
+            return .value(pid)
+        case 82: // setpgid
+            let target = r.x0 == 0 ? pid : r.x0
+            let desired = r.x1 == 0 ? target : r.x1
+            if target != pid {
+                // This scheduler runs the child to completion before resuming its parent.
+                return .error(3)
+            }
+            guard pid != session, desired == pid || desired == group else { return .error(1) }
+            group = desired
+            return .value(0)
+        case 207, 310:
+            guard r.x0 == 0 || r.x0 == pid else { return .error(3) }
+            return .value(r.x8 == 207 ? group : session)
+        case 50:
+            guard uid == 0 else { return .error(1) }
+            guard UserSpace.string(r.x0, { $0.equals("root") }) == true else { return .error(22) }
+            login = true
+            return .value(0)
+        case 49 where login:
+            guard r.x1 >= 5 else { return .error(34) }
+            return UserSpace.write(r.x0, 5) {
+                $0[0] = 114; $0[1] = 111; $0[2] = 111; $0[3] = 116; $0[4] = 0
+            } ? .value(0) : .error(14)
+        case 390 where r.x0 == 0: return .error(2) // empty kernel environment
+        case 22: return .error(22) // no unmountable filesystems
+        case 79, 595: // getgroups
+            guard Int32(truncatingIfNeeded: r.x0) >= 0 else { return .error(22) }
+            if r.x0 == 0 { return .value(1) }
+            let ok = UserSpace.write(r.x1, 4) { bytes in
+                for i in 0..<4 { bytes[i] = UInt8(truncatingIfNeeded: uid >> (i * 8)) }
+            }
+            return ok ? .value(1) : .error(14)
+        case 194: // getrlimit
+            let limit: UInt64
+            switch r.x0 {
+            case 0: limit = UInt64(Int64.max)
+            case 3: limit = 2 << 20
+            case 4: limit = 0
+            case 7: limit = UserSpace.maximumDepth + 1
+            case 8: limit = 19
+            case 10: limit = 128 << 20
+            default: return .error(22)
+            }
+            return UserSpace.write(r.x1, 16) {
+                $0.storeWord(limit, at: 0)
+                $0.storeWord(limit, at: 8)
+            } ? .value(0) : .error(14)
         case 253: return .value(0)     // issetugid
         case 54: return .error(25)     // ENOTTY
         case 73, 74:
