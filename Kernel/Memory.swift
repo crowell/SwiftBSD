@@ -101,7 +101,7 @@ enum UserSpace {
     private static let stackTop: UInt64 = 0x0800_0000
     static let trampoline: UInt64 = 0x0700_0000
     private static let stack = stackTop - (2 << 20)
-    private static let end = max(stackTop, AnonymousMemory.upperBound)
+    static let end = max(stackTop, AnonymousMemory.upperBound)
     private static let block: UInt64 = 2 << 20
     private static let page: UInt64 = 4096
     private static let mask = page - 1

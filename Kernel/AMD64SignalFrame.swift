@@ -102,7 +102,7 @@ enum SignalFrame {
                   bytes.littleWord(at: 184) == 0x23, bytes.littleWord(at: 208) == 0x1b,
                   state & ~userFlags == 2, UserSpace.accessible(pc, 1),
                   sp >= 8, UserSpace.accessible(sp - 8, 8, writing: true),
-                  tls < 0x0800_0000, bytes.littleWord(at: 760) == 0,
+                  tls < UserSpace.end, bytes.littleWord(at: 760) == 0,
                   bytes.littleWord(at: 224) == 0x10002, (0x20000...0x20002).contains(owned)
             else { return nil }
 

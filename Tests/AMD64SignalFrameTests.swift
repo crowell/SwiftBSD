@@ -16,6 +16,7 @@ extension MutableSpan where Element == UInt8 {
 
 // The first mapped page is read-only. Stack pages start filled with 0xa5.
 enum UserSpace {
+    static let end: UInt64 = 0x1000_0000 // XFCE includes a high mmap arena
     private static let memory = Mutex([UInt8](repeating: 0xa5, count: 0x5000))
 
     static func accessible(_ va: UInt64, _ count: UInt64, writing: Bool = false) -> Bool {
@@ -103,7 +104,7 @@ struct AMD64SignalFrameTests {
             (160, 4), (176, .max), (184, 8), (192, 0x3002), (192, 0x202),
             (200, 0), (200, 0x1800), (200, .max), (208, 16), (216, 0),
             (224, 1), (232, .max), (264, 0xffff_ffff_0001_0000),
-            (264, 0xffff_ffff_0000_1fc0), (752, 0x0800_0000), (760, .max)
+            (264, 0xffff_ffff_0000_1fc0), (752, UserSpace.end), (752, .max), (760, .max)
         ]
         r.x8 = 417
         r.x13 = 0
@@ -126,6 +127,13 @@ struct AMD64SignalFrameTests {
         precondition(r.x13 == 30 && r.x14 == 31)
         precondition(r.fpcr == 1 && r.vectors.3 == 0xffff_0000_1fc0)
         precondition(r.vectors.20 == 0x1234 && r.vectors.51 == 0x5678 && r.vectors.52 == 0)
+
+        // A worker's TCB can be above the original 128 MiB address limit.
+        r.fpcr = 0
+        r.tls = 0x0e00_3000
+        precondition(deliver(&r))
+        r.tls = 0
+        precondition(SignalFrame.restore(&r, address: uc) != nil && r.tls == 0x0e00_3000)
         print("FreeBSD amd64 signal frame tests passed")
     }
 }
