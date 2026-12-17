@@ -27,6 +27,7 @@ struct Scheduler {
         var saved: SignalState.Mask?
         var processWait: Filesystem.ProcessHold?
         var timerRead: Int?
+        var sending: SendFile?
         var waitingFIFO: Int?
         var pending = PendingSignals()
         var eventWait = Kqueue.Wait()
@@ -57,6 +58,7 @@ struct Scheduler {
         var cursor = 0
         var processWait: Filesystem.ProcessHold?
         var timerRead: Int?
+        var sending: SendFile?
         var peers = 0
         var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
@@ -71,7 +73,8 @@ struct Scheduler {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
                        fastBlock: process.signals.fastBlock, alternate: process.signals.alternate, saved: process.signals.saved,
-                       processWait: processWait, timerRead: timerRead, waitingFIFO: process.fs.waitingFIFO,
+                       processWait: processWait, timerRead: timerRead, sending: sending,
+                       waitingFIFO: process.fs.waitingFIFO,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
                        name: threadName, priority: process.resources.normalPriority,
                        messageWait: messageWait,
@@ -92,6 +95,7 @@ struct Scheduler {
                 process.signals.saved = newValue.saved
                 processWait = newValue.processWait
                 timerRead = newValue.timerRead
+                sending = newValue.sending
                 process.fs.waitingFIFO = newValue.waitingFIFO
                 process.signals.pending = newValue.pending
                 eventWait = newValue.eventWait
@@ -743,6 +747,11 @@ struct Scheduler {
             #endif
             // Interrupted calls may have been completed under another
             // task's page table. Delay copyout until this thread is active.
+            if !task.retry, let job = task.sending {
+                Filesystem.releaseSendFile(job, report: task.frame.x5)
+                task.sending = nil
+                wakeIO()
+            }
             if task.extended.deferredClear && !task.extended.clear() { task.process.signals.post(11) }
             if !task.retry, let signal = task.process.signals.deliver(&task.frame) {
                 if SignalState.stops(UInt64(signal)) {
@@ -793,6 +802,16 @@ struct Scheduler {
                 wakeIO()
             }
             switch r.x8 {
+            case 393: // sendfile
+                let before = task.sending?.sent ?? 0
+                guard let reply = task.process.fs.sendFile(r, pending: &task.sending) else {
+                    if task.sending?.sent != before { wakeIO() }
+                    task.state = .io
+                    task.retry = true
+                    return
+                }
+                result = reply
+                wakeIO()
             case 255...257, 314...317, 359, 465, 543, 578, 579:
                 let reply = aio.call(r, fs: task.process.fs, deadline: &task.timeout,
                                      limit: task.process.resources.lockLimit, now: clock_ticks(), hz: SystemInfo.frequency)
@@ -1542,6 +1561,7 @@ extension Scheduler {
                 Filesystem.cancelMQ(t.tid)
             }
             if let tid = threads[i]?.tid { Filesystem.systemV { $0.cancel(tid) } }
+            if let job = threads[i]?.sending { Filesystem.releaseSendFile(job) }
             if let slot = threads[i]?.timerRead { Filesystem.releaseTimer(slot) }
             if let slot = threads[i]?.waitingFIFO { Filesystem.cancelFIFO(slot) }
             if let index = threads[i]?.processWait { Filesystem.releaseProcess(index) }

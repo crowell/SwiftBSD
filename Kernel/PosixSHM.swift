@@ -244,6 +244,12 @@ struct PosixSHM {
     }
 
     #if hasFeature(Embedded)
+    func sendFile(_ i: Int, at offset: Int, count: Int, endpoint: Int) -> ResultCode {
+        let n = min(count, objects[i]!.length - offset)
+        guard n > 0 else { return .value(0) }
+        return pages[i].withChunk(at: offset, count: n) { Pipes.sendFile(endpoint, $0) } ?? .error(5)
+    }
+
     mutating func map(_ i: Int, writable: Bool, at va: UInt64, offset: UInt64,
                       size: UInt64, prot: UInt64, shared: Bool) -> ResultCode {
         let ceiling = writable && objects[i]!.seals & 8 == 0

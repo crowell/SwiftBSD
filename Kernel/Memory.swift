@@ -377,6 +377,15 @@ enum UserSpace {
             RAM.zero(pa + within, page - within)
         }
 
+        // A single page borrowed for sendfile. Its only destination is a
+        // kernel socket buffer, separate from all potentially aliased pages.
+        func withChunk<T>(at offset: Int, count n: Int, _ body: (Span<UInt8>) -> T) -> T? {
+            guard offset >= 0, n > 0, n <= count * 4096 - offset else { return nil }
+            let within = offset & 4095
+            let pa = pool + UInt64(frame(offset / 4096)) * page + UInt64(within)
+            return RAM.read(pa, min(n, 4096 - within), body)
+        }
+
         // User I/O may point back into this very mapping. Stage one page
         // at a time so no two borrowed spans alias the same physical bytes.
         func transfer(at offset: Int, address: UInt64, count n: Int, writing: Bool) -> Bool {

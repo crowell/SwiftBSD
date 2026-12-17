@@ -383,6 +383,8 @@ struct LocalStreams {
         return Pipes.count(endpoint)
     }
 
+    mutating func endpoint(_ index: Int) -> Int? { streams.span[index].endpoint }
+
     mutating func suppressesSignal(_ index: Int) -> Bool { streams.span[index].noSignal }
 
     private mutating func option(_ index: Int, _ r: UserFrame) -> ResultCode {

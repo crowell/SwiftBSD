@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 336 | 1 | 77 |
-| native | arm64 | 414 | 332 | 1 | 81 |
+| native | amd64 | 414 | 337 | 1 | 76 |
+| native | arm64 | 414 | 333 | 1 | 80 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -247,7 +247,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 390 | `kenv` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 391 | `lchflags` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 392 | `uuidgen` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 393 | `sendfile` | absent | absent | — |
+| 393 | `sendfile` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 394 | `mac_syscall` | absent | absent | — |
 | 400 | `ksem_close` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 401 | `ksem_post` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |

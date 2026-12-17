@@ -7,6 +7,7 @@ enum Pipes {
         var references = 0
         var generation: UInt64 = 0
         var socket = false
+        var sendingFile = false
         var receiveClosed = false
         var bytes = InlineArray<16384, UInt8>(repeating: 0)
         var arrivals: UInt64 = 0
@@ -267,11 +268,12 @@ enum Pipes {
 
     // Publish only after every byte has been copied. An error in a later
     // iovec leaves the queue unchanged, even when the ring wraps around.
-    private static func enqueue(_ index: Int, _ count: Int,
+    private static func enqueue(_ index: Int, _ count: Int, file: Bool = false,
                                 _ stage: (inout Endpoint, Int) -> Bool) -> ResultCode {
         if count == 0 { return .value(0) }
         let peer = index ^ 1
         return access { entries in
+            if !file && entries[index].sendingFile { return .error(35) }
             guard entries[peer].references > 0, !entries[peer].receiveClosed else { return .error(32) } // EPIPE
             let n = min(count, entries[peer].bytes.count - entries[peer].used)
             if n == 0 || (!entries[index].socket && count <= pipeBuffer && n < count) { return .error(35) }
@@ -323,9 +325,48 @@ enum Pipes {
     }
 
     #endif
-    static func write(_ index: Int, _ address: UInt64, _ count: UInt64) -> ResultCode {
+    // A blocked sendfile owns this direction only. Ordinary writes and
+    // other senders must not interleave with the unfinished byte stream.
+    static func claimWriter(_ index: Int) -> Bool {
+        access { entries in
+            if entries[index].sendingFile { return false }
+            entries[index].sendingFile = true
+            return true
+        }
+    }
+
+    static func releaseWriter(_ index: Int) {
+        access { $0[index].sendingFile = false }
+    }
+
+    // uipc_sendfile_wait waits for the requested amount or half of the
+    // receive high-water mark. A read on the peer wakes the scheduler.
+    static func sendFileWait(_ index: Int, need: Int) -> UInt64? {
+        access { entries in
+            let peer = index ^ 1
+            guard entries[peer].references != 0 else { return 57 }
+            guard !entries[peer].receiveClosed else { return 32 }
+            let capacity = entries[peer].bytes.count
+            return capacity - entries[peer].used < min(need, capacity / 2) ? 35 : nil
+        }
+    }
+
+    // File data is already a trusted, bounded span. Split once at ring
+    // wrap instead of doing a modulo per byte or staging through userspace.
+    static func sendFile(_ index: Int, _ bytes: Span<UInt8>) -> ResultCode {
+        enqueue(index, bytes.count, file: true) { queue, n in
+            let capacity = queue.bytes.count
+            let start = (queue.head + queue.used) % capacity
+            let first = min(n, capacity - start)
+            for i in 0..<first { queue.bytes[start + i] = bytes[i] }
+            for i in first..<n { queue.bytes[i - first] = bytes[i] }
+            return true
+        }
+    }
+
+    static func write(_ index: Int, _ address: UInt64, _ count: UInt64, file: Bool = false) -> ResultCode {
         guard count <= Int.max else { return .error(22) }
-        return enqueue(index, Int(count)) { queue, n in queue.stage(address, n, offset: 0) }
+        return enqueue(index, Int(count), file: file) { queue, n in queue.stage(address, n, offset: 0) }
     }
 
     static func writev(_ index: Int, _ address: UInt64, _ count: UInt64) -> ResultCode {

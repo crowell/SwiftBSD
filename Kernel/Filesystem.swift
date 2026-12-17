@@ -1326,6 +1326,9 @@ struct Filesystem {
         #else
         typealias Slots<Element> = InlineArray<128, Element>
         #endif
+        #if hasFeature(Embedded)
+        var sendVectors = InlineArray<4, SendFile.Vectors>(repeating: SendFile.Vectors())
+        #endif
         var files = Slots<File?>(repeating: nil)
         var records = Records()
         // A process can have independent opened descriptions, each with
@@ -4717,6 +4720,140 @@ extension Filesystem {
             return result
         default: return Table.access { $0.local.call(index, r) }
         }
+    }
+}
+#endif
+
+#if hasFeature(Embedded)
+extension Filesystem {
+    // Like kern_sendfile.c, copy out the byte count after fo_sendfile,
+    // including partial transmission on EAGAIN or EINTR. A bad count
+    // pointer cannot undo bytes already handed to the socket.
+    private static func reportSent(_ address: UInt64, _ count: UInt64) {
+        if address != 0 { _ = UserSpace.write(address, 8) { $0.put(0, count) } }
+    }
+
+    static func releaseSendFile(_ job: SendFile, report address: UInt64 = 0) {
+        reportSent(address, job.sent)
+        if job.ownsWriter { Pipes.releaseWriter(job.endpoint) }
+        if let i = job.vectors { Table.access { $0.sendVectors[i].active = false } }
+        Table.release(job.input)
+        Table.release(job.output)
+    }
+
+    private func beginSendFile(_ r: UserFrame, job: inout SendFile?) -> UInt64? {
+        guard r.x2 <= Int.max else { return 22 }
+        let fd = Int(Int32(truncatingIfNeeded: r.x0))
+        guard fd >= 0, fd < descriptors.count, let input = descriptors[fd],
+              let file = Table.file(input.slot), file.flags & 3 != 1 else { return 9 }
+        func reject(_ error: UInt64) -> UInt64 {
+            Self.reportSent(r.x5, 0)
+            return error
+        }
+        guard !file.stream, file.node.mode & 0o170000 == 0o100000 else { return reject(22) }
+        let out = Int(Int32(truncatingIfNeeded: r.x1))
+        guard out >= 0, out < descriptors.count, let output = descriptors[out],
+              let socket = Table.file(output.slot) else { return reject(9) }
+        let endpoint: Int
+        switch socket.node {
+        case .channel(let i, _, _):
+            guard Pipes.socketInfo(i) != nil else { return reject(38) }
+            endpoint = i
+        #if NETWORK && LOCAL_SOCKETS
+        case .local(let i, _, _):
+            guard let e = Table.access({ $0.local.endpoint(i) }) else { return reject(57) }
+            endpoint = e
+        #endif
+        #if NETWORK
+        case .inet: return reject(45)
+        #if INTERFACES
+        case .control: return reject(22)
+        #endif
+        #endif
+        default: return reject(38)
+        }
+        let length = file.node.size
+        let available = length > r.x2 ? length - r.x2 : 0
+        let size = Int(min(available, r.x3 == 0 ? available : r.x3))
+        var vectors: Int?
+        if r.x4 != 0 {
+            let error = Table.access { table -> UInt64? in
+                for i in 0..<table.sendVectors.count where !table.sendVectors[i].active {
+                    vectors = i
+                    return table.sendVectors[i].load(r.x4, payload: size)
+                }
+                return 55 // ENOBUFS
+            }
+            if let error { return error }
+        }
+        Table.retain(input.slot)
+        Table.retain(output.slot)
+        job = SendFile(input: input.slot, output: output.slot, endpoint: endpoint,
+                       vectors: vectors, position: Int(r.x2), remaining: size)
+        return nil
+    }
+
+    // A file can be truncated by another process while we wait. Check the
+    // current extent every time and never extend the original request.
+    private static func advance(_ job: inout SendFile, file: Node) -> UInt64? {
+        if !job.ownsWriter {
+            guard Pipes.claimWriter(job.endpoint) else { return 35 }
+            job.ownsWriter = true
+        }
+        if job.remaining > 0, let error = Pipes.sendFileWait(job.endpoint, need: job.remaining) {
+            return error
+        }
+        if let i = job.vectors, let e = Table.access({
+            $0.sendVectors[i].send(to: job.endpoint, trailers: false, sent: &job.sent)
+        }) { return e }
+        while job.remaining > 0 {
+            let result: ResultCode
+            if case .shm(let i) = file {
+                result = PosixSHM.access {
+                    $0.sendFile(i, at: job.position, count: job.remaining, endpoint: job.endpoint)
+                }
+            } else {
+                result = file.contents { bytes -> ResultCode in
+                    guard job.position < bytes.count else { return .value(0) }
+                    let size = min(job.remaining, bytes.count - job.position)
+                    let data = bytes.extracting(job.position..<(job.position + size))
+                    return Pipes.sendFile(job.endpoint, data)
+                } ?? .error(5)
+            }
+            switch result {
+            case .error(let e): return e
+            case .value(0): job.remaining = 0
+            case .value(let n):
+                job.sent += n
+                job.position += Int(n)
+                job.remaining -= Int(n)
+            }
+        }
+        if let i = job.vectors {
+            return Table.access { $0.sendVectors[i].send(to: job.endpoint, trailers: true, sent: &job.sent) }
+        }
+        return nil
+    }
+
+    // nil suspends the syscall. A wakeup resumes the same cursor and
+    // descriptions even if another thread reused the caller's fd numbers.
+    func sendFile(_ r: UserFrame, pending: inout SendFile?) -> ResultCode? {
+        if pending == nil, let e = beginSendFile(r, job: &pending) { return .error(e) }
+        guard var job = pending, let file = Table.file(job.input),
+              let socket = Table.file(job.output) else { return .error(9) }
+        let error = Self.advance(&job, file: file.node)
+        if error == 35 && socket.flags & 4 == 0 {
+            pending = job
+            return nil
+        }
+        pending = nil
+        defer { Self.releaseSendFile(job, report: r.x5) }
+        if let error { return .error(error) }
+        if job.sent != 0 {
+            file.node.accessed()
+            if let i = file.node.watchIndex { Table.access { $0.report(i, Inotify.access) } }
+        }
+        return .value(0)
     }
 }
 #endif
