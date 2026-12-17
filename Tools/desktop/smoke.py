@@ -233,7 +233,38 @@ def xeyes(console, directory):
     input_events(console, directory, frame)
 
 
-def editors(console):
+def type_in_editor(console, directory, program):
+    # Only the disposable online guest accepts injected input. Wait for the
+    # editor to open the buffer and for xfwm4 to focus its actual window.
+    import re
+    from session import wait_for_focus, windows
+
+    title = "test-" + program
+    ready = "/tmp/" + program + "-ready"
+    path = "/data/" + program + "-keys"
+    console.send(f'xfce4-terminal --disable-server --title={title} -x {program} '
+                 f"""-c 'call writefile(["ready"], "{ready}")' {path} &""")
+    console.run(f'i=0; while ! test -s {ready} && test $i -lt 30; do sleep 1; i=$((i+1)); done; test -s {ready}')
+    identity = re.compile(rb'(0x[0-9a-f]+) "' + title.encode() + rb'": \("xfce4-terminal"')
+    tree = windows(console, directory, identity.search, title)
+    window = identity.search(tree).group(1)
+    wait_for_focus(console, window)
+    session = console.session
+    # TCG can be slow enough for a terminal query to prompt for Return.
+    session.key("ret")
+    session.key("esc")
+    session.type("gg0i" + program + " keyboard test")
+    session.key("esc")
+    # ZZ writes and quits without passing the expected text to a shell.
+    for _ in range(2):
+        session.send("send-key", **{"keys": [dict(type="qcode", data=k) for k in ("shift", "z")],
+                                     "hold-time": 18})
+        time.sleep(0.15)
+    windows(console, directory, lambda t: window + b' "' not in t, title + " exit")
+    console.run("cat " + path, b"\n" + program.encode() + b" keyboard test\n")
+
+
+def editors(console, directory):
     # Exercise the package client and normal interactive editors on an
     # Xfce Terminal PTY. Commands only exit after saving an actual buffer.
     import shlex
@@ -246,6 +277,8 @@ def editors(console):
     console.send("""xfce4-terminal --disable-server -x /bin/sh -c 'sh /tmp/edit-test; echo $? >/tmp/edit-status' &""")
     console.run("i=0; while ! test -s /tmp/edit-status && test $i -lt 420; do sleep 1; i=$((i+1)); done")
     console.run('cat /tmp/edit-install /tmp/edit-status && test "$(cat /tmp/edit-status)" = 0')
+    for program in ("nvim", "vim"):
+        type_in_editor(console, directory, program)
     check_editors(console)
     print("PASS FreeBSD pkg installed Neovim and Vim and both saved files in Xfce Terminal")
 
@@ -253,6 +286,7 @@ def editors(console):
 def check_editors(console):
     console.run("pkg info -e neovim && pkg info -e vim")
     console.run("cat /data/nvim-test /data/vim-test", b"\nNeovim\nVim\n")
+    console.run("cat /data/nvim-keys /data/vim-keys", b"\nnvim keyboard test\nvim keyboard test\n")
 
 
 def graphics(console, directory, args, http=None):
@@ -296,7 +330,7 @@ def graphics(console, directory, args, http=None):
                 # v3 slot. Retain it for an independent process after reboot.
                 console.run("pkg install -y fd-find && pkg check -s fd-find")
                 console.run("fd --color=never -j 1 -t f '^xfce4-terminal$' /usr/local/bin", b"\n/usr/local/bin/xfce4-terminal\n")
-                editors(console)
+                editors(console, directory)
             console.run("sync")
         if http is not None:
             check_http(console, directory, http)

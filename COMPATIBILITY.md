@@ -154,9 +154,11 @@ guest catalogue, searches for fd-find and checks that the database
 exceeds 16 MiB. It installs tree, jq and oniguruma, creates and reads
 an archive with zip, and runs fd-find before and after a cold boot. A
 terminal child installs Vim and Neovim and uses each to save a buffer
-on `/data`. Both boots check a 33,554,434-byte file and after reboot the
-test checks editor output, installed package checksums and removal of
-selected packages. The host independently validates the snapshots.
+on `/data`. A second test waits for Xfce to focus each editor, types through
+the virtual keyboard and saves with `ZZ`. Both boots check the four saved
+files and a 33,554,434-byte file. After reboot the test also verifies
+installed package checksums and removal of selected packages. The host
+independently validates the snapshots.
 Stock GENERIC uses a disposable UFS chroot and a PTY for the editor
 comparison. That test does not run Xfce.
 
