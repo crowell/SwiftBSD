@@ -37,7 +37,7 @@ enum Network {
 
     static func release(_ index: Int) { access { $0.release(index) } }
     static func poll(_ index: Int, _ events: UInt16) -> UInt16 {
-        access { $0.driver.online ? $0.sockets[index].poll(events) : 8 }
+        access { $0.available(index) ? $0.sockets[index].poll(events) : 8 }
     }
     static func count(_ index: Int) -> UInt64 { access { UInt64($0.sockets[index].available) } }
     static func call(_ r: UserFrame, index: Int, nonblocking: Bool) -> ResultCode {
@@ -56,8 +56,25 @@ struct NetworkStack {
     private var neighbors = InlineArray<8, Neighbor>(repeating: Neighbor())
     private var cursor = 0
 
+    // Dillo's file service uses TCP on 127.0.0.1 even on the isolated
+    // desktop. It never needs an emulated network card or a host listener.
+    #if XFCE && !MULTIUSER
+    private static let offlineTCP = true
+    #else
+    private static let offlineTCP = false
+    #endif
+
+    func available(_ index: Int) -> Bool {
+        if driver.online { return true }
+        guard Self.offlineTCP, sockets[index].proto == 6 else { return false }
+        switch sockets[index].tcp {
+        case .idle, .listening, .loopback, .failed: return true
+        default: return false
+        }
+    }
+
     mutating func open(type: UInt64, protocolNumber proto: UInt64, uid: UInt64) -> ResultCode {
-        guard driver.online else { return .error(50) }
+        guard driver.online || (Self.offlineTCP && type == 1) else { return .error(50) }
         let protocolID: UInt8
         switch type {
         case 1 where proto == 0 || proto == 6: protocolID = 6

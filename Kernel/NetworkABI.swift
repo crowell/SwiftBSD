@@ -52,6 +52,9 @@ extension NetworkStack {
         }
         var address = NetworkAddress()
         if let error = NetworkAddress.load(r.x1, length: r.x2, into: &address) { return .error(error) }
+        if !driver.online && address.ip != NetworkAddress.loopback {
+            guard r.x8 == 104 && address.ip == 0 else { return .error(50) }
+        }
         if r.x8 == 104 {
             if let error = bind(index, address) { return .error(error) }
             return .value(0)
@@ -79,7 +82,7 @@ extension NetworkStack {
     }
 
     mutating func call(_ r: UserFrame, index: Int, nonblocking: Bool) -> ResultCode {
-        guard driver.online else { return .error(50) }
+        guard available(index) else { return .error(50) }
         switch r.x8 {
         case 3, 27, 29:
             let result = sockets[index].receive(r)
