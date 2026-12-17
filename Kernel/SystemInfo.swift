@@ -590,7 +590,7 @@ struct SystemInfo {
         }
     }
 
-    private static func sysctl(_ r: UserFrame, uid: UInt64) -> ResultCode {
+    static func sysctl(_ r: UserFrame, uid: UInt64, jailHost: Span<UInt8> = .init()) -> ResultCode {
         #if NETWORK && INTERFACES
         if let answer = Interfaces.sysctl(r) { return answer }
         #endif
@@ -689,7 +689,8 @@ struct SystemInfo {
             let result = reply(min(space, 256)) { complete = random(&$0) }
             return complete ? result : .error(5)
         case .console: return string("ttyu0,/ttyu0,")
-        case .devctlQueue, .jailed, .jailVnet: return number(0)
+        case .jailed: return number(jailHost.isEmpty ? 0 : 1)
+        case .devctlQueue, .jailVnet: return number(0)
         #if NETWORK
         case .inet, .fibs: return number(1)
         case .currentFib: return number(0)
@@ -716,7 +717,11 @@ struct SystemInfo {
         case .ostype: return string("FreeBSD")
         case .release: return string("15.2-RELEASE")
         case .version: return string("FreeBSD 15.2-RELEASE (SwiftBSD)")
-        case .hostname: return string("swiftbsd")
+        case .hostname:
+            if jailHost.isEmpty { return string("swiftbsd") }
+            return reply(UInt64(jailHost.count)) { bytes in
+                for i in 0..<bytes.count { bytes[i] = jailHost[i] }
+            }
         case .ident: return string("SwiftBSD")
         case .build: return string("SwiftBSD-15.2")
         case .devname:

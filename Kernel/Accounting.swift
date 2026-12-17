@@ -128,7 +128,7 @@ struct WaitRequest {
         case 5: return id == child.uid
         case 6: return id == child.credentials.groups.effective
         case 7: return true
-        case 12: return id == 0 // Host prison
+        case 12: return id == child.jid
         default: return false
         }
     }

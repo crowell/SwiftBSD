@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 355 | 9 | 50 |
-| native | arm64 | 414 | 352 | 9 | 53 |
+| native | amd64 | 414 | 362 | 9 | 43 |
+| native | arm64 | 414 | 359 | 9 | 46 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -208,7 +208,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 334 | `sched_rr_get_interval` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 335 | `utrace` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 337 | `kldsym` | absent | absent | — |
-| 338 | `jail` | absent | absent | — |
+| 338 | `jail` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 339 | `nnpfs_syscall` | absent | absent | — |
 | 340 | `sigprocmask` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 341 | `sigsuspend` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -279,7 +279,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 431 | `thr_exit` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 432 | `thr_self` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 433 | `thr_kill` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 436 | `jail_attach` | absent | absent | — |
+| 436 | `jail_attach` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 437 | `extattr_list_fd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 438 | `extattr_list_file` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 439 | `extattr_list_link` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -340,9 +340,9 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 502 | `symlinkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 503 | `unlinkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 504 | `posix_openpt` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 506 | `jail_get` | absent | absent | — |
-| 507 | `jail_set` | absent | absent | — |
-| 508 | `jail_remove` | absent | absent | — |
+| 506 | `jail_get` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 507 | `jail_set` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 508 | `jail_remove` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 510 | `__semctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 511 | `msgctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 512 | `shmctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -399,7 +399,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 567 | `fhreadlink` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 568 | `funlinkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 569 | `copy_file_range` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 570 | `__sysctlbyname` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |
+| 570 | `__sysctlbyname` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 571 | `shm_open2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 572 | `shm_rename` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 573 | `sigfastblock` | partial | partial | [Signals](../../Kernel/Signals.swift) |
@@ -426,8 +426,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 594 | `inotify_rm_watch` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 595 | `getgroups` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 596 | `setgroups` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
-| 597 | `jail_attach_jd` | absent | absent | — |
-| 598 | `jail_remove_jd` | absent | absent | — |
+| 597 | `jail_attach_jd` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
+| 598 | `jail_remove_jd` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 600 | `pdrfork` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 601 | `pdwait` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 602 | `renameat2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |

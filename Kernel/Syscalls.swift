@@ -39,6 +39,7 @@ extension Span where Element == UInt8 {
 }
 
 struct Process {
+    var jid: UInt64 = 0
     var ppid: UInt64
     var info = ProcessInfo()
     var fs = Filesystem()

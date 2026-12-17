@@ -211,12 +211,13 @@ struct Scheduler {
                                     thread: .init(pid: process.pid, tid: tid, name: threadName,
                                                   priority: process.resources.normalPriority,
                                                   runnable: status == .runnable || status == .running),
-                                    threadCount: peers + 1)
+                                    threadCount: peers + 1, jid: process.jid)
             }
         }
     }
 
     private var slots = ProcessSlots<Task?>(repeating: nil)
+    private var jails = Jails()
     private var accounting = Filesystem.KernelLog()
     // At most 32 process slots. No scan of inactive timers on the hot path.
     private var armed: UInt64 = 0
@@ -225,7 +226,9 @@ struct Scheduler {
 
     private mutating func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
         ProcessInfo.call(r) { rows, peers, includeThreads in
-            for i in 0..<slots.count { rows[i] = slots.span[i]?.record(running: false) }
+            for i in 0..<slots.count where current.process.jid == 0 || slots.span[i]?.process.jid == current.process.jid {
+                rows[i] = slots.span[i]?.record(running: false)
+            }
             rows[Int(current.process.pid) - 1] = current.record(running: true)
             guard includeThreads && peerCount != 0 else { return }
             for i in 0..<threads.count {
@@ -321,6 +324,7 @@ struct Scheduler {
                 child.hasDescriptor = true
                 child.waitByPID = !detached && flags & 4 == 0 // PD_NOWAITPID
             }
+            if child.process.jid != 0 { jails.inherit(child.process.jid) }
             child.process.fs.onFork(empty: empty)
             child.process.signals.onFork(dropCaught: spawning)
             ResultCode.value(0).apply(to: &child.frame)
@@ -651,6 +655,7 @@ struct Scheduler {
         let notice = SignalNotice(queued ? SignalNotice.queued : SignalNotice.user, from: process,
                                   value: queued ? r.x2 : 0)
         func matches(_ target: Process) -> Bool {
+            if process.jid != 0 && target.jid != process.jid { return false }
             switch id {
             case 0: return target.group == process.group
             case -1: return target.pid > 1 && target.pid != process.pid
@@ -720,6 +725,7 @@ struct Scheduler {
     }
 
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
+        if task.process.jid != 0 { jails.leave(task.process.jid) }
         task.userTrace.close()
         accounting.record(task.process, usage: task.processUsage, start: task.started,
                           forked: task.process.pid != root + 1 && !task.execed, status: status)
@@ -842,7 +848,19 @@ struct Scheduler {
                 aio.service(limit: task.process.resources.lockLimit)
                 wakeIO()
             }
+            if task.process.jid != 0 && !Jails.permits(r) {
+                task.complete(.error(1), r)
+                continue
+            }
             switch r.x8 {
+            case 338, 436, 506, 507, 508, 597, 598:
+                let attachable = task.peers == 0 && task.borrowedVM == nil && !aio.pending
+                result = jails.call(r, process: &task.process, attachable: attachable)
+                if let jid = jails.removing {
+                    for i in 0..<slots.count where slots[i]?.process.jid == jid {
+                        _ = sendToSlot(9, i)
+                    }
+                }
             case 45, 335:
                 let tid = task.tid
                 result = task.userTrace.call(r, process: task.process, tid: tid, name: task.threadName)
@@ -1160,8 +1178,10 @@ struct Scheduler {
                 result = groupCall(r, &task.process)
             case 165:
                 result = Process.sysarch(&task.frame)
-            case 202:
-                result = processInfo(r, current: task) ?? task.process.dispatch(r)
+            case 202, 570:
+                if r.x8 == 202, let reply = processInfo(r, current: task) { result = reply }
+                else if task.process.jid != 0 { result = jails.sysctl(r, jid: task.process.jid) }
+                else { result = task.process.dispatch(r) }
             case 560: // kevent, consume changes only on the initial syscall
                 let check = task.process.fs.kevent(r, wait: &task.eventWait, wakeAt: &task.timeout,
                                                     retry: retrying, now: clock_ticks(), hz: SystemInfo.frequency)
@@ -1396,7 +1416,7 @@ struct Scheduler {
 
     mutating func run(_ process: Process, pc: UInt64, stack: UInt64,
                       environment: inout KernelEnvironment) -> UInt64 {
-        defer { accounting.close() }
+        defer { accounting.close(); jails.shutdown() }
         root = Int(process.pid) - 1
         var active = root
         // One queue per process, shared by its threads. Keep these outside

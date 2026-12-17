@@ -18,7 +18,7 @@ struct ProcessInfo {
     }
 
     struct Record {
-        var pid: UInt64, ppid: UInt64, uid: UInt64
+        var pid: UInt64, ppid: UInt64, uid: UInt64, jid: UInt64
         var group: UInt64, session: UInt64
         var tty: Terminal?
         var state: State
@@ -104,6 +104,7 @@ struct ProcessInfo {
                 put(568, .max) // NOCPU
             }
             if groupOverflow { put(588, 0x8000_0000) } // KI_CRF_GRP_OVERFLOW
+            put(592, jid)
             put(596, UInt64(threadCount))
             put(600, thread.tid)
             put(604, 3, 1) // PRI_TIMESHARE
@@ -161,7 +162,7 @@ struct ProcessInfo {
                 tty: Terminal? = nil, state: State, nice: Int32 = 0, loginClass: Span<UInt8> = .init(),
                 realUID: UInt64? = nil, savedUID: UInt64? = nil, gid: UInt64? = nil,
                 realGID: UInt64? = nil, savedGID: UInt64? = nil, groups: Span<UInt32> = .init(),
-                thread: Thread? = nil, threadCount: Int = 1) -> Record {
+                thread: Thread? = nil, threadCount: Int = 1, jid: UInt64 = 0) -> Record {
         var login = InlineArray<18, UInt8>(repeating: 0)
         for i in 0..<min(loginClass.count, login.count - 1) {
             if loginClass[i] == 0 { break }
@@ -174,7 +175,7 @@ struct ProcessInfo {
         let copied = min(groups.count, ids.count - 1)
         for i in 0..<copied { ids[i + 1] = groups[i] }
         let active = thread ?? Thread(pid: pid, tid: 100000 + pid, name: nil, priority: 83, runnable: true)
-        return Record(pid: pid, ppid: ppid, uid: uid, group: group, session: session,
+        return Record(pid: pid, ppid: ppid, uid: uid, jid: jid, group: group, session: session,
                       tty: tty, state: state, thread: active, threadCount: threadCount,
                       command: name, nice: nice, loginClass: login,
                       realUID: realUID ?? uid, savedUID: savedUID ?? uid,

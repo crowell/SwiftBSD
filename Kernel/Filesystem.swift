@@ -573,6 +573,7 @@ struct Filesystem {
         case local(Int, uid: UInt32, gid: UInt32)
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
+        case jail(UInt64, privileged: Bool) // incarnation and opener privilege
         case process(Int) // scheduler slot pinned by this open description
         case mq(Int)
         case shm(Int)
@@ -653,6 +654,7 @@ struct Filesystem {
             case .pty(let i, let master): UInt64((master ? 72 : 64) + i)
             case .kqueue(let i): UInt64(1024 + i)
             case .shm(let i): PosixSHM.access { $0.inode(i) }
+            case .jail(let ticket, _): ticket & 0xfffff
             case .process, .ksem, .mq: 0
             case .notify(let i, _, _): UInt64(1536 + i)
             case .event(let i, _): UInt64(2048 + i)
@@ -693,7 +695,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
             #endif
-            case .channel, .process, .mq, .shm, .kqueue, .ksem, .event, .timer, .notify: 5
+            case .channel, .jail, .process, .mq, .shm, .kqueue, .ksem, .event, .timer, .notify: 5
             default: 1
             }
         }
@@ -755,6 +757,7 @@ struct Filesystem {
             case .kqueue, .timer: 0
             case .shm(let i): PosixSHM.access { 0o100000 | $0.mode(i) }
             case .mq(let i): PosixMQ.access { 0o010000 | $0.permissions(i).mode }
+            case .jail: 0o100700
             case .process(let i): Table.access { $0.processes[i]?.mode ?? 0 }
             case .ksem(let i): Table.access { 0o100000 | $0.semaphores.attributes(i).mode }
             case .notify: 0o100400
@@ -3607,6 +3610,62 @@ struct Filesystem {
             $0.files[slot]?.eventRevision &+= 1
         }
         return .value(8)
+    }
+
+    // A prison holds its own reference to the resolved directory. Replacing
+    // a pathname cannot redirect future attachments to another inode.
+    struct JailRoot {
+        private var dir = Directory.root
+
+        mutating func resolve(_ path: Span<UInt8>, fs: borrowing Filesystem) -> UInt64? {
+            switch fs.resolve(path, uid: 0) {
+            case .missing: return 2
+            case .error(let e): return e
+            case .found(let node):
+                guard let target = node.directory else { return 20 }
+                dir = target
+                return nil
+            }
+        }
+
+        func pin(_ delta: Int) { dir.pin(delta) }
+
+        func attach(_ fs: inout Filesystem) {
+            fs.firstRoot = dir
+            dir.pin(1)
+            fs.root = dir
+            dir.pin(1)
+            fs.setWorkingDirectory(dir)
+        }
+    }
+
+    var canJoinJail: Bool {
+        guard root == .root && firstRoot == nil else { return false }
+        for i in 0..<descriptors.count {
+            guard let entry = node(i) else { continue }
+            switch entry {
+            case .console, .null, .zero, .random, .tty, .pty, .jail: break
+            default: return false
+            }
+        }
+        return true
+    }
+
+    mutating func installJail(_ ticket: UInt64, privileged: Bool, address: UInt64) -> ResultCode {
+        for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+            guard let slot = Table.available() else { return .error(23) }
+            guard UserSpace.write(address, 4, { $0.put(0, UInt64(fd), width: 4) }) else { return .error(14) }
+            install(.jail(ticket, privileged: privileged), flags: privileged ? 2 : 0, at: fd, slot: slot)
+            return .value(0)
+        }
+        return .error(24)
+    }
+
+    func jailTicket(_ descriptor: UInt64, privileged: Bool) -> ResultCode {
+        guard let n = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return .error(9) }
+        guard case .jail(let ticket, let owner) = n else { return .error(22) }
+        if privileged && !owner { return .error(1) }
+        return .value(ticket)
     }
 
     // At fork, publish only after the parent-side copyout succeeds.
