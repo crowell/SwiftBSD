@@ -15,6 +15,8 @@ typedef struct {
     Status (*memory_map)(size_t *, void *, size_t *, size_t *, uint32_t *);
     void *unused[21];
     Status (*exit_boot_services)(void *, size_t);
+    void *get_next_monotonic_count;
+    Status (*stall)(size_t);
 } BootServices;
 typedef struct {
     uint64_t unused[8];
@@ -25,12 +27,15 @@ typedef struct {
 
 _Static_assert(offsetof(SystemTable, boot) == 96, "EFI_SYSTEM_TABLE");
 _Static_assert(offsetof(BootServices, exit_boot_services) == 232, "EFI_BOOT_SERVICES");
+_Static_assert(offsetof(BootServices, stall) == 248, "EFI_STALL");
 
 extern const struct {
     const uint8_t *bytes;
     size_t size;
 } kernel;
 extern int cpu_supported(void);
+extern int com1_present(void);
+extern int entropy_available(void);
 extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry);
 
 enum { base = 0x10000000, limit = 0x28000000, pages = (limit - base) / 4096 };
@@ -49,14 +54,30 @@ static void map_gib(uint64_t address) {
         pd[k] = (address + (k << 21)) | 0x83;
 }
 
+// A firmware boot manager may clear the display immediately on return.
+static Status unsupported(SystemTable *system, const uint16_t *message) {
+    if (system->console) {
+        system->console->print(system->console, message);
+        system->boot->stall(3000000);
+    }
+    return 0x8000000000000003ULL; // EFI_UNSUPPORTED
+}
+
 Status efi_main(void *image, SystemTable *system) {
     const Status invalid_key = 0x8000000000000002ULL;
-    const Status unsupported = 0x8000000000000003ULL;
     BootServices *bs = system->boot;
     Console *out = system->console;
     if (!cpu_supported() || kernel.size == 0 || kernel.size > 0x04000000) {
-        if (out) out->print(out, L"SwiftBSD: unsupported CPU or kernel size\r\n");
-        return unsupported;
+        return unsupported(system, L"SwiftBSD: need x64 with NX, 4-level paging, kernel <= 64 MiB.\r\n");
+    }
+
+    // Report missing boot prerequisites while firmware can still display
+    // the cause on screen. A USB serial adapter is not a guest COM1 port.
+    if (!com1_present()) {
+        return unsupported(system, L"SwiftBSD: enable a 16550-compatible COM1 at 0x3f8 (115200 8N1).\r\n");
+    }
+    if (!entropy_available()) {
+        return unsupported(system, L"SwiftBSD: enable CPU RDRAND support for FreeBSD user programs.\r\n");
     }
 
     // AllocateAddress, EfiLoaderData. This must succeed for the entire fixed

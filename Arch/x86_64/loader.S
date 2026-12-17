@@ -3,6 +3,7 @@
 #if KERNEL_CHUNKS < 1 || KERNEL_CHUNKS > 2048
 #error kernel exceeds the reserved 64 MiB physical image area
 #endif
+#include "preflight.inc"
 .section .text
 .code16
 .global _start
@@ -18,6 +19,12 @@ canonical:
     cld
     sti
     movb %dl, drive
+    probe_com1
+    movb %al, serial_present
+    testb %al, %al
+    movw $bad_serial, %si
+    jz fatal
+    movb drive, %dl
     movw $0x55aa, %bx
     movb $0x41, %ah
     stc
@@ -43,16 +50,27 @@ disk_error:
     movw $bad_disk, %si
 fatal:
     // BIOS teletype for physical PCs and COM1 for headless QEMU.
+    cmpb $0, serial_present
+    je print_error
+    movw $0x3fb, %dx
+    movb $0x80, %al
+    outb %al, %dx
+    movw $0x3f8, %dx
+    movb $1, %al
+    outb %al, %dx
+    incw %dx
+    xorb %al, %al
+    outb %al, %dx
     movw $0x3fb, %dx
     movb $3, %al
     outb %al, %dx
-    call print_error
-    jmp halt
 print_error:
     cld
     lodsb
     testb %al, %al
-    jz 2f
+    jz halt
+    cmpb $0, serial_present
+    je display_only
     movb %al, %ah
     movw $0x3fd, %dx
     movw $0xffff, %cx
@@ -62,17 +80,19 @@ print_error:
     movw $0x3f8, %dx
     movb %ah, %al
     outb %al, %dx
+display_only:
     movw $7, %bx
     movb $0x0e, %ah
     int $0x10
     jmp print_error
-2:  ret
 halt:
     cli
     hlt
     jmp halt
 
 drive: .byte 0
+serial_present: .byte 0
+bad_serial: .asciz "SwiftBSD: enable a 16550-compatible COM1 at 0x3f8 (115200 8N1)"
 bad_disk: .asciz "SwiftBSD: BIOS disk read failed"
 .balign 4
 loader_read:
@@ -97,6 +117,10 @@ stage2:
     andl $0x20100000, %edx       // Long mode + NX
     cmpl $0x20100000, %edx
     jne cpu_error
+    probe_rdrand
+    testl %eax, %eax
+    movw $bad_random, %si
+    jz fatal
 
     // The kernel, its page tables, user pages and fork snapshot all live
     // inside this fixed physical arena. Require one contiguous usable record.
@@ -276,6 +300,7 @@ kernel_read:
 destination: .long 0x10000000
 remaining: .long KERNEL_CHUNKS
 bad_memory: .asciz "SwiftBSD: need usable RAM from 256 through 640 MiB"
+bad_random: .asciz "SwiftBSD: enable CPU RDRAND support for FreeBSD user programs"
 bad_cpu: .asciz "SwiftBSD: need x86-64 with NX"
 bad_a20: .asciz "SwiftBSD: cannot enable A20"
 .org 4096

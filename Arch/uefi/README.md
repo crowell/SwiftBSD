@@ -30,7 +30,14 @@ and a free contiguous physical range from 256 MiB through 640 MiB exclusive.
 The loader reserves that range before writing it and exits boot services
 before replacing firmware page tables. The kernel expects RDRAND for entropy.
 
-After handoff the console requires a legacy COM1 UART at I/O port 0x3f8
-with 115200 baud, 8N1. There is no display or USB keyboard driver. Many
-modern machines lack a compatible UART. The kernel runs on a single CPU
-and uses volatile storage. Physical power-off is unsupported.
+Both loaders check for a working RDRAND instruction and a 16550-compatible
+COM1 UART at I/O port 0x3f8. On failure the UEFI loader reports the missing
+requirement to the firmware console before exiting. The BIOS loader prints
+a diagnostic on the boot display and halts.
+
+Connect the serial console at 115200 baud, 8N1. The UART probe checks the
+scratch register and cannot confirm that a cable or terminal is connected.
+A USB serial adapter on the target PC cannot replace COM1. There is no
+display or USB keyboard driver after handoff. The kernel runs on a single
+CPU with volatile storage. Physical power-off is unsupported. Positive
+sleep intervals currently require QEMU TCG on x86_64.

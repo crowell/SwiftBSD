@@ -1,4 +1,15 @@
+#include "../x86_64/preflight.inc"
 .text
+.global com1_present, entropy_available
+com1_present:
+    probe_com1
+    ret
+entropy_available:
+    pushq %rbx
+    probe_rdrand
+    popq %rbx
+    ret
+
 .global cpu_supported
 cpu_supported:
     movq %cr4, %rax

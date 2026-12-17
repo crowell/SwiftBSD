@@ -38,11 +38,19 @@ _start:
     // The final kernel page tables make this guard read-only.
     call cpu_random
     test %rax, %rax
-    jz 1f
+    jz no_entropy
     mov %rax, __stack_chk_guard(%rip)
-1:
     call kernel_main
     jmp power_off
+
+no_entropy:
+    lea entropy_error(%rip), %rsi
+1:  lodsb
+    test %al, %al
+    jz power_off
+    movzbl %al, %edi
+    call uart_write
+    jmp 1b
 
 .text
 .global uart_write, uart_read
@@ -102,8 +110,10 @@ cpu_random:
     jz 2f
     mov $16, %ecx
 1:  rdrand %rax
-    jc 3f
-    pause
+    jnc 4f
+    test %rax, %rax
+    jnz 3f
+4:  pause
     loop 1b
 2:  xor %eax, %eax              // Unsupported or hardware not ready
 3:  ret
@@ -167,9 +177,11 @@ __stack_chk_fail:
 .balign 8
 .global __stack_chk_guard
 __stack_chk_guard:
-    .quad 0x43a6d281f70a0d00   // Diagnostic fallback without RDRAND
+    .quad 0
 mxcsr_default:
     .long 0x1f80
+entropy_error:
+    .asciz "SwiftBSD: RDRAND failed after firmware handoff.\r\n"
 
 .text
 .global world_address, world_size

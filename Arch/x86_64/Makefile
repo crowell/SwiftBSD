@@ -60,7 +60,7 @@ $(OUT)/%.elf: $(ARCH)/kernel.ld
 $(OUT)/%.bin: $(OUT)/%.elf
 	$(OBJCOPY) -O binary $< $@
 
-$(OUT)/%.img: $(OUT)/%.bin $(ARCH)/loader.S $(ARCH)/Makefile
+$(OUT)/%.img: $(OUT)/%.bin $(ARCH)/loader.S $(ARCH)/preflight.inc $(ARCH)/Makefile
 	chunks=$$(( ($$(wc -c < $<) + 32767) / 32768 )); \
 	    $(CLANG) -target x86_64-none-none-elf -DKERNEL_CHUNKS=$$chunks -c $(ARCH)/loader.S -o $(OUT)/$*.loader.o
 	$(LD_LLD) --image-base=0 -Ttext=0x7c00 --oformat=binary -o $(OUT)/$*.loader $(OUT)/$*.loader.o

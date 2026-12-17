@@ -29,7 +29,7 @@ $(OUT)/SingleUser.bin: .build/x86_64/Init.elf
 $(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin: | $(OUT)
 	$(OBJCOPY) -O binary $< $@
 
-$(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/uefi/Makefile
+$(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/x86_64/preflight.inc Arch/uefi/Makefile
 	$(CLANG) $(TARGET) -DPAYLOAD='"$(OUT)/$*.bin"' -c $< -o $@
 
 $(OUT)/loader.obj: Arch/uefi/loader.c Arch/uefi/Makefile | $(OUT)
