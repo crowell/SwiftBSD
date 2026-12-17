@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 350 | 1 | 63 |
-| native | arm64 | 414 | 347 | 1 | 66 |
+| native | amd64 | 414 | 352 | 1 | 61 |
+| native | arm64 | 414 | 349 | 1 | 64 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -57,7 +57,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 41 | `dup` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 43 | `getegid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 44 | `profil` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
-| 45 | `ktrace` | absent | absent | — |
+| 45 | `ktrace` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 47 | `getgid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
 | 49 | `getlogin` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 50 | `setlogin` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
@@ -206,7 +206,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 332 | `sched_get_priority_max` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 333 | `sched_get_priority_min` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 334 | `sched_rr_get_interval` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
-| 335 | `utrace` | absent | absent | — |
+| 335 | `utrace` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 337 | `kldsym` | absent | absent | — |
 | 338 | `jail` | absent | absent | — |
 | 339 | `nnpfs_syscall` | absent | absent | — |

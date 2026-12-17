@@ -48,6 +48,7 @@ struct Scheduler {
 
     private struct Task {
         var process: Process
+        var userTrace = UserTrace()
         let started = clock_ticks()
         // During RFSPAWN only the child may run in the parent's VM.
         // The parent's slot stays live, even with pending fatal signals.
@@ -216,7 +217,7 @@ struct Scheduler {
     }
 
     private var slots = ProcessSlots<Task?>(repeating: nil)
-    private var accounting = Filesystem.AccountingFile()
+    private var accounting = Filesystem.KernelLog()
     // At most 32 process slots. No scan of inactive timers on the hot path.
     private var armed: UInt64 = 0
     private var root = 0
@@ -719,6 +720,7 @@ struct Scheduler {
     }
 
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
+        task.userTrace.close()
         accounting.record(task.process, usage: task.processUsage, start: task.started,
                           forked: task.process.pid != root + 1 && !task.execed, status: status)
         #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
@@ -841,6 +843,9 @@ struct Scheduler {
                 wakeIO()
             }
             switch r.x8 {
+            case 45, 335:
+                let tid = task.tid
+                result = task.userTrace.call(r, process: task.process, tid: tid, name: task.threadName)
             case 51: result = accounting.configure(r.x0, fs: task.process.fs, uid: task.process.uid)
             case 393: // sendfile
                 let before = task.sending?.sent ?? 0
@@ -1405,6 +1410,7 @@ struct Scheduler {
             if case .zombie(let status) = task.state, active == root {
                 for i in 0..<slots.count where slots[i] != nil {
                     queues[i].discard()
+                    slots[i]?.userTrace.close()
                     slots[i]?.process.fs.onExit()
                     UserSpace.destroy(i)
                 }

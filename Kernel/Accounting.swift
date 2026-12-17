@@ -40,7 +40,7 @@ struct ResourceUsage {
     }
 }
 
-extension Filesystem.AccountingFile {
+extension Filesystem.KernelLog {
     // FreeBSD kern_acct.c stores positive, truncated IEEE binary32
     // microseconds. Use integer arithmetic without touching FP state.
     private static func encodedTime(_ ticks: UInt64, hz: UInt64) -> UInt64 {
@@ -75,7 +75,7 @@ extension Filesystem.AccountingFile {
         bytes.put(56, p.fs.controllingTTY?.device ?? .max)
         bytes.put(68, 80, width: 2)
         bytes[72] = 0x20 | (forked ? 1 : 0) | (status & 0x7f == 0 ? 0 : 0x10)
-        append(row.span)
+        _ = append(row.span)
     }
 }
 
