@@ -244,3 +244,7 @@ check-vm: .build/vm.elf $(QEMU_DEP)
 audit-base: .build/base-executables .build/base.img
 	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/base.img
 	.build/base-executables .build/base.img .build/x86_64/base.img
+
+.PHONY: check-intel
+check-intel:
+	$(MAKE) -f Arch/uefi/Makefile check-intel

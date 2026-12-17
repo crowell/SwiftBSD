@@ -13,6 +13,7 @@ QEMU_X86 ?= $(if $(shell command -v qemu-system-x86_64),qemu-system-x86_64,$(OUT
 TARGET := -target x86_64-pc-windows-msvc
 BASE := .build/x86_64/base.img
 RAM := 1G
+CPU := max,-avx,-fsgsbase
 
 .DELETE_ON_ERROR:
 .PHONY: all run image shell smoke refresh world world-image smoke-world
@@ -66,13 +67,16 @@ smoke-init: COMMAND = python3 Tests/boot.py --init
 world smoke-world: $(OUT)/Full.img
 # Keep the top of Q35 low RAM above the reserved 1..2 GiB volume.
 # At 3 GiB the PCI split puts OVMF allocations inside that range.
-world smoke-world multi-user smoke-login: RAM = 2560M
+world smoke-world multi-user smoke-login check-intel: RAM = 2560M
 smoke-world: COMMAND = python3 Tests/boot.py --world
 .PHONY: multi-user smoke-login login-image
-multi-user smoke-login login-image: $(OUT)/Multi.img
+multi-user smoke-login login-image check-intel: $(OUT)/Multi.img
+.PHONY: check-intel
+check-intel: CPU = Broadwell-noTSX,-hypervisor,-avx,-fsgsbase,-pcid,-tsc-deadline,-invpcid
+check-intel: COMMAND = python3 Tests/cooperative.py
 smoke-login: COMMAND = python3 Tests/boot.py --login
-run shell smoke single-user smoke-init world smoke-world multi-user smoke-login: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
-	$(COMMAND) $(QEMU_X86) -machine q35 -nodefaults -cpu max,-avx,-fsgsbase -accel tcg -m $(RAM) -smp 1 \
+run shell smoke single-user smoke-init world smoke-world multi-user smoke-login check-intel: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+	$(COMMAND) $(QEMU_X86) -machine q35 -nodefaults -cpu $(CPU) -accel tcg -m $(RAM) -smp 1 \
 	    -display none -serial stdio -monitor none -nic none -no-reboot \
 	    -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
 	    -drive if=pflash,unit=1,format=$(OVMF_VARS_FORMAT),snapshot=on,file=$(OVMF_VARS) \
