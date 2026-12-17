@@ -231,6 +231,21 @@ The small samples do not identify a cause. The ARM64 median changed by
 | ARM64 virt | 2.63 s (2.63–2.64 s) | 2.62 s (2.61–2.62 s) |
 | x86_64 BIOS | 3.59 s (3.56–3.61 s) | 3.67 s (3.62–3.67 s) |
 
+The next two runs compared the expanded kernel with the saved
+`b0a651f` serial kernels. Each comparison used three interleaved cold
+boots per target and revision with TCG, fresh disks and the same userland.
+
+| Target | Baseline, first run | Expanded at `aaaf51d` | Baseline, repeat | Compact descriptors at `7b68549` |
+| --- | ---: | ---: | ---: | ---: |
+| ARM64 virt | 2.59 s | 2.63 s | 2.57 s | 2.62 s (2.60–2.63 s) |
+| x86_64 BIOS | 3.60 s | 3.84 s | 3.59 s | 3.55 s (3.51–3.60 s) |
+
+Packing the Capsicum rights reduced each descriptor from 40 to 24 bytes
+and reduced the largest fixed frame in each system desktop kernel by
+35 KiB. The x86_64 slowdown in the first run disappeared in the repeat.
+The final ARM64 median was 50 ms above its paired baseline. Small timing
+differences need more samples. These measurements stop at serial login.
+
 The original kernel copied every resident page at each fork during rc.
 The kernel now shares those pages until first write, reuses
 immutable executable pages, and avoids clearing untouched stacks and heaps.
