@@ -19,6 +19,7 @@ enum Platform {
         body([127, 69, 76, 70].span)
     }
 }
+func clock_ticks() -> UInt64 { 0 }
 func cpu_random() -> UInt64 { UserSpace.randomWord }
 func uart_ready() -> UInt8 { UserSpace.input.isEmpty ? 0 : 1 }
 func uart_read() -> UInt8 { UserSpace.input.removeFirst() }

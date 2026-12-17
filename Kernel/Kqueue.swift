@@ -1,0 +1,281 @@
+// FreeBSD LP64 sys/event.h. Serialize each scan on the single CPU. A
+// registration contains user values only, never a borrowed user pointer.
+struct Kqueue {
+    struct Wait {
+        fileprivate var id: UInt64 = 0
+        fileprivate var end: UInt64?
+    }
+    struct Status {
+        var data: UInt64 = 0
+        var eof = false
+        var ready = false
+        var revision: UInt64?
+    }
+    typealias Probe = (Int, Bool) -> Status?
+    private static let read: Int16 = -1, write: Int16 = -2, timer: Int16 = -7, user: Int16 = -11
+    private static let add: UInt16 = 1, delete: UInt16 = 2, enable: UInt16 = 4, disable: UInt16 = 8
+    private static let once: UInt16 = 16, clear: UInt16 = 32, receipt: UInt16 = 64, dispatch: UInt16 = 128
+    private static let trigger: UInt32 = 0x0100_0000
+
+    private struct Event {
+        var ident: UInt64
+        var filter: Int16
+        var flags: UInt16
+        var options: UInt32
+        var data: UInt64
+        var token: UInt64
+
+        static func load(_ address: UInt64) -> Self? {
+            UserSpace.read(address, 64) { bytes in
+                func word(_ index: Int) -> UInt64 {
+                    var n: UInt64 = 0
+                    for i in 0..<8 { n |= UInt64(bytes[index + i]) << (8 * i) }
+                    return n
+                }
+                let fields = word(8)
+                return Self(ident: word(0), filter: Int16(truncatingIfNeeded: fields),
+                            flags: UInt16(truncatingIfNeeded: fields >> 16), options: UInt32(fields >> 32),
+                            data: word(16), token: word(24))
+            }
+        }
+
+        func store(_ address: UInt64) -> Bool {
+            UserSpace.write(address, 64) { bytes in
+                bytes.update(repeating: 0)
+                bytes.put(0, ident)
+                bytes.put(8, UInt64(UInt16(bitPattern: filter)), width: 2)
+                bytes.put(10, UInt64(flags), width: 2)
+                bytes.put(12, UInt64(options), width: 4)
+                bytes.put(16, data)
+                bytes.put(24, token)
+            }
+        }
+    }
+    private struct Note {
+        var event: Event
+        var enabled = true
+        var triggered = false
+        var interval: UInt64 = 0
+        var due: UInt64?
+        var reported: UInt64?
+    }
+    private var notes = InlineArray<64, Note?>(repeating: nil)
+    private var cursor = 0
+    private var id: UInt64 = 0
+
+    // Shared by duplicate file descriptions. Ordinary kqueues are not
+    // inherited across fork. Nested kqueues are rejected before probing.
+    private struct Bank {
+        var queues = InlineArray<32, Kqueue>(repeating: Kqueue())
+        var serial: UInt64 = 0
+    }
+    #if hasFeature(Embedded)
+    nonisolated(unsafe) private static var bank = Bank()
+    #else
+    private static var bank = Bank()
+    #endif
+    private static func access<T>(_ body: (inout Bank) -> T) -> T {
+        #if hasFeature(Embedded)
+        unsafe body(&bank)
+        #else
+        body(&bank)
+        #endif
+    }
+    static func allocate() -> Int? {
+        access { pool in
+            for i in 0..<pool.queues.count where pool.queues[i].id == 0 {
+                guard pool.serial < .max else { return nil }
+                pool.serial += 1
+                pool.queues[i].id = pool.serial
+                return i
+            }
+            return nil
+        }
+    }
+    static func release(_ index: Int) {
+        access { $0.queues[index] = Kqueue() }
+    }
+    static func detach(_ index: Int, fd: Int) {
+        access { pool in
+            for i in 0..<pool.queues[index].notes.count {
+                guard let event = pool.queues[index].notes[i]?.event,
+                      event.ident == fd, event.filter == read || event.filter == write else { continue }
+                pool.queues[index].notes[i] = nil
+            }
+        }
+    }
+    static func readable(_ index: Int, now: UInt64, probe: Probe) -> Bool {
+        access { pool in pool.queues[index].hasEvent(now, probe) }
+    }
+    private func hasEvent(_ now: UInt64, _ probe: Probe) -> Bool {
+        for i in 0..<notes.count {
+            guard var note = notes[i], note.enabled else { continue }
+            if Self.sample(&note, now, probe) != nil { return true }
+        }
+        return false
+    }
+
+    // Round up to the next hardware tick. Refuse unrepresentable intervals.
+    private static func ticks(_ value: UInt64, units: UInt64, hz: UInt64) -> UInt64? {
+        guard value <= Int64.max, (1000...16_000_000_000).contains(hz) else { return nil }
+        let fraction = ((value % units) * hz + units - 1) / units
+        guard value / units <= (UInt64.max - fraction) / hz else { return nil }
+        return (value / units) * hz + fraction
+    }
+
+    private mutating func change(_ event: Event, _ now: UInt64, _ hz: UInt64, _ probe: Probe) -> UInt64 {
+        let flags = event.flags
+        guard flags & ~0x2ff == 0, flags & 3 != 3, flags & 12 != 12 else { return 22 }
+        var match: Int?, empty: Int?
+        for i in 0..<notes.count {
+            guard let existing = notes[i]?.event else {
+                if empty == nil { empty = i }
+                continue
+            }
+            if existing.ident == event.ident && existing.filter == event.filter { match = i; break }
+        }
+        if flags & Self.delete != 0 {
+            guard let match else { return 2 }
+            notes[match] = nil
+            return 0
+        }
+        let adding = flags & Self.add != 0
+        guard adding || match != nil else { return 2 }
+        guard let slot = match ?? empty else { return 12 }
+        var note = notes[slot] ?? Note(event: event)
+        if adding {
+            let token = note.event.token
+            note = Note(event: event)
+            if flags & 0x200 != 0 && match != nil { note.event.token = token }
+            note.event.flags &= Self.once | Self.clear | Self.dispatch | Self.add
+            switch event.filter {
+            case Self.read, Self.write:
+                guard event.ident < 0x8000_0000, let status = probe(Int(event.ident), event.filter == Self.write)
+                else { return 9 }
+                guard event.options == 0, flags & Self.clear == 0 || status.revision != nil else { return 45 }
+            case Self.timer:
+                let units: UInt64
+                switch event.options {
+                case 0, 2: units = 1000
+                case 1: units = 1
+                case 4: units = 1_000_000
+                case 8: units = 1_000_000_000
+                default: return 22
+                }
+                guard let interval = Self.ticks(event.data, units: units, hz: hz),
+                      interval <= .max - now else { return 22 }
+                note.interval = max(1, interval)
+                note.due = now + interval
+                note.event.flags |= Self.clear
+            case Self.user:
+                note.event.options &= 0x00ff_ffff
+            default: return 22
+            }
+        }
+        if flags & Self.enable != 0 { note.enabled = true }
+        if flags & Self.disable != 0 { note.enabled = false }
+        if event.filter == Self.user {
+            let bits = event.options & 0x00ff_ffff
+            switch event.options >> 30 {
+            case 1: note.event.options &= bits
+            case 2: note.event.options |= bits
+            case 3: note.event.options = bits
+            default: break
+            }
+            if event.options & Self.trigger != 0 { note.triggered = true }
+        }
+        notes[slot] = note
+        return 0
+    }
+
+    private static func sample(_ note: inout Note, _ now: UInt64, _ probe: Probe) -> Event? {
+        var event = note.event
+        switch event.filter {
+        case read, write:
+            guard let status = probe(Int(event.ident), event.filter == write) else { return nil }
+            guard status.ready || status.eof else { return nil }
+            if event.flags & clear != 0 {
+                if note.reported == status.revision { return nil }
+                note.reported = status.revision
+            }
+            if status.eof { event.flags |= 0x8000 }
+            event.data = status.data
+        case timer:
+            guard let due = note.due, now >= due else { return nil }
+            let elapsed = now - due
+            let count = elapsed / note.interval
+            event.data = min(count, UInt64(Int64.max) - 1) + 1
+            let delta = note.interval - (elapsed % note.interval)
+            note.due = delta <= .max - now ? now + delta : nil
+        case user:
+            guard note.triggered else { return nil }
+            if event.flags & clear != 0 { note.triggered = false }
+        default: return nil
+        }
+        if event.flags & dispatch != 0 { note.enabled = false }
+        return event
+    }
+
+    static func call(_ index: Int, _ r: UserFrame, wait: inout Wait, wakeAt: inout UInt64?,
+                     retry: Bool, now: UInt64, hz: UInt64, probe: Probe) -> ResultCode? {
+        access { pool in
+            pool.queues[index].scan(r, wait: &wait, wakeAt: &wakeAt, retry: retry,
+                                   now: now, hz: hz, probe: probe)
+        }
+    }
+
+    private mutating func scan(_ r: UserFrame, wait: inout Wait, wakeAt: inout UInt64?,
+                               retry: Bool, now: UInt64, hz: UInt64, probe: Probe) -> ResultCode? {
+        let changes = r.x2 & 0xffff_ffff, outputs = r.x4 & 0xffff_ffff
+        guard changes <= 1024, outputs <= 0x7fff_ffff else { return .error(22) }
+        guard r.x1 <= .max - changes * 64, r.x3 <= .max - min(outputs, 1024) * 64 else { return .error(14) }
+        var n: UInt64 = 0
+        if retry {
+            guard wait.id == id else { return .error(9) }
+        } else {
+            wait = Wait(id: id)
+            if r.x5 != 0 {
+                guard let (sec, ns) = UserSpace.read(r.x5, 16, { bytes in
+                    var s: UInt64 = 0, ns: UInt64 = 0
+                    for j in 0..<8 {
+                        s |= UInt64(bytes[j]) << (8 * j)
+                        ns |= UInt64(bytes[j + 8]) << (8 * j)
+                    }
+                    return (s, ns)
+                }) else { return .error(14) }
+                guard ns < 1_000_000_000, let a = Self.ticks(sec, units: 1, hz: hz),
+                      let b = Self.ticks(ns, units: 1_000_000_000, hz: hz),
+                      a <= .max - now, b <= .max - now - a else { return .error(22) }
+                wait.end = now + a + b
+            }
+            for i in 0..<changes {
+                guard var event = Event.load(r.x1 + i * 64) else { return .error(14) }
+                let error = change(event, now, hz, probe)
+                if error == 0 && event.flags & Self.receipt == 0 { continue }
+                guard n < outputs else { return .error(error == 0 ? 22 : error) }
+                event.flags = 0x4000
+                event.data = error
+                guard event.store(r.x3 + n * 64) else { return .error(14) }
+                n += 1
+            }
+            if n > 0 || outputs == 0 { return .value(n) }
+        }
+        wakeAt = wait.end
+        let first = cursor
+        for offset in 0..<notes.count {
+            let i = (first + offset) % notes.count
+            guard var note = notes[i], note.enabled else { continue }
+            if let event = Self.sample(&note, now, probe) {
+                guard event.store(r.x3 + n * 64) else { return .error(14) }
+                notes[i] = event.flags & Self.once == 0 ? note : nil
+                n += 1
+                cursor = (i + 1) % notes.count
+                if n == outputs { break }
+            } else if let due = note.due {
+                wakeAt = min(wakeAt ?? due, due)
+            }
+        }
+        if n > 0 || (wait.end ?? .max) <= now { return .value(n) }
+        return nil
+    }
+}

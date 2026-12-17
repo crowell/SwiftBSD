@@ -1,6 +1,6 @@
 // FreeBSD 15.2 LP64 ABI. Encode fields explicitly, including zero padding,
 // without copying Swift object representations across the user boundary.
-private extension MutableSpan where Element == UInt8 {
+extension MutableSpan where Element == UInt8 {
     mutating func put(_ offset: Int, _ value: UInt64, width: Int = 8) {
         for i in 0..<width {
             self[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i))
@@ -500,6 +500,7 @@ struct Filesystem {
         case local(Int, uid: UInt32, gid: UInt32)
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
+        case kqueue(Int)
 
         var baseIndex: Int? {
             switch self {
@@ -562,6 +563,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local(let index, _, _): UInt64(320 + index)
             #endif
+            case .kqueue(let i): UInt64(1024 + i)
             case .channel(let index, _, _): UInt64(256 + index)
             }
         }
@@ -596,7 +598,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
             #endif
-            case .channel: 5
+            case .channel, .kqueue: 5
             default: 1
             }
         }
@@ -621,6 +623,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             if case .local = self { return true }
             #endif
+            if case .kqueue = self { return true }
             if case .channel = self { return true }
             return device
         }
@@ -646,6 +649,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 0o140666
             #endif
+            case .kqueue: 0
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
             case .dir(.tmp), .dir(.varTmp): 0o041777
             case .dir(.run), .dir(.log), .dir(.msgs), .dir(.data): 0o040755
@@ -1056,6 +1060,7 @@ struct Filesystem {
                 case .local(let i, _, _):
                     if let inode = table.local.close(i) { table.volume[inode].opens -= 1 }
                 #endif
+                case .kqueue(let i): Kqueue.release(i)
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
                 default: break
@@ -1117,8 +1122,15 @@ struct Filesystem {
         return Table.file(handle.slot)?.node
     }
 
+    private var queueFDs = 0
     private mutating func close(_ fd: Int) {
         guard let handle = descriptors[fd] else { return }
+        if queueFDs > 0 {
+            if case .kqueue = node(fd) { queueFDs -= 1 }
+            for i in 0..<descriptors.count {
+                if case .kqueue(let index) = node(i) { Kqueue.detach(index, fd: fd) }
+            }
+        }
         descriptors[fd] = nil
         Table.release(handle.slot)
     }
@@ -1129,7 +1141,10 @@ struct Filesystem {
         if case .scratch(let i) = cwd { Table.withVolume { $0[i].opens += 1 } }
         for fd in 0..<descriptors.count {
             guard let handle = descriptors[fd] else { continue }
-            if handle.closeOnFork { descriptors[fd] = nil }
+            if queueFDs > 0, case .kqueue = node(fd) {
+                descriptors[fd] = nil
+                queueFDs -= 1
+            } else if handle.closeOnFork { descriptors[fd] = nil }
             else { Table.retain(handle.slot) }
         }
     }
@@ -1200,6 +1215,7 @@ struct Filesystem {
         for i in target..<descriptorLimit where fixed || descriptors[i] == nil {
             if fixed { close(i) }
             Table.retain(handle.slot)
+            if case .kqueue = node(source) { queueFDs += 1 }
             descriptors[i] = Descriptor(slot: handle.slot, closeOnExec: cloexec, closeOnFork: clofork)
             return .value(UInt64(i))
         }
@@ -1832,6 +1848,45 @@ struct Filesystem {
         return .value(UInt64(count))
     }
 
+    private mutating func newQueue(_ flags: UInt64) -> ResultCode {
+        guard flags & ~1 == 0 else { return .error(22) } // KQUEUE_CLOEXEC
+        for fd in 0..<descriptorLimit where descriptors[fd] == nil {
+            guard let slot = Table.available(), let index = Kqueue.allocate() else { return .error(23) }
+            install(.kqueue(index), flags: (flags == 1 ? Self.closeOnExec : 0) | 2, at: fd, slot: slot)
+            queueFDs += 1
+            return .value(UInt64(fd))
+        }
+        return .error(24)
+    }
+
+    private mutating func eventStatus(_ fd: Int, writing: Bool) -> Kqueue.Status? {
+        guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot) else { return nil }
+        if case .kqueue = file.node { return nil } // no recursion into the queue bank
+        if case .channel(let index, _, _) = file.node {
+            let status = Pipes.event(index, writing: writing)
+            return Kqueue.Status(data: status.data, eof: status.eof,
+                                 ready: status.ready, revision: status.revision)
+        }
+        if !file.node.stream {
+            let size = file.node.size
+            let remain = size - min(size, UInt64(file.offset))
+            return Kqueue.Status(data: writing ? 0 : remain, ready: writing || remain > 0)
+        }
+        let events: UInt16 = writing ? 4 : 1
+        let bits = readiness(fd, events) ?? 0
+        return Kqueue.Status(data: bits & events != 0 ? 1 : 0, eof: bits & 0x18 != 0, ready: bits & events != 0)
+    }
+
+    mutating func kevent(_ r: UserFrame, wait: inout Kqueue.Wait, wakeAt: inout UInt64?,
+                         retry: Bool, now: UInt64, hz: UInt64) -> ResultCode? {
+        guard let file = node(Int(Int32(truncatingIfNeeded: r.x0))) else { return .error(9) }
+        guard case .kqueue(let index) = file else { return .error(22) }
+        return Kqueue.call(index, r, wait: &wait, wakeAt: &wakeAt, retry: retry, now: now, hz: hz) {
+            eventStatus($0, writing: $1)
+        }
+    }
+
     // Shared, non-blocking readiness query for select and poll. A nil
     // result reports an interrupted terminal read to the syscall boundary.
     mutating func readiness(_ fd: Int, _ events: UInt16) -> UInt16? {
@@ -1852,6 +1907,9 @@ struct Filesystem {
         #if NETWORK && LOCAL_SOCKETS
         case .local(let i, _, _): return Table.access { $0.local.poll(i, events) }
         #endif
+        case .kqueue(let index):
+            let ready = Kqueue.readable(index, now: clock_ticks()) { eventStatus($0, writing: $1) }
+            return ready ? events & 0x41 : 0
         case .channel(let index, _, _): return Pipes.poll(index, events)
         case .console:
             var ready = events & 4 // synchronous output
@@ -2070,6 +2128,8 @@ struct Filesystem {
         case 209: return poll(r)
         case 5: return open(r.x0, at: -100, flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
         case 499: return open(r.x1, at: fd, flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3, uid: uid)
+        case 362: return newQueue(0)
+        case 583: return newQueue(r.x0 & 0xffff_ffff)
         case 135: return socketpair(r, uid: uid)
         case 542: return pair(r.x0, flags: UInt32(truncatingIfNeeded: r.x1), uid: uid, socket: false)
         case 27, 28, 29, 105, 118, 133, 134:

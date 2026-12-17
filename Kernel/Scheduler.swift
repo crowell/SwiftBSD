@@ -20,6 +20,7 @@ struct Scheduler {
         var mask: SignalState.Mask
         var saved: SignalState.Mask?
         var pending = SignalState.Mask()
+        var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
         var wakePending = false
     }
@@ -37,13 +38,14 @@ struct Scheduler {
         var tid: UInt64 { threadID ?? (100000 + process.pid) }
         var cursor = 0
         var peers = 0
+        var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
         var wakePending = false
         var thread: Thread {
             get {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block, saved: process.signals.saved,
-                       pending: process.signals.pending, umtx: umtx, wakePending: wakePending)
+                       pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending)
             }
             set {
                 threadID = newValue.tid
@@ -54,6 +56,7 @@ struct Scheduler {
                 process.signals.block = newValue.mask
                 process.signals.saved = newValue.saved
                 process.signals.pending = newValue.pending
+                eventWait = newValue.eventWait
                 umtx = newValue.umtx
                 wakePending = newValue.wakePending
             }
@@ -455,6 +458,17 @@ struct Scheduler {
             #endif
             case 202:
                 result = processInfo(r, current: task) ?? task.process.dispatch(r)
+            case 560: // kevent, consume changes only on the initial syscall
+                let check = task.process.fs.kevent(r, wait: &task.eventWait, wakeAt: &task.timeout,
+                                                    retry: retrying, now: clock_ticks(), hz: SystemInfo.frequency)
+                if !retrying && r.x2 != 0 { wakeIO() }
+                guard let check else {
+                    task.state = .io
+                    task.retry = true
+                    return
+                }
+                task.timeout = nil
+                result = check
             case 93, 209, 522, 545: // select, poll, pselect, ppoll
                 let mask = r.x8 == 522 ? r.x5 : r.x8 == 545 ? r.x3 : 0
                 if mask != 0 && !retrying {

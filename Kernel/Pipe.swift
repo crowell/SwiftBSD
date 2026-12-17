@@ -8,6 +8,8 @@ enum Pipes {
         var socket = false
         var receiveClosed = false
         var bytes = InlineArray<16384, UInt8>(repeating: 0)
+        var arrivals: UInt64 = 0
+        var drains: UInt64 = 0
         var head = 0
         var used = 0
 
@@ -72,6 +74,24 @@ enum Pipes {
         access { entries in
             precondition(entries[index].references > 0)
             entries[index].references -= 1
+            if entries[index].references == 0 {
+                entries[index ^ 1].arrivals &+= 1
+                entries[index].drains &+= 1
+            }
+        }
+    }
+
+    static func event(_ index: Int, writing: Bool) -> (data: UInt64, ready: Bool, eof: Bool, revision: UInt64) {
+        access { entries in
+            let peer = index ^ 1
+            let destination = writing ? peer : index
+            let eof = entries[peer].references == 0 || entries[destination].receiveClosed
+            if writing {
+                let space = entries[peer].bytes.count - entries[peer].used
+                return (UInt64(space), space >= (entries[index].socket ? 1 : pipeBuffer), eof, entries[peer].drains)
+            }
+            let count = entries[index].used
+            return (UInt64(count), count > 0, eof, entries[index].arrivals)
         }
     }
 
@@ -98,9 +118,15 @@ enum Pipes {
         return access { entries in
             guard entries[index].socket else { return .error(38) }
             guard entries[index ^ 1].references > 0 else { return .error(57) }
-            if how != 0 { entries[index ^ 1].receiveClosed = true }
+            if how != 0 {
+                entries[index ^ 1].receiveClosed = true
+                entries[index ^ 1].arrivals &+= 1
+                entries[index ^ 1].drains &+= 1
+            }
             if how != 1 {
                 entries[index].receiveClosed = true
+                entries[index].arrivals &+= 1
+                entries[index].drains &+= 1
                 entries[index].used = 0
                 entries[index].head = 0
             }
@@ -125,6 +151,7 @@ enum Pipes {
             if !peek {
                 entries[index].head = (head + n) % capacity
                 entries[index].used -= n
+                if n > 0 { entries[index].drains &+= 1 }
             }
             return .value(UInt64(n))
         }
@@ -171,6 +198,7 @@ enum Pipes {
             if n == 0 || (!entries[index].socket && count <= pipeBuffer && n < count) { return .error(35) }
             guard stage(&entries[peer], n) else { return .error(14) }
             entries[peer].used += n
+            entries[peer].arrivals &+= 1
             return .value(UInt64(n))
         }
     }
@@ -209,6 +237,7 @@ enum Pipes {
             if io.flags & 2 == 0 {
                 entries[index].head = (head + n) % capacity
                 entries[index].used -= n
+                if n > 0 { entries[index].drains &+= 1 }
             }
             return .value(UInt64(n))
         }
