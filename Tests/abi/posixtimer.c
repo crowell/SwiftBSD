@@ -44,9 +44,10 @@ stopped_timer(int signo, int catch_cont)
     if (child == 0) {
         struct sigaction sa = { .sa_sigaction = capture, .sa_flags = SA_SIGINFO };
         struct sigevent event = { .sigev_notify = SIGEV_THREAD_ID, .sigev_signo = signo };
-        // Give FreeBSD's tick-rounded callout a safety margin. An early
-        // callback on a stopped process may defer rearming until SIGCONT.
-        struct itimerspec spec = {{0, 0}, {0, 150010000}};
+        // Keep a notification pending even if the VM is descheduled
+        // between arming the timer and stopping this thread. Separate
+        // one-shot cases below check delivery and automatic disarming.
+        struct itimerspec spec = {{0, 100000000}, {0, 250000000}};
         long tid;
         int id;
         caught = 0;
