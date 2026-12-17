@@ -4,7 +4,7 @@
 // re-enters user mode or depends on the instruction that issued the trap.
 struct Scheduler {
     private enum State {
-        case ready, io, waiting, timer(UInt64), zombie(UInt16)
+        case ready, io, waiting, suspended, timer(UInt64), zombie(UInt16)
     }
 
     private struct Task {
@@ -47,6 +47,7 @@ struct Scheduler {
             child.process.ppid = pid
             child.process.pid = UInt64(i + 1)
             child.process.fs.onFork()
+            child.process.signals.onFork()
             child.firstRun = true
             ResultCode.value(0).apply(to: &child.frame)
             #if arch(x86_64)
@@ -118,11 +119,60 @@ struct Scheduler {
         }
     }
 
+    // A blocked task owns a complete trap frame. Interrupt the call before
+    // the signal frame is staged on the task's own user stack.
+    private mutating func post(_ signal: UInt64, to index: Int) {
+        guard var target = slots[index] else { return }
+        if case .zombie = target.state { return }
+        target.process.signals.post(signal)
+        if target.process.signals.ready {
+            switch target.state {
+            case .io, .waiting, .timer, .suspended:
+                let result: ResultCode = target.frame.x8 == 244 ? .value(4) : .error(4)
+                result.apply(to: &target.frame)
+                target.state = .ready
+                target.retry = false
+                target.timeout = nil
+            default: break
+            }
+        }
+        slots[index] = target
+    }
+
+    private mutating func kill(_ r: UserFrame, _ process: inout Process) -> ResultCode {
+        let id = Int64(Int32(truncatingIfNeeded: r.x0))
+        let signal = r.x1 & 0xffff_ffff
+        guard signal <= 128 else { return .error(22) }
+        if r.x8 == 433 && id != -1 && id != process.pid { return .error(3) }
+        func matches(_ target: Process) -> Bool {
+            if r.x8 == 433 { return target.pid == process.pid }
+            switch id {
+            case 0: return target.group == process.group
+            case -1: return target.pid > 1 && target.pid != process.pid
+            case ..<(-1): return target.group == -id
+            default: return target.pid == id
+            }
+        }
+        var matched = false, denied = false
+        if matches(process) {
+            process.signals.post(signal)
+            matched = true
+        }
+        for i in 0..<slots.count {
+            guard let target = slots[i]?.process, matches(target) else { continue }
+            if process.uid != 0 && target.uid != process.uid { denied = true; continue }
+            post(signal, to: i)
+            matched = true
+        }
+        return matched ? .value(0) : .error(denied ? 1 : 3)
+    }
+
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
         task.process.fs.onExit()
         let pid = task.process.pid
         UserSpace.destroy(Int(pid) - 1)
         task.state = .zombie(status)
+        if task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
         for i in 0..<slots.count {
             if slots[i]?.process.ppid == pid { slots[i]?.process.ppid = UInt64(root + 1) }
             if case .waiting = slots[i]?.state { slots[i]?.state = .ready }
@@ -136,6 +186,10 @@ struct Scheduler {
             if let (va, size) = task.process.inheritZero { UserSpace.clearOnFork(va, size) }
         }
         for _ in 0..<32 {
+            if !task.retry, let signal = task.process.signals.deliver(&task.frame) {
+                finish(&task, signal)
+                return
+            }
             if !task.retry, let signal = Process.trap(&task.frame, isChild: task.process.pid != root + 1) {
                 finish(&task, signal)
                 return
@@ -156,6 +210,18 @@ struct Scheduler {
                     return
                 }
                 result = status
+            case 37, 433:
+                result = kill(r, &task.process)
+            case 341: // sigsuspend
+                if let error = task.process.signals.suspend(r.x0) { result = error }
+                else if task.process.signals.ready { result = .error(4) }
+                else {
+                    task.state = .suspended
+                    return
+                }
+            case 417:
+                if let failure = task.process.signals.restore(&task.frame) { failure.apply(to: &task.frame) }
+                continue
             case 59:
                 if let failure = task.process.exec(&task.frame) { failure.apply(to: &task.frame) }
                 else { task.execed = true; wakeIO() }
@@ -203,6 +269,8 @@ struct Scheduler {
                 return
             default:
                 result = task.process.dispatch(r)
+                if case .error(32) = result { task.process.signals.post(13) }
+                if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
                 if case .error(35) = result, task.process.fs.shouldBlock(r) {
                     task.state = .io
                     task.retry = true

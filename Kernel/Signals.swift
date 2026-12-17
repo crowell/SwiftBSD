@@ -1,5 +1,5 @@
-// FreeBSD LP64 signal-disposition and mask state. Delivery of asynchronous
-// signals is separate and is not yet supported.
+// FreeBSD LP64 signal masks, dispositions and coalesced standard signals.
+// Frames travel through a read-only, executable trampoline in user mode.
 struct SignalState {
     private struct Mask {
         var lo: UInt64 = 0
@@ -13,6 +13,82 @@ struct SignalState {
     }
     private var actions = InlineArray<128, Action>(repeating: Action())
     private var block = Mask()
+    private var pending = Mask()
+    private var saved: Mask?
+
+    private func ignored(_ signal: UInt64) -> Bool {
+        let handler = actions[Int(signal - 1)].handler
+        if handler != 0 { return handler == 1 }
+        switch signal {
+        case 16, 19, 20, 28, 29: return true
+        default: return false
+        }
+    }
+
+    private mutating func remove(_ signal: UInt64) {
+        if signal <= 64 { pending.lo &= ~(1 << (signal - 1)) }
+        else { pending.hi &= ~(1 << (signal - 65)) }
+    }
+
+    var ready: Bool {
+        (pending.lo & ~block.lo) != 0 || (pending.hi & ~block.hi) != 0
+    }
+
+    mutating func post(_ signal: UInt64) {
+        guard signal > 0, signal <= 128, !ignored(signal) else { return }
+        if signal <= 64 { pending.lo |= 1 << (signal - 1) }
+        else { pending.hi |= 1 << (signal - 65) }
+    }
+
+    mutating func onFork() {
+        pending = Mask()
+        saved = nil
+    }
+
+    mutating func suspend(_ address: UInt64) -> ResultCode? {
+        guard let mask = UserSpace.read(address, 16, {
+            Mask(lo: $0.littleWord(at: 0) & ~Mask.unmaskable, hi: $0.littleWord(at: 8))
+        }) else { return .error(14) }
+        saved = block
+        block = mask
+        return nil
+    }
+
+    // Called before returning to user mode. Return a terminating signal
+    // when the default action is fatal or a handler cannot be installed.
+    mutating func deliver(_ r: inout UserFrame) -> UInt16? {
+        while ready {
+            let lo = pending.lo & ~block.lo
+            let signal = UInt64(lo != 0 ? lo.trailingZeroBitCount + 1 :
+                               (pending.hi & ~block.hi).trailingZeroBitCount + 65)
+            remove(signal)
+            if ignored(signal) { continue }
+            let index = Int(signal - 1)
+            let action = actions[index]
+            if action.handler == 0 { return UInt16(signal) }
+            let old = saved ?? block
+            saved = nil
+            guard SignalFrame.deliver(&r, handler: action.handler, signal: signal,
+                                      maskLo: old.lo, maskHi: old.hi, trampoline: UserSpace.trampoline)
+            else { return 11 }
+            if action.flags & 4 != 0 { actions[index] = Action() }
+            block.lo |= action.mask.lo
+            block.hi |= action.mask.hi
+            if action.flags & 16 == 0 {
+                if signal <= 64 { block.lo |= 1 << (signal - 1) }
+                else { block.hi |= 1 << (signal - 65) }
+            }
+            return nil
+        }
+        return nil
+    }
+
+    mutating func restore(_ r: inout UserFrame) -> ResultCode? {
+        let address = r.x0
+        guard let (lo, hi) = SignalFrame.restore(&r, address: address) else { return .error(22) }
+        block = Mask(lo: lo & ~Mask.unmaskable, hi: hi)
+        return nil
+    }
 
     mutating func onExec() {
         for i in 0..<actions.count where actions[i].handler != 1 { actions[i] = Action() }
@@ -20,6 +96,11 @@ struct SignalState {
 
     mutating func call(_ r: UserFrame) -> ResultCode? {
         switch r.x8 {
+        case 343: // sigpending
+            return UserSpace.write(r.x0, 16) {
+                $0.storeWord(pending.lo, at: 0)
+                $0.storeWord(pending.hi, at: 8)
+            } ? .value(0) : .error(14)
         case 340: // sigprocmask
             var next = block
             if r.x1 != 0 {
@@ -67,6 +148,7 @@ struct SignalState {
                 $0.storeWord(old.mask.hi, at: 20)
             }) { return .error(14) }
             actions[index] = next
+            if ignored(r.x0) { remove(r.x0) }
             return .value(0)
         default: return nil
         }

@@ -11,7 +11,7 @@ SWIFTFLAGS = $(SAFE) -target aarch64-none-none-elf -enable-experimental-feature 
     -wmo -Osize -no-allocations -Xllvm -mattr=+strict-align -module-cache-path .build/cache \
     -import-objc-header Arch/platform.h -module-name SwiftBSD
 KERNEL = $(wildcard Kernel/*.swift)
-OBJS = .build/time.o .build/boot.o .build/switch.o .build/guest.o
+OBJS = .build/sigtramp.o .build/time.o .build/boot.o .build/switch.o .build/guest.o
 QEMU_DEP = $(if $(filter .build/utm-qemu,$(QEMU)),$(QEMU))
 UTM = /Applications/UTM.app/Contents/Frameworks
 .PHONY: all run verify clean test shell smoke
@@ -59,14 +59,21 @@ clean:
 .build/test-%: Tests/%Tests.swift Kernel/%.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
 .build/test-InitialStack: Kernel/ELF.swift
+.build/test-ELF: Kernel/Executable.swift Kernel/World.swift Kernel/InitialStack.swift
+.build/test-ARM64SignalFrame: SIGNAL_FLAG = -DTEST_ARM64_SIGNAL
+.build/test-AMD64SignalFrame: SIGNAL_FLAG = -DTEST_AMD64_SIGNAL
+.build/test-ARM64SignalFrame .build/test-AMD64SignalFrame: .build/test-%: Tests/%Tests.swift Kernel/%.swift Arch/platform.h | .build
+	$(HOST_SWIFTC) $(SAFE) $(SIGNAL_FLAG) -import-objc-header Arch/platform.h -module-cache-path .build/host-cache $(filter %.swift,$^) -o $@
 
-test: .build/test-FrameAllocator .build/test-Pipe .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
+test: .build/test-ARM64SignalFrame .build/test-AMD64SignalFrame .build/test-FrameAllocator .build/test-Pipe .build/test-ProcessInfo .build/test-SystemInfo .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
 	.build/test-AnonymousMemory
 	.build/test-Pipe
 	.build/test-FrameAllocator
 	.build/test-SystemInfo
 	.build/test-ProcessInfo
-	.build/test-ELF .build/rescue
+	.build/test-ARM64SignalFrame
+	.build/test-AMD64SignalFrame
+	.build/test-ELF .build/rescue .build/world.bin
 	.build/test-InitialStack
 	.build/test-DeviceTree
 	.build/test-Filesystem .build/world.bin

@@ -93,7 +93,7 @@ struct Process {
     var group: UInt64 = 0
     private var login = false
     let uid: UInt64
-    private var signals = SignalState()
+    var signals = SignalState()
 
     init(path: StaticString, asInit: Bool = false) {
         pid = asInit ? 1 : 2

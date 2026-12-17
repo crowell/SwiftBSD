@@ -1,4 +1,28 @@
 import Foundation
+import Synchronization
+
+// Host substitutes for the immutable world image and page mapper. Keep the
+// production ELF, interpreter selection and initial stack logic under test.
+enum Platform {
+    static let world = Mutex([UInt8]())
+    static var machine: UInt16 {
+        world.withLock { UInt16($0[4]) | UInt16($0[5]) << 8 }
+    }
+    static func withWorld<T>(_ body: (Span<UInt8>) -> T) -> T {
+        let snapshot = world.withLock { $0 }
+        return body(snapshot.span)
+    }
+}
+
+enum UserSpace {
+    static func load(_ image: ELFImage, _ bytes: Span<UInt8>,
+                     linker: ELFImage? = nil, library: Span<UInt8>? = nil) -> Bool {
+        precondition(!bytes.isEmpty && image.entry < ELFImage.linkerBase)
+        guard image.interpreted else { return linker == nil && library == nil }
+        guard let linker, let library else { return false }
+        return !library.isEmpty && !linker.interpreted && linker.base == ELFImage.linkerBase
+    }
+}
 
 private extension Array where Element == UInt8 {
     mutating func put(_ offset: Int, _ value: UInt64, width: Int = 8) {
@@ -113,6 +137,51 @@ struct ELFTests {
         reject(176 + 40, UInt64.max - 0x1140) // relocated address wraps
     }
 
+    static func testWorld(_ image: [UInt8]) {
+        Platform.world.withLock { $0 = image }
+        let machine = Platform.machine
+        precondition(machine == 183 || machine == 62)
+        let linker = World.withFile("/libexec/ld-elf.so.1") {
+            ELFImage.parse($0, machine: machine, linker: true)
+        }!!
+        var programs = 0
+        var scripts = Set<String>()
+        for i in 0..<World.count {
+            let loaded = World.withEntry(i) { path, bytes -> Bool in
+                let name = String(decoding: (0..<path.count).map { path[$0] }, as: UTF8.self)
+                guard name.hasPrefix("/bin/") || name.hasPrefix("/sbin/") || name.hasPrefix("/usr/bin/")
+                else { return true }
+                var args = ExecArguments()
+                precondition(args.append(path, environment: false))
+                precondition(args.stageScript(bytes, path: path) == nil)
+                if args.shellScript { scripts.insert(name) } else { programs += 1 }
+                guard let app = Executable.load(bytes, shellScript: args.shellScript) else { return false }
+                precondition(app.image.interpreted && app.start == linker.entry)
+                var page = [UInt8](repeating: 0, count: 4096)
+                let base: UInt64 = 0x07ff_f000
+                var stack = page.mutableSpan
+                precondition(InitialStack.make(&stack, base: base, image: app.image, arguments: args) == base)
+                func word(_ offset: Int) -> UInt64 {
+                    page[offset..<(offset + 8)].reversed().reduce(0) { $0 << 8 | UInt64($1) }
+                }
+                let argc = Int(word(0))
+                if name == "/bin/freebsd-version" { precondition(argc == 2) }
+                if name == "/usr/bin/rot13" { precondition(argc == 3) }
+                // The dynamic linker owns initial PC. AT_ENTRY names the executable.
+                let aux = 8 * (argc + 3)
+                var values = [UInt64: UInt64]()
+                for slot in stride(from: aux, to: aux + 40 * 16, by: 16) {
+                    if word(slot) == 0 { break }
+                    values[word(slot)] = word(slot + 8)
+                }
+                return values[3] == app.image.phdr && values[7] == linker.base && values[9] == app.image.entry
+            }
+            precondition(loaded == true, "failed to stage world entry \(i)")
+        }
+        precondition(programs > 0 && scripts.isSuperset(of: ["/bin/freebsd-version", "/usr/bin/rot13"]))
+        print("FreeBSD ELF machine \(machine) staged \(programs) dynamic programs and \(scripts.count) scripts")
+    }
+
     static func main() throws {
         dynamicTests()
         let bytes = fixture()
@@ -177,12 +246,19 @@ struct ELFTests {
         precondition(ELFImage.parse(amd64.span, machine: 3) == nil)
         print("ELF parser tests passed")
 
-        // Optional positional arguments: arm64 image, then amd64 image.
-        for (path, machine) in zip(CommandLine.arguments.dropFirst(), [UInt16(183), 62]) {
+        // Optional positional arguments are static rescue images or packed worlds.
+        for path in CommandLine.arguments.dropFirst() {
             let binary = Array(try Data(contentsOf: URL(fileURLWithPath: path)))
+            precondition(binary.count >= 64)
+            if binary.starts(with: "SBD1".utf8) {
+                testWorld(binary)
+                continue
+            }
+            let machine = UInt16(binary[18]) | UInt16(binary[19]) << 8
             guard let real = ELFImage.parse(binary.span, machine: machine) else {
                 fatalError("unsupported static FreeBSD image at \(path)")
             }
+            precondition(!real.interpreted && real.base == 0)
             precondition(ELFImage.parse(binary.span, machine: machine == 62 ? 183 : 62) == nil)
             let loads = (0..<real.phnum).compactMap { real.segment(at: $0, in: binary.span) }
             precondition(!loads.isEmpty)

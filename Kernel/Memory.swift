@@ -80,6 +80,7 @@ enum UserSpace {
     private static let high = low + 4096
     private static let scratch = high + 4096
     private static let end: UInt64 = 0x0800_0000
+    static let trampoline = AnonymousMemory.upperBound
     private static let stack = end - (2 << 20)
     private static let block: UInt64 = 2 << 20
     private static let page: UInt64 = 4096
@@ -298,7 +299,9 @@ enum UserSpace {
     static func load(_ image: ELFImage, _ bytes: Span<UInt8>,
                      linker: ELFImage? = nil, library: Span<UInt8>? = nil) -> Bool {
         guard let pages = required(image, bytes, linker: false) else { return false }
-        var needed = pages + Int((end - stack) / page)
+        let codeSize = trampoline_length()
+        guard codeSize > 0, codeSize <= page else { return false }
+        var needed = pages + Int((end - stack) / page) + 1
         if let linker {
             guard let library, let extra = required(linker, library, linker: true) else { return false }
             needed += extra
@@ -308,7 +311,9 @@ enum UserSpace {
         install(image, bytes)
         if let linker, let library { install(linker, library) }
         map(stack, end, 3)
+        map(trampoline, trampoline + page, 5)
         flush_tlb()
+        RAM.copy(from: trampoline_address(), to: alias + trampoline, count: codeSize)
         sync_code()
         return true
     }

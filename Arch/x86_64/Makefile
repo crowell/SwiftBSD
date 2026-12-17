@@ -16,7 +16,7 @@ SWIFTFLAGS = -swift-version 6 -strict-memory-safety -warnings-as-errors -parse-a
     -import-objc-header Arch/platform.h -module-name SwiftBSD
 KERNEL = $(wildcard Kernel/*.swift)
 MACHINE = $(filter $(OUT)/utm-qemu,$(QEMU_X86))
-PLATFORM = $(OUT)/time.o $(OUT)/entry.o $(OUT)/guest.o $(OUT)/switch.o
+PLATFORM = $(OUT)/sigtramp.o $(OUT)/time.o $(OUT)/entry.o $(OUT)/guest.o $(OUT)/switch.o
 BOOT = $(QEMU_X86) $(QFLAGS) -drive file=$<,format=raw,if=ide,snapshot=on
 
 .DELETE_ON_ERROR:
@@ -40,7 +40,7 @@ $(OUT)/rescue: Tools/fetch-rescue.sh | $(OUT)
 $(OUT)/guest.o: $(OUT)/world.bin $(OUT)/rescue
 $(OUT)/%.o: $(ARCH)/%.S | $(OUT)
 	$(CLANG) -target x86_64-none-none-elf -c $< -o $@
-$(OUT)/switch.o: Arch/amd64abi/switch.S | $(OUT)
+$(OUT)/switch.o $(OUT)/sigtramp.o: $(OUT)/%.o: Arch/amd64abi/%.S | $(OUT)
 	$(CLANG) -target x86_64-none-none-elf -c $< -o $@
 
 $(OUT)/shell.o: MODE = -DINTERACTIVE

@@ -28,3 +28,5 @@ word clock_frequency(void);
 word clock_rtc(void);
 unsigned char uart_ready(void);
 word clock_wait(word deadline);
+word trampoline_address(void);
+word trampoline_length(void);

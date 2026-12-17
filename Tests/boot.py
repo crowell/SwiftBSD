@@ -9,7 +9,10 @@ single_user = sys.argv[1] == "--init"
 argv = sys.argv[2:] if single_user else sys.argv[1:]
 commands = (b'echo "shell=$((13*7))"\n/rescue/echo external\n/bin/ls -1 /\n'
             b'/bin/cat /etc/motd\necho status=$?\n/usr/bin/uname -sr\n')
-commands += (b'/bin/freebsd-version -u\n/usr/bin/rot13 < /etc/motd\n'
+commands += (b"trap 'echo caught-USR1' USR1; kill -USR1 $$; echo resumed=$?\n"
+             b'/bin/sleep 0.3 & bg=$!; wait $bg; echo waited=$?\n'
+             b'/bin/sleep 30 & bg=$!; kill -KILL $bg; wait $bg; echo killed=$?\n'
+             b'/bin/freebsd-version -u\n/usr/bin/rot13 < /etc/motd\n'
              b'/bin/cat /etc/pwd.db | /bin/cat | /usr/bin/wc -c\n'
              b"/bin/sh -c 'echo $(/bin/echo nested | /usr/bin/tr a-z A-Z)'\n"
              b'/bin/echo piped | /usr/bin/tr a-z A-Z | /bin/cat\n'
@@ -66,7 +69,8 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         required = [b"hello SwiftBSD", b"FreeBSD shell", b"42", b"/"]
     required += [b"shell=91", b"external", b"etc", b"rescue", b"Welcome to SwiftBSD.",
                  b"status=0", b"FreeBSD 15.2-RELEASE", b"PIPED", b"first", b"second",
-                 b"removed=0", b"slept=0", b"15.2-RELEASE", b"Jrypbzr gb FjvsgOFQ.", b"NESTED"]
+                 b"removed=0", b"slept=0", b"caught-USR1", b"resumed=0", b"waited=0", b"killed=137",
+                 b"15.2-RELEASE", b"Jrypbzr gb FjvsgOFQ.", b"NESTED"]
     if b"40960" not in [line.strip() for line in lines]:
         sys.exit("Pipeline lost data crossing the 16 KiB pipe capacity")
     for expected in required:
