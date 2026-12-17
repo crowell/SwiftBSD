@@ -2907,6 +2907,22 @@ struct Filesystem {
         if let pinned, pinned.mount != entry.mount || pinned.inode != entry.inode {
             return .error(11) // EDEADLK
         }
+        #if PACKAGES && XFCE
+        // pkg tries to prune ancestors while uninstalling a port. Check
+        // both halves of the merged directory before deciding whether
+        // its immutable backing prevents removal of an empty directory.
+        if case .dir(.base) = entry, let dir = entry.directory, dir.writableParent != nil,
+           dir.parent.writableParent != nil {
+            if let e = Node.dir(dir.parent).access(3, uid: uid, groups: groups) { return .error(e) }
+            var empty = true
+            dir.visit { name, _ in
+                if name.equals(".") || name.equals("..") { return true }
+                empty = false
+                return false
+            }
+            if !empty { return .error(66) } // ENOTEMPTY
+        }
+        #endif
         guard let index = entry.temporaryIndex else { return .error(30) }
         if let e = removalError(index, uid: uid) { return .error(e) }
         if directory && !Self.empty(index) { return .error(66) } // ENOTEMPTY
