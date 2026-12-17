@@ -569,6 +569,9 @@ struct Scheduler {
                 default: break
                 }
             }
+            #if ABI_GAPS
+            if case .error(let code) = result { task.process.info.observe(r.x8, code) }
+            #endif
             result.apply(to: &task.frame)
         }
     }

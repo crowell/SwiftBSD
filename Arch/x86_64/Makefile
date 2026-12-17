@@ -60,7 +60,7 @@ $(OUT)/%.elf: $(ARCH)/kernel.ld
 $(OUT)/%.bin: $(OUT)/%.elf
 	$(OBJCOPY) -O binary $< $@
 
-$(OUT)/Xfce.img $(OUT)/XfceSystem.img $(OUT)/VMXfce.img: LOADER_FLAGS = -DXFCE
+$(OUT)/Xfce.img $(OUT)/XfceSystem.img $(OUT)/XfceGaps.img $(OUT)/VMXfce.img: LOADER_FLAGS = -DXFCE
 $(OUT)/%.img: $(OUT)/%.bin $(ARCH)/loader.S $(ARCH)/preflight.inc $(ARCH)/Makefile
 	chunks=$$(( ($$(wc -c < $<) + 32767) / 32768 )); \
 	    $(CLANG) -target x86_64-none-none-elf -DKERNEL_CHUNKS=$$chunks $(LOADER_FLAGS) -c $(ARCH)/loader.S -o $(OUT)/$*.loader.o
@@ -154,8 +154,9 @@ $(OUT)/system.o: PROFILE = $(SYSTEM_FLAGS)
 $(OUT)/desktop.o: PROFILE = $(SYSTEM_FLAGS) -DGRAPHICS
 $(OUT)/x11.o: PROFILE = $(X11_FLAGS)
 $(OUT)/xfce.o: PROFILE = $(X11_FLAGS) -DXFCE
+$(OUT)/xfce-gaps.o: PROFILE = $(XFCE_SYSTEM_FLAGS) -DABI_GAPS
 $(OUT)/xfce-system.o: PROFILE = $(XFCE_SYSTEM_FLAGS)
-$(OUT)/xfce-system.o $(OUT)/xfce.o $(OUT)/x11.o $(OUT)/net.o $(OUT)/system.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
+$(OUT)/xfce-gaps.o $(OUT)/xfce-system.o $(OUT)/xfce.o $(OUT)/x11.o $(OUT)/net.o $(OUT)/system.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 $(OUT)/Xfce.elf: $(DEVICE_OBJS) $(OUT)/xfce.o $(OUT)/display.o
 $(OUT)/X11.elf: $(DEVICE_OBJS) $(OUT)/x11.o $(OUT)/display.o
@@ -213,3 +214,9 @@ $(OUT)/XfceSystem.elf: $(DEVICE_OBJS) $(OUT)/xfce-system.o $(OUT)/display.o
 xfce-system: XFCE_DISPLAY = --hold --data-disk "$(DATA_DISK)"
 xfce-system smoke-xfce-system: $(OUT)/XfceSystem.img $(XFCE_IMAGE) $(MACHINE)
 	python3 -u Tools/desktop/smoke.py x86_64 --system --qemu "$(QEMU_X86)" $(XFCE_DISPLAY)
+
+$(OUT)/XfceGaps.elf: $(DEVICE_OBJS) $(OUT)/xfce-gaps.o $(OUT)/display.o
+.PHONY: gaps-xfce
+gaps-xfce: $(OUT)/XfceGaps.img $(XFCE_IMAGE) $(MACHINE)
+	python3 -u Tools/desktop/smoke.py x86_64 --system --kernel $< --qemu "$(QEMU_X86)"
+	python3 -B Tools/abi/gaps.py .build/xfce/amd64/session.log

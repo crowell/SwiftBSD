@@ -457,7 +457,8 @@ check-xfce: smoke-xfce smoke-xfce-x86_64
 # Run the stock multiuser startup before launching the same Xfce session.
 .build/system-hvf.elf: .build/system.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
-.build/xfce-system.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
+.build/xfce-gaps.o: EXTRA_FLAGS += -DABI_GAPS
+.build/xfce-gaps.o .build/xfce-system.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
 	$(SWIFTC) $(SWIFTFLAGS) $(XFCE_SYSTEM_FLAGS) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 .build/xfce-system.elf: .build/xfce-system.o $(ARM_OBJS) .build/display.o Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
@@ -468,3 +469,16 @@ check-xfce: smoke-xfce smoke-xfce-x86_64
 xfce-system: XFCE_DISPLAY = --hold --data-disk "$(DATA_DISK)"
 xfce-system smoke-xfce-system: .build/xfce-system$(ARM_ACCEL_SUFFIX).elf $(XFCE_IMAGE) $(QEMU_DEP)
 	python3 -u Tools/desktop/smoke.py arm64 --system --accel $(ACCEL) --qemu "$(QEMU)" $(XFCE_DISPLAY)
+
+# Dedicated objects keep diagnostic output out of normal boot images.
+.build/xfce-gaps.elf: .build/xfce-gaps.o $(ARM_OBJS) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+.build/xfce-gaps-hvf.elf: .build/xfce-gaps.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+
+.PHONY: gaps-xfce gaps-xfce-x86_64
+gaps-xfce: .build/xfce-gaps$(ARM_ACCEL_SUFFIX).elf $(XFCE_IMAGE) $(QEMU_DEP)
+	python3 -u Tools/desktop/smoke.py arm64 --system --kernel $< --accel $(ACCEL) --qemu "$(QEMU)"
+	python3 -B Tools/abi/gaps.py .build/xfce/aarch64/session.log
+gaps-xfce-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile gaps-xfce

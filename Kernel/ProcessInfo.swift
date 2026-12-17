@@ -99,6 +99,32 @@ struct ProcessInfo {
 
     private var name = Command(repeating: 0)
 
+    #if ABI_GAPS
+    // Per executable, record the first ENOSYS and EOPNOTSUPP for each
+    // FreeBSD slot. Do not print arguments or dereference user addresses.
+    private var gaps = InlineArray<20, UInt64>(repeating: 0)
+    mutating func observe(_ number: UInt64, _ error: UInt64) {
+        guard number < 640 && (error == 78 || error == 45) else { return }
+        let index = Int(number / 64) + (error == 78 ? 0 : 10)
+        let bit = UInt64(1) << (number % 64)
+        guard gaps[index] & bit == 0 else { return }
+        gaps[index] |= bit
+        Console.write("[abi-gap ")
+        Console.hex(number)
+        Console.write(" ")
+        Console.hex(error)
+        Console.write(" ")
+        for i in 0..<name.count {
+            let ch = name[i]
+            if ch == 0 { break }
+            let printable = (48...57).contains(ch) || (65...90).contains(ch) ||
+                (97...122).contains(ch) || ch == 45 || ch == 46 || ch == 95
+            uart_write(printable ? ch : 95)
+        }
+        Console.write("]\n")
+    }
+    #endif
+
     #if GRAPHICS && STORAGE && MULTIUSER
     func named(_ command: String) -> Bool {
         let count = command.utf8Span.span.count
@@ -107,6 +133,9 @@ struct ProcessInfo {
     #endif
 
     mutating func rename(_ path: Span<UInt8>) {
+        #if ABI_GAPS
+        gaps = InlineArray<20, UInt64>(repeating: 0)
+        #endif
         var start = 0
         for i in 0..<path.count where path[i] == 47 { start = i + 1 }
         name = Command(repeating: 0)

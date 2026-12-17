@@ -75,3 +75,29 @@ the pinned release commit and FreeBSD main. Each checks out only the two input
 files from FreeBSD and never executes upstream scripts. Inspect the changed
 slots in the job log, implement or document any gaps, then review a regenerated
 baseline. The job does not update a pin automatically.
+
+## Observe unsupported calls during a real desktop boot
+
+Use a separate diagnostic kernel with a disposable disk and restricted QEMU
+network. Run one profile at a time in a checkout. Ordinary kernels omit the
+diagnostic code.
+
+```sh
+make gaps-xfce ACCEL=hvf
+make gaps-xfce-x86_64
+python3 -B Tools/abi/gaps.py .build/xfce/aarch64/session.log --json
+```
+
+Omit `ACCEL=hvf` for ARM64 software emulation. After a successful boot, the
+target groups serial markers by release slot and executable name. You can
+also parse the log from a failed boot. Each process reports the first
+ENOSYS and EOPNOTSUPP for each syscall number below 640 during normal
+syscall return. Fork inherits the seen bits and exec resets them. No user
+pointers or arguments appear in markers. Command names are truncated and
+sanitized. A regular smoke test overwrites the same per-CPU session log.
+
+This is a workload sample. An application can fall back after a failed
+feature probe, or fail for unrelated reasons. The report omits unsupported
+flags that return other errors, differences on successful calls and
+nonstandard return paths. Serial output can also contain guest text and
+is not a trusted audit log.

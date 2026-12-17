@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 import audit
+import gaps
 import freebsd as fb
 
 MASTER = """
@@ -117,6 +118,18 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual([n for n, _, _ in audit.routes(sample, {"call"})], [1, 3, 4, 5, 7])
         with self.assertRaises(ValueError):
             list(audit.routes(sample.replace("3...5", "LIMIT"), {"call"}))
+
+    def test_gap_markers(self):
+        slots = [["STD", "syscall", None], ["STD", "exit", None]]
+        log = (b"console[abi-gap 0x1 0x4e sh]\n[abi-gap 0x1 0x4e sh]\n"
+               b"[abi-gap 0x1 0x4e xfce4-panel]\n[abi-gap 0x1 0x2d sh]\n"
+               b"[abi-gap 0x1 0x4e control\x1b]\n[abi-gap 0x280 0x4e ignored]\n"
+               b"[abi-gap 0x2 0x4e new]\n")
+        self.assertEqual(gaps.observations(log, slots), [
+            dict(number=1, name="exit", error="EOPNOTSUPP", programs=["sh"]),
+            dict(number=1, name="exit", error="ENOSYS", programs=["sh", "xfce4-panel"]),
+            dict(number=2, name="unknown", error="ENOSYS", programs=["new"]),
+        ])
 
     def test_real_routes(self):
         release, _ = fb.unpin((audit.HERE / "baseline.json").read_text())
