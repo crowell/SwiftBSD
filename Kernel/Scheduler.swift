@@ -5,13 +5,54 @@
 struct Scheduler {
     private enum State {
         case ready, io, waiting, suspended, timer(UInt64), zombie(UInt16)
+        #if XFCE
+        case umtx(UInt64)
+        #endif
     }
+
+    #if XFCE
+    // Only the current register set is installed in Task. Other threads
+    // use the same address space, descriptor table and signal actions.
+    private struct Thread {
+        let pid: UInt64
+        let tid: UInt64
+        var frame: UserFrame
+        var state: State = .ready
+        var retry = false
+        var timeout: UInt64?
+        var mask: SignalState.Mask
+        var saved: SignalState.Mask?
+    }
+
+    private var threads = InlineArray<64, Thread?>(repeating: nil)
+    private var nextID: UInt64 = 100100
+    #endif
 
     private struct Task {
         var process: Process
         var frame: UserFrame
         var state = State.ready
         var retry = false
+        #if XFCE
+        var threadID: UInt64?
+        var tid: UInt64 { threadID ?? (100000 + process.pid) }
+        var cursor = 0
+        var thread: Thread {
+            get {
+                Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
+                       timeout: timeout, mask: process.signals.block, saved: process.signals.saved)
+            }
+            set {
+                threadID = newValue.tid
+                frame = newValue.frame
+                state = newValue.state
+                retry = newValue.retry
+                timeout = newValue.timeout
+                process.signals.block = newValue.mask
+                process.signals.saved = newValue.saved
+            }
+        }
+        #endif
         var execed = false
         var stopped = false
         #if GRAPHICS && STORAGE && MULTIUSER
@@ -143,6 +184,11 @@ struct Scheduler {
     }
 
     private mutating func wakeIO() {
+        #if XFCE
+        for i in 0..<threads.count {
+            if case .io = threads[i]?.state { threads[i]?.state = .ready }
+        }
+        #endif
         for i in 0..<slots.count {
             if case .io = slots[i]?.state { slots[i]?.state = .ready }
         }
@@ -230,6 +276,12 @@ struct Scheduler {
         #if GRAPHICS && STORAGE && MULTIUSER
         if task.desktopSession { Display.rootSession(false) }
         #endif
+        #if XFCE
+        discardThreads(task.process.pid)
+        for i in 0..<threads.count {
+            if case .waiting = threads[i]?.state { threads[i]?.state = .ready }
+        }
+        #endif
         task.process.fs.onExit()
         let pid = task.process.pid
         UserSpace.destroy(Int(pid) - 1)
@@ -288,6 +340,28 @@ struct Scheduler {
                     return
                 }
                 result = status
+            #if XFCE
+            case 431:
+                if r.x0 != 0 {
+                    _ = UserSpace.write(r.x0, 8) { $0.storeWord(1, at: 0) }
+                    wake(task.process.pid, r.x0, .max)
+                }
+                for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+                    task.thread = threads[i]!
+                    threads[i] = nil
+                    return
+                }
+                finish(&task, 0)
+                return
+            case 432:
+                let tid = task.tid
+                result = UserSpace.write(r.x0, 8) { $0.storeWord(tid, at: 0) } ? .value(0) : .error(14)
+            case 455:
+                result = startThread(task)
+            case 454:
+                guard let status = umtx(&task) else { return }
+                result = status
+            #endif
             case 37, 433:
                 result = kill(r, &task.process)
             case 341: // sigsuspend
@@ -312,6 +386,10 @@ struct Scheduler {
                         task.desktopSession = true
                         Display.rootSession(true)
                     }
+                    #endif
+                    #if XFCE
+                    discardThreads(task.process.pid)
+                    task.threadID = nil
                     #endif
                     task.execed = true
                     wakeIO()
@@ -397,8 +475,32 @@ struct Scheduler {
             let now = clock_ticks()
             var earliest: UInt64?
             var pendingIO = false
+            #if XFCE
+            for j in 0..<threads.count where threads[j] != nil {
+                Self.expire(&threads[j]!, now, &earliest, &pendingIO)
+            }
+            #endif
             for distance in 1...slots.count {
                 let i = (previous + distance) % slots.count
+                #if XFCE
+                guard slots[i] != nil, slots[i]?.stopped == false else { continue }
+                if case .zombie = slots[i]?.state { continue }
+                var current = slots[i]!.thread
+                Self.expire(&current, now, &earliest, &pendingIO)
+                let cursor = slots[i]!.cursor
+                for offset in 0..<threads.count {
+                    let j = (cursor + offset) % threads.count
+                    if threads[j]?.pid == current.pid, case .ready = threads[j]?.state {
+                        let ready = threads[j]!
+                        threads[j] = current
+                        current = ready
+                        slots[i]!.cursor = (j + 1) % threads.count
+                        break
+                    }
+                }
+                slots[i]!.thread = current
+                if case .ready = current.state { return i }
+                #else
                 guard let state = slots[i]?.state, slots[i]?.stopped == false else { continue }
                 switch state {
                 case .ready: return i
@@ -418,6 +520,7 @@ struct Scheduler {
                     earliest = min(earliest ?? deadline, deadline)
                 default: break
                 }
+                #endif
             }
             // The UART is polled. Bound input latency while a timer is pending.
             if let deadline = earliest {
@@ -466,3 +569,172 @@ struct Scheduler {
         }
     }
 }
+
+#if XFCE
+extension Scheduler {
+    private mutating func discardThreads(_ pid: UInt64) {
+        for i in 0..<threads.count where threads[i]?.pid == pid { threads[i] = nil }
+    }
+
+    private static func expire(_ thread: inout Thread, _ now: UInt64, _ earliest: inout UInt64?,
+                               _ pendingIO: inout Bool) {
+        let deadline: UInt64
+        switch thread.state {
+        case .io:
+            pendingIO = true
+            if TerminalDevice.ready() != 0 { thread.state = .ready; return }
+            guard let end = thread.timeout else { return }
+            deadline = end
+        case .timer(let end): deadline = end
+        case .umtx:
+            guard let end = thread.timeout else { return }
+            deadline = end
+        default: return
+        }
+        guard deadline <= now else {
+            earliest = min(earliest ?? deadline, deadline)
+            return
+        }
+        switch thread.state {
+        case .timer: ResultCode.value(0).apply(to: &thread.frame)
+        case .umtx:
+            ResultCode.error(60).apply(to: &thread.frame)
+            thread.retry = false
+            thread.timeout = nil
+        default: break
+        }
+        thread.state = .ready
+    }
+
+    private mutating func startThread(_ task: Task) -> ResultCode {
+        let r = task.frame
+        guard r.x1 == 104 else { return .error(22) }
+        guard let (pc, arg, base, size, tls, child, parent, flags) = UserSpace.read(r.x0, r.x1, {
+            ($0.littleWord(at: 0), $0.littleWord(at: 8), $0.littleWord(at: 16),
+             $0.littleWord(at: 24), $0.littleWord(at: 32), $0.littleWord(at: 48),
+             $0.littleWord(at: 56), $0.littleWord(at: 64) & 0xffff_ffff)
+        }) else { return .error(14) }
+        guard flags & ~6 == 0, base < AnonymousMemory.upperBound, size >= 16,
+              size <= AnonymousMemory.upperBound - base, tls < AnonymousMemory.upperBound, pc < AnonymousMemory.upperBound,
+              pc & 3 == 0, nextID < 0x8000_0000 else { return .error(22) }
+        for i in 0..<threads.count where threads[i] == nil {
+            let id = nextID
+            guard child == 0 || UserSpace.write(child, 8, { $0.storeWord(id, at: 0) }),
+                  parent == 0 || UserSpace.write(parent, 8, { $0.storeWord(id, at: 0) })
+            else { return .error(14) }
+            nextID += 1
+            var frame = Process.entry(pc: pc, stack: (base + size) & ~15)
+            frame.x0 = arg
+            frame.tls = tls
+            threads[i] = Thread(pid: task.process.pid, tid: id, frame: frame, mask: task.process.signals.block)
+            return .value(0)
+        }
+        return .error(35)
+    }
+
+    private mutating func wake(_ pid: UInt64, _ address: UInt64, _ count: UInt64) {
+        var left = count
+        for i in 0..<threads.count where left != 0 && threads[i]?.pid == pid {
+            if case .umtx(address) = threads[i]?.state {
+                if !threads[i]!.retry { ResultCode.value(0).apply(to: &threads[i]!.frame) }
+                threads[i]?.timeout = nil
+                threads[i]?.state = .ready
+                left -= 1
+            }
+        }
+    }
+
+    // All comparisons and transitions to sleep happen in EL1 on the
+    // single vCPU. No user-mode store can race the comparison.
+    private mutating func umtx(_ task: inout Task) -> ResultCode? {
+        let r = task.frame
+        let pid = task.process.pid
+        let op = r.x1 & 0xffff_ffff
+        let address = r.x0
+        switch op {
+        case 3, 16, 18, 22:
+            wake(pid, address, op == 18 || op == 22 ? 1 : r.x2)
+            return .value(0)
+        case 21:
+            guard r.x2 <= 1024 else { return .error(22) }
+            for i in 0..<r.x2 {
+                guard let pointer = UserSpace.read(address &+ i * 8, 8, { $0.littleWord(at: 0) })
+                else { return .error(14) }
+                wake(pid, pointer, .max)
+            }
+            return .value(0)
+        case 2:
+            guard let value = UserSpace.read(address, 8, { $0.littleWord(at: 0) })
+            else { return .error(14) }
+            if value != r.x2 { return .value(0) }
+        case 12, 13, 14:
+            // FreeBSD urwlock slow path. Force the last unlock through
+            // the kernel if readers or writers are sleeping on this word.
+            guard let state = UserSpace.read(address, 8, { $0.littleWord(at: 0) & 0xffff_ffff })
+            else { return .error(14) }
+            let readers = state & 0x1fff_ffff
+            let writer = state & 0x8000_0000
+            let value: UInt64
+            let blocked: Bool
+            if op == 14 {
+                if writer == 0 && readers == 0 { return .error(1) }
+                value = writer == 0 ? readers - 1 : 0
+                blocked = false
+            } else if op == 13 {
+                blocked = writer | readers != 0
+                value = blocked ? state | 0x4000_0000 : 0x8000_0000
+            } else {
+                guard readers < 0x1fff_ffff else { return .error(35) }
+                blocked = writer != 0
+                value = blocked ? state | 0x2000_0000 : state + 1
+            }
+            guard UserSpace.write(address, 4, { bytes in
+                for i in 0..<4 { bytes[i] = UInt8(truncatingIfNeeded: value >> (i * 8)) }
+            }) else { return .error(14) }
+            if op == 14 { wake(pid, address, .max) }
+            if !blocked { return .value(0) }
+        case 4, 5, 6, 11, 15, 17:
+            guard let value = UserSpace.read(address, 4, { bytes in
+                var word: UInt64 = 0
+                for i in 0..<4 { word |= UInt64(bytes[i]) << (i * 8) }
+                return word
+            }) else { return .error(14) }
+            if op == 11 || op == 15 {
+                if value != r.x2 & 0xffff_ffff { return .value(0) }
+            } else {
+                let owner = value & 0x7fff_ffff
+                let contested: UInt64 = 0x8000_0000
+                if op == 6 && owner != task.tid { return .error(1) }
+                if op == 4 && owner != 0 { return .error(16) }
+                if op == 17 && owner == 0 { return .value(0) }
+                let next = op == 6 ? 0 : owner == 0 ? task.tid | (value & contested) : value | contested
+                guard UserSpace.write(address, 4, { bytes in
+                    for i in 0..<4 { bytes[i] = UInt8(truncatingIfNeeded: next >> (i * 8)) }
+                }) else { return .error(14) }
+                if op == 6 { wake(pid, address, .max); return .value(0) }
+                if owner == 0 { return .value(0) }
+            }
+        default: return .error(45)
+        }
+        if r.x4 != 0 {
+            var request = UserFrame()
+            request.x8 = 244
+            request.x2 = r.x4
+            if r.x3 >= 24 {
+                guard let spec = UserSpace.read(r.x4, 24, { $0.littleWord(at: 16) })
+                else { return .error(14) }
+                request.x0 = spec >> 32
+                request.x1 = spec & 1
+            }
+            var deadline: UInt64?
+            let error = SystemInfo.sleepError(request) { deadline = $0; return 1 }
+            guard error == 0 else { return .error(error) }
+            guard let deadline else { return .error(60) }
+            task.timeout = deadline
+        }
+        task.retry = op == 5 || op == 12 || op == 13
+        task.state = .umtx(address)
+        return nil
+    }
+}
+#endif

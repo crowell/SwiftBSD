@@ -1,7 +1,7 @@
 // FreeBSD LP64 signal masks, dispositions and coalesced standard signals.
 // Frames travel through a read-only, executable trampoline in user mode.
 struct SignalState {
-    private struct Mask {
+    struct Mask {
         var lo: UInt64 = 0
         var hi: UInt64 = 0
         static let unmaskable: UInt64 = (1 << 8) | (1 << 16) // KILL, STOP
@@ -12,9 +12,9 @@ struct SignalState {
         var mask = Mask()
     }
     private var actions = InlineArray<128, Action>(repeating: Action())
-    private var block = Mask()
+    var block = Mask()
     private var pending = Mask()
-    private var saved: Mask?
+    var saved: Mask?
 
     private func ignored(_ signal: UInt64) -> Bool {
         let handler = actions[Int(signal - 1)].handler

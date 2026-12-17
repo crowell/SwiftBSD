@@ -21,7 +21,9 @@ enum Pipes {
         }
     }
 
-    #if NETWORK && LOCAL_SOCKETS
+    #if XFCE
+    private typealias Table = InlineArray<128, Endpoint>
+    #elseif NETWORK && LOCAL_SOCKETS
     private typealias Table = InlineArray<32, Endpoint>
     #else
     private typealias Table = InlineArray<8, Endpoint>

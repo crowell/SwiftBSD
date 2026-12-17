@@ -11,7 +11,11 @@ struct ProcessResources {
     }
 
     private var processes = Limit(17)
+    #if XFCE
+    private var descriptors = Limit(48)
+    #else
     private var descriptors = Limit(19)
+    #endif
     private(set) var nice: Int32 = 0
     private(set) var loginClass = InlineArray<33, UInt8>(repeating: 0) // MAXLOGNAME
     private var classLength = 0
@@ -61,13 +65,20 @@ struct ProcessResources {
     private static func ceiling(_ resource: UInt64) -> UInt64? {
         switch resource {
         case 0: return UInt64(Int64.max) // no CPU-time cap
+        #if XFCE
+        case 1: return 131072
+        case 5, 10: return 256 << 20
+        case 8: return 48
+        case 15: return 128 * 16384
+        #else
         case 1: return 65536            // largest writable /tmp file
-        case 2: return 32 << 20         // ELF data below the mmap region
-        case 3: return 2 << 20          // fixed user stack
         case 5, 10: return 128 << 20    // resident and virtual address space
-        case 7: return 17               // scheduler slots
         case 8: return 19               // per-process descriptor table
         case 15: return 8 * 16384       // pipe queues
+        #endif
+        case 2: return 32 << 20
+        case 3: return 2 << 20
+        case 7: return 17
         case 4, 6, 9, 11...14: return 0 // no cores, mlock, sockets, PTYs, swap, kqueue or shared umtx
         default: return nil
         }

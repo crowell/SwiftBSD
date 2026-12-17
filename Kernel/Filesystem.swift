@@ -802,7 +802,11 @@ struct Filesystem {
     }
 
     private struct Table {
+        #if XFCE
+        static let volatileSlots = 0..<128
+        #else
         static let volatileSlots = 0..<32
+        #endif
         #if STORAGE
         typealias Volume = DataVolume.Files
         var bytes = DataVolume.Payload(repeating: 0)
@@ -839,6 +843,9 @@ struct Filesystem {
             failed = true
             return false
         }
+        #elseif XFCE
+        typealias Volume = InlineArray<128, TemporaryFile>
+        var bytes = InlineArray<16777216, UInt8>(repeating: 0)
         #else
         typealias Volume = InlineArray<32, TemporaryFile>
         var bytes = InlineArray<2097152, UInt8>(repeating: 0)
@@ -867,8 +874,13 @@ struct Filesystem {
         #if NETWORK && LOCAL_SOCKETS
         var local = LocalStreams()
         #endif
+        #if XFCE
+        var files = InlineArray<384, File?>(repeating: nil)
+        static let capacity = 131072
+        #else
         var files = InlineArray<128, File?>(repeating: nil)
         static let capacity = 65536
+        #endif
 
         private mutating func setSize(_ index: Int, _ length: Int) {
             // Zero holes, including stale bytes after truncate or slot reuse.
@@ -1002,8 +1014,16 @@ struct Filesystem {
     }
 
     var groups = GroupSet(0)
+    #if XFCE
+    var descriptorLimit = 48
+    #else
     var descriptorLimit = 19
+    #endif
+    #if XFCE
+    private var descriptors = InlineArray<48, Descriptor?>(repeating: nil)
+    #else
     private var descriptors = InlineArray<19, Descriptor?>(repeating: nil)
+    #endif
     private var mask: UInt64 = 0o022
     private var cwd: Directory = .root
     private var line = SerialLine()
@@ -2326,7 +2346,7 @@ extension Filesystem {
         return .value(UInt64(target))
     }
 
-    mutating func localCall(_ r: UserFrame, uid: UInt64, pid: UInt64) -> ResultCode? {
+    mutating func localCall(_ r: UserFrame, uid: UInt64, pid: UInt64, realUID: UInt64? = nil, realGID: UInt64? = nil) -> ResultCode? {
         switch r.x8 {
         case 97:
             let type = r.x1 & 0xffff_ffff
@@ -2354,6 +2374,11 @@ extension Filesystem {
                 $0.accept(index, address: r.x1, length: r.x2)
             }
         case 54 where r.x1 != 0x4004_667f: return nil
+        #if XFCE
+        case 28:
+            let sender = LocalPeer(uid: uid, pid: pid, groups: groups, realUID: realUID ?? uid, realGID: realGID ?? groups.effective)
+            return Table.access { $0.local.call(index, r, sender: sender) }
+        #endif
         default: return Table.access { $0.local.call(index, r) }
         }
     }
