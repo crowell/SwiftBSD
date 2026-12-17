@@ -220,6 +220,11 @@ struct TemporaryFile {
     }
 
     var parent = -1
+    #if XFCE
+    // A secondary directory entry pins the original slot, even after
+    // its initial name is removed. Link chains are never created.
+    var linked: Int?
+    #endif
     #if NETWORK && LOCAL_SOCKETS
     var socket = false
     #endif
@@ -534,7 +539,11 @@ struct Filesystem {
             #endif
             case .random: 38
             case .world(let index, _): UInt64(64 + index)
+            #if XFCE
+            case .temporary(let index): UInt64(512 + Table.withVolume { $0[index].linked ?? index })
+            #else
             case .temporary(let index): UInt64(512 + index)
+            #endif
             #if NETWORK
             case .inet(let i, _, _): UInt64(384 + i)
             #if INTERFACES
@@ -767,6 +776,15 @@ struct Filesystem {
             }
             if self == .random || self == .console { links = 2 }
             if let i = temporaryIndex, Table.withVolume({ $0[i].name.count }) == 0 { links = 0 }
+            #if XFCE
+            if case .temporary(let index) = self {
+                links += Table.withVolume { volume in
+                    var n: UInt64 = 0
+                    for i in Table.volatileSlots where volume[i].linked == index { n += 1 }
+                    return n
+                }
+            }
+            #endif
             let info = metadata
             let attributes = permissions
             return UserSpace.write(address, 224) { data in // sys/sys/stat.h
@@ -1244,7 +1262,14 @@ struct Filesystem {
                     }
                     return .error(2)
                 }
+                #if XFCE
+                if !changingName, case .temporary(let slot) = child,
+                   let inode = Table.withVolume({ $0[slot].linked }) {
+                    match = .temporary(inode)
+                } else { match = child }
+                #else
                 match = child
+                #endif
             }
             if let link = match.symlink, i < path.count || (follow && !changingName && !mkdir) {
                 guard links < 32 else { return .error(62) } // ELOOP
@@ -1437,7 +1462,11 @@ struct Filesystem {
     // sticky directory only root, the directory owner or the entry owner
     // may remove it. The file's own write bit does not control unlink.
     private func removalError(_ index: Int, uid: UInt64) -> UInt64? {
+        #if XFCE
+        let (parent, owner) = Table.withVolume { ($0[index].parent, $0[$0[index].linked ?? index].attributes.uid) }
+        #else
         let (parent, owner) = Table.withVolume { ($0[index].parent, $0[index].attributes.uid) }
+        #endif
         let dir = Node.dir(.temporary(parent))
         if let e = dir.access(3, uid: uid, groups: groups) { return e }
         if uid == 0 || uid == owner || dir.mode & 0o1000 == 0 { return nil }
@@ -1463,6 +1492,12 @@ struct Filesystem {
         // An open fd or a cwd still pins the slot. Once unlinked it
         // cannot be used to create children or reach a recycled parent.
         Table.edit(index) { volume in
+            #if XFCE
+            if let target = volume[index].linked {
+                volume[target].opens -= 1
+                volume[index].linked = nil
+            }
+            #endif
             volume[index].name.count = 0
             volume[index].parent = -1
         }
@@ -1491,6 +1526,9 @@ struct Filesystem {
         case .found(let entry):
             guard let old = entry.temporaryIndex else { return .error(30) }
             if old == index { return .value(0) }
+            #if XFCE
+            if Table.withVolume({ ($0[old].linked ?? old) == ($0[index].linked ?? index) }) { return .value(0) }
+            #endif
             if from.directory == nil && entry.directory != nil { return .error(21) }
             if from.directory != nil && entry.directory == nil { return .error(20) }
             if let e = removalError(old, uid: uid) { return .error(e) }
@@ -1510,6 +1548,12 @@ struct Filesystem {
         }
         Table.edit(index) { volume in
             if let replaced {
+                #if XFCE
+                if let target = volume[replaced].linked {
+                    volume[target].opens -= 1
+                    volume[replaced].linked = nil
+                }
+                #endif
                 volume[replaced].name.count = 0
                 volume[replaced].parent = -1
             }
@@ -2037,6 +2081,38 @@ struct Filesystem {
                 default: return .error(2)
                 }
             }
+        #if XFCE
+        case 9, 495: // link and linkat on volatile regular files (ICE locks)
+            let at = r.x8 == 495
+            if at && r.x4 & 0xffff_ffff & ~0x400 != 0 { return .error(22) }
+            let index: Int
+            switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, follow: at && r.x4 & 0x400 != 0) {
+            case .missing: return .error(2)
+            case .error(let e): return .error(e)
+            case .found(.temporary(let i)): index = i
+            case .found: return .error(1)
+            }
+            guard Table.volatileSlots.contains(index), Table.withVolume({
+                !$0[index].socket && (uid == 0 || uid == $0[index].attributes.uid)
+            }) else { return .error(1) }
+            let toFD = at ? Int(Int32(truncatingIfNeeded: r.x2)) : -100
+            switch lookup(at ? r.x3 : r.x1, at: toFD, uid: uid, changingName: true) {
+            case .found: return .error(17)
+            case .error(let e): return .error(e)
+            case .missing(let dir, let name):
+                guard let parent = dir.temporaryParent, !Table.onDisk(parent) else { return .error(18) }
+                switch create(in: dir, name: name, mode: 0, uid: uid, directory: false) {
+                case .error(let e): return .error(e)
+                case .found(.temporary(let new)):
+                    Table.withVolume {
+                        $0[new].linked = index
+                        $0[index].opens += 1
+                    }
+                    return .value(0)
+                default: return .error(5)
+                }
+            }
+        #endif
         case 128, 501: // rename, renameat
             let at = r.x8 == 501
             let toFD = Int(Int32(truncatingIfNeeded: r.x2))
