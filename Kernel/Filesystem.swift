@@ -241,7 +241,7 @@ struct Filesystem {
     private static let closeOnExec: UInt32 = 0x0010_0000
 
     private enum Directory: Equatable {
-        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp, run, varTmp, log, msgs, data
+        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, pts, usrShare, usrMisc, tmp, run, varTmp, log, msgs, data
         case scratch(Int), base(Int)
 
         var inode: UInt64 {
@@ -257,6 +257,7 @@ struct Filesystem {
             case .usrBin: 10
             case .usrLib: 11
             case .dev: 12
+            case .pts: 21
             case .usrShare: 13
             case .usrMisc: 14
             case .tmp: 15
@@ -298,6 +299,7 @@ struct Filesystem {
             switch self {
             case .usrBin, .usrLib, .usrShare: .usr
             case .usrMisc: .usrShare
+            case .pts: .dev
             case .run, .log, .msgs, .varTmp:
                 if let index = BaseImage.lookup(BaseImage.root, "var".utf8Span.span) {
                     .base(index)
@@ -333,6 +335,7 @@ struct Filesystem {
             switch self {
             case .root: body("/")
             case .dev: body("/dev")
+            case .pts: body("/dev/pts")
             case .etc: body("/etc")
             case .rescue: body("/rescue")
             case .bin: body("/bin")
@@ -432,7 +435,22 @@ struct Filesystem {
                 guard entry("bin", .dir(.usrBin)), entry("lib", .dir(.usrLib)) else { return }
                 _ = entry("share", .dir(.usrShare))
             case .usrShare: _ = entry("misc", .dir(.usrMisc))
+            case .pts:
+                for i in 0..<8 where Pseudoterminal.visible(i) {
+                    let name: String = switch i {
+                    case 0: "0"
+                    case 1: "1"
+                    case 2: "2"
+                    case 3: "3"
+                    case 4: "4"
+                    case 5: "5"
+                    case 6: "6"
+                    default: "7"
+                    }
+                    if !entry(name, .pty(i, master: false)) { return }
+                }
             case .dev:
+                guard entry("pts", .dir(.pts)) else { return }
                 #if GRAPHICS && FRAMEBUFFER
                 if Framebuffer.available {
                     guard entry("fb0", .framebuffer), entry("sysmouse", .mouse) else { return }
@@ -501,6 +519,7 @@ struct Filesystem {
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
         case kqueue(Int)
+        case pty(Int, master: Bool)
 
         var baseIndex: Int? {
             switch self {
@@ -563,6 +582,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local(let index, _, _): UInt64(320 + index)
             #endif
+            case .pty(let i, let master): UInt64((master ? 72 : 64) + i)
             case .kqueue(let i): UInt64(1024 + i)
             case .channel(let index, _, _): UInt64(256 + index)
             }
@@ -585,7 +605,7 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: 2
             #endif
-            case .dir(.dev), .console, .null, .tty, .zero, .random: 2
+            case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random: 2
             case .dir(.data): 4
             case .dir(.scratch(let i)), .temporary(let i): Table.onDisk(i) ? 4 : 3
             case .dir(.tmp), .dir(.run), .dir(.log), .dir(.msgs), .dir(.varTmp): 3
@@ -608,7 +628,7 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: true
             #endif
-            case .console, .null, .tty, .zero, .random: true
+            case .pty, .console, .null, .tty, .zero, .random: true
             default: false
             }
         }
@@ -649,6 +669,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 0o140666
             #endif
+            case .pty: 0o020600
             case .kqueue: 0
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
             case .dir(.tmp), .dir(.varTmp): 0o041777
@@ -667,6 +688,9 @@ struct Filesystem {
         }
 
         var permissions: FilePermissions? {
+            if case .pty(let i, _) = self {
+                return FilePermissions(uid: Pseudoterminal.withPair(i) { $0.uid }, gid: 4, mode: 0o600)
+            }
             if self == .console { return Table.access { $0.terminal } }
             if let i = temporaryIndex { return Table.withVolume { $0[i].attributes } }
             return nil
@@ -1075,6 +1099,7 @@ struct Filesystem {
                 case .local(let i, _, _):
                     if let inode = table.local.close(i) { table.volume[inode].opens -= 1 }
                 #endif
+                case .pty(let i, let master): Pseudoterminal.withPair(i) { $0.close(master: master) }
                 case .kqueue(let i): Kqueue.release(i)
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
@@ -1120,7 +1145,13 @@ struct Filesystem {
                                      closeOnFork: flags & Self.closeOnFork != 0)
     }
 
+    private var pty: Pseudoterminal.Handle?
     var controllingTTY: (device: UInt64, foreground: UInt64)? {
+        if let pty {
+            guard Pseudoterminal.active(pty),
+                  let fg = Pseudoterminal.withPair(pty.index, { $0.foreground }) else { return nil }
+            return (Node.pty(pty.index, master: false).inode, fg)
+        }
         guard let fg = line.foreground else { return nil }
         return (Node.console.inode, fg)
     }
@@ -1128,6 +1159,7 @@ struct Filesystem {
     func writeConsole(_ byte: UInt8) { line.output(byte) }
 
     mutating func newSession(_ id: UInt64) {
+        pty = nil
         line.session = id
         line.foreground = nil
     }
@@ -1739,8 +1771,13 @@ struct Filesystem {
             let requested: UInt64 = (flags & 3 == 1 ? 0 : 4) | (flags & 0x403 != 0 ? 2 : 0)
             if node.directory != nil && requested & 2 != 0 { return .error(21) }
             if let e = node.access(requested, uid: uid, groups: groups) { return .error(e) }
-            if node == .tty && line.foreground == nil { return .error(6) }
-            entry = node == .tty ? .console : node
+            if node == .tty, let pty {
+                guard Pseudoterminal.active(pty) else { return .error(6) }
+                entry = .pty(pty.index, master: false)
+            } else {
+                if node == .tty && line.foreground == nil { return .error(6) }
+                entry = node == .tty ? .console : node
+            }
         }
         if flags & 0x400 != 0, case .temporary(let i) = entry {
             _ = Table.resize(i, 0)
@@ -1752,6 +1789,9 @@ struct Filesystem {
         #if GRAPHICS && FRAMEBUFFER
         if entry == .mouse && !Framebuffer.mouseOpen(slot) { return .error(16) }
         #endif
+        if case .pty(let i, false) = entry {
+            guard Pseudoterminal.withPair(i, { $0.openSlave() }) else { return .error(6) }
+        }
         install(entry, flags: flags, at: target, slot: slot)
         return .value(UInt64(target))
     }
@@ -1892,6 +1932,9 @@ struct Filesystem {
     private mutating func eventStatus(_ fd: Int, writing: Bool) -> Kqueue.Status? {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot) else { return nil }
+        if case .pty(let i, let master) = file.node {
+            return Pseudoterminal.withPair(i) { $0.status(master: master, writing: writing) }
+        }
         if case .kqueue = file.node { return nil } // no recursion into the queue bank
         if case .channel(let index, _, _) = file.node {
             let status = Pipes.event(index, writing: writing)
@@ -1937,6 +1980,8 @@ struct Filesystem {
         #if NETWORK && LOCAL_SOCKETS
         case .local(let i, _, _): return Table.access { $0.local.poll(i, events) }
         #endif
+        case .pty(let i, let master):
+            return Pseudoterminal.withPair(i) { $0.poll(master: master, events: events) }
         case .kqueue(let index):
             var timer = pollTimer
             let ready = Kqueue.readable(index, now: clock_ticks(), next: &timer) { eventStatus($0, writing: $1) }
@@ -2014,6 +2059,7 @@ struct Filesystem {
             default: return false
             }
         #endif
+        case .pty: return r.x8 == 3 || r.x8 == 4 || r.x8 == 121
         case .console: return r.x8 == 3
         case .channel:
             if r.x8 == 29 || r.x8 == 133 { return r.x3 & 0x80 == 0 } // MSG_DONTWAIT
@@ -2160,6 +2206,16 @@ struct Filesystem {
         case 209: return poll(r)
         case 5: return open(r.x0, at: -100, flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
         case 499: return open(r.x1, at: fd, flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3, uid: uid)
+        case 504: // posix_openpt
+            let flags = UInt32(truncatingIfNeeded: r.x0)
+            guard flags & 3 == 2, flags & ~0x108006 == 0 else { return .error(22) }
+            for i in 0..<descriptorLimit where descriptors[i] == nil {
+                guard let slot = Table.available() else { return .error(23) }
+                guard let index = Pseudoterminal.allocate(uid: uid) else { return .error(35) }
+                install(.pty(index, master: true), flags: flags, at: i, slot: slot)
+                return .value(UInt64(i))
+            }
+            return .error(24)
         case 362: return newQueue(0)
         case 583: return newQueue(r.x0 & 0xffff_ffff)
         case 135: return socketpair(r, uid: uid)
@@ -2332,6 +2388,14 @@ struct Filesystem {
             case 4, 121, 476: // write, writev, pwrite
                 guard file.flags & 3 != 0 else { return .error(9) }
                 if file.node.stream && r.x8 == 476 { return .error(29) }
+                if case .pty(let i, let master) = file.node {
+                    return Pseudoterminal.withPair(i) { terminal in
+                        if r.x8 == 4 { return terminal.write(master: master, address: r.x1, length: r.x2) }
+                        return Self.vectors(r, start: 0) { address, length, _ in
+                            terminal.write(master: master, address: address, length: length)
+                        }
+                    }
+                }
                 if case .channel(let i, _, _) = file.node {
                     if r.x8 == 4 { return Pipes.write(i, r.x1, r.x2) }
                     return Pipes.writev(i, r.x1, r.x2)
@@ -2384,6 +2448,11 @@ struct Filesystem {
                 Table.access { $0.files[handle.slot]?.offset = next }
                 return .value(UInt64(next))
             case 54:
+                if case .pty(let i, let master) = file.node, r.x1 != 0x8004_667e {
+                    return Pseudoterminal.withPair(i) {
+                        $0.ioctl(r.x1, r.x2, master: master, index: i, owner: line.session, controlling: &pty)
+                    }
+                }
                 #if GRAPHICS && FRAMEBUFFER
                 if file.node == .framebuffer || file.node == .video || file.node == .mouse {
                     guard uid == 0 else { return .error(13) }
@@ -2451,6 +2520,9 @@ struct Filesystem {
                         return Framebuffer.read(r.x1, r.x2, mouse: file.node == .mouse)
                     }
                     #endif
+                    if case .pty(let i, let master) = file.node {
+                        return Pseudoterminal.withPair(i) { $0.read(master: master, address: r.x1, length: r.x2) }
+                    }
                     if case .channel(let i, _, _) = file.node { return Pipes.read(i, r.x1, r.x2) }
                     if file.node == .null || file.node == .zero || file.node == .random {
                         return Self.readDevice(file.node, r.x1, r.x2)

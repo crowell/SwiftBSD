@@ -80,7 +80,8 @@ struct ProcessResources {
         case 3: return 2 << 20
         case 7: return 17
         case 13: return 32 // shared kqueue pool
-        case 4, 6, 9, 11, 12, 14: return 0 // no cores, mlock, sockets, PTYs, swap or shared umtx
+        case 11: return 8 // pseudoterminals
+        case 4, 6, 9, 12, 14: return 0 // no cores, mlock, sockets, swap or shared umtx
         default: return nil
         }
     }

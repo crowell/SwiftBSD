@@ -108,7 +108,7 @@ struct ProcessResourcesTests {
 
         let infinity = UInt64(Int64.max)
         let ceilings: [UInt64] = [infinity, 65536, 32 << 20, 2 << 20, 0, 128 << 20, 0,
-                                  17, 19, 0, 128 << 20, 0, 0, 0, 0, 8 * 16384]
+                                  17, 19, 0, 128 << 20, 8, 0, 32, 0, 8 * 16384]
         for (index, ceiling) in ceilings.enumerated() {
             let key = UInt64(index)
             // /etc/login.conf daemon requests unlimited except memorylocked.
