@@ -851,18 +851,34 @@ enum UserSpace {
     }
     #endif
 
+    // A guard has only the guardEntry bit. A backed leaf also carries
+    // either a hardware valid bit or UserPage.inaccessible, so this bit
+    // can independently cap MAP_SHARED access to read-only release data.
+    private static let sharedReadOnly = UserPage.guardEntry
+
     // rtld first reserves an address interval with MAP_GUARD, then
     // overlays private file segments and zero-filled BSS using MAP_FIXED.
     static func installMapping(_ address: UInt64, _ count: UInt64, _ prot: UInt64,
-                               _ data: Span<UInt8>?, replacing: Bool) -> Bool {
+                               _ data: Span<UInt8>?, replacing: Bool, shared: Bool = false) -> Bool {
         guard UserPage.allows(prot, alias: 0) || (prot == 5 && data != nil),
               let limit = mappingLimit(address, count, replacing: replacing) else { return false }
         let pages = Int((limit - address) / page)
         if let data {
+            if shared {
+                guard prot <= 1, pages <= (data.count + 4095) / 4096 else { return false }
+            }
             let bytes = data.extracting(0..<min(Int(limit - address), data.count))
             let direct = ImagePages(address, prot, bytes)
             guard pages - (direct?.count ?? 0) <= free else { return false }
             mapBytes(address, limit, prot, bytes, direct: direct)
+            if shared {
+                var va = address
+                while va < limit {
+                    let leaf = slot(va)
+                    RAM.set(leaf, RAM.get(leaf) | sharedReadOnly)
+                    va += page
+                }
+            }
             if prot == 5 { sync_code() }
         } else {
             guard pages <= free else { return false }
@@ -1010,7 +1026,7 @@ enum UserSpace {
     }
 
     static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?,
-                       removed: (Bool) -> Void = { _ in }) -> Bool {
+                       denied: () -> Void = {}, removed: (Bool) -> Void = { _ in }) -> Bool {
         guard address >= page, address < AnonymousMemory.upperBound,
               address >= AnonymousMemory.lowerBound || prot == 1,
               address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
@@ -1031,6 +1047,10 @@ enum UserSpace {
                 let bits = RAM.get(slot(va))
                 guard bits != 0 else { return false }
                 let backing = RAM.get(slot(va) + tableBytes)
+                if prot & 2 != 0 && bits != UserPage.guardEntry && bits & sharedReadOnly != 0 {
+                    denied()
+                    return false
+                }
                 if prot == 3 && backing & (external | 1) == (external | 1) &&
                    readProtected(backing) == backing { return false }
                 if prot == 3 && backing & addressMask >= Platform.imageStart {
@@ -1058,8 +1078,9 @@ enum UserSpace {
                     release(slot(va))
                 }
             } else if RAM.get(slot(va)) != UserPage.guardEntry {
-                // Retain only the software lock tag in the invalid leaf.
-                RAM.set(slot(va), RAM.get(slot(va)) & wired)
+                // Retain software tags through break-before-make.
+                let tags = RAM.get(slot(va)) & (wired | sharedReadOnly)
+                RAM.set(slot(va), tags | UserPage.inaccessible)
                 // Break the supervisor mapping too before changing its PA.
                 if prot == 3 {
                     let backing = slot(va) + tableBytes
@@ -1090,7 +1111,8 @@ enum UserSpace {
                             bind(slot(va), pa, prot, inherit: backing)
                         }
                     } else {
-                        RAM.set(slot(va), prot == 0 ? UserPage.inaccessible : entry(pa, prot))
+                        let marker = RAM.get(slot(va)) & sharedReadOnly
+                        RAM.set(slot(va), marker | (prot == 0 ? UserPage.inaccessible : entry(pa, prot)))
                     }
                     if locked { wire(va) }
                 }
@@ -1136,7 +1158,8 @@ enum UserSpace {
         #endif
         var address = va
         while address < va + count {
-            guard RAM.get(slot(address) + tableBytes) & (UserPage.executable | external) == 0 else { return false }
+            guard RAM.get(slot(address)) & sharedReadOnly == 0,
+                  RAM.get(slot(address) + tableBytes) & (UserPage.executable | external) == 0 else { return false }
             address += page
         }
         address = va

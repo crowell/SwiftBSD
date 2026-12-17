@@ -960,6 +960,138 @@ struct Filesystem {
         }
     }
 
+    // POSIX record locks are process-owned, independent of flock and of
+    // open file descriptions. Ranges are half open. Int64.max + 1 marks
+    // a zero-length request extending to the maximum possible file size.
+    private struct RecordLock {
+        let file: AdvisoryLock
+        let pid: UInt64
+        var start: UInt64, end: UInt64
+
+        func matches(_ other: AdvisoryLock) -> Bool {
+            file.mount == other.mount && file.inode == other.inode
+        }
+    }
+
+    private struct Records {
+        typealias Set = InlineArray<128, RecordLock?>
+        var held = Set(repeating: nil)
+
+        mutating func close(_ file: AdvisoryLock, owner: UInt64) {
+            for i in 0..<held.count where held[i]?.pid == owner && held[i]?.matches(file) == true {
+                held[i] = nil
+            }
+        }
+
+        mutating func append(_ item: RecordLock, _ count: inout Int) -> Bool {
+            guard count < held.count else { return false }
+            held[count] = item
+            count += 1
+            return true
+        }
+
+        mutating func apply(_ request: RecordLock, command: UInt64, unlock: Bool,
+                            address: UInt64) -> ResultCode {
+            var blocked: RecordLock?
+            if !unlock {
+                for i in 0..<held.count {
+                    guard let old = held[i], old.pid != request.pid, old.matches(request.file),
+                          old.file.exclusive || request.file.exclusive,
+                          old.start < request.end, request.start < old.end else { continue }
+                    if command != 11 { return .error(35) } // EAGAIN
+                    if old.start < (blocked?.start ?? .max) { blocked = old }
+                }
+            }
+            if command == 11 { // F_GETLK
+                return UserSpace.write(address, 32) { bytes in
+                    if let b = blocked {
+                        bytes.put(0, b.start)
+                        bytes.put(8, b.end > Int64.max ? 0 : b.end - b.start)
+                        bytes.put(16, b.pid, width: 4)
+                        bytes.put(20, b.file.exclusive ? 3 : 1, width: 2)
+                        bytes.put(22, 0, width: 2)
+                        bytes.put(24, 0, width: 4)
+                    } else {
+                        bytes.put(20, 2, width: 2) // F_UNLCK
+                    }
+                } ? .value(0) : .error(14)
+            }
+
+            // Construct the new set before publishing. Splitting an existing
+            // lock can need space even on unlock. ENOLCK leaves it intact.
+            var updated = Records()
+            var count = 0
+            var pending = request
+            for i in 0..<held.count {
+                guard let old = held[i] else { continue }
+                if old.pid != request.pid || !old.matches(request.file) ||
+                    old.end < request.start || request.end < old.start {
+                    if !updated.append(old, &count) { return .error(77) }
+                    continue
+                }
+                if !unlock && old.file.exclusive == request.file.exclusive {
+                    pending.start = min(old.start, pending.start)
+                    pending.end = max(old.end, pending.end)
+                    continue
+                }
+                if old.start < request.start {
+                    var left = old
+                    left.end = request.start
+                    if !updated.append(left, &count) { return .error(77) }
+                }
+                if old.end > request.end {
+                    var right = old
+                    right.start = request.end
+                    if !updated.append(right, &count) { return .error(77) }
+                }
+            }
+            if !unlock && !updated.append(pending, &count) { return .error(77) }
+            held = updated.held
+            return .value(0)
+        }
+    }
+
+    private var recordOwner: UInt64 = 0
+
+    mutating func recordLock(_ r: UserFrame, owner: UInt64) -> ResultCode {
+        let fd = Int(Int32(truncatingIfNeeded: r.x0))
+        guard let (rawStart, rawLength, flags) = UserSpace.read(r.x2, 32, { bytes in
+            (Self.fileWord(bytes, 0), Self.fileWord(bytes, 8), Self.fileWord(bytes, 16))
+        }) else { return .error(14) }
+        guard fd >= 0 && fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot) else { return .error(9) }
+        let type = (flags >> 32) & 0xffff
+        guard (1...3).contains(type) else { return .error(22) }
+        guard let key = AdvisoryLock(file.node, exclusive: type == 3) else { return .error(9) }
+        if r.x1 != 11 && ((type == 1 && file.flags & 3 == 1) || (type == 3 && file.flags & 3 == 0)) {
+            return .error(9)
+        }
+        let origin: Int64
+        switch flags >> 48 {
+        case 0: origin = 0
+        case 1: origin = Int64(file.offset)
+        case 2: origin = Int64(file.node.size)
+        default: return .error(22)
+        }
+        let (offset, overflow) = origin.addingReportingOverflow(Int64(bitPattern: rawStart))
+        guard !overflow else { return .error(84) }
+        guard offset >= 0 else { return .error(22) }
+        var start = UInt64(offset)
+        var end = UInt64(Int64.max) + 1
+        let length = Int64(bitPattern: rawLength)
+        if length < 0 {
+            guard start >= length.magnitude else { return .error(22) }
+            end = start
+            start -= length.magnitude
+        } else if length > 0 {
+            guard rawLength <= end - start else { return .error(84) }
+            end = start + rawLength
+        }
+        let request = RecordLock(file: key, pid: owner, start: start, end: end)
+        if type != 2 && r.x1 != 11 { recordOwner = owner }
+        return Table.access { $0.records.apply(request, command: r.x1, unlock: type == 2, address: r.x2) }
+    }
+
     // A descriptor belongs to one process. Its open file description
     // (including offset and status flags) survives dup and fork by reference.
     private struct File {
@@ -1162,6 +1294,7 @@ struct Filesystem {
         typealias Slots<Element> = InlineArray<128, Element>
         #endif
         var files = Slots<File?>(repeating: nil)
+        var records = Records()
         // A process can have independent opened descriptions, each with
         // multiple aliases. Defer close events until the task table is intact.
         var processes = InlineArray<64, ProcessDescription?>(repeating: nil)
@@ -1487,6 +1620,9 @@ struct Filesystem {
     private var queueFDs = 0
     private mutating func close(_ fd: Int) {
         guard let handle = descriptors[fd] else { return }
+        if recordOwner != 0, let node = node(fd), let key = AdvisoryLock(node, exclusive: false) {
+            Table.access { $0.records.close(key, owner: recordOwner) }
+        }
         if notifyingPID != 0, case .mq(let i) = node(fd) {
             PosixMQ.access { $0.deregister(i, pid: notifyingPID, fd: fd) }
         }
@@ -1504,6 +1640,7 @@ struct Filesystem {
     // the descriptors inherited by the child, skipping FD_CLOFORK aliases.
     mutating func onFork(empty: Bool = false) {
         notifyingPID = 0
+        recordOwner = 0
         if case .scratch(let i) = cwd { Table.withVolume { $0[i].opens += 1 } }
         if empty {
             // No child references have been acquired. Dropping these
@@ -2204,11 +2341,15 @@ struct Filesystem {
         withExecutable(path) { _ in true } ?? false
     }
 
+    func immutableFile(_ descriptor: UInt64) -> Bool {
+        guard let entry = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return false }
+        return entry.mount == 1 && entry.mode & 0o170000 == 0o100000
+    }
+
     // Executable private mappings may originate only in the immutable root.
     // In particular, a writable tmpfs file is never a source of instructions.
     func permitsExecution(_ descriptor: UInt64) -> Bool {
-        guard let entry = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return false }
-        return entry.mount == 1 && entry.mode & 0o170000 == 0o100000
+        immutableFile(descriptor)
     }
 
     #if GRAPHICS && FRAMEBUFFER
@@ -3173,6 +3314,7 @@ struct Filesystem {
     func shouldBlock(_ r: UserFrame) -> Bool {
         // flock uses LOCK_NB independently of the descriptor's O_NONBLOCK.
         if r.x8 == 131 { return r.x1 & 4 == 0 }
+        if r.x8 == 92 { return r.x1 == 13 } // F_SETLKW
         if r.x8 == 5 || r.x8 == 298 || r.x8 == 499 {
             let flags = r.x8 == 499 ? r.x2 : r.x1
             return flags & 0x30 != 0 && flags & 4 == 0

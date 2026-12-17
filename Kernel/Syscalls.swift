@@ -231,7 +231,9 @@ struct Process {
             self.memory.mapped(r.x1, replacing: true)
             return .value(r.x0)
         }
-        if options == 2 || options == 0x12 { // MAP_PRIVATE, optionally MAP_FIXED
+        let sharedImage = options == 1 && fs.immutableFile(fd)
+        if sharedImage || options == 2 || options == 0x12 {
+            if sharedImage && prot & 2 != 0 { return .error(13) }
             if prot & 4 != 0 && !fs.permitsExecution(fd) { return .error(13) }
             let fixed = options == 0x12
             let result = fs.withContents(fd) { bytes -> ResultCode in
@@ -246,7 +248,7 @@ struct Process {
                     address = va
                 }
                 let source = bytes.extracting(Int(r.x5)..<bytes.count)
-                guard UserSpace.installMapping(address, r.x1, prot, source, replacing: fixed)
+                guard UserSpace.installMapping(address, r.x1, prot, source, replacing: fixed, shared: sharedImage)
                 else { return .error(22) }
                 return .value(address)
             } ?? .error(9)
@@ -278,6 +280,7 @@ struct Process {
         #if NETWORK && LOCAL_SOCKETS
         if let result = fs.localCall(r, uid: uid, pid: pid, realUID: credentials.realUID, realGID: credentials.realGID) { return result }
         #endif
+        if r.x8 == 92 && (11...13).contains(r.x1) { return fs.recordLock(r, owner: pid) }
         if let result = fs.call(r, uid: uid, mayYield: true) { return result }
         if let result = Mounts.call(r, fs: fs, uid: uid) { return result }
         if let result = SystemInfo.call(r, uid: uid) { return result }
@@ -328,10 +331,12 @@ struct Process {
         case 75: return UserSpace.advise(r.x0, r.x1, behavior: r.x2 & 0xffff_ffff)
         case 78: return UserSpace.queryMapping(r.x0, r.x1, flags: 0, vector: r.x2)
         case 73, 74:
-            let ok = UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2) { backed in
+            var error: UInt64 = 22
+            let ok = UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2,
+                                      denied: { error = 13 }) { backed in
                 memory.unmapped(resident: backed)
             }
-            return ok ? .value(0) : .error(22)
+            return ok ? .value(0) : .error(error)
         case 203, 204:
             return UserSpace.lock(r.x0, r.x1, limit: resources.lockLimit, unlocking: r.x8 == 204)
         case 324: // mlockall(MCL_CURRENT | MCL_FUTURE)
