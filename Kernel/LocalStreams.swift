@@ -75,7 +75,6 @@ struct LocalPeer {
         }
     }
 
-    #if XFCE
     func message(_ data: inout MutableSpan<UInt8>) {
         data.update(repeating: 0)
         data.storeLocal(0, 100)
@@ -89,7 +88,6 @@ struct LocalPeer {
         data.storeLocal(36, group)
         for i in 0..<count { data.storeLocal(40 + 4 * i, UInt64(supplementary[i])) }
     }
-    #endif
 
     func write(_ data: inout MutableSpan<UInt8>) {
         data.update(repeating: 0)
@@ -101,23 +99,128 @@ struct LocalPeer {
     }
 }
 
-#if XFCE
-// SCM_CREDS accompanies the first byte of a successful sendmsg. A control
-// record is a receive boundary, so earlier data cannot acquire a later
-// sender's credentials. Bound the metadata independently of the byte queue.
+// Each queued right owns one reference to an open file description.
+// Numbers in the receiving process are chosen only during recvmsg.
+struct LocalDescriptors {
+    private var values = InlineArray<8, Int>(repeating: 0)
+    private(set) var count = 0
+    var full: Bool { count == values.count }
+    subscript(_ i: Int) -> Int { values[i] }
+    mutating func append(_ value: Int) {
+        values[count] = value
+        count += 1
+    }
+}
+
+struct LocalMessage {
+    var rights = LocalDescriptors()
+    private var credentials: LocalPeer?
+    private var rightsFirst = false
+
+    // LP64 cmsghdr is 12 bytes with data aligned to 8. Accept one of
+    // each supported type in either order, with optional final padding.
+    mutating func load(_ io: NetworkIO, sender: LocalPeer,
+                       resolve: (Int) -> ResultCode) -> UInt64? {
+        guard io.controlLength <= 152 else { return 40 } // EMSGSIZE
+        guard io.controlLength >= 16 else { return 22 }
+        let error = UserSpace.read(io.control, io.controlLength) { bytes -> UInt64 in
+            var start = 0
+            while start < bytes.count {
+                guard bytes.count - start >= 16 else { return 22 }
+                let record = bytes.extracting(start..<bytes.count)
+                let length = Int(record.localWord)
+                guard length >= 16, length <= record.count else { return 22 }
+                guard record.extracting(4..<8).localWord == 0xffff else { return 22 }
+                switch record.extracting(8..<12).localWord {
+                case 1: // SCM_RIGHTS
+                    guard rights.count == 0, length > 16, length % 4 == 0 else { return 22 }
+                    guard length <= 48 else { return 40 }
+                    rightsFirst = start == 0
+                    var offset = 16
+                    while offset < length {
+                        let fd = Int(record.extracting(offset..<(offset + 4)).localWord)
+                        switch resolve(fd) {
+                        case .error(let e): return e
+                        case .value(let slot): rights.append(Int(slot))
+                        }
+                        offset += 4
+                    }
+                case 3: // SCM_CREDS always uses the sending process's identity.
+                    guard credentials == nil, length == 100 else { return 22 }
+                    credentials = sender
+                default: return 45
+                }
+                start += (length + 7) & ~7
+            }
+            return 0
+        } ?? 14
+        return error == 0 ? nil : error
+    }
+
+    // FreeBSD copies whole control records. Never expose a partial right
+    // or internal file slot. A peek can read credentials but must neither
+    // install nor consume descriptors.
+    func copyOut(_ io: NetworkIO, targets: LocalDescriptors,
+                 deliver: inout Bool) -> UInt64? {
+        let capacity = io.control == 0 ? 0 : io.controlLength
+        var used: UInt64 = 0
+        var truncated = false
+        for pass in 0..<2 {
+            if (pass == 0) == rightsFirst {
+                if rights.count == 0 { continue }
+                let length = UInt64(16 + 4 * rights.count)
+                let space = (length + 7) & ~7
+                guard io.flags & 2 == 0, space <= capacity - used else { truncated = true; break }
+                guard targets.count >= rights.count else { return 24 }
+                guard io.control <= UInt64.max - used, UserSpace.write(io.control + used, space, { output in
+                    output.update(repeating: 0)
+                    output.storeLocal(0, length)
+                    output.storeLocal(4, 0xffff)
+                    output.storeLocal(8, 1)
+                    for i in 0..<rights.count { output.storeLocal(16 + 4 * i, UInt64(targets[i])) }
+                }) else { return 14 }
+                deliver = true
+                used += space
+            } else if let credentials {
+                guard capacity - used >= 104 else { truncated = true; break }
+                guard io.control <= UInt64.max - used, UserSpace.write(io.control + used, 104, {
+                    credentials.message(&$0)
+                }) else { return 14 }
+                used += 104
+            }
+        }
+        guard UserSpace.write(io.header + 40, 8, {
+            $0.storeLocal(0, used)
+            $0.storeLocal(4, truncated ? 0x20 : 0)
+        }) else { return 14 }
+        return nil
+    }
+}
+
+// Updated inside the socket table borrow, applied afterwards by Filesystem.
+// The single CPU never schedules a process in between these two operations.
+struct LocalTransfer {
+    enum Effect { case none, retain, deliver, discard }
+    var effect = Effect.none
+    var message = LocalMessage()
+    var targets = LocalDescriptors()
+}
+
+// Ancillary data accompanies the first byte of a successful sendmsg.
+// Bound the metadata independently of the byte queue.
 private struct LocalControls {
     private struct Record {
         var offset: Int
-        let sender: LocalPeer
+        let message: LocalMessage
     }
     private var records = InlineArray<8, Record?>(repeating: nil)
     private var count = 0
 
     var full: Bool { count == records.count }
-    var first: LocalPeer? { records[0]?.offset == 0 ? records[0]?.sender : nil }
+    var first: LocalMessage? { records[0]?.offset == 0 ? records[0]?.message : nil }
 
-    mutating func append(_ sender: LocalPeer, at offset: Int) {
-        records[count] = Record(offset: offset, sender: sender)
+    mutating func append(_ message: LocalMessage, at offset: Int) {
+        records[count] = Record(offset: offset, message: message)
         count += 1
     }
 
@@ -126,20 +229,20 @@ private struct LocalControls {
         return min(bytes, UInt64(next.offset))
     }
 
+    mutating func removeFirst() -> LocalDescriptors? {
+        guard let record = records[0] else { return nil }
+        count -= 1
+        for i in 0..<count { records[i] = records[i + 1] }
+        records[count] = nil
+        return record.message.rights
+    }
+
     mutating func consume(_ bytes: Int) {
         if count == 0 || bytes == 0 { return }
-        let skip = first == nil ? 0 : 1
-        for i in skip..<count {
-            records[i]?.offset -= bytes
-            if skip == 1 { records[i - 1] = records[i] }
-        }
-        if skip == 1 {
-            count -= 1
-            records[count] = nil
-        }
+        if first != nil { _ = removeFirst() }
+        for i in 0..<count { records[i]?.offset -= bytes }
     }
 }
-#endif
 
 // The filesystem owns one entry per open description, plus a reservation
 // for each queued connection. Paired stream bytes live in Pipes. No input
@@ -150,9 +253,7 @@ struct LocalStreams {
         var bound: Int?
         var local = LocalAddress()
         var remote = LocalAddress()
-        #if XFCE
         var controls = LocalControls()
-        #endif
         var peer: LocalPeer?
         var listener: LocalPeer?
         var endpoint: Int?
@@ -171,6 +272,26 @@ struct LocalStreams {
         for i in 0..<streams.count where !streams[i].used {
             streams[i].used = true
             return i
+        }
+        return nil
+    }
+
+    mutating func pair(_ left: Int, _ right: Int, peer: LocalPeer) -> (Int, Int)? {
+        guard let a = open() else { return nil }
+        guard let b = open() else { streams[a].used = false; return nil }
+        streams[a].endpoint = left
+        streams[b].endpoint = right
+        streams[a].peer = peer
+        streams[b].peer = peer
+        return (a, b)
+    }
+
+    // Closing a listener also disposes of all unaccepted connections.
+    mutating func discard(_ index: Int) -> LocalDescriptors? {
+        if let rights = streams[index].controls.removeFirst() { return rights }
+        for i in 0..<streams[index].waiting {
+            let child = streams[index].pending[i]
+            if let rights = streams[child].controls.removeFirst() { return rights }
         }
         return nil
     }
@@ -288,7 +409,7 @@ struct LocalStreams {
         return UserSpace.write(r.x4, 4) { $0.storeLocal(0, n) } ? .value(0) : .error(14)
     }
 
-    mutating func call(_ index: Int, _ r: UserFrame, sender: LocalPeer? = nil) -> ResultCode {
+    mutating func call(_ index: Int, _ r: UserFrame) -> ResultCode {
         switch r.x8 {
         case 105, 118: return option(index, r)
         case 31, 32:
@@ -298,68 +419,60 @@ struct LocalStreams {
         case 54:
             let bytes = count(index)
             return UserSpace.write(r.x2, 4) { $0.storeLocal(0, bytes) } ? .value(0) : .error(14)
-        default: break
+        case 134:
+            guard let endpoint = streams[index].endpoint else { return .error(57) }
+            return Pipes.shutdown(endpoint, UInt32(truncatingIfNeeded: r.x1))
+        default: return .error(45)
         }
+    }
+
+    mutating func transfer(_ index: Int, io: NetworkIO, receiving: Bool,
+                           operation: inout LocalTransfer) -> ResultCode {
         guard let endpoint = streams[index].endpoint else { return .error(57) }
-        if r.x8 == 134 {
-            let how = UInt32(truncatingIfNeeded: r.x1)
-            let result = Pipes.shutdown(endpoint, how)
-            #if XFCE
-            if case .value = result, how != 1 { streams[index].controls = LocalControls() }
-            #endif
-            return result
-        }
-        let receiving = r.x8 == 3 || r.x8 == 27 || r.x8 == 29 || r.x8 == 120
-        var io = NetworkIO()
-        if let error = io.load(r, receiving: receiving, local: true) { return .error(error) }
         if !receiving {
             guard io.name == 0 else { return .error(56) }
-            guard io.flags & ~0x20080 == 0 else { return .error(45) } // NOSIGNAL | DONTWAIT
-            #if XFCE
-            if io.controlLength != 0 {
-                guard let sender, io.size != 0 else { return .error(22) }
-                let target = endpoint ^ 1
-                for i in 0..<streams.count where streams[i].used && streams[i].endpoint == target {
-                    guard !streams[i].controls.full else { return .error(55) } // ENOBUFS
-                    let offset = Int(Pipes.count(target))
-                    let sent = Pipes.send(endpoint, io)
-                    if case .value(let n) = sent, n > 0 { streams[i].controls.append(sender, at: offset) }
-                    return sent
+            guard io.flags & ~0x20080 == 0 else { return .error(45) }
+            if io.controlLength == 0 { return Pipes.send(endpoint, io) }
+            guard io.size != 0 else { return .error(22) }
+            let target = endpoint ^ 1
+            for i in 0..<streams.count where streams[i].used && streams[i].endpoint == target {
+                guard !streams[i].controls.full else { return .error(55) }
+                let offset = Int(Pipes.count(target))
+                let sent = Pipes.send(endpoint, io)
+                if case .value(let n) = sent, n > 0 {
+                    streams[i].controls.append(operation.message, at: offset)
+                    operation.effect = .retain
                 }
-                return .error(32)
+                return sent
             }
-            #endif
-            return Pipes.send(endpoint, io)
+            return .error(32)
         }
-        // CMSG_CLOEXEC is harmless because no descriptors are passed.
-        guard io.flags & ~0x40082 == 0 else { return .error(45) }
+        let allowed: UInt64 = io.header == 0 ? 0x82 : 0x440082
+        guard io.flags & ~allowed == 0 else { return .error(45) }
         if io.size == 0 { return .value(0) }
-        #if XFCE
         let n = streams[index].controls.limit(min(io.size, Pipes.count(endpoint)))
-        #else
-        let n = min(io.size, Pipes.count(endpoint))
-        #endif
         if n == 0 && Pipes.poll(endpoint, 1) & 1 == 0 { return .error(35) }
         if io.name != 0 && !streams[index].remote.store(io.name, length: io.nameLength) { return .error(14) }
+        var deliver = false
+        if let first = streams[index].controls.first, n > 0 { operation.message = first }
         if io.header != 0 {
             if io.name == 0 && !UserSpace.write(io.header + 8, 4, { $0.update(repeating: 0) }) { return .error(14) }
-            guard UserSpace.write(io.header + 40, 8, { $0.update(repeating: 0) }) else { return .error(14) }
-        }
-        #if XFCE
-        if let cred = streams[index].controls.first, n > 0, io.header != 0 {
-            let length = io.control == 0 ? 0 : min(104, io.controlLength)
-            if length != 0 && !UserSpace.write(io.control, length, { cred.message(&$0) }) { return .error(14) }
-            guard UserSpace.write(io.header + 40, 8, {
-                $0.storeLocal(0, length)
-                $0.storeLocal(4, length < 100 ? 0x20 : 0)
-            }) else { return .error(14) }
+            if let error = operation.message.copyOut(io, targets: operation.targets, deliver: &deliver) {
+                // FreeBSD unp_externalize drops the failed control on EMFILE,
+                // leaving its data readable. A copy fault can be retried.
+                if error == 24 {
+                    _ = streams[index].controls.removeFirst()
+                    operation.effect = .discard
+                }
+                return .error(error)
+            }
         }
         let result = Pipes.receive(endpoint, io, Int(n))
-        if case .value(let size) = result, size > 0, io.flags & 2 == 0 { streams[index].controls.consume(Int(size)) }
+        if case .value(let size) = result, size > 0, io.flags & 2 == 0 {
+            streams[index].controls.consume(Int(size))
+            operation.effect = deliver ? .deliver : .discard
+        }
         return result
-        #else
-        return Pipes.receive(endpoint, io, Int(n))
-        #endif
     }
 }
 #endif

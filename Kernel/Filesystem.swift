@@ -1036,7 +1036,22 @@ struct Filesystem {
             access { $0.files[slot]?.references += 1 }
         }
 
+        #if NETWORK && LOCAL_SOCKETS
+        // Drain before closing an endpoint. Passable files can never own
+        // socket queues, so this release path cannot form reference cycles.
+        static func discardControls(_ index: Int) {
+            while let rights = access({ $0.local.discard(index) }) {
+                for i in 0..<rights.count { release(rights[i]) }
+            }
+        }
+        #endif
+
         static func release(_ slot: Int) {
+            #if NETWORK && LOCAL_SOCKETS
+            if let file = file(slot), file.references == 1, case .local(let i, _, _) = file.node {
+                discardControls(i)
+            }
+            #endif
             access { table in
                 guard let file = table.files[slot] else { return }
                 if file.references > 1 {
@@ -1168,7 +1183,7 @@ struct Filesystem {
     }
     #endif
 
-    private mutating func socketpair(_ r: UserFrame, uid: UInt64) -> ResultCode {
+    private mutating func socketpair(_ r: UserFrame, uid: UInt64, pid: UInt64 = 0) -> ResultCode {
         // FreeBSD 15.2 kern_socketpair strips SOCK_* flags before socreate.
         guard UInt32(truncatingIfNeeded: r.x0) == 1 else { return .error(47) } // AF_LOCAL
         let type = UInt32(truncatingIfNeeded: r.x1)
@@ -1179,10 +1194,10 @@ struct Filesystem {
         if type & 0x1000_0000 != 0 { flags |= Self.closeOnExec }
         if type & 0x2000_0000 != 0 { flags |= 4 }
         if type & 0x4000_0000 != 0 { flags |= Self.closeOnFork }
-        return pair(r.x3, flags: flags, uid: uid, socket: true)
+        return pair(r.x3, flags: flags, uid: uid, socket: true, pid: pid)
     }
 
-    private mutating func pair(_ address: UInt64, flags: UInt32, uid: UInt64, socket: Bool) -> ResultCode {
+    private mutating func pair(_ address: UInt64, flags: UInt32, uid: UInt64, socket: Bool, pid: UInt64 = 0) -> ResultCode {
         guard flags & ~(Self.closeOnExec | Self.closeOnFork | 4) == 0 else { return .error(22) }
         var first: Int?
         var second: Int?
@@ -1195,8 +1210,22 @@ struct Filesystem {
         // One open description per endpoint. Unwind both on failed copyout.
         let owner = UInt32(truncatingIfNeeded: uid)
         let group = UInt32(truncatingIfNeeded: groups.effective)
-        install(.channel(a, uid: owner, gid: group), flags: flags | 2, at: first, slot: left)
-        install(.channel(b, uid: owner, gid: group), flags: flags | 2, at: second, slot: right)
+        var firstNode = Node.channel(a, uid: owner, gid: group)
+        var secondNode = Node.channel(b, uid: owner, gid: group)
+        #if NETWORK && LOCAL_SOCKETS
+        if socket {
+            let peer = LocalPeer(uid: uid, pid: pid, groups: groups)
+            guard let endpoints = Table.access({ $0.local.pair(a, b, peer: peer) }) else {
+                Pipes.release(a)
+                Pipes.release(b)
+                return .error(55)
+            }
+            firstNode = .local(endpoints.0, uid: owner, gid: group)
+            secondNode = .local(endpoints.1, uid: owner, gid: group)
+        }
+        #endif
+        install(firstNode, flags: flags | 2, at: first, slot: left)
+        install(secondNode, flags: flags | 2, at: second, slot: right)
         guard UserSpace.write(address, 8, { output in
             output.put(0, UInt64(first), width: 4)
             output.put(4, UInt64(second), width: 4)
@@ -2520,8 +2549,57 @@ extension Filesystem {
         return .value(UInt64(target))
     }
 
+    // A queued right references the same open file description, never
+    // a pathname or a descriptor number in the sender. No socket, directory
+    // or privileged device is transferable. New node types default to deny.
+    private func transferable(_ fd: Int) -> ResultCode {
+        guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
+              let file = Table.file(descriptor.slot) else { return .error(9) }
+        switch file.node {
+        case .motd, .binary, .world, .temporary, .base, .null, .zero: break
+        case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
+        default: return .error(45)
+        }
+        return .value(UInt64(descriptor.slot))
+    }
+
+    private mutating func localIO(_ index: Int, _ r: UserFrame, uid: UInt64, pid: UInt64,
+                                  realUID: UInt64?, realGID: UInt64?) -> ResultCode {
+        let receiving = r.x8 == 3 || r.x8 == 27 || r.x8 == 29 || r.x8 == 120
+        var io = NetworkIO()
+        if let error = io.load(r, receiving: receiving, local: true) { return .error(error) }
+        var operation = LocalTransfer()
+        if r.x8 == 28 && io.controlLength != 0 {
+            let sender = LocalPeer(uid: uid, pid: pid, groups: groups,
+                                   realUID: realUID ?? uid, realGID: realGID ?? groups.effective)
+            if let error = operation.message.load(io, sender: sender, resolve: { transferable($0) }) {
+                return .error(error)
+            }
+        } else if r.x8 == 27 && io.controlLength != 0 && io.flags & 2 == 0 {
+            for i in 0..<descriptorLimit where descriptors[i] == nil {
+                operation.targets.append(i)
+                if operation.targets.full { break }
+            }
+        }
+        let result = Table.access { $0.local.transfer(index, io: io, receiving: receiving, operation: &operation) }
+        let rights = operation.message.rights
+        for i in 0..<rights.count {
+            switch operation.effect {
+            case .none: break
+            case .retain: Table.retain(rights[i])
+            case .discard: Table.release(rights[i])
+            case .deliver:
+                // Move the queue's reference only after all copyouts succeed.
+                descriptors[operation.targets[i]] = Descriptor(slot: rights[i],
+                    closeOnExec: io.flags & 0x40000 != 0, closeOnFork: io.flags & 0x400000 != 0)
+            }
+        }
+        return result
+    }
+
     mutating func localCall(_ r: UserFrame, uid: UInt64, pid: UInt64, realUID: UInt64? = nil, realGID: UInt64? = nil) -> ResultCode? {
         switch r.x8 {
+        case 135: return socketpair(r, uid: uid, pid: pid)
         case 97:
             let type = r.x1 & 0xffff_ffff
             guard r.x0 & 0xffff_ffff == 1, type & ~0x7000_0000 == 1 else { return nil }
@@ -2548,11 +2626,12 @@ extension Filesystem {
                 $0.accept(index, address: r.x1, length: r.x2)
             }
         case 54 where r.x1 != 0x4004_667f: return nil
-        #if XFCE
-        case 28:
-            let sender = LocalPeer(uid: uid, pid: pid, groups: groups, realUID: realUID ?? uid, realGID: realGID ?? groups.effective)
-            return Table.access { $0.local.call(index, r, sender: sender) }
-        #endif
+        case 3, 4, 27, 28, 29, 120, 121, 133:
+            return localIO(index, r, uid: uid, pid: pid, realUID: realUID, realGID: realGID)
+        case 134:
+            let result = Table.access { $0.local.call(index, r) }
+            if case .value = result, UInt32(truncatingIfNeeded: r.x1) != 1 { Table.discardControls(index) }
+            return result
         default: return Table.access { $0.local.call(index, r) }
         }
     }

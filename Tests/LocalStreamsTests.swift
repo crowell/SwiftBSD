@@ -20,6 +20,88 @@ struct LocalStreamsTests {
         for i in 0..<count { UserSpace.memory[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
 
+    static func rights() {
+        var fs = Filesystem()
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0) -> ResultCode? {
+            let frame = UserFrame(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: number)
+            return fs.localCall(frame, uid: 0, pid: 41) ?? fs.call(frame)
+        }
+        func send(_ fd: UInt64, second: UInt64? = nil) -> ResultCode? {
+            put(288, 512); put(296, 24)
+            put(512, second == nil ? 20 : 24, 4)
+            put(528, fd, 4); put(532, second ?? 0, 4)
+            return call(28, 3, 256)
+        }
+        func receive(_ flags: UInt64 = 0, capacity: UInt64 = 24, address: UInt64 = 1024) -> ResultCode? {
+            put(288, address); put(296, capacity)
+            return call(27, 4, 256, flags)
+        }
+
+        precondition(call(135, 1, 1, 0, 8191) == .error(14))
+        precondition(call(135, 1, 1, 0, 64) == .value(0))
+        precondition(UserSpace.word(64, 4) == 3 && UserSpace.word(68, 4) == 4)
+        for i in stride(from: 256, to: 304, by: 8) { put(i, 0) }
+        put(272, 368); put(280, 1); put(368, 448); put(376, 1)
+        put(516, 0xffff, 4); put(520, 1, 4)
+        precondition(send(0) == .error(45) && send(3) == .error(45)) // console and socket cycles
+        precondition(send(.max) == .error(9))
+
+        // Two references to an unlinked file, sharing its open offset.
+        let path = Array("/tmp/rights".utf8) + [0]
+        UserSpace.memory.replaceSubrange(1800..<(1800 + path.count), with: path)
+        let initial = fs.temporaryUsage.used
+        precondition(call(5, 1800, 0xa02, 0o600) == .value(5))
+        precondition(call(10, 1800) == .value(0))
+        put(2016, 0x1234)
+        precondition(call(4, 5, 2016, 2) == .value(2))
+        precondition(call(478, 5) == .value(0))
+        precondition(send(5, second: 99) == .error(9) && fs.readiness(4, 1) == 0)
+        put(368, 8192)
+        precondition(send(5) == .error(14))
+        put(368, 448)
+        precondition(send(5, second: 5) == .value(1))
+        precondition(call(6, 5) == .value(0) && fs.temporaryUsage.used == initial + 1)
+        precondition(receive(2) == .value(1) && UserSpace.word(300, 4) == 0x20)
+        precondition(receive(address: 8191) == .error(14))
+        put(368, 8192)
+        precondition(receive() == .error(14) && call(6, 5) == .error(9))
+        put(368, 448)
+        precondition(receive(0x440000) == .value(1) && UserSpace.word(296) == 24)
+        precondition(UserSpace.word(1024, 4) == 24 && UserSpace.word(1032, 4) == 1)
+        precondition(UserSpace.word(1040, 4) == 5 && UserSpace.word(1044, 4) == 6)
+        precondition(call(92, 5, 1) == .value(5) && call(92, 6, 1) == .value(5))
+        precondition(call(3, 5, 2048, 1) == .value(1) && UserSpace.memory[2048] == 0x34)
+        precondition(call(3, 6, 2048, 1) == .value(1) && UserSpace.memory[2048] == 0x12)
+        var child = fs
+        child.onFork()
+        precondition(child.call(UserFrame(x0: 5, x1: 1, x2: 0, x3: 0, x4: 0, x5: 0, x8: 92)) == .error(9))
+        child.onExit()
+        fs.onExec()
+        precondition(fs.temporaryUsage.used == initial)
+
+        // Failed delivery disposes of the entire record. A plain read,
+        // short control buffer, SHUT_RD and EMFILE must not leak pipe ends.
+        for mode in 0..<4 {
+            precondition(call(542, 64) == .value(0))
+            precondition(send(5, second: 5) == .value(1) && call(6, 5) == .value(0))
+            switch mode {
+            case 0:
+                precondition(receive(capacity: 20) == .value(1))
+                precondition(UserSpace.word(296, 4) == 0 && UserSpace.word(300, 4) == 0x20)
+            case 1:
+                let limit = fs.descriptorLimit
+                fs.descriptorLimit = 6
+                precondition(receive() == .error(24))
+                fs.descriptorLimit = limit
+                precondition(call(3, 4, 448, 1) == .value(1))
+            case 2: precondition(call(3, 4, 448, 1) == .value(1))
+            default: precondition(call(134, 4, 0) == .value(0))
+            }
+            precondition(call(3, 6, 448, 1) == .value(0) && call(6, 6) == .value(0))
+        }
+        fs.onExit()
+    }
+
     static func main() {
         var fs = Filesystem()
         fs.groups = GroupSet(77)
@@ -105,7 +187,7 @@ struct LocalStreamsTests {
         precondition(UserSpace.word(928, 4) == 0x1122_3344 && UserSpace.word(936, 4) == 0x5566_7788)
         for i in stride(from: 960, to: 1008, by: 8) { put(i, 0) }
         put(976, 832); put(984, 2); put(1000, 16)
-        precondition(call(28, 4, 960) == .error(45)) // SCM_RIGHTS unsupported
+        precondition(call(28, 4, 960) == .error(14)) // null ancillary pointer
         put(1000, 0)
         precondition(call(28, 4, 960) == .value(8))
         precondition(call(27, 6, 960) == .value(8) && UserSpace.word(1000) == 0)
@@ -116,7 +198,7 @@ struct LocalStreamsTests {
         // the connect-time identity should be trusted by the receiver.
         put(984, 1); put(992, 1088); put(1000, 104)
         put(1088, 100, 4); put(1092, 0xffff, 4); put(1096, 1, 4)
-        precondition(call(28, 4, 960) == .error(45)) // SCM_RIGHTS
+        precondition(call(28, 4, 960) == .error(40)) // oversized SCM_RIGHTS
         put(1096, 3, 4); put(1104, 0xffff_ffff)
         put(992, 8191)
         precondition(call(28, 4, 960) == .error(14))
@@ -143,8 +225,8 @@ struct LocalStreamsTests {
             precondition(UserSpace.word(1240, 4) == 78)
         }
         put(1000, 20)
-        precondition(call(27, 6, 960) == .value(4) && UserSpace.word(1216, 4) == 44)
-        precondition(UserSpace.word(1000, 4) == 20 && UserSpace.word(1004, 4) == 0x20) // MSG_CTRUNC
+        precondition(call(27, 6, 960) == .value(4) && UserSpace.word(1216, 4) == 42)
+        precondition(UserSpace.word(1000, 4) == 0 && UserSpace.word(1004, 4) == 0x20) // whole records only
         put(992, 1088); put(1000, 104)
         for _ in 0..<8 { precondition(call(28, 4, 960) == .value(4)) }
         precondition(call(28, 4, 960) == .error(55))
@@ -152,12 +234,20 @@ struct LocalStreamsTests {
         precondition(call(3, 6, 1280, 8) == .error(35))
         #endif
         precondition(call(98, 5, 128, length) == .value(0))
+        // Pass a pipe to a connection that will never be accepted.
+        precondition(call(542, 1520) == .value(0))
+        put(992, 1088); put(1000, 24); put(984, 1)
+        put(1088, 20, 4); put(1092, 0xffff, 4); put(1096, 1, 4); put(1104, 7, 4)
+        precondition(call(28, 5, 960) == .value(4))
+        precondition(call(6, 7) == .value(0))
+        precondition(call(3, 8, 1552, 1) == .error(35))
         precondition(call(41, 3) == .value(7))
         precondition(call(6, 3) == .value(0) && fs.readiness(7, 1) == 1)
         precondition(call(10, 130) == .value(0))
         precondition(call(97, 1, 1) == .value(3))
         precondition(call(104, 3, 128, length) == .value(0)) // separate inode
         precondition(call(6, 7) == .value(0))
+        precondition(call(3, 8, 1552, 1) == .value(0) && call(6, 8) == .value(0))
         precondition(call(3, 5, 912, 8) == .value(0)) // listener closed while queued
         precondition(call(134, 6, 1) == .value(0))
         precondition(call(3, 4, 912, 8) == .value(0))
@@ -187,6 +277,7 @@ struct LocalStreamsTests {
         let pairCapacity = 16
         #endif
         fs.onExit()
+        rights()
         // No endpoint leaks. Socket pairs share the queue pool with pipes.
         // A failed extra allocation must leave the pool usable.
         for _ in 0..<2 {
