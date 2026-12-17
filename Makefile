@@ -420,7 +420,7 @@ smoke-threads-x86_64:
 check-threads: test-umtx smoke-threads smoke-threads-x86_64
 
 .PHONY: smoke-abi smoke-abi-x86_64 check-abi
-.build/abi.img: Tests/threads.py $(wildcard Tests/abi/*.c) Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+.build/abi.img: Tests/threads.py $(wildcard Tests/abi/*.c Tests/abi/*.h) Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
 	python3 Tests/threads.py build-abi $(CLANG) .build/base.txz $@
 smoke-abi: .build/base.elf .build/abi.img $(QEMU_DEP)
 	python3 Tests/threads.py run-abi $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none

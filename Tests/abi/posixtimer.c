@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
+#include "job.h"
 
 #define CHECK(expr) do {                                               \
     errno = 0;                                                         \
@@ -43,7 +44,9 @@ stopped_timer(int signo, int catch_cont)
     if (child == 0) {
         struct sigaction sa = { .sa_sigaction = capture, .sa_flags = SA_SIGINFO };
         struct sigevent event = { .sigev_notify = SIGEV_THREAD_ID, .sigev_signo = signo };
-        struct itimerspec spec = {{0, 0}, {0, 250000000}};
+        // Give FreeBSD's tick-rounded callout a safety margin. An early
+        // callback on a stopped process may defer rearming until SIGCONT.
+        struct itimerspec spec = {{0, 0}, {0, 150010000}};
         long tid;
         int id;
         caught = 0;
@@ -64,23 +67,8 @@ stopped_timer(int signo, int catch_cont)
     }
     CHECK(waitpid(child, &status, WUNTRACED) == child);
     CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
-    for (int i = 0; i < 200; ++i) {
-        pid_t pid = waitpid(child, &status, WNOHANG);
-        if (pid == child) {
-            if (signo == SIGKILL)
-                CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-            else
-                CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-            return 0;
-        }
-        if (pid == -1 && errno != EINTR)
-            return 1;
-        (void)usleep(10000);
-    }
-    // Keep a broken timer from leaving the test child stopped forever.
-    (void)kill(child, SIGKILL);
-    (void)waitpid(child, NULL, 0);
-    return 1;
+    CHECK(job_result(child, signo, 1));
+    return 0;
 }
 
 int

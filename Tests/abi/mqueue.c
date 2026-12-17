@@ -1,5 +1,6 @@
 // POSIX message queues via FreeBSD librt and the underlying file descriptor.
 #include <sys/stat.h>
+#include <sys/thr.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "job.h"
 
 #define CHECK(test) do {                                                \
     errno = 0;                                                          \
@@ -43,6 +45,47 @@ deadline(void)
         t.tv_nsec -= 1000000000;
     }
     return t;
+}
+
+static volatile sig_atomic_t delivered, queue_fd;
+
+static void
+continued(int signo, siginfo_t *info, void *context)
+{
+    (void)context;
+    if (signo == SIGCONT && info->si_code == SI_MESGQ) {
+        queue_fd = info->si_mqd;
+        delivered = info->si_value.sival_int;
+    }
+}
+
+static void
+queue_job(mqd_t q, mqd_t writer, int kind, int signo)
+{
+    int status;
+    char data[16];
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        struct sigevent event = { .sigev_notify = kind, .sigev_signo = signo };
+        struct sigaction sa = { .sa_sigaction = continued, .sa_flags = SA_SIGINFO };
+        sigemptyset(&sa.sa_mask);
+        if (kind == SIGEV_THREAD_ID) {
+            long tid;
+            if (thr_self(&tid) != 0)
+                _exit(2);
+            event.sigev_notify_thread_id = tid;
+        }
+        event.sigev_value.sival_int = 321;
+        if (sigaction(SIGCONT, &sa, NULL) != 0 || mq_notify(q, &event) != 0 ||
+            kill(getpid(), SIGSTOP) != 0)
+            _exit(3);
+        _exit(delivered == 321 && queue_fd == mq_getfd_np(q) ? 0 : 4);
+    }
+    CHECK(waitpid(child, &status, WUNTRACED) == child);
+    CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    CHECK(job_result(child, signo, mq_send(writer, "J", 1, 0) == 0));
+    CHECK(mq_receive(q, data, sizeof(data), NULL) == 1 && data[0] == 'J');
 }
 
 int
@@ -106,6 +149,10 @@ main(void)
     CHECK(info.si_code == SI_MESGQ && info.si_mqd == fd && info.si_value.sival_int == 471);
     CHECK(mq_receive(q, data, sizeof(data), &prio) == 0 && prio == 3);
     CHECK(mq_notify(q, &ev) == 0 && mq_notify(q, NULL) == 0);
+    queue_job(q, writer, SIGEV_SIGNAL, SIGCONT);
+    queue_job(q, writer, SIGEV_SIGNAL, SIGKILL);
+    queue_job(q, writer, SIGEV_THREAD_ID, SIGCONT);
+    queue_job(q, writer, SIGEV_THREAD_ID, SIGKILL);
 
     CHECK(mq_unlink(name) == 0);
     linked = 0;

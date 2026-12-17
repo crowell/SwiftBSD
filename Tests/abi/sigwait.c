@@ -1,5 +1,6 @@
 // FreeBSD 15.2 synchronous signal waits, process queues and thread targeting.
 #include <sys/time.h>
+#include <sys/thr.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <pthread.h>
@@ -8,6 +9,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include "job.h"
 
 #define CHECK(test) do {                                                \
     errno = 0;                                                          \
@@ -30,6 +32,36 @@ capture(int sig, siginfo_t *si, void *context)
     origin = si->si_code;
     payload = si->si_value.sival_int;
     sender = si->si_pid;
+}
+
+// An external targeted signal must affect the stopped process, while
+// retaining the target thread and SI_LWP sender information.
+static void
+thread_job(int signo)
+{
+    int fds[2], status;
+    long tid;
+    CHECK(pipe(fds) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        struct sigaction action = { .sa_sigaction = capture, .sa_flags = SA_SIGINFO };
+        sigemptyset(&action.sa_mask);
+        close(fds[0]);
+        received = 0;
+        if (sigaction(SIGCONT, &action, NULL) != 0 || thr_self(&tid) != 0 ||
+            write(fds[1], &tid, sizeof(tid)) != sizeof(tid) || kill(getpid(), SIGSTOP) != 0)
+            _exit(2);
+        _exit(received == SIGCONT && origin == SI_LWP && sender == getppid() ? 0 : 3);
+    }
+    CHECK(close(fds[1]) == 0);
+    CHECK(read(fds[0], &tid, sizeof(tid)) == sizeof(tid));
+    CHECK(close(fds[0]) == 0);
+    CHECK(waitpid(child, &status, WUNTRACED) == child);
+    CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    // A nonexistent recipient cannot resume the process.
+    int missing = thr_kill2(child, 0x7fffffffL, SIGCONT) == -1 && errno == ESRCH;
+    CHECK(job_result(child, signo, missing && thr_kill2(child, tid, signo) == 0));
 }
 
 static void *
@@ -121,6 +153,8 @@ main(void)
     CHECK(sigtimedwait(&watched, &si, &limit) == queued);
     CHECK(si.si_pid == child && si.si_code == SI_QUEUE && si.si_value.sival_int == 42);
     CHECK(waitpid(child, &status, 0) == child && status == 0);
+    thread_job(SIGCONT);
+    thread_job(SIGKILL);
     thread_wait();
     CHECK(pthread_sigmask(SIG_SETMASK, &saved, NULL) == 0);
     puts("sigwait probe passed");

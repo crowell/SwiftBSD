@@ -500,13 +500,36 @@ struct Scheduler {
             if let tid = event.tid {
                 _ = send(event.signal, to: tid, in: &task, from: task.tid, notice: notice)
             } else { postProcess(event.signal, to: &task.process, notice: notice) }
-        } else if let tid = event.tid {
-            guard var target = slots[i] else { return }
-            _ = send(event.signal, to: tid, in: &target, from: task.tid, notice: notice)
-            slots[i] = target
         } else {
-            post(event.signal, to: i, notice: notice)
+            _ = signalOther(event.signal, i, thread: event.tid, current: &task, notice: notice)
         }
+    }
+
+    // The recipient is either the queue's registered subscriber or a
+    // process already checked by thr_kill2. A missing TID must not wake
+    // an unrelated thread or change the job's state.
+    private mutating func signalOther(_ signal: UInt64, _ i: Int, thread: UInt64?,
+                                      current task: inout Task, notice: SignalNotice) -> ResultCode {
+        guard let parent = slots[i]?.process.ppid else { return .error(3) }
+        if case .zombie = slots[i]?.state { return .error(3) }
+        let changed: Bool
+        if let thread {
+            var target = slots[i]!
+            let result = send(signal, to: thread, in: &target, from: task.tid, notice: notice)
+            slots[i] = target
+            guard case .value = result else { return result }
+            changed = resumeJob(signal, i)
+            if changed && target.hasDescriptor { wakeProcessWaiters(i) }
+        } else {
+            guard let event = sendToSlot(signal, i, notice: notice) else { return .error(35) }
+            changed = event
+        }
+        if changed && slots[i]?.waitByPID == true {
+            if parent == task.process.pid {
+                if task.process.signals.wantsJobEvents { postProcess(20, to: &task.process) }
+            } else { notifyJobParent(parent) }
+        }
+        return .value(0)
     }
 
     private mutating func notifyJobParent(_ pid: UInt64) {
@@ -1845,12 +1868,10 @@ extension Scheduler {
         if pid == task.process.pid {
             return send(signal, to: id, in: &task, from: task.tid, notice: notice)
         }
-        guard pid > 0, pid <= slots.count, var target = slots[Int(pid) - 1] else { return .error(3) }
-        if case .zombie = target.state { return .error(3) }
-        guard task.process.uid == 0 || task.process.uid == target.process.uid else { return .error(1) }
-        let result = send(signal, to: id, in: &target, from: task.tid, notice: notice)
-        slots[Int(pid) - 1] = target
-        return result
+        guard pid > 0, pid <= slots.count, let uid = slots[Int(pid) - 1]?.process.uid else { return .error(3) }
+        if case .zombie = slots[Int(pid) - 1]?.state { return .error(3) }
+        guard task.process.uid == 0 || task.process.uid == uid else { return .error(1) }
+        return signalOther(signal, Int(pid) - 1, thread: id, current: &task, notice: notice)
     }
 
     private mutating func send(_ signal: UInt64, to id: UInt64, in task: inout Task,
