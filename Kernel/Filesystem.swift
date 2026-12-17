@@ -12,67 +12,132 @@ struct Filesystem {
     private static let motd = "Welcome to SwiftBSD.\n"
     private static let closeOnExec: UInt32 = 0x0010_0000
 
-    // All names are at most seven bytes. Every dirent fits in 32 bytes.
-    // The rescue commands are hard links to one immutable multicall ELF.
-    private enum Node: UInt64 {
-        case root = 2, etc, rescue, motd, binary, console
+    private enum Directory: UInt64 {
+        case root = 2, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib
 
-        var entries: Int {
+        var parent: Directory {
             switch self {
-            case .root: 4
-            case .etc: 3
-            case .rescue: 8
-            default: 0
+            case .usrBin, .usrLib: .usr
+            default: .root
             }
         }
 
-        // Use each literal in place so the kernel handles only borrowed text.
-        @inline(__always)
-        func entry<T>(_ index: Int, _ body: (String, Node) -> T) -> T {
-            if index == 0 { return body(".", self) }
-            if index == 1 { return body("..", .root) }
+        var links: UInt64 {
+            switch self {
+            case .root: 9 // dot, dotdot, seven child directories
+            case .usr: 4
+            default: 2
+            }
+        }
+
+        // Use the literals in place, so no heap-backed paths are constructed.
+        func withPath<T>(_ body: (String) -> T) -> T {
+            switch self {
+            case .root: body("/")
+            case .etc: body("/etc")
+            case .rescue: body("/rescue")
+            case .bin: body("/bin")
+            case .lib: body("/lib")
+            case .libexec: body("/libexec")
+            case .sbin: body("/sbin")
+            case .usr: body("/usr")
+            case .usrBin: body("/usr/bin")
+            case .usrLib: body("/usr/lib")
+            }
+        }
+
+        // One listing serves lookup, stat and getdirentries. A visitor can
+        // stop at a match or at the boundary of the caller's output buffer.
+        func visit(_ body: (Span<UInt8>, Node) -> Bool) {
+            func entry(_ name: String, _ child: Node) -> Bool {
+                body(name.utf8Span.span, child)
+            }
+            guard entry(".", .dir(self)), entry("..", .dir(parent)) else { return }
             switch self {
             case .root:
-                if index == 2 { return body("etc", .etc) }
-                return body("rescue", .rescue)
-            case .etc: return body("motd", .motd)
+                guard entry("bin", .dir(.bin)), entry("etc", .dir(.etc)),
+                      entry("lib", .dir(.lib)), entry("libexec", .dir(.libexec)),
+                      entry("rescue", .dir(.rescue)), entry("sbin", .dir(.sbin)) else { return }
+                _ = entry("usr", .dir(.usr))
+            case .usr:
+                if entry("bin", .dir(.usrBin)) { _ = entry("lib", .dir(.usrLib)) }
+            case .etc: _ = entry("motd", .motd)
             case .rescue:
-                switch index {
-                case 2: return body("cat", .binary)
-                case 3: return body("echo", .binary)
-                case 4: return body("ls", .binary)
-                case 5: return body("pwd", .binary)
-                case 6: return body("sh", .binary)
-                default: return body("test", .binary)
+                // Hard links to the shared, immutable rescue executable.
+                guard entry("cat", .binary), entry("echo", .binary), entry("ls", .binary),
+                      entry("pwd", .binary), entry("sh", .binary) else { return }
+                _ = entry("test", .binary)
+            default:
+                for index in 0..<World.count {
+                    let more = World.withEntry(index) { path, _ -> Bool in
+                        var i = path.count
+                        while i > 0 && path[i - 1] != 47 { i -= 1 }
+                        guard i > 1, i < path.count,
+                              withPath({ path.extracting(0..<(i - 1)).equals($0) }) else { return true }
+                        let executable = self != .lib && self != .usrLib
+                        return body(path.extracting(i..<path.count), .world(index, executable))
+                    }
+                    if more != true { return }
                 }
-            default: preconditionFailure()
             }
+        }
+    }
+
+    private enum Node: Equatable {
+        case dir(Directory), motd, binary, console, world(Int, Bool)
+
+        var inode: UInt64 {
+            switch self {
+            case .dir(let dir): dir.rawValue
+            case .motd: 12
+            case .binary: 13
+            case .console: 14
+            case .world(let index, _): UInt64(16 + index)
+            }
+        }
+
+        var directory: Directory? {
+            if case .dir(let dir) = self { return dir }
+            return nil
         }
 
         var mode: UInt64 {
             switch self {
-            case .binary: 0o100555
-            case .motd: 0o100444
+            case .binary, .world(_, true): 0o100555
+            case .motd, .world(_, false): 0o100444
             case .console: 0o020666
-            default: 0o040555
+            case .dir: 0o040555
+            }
+        }
+
+        func contents<T>(_ body: (Span<UInt8>) -> T) -> T? {
+            switch self {
+            case .binary: return Platform.withRescue(body)
+            case .motd: return body(Filesystem.motd.utf8Span.span)
+            case .world(let index, _): return World.withEntry(index) { _, data in body(data) }
+            default: return nil
             }
         }
 
         var size: UInt64 {
-            switch self {
-            case .motd: UInt64(Filesystem.motd.utf8Span.span.count)
-            case .binary: Platform.withRescue { UInt64($0.count) }
-            default: UInt64(entries * 32)
+            if case .dir(let dir) = self {
+                var total: UInt64 = 0
+                dir.visit { name, _ in
+                    total += UInt64(Filesystem.recordSize(name.count))
+                    return true
+                }
+                return total
             }
+            return contents { UInt64($0.count) } ?? 0
         }
 
         func stat(_ address: UInt64) -> ResultCode {
             let length = size
-            let links: UInt64 = self == .binary ? 6 : self == .root ? 4 : entries > 0 ? 2 : 1
+            let links: UInt64 = self == .binary ? 6 : directory?.links ?? 1
             return UserSpace.write(address, 224) { data in // sys/sys/stat.h
                 data.update(repeating: 0)
                 data.put(0, 1)       // st_dev
-                data.put(8, rawValue)
+                data.put(8, inode)
                 data.put(16, links)
                 data.put(24, mode, width: 2)
                 if self == .console { data.put(40, 1) }  // st_rdev
@@ -90,7 +155,7 @@ struct Filesystem {
     }
 
     private var files = InlineArray<19, File?>(repeating: nil)
-    private var cwd: Node = .root
+    private var cwd: Directory = .root
 
     init() {
         files[0] = File(node: .console, flags: 0)
@@ -118,25 +183,27 @@ struct Filesystem {
         UserSpace.string(address) { path -> Lookup in
             guard path.count < 1024 else { return .error(63) } // PATH_MAX
             if path.isEmpty && !allowEmpty { return .error(2) }
-            var current = cwd
+            var current = Node.dir(cwd)
             if !path.isEmpty && path[0] == 47 {
-                current = .root
+                current = .dir(.root)
             } else if fd != -100 { // AT_FDCWD
                 guard let dir = node(fd) else { return .error(9) }
                 current = dir
             }
             var i = 0
             while i < path.count {
-                guard current.entries > 0 else { return .error(20) }
+                guard let dir = current.directory else { return .error(20) }
                 if path[i] == 47 { i += 1; continue }
                 let start = i
                 while i < path.count && path[i] != 47 { i += 1 }
                 guard i - start <= 255 else { return .error(63) }
                 let name = path.extracting(start..<i)
                 var match: Node?
-                for j in 0..<current.entries {
-                    match = current.entry(j) { name.equals($0) ? $1 : nil }
-                    if match != nil { break }
+                dir.visit { candidate, child in
+                    guard name.count == candidate.count else { return true }
+                    for j in 0..<name.count where candidate[j] != name[j] { return true }
+                    match = child
+                    return false
                 }
                 guard let match else { return .error(2) }
                 current = match
@@ -150,21 +217,29 @@ struct Filesystem {
     }
 
     func canExecute(_ path: UInt64) -> Bool {
-        if case .found(.binary) = lookup(path) { return true }
-        return false
+        withExecutable(path) { _ in true } ?? false
+    }
+
+    func withContents<T>(_ fd: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
+        node(Int(Int32(truncatingIfNeeded: fd)))?.contents(body)
+    }
+
+    func withExecutable<T>(_ path: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
+        guard case .found(let entry) = lookup(path), entry.mode & 1 != 0 else { return nil }
+        return entry.contents(body)
     }
 
     private mutating func open(_ path: UInt64, at fd: Int, flags: UInt32) -> ResultCode {
         // Read-only, O_NONBLOCK, O_NOFOLLOW, O_CREAT, O_TRUNC, O_EXCL,
-        // O_NOCTTY, O_DIRECTORY and O_CLOEXEC. No symlinks or device opens.
-        guard flags & 3 != 3, flags & ~0x0012_8f07 == 0 else { return .error(22) }
+        // O_NOCTTY, O_DIRECTORY, O_CLOEXEC and rtld’s O_VERIFY (immutable files).
+        guard flags & 3 != 3, flags & ~0x0032_8f07 == 0 else { return .error(22) }
         switch lookup(path, at: fd) {
         case .error(let e):
             return .error(e == 2 && flags & 0x200 != 0 ? 30 : e)
         case .found(let node):
             if flags & 0xa00 == 0xa00 { return .error(17) }
-            if flags & 0x20000 != 0 && node.entries == 0 { return .error(20) }
-            if flags & 0x403 != 0 { return .error(node.entries > 0 ? 21 : 30) }
+            if flags & 0x20000 != 0 && node.directory == nil { return .error(20) }
+            if flags & 0x403 != 0 { return .error(node.directory != nil ? 21 : 30) }
             for i in 0..<files.count where files[i] == nil {
                 files[i] = File(node: node, flags: flags)
                 return .value(UInt64(i))
@@ -174,7 +249,7 @@ struct Filesystem {
     }
 
     private static func read(_ file: File, into address: UInt64, count: UInt64) -> ResultCode {
-        guard file.node.entries == 0 else { return .error(21) }
+        guard file.node.directory == nil else { return .error(21) }
         guard count <= Int.max else { return .error(22) }
         func copy(_ source: Span<UInt8>) -> ResultCode {
             let n = min(Int(count), source.count - file.offset)
@@ -183,31 +258,44 @@ struct Filesystem {
                 for i in 0..<n { output[i] = source[file.offset + i] }
             } ? .value(UInt64(n)) : .error(14)
         }
-        if file.node == .binary { return Platform.withRescue(copy) }
-        return copy(motd.utf8Span.span)
+        return file.node.contents(copy) ?? .error(9)
     }
 
+    // _GENERIC_DIRLEN from sys/sys/dirent.h. Include the trailing NUL, then
+    // round the complete record up to an eight-byte boundary.
+    private static func recordSize(_ nameLength: Int) -> Int { (24 + nameLength + 8) & ~7 }
+
     private static func list(_ file: File, _ r: UserFrame) -> ResultCode {
-        guard file.node.entries > 0 else { return .error(20) }
+        guard let dir = file.node.directory else { return .error(20) }
         guard r.x2 <= Int.max else { return .error(22) }
-        let available = file.node.entries - file.offset
-        let count = min(available, Int(r.x2) / 32)
-        if available > 0 && count == 0 { return .error(22) }
+        // Measure whole records before copying. A valid short read need not
+        // have writable pages for the entire byte count requested by the user.
+        func batch(_ emit: (Int, Int, Span<UInt8>, Node) -> Void) -> Int {
+            var offset = 0
+            var count = 0
+            dir.visit { name, child in
+                let length = recordSize(name.count)
+                offset += length
+                if offset <= file.offset { return true }
+                if count + length > Int(r.x2) { return false }
+                emit(count, length, name, child)
+                count += length
+                return true
+            }
+            return count
+        }
+        let count = batch { _, _, _, _ in }
+        if count == 0 && file.offset < file.node.size { return .error(22) }
         if count > 0 {
-            let ok = UserSpace.write(r.x1, UInt64(count * 32)) { data in
+            let ok = UserSpace.write(r.x1, UInt64(count)) { data in
                 data.update(repeating: 0)
-                for i in 0..<count {
-                    let index = file.offset + i
-                    file.node.entry(index) { name, node in
-                        let text = name.utf8Span.span
-                        let p = i * 32  // sys/sys/dirent.h
-                        data.put(p, node.rawValue)
-                        data.put(p + 8, UInt64(index + 1)) // next directory cookie
-                        data.put(p + 16, 32, width: 2)
-                        data[p + 18] = UInt8(node.mode >> 12)
-                        data.put(p + 20, UInt64(text.count), width: 2)
-                        for j in 0..<text.count { data[p + 24 + j] = text[j] }
-                    }
+                _ = batch { p, length, name, node in
+                    data.put(p, node.inode)
+                    data.put(p + 8, UInt64(file.offset + p + length))
+                    data.put(p + 16, UInt64(length), width: 2)
+                    data[p + 18] = UInt8(node.mode >> 12)
+                    data.put(p + 20, UInt64(name.count), width: 2)
+                    for i in 0..<name.count { data[p + 24 + i] = name[i] }
                 }
             }
             if !ok { return .error(14) }
@@ -215,7 +303,7 @@ struct Filesystem {
         if r.x3 != 0 && !UserSpace.write(r.x3, 8, { $0.put(0, UInt64(file.offset)) }) {
             return .error(14)
         }
-        return .value(UInt64(count * 32))
+        return .value(UInt64(count))
     }
 
     mutating func call(_ r: UserFrame) -> ResultCode? {
@@ -241,8 +329,8 @@ struct Filesystem {
             case .found(let entry):
                 switch r.x8 {
                 case 12, 13:
-                    guard entry.entries > 0 else { return .error(20) }
-                    cwd = entry
+                    guard let dir = entry.directory else { return .error(20) }
+                    cwd = dir
                     return .value(0)
                 case 552: return entry.stat(r.x2)
                 case 58, 500: return .error(22) // no symbolic links
@@ -250,7 +338,7 @@ struct Filesystem {
                     let mode = UInt32(truncatingIfNeeded: at ? r.x2 : r.x1)
                     if mode > 7 { return .error(22) }
                     if mode & 2 != 0 { return .error(30) }
-                    return mode & 1 != 0 && entry == .motd ? .error(13) : .value(0)
+                    return mode & 1 != 0 && entry.mode & 1 == 0 ? .error(13) : .value(0)
                 }
             }
         case 326: // __getcwd
@@ -263,11 +351,7 @@ struct Filesystem {
                     data[text.count] = 0
                 } ? .value(0) : .error(14)
             }
-            switch cwd {
-            case .etc: return copy("/etc")
-            case .rescue: return copy("/rescue")
-            default: return copy("/")
-            }
+            return cwd.withPath(copy)
         case 569: // copy_file_range requires two regular files.
             let output = Int(Int32(truncatingIfNeeded: r.x2))
             guard node(fd) != nil, node(output) == .console, output != 0 else { return .error(9) }
@@ -298,7 +382,7 @@ struct Filesystem {
             default:
                 let result = r.x8 == 3 ? Self.read(file, into: r.x1, count: r.x2) : Self.list(file, r)
                 if case .value(let bytes) = result {
-                    files[fd]?.offset += Int(bytes) / (r.x8 == 3 ? 1 : 32)
+                    files[fd]?.offset += Int(bytes)
                 }
                 return result
             }

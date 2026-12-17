@@ -40,6 +40,9 @@ struct ELFSegment {
 }
 
 struct ELFImage {
+    let base: UInt64
+    let interpreted: Bool
+    static let linkerBase: UInt64 = 0x0180_0000
     let entry: UInt64
     let phdr: UInt64
     let phnum: Int
@@ -52,7 +55,7 @@ struct ELFImage {
         return ELFSegment(bytes, at: tableOffset + index * 56)
     }
 
-    static func parse(_ bytes: Span<UInt8>, machine: UInt16 = 183) -> ELFImage? {
+    static func parse(_ bytes: Span<UInt8>, machine: UInt16 = 183, linker: Bool = false) -> ELFImage? {
         // AArch64 instructions are fixed-width and aligned. An amd64 entry
         // can start on any byte of an executable mapping.
         let instruction: UInt64
@@ -64,10 +67,15 @@ struct ELFImage {
         guard bytes.count >= 64,
               bytes.elf32(0) == 0x464c457f,             // ELF magic
               bytes[4] == 2, bytes[5] == 1, bytes[6] == 1, bytes[7] == 9,
-              bytes.elf16(16) == 2, bytes.elf16(18) == machine, // ET_EXEC
+              bytes.elf16(18) == machine,
               bytes.elf32(20) == 1,
               bytes.elf16(52) == 64, bytes.elf16(54) == 56 else { return nil }
 
+        let type = bytes.elf16(16)
+        guard type == 3 || (type == 2 && !linker) else { return nil }
+        let base: UInt64 = type == 2 ? 0 : (linker ? linkerBase : 0x0020_0000)
+        var dynamic = false
+        var interpreted = false
         let entry = bytes.elf64(24)
         let offset = bytes.elf64(32)
         let count = Int(bytes.elf16(56))
@@ -86,7 +94,7 @@ struct ELFImage {
             case 1: // PT_LOAD records must be in ascending virtual address order.
                 guard let load = ELFSegment(bytes, at: i) else { return nil }
                 if load.memorySize == 0 { continue }
-                guard load.address >= end else { return nil }
+                guard load.address >= end, load.address + load.memorySize <= UInt64.max - base else { return nil }
                 end = load.address + load.memorySize
                 if load.flags & 1 != 0, entry >= load.address, load.fileSize >= instruction,
                    entry - load.address <= load.fileSize - instruction {
@@ -98,8 +106,16 @@ struct ELFImage {
                    offset + size <= load.offset + load.fileSize {
                     table = load.address + (offset - load.offset)
                 }
-            case 2, 3: // PT_DYNAMIC, PT_INTERP
-                return nil
+            case 2: // PT_DYNAMIC. The stock runtime linker handles relocations.
+                guard !dynamic else { return nil }
+                dynamic = true
+            case 3:
+                let name = "/libexec/ld-elf.so.1\0".utf8Span.span
+                let offset = bytes.elf64(i + 8)
+                guard !linker, !interpreted, bytes.elf64(i + 32) == UInt64(name.count),
+                      offset <= UInt64(bytes.count - name.count) else { return nil }
+                for n in 0..<name.count where bytes[Int(offset) + n] != name[n] { return nil }
+                interpreted = true
             case 6: // PT_PHDR
                 guard declaredTable == nil, bytes.elf64(i + 8) == offset,
                       bytes.elf64(i + 32) == size, bytes.elf64(i + 40) == size else { return nil }
@@ -109,6 +125,8 @@ struct ELFImage {
             }
         }
         guard hasEntry, let table, declaredTable == nil || declaredTable == table else { return nil }
-        return ELFImage(entry: entry, phdr: table, phnum: count, tableOffset: Int(offset))
+        guard dynamic == (interpreted || linker), type != 3 || dynamic else { return nil }
+        return ELFImage(base: base, interpreted: interpreted, entry: entry + base,
+                        phdr: table + base, phnum: count, tableOffset: Int(offset))
     }
 }

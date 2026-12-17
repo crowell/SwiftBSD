@@ -43,7 +43,7 @@ enum InitialStack {
         guard arguments.literal(program) else { return nil }
         if let argument, !arguments.literal(argument) { return nil }
         if let second, !arguments.literal(second) { return nil }
-        guard arguments.literal("PATH=/rescue", environment: true) else { return nil }
+        guard arguments.literal("PATH=/bin:/usr/bin:/rescue", environment: true) else { return nil }
         return make(&bytes, base: base, image: image, arguments: arguments)
     }
 
@@ -104,7 +104,7 @@ enum InitialStack {
         entry(6, 4096)                  // AT_PAGESZ
         entry(8, 0)                     // AT_FLAGS
         entry(9, image.entry)           // AT_ENTRY
-        entry(7, 0)                     // AT_BASE (static executable)
+        entry(7, image.interpreted ? ELFImage.linkerBase : 0) // AT_BASE
         entry(24, 0)                    // AT_EHDRFLAGS
         entry(15, path)                 // AT_EXECPATH
         entry(18, 1502000)              // AT_OSRELDATE

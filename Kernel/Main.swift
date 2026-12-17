@@ -1,15 +1,15 @@
-private func launch(_ path: StaticString, _ arg: StaticString?, _ second: StaticString?) {
-    Platform.withRescue { bytes in
-        guard let image = ELFImage.parse(bytes, machine: Platform.machine), UserSpace.load(image, bytes),
-              let sp = UserSpace.prepare(image, path, arg, second)
-        else { Console.failure("loading FreeBSD ELF") }
-        Console.write("FreeBSD user "); Console.write(path)
-        Console.write(" entry="); Console.hex(image.entry); Console.write("\n")
-        var process = Process()
-        let status = process.run(pc: image.entry, stack: sp)
-        Console.write("exit="); Console.hex(status); Console.write("\n")
-        guard status == 0 else { Console.failure("user program returned an error") }
-    }
+private func launch(_ path: StaticString, _ arg: StaticString?, _ second: StaticString?,
+                    _ bytes: Span<UInt8>) {
+    guard let executable = Executable.load(bytes),
+          let sp = UserSpace.prepare(executable.image, path, arg, second)
+    else { Console.failure("loading FreeBSD ELF") }
+    Console.write("FreeBSD user "); Console.write(path)
+    if executable.image.interpreted { Console.write(" via ld-elf.so.1") }
+    Console.write(" entry="); Console.hex(executable.start); Console.write("\n")
+    var process = Process()
+    let status = process.run(pc: executable.start, stack: sp)
+    Console.write("exit="); Console.hex(status); Console.write("\n")
+    guard status == 0 else { Console.failure("user program returned an error") }
 }
 
 @_cdecl("kernel_main")
@@ -26,10 +26,13 @@ func kernelMain() {
     #endif
     UserSpace.initialize()
     Console.write("MMU online\n")
-    launch("/rescue/echo", "hello", "SwiftBSD")
-    launch("/rescue/sh", "-c", "echo FreeBSD shell; echo $((6 * 7)); pwd")
-    #if INTERACTIVE
-    launch("/rescue/sh", "-i", "+m")
-    #endif
+    Platform.withRescue { launch("/rescue/echo", "hello", "SwiftBSD", $0) }
+    guard World.withFile("/bin/sh", { bytes in
+        launch("/bin/sh", "-c", "echo FreeBSD shell; echo $((6 * 7)); pwd", bytes)
+        #if INTERACTIVE
+        launch("/bin/sh", "-i", "+m", bytes)
+        #endif
+        return true
+    }) == true else { Console.failure("missing /bin/sh") }
     power_off()
 }

@@ -36,7 +36,7 @@ struct InitialStackTests {
             let bytes = bytes[Int(address - base)...]
             return String(decoding: bytes[..<bytes.firstIndex(of: 0)!], as: UTF8.self)
         }
-        func check(_ sp: UInt64, _ expected: [String], env: [String] = ["PATH=/rescue"]) {
+        func check(_ sp: UInt64, _ expected: [String], env: [String] = ["PATH=/bin:/usr/bin:/rescue"]) {
             precondition(sp % 16 == 0 && word(sp) == expected.count)
             let argv = sp + 8
             for (index, value) in expected.enumerated() {
@@ -76,7 +76,7 @@ struct InitialStackTests {
         precondition(build(args) == nil)
         precondition(!args.append(empty.span, environment: true))
         let argv = ["/rescue/echo", "", "æ"] + (1...20).map { String($0) }
-        let env = ["PATH=/rescue", "", "TERM=vt100"]
+        let env = ["PATH=/bin:/usr/bin:/rescue", "", "TERM=vt100"]
         for value in argv {
             precondition(args.append(Array(value.utf8).span, environment: false))
         }

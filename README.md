@@ -1,45 +1,51 @@
 # SwiftBSD
 
-An experimental kernel written in Embedded Swift. The target ABI is FreeBSD 15.2.
-The first ARM64 milestone boots on QEMU `virt`, parses its FDT, enables page
-translation, loads the original static FreeBSD rescue executable into EL0,
-and handles system calls from `/rescue/echo` and `/rescue/sh`. No FreeBSD kernel
-or emulated shell is involved.
+SwiftBSD is an experimental operating system kernel in Embedded Swift for
+ARM64 and x86_64. The compatibility target is an unmodified FreeBSD 15.2
+userland. The kernel currently runs **a subset of world** from the official
+release. No FreeBSD kernel or replacement shell is involved.
 
-## Try it on Apple silicon
+## Try it
 
-Use Xcode command line tools and QEMU (or UTM with the QEMU 10 framework).
-From a fresh checkout run
+On Apple silicon, install Xcode command line tools, Python 3.9+ and QEMU
+(or UTM with its QEMU 10 frameworks). From a fresh checkout run
 
 ```sh
 Tools/bootstrap-swift-macos.sh
 make test
-make run
+make shell
 ```
 
-The optional bootstrap downloads the signed Swift.org 6.4.3 package into a
-temporary directory and extracts a private compiler under `.tools`. Otherwise
-provide a Swift toolchain with the Embedded ARM64 ELF standard library, Clang
-and LLD on PATH. The build uses a SHA-256 pinned FreeBSD release archive and
-extracts only the rescue multicall binary. Downloads and binaries stay local.
+The optional bootstrap verifies a signed Swift.org 6.4.3 package and extracts
+a private toolchain under `.tools`. Elsewhere provide Swift with Embedded
+ARM64 and x86_64 ELF modules, Clang, LLD and llvm-objcopy. The build downloads
+the corresponding SHA-256 pinned base.txz, extracts the original rescue
+binary and bundles selected executables plus their transitive libraries.
+Binaries and downloads stay out of Git.
 
-Expect `hello SwiftBSD`, shell output including `42`, two zero exit codes and
-a PSCI shutdown. The compiler checks Swift 6 strict memory safety, escalates
-warnings to errors and forbids implicit heap allocation in the kernel.
+| Target | ARM64 QEMU virt | x86_64 BIOS PC |
+| --- | --- | --- |
+| Boot, run programs, power off | `make run` | `make run-x86_64` |
+| Interactive serial shell | `make shell` | `make shell-x86_64` |
+| Automated guest test | `make smoke` | `make smoke-x86_64` |
 
-This is a single-core prototype for trusted test programs. It has a bounded
-address space with a fixed physical backing region and a small syscall subset.
-No scheduler, persistent storage, networking, dynamic linker support, signal
-delivery or Capsicum yet. Unsupported calls return errors. The stack protector
-sentinel is diagnostic only. Do not rely on this kernel for isolation.
+Try `echo $((6 * 7))`, `/bin/ls /`, `/bin/cat /etc/motd` and `exit 0`.
+The shell is FreeBSD's stock dynamically linked `/bin/sh`. Its own
+`/libexec/ld-elf.so.1` resolves libraries against a read-only RAM filesystem.
+The x86_64 build produces a BIOS hard disk image under `.build/x86_64`.
+Physical hardware is untested.
 
-Use `make shell` for an interactive serial shell (built-ins only at this
-stage), then type `exit` to shut down. `make smoke` checks the user-mode
-programs and sends an arithmetic command to the live shell over serial.
+## Scope
 
-## Intel and AMD PCs
+The kernel boots a single CPU with separate user and supervisor page
+permissions. It supports a bounded address space, anonymous and private
+file mappings, ELF loading, a serial console, and a subset of the FreeBSD
+syscall ABI. One child runs synchronously at a time. A parent snapshot is
+restored after the child exits. Standard shell job control, concurrent
+processes, persistent storage, networking, signal delivery, Capsicum and
+full multi-user boot remain open work.
 
-`make run-x86_64` builds and boots a raw BIOS disk in QEMU. `make x86_64`
-builds `.build/x86_64/SwiftBSD.img` without running it. It uses the amd64
-FreeBSD release, a two-stage BIOS loader, long mode, ring 3 and SYSCALL.
-The Swift sources are shared with ARM64. Physical hardware is untested.
+Kernel builds use Swift 6 strict memory safety, warnings as errors, checked
+arithmetic and bounds, and `-no-allocations`. The architecture code, physical
+RAM accessors, initial platform state and imported ABI are trusted. This
+prototype is for trusted programs in test VMs. It is not a security boundary.

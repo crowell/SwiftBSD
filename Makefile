@@ -23,7 +23,10 @@ all: .build/kernel.elf
 verify: | .build
 	Tools/fetch-rescue.sh
 
-.build/guest.o: Arch/guest.S .build/rescue
+.build/guest.o: Arch/guest.S .build/world.bin .build/rescue
+.build/world.bin: Tools/pack-world.py .build/rescue
+	python3 Tools/pack-world.py .build/base.txz $@
+
 .build/rescue: Tools/fetch-rescue.sh | .build
 	Tools/fetch-rescue.sh
 .build/%.o: Arch/%.S | .build
@@ -57,11 +60,12 @@ clean:
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
 .build/test-InitialStack: Kernel/ELF.swift
 
-test: .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
+test: .build/test-Filesystem .build/world.bin .build/test-AnonymousMemory .build/test-ELF .build/test-InitialStack .build/test-DeviceTree .build/rescue
 	.build/test-AnonymousMemory
 	.build/test-ELF .build/rescue
 	.build/test-InitialStack
 	.build/test-DeviceTree
+	.build/test-Filesystem .build/world.bin
 
 .PHONY: x86_64 run-x86_64
 x86_64:
@@ -76,3 +80,6 @@ shell-x86_64:
 
 smoke-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke
+
+.build/test-Filesystem: Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/World.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@

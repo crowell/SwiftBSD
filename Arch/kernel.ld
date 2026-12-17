@@ -12,6 +12,12 @@ SECTIONS {
     ASSERT(. <= 0x40400000, "kernel text exceeds its executable block")
     . = 0x40400000;
     .rodata : { *(.rodata .rodata.*) KEEP(*(.guest)) } :ro
+    .world : {
+        . = ALIGN(16);
+        world_begin = .;
+        KEEP(*(.world))
+        world_end = .;
+    } :ro
     . = ALIGN(2M);
     data_start = .;
     .data : { *(.data .data.*) *(.got .got.*) } :rw

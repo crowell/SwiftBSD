@@ -18,6 +18,12 @@ SECTIONS {
         KEEP(*(.guest))
         guest_end = .;
     } :ro
+    .world : {
+        . = ALIGN(16);
+        world_begin = .;
+        KEEP(*(.world))
+        world_end = .;
+    } :ro
     . = ALIGN(2M);
     data_start = .;
     .data : { *(.data .data.*) *(.got .got.*) } :rw

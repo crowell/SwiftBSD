@@ -162,3 +162,13 @@ __stack_chk_guard:
     .quad 0x43a6d281f70a0d00   // Diagnostic fallback without RDRAND
 mxcsr_default:
     .long 0x1f80
+
+.text
+.global world_address, world_size
+world_address:
+    mov $world_begin, %eax
+    ret
+world_size:
+    mov $world_end, %eax
+    sub $world_begin, %eax
+    ret

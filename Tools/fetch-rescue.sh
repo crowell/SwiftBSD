@@ -35,7 +35,7 @@ verify() {
     fi
 }
 
-if [ -f rescue ] && verify "$rescue_sha" rescue; then
+if [ -f base.txz ] && [ -f rescue ] && verify "$rescue_sha" rescue; then
     exit 0
 fi
 if [ ! -f base.txz ] || ! verify "$archive_sha" base.txz; then

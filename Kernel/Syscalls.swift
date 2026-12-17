@@ -60,17 +60,18 @@ struct Process {
     }
 
     private mutating func exec(_ r: inout UserFrame) -> ResultCode? {
-        guard fs.canExecute(r.x0) else { return .error(2) }
         var args = ExecArguments()
         if let e = collect(r.x1, environment: false, into: &args) { return .error(e) }
         if let e = collect(r.x2, environment: true, into: &args) { return .error(e) }
-        // The backing image is immutable and was validated on first launch.
-        Platform.withRescue { bytes in
-            guard let image = ELFImage.parse(bytes, machine: Platform.machine),
-                  UserSpace.load(image, bytes), let sp = UserSpace.prepare(image, args)
-            else { Console.failure("rescue image invariant") }
-            r = Self.entry(pc: image.entry, stack: sp)
+        // Resolve the path and stage argv/envp while the previous space is valid.
+        let loaded = fs.withExecutable(r.x0) { bytes -> UserFrame? in
+            guard let executable = Executable.load(bytes),
+                  let sp = UserSpace.prepare(executable.image, args) else { return nil }
+            return Self.entry(pc: executable.start, stack: sp)
         }
+        guard let loaded else { return .error(2) }
+        guard let registers = loaded else { return .error(8) }
+        r = registers
         anon = AnonymousMemory()
         inheritZero = nil
         guardAllocated = false
@@ -140,6 +141,60 @@ struct Process {
         } ?? .error(14)
     }
 
+    private mutating func mmap(_ r: UserFrame) -> ResultCode {
+        // The FreeBSD ABI passes flags and the file descriptor as int.
+        let flags = r.x3 & 0xffff_ffff
+        let prot = r.x2 & 0xffff_ffff
+        let fd = r.x4 & 0xffff_ffff
+        if !guardAllocated, r.x0 == 0x07df_f000, r.x1 == 4096, prot == 0,
+           flags == 0x1000, fd == 0xffff_ffff, r.x5 == 0 {
+            guardAllocated = true
+            return .value(r.x0)
+        }
+        let options = flags & ~0x60000  // NOCORE, PREFAULT_READ
+        if options & 0x2000 != 0 { // MAP_GUARD
+            guard prot == 0, options & 0x00ff_ffff == 0x2000,
+                  let va = anon.allocate(hint: r.x0, length: r.x1, protection: 0,
+                                         flags: (options & 0xff00_0000) | 0x1002,
+                                         descriptor: fd, offset: r.x5) else { return .error(22) }
+            UserSpace.populate(va, r.x1, 0)
+            return .value(va)
+        }
+        if options == 0x1012 { // fixed anonymous BSS on top of MAP_GUARD
+            guard fd == 0xffff_ffff, r.x5 == 0,
+                  UserSpace.installMapping(r.x0, r.x1, prot, nil, replacing: true)
+            else { return .error(22) }
+            return .value(r.x0)
+        }
+        if options == 2 || options == 0x12 { // MAP_PRIVATE, optionally MAP_FIXED
+            let fixed = options == 0x12
+            var memory = anon
+            let result = fs.withContents(fd) { bytes -> ResultCode in
+                guard r.x5 < UInt64(bytes.count), r.x5 & 4095 == 0 else { return .error(22) }
+                let address: UInt64
+                if fixed {
+                    address = r.x0
+                } else {
+                    guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: 0,
+                                                   flags: 0x1002, descriptor: .max, offset: 0)
+                    else { return .error(12) }
+                    address = va
+                }
+                let source = bytes.extracting(Int(r.x5)..<bytes.count)
+                guard UserSpace.installMapping(address, r.x1, prot, source, replacing: fixed)
+                else { return .error(22) }
+                return .value(address)
+            } ?? .error(9)
+            if case .value = result { anon = memory }
+            return result
+        }
+        guard let va = anon.allocate(hint: r.x0, length: r.x1, protection: prot,
+                                     flags: options, descriptor: fd, offset: r.x5)
+        else { return .error(22) }
+        UserSpace.populate(va, r.x1, prot)
+        return .value(va)
+    }
+
     mutating func dispatch(_ r: UserFrame) -> ResultCode {
         if let result = fs.call(r) { return result }
         switch r.x8 {
@@ -182,18 +237,7 @@ struct Process {
                 bytes.update(repeating: 0)
                 bytes[0] = UInt8(pid)
             } ? .value(0) : .error(14)
-        case 477:
-            // libthr reserves this inaccessible page below the initial stack.
-            if !guardAllocated, r.x0 == 0x07df_f000, r.x1 == 4096, r.x2 == 0,
-               r.x3 == 0x1000, UInt32(truncatingIfNeeded: r.x4) == .max, r.x5 == 0 {
-                guardAllocated = true
-                return .value(r.x0)
-            }
-            guard let va = anon.allocate(hint: r.x0, length: r.x1, protection: r.x2,
-                                         flags: r.x3, descriptor: r.x4, offset: r.x5)
-            else { return .error(22) }
-            UserSpace.populate(va, r.x1, r.x2)
-            return .value(va)
+        case 477: return mmap(r)
         case 250: // minherit(INHERIT_ZERO) for libc arc4random state
             guard r.x2 == 3, r.x0 >= AnonymousMemory.lowerBound,
                   r.x0 < AnonymousMemory.upperBound, r.x0 & 4095 == 0,

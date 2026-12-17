@@ -59,6 +59,10 @@ enum Platform {
 
     #endif
 
+    static func withWorld<T>(_ body: (Span<UInt8>) -> T) -> T {
+        RAM.read(world_address(), Int(world_size()), body)
+    }
+
     static func withRescue<T>(_ body: (Span<UInt8>) -> T) -> T {
         RAM.read(guest_address(), Int(guest_size()), body)
     }
@@ -168,9 +172,18 @@ enum UserSpace {
     static func load(_ image: ELFImage, _ bytes: Span<UInt8>) -> Bool {
         RAM.zero(leaves, end / block * page)
         flush_tlb()
+        guard install(image, bytes) else { return false }
+        RAM.zero(pool + stack, end - stack)
+        map(stack, end, 3)
+        flush_tlb()
+        sync_code()
+        return true
+    }
+
+    static func install(_ image: ELFImage, _ bytes: Span<UInt8>) -> Bool {
         for i in 0..<image.phnum {
             guard let segment = image.segment(at: i, in: bytes), segment.memorySize > 0 else { continue }
-            let va = segment.address
+            let va = segment.address + image.base
             let limit = va + segment.memorySize  // parser checked arithmetic
             guard va >= page, limit <= AnonymousMemory.lowerBound,
                   segment.flags == 4 || segment.flags == 5 || segment.flags == 6 else { return false }
@@ -185,8 +198,6 @@ enum UserSpace {
             let prot = 1 | (UInt64(segment.flags) & 2) | (UInt64(segment.flags) & 1) << 2
             map(lo, hi, prot)
         }
-        RAM.zero(pool + stack, end - stack)
-        map(stack, end, 3)
         flush_tlb()
         sync_code()
         return true
@@ -216,8 +227,32 @@ enum UserSpace {
         flush_tlb()
     }
 
-    static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?) -> Bool {
+    // rtld first reserves an address interval with MAP_GUARD, then
+    // overlays private file segments and zero-filled BSS using MAP_FIXED.
+    static func installMapping(_ address: UInt64, _ count: UInt64, _ prot: UInt64,
+                               _ data: Span<UInt8>?, replacing: Bool) -> Bool {
         guard address >= AnonymousMemory.lowerBound, address < AnonymousMemory.upperBound,
+              address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
+              prot == 1 || prot == 3 || (prot == 5 && data != nil) else { return false }
+        let size = (count + mask) & ~mask
+        var va = address
+        while va < address + size {
+            guard RAM.get(slot(va)) == (replacing ? reserved : 0) else { return false }
+            va += page
+        }
+        RAM.zero(pool + address, size)
+        if let data {
+            RAM.copy(data.extracting(0..<min(Int(size), data.count)), to: pool + address)
+        }
+        map(address, address + size, prot)
+        flush_tlb()
+        if prot == 5 { sync_code() }
+        return true
+    }
+
+    static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?) -> Bool {
+        guard address >= page, address < AnonymousMemory.upperBound,
+              address >= AnonymousMemory.lowerBound || prot == 1,
               address & mask == 0, count > 0, count <= AnonymousMemory.upperBound - address,
               prot == nil || prot == 0 || prot == 1 || prot == 3 else { return false }
         let limit = (address + count + mask) & ~mask

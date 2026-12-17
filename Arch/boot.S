@@ -160,3 +160,14 @@ uart_read:
     tbnz w2, #4, 1b
     ldrb w0, [x1]
     ret
+
+.text
+.global world_address, world_size
+world_address:
+    ldr x0, =world_begin
+    ret
+world_size:
+    ldr x0, =world_end
+    ldr x1, =world_begin
+    sub x0, x0, x1
+    ret
