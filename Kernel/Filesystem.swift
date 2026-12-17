@@ -195,8 +195,8 @@ private struct FilePermissions {
     }
 }
 
-// /tmp has a single, bounded kernel-resident volume. An unlinked file
-// keeps its slot until the last open description has been closed.
+// /tmp, /var/run and /var/tmp share a bounded kernel-resident volume.
+// Unlinked files keep their slot until the last open description closes.
 private struct TemporaryFile {
     struct Name {
         var bytes = InlineArray<255, UInt8>(repeating: 0)
@@ -223,7 +223,7 @@ struct Filesystem {
     private static let closeOnExec: UInt32 = 0x0010_0000
 
     private enum Directory: Equatable {
-        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp, run
+        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp, run, varTmp
         case scratch(Int), base(Int)
 
         var inode: UInt64 {
@@ -243,23 +243,26 @@ struct Filesystem {
             case .usrMisc: 14
             case .tmp: 15
             case .run: 16
+            case .varTmp: 17
             case .scratch(let index): UInt64(512 + index)
             case .base(let index): BaseImage.stat(index)?.inode ?? 0
             }
         }
 
-        // Distinct negative indices reserve the two mount roots. All
+        // Distinct negative indices reserve the writable roots. All
         // other directory slots remain stable across renames.
         var temporaryParent: Int? {
             switch self {
             case .tmp: -1
             case .run: -2
+            case .varTmp: -3
             case .scratch(let index): index
             default: nil
             }
         }
 
         static func temporary(_ index: Int) -> Directory {
+            if index == -3 { return .varTmp }
             if index == -2 { return .run }
             return index < 0 ? .tmp : .scratch(index)
         }
@@ -268,7 +271,7 @@ struct Filesystem {
             switch self {
             case .usrBin, .usrLib, .usrShare: .usr
             case .usrMisc: .usrShare
-            case .run:
+            case .run, .varTmp:
                 if let index = BaseImage.lookup(BaseImage.root, "var".utf8Span.span) {
                     .base(index)
                 } else { .root }
@@ -286,7 +289,7 @@ struct Filesystem {
             case .root: return 11
             case .usr: return 5
             case .usrShare: return 3
-            case .tmp, .run, .scratch:
+            case .tmp, .run, .varTmp, .scratch:
                 let parent = temporaryParent
                 return Table.withVolume { volume in
                     var n: UInt64 = 2
@@ -316,6 +319,7 @@ struct Filesystem {
             case .usrMisc: body("/usr/share/misc")
             case .tmp: body("/tmp")
             case .run: body("/var/run")
+            case .varTmp: body("/var/tmp")
             case .scratch, .base: nil
             }
         }
@@ -336,8 +340,12 @@ struct Filesystem {
                 if name.equals("dev") { return .dir(.dev) }
             }
             if name.equals("run"), BaseImage.path(index, { $0.equals("/var/run") }) == true {
-                Table.mountRuntime(index)
+                Table.seed(index, at: .run)
                 return .dir(.run)
+            }
+            if name.equals("tmp"), BaseImage.path(index, { $0.equals("/var/tmp") }) == true {
+                Table.seed(index, at: .varTmp)
+                return .dir(.varTmp)
             }
             guard let info = BaseImage.stat(index) else { return nil }
             return info.mode & 0o170000 == 0o040000 ? .dir(.base(index)) : .base(index)
@@ -394,7 +402,7 @@ struct Filesystem {
                 guard entry("cat", .binary), entry("echo", .binary), entry("ls", .binary),
                       entry("pwd", .binary), entry("sh", .binary) else { return }
                 _ = entry("test", .binary)
-            case .tmp, .run, .scratch:
+            case .tmp, .run, .varTmp, .scratch:
                 guard let parentIndex = temporaryParent else { return }
                 for i in 0..<Table.withVolume({ $0.count }) {
                     // End the borrow before calling the visitor. For
@@ -491,7 +499,7 @@ struct Filesystem {
         var mount: UInt64 {
             switch self {
             case .dir(.dev), .console, .null, .tty, .zero, .random: 2
-            case .dir(.tmp), .dir(.run), .dir(.scratch), .temporary: 3
+            case .dir(.tmp), .dir(.run), .dir(.varTmp), .dir(.scratch), .temporary: 3
             case .pipe: 4
             default: 1
             }
@@ -519,7 +527,7 @@ struct Filesystem {
             case .null, .tty, .zero: 0o020666
             case .random: 0o020444
             case .pipe: 0o010000
-            case .dir(.tmp): 0o041777
+            case .dir(.tmp), .dir(.varTmp): 0o041777
             case .dir(.run): 0o040755
             case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
             case .dir: 0o040555
@@ -544,7 +552,7 @@ struct Filesystem {
             }
             if self == .dir(.run) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
             if self == .random && requested & 2 != 0 { return 13 }
-            if requested & 2 != 0 && !device && self != .dir(.tmp) { return 30 }
+            if requested & 2 != 0 && !device && self != .dir(.tmp) && self != .dir(.varTmp) { return 30 }
             return requested & 1 != 0 && mode & 1 == 0 ? 13 : nil
         }
 
@@ -633,6 +641,7 @@ struct Filesystem {
         // /dev/console and /dev/ttyu0 name the same serial device.
         var terminal = FilePermissions()
         private var runtimeMounted = false
+        private var varTmpMounted = false
         var volume = Volume(repeating: TemporaryFile())
         var files = InlineArray<128, File?>(repeating: nil)
         // Keep the two MiB of payload separate from metadata. A flat,
@@ -688,18 +697,25 @@ struct Filesystem {
             #endif
         }
 
-        // FreeBSD 15.2 ships four empty directories under /var/run.
-        // Seed them once from the mounted archive, preserving their modes
-        // and ownership. Subsequent changes live only in the volatile volume.
-        static func mountRuntime(_ directory: Int) {
+        // FreeBSD 15.2 ships empty directories under /var/run and /var/tmp.
+        // Seed each root once, preserving the directories' modes and owners.
+        static func seed(_ directory: Int, at root: Directory) {
+            guard let parent = root.temporaryParent else { return }
             access { table in
-                if table.runtimeMounted { return }
-                table.runtimeMounted = true
+                switch root {
+                case .run:
+                    if table.runtimeMounted { return }
+                    table.runtimeMounted = true
+                case .varTmp:
+                    if table.varTmpMounted { return }
+                    table.varTmpMounted = true
+                default: return
+                }
                 BaseImage.visit(directory) { name, child in
                     guard let info = BaseImage.stat(child), info.mode & 0o170000 == 0o040000 else { return true }
                     for i in 0..<table.volume.count where table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
                         table.volume[i].name = TemporaryFile.Name(name)
-                        table.volume[i].parent = -2
+                        table.volume[i].parent = parent
                         table.volume[i].isDirectory = true
                         table.volume[i].attributes = FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode & 0o1777)
                         table.volume[i].size = 0

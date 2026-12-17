@@ -745,6 +745,38 @@ struct FSTests {
         precondition(call(6, 3) == .value(0))
         precondition(call(137, path("/var/run/xdg"), uid: 0) == .value(0))
         precondition(call(12, path("/")) == .value(0))
+
+        // sort(1) uses mkstemp under /var/tmp, closes the fd, then reopens
+        // the name for writing and reading before unlinking the spill file.
+        precondition(fs.mountID(path: path("/var/tmp")) == .value(3))
+        precondition(call(552, atcwd, path("/var/tmp"), 4000) == .value(0))
+        precondition(word(4024, 2) == 0o041777)
+        precondition(call(33, path("/var/tmp"), 3) == .value(0))
+        precondition(call(33, path("/var/tmp/vi.recover")) == .value(0))
+        let beforeSort = fs.temporaryUsage.used
+        let spill = "/var/tmp/.bsdsort.0123456789"
+        precondition(call(499, atcwd, path(spill), 0xa02, 0o600) == .value(3))
+        precondition(call(499, atcwd, path(spill), 0xa02, 0o600) == .error(17))
+        precondition(call(551, 3, 4000) == .value(0))
+        precondition(word(4024, 2) == 0o100600 && word(4028, 4) == 1000)
+        precondition(call(6, 3) == .value(0))
+        precondition(call(5, path(spill), 0x601, 0o600) == .value(3))
+        precondition(call(4, 3, path("z\na\n"), 4) == .value(4))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(33, path("/tmp/.bsdsort.0123456789")) == .error(2))
+        precondition(call(33, path("/var/run/.bsdsort.0123456789")) == .error(2))
+        precondition(call(10, path(spill), uid: 2000) == .error(1))
+        precondition(call(12, path("/var/tmp")) == .value(0))
+        precondition(call(326, 3000, 1024) == .value(0) && text(3000) == "/var/tmp")
+        precondition(call(5, path(".bsdsort.0123456789")) == .value(3))
+        precondition(call(3, 3, 3000, 4) == .value(4) && word(3000, 4) == 0x0a610a7a)
+        precondition(call(6, 3) == .value(0))
+        precondition(call(10, path(spill)) == .value(0) && fs.temporaryUsage.used == beforeSort)
+        precondition(call(12, path("..")) == .value(0))
+        precondition(call(326, 3000, 1024) == .value(0) && text(3000) == "/var")
+        precondition(call(5, path(".bsdsort.0123456789"), 0xa02, 0o600) == .error(30))
+        precondition(call(12, path("/")) == .value(0))
+
         precondition(call(33, path("/etc/motd")) == .error(2))
         precondition(call(5, path("/etc/master.passwd")) == .error(13))
         precondition(call(33, path("/root/.profile")) == .error(13))
