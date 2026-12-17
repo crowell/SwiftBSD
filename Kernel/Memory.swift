@@ -1,17 +1,29 @@
 // One core. The active address space has a fixed, supervisor-only
 // virtual alias. Never dereference addresses supplied by the guest directly.
 private enum RAM {
+    // The x86 package profile reuses the frame pool's old identity range
+    // for user mappings. Access frame contents via a dedicated supervisor
+    // mapping. Table and device physical addresses remain identity mapped.
+    private static func direct(_ address: UInt64) -> UInt {
+        #if arch(x86_64) && PACKAGES && XFCE
+        if address >= 0x1800_0000 && address < 0x4000_0000 {
+            return UInt(0x1_4000_0000 + address)
+        }
+        #endif
+        return UInt(address)
+    }
+
     // Only trusted boot regions, validated image offsets and translated user
     // ranges reach these helpers. Spans cannot escape their synchronous use.
     static func read<T>(_ address: UInt64, _ size: Int, _ body: (Span<UInt8>) -> T) -> T {
-        let p = unsafe UnsafePointer<UInt8>(bitPattern: UInt(address))!
+        let p = unsafe UnsafePointer<UInt8>(bitPattern: direct(address))!
         let bytes = unsafe UnsafeBufferPointer(start: p, count: size)
         return unsafe body(bytes.span)
     }
 
     static func edit<T>(_ address: UInt64, _ size: Int,
                         _ body: (inout MutableSpan<UInt8>) -> T) -> T {
-        let p = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(address))!
+        let p = unsafe UnsafeMutablePointer<UInt8>(bitPattern: direct(address))!
         let bytes = unsafe UnsafeMutableBufferPointer(start: p, count: size)
         var span = unsafe bytes.mutableSpan
         return body(&span)
@@ -19,8 +31,8 @@ private enum RAM {
 
     // Physical frame addresses are disjoint from the active user pool.
     static func copy(from source: UInt64, to destination: UInt64, count: UInt64) {
-        let src = unsafe UnsafeRawPointer(bitPattern: UInt(source))!
-        let dst = unsafe UnsafeMutableRawPointer(bitPattern: UInt(destination))!
+        let src = unsafe UnsafeRawPointer(bitPattern: direct(source))!
+        let dst = unsafe UnsafeMutableRawPointer(bitPattern: direct(destination))!
         unsafe dst.copyMemory(from: src, byteCount: Int(count))
     }
 
@@ -29,13 +41,13 @@ private enum RAM {
         // Source length comes from the bounded span. The caller validates
         // that its destination fits in the supervisor alias of user RAM.
         bytes.withUnsafeBufferPointer { source in
-            let target = unsafe UnsafeMutableRawPointer(bitPattern: UInt(destination))!
+            let target = unsafe UnsafeMutableRawPointer(bitPattern: direct(destination))!
             unsafe target.copyMemory(from: source.baseAddress!, byteCount: bytes.count)
         }
     }
 
     static func zero(_ address: UInt64, _ size: UInt64) {
-        let p = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(address))!
+        let p = unsafe UnsafeMutablePointer<UInt8>(bitPattern: direct(address))!
         unsafe p.initialize(repeating: 0, count: Int(size))
     }
 
@@ -188,7 +200,12 @@ enum UserSpace {
         RAM.set(root, low | 7)
         RAM.set(low, high | 7)
         let start: UInt64 = 0x1000_0000
-        for i in (start / block)..<(poolEnd / block) {
+        #if XFCE && PACKAGES
+        let identityEnd = pool
+        #else
+        let identityEnd = poolEnd
+        #endif
+        for i in (start / block)..<(identityEnd / block) {
             let pa = i * block
             var pte = pa | 0x81  // supervisor, 2 MiB
             if pa >= writable_start() { pte |= 2 }
@@ -203,9 +220,18 @@ enum UserSpace {
         #endif
         RAM.zero(aliasDirectory, page)
         #if PACKAGES && XFCE
-        precondition(alias + end <= PackagePayload.base && PackagePayload.end <= 0xc000_0000)
-        for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
-            RAM.set(aliasDirectory + 8 * (i & 511), i * block | nx | 0x83)
+        precondition(pool == AnonymousMemory.highStart && poolEnd == Platform.imageStart)
+        precondition(tables + tableBytes * 2 * pidMax <= PackagePayload.base && PackagePayload.end <= 0xc000_0000)
+        let storage = scratch + 4 * page
+        let frames = scratch + 5 * page
+        RAM.zero(storage, 2 * page)
+        RAM.set(low + 2 * 8, storage | 3 | nx)
+        RAM.set(low + 5 * 8, frames | 3 | nx)
+        for i in (tables / block)..<(PackagePayload.end / block) {
+            RAM.set(storage + 8 * (i & 511), i * block | nx | 0x83)
+        }
+        for i in (pool / block)..<(poolEnd / block) {
+            RAM.set(frames + 8 * i, i * block | nx | 0x83)
         }
         #endif
         RAM.set(low + (alias >> 30) * 8, aliasDirectory | 3 | nx)
@@ -266,10 +292,13 @@ enum UserSpace {
             RAM.set(high + 8 * i, pte)
         }
         #if PACKAGES && XFCE
-        precondition(PackagePayload.base == 0xc000_0000 && PackagePayload.end <= 0x1_0000_0000)
-        RAM.zero(scratch, page)
+        precondition(PackagePayload.base == 0xc000_0000 && PackagePayload.end <= tables)
+        let tableLimit = tables + 2 * tableBytes * pidMax
+        precondition(tableLimit <= 0x1_0000_0000)
+        RAM.zero(scratch, 2 * page)
         RAM.set(root + 24, scratch | 3)
-        for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
+        RAM.set(root + 32, aliasDirectory | 3)
+        for i in (PackagePayload.base / block)..<(tableLimit / block) {
             RAM.set(scratch + 8 * (i & 511), i * block | normal | 1 | pxn | uxn)
         }
         #elseif PACKAGES
@@ -299,7 +328,18 @@ enum UserSpace {
     // The upper levels, kernel and direct physical mapping remain resident.
     static let pidMax = ProcessCapacity.count
     private static let poolEnd = pool + UInt64(FrameAllocator.capacity) * page
+    #if XFCE && PACKAGES
+    // One shared supervisor-only directory at 4 GiB covers the active
+    // process. Keep all 32 table pairs outside the frame and DMA pools.
+    private static let alias: UInt64 = 0x1_0000_0000
     #if arch(x86_64)
+    private static let tables: UInt64 = 0x8000_0000
+    private static let aliasDirectory = scratch + 3 * page
+    #else
+    private static let tables: UInt64 = 0xf000_0000
+    private static let aliasDirectory = scratch + page
+    #endif
+    #elseif arch(x86_64)
     // Place this virtual view in its own PDPT slot, between the read-only
     // base image (slot 1) and the local APIC (slot 3). It consumes no RAM.
     private static let alias: UInt64 = 0x8000_0000
@@ -308,12 +348,14 @@ enum UserSpace {
     private static let alias = poolEnd
     #endif
     private static let tableBytes = end / block * page
+    #if !XFCE || !PACKAGES
     private static let tables = root + (2 << 20)
     // The first 17 slots fit below virtio DMA. Leave [root+20, root+32)
     // MiB for DMA and [root+32, root+33) for UEFI bootstrap page tables.
     // Additional pairs end just before the firmware map at root+48 MiB.
     private static let firstSlots: UInt64 = 17
     private static let extraTables = root + (33 << 20)
+    #endif
     private static let current = root + (1 << 20)
     // A dedicated page between the current-root word and the leaf
     // tables. Neither the user nor its supervisor alias can write it.
@@ -392,18 +434,23 @@ enum UserSpace {
     #endif
 
     private static func initializeTables() {
+        #if XFCE && PACKAGES
+        precondition(end == 1 << 30 && tables >= Platform.imageStart + (1 << 30))
+        RAM.zero(current, page)
+        #else
         #if VIRTIO
         precondition(tables + 2 * tableBytes * firstSlots <= VirtioDMA.storage)
         precondition(VirtioDMA.entropy + (4 << 20) <= extraTables)
         #endif
         precondition(extraTables + 2 * tableBytes * (pidMax - firstSlots) <= root + (48 << 20))
+        #endif
         precondition(root + (48 << 20) <= pool)
         precondition(poolEnd <= Platform.imageStart)
         precondition(alias + end <= Platform.imageStart || alias >= Platform.imageStart + (1 << 30))
         for i in 0..<Int(pidMax) { RAM.zero(base(i), 2 * tableBytes) }
         RAM.zero(zeroPage, page)
         #if arch(arm64)
-        precondition(guardMaps + pidMax * guardBytes <= tables)
+        precondition(guardMaps + pidMax * guardBytes <= min(tables, root + (4 << 20)))
         RAM.zero(guardMaps, pidMax * guardBytes)
         #endif
         RAM.set(current, 0)
@@ -413,7 +460,9 @@ enum UserSpace {
     private static func base(_ index: Int) -> UInt64 {
         precondition(index >= 0 && index < pidMax)
         let i = UInt64(index)
+        #if !XFCE || !PACKAGES
         if i >= firstSlots { return extraTables + (i - firstSlots) * 2 * tableBytes }
+        #endif
         return tables + i * 2 * tableBytes
     }
 
@@ -426,7 +475,11 @@ enum UserSpace {
         let flags: UInt64 = 7
         #else
         let userDirectory = low
+        #if XFCE && PACKAGES
+        let kernelDirectory = aliasDirectory
+        #else
         let kernelDirectory = high + 8 * ((alias / block) & 511)
+        #endif
         let flags: UInt64 = 3
         #endif
         // Break before make. Invalidate both views before changing the PAs.
@@ -758,10 +811,27 @@ enum UserSpace {
         RAM.set(slot + tableBytes, 0)
     }
 
+    #if PACKAGES && XFCE
+    // A high mapping can only be installed through mappingLimit or clone.
+    // Track its furthest page per process so fork/exec of a small command
+    // need only visit the original low pages. Unmap may overestimate.
+    private static func boundWord(_ table: UInt64) -> UInt64 {
+        current + 64 + ((table - tables) / (2 * tableBytes)) * 8
+    }
+    #endif
+
+    private static func pageCount(_ table: UInt64) -> UInt64 {
+        #if PACKAGES && XFCE
+        return max(stackTop / page, RAM.get(boundWord(table)))
+        #else
+        return end / page
+        #endif
+    }
+
     private static func committedPages(forFork: Bool = false) -> Int {
         var count = 0
         let table = leaves + tableBytes
-        for i in 0..<(end / page) {
+        for i in 0..<pageCount(leaves) {
             let old = RAM.get(table + i * 8)
             if charged(old) || (forFork && old & UserPage.zeroOnFork != 0) { count += 1 }
         }
@@ -769,7 +839,10 @@ enum UserSpace {
     }
 
     private static func discard(_ table: UInt64) {
-        for i in 0..<(end / page) where RAM.get(table + i * 8) != 0 { release(table + i * 8) }
+        for i in 0..<pageCount(table) where RAM.get(table + i * 8) != 0 { release(table + i * 8) }
+        #if XFCE && PACKAGES
+        RAM.set(boundWord(table), 0)
+        #endif
         if table == leaves { flush_tlb() }
     }
 
@@ -807,7 +880,10 @@ enum UserSpace {
         #if arch(arm64)
         RAM.copy(from: guardMap, to: guardBase(index), count: guardBytes)
         #endif
-        for i in 0..<(end / page) {
+        #if XFCE && PACKAGES
+        RAM.set(boundWord(target), pageCount(source))
+        #endif
+        for i in 0..<pageCount(source) {
             let from = source + i * 8
             let to = target + i * 8
             // The child inherits the contents but no user page locks.
@@ -1121,6 +1197,12 @@ enum UserSpace {
             guard RAM.get(slot(va)) == (replacing ? UserPage.guardEntry : 0) else { return nil }
             va += page
         }
+        #if XFCE && PACKAGES
+        if limit > stackTop {
+            let bound = boundWord(leaves)
+            RAM.set(bound, max(RAM.get(bound), limit / page))
+        }
+        #endif
         return limit
     }
 
@@ -1274,7 +1356,7 @@ enum UserSpace {
     static var lockedBytes: UInt64 {
         var bytes: UInt64 = 0
         let table = leaves
-        for i in 0..<(end / page) where RAM.get(table + i * 8) & wired != 0 { bytes += page }
+        for i in 0..<pageCount(leaves) where RAM.get(table + i * 8) & wired != 0 { bytes += page }
         return bytes
     }
 

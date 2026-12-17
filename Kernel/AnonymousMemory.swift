@@ -25,7 +25,12 @@ enum UserPage {
 // than maintaining a second allocation bitmap that could diverge on fork.
 struct AnonymousMemory {
     static let lowerBound: UInt64 = 0x0200_0000
-    #if XFCE
+    #if XFCE && PACKAGES
+    // Keep the kernel, bootstrap and MMIO gap supervisor-only. On amd64
+    // the physical frame pool has a separate direct map above 4 GiB.
+    static let highStart: UInt64 = 0x1800_0000
+    static let upperBound: UInt64 = 0x4000_0000
+    #elseif XFCE
     static let highStart: UInt64 = 0x0a20_0000
     static let upperBound: UInt64 = 0x1000_0000
     #else
