@@ -77,6 +77,19 @@ struct PackagePoolTests {
         VirtioBlock.writes[block]![0] ^= 1
         disk = DataVolume()
         precondition(disk.mount(&files, &bytes) && bytes[base] == 81)
+        // High-numbered writable entries must not reuse the inode
+        // numbers of /usr/local directories on the same device.
+        for i in 36...512 {
+            let path = Array("/data/f\(i)".utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...path.count, with: path)
+            precondition(call(5, 1, 0x202, 0o600) == .value(4))
+            if i == 512 {
+                precondition(call(551, 4, 512) == .value(0))
+                let memory = UserSpace.memory
+                precondition(memory.span.littleWord(at: 520) > UInt32.max)
+            }
+            precondition(call(6, 4) == .value(0))
+        }
         print("Desktop shared storage, dirty block and rollback tests passed")
     }
 }

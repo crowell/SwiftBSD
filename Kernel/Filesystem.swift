@@ -239,6 +239,16 @@ struct FileTimes {
 // A mounted /data uses a fixed range separate from volatile roots.
 // Unlinked files keep their slot until the last open description closes.
 struct TemporaryFile {
+    static func inode(_ index: Int) -> UInt64 {
+        #if PACKAGES && XFCE
+        // Overlay directories under /usr/local share st_dev with /data.
+        // Their image inode numbers occupy the UInt32 range from 1024.
+        // Keep legacy slot IDs stable and put larger slots above it.
+        if index >= 512 && DataVolume.slots.contains(index) { return (1 << 32) + UInt64(index) }
+        #endif
+        return UInt64(512 + index)
+    }
+
     struct Name {
         var bytes = InlineArray<255, UInt8>(repeating: 0)
         var count = 0
@@ -339,7 +349,7 @@ struct Filesystem {
             case .log: 18
             case .msgs: 19
             case .data: 20
-            case .scratch(let index): UInt64(512 + index)
+            case .scratch(let index): TemporaryFile.inode(index)
             case .base(let index): BaseImage.stat(index)?.inode ?? 0
             }
         }
@@ -721,7 +731,7 @@ struct Filesystem {
             case .random: 38
             case .world(let index, _): UInt64(64 + index)
             case .temporary(let index): Table.withVolume {
-                $0[index].isWhiteout ? 1 : UInt64(512 + ($0[index].linked ?? index))
+                $0[index].isWhiteout ? 1 : TemporaryFile.inode($0[index].linked ?? index)
             }
             #if NETWORK
             case .inet(let i, _, _): UInt64(384 + i)
