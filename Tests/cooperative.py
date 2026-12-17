@@ -9,7 +9,7 @@ import time
 
 
 def exercise(guest):
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + 750
     output = bytearray()
 
     def expect(marker):

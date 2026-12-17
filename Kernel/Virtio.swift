@@ -165,6 +165,7 @@ struct VirtioDevice {
     }
 
     fileprivate func notify(_ index: UInt16) {
+        guard base != 0 else { return }
         virtio_fence()
         #if arch(x86_64)
         virtio_write16(base + 16, index)
@@ -187,7 +188,9 @@ struct VirtQueue {
     private var end: UInt64 = 0
     private var sent: UInt16 = 0
     private var received: UInt16 = 0
-    private var pending = InlineArray<4, UInt64>(repeating: 0)
+    // Zero means free. Otherwise store the maximum writable length + 1,
+    // including the valid case of a transmit buffer with no writable bytes.
+    private var pending = InlineArray<256, UInt32>(repeating: 0)
 
     mutating func setup(_ device: VirtioDevice, index: UInt16, dma: UInt64) -> Bool {
         let queues: UInt16 = device.kind == .network ? 2 : 1
@@ -207,11 +210,9 @@ struct VirtQueue {
         return true
     }
 
-    private func bit(_ id: UInt16) -> UInt64 { 1 << (id & 63) }
-
     private func descriptor(_ id: UInt16, address: UInt64, length: UInt32,
                             writable: Bool, next: UInt16? = nil) -> Bool {
-        guard !failed, id < count, pending[Int(id / 64)] & bit(id) == 0,
+        guard !failed, id < count, pending[Int(id)] == 0,
               address >= firstBuffer, address < end, length > 0, length <= end - address,
               (next ?? 0) < count else { return false }
         let flags: UInt64 = (next == nil ? 0 : 1) | (writable ? 2 : 0)
@@ -222,8 +223,8 @@ struct VirtQueue {
         return true
     }
 
-    private mutating func publish(_ id: UInt16) {
-        pending[Int(id / 64)] |= bit(id)
+    private mutating func publish(_ id: UInt16, writableBytes: UInt32) {
+        pending[Int(id)] = writableBytes + 1
         virtio_release(available + 4 + UInt64(sent % count) * 2, id)
         sent &+= 1
         virtio_release(available + 2, sent)
@@ -231,7 +232,7 @@ struct VirtQueue {
 
     mutating func enqueue(_ id: UInt16, address: UInt64, length: UInt32, writable: Bool) -> Bool {
         guard descriptor(id, address: address, length: length, writable: writable) else { return false }
-        publish(id)
+        publish(id, writableBytes: writable ? length : 0)
         return true
     }
 
@@ -244,12 +245,13 @@ struct VirtQueue {
         if length != 0 && !descriptor(1, address: data, length: length, writable: writable, next: 2) {
             return false
         }
-        publish(0)
+        publish(0, writableBytes: writable ? length + 1 : 1)
         return true
     }
 
     func notify(_ device: VirtioDevice) {
-        if !failed && count != 0 { device.notify(index) }
+        guard !failed, count != 0, descriptors == device.dma + UInt64(index) * 65536 else { return }
+        device.notify(index)
     }
 
     mutating func pop() -> (id: UInt16, length: UInt32)? {
@@ -261,11 +263,12 @@ struct VirtQueue {
         VirtioDMA.withBytes(used + 4 + UInt64(received % count) * 8, 8) {
             completion = $0.span.littleWord(at: 0)
         }
+        let length = UInt32(completion >> 32)
         guard let id = UInt16(exactly: completion & 0xffff_ffff), id < count,
-              pending[Int(id / 64)] & bit(id) != 0 else { failed = true; return nil }
-        pending[Int(id / 64)] &= ~bit(id)
+              length < pending[Int(id)] else { failed = true; return nil }
+        pending[Int(id)] = 0
         received &+= 1
-        return (id, UInt32(completion >> 32))
+        return (id, length)
     }
 }
 #endif

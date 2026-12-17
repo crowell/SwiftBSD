@@ -38,6 +38,13 @@ func kernelMain() {
     Console.write("FreeBSD base mounted read-only\n")
     #endif
     SystemInfo.start()
+    #if GRAPHICS
+    Display.start()
+    #endif
+    #if NETWORK
+    if Network.initialize() { Console.write("IPv4 online\n") }
+    else { Console.write("IPv4 offline\n") }
+    #endif
     if enable_preemption() != 0 { Console.write("Timer preemption online\n") }
     Console.write("MMU online\n")
     #if SINGLE_USER

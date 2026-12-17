@@ -65,7 +65,11 @@ struct Process {
         if let e = collect(r.x2, environment: true, into: &args) { return .error(e) }
         // Resolve the path and stage argv/envp while the previous space is valid.
         var updated = info
-        guard UserSpace.string(r.x0, { path in updated.rename(path); return true }) == true
+        var directLinker = false
+        guard UserSpace.string(r.x0, { path in
+            updated.rename(path)
+            directLinker = path.equals("/libexec/ld-elf.so.1")
+            return true }) == true
         else { return .error(14) }
         var errno: UInt64 = 8
         let loaded = fs.executableResult(r.x0, uid: uid) { bytes -> UserFrame? in
@@ -75,7 +79,7 @@ struct Process {
             else { errno = 14; return nil }
             if let error { errno = error; return nil }
             if args.shellScript { updated.rename("/bin/sh".utf8Span.span) }
-            guard let executable = Executable.load(bytes, shellScript: args.shellScript),
+            guard let executable = Executable.load(bytes, shellScript: args.shellScript, directLinker: directLinker),
                   let sp = UserSpace.prepare(executable, args) else { return nil }
             return Self.entry(pc: executable.start, stack: sp)
         }
@@ -209,7 +213,7 @@ struct Process {
         if let result = signals.call(r) { return result }
         if let result = fs.call(r, uid: uid, mayYield: true) { return result }
         if let result = Mounts.call(r, fs: fs, uid: uid) { return result }
-        if let result = SystemInfo.call(r) { return result }
+        if let result = SystemInfo.call(r, uid: uid) { return result }
         switch r.x8 {
         case 4, 121:  // write, writev
             return r.x8 == 4 ? output(r.x1, r.x2) : writev(r.x1, r.x2)

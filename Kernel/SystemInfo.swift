@@ -8,6 +8,8 @@ struct SystemInfo {
     private static let clock = Clock()
     static func start() { _ = clock }
     static var frequency: UInt64 { clock.frequency }
+    static var bootEpoch: UInt64? { clock.epoch }
+    static var monotonicTicks: UInt64 { clock_ticks() &- clock.ticks }
 
     // The platform retries the hardware generator and uses zero to report
     // failure. Callers must propagate the failure instead of supplying a seed.
@@ -147,16 +149,30 @@ struct SystemInfo {
         return wait(deadline) == 0 ? 45 : 0
     }
 
-    // A two-component MIB packed as group << 16 | leaf. Dynamic leaves
-    // have local identifiers for sysctlbyname(3).
+    // Pack each supported MIB component into 16 bits, most significant
+    // component first. OID_AUTO identifiers are local to this kernel.
     private enum Key: UInt64 {
         case ostype = 0x10001, release = 0x10002, version = 0x10004, hostname = 0x1000a
         case boottime = 0x10015, osreldate = 0x10018, ident = 0x10400, build = 0x10401
         case maxProc = 0x10006, maxFiles = 0x10007, argMax = 0x10008, groups = 0x10012
         case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
-        case availPages = 0x60400
+        case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
+        case devctlQueue = 0x0006_0401_0400
+        case jailed = 0x0400_0400_0400, jailVnet = 0x0400_0400_0401
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
+
+        static func indexed(_ mib: Span<UInt8>) -> Key? {
+            guard mib.count == 8 || mib.count == 12 else { return nil }
+            var id: UInt64 = 0
+            for i in 0..<(mib.count / 4) {
+                let p = i * 4
+                guard mib[p + 2] == 0, mib[p + 3] == 0 else { return nil }
+                id = (id << 16) | (UInt64(mib[p + 1]) << 8) | UInt64(mib[p])
+                if id == 0 { return nil } // no leading CTL_SYSCTL in a leaf
+            }
+            return Key(rawValue: id)
+        }
 
         func withName<T>(_ body: (String) -> T) -> T {
             switch self {
@@ -176,6 +192,11 @@ struct SystemInfo {
             case .machine: body("hw.machine")
             case .ncpu: body("hw.ncpu")
             case .availPages: body("hw.availpages")
+            case .devctlQueue: body("hw.bus.devctl_queue")
+            case .jailed: body("security.jail.jailed")
+            case .jailVnet: body("security.jail.vnet")
+            case .rootMountHold: body("vfs.root_mount_hold")
+            case .localBase: body("user.localbase")
             case .pagesize: body("hw.pagesize")
             case .arch: body("hw.machine_arch")
             case .maxProc: body("kern.maxproc")
@@ -189,6 +210,11 @@ struct SystemInfo {
         }
 
         static func named(_ name: Span<UInt8>) -> Key? {
+            if Key.devctlQueue.withName({ name.equals($0) }) { return .devctlQueue }
+            if Key.jailed.withName({ name.equals($0) }) { return .jailed }
+            if Key.jailVnet.withName({ name.equals($0) }) { return .jailVnet }
+            if Key.rootMountHold.withName({ name.equals($0) }) { return .rootMountHold }
+            if Key.localBase.withName({ name.equals($0) }) { return .localBase }
             if name.equals("hw.availpages") { return .availPages }
             if name.equals("kern.arandom") { return .random }
             if name.equals("kern.console") { return .console }
@@ -222,34 +248,31 @@ struct SystemInfo {
             case .availPages: body(7, "L")
             case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
-            case .secureLevel, .ncpu, .pagesize, .pidMax, .osreldate, .maxProc, .maxFiles,
+            case .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
+                 .pidMax, .osreldate, .maxProc, .maxFiles,
                  .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
             default: body(3, "A")
             }
         }
     }
 
-    private static func sysctl(_ r: UserFrame) -> ResultCode {
+    private static func sysctl(_ r: UserFrame, uid: UInt64) -> ResultCode {
         var key: Key?
         var translate = false
         var query: UInt64 = 0
         if r.x8 == 202 {
             let count = r.x1 & 0xffff_ffff
             guard count >= 2, count <= 24 else { return .error(22) }
-            guard let mib = UserSpace.read(r.x0, count * 4, { $0.littleWord(at: 0) })
-            else { return .error(14) }
-            let pair: UInt64
-            if count == 4 && (mib == 1 << 32 || mib == 4 << 32) {
-                query = mib >> 32  // CTL_SYSCTL_NAME or CTL_SYSCTL_OIDFMT
-                guard let id = UserSpace.read(r.x0, 16, { $0.littleWord(at: 8) }) else { return .error(14) }
-                pair = id
-            } else {
-                guard count == 2 else { return .error(2) }
-                translate = mib == 3 << 32 // CTL_SYSCTL_NAME2OID
-                pair = mib
-            }
-            guard pair & 0xffff0000ffff0000 == 0 else { return .error(2) }
-            key = Key(rawValue: (pair & 0xffff) << 16 | (pair >> 32))
+            guard let result = UserSpace.read(r.x0, count * 4, { mib -> Key? in
+                let prefix = mib.littleWord(at: 0)
+                if prefix == 1 << 32 || prefix == 4 << 32 {
+                    query = prefix >> 32 // CTL_SYSCTL_NAME or CTL_SYSCTL_OIDFMT
+                    return Key.indexed(mib.extracting(8..<mib.count))
+                }
+                translate = count == 2 && prefix == 3 << 32 // CTL_SYSCTL_NAME2OID
+                return Key.indexed(mib)
+            }) else { return .error(14) }
+            key = result
         }
         if r.x8 == 570 || translate {
             let name = translate ? r.x4 : r.x0
@@ -262,7 +285,22 @@ struct SystemInfo {
             key = result
         }
         guard let key else { return .error(2) }
-        guard translate || key == .devname || r.x4 == 0 else { return .error(1) }
+        if !translate && r.x4 != 0 {
+            guard query == 0 else { return .error(1) }
+            switch key {
+            case .devname: break // read with device number as input
+            case .devctlQueue:
+                // Built-in devices have no event queue. FreeBSD's live
+                // devctl handler likewise permits only disabling it.
+                guard uid == 0 else { return .error(1) }
+                guard r.x5 == 4 else { return .error(22) }
+                guard let zero = UserSpace.read(r.x4, 4, {
+                    $0[0] | $0[1] | $0[2] | $0[3] == 0
+                }) else { return .error(14) }
+                guard zero else { return .error(22) }
+            default: return .error(1)
+            }
+        }
 
         // Honor size queries and return a partial result with ENOMEM when
         // the caller's output buffer is short. No user pointers escape.
@@ -289,7 +327,15 @@ struct SystemInfo {
                 for i in 0..<bytes.count { bytes[i] = i == value.count ? 0 : value[i] }
             }
         }
-        if translate { return number((key.rawValue >> 16) | (key.rawValue & 0xffff) << 32, 8) }
+        if translate {
+            let depth = key.rawValue > UInt32.max ? 3 : 2
+            return reply(UInt64(depth * 4)) { bytes in
+                for i in 0..<bytes.count {
+                    let component = (key.rawValue >> (16 * (depth - 1 - i / 4))) & 0xffff
+                    bytes[i] = UInt8(truncatingIfNeeded: component >> (8 * (i % 4)))
+                }
+            }
+        }
         if query == 1 { return key.withName(string) }
         if query == 4 {
             return key.withFormat { kind, format in
@@ -297,7 +343,7 @@ struct SystemInfo {
                 return reply(UInt64(5 + name.count)) { bytes in
                     bytes.update(repeating: 0)
                     if !bytes.isEmpty { bytes[0] = kind }
-                    if bytes.count >= 4 { bytes[3] = 0x80 } // CTLFLAG_RD
+                    if bytes.count >= 4 { bytes[3] = key == .devctlQueue ? 0xc0 : 0x80 } // RW or RD
                     for i in 0..<name.count where i + 4 < bytes.count { bytes[i + 4] = name[i] }
                 }
             }
@@ -308,6 +354,9 @@ struct SystemInfo {
             let result = reply(min(space, 256)) { complete = random(&$0) }
             return complete ? result : .error(5)
         case .console: return string("ttyu0,/ttyu0,")
+        case .devctlQueue, .jailed, .jailVnet: return number(0)
+        case .rootMountHold: return string("")
+        case .localBase: return string("/usr/local")
         case .secureLevel: return number(0xffff_ffff) // -1, securelevels disabled
         case .maxFD: return number(19)
         case .maxProc, .maxUserProc: return number(UserSpace.pidMax)
@@ -320,7 +369,7 @@ struct SystemInfo {
         case .byteOrder: return number(1234)
         case .ostype: return string("FreeBSD")
         case .release: return string("15.2-RELEASE")
-        case .version: return string("FreeBSD 15.2-RELEASE (SwiftBSD kernel)")
+        case .version: return string("FreeBSD 15.2-RELEASE (SwiftBSD)")
         case .hostname: return string("swiftbsd")
         case .ident: return string("SwiftBSD")
         case .build: return string("SwiftBSD-15.2")
@@ -345,11 +394,11 @@ struct SystemInfo {
         }
     }
 
-    static func call(_ r: UserFrame) -> ResultCode? {
+    static func call(_ r: UserFrame, uid: UInt64 = 0) -> ResultCode? {
         switch r.x8 {
         case 116, 232, 234: return time(r)
         case 122, 233: return .error(1) // settimeofday, clock_settime
-        case 202, 570: return sysctl(r)
+        case 202, 570: return sysctl(r, uid: uid)
         case 240, 244:
             let error = sleepError(r)
             // clock_nanosleep returns its POSIX error as a normal result.

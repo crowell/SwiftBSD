@@ -209,7 +209,7 @@ enum InitialStack {
         entry(6, 4096)                  // AT_PAGESZ
         entry(8, 0)                     // AT_FLAGS
         entry(9, image.entry)           // AT_ENTRY
-        entry(7, image.interpreted ? ELFImage.linkerBase : 0) // AT_BASE
+        entry(7, image.interpreted || image.base == ELFImage.linkerBase ? ELFImage.linkerBase : 0) // AT_BASE
         entry(24, 0)                    // AT_EHDRFLAGS
         if let size = arguments.execPathSize {
             entry(15, size == 0 ? path : path + UInt64(arguments.used)) // AT_EXECPATH

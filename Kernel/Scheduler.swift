@@ -237,7 +237,12 @@ struct Scheduler {
     }
 
     private mutating func runSlice(_ task: inout Task) {
-        for _ in 0..<task.process.resources.sliceBudget {
+        for step in 0..<task.process.resources.sliceBudget {
+            #if NETWORK
+            if step & 7 == 0 && Network.service() { wakeIO() }
+            #else
+            _ = step
+            #endif
             if !task.retry, let signal = task.process.signals.deliver(&task.frame) {
                 if SignalState.stops(UInt64(signal)) {
                     task.stop(signal)
@@ -346,6 +351,12 @@ struct Scheduler {
 
     private mutating func next(after previous: Int) -> Int {
         while true {
+            #if NETWORK
+            if Network.service() { wakeIO() }
+            #endif
+            #if GRAPHICS
+            Display.tick()
+            #endif
             let now = clock_ticks()
             var earliest: UInt64?
             var pendingIO = false
@@ -357,7 +368,7 @@ struct Scheduler {
                 case .io:
                     pendingIO = true
                     if let deadline = slots[i]?.timeout { earliest = min(earliest ?? deadline, deadline) }
-                    if uart_ready() != 0 || (slots[i]?.timeout ?? .max) <= now {
+                    if TerminalDevice.ready() != 0 || (slots[i]?.timeout ?? .max) <= now {
                         slots[i]?.state = .ready
                         return i
                     }
@@ -375,7 +386,7 @@ struct Scheduler {
             if let deadline = earliest {
                 // Also bound each cooperative TSC wait on machines without
                 // a usable APIC. Recheck the original deadline on every wake.
-                let slice = SystemInfo.frequency / (pendingIO ? 100 : 2)
+                let slice = SystemInfo.frequency / (pendingIO ? 1000 : 2)
                 let until = now + min(deadline - now, slice)
                 if clock_wait(until) == 0 {
                     for i in 0..<slots.count {

@@ -71,6 +71,66 @@ enum UserSpace {
 
 @main
 struct SystemInfoTests {
+    private static func startupQueries() {
+        func named(_ name: String) -> UserFrame {
+            let text = Array(name.utf8)
+            let n = UInt64(text.count)
+            precondition(UserSpace.write(256, n) { b in
+                for i in text.indices { b[i] = text[i] }
+            })
+            UserSpace.put(64, 96)
+            return UserFrame(x0: 256, x1: n, x2: 128, x3: 64, x8: 570)
+        }
+        for name in ["security.jail.jailed", "security.jail.vnet", "hw.bus.devctl_queue"] {
+            let r = named(name)
+            UserSpace.put(128, .max)
+            precondition(SystemInfo.call(r, uid: 1001) == .value(0))
+            precondition(UserSpace.word(64) == 4 && UserSpace.word(128) == 0xffff_ffff_0000_0000)
+        }
+        for (name, value) in [("user.localbase", "/usr/local\0"), ("vfs.root_mount_hold", "\0"),
+                              ("kern.version", "FreeBSD 15.2-RELEASE (SwiftBSD)\0")] {
+            precondition(SystemInfo.call(named(name)) == .value(0))
+            precondition(UserSpace.read(128, UserSpace.word(64)) { $0.equals(value) } == true)
+        }
+
+        // sysctl(8) resolves a name to a numeric MIB and queries its
+        // format and canonical name before attempting the live write.
+        let key = named("hw.bus.devctl_queue")
+        UserSpace.put(8, 3 << 32)
+        var r = UserFrame(x0: 8, x1: 2, x2: 16, x3: 64, x4: key.x0, x5: key.x1, x8: 202)
+        UserSpace.put(64, 8)
+        precondition(SystemInfo.call(r) == .error(12) && UserSpace.word(64) == 8)
+        UserSpace.put(64, 12)
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 12)
+        precondition(UserSpace.word(16) & 0xffff_ffff == 6)
+        UserSpace.put(8, 4 << 32)
+        UserSpace.put(128, 0)
+        r = UserFrame(x0: 8, x1: 5, x2: 128, x3: 64, x8: 202)
+        precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 6)
+        precondition(UserSpace.word(128) == 0x49_c0000002)
+        UserSpace.put(8, 1 << 32)
+        UserSpace.put(64, 64)
+        precondition(SystemInfo.call(r) == .value(0))
+        precondition(UserSpace.read(128, UserSpace.word(64)) { $0.equals("hw.bus.devctl_queue\0") } == true)
+        r = UserFrame(x0: 16, x1: 3, x4: 80, x5: 4, x8: 202)
+        UserSpace.put(80, 0)
+        precondition(SystemInfo.call(r, uid: 1001) == .error(1))
+        precondition(SystemInfo.call(r, uid: 0) == .value(0))
+        UserSpace.put(80, 1)
+        precondition(SystemInfo.call(r, uid: 0) == .error(22))
+        r.x5 = 3
+        precondition(SystemInfo.call(r, uid: 0) == .error(22))
+        r.x5 = 4
+        r.x4 = 4093
+        precondition(SystemInfo.call(r, uid: 0) == .error(14))
+        r.x4 = 0
+        UserSpace.put(16, UserSpace.word(16) | (1 << 16))
+        precondition(SystemInfo.call(r) == .error(2)) // no truncated identifiers
+        UserSpace.put(16, 6 << 32)
+        UserSpace.put(24, 7)
+        precondition(SystemInfo.call(r) == .error(2)) // [0,6,7] is not hw.pagesize
+    }
+
     static func main() {
         precondition(SystemInfo.unixSeconds(0x0219_7001_0100_0000) == 0)
         precondition(SystemInfo.unixSeconds(0x0220_0002_2900_0000) == 951782400)
@@ -80,6 +140,7 @@ struct SystemInfoTests {
         precondition(SystemInfo.unixSeconds(0x0220_001a_0100_0000) == nil)
         precondition(SystemInfo.unixSeconds(.max) == nil)
         SystemInfo.start()
+        precondition(SystemInfo.bootEpoch == 946684800)
         counter.withLock { $0 += 2_125_000 }
         var r = UserFrame(x0: 4, x1: 128, x8: 232)
         precondition(SystemInfo.call(r) == .value(0))
@@ -181,6 +242,7 @@ struct SystemInfoTests {
         UserSpace.put(64, 3)
         UserSpace.put(128, 0)
         precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(128) == 0x030201)
+        startupQueries()
         print("System information and clock tests passed")
     }
 }

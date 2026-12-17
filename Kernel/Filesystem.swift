@@ -8,6 +8,16 @@ private extension MutableSpan where Element == UInt8 {
     }
 }
 
+#if GRAPHICS
+typealias TerminalDevice = Display
+#else
+enum TerminalDevice {
+    static func read() -> UInt8 { uart_read() }
+    static func ready() -> UInt8 { uart_ready() }
+    static func write(_ byte: UInt8) { uart_write(byte) }
+}
+#endif
+
 // FreeBSD termios and process group ioctls (sys/sys/_termios.h, ttycom.h).
 // Synchronous UART output has no drain queue. Input is either canonical
 // (short reads share a completed line) or byte-at-a-time for libedit.
@@ -27,8 +37,8 @@ private struct SerialLine {
     private var ready = false
 
     func output(_ byte: UInt8) {
-        if byte == 10 && outputFlags & 3 == 3 { uart_write(13) } // OPOST | ONLCR
-        uart_write(byte)
+        if byte == 10 && outputFlags & 3 == 3 { TerminalDevice.write(13) } // OPOST | ONLCR
+        TerminalDevice.write(byte)
     }
 
     private mutating func flush() {
@@ -43,8 +53,8 @@ private struct SerialLine {
         let canonical = localFlags & 0x100 != 0
         let echo = localFlags & 8 != 0
         while !ready {
-            if nonblocking && uart_ready() == 0 { return 35 }
-            var input = uart_read()
+            if nonblocking && TerminalDevice.ready() == 0 { return 35 }
+            var input = TerminalDevice.read()
             if inputFlags & 0x20 != 0 { input &= 0x7f } // ISTRIP
             if input == 13 {
                 if inputFlags & 0x80 != 0 { continue } // IGNCR
@@ -223,7 +233,7 @@ struct Filesystem {
     private static let closeOnExec: UInt32 = 0x0010_0000
 
     private enum Directory: Equatable {
-        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp, run, varTmp
+        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp, run, varTmp, log, msgs
         case scratch(Int), base(Int)
 
         var inode: UInt64 {
@@ -244,6 +254,8 @@ struct Filesystem {
             case .tmp: 15
             case .run: 16
             case .varTmp: 17
+            case .log: 18
+            case .msgs: 19
             case .scratch(let index): UInt64(512 + index)
             case .base(let index): BaseImage.stat(index)?.inode ?? 0
             }
@@ -256,12 +268,16 @@ struct Filesystem {
             case .tmp: -1
             case .run: -2
             case .varTmp: -3
+            case .log: -5
+            case .msgs: -6
             case .scratch(let index): index
             default: nil
             }
         }
 
         static func temporary(_ index: Int) -> Directory {
+            if index == -6 { return .msgs }
+            if index == -5 { return .log }
             if index == -3 { return .varTmp }
             if index == -2 { return .run }
             return index < 0 ? .tmp : .scratch(index)
@@ -271,7 +287,7 @@ struct Filesystem {
             switch self {
             case .usrBin, .usrLib, .usrShare: .usr
             case .usrMisc: .usrShare
-            case .run, .varTmp:
+            case .run, .log, .msgs, .varTmp:
                 if let index = BaseImage.lookup(BaseImage.root, "var".utf8Span.span) {
                     .base(index)
                 } else { .root }
@@ -289,7 +305,7 @@ struct Filesystem {
             case .root: return 11
             case .usr: return 5
             case .usrShare: return 3
-            case .tmp, .run, .varTmp, .scratch:
+            case .tmp, .run, .log, .msgs, .varTmp, .scratch:
                 let parent = temporaryParent
                 return Table.withVolume { volume in
                     var n: UInt64 = 2
@@ -319,6 +335,8 @@ struct Filesystem {
             case .usrMisc: body("/usr/share/misc")
             case .tmp: body("/tmp")
             case .run: body("/var/run")
+            case .log: body("/var/log")
+            case .msgs: body("/var/msgs")
             case .varTmp: body("/var/tmp")
             case .scratch, .base: nil
             }
@@ -338,6 +356,13 @@ struct Filesystem {
             if self == .root {
                 if name.equals("tmp") { return .dir(.tmp) }
                 if name.equals("dev") { return .dir(.dev) }
+            }
+            if name.equals("log"), BaseImage.path(index, { $0.equals("/var/log") }) == true {
+                Table.seed(index, at: .log)
+                return .dir(.log)
+            }
+            if name.equals("msgs"), BaseImage.path(index, { $0.equals("/var/msgs") }) == true {
+                return .dir(.msgs)
             }
             if name.equals("run"), BaseImage.path(index, { $0.equals("/var/run") }) == true {
                 Table.seed(index, at: .run)
@@ -402,7 +427,7 @@ struct Filesystem {
                 guard entry("cat", .binary), entry("echo", .binary), entry("ls", .binary),
                       entry("pwd", .binary), entry("sh", .binary) else { return }
                 _ = entry("test", .binary)
-            case .tmp, .run, .varTmp, .scratch:
+            case .tmp, .run, .log, .msgs, .varTmp, .scratch:
                 guard let parentIndex = temporaryParent else { return }
                 for i in 0..<Table.withVolume({ $0.count }) {
                     // End the borrow before calling the visitor. For
@@ -436,6 +461,9 @@ struct Filesystem {
     private enum Node: Equatable {
         case dir(Directory), motd, binary, console, null, tty, zero, random
         case world(Int, Bool), temporary(Int), base(Int)
+        #if NETWORK
+        case inet(Int, uid: UInt32, gid: UInt32)
+        #endif
         case channel(Int, uid: UInt32, gid: UInt32)
 
         var baseIndex: Int? {
@@ -481,6 +509,9 @@ struct Filesystem {
             case .random: 38
             case .world(let index, _): UInt64(64 + index)
             case .temporary(let index): UInt64(512 + index)
+            #if NETWORK
+            case .inet(let i, _, _): UInt64(384 + i)
+            #endif
             case .channel(let index, _, _): UInt64(256 + index)
             }
         }
@@ -500,7 +531,10 @@ struct Filesystem {
         var mount: UInt64 {
             switch self {
             case .dir(.dev), .console, .null, .tty, .zero, .random: 2
-            case .dir(.tmp), .dir(.run), .dir(.varTmp), .dir(.scratch), .temporary: 3
+            case .dir(.tmp), .dir(.run), .dir(.log), .dir(.msgs), .dir(.varTmp), .dir(.scratch), .temporary: 3
+            #if NETWORK
+            case .inet: 4
+            #endif
             case .channel: 4
             default: 1
             }
@@ -514,6 +548,9 @@ struct Filesystem {
         }
 
         var stream: Bool {
+            #if NETWORK
+            if case .inet = self { return true }
+            #endif
             if case .channel = self { return true }
             return device
         }
@@ -527,9 +564,12 @@ struct Filesystem {
             case .console: Table.access { 0o020000 | $0.terminal.mode }
             case .null, .tty, .zero: 0o020666
             case .random: 0o020444
+            #if NETWORK
+            case .inet: 0o140666
+            #endif
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
             case .dir(.tmp), .dir(.varTmp): 0o041777
-            case .dir(.run): 0o040755
+            case .dir(.run), .dir(.log), .dir(.msgs): 0o040755
             case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
             case .dir: 0o040555
             case .temporary(let i): Table.withVolume { 0o100000 | $0[i].attributes.mode }
@@ -551,7 +591,7 @@ struct Filesystem {
             if let permissions {
                 return permissions.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
-            if self == .dir(.run) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
+            if self == .dir(.run) || self == .dir(.msgs) || self == .dir(.log) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
             if self == .random && requested & 2 != 0 { return 13 }
             if requested & 2 != 0 && !device && self != .dir(.tmp) && self != .dir(.varTmp) { return 30 }
             return requested & 1 != 0 && mode & 1 == 0 ? 13 : nil
@@ -585,6 +625,9 @@ struct Filesystem {
                 }
                 return total
             }
+            #if NETWORK
+            if case .inet(let i, _, _) = self { return Network.count(i) }
+            #endif
             if case .channel(let i, _, _) = self { return Pipes.count(i) }
             if case .temporary(let i) = self { return Table.withVolume { UInt64($0[i].size) } }
             return contents { UInt64($0.count) } ?? 0
@@ -598,6 +641,16 @@ struct Filesystem {
             var deviceID = mount
             var ioSize: UInt64 = 4096
             var blocks = (length + 511) / 512
+            #if NETWORK
+            if case .inet(_, let uid, let gid) = self {
+                links = 0
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                deviceID = .max
+                ioSize = 16384
+                blocks = 0
+            }
+            #endif
             if case .channel(let i, let uid, let gid) = self {
                 links = 0
                 owner = UInt64(uid)
@@ -651,6 +704,7 @@ struct Filesystem {
         // /dev/console and /dev/ttyu0 name the same serial device.
         var terminal = FilePermissions()
         private var runtimeMounted = false
+        private var logMounted = false
         private var varTmpMounted = false
         var volume = Volume(repeating: TemporaryFile())
         var files = InlineArray<128, File?>(repeating: nil)
@@ -713,6 +767,9 @@ struct Filesystem {
             guard let parent = root.temporaryParent else { return }
             access { table in
                 switch root {
+                case .log:
+                    if table.logMounted { return }
+                    table.logMounted = true
                 case .run:
                     if table.runtimeMounted { return }
                     table.runtimeMounted = true
@@ -763,6 +820,9 @@ struct Filesystem {
                 // A channel endpoint and a temporary inode each take one
                 // reference per open description, independent of aliases.
                 switch file.node {
+                #if NETWORK
+                case .inet(let i, _, _): Network.release(i)
+                #endif
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
                 default: break
@@ -1008,6 +1068,9 @@ struct Filesystem {
 
     func mountID(descriptor: UInt64) -> ResultCode {
         guard let entry = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return .error(9) }
+        #if NETWORK
+        if case .inet = entry { return .error(9) }
+        #endif
         if case .channel = entry { return .error(9) }
         return .value(entry.mount)
     }
@@ -1362,6 +1425,9 @@ struct Filesystem {
         if fd < 0 { return 0 }
         switch node(fd) {
         case nil: return 0x20 // POLLNVAL
+        #if NETWORK
+        case .inet(let index, _, _): return Network.poll(index, events)
+        #endif
         case .channel(let index, _, _): return Pipes.poll(index, events)
         case .console:
             var ready = events & 4 // synchronous output
@@ -1409,6 +1475,15 @@ struct Filesystem {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot), file.flags & 4 == 0 else { return false }
         switch file.node {
+        #if NETWORK
+        case .inet:
+            switch r.x8 {
+            case 29, 133: return r.x3 & 0x80 == 0
+            case 27, 28: return r.x2 & 0x80 == 0
+            case 3, 4, 98, 121: return true
+            default: return false
+            }
+        #endif
         case .console: return r.x8 == 3
         case .channel:
             if r.x8 == 29 || r.x8 == 133 { return r.x3 & 0x80 == 0 } // MSG_DONTWAIT
@@ -1438,6 +1513,9 @@ struct Filesystem {
         }
 
         let value = at ? r.x2 : r.x1
+        #if NETWORK
+        if case .inet = entry { return .error(22) }
+        #endif
         if case .channel = entry { return .error(22) }
         if r.x8 == 34 || r.x8 == 35 || r.x8 == 391 || r.x8 == 540 {
             // FreeBSD setfflags requires privilege on devices. devfs
@@ -1469,7 +1547,35 @@ struct Filesystem {
 
     mutating func call(_ r: UserFrame, uid: UInt64 = 0, mayYield: Bool = false) -> ResultCode? {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
+        #if NETWORK
         switch r.x8 {
+        case 3, 4, 27...32, 98, 104...106, 118, 121, 133, 134:
+            if fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+               let file = Table.file(handle.slot), case .inet(let i, _, _) = file.node {
+                return Network.call(r, index: i, nonblocking: file.flags & 4 != 0)
+            }
+        default: break
+        }
+        #endif
+        switch r.x8 {
+        #if NETWORK
+        case 97: // socket
+            guard r.x0 & 0xffff_ffff == 2 else { return .error(47) }
+            let type = r.x1 & 0xffff_ffff
+            var flags: UInt32 = 2
+            if type & 0x1000_0000 != 0 { flags |= Self.closeOnExec }
+            if type & 0x2000_0000 != 0 { flags |= 4 }
+            if type & 0x4000_0000 != 0 { flags |= Self.closeOnFork }
+            var available: Int?
+            for i in 0..<descriptorLimit where descriptors[i] == nil { available = i; break }
+            guard let available else { return .error(24) }
+            guard let slot = Table.available() else { return .error(23) }
+            let opened = Network.open(type: type & ~0x7000_0000, protocolNumber: r.x2 & 0xffff_ffff, uid: uid)
+            guard case .value(let index) = opened else { return opened }
+            install(.inet(Int(index), uid: UInt32(truncatingIfNeeded: uid), gid: UInt32(truncatingIfNeeded: groups.effective)),
+                    flags: flags, at: available, slot: slot)
+            return .value(UInt64(available))
+        #endif
         case 209: return poll(r)
         case 5: return open(r.x0, at: -100, flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
         case 499: return open(r.x1, at: fd, flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3, uid: uid)
@@ -1648,6 +1754,11 @@ struct Filesystem {
                     Table.access { $0.files[handle.slot]?.flags = (file.flags & ~4) | (enabled ? 4 : 0) }
                     return .value(0)
                 }
+                #if NETWORK
+                if r.x1 == 0x4004_667f, case .inet(let i, _, _) = file.node {
+                    return UserSpace.write(r.x2, 4) { $0.put(0, Network.count(i), width: 4) } ? .value(0) : .error(14)
+                }
+                #endif
                 if r.x1 == 0x4004_667f, case .channel(let i, _, _) = file.node { // FIONREAD
                     return UserSpace.write(r.x2, 4) { $0.put(0, Pipes.count(i), width: 4) } ? .value(0) : .error(14)
                 }
