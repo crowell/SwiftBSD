@@ -24,7 +24,69 @@ enum UserSpace {
 
 @main
 struct CredentialTests {
+    static func savedIDs(group: Bool) {
+        let re: UInt64 = group ? 127 : 126, res: UInt64 = group ? 312 : 311
+        let set: UInt64 = group ? 181 : 23, effective: UInt64 = group ? 182 : 183
+        let keep: UInt64 = .max
+        var id = Credentials(0)
+        func call(_ n: UInt64, _ a: UInt64 = 0, _ b: UInt64 = 0, _ c: UInt64 = 0) -> ResultCode? {
+            id.call(.init(x0: a, x1: b, x2: c, x8: n))
+        }
+        func check(_ real: UInt64, _ current: UInt64, _ saved: UInt64) {
+            precondition(call(group ? 47 : 24) == .value(real))
+            precondition(call(group ? 43 : 25) == .value(current))
+            precondition((group ? id.savedGID : id.savedUID) == saved)
+            if group {
+                precondition(id.groups.effective == current)
+                precondition(id.groups.withSupplementary { $0.count == 1 && $0[0] == 0 })
+            }
+        }
+
+        // Equal IDs leave issetugid clear. Only the low 32 bits participate.
+        precondition(call(re, keep, 0) == .value(0) && call(set, 0) == .value(0))
+        precondition(call(res, keep, keep, 0xffff_ffff) == .value(0) && call(253) == .value(0))
+        precondition(call(res, 0x1_0000_000a, 11, 12) == .value(0))
+        if group { precondition(call(23, 1000) == .value(0)) }
+        check(10, 11, 12)
+        precondition(call(253) == .value(1))
+        let original = id
+        // An effective ID alone isn't enough for sete* or setre*'s real ID.
+        precondition(call(effective, 11) == .error(1) && call(re, 11, 12) == .error(1))
+        precondition(call(re, 12, 0) == .error(1) && call(res, 11, 12, 0) == .error(1))
+        check(10, 11, 12)
+        precondition(call(res, 11, 12, 10) == .value(0))
+        check(11, 12, 10)
+        precondition(call(re, keep, keep) == .value(0))
+        check(11, 12, 12)
+
+        id = original
+        precondition(call(re, keep, 10) == .value(0))
+        check(10, 10, 12)
+        precondition(call(re, 10, keep) == .value(0))
+        check(10, 10, 10)
+        precondition(call(effective, 12) == .error(1))
+        id.onExec()
+        precondition(call(253) == .value(0))
+
+        id = original
+        precondition(call(re, 12, 10) == .value(0))
+        check(12, 10, 10)
+        id = original
+        precondition(call(set, 12) == .value(0))
+        check(10, 12, 12)
+        precondition(call(set, 12) == .value(0))
+        check(12, 12, 12)
+        id = original
+        id.onExec()
+        check(10, 11, 11)
+        precondition(call(253) == .value(1))
+        precondition(call(group ? 361 : 360, .max, 64, 68) == .error(14))
+        precondition(UserSpace.data.withLock { $0[64] == 11 && $0[68] == 11 })
+    }
+
     static func main() {
+        savedIDs(group: false)
+        savedIDs(group: true)
         var identity = Credentials(0)
         func call(_ n: UInt64, _ a: UInt64 = 0, _ b: UInt64 = 0, _ c: UInt64 = 0) -> ResultCode? {
             identity.call(.init(x0: a, x1: b, x2: c, x8: n))

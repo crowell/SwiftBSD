@@ -42,18 +42,45 @@ struct GroupSet {
 }
 
 struct Credentials {
-    private struct Identity {
+    private struct Identity: Equatable {
+        private static let unchanged: UInt64 = 0xffff_ffff
         var real, effective, saved: UInt64
         init(_ id: UInt64) { real = id; effective = id; saved = id }
 
         mutating func set(_ value: UInt64, effectiveOnly: Bool, privileged: Bool) -> Bool {
-            if value == 0xffff_ffff { return false }
-            guard privileged || value == real || value == saved || value == effective else { return false }
+            // Only setuid/setgid grant the BSD setuid(geteuid()) exception.
+            guard value != Self.unchanged, privileged || value == real || value == saved ||
+                  (!effectiveOnly && value == effective) else { return false }
             if !effectiveOnly && (privileged || value == effective) {
                 real = value
                 saved = value
             }
             effective = value
+            return true
+        }
+
+        // FreeBSD 15.2 kern_prot.c. A nil third argument selects setre*'s
+        // implicit saved-ID rule. Explicit -1 in setres* leaves that ID alone.
+        mutating func replace(_ r: UInt64, _ e: UInt64, _ s: UInt64?, privileged: Bool) -> Bool {
+            func permitted(_ value: UInt64) -> Bool {
+                value == Self.unchanged || value == real || value == saved || value == effective
+            }
+            // Validate the whole request against the original credentials.
+            if !privileged {
+                guard permitted(e) else { return false }
+                if let s {
+                    guard permitted(r), permitted(s) else { return false }
+                } else if r != Self.unchanged && r != real && r != saved {
+                    return false
+                }
+            }
+            if r != Self.unchanged { real = r }
+            if e != Self.unchanged { effective = e }
+            if let s {
+                if s != Self.unchanged { saved = s }
+            } else if r != Self.unchanged || effective != real {
+                saved = effective
+            }
             return true
         }
 
@@ -63,8 +90,9 @@ struct Credentials {
                     for i in 0..<4 { bytes[i] = UInt8(truncatingIfNeeded: value >> (i * 8)) }
                 }
             }
-            guard put(r.x0, real), put(r.x1, effective), put(r.x2, saved) else { return .error(14) }
-            return .value(0)
+            // Both getres* calls attempt every non-null copyout on error.
+            let a = put(r.x0, real), b = put(r.x1, effective), c = put(r.x2, saved)
+            return a && b && c ? .value(0) : .error(14)
         }
     }
 
@@ -92,6 +120,8 @@ struct Credentials {
 
     mutating func call(_ r: UserFrame) -> ResultCode? {
         let arg = r.x0 & 0xffff_ffff
+        let oldUser = user, oldGroup = group
+        let root = uid == 0
         switch r.x8 {
         case 24: return .value(user.real)
         case 25: return .value(user.effective)
@@ -101,11 +131,15 @@ struct Credentials {
         case 360: return user.report(r)
         case 361: return group.report(r)
         case 23, 183:
-            let root = uid == 0
             guard user.set(arg, effectiveOnly: r.x8 == 183, privileged: root) else { return .error(1) }
         case 181, 182:
-            guard group.set(arg, effectiveOnly: r.x8 == 182, privileged: uid == 0) else { return .error(1) }
-            groups.effective = group.effective
+            guard group.set(arg, effectiveOnly: r.x8 == 182, privileged: root) else { return .error(1) }
+        case 126, 311: // setreuid, setresuid
+            let saved = r.x8 == 311 ? r.x2 & 0xffff_ffff : nil
+            guard user.replace(arg, r.x1 & 0xffff_ffff, saved, privileged: root) else { return .error(1) }
+        case 127, 312: // setregid, setresgid
+            let saved = r.x8 == 312 ? r.x2 & 0xffff_ffff : nil
+            guard group.replace(arg, r.x1 & 0xffff_ffff, saved, privileged: root) else { return .error(1) }
         case 79, 595:
             guard arg <= Int32.max else { return .error(22) }
             return groups.copyout(r.x1, capacity: Int(arg), legacy: r.x8 == 79)
@@ -130,9 +164,11 @@ struct Credentials {
             guard next.effective < UInt32.max else { return .error(22) }
             groups = next
             group.effective = next.effective
+            changed = true // kern_setgroups always calls setsugid, even for an identical list.
         default: return nil
         }
-        changed = true
+        groups.effective = group.effective
+        if user != oldUser || group != oldGroup { changed = true }
         return .value(0)
     }
 }
