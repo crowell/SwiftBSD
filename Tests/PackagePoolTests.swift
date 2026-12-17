@@ -63,6 +63,46 @@ struct PackagePoolTests {
             let bytes = UserSpace.memory
             return bytes.span.littleWord(at: 528)
         }
+        if CommandLine.arguments.last == "--mapped-growth" {
+            // SQLite maps its WAL index in 32 KiB regions. A third region
+            // must grow beyond the first cache block even if its neighbour
+            // is occupied and the original pages are still mapped.
+            let first = UInt64(DataVolume.slotBytes)
+            let size = first + 32768
+            precondition(call(5, path("/data/local.sqlite-shm"), 0x202, 0o600) == .value(3))
+            UserSpace.memory[256] = 0x41
+            precondition(call(476, 3, 256, 1, first - 1) == .value(1))
+            let old = fs.packageFile(3)!.index
+            UserSpace.pinned = old
+            precondition(call(5, path("/data/other"), 0x202, 0o600) == .value(4))
+            UserSpace.memory[256] = 0x42
+            precondition(call(4, 4, 256, 1) == .value(1))
+            precondition(fs.packageFile(4)!.index == old + 1)
+            precondition(call(95, 3) == .value(0))
+            UserSpace.modified = old
+            UserSpace.memory[256] = 0x43
+            precondition(call(476, 3, 256, 1, size - 1) == .value(1))
+            let moved = fs.packageFile(3)!
+            precondition(moved.index != old && moved.size == size)
+            precondition(UserSpace.pinned == moved.index && UserSpace.modified == moved.index)
+            precondition(call(480, 3, first) == .error(16))
+            precondition(call(475, 3, 257, 2, first - 1) == .value(2))
+            precondition(UserSpace.memory[257] == 0x41 && UserSpace.memory[258] == 0)
+            precondition(call(475, 4, 257, 1, 0) == .value(1) && UserSpace.memory[257] == 0x42)
+            precondition(call(95, 3) == .value(0) && UserSpace.modified == nil)
+            UserSpace.pinned = nil
+            checkVolume { disk, files, bytes in
+                precondition(files[35].size == size && files[36].size == 1)
+                precondition(disk.resize(35, Int(size), &files, bytes) == nil)
+                precondition(disk.resize(36, 1, &files, bytes) == nil)
+                let base = DataVolume.offset(files[35].backing(35))
+                precondition(bytes[base + Int(first) - 1] == 0x41 && bytes[base + Int(first)] == 0)
+                precondition(bytes[base + Int(size) - 1] == 0x43)
+                precondition(bytes[DataVolume.offset(files[36].backing(36))] == 0x42)
+            }
+            print("Expanded v7 pinned WAL index growth and cold restore passed")
+            return
+        }
         if CommandLine.arguments.last == "--link" {
             // Reserving a single block for a symlink can itself flush.
             // Neither the previous bank nor the new one may publish the

@@ -20,6 +20,15 @@ extension UserSpace {
     static var pinned: Int?
     static func fileBusy(_ index: Int) -> Bool { index == pinned }
     static var modified: Int?
+    #if XFCE
+    static func moveFileViews(from: Int, to: Int, blocks: Int) {
+        let first = DataVolume.fileCount + from
+        let old = first..<(first + blocks)
+        guard let index = pinned, old.contains(index) else { preconditionFailure() }
+        pinned = index + to - from
+        if let dirty = modified, old.contains(dirty) { modified = dirty + to - from }
+    }
+    #endif
     static func needsFileSync(_ index: Int) -> Bool {
         guard index == modified else { return false }
         modified = nil

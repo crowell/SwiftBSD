@@ -1,7 +1,7 @@
 #if PACKAGES && XFCE
 // The VM and ELF loader borrow contiguous spans. Give each live file a
 // contiguous run in the desktop payload window, keeping its logical inode
-// stable when an unpinned run moves. No guest address is stored on disk.
+// stable when a run moves. No guest address is stored on disk.
 struct PackagePool {
     struct Block {
         var owner: UInt32 = 0   // zero means free, disk indices start at 32
@@ -46,7 +46,11 @@ struct PackagePool {
         let n = Self.count(size)
         release(index, start..<(start + n))
         claim(index, destination..<(destination + n))
-        bytes.move(start, to: destination, size: size)
+        // Retain a mapped partial page's zero tail too. No guest task
+        // can run between the memmove and the page table update.
+        let mapped = files[index].pinned(index)
+        bytes.move(start, to: destination, size: mapped ? (size + 4095) & ~4095 : size)
+        if mapped { UserSpace.moveFileViews(from: start, to: destination, blocks: n) }
         files[index].extent = destination
     }
 
@@ -121,7 +125,8 @@ struct PackagePool {
                 return nil
             }
         }
-        if files[index].pinned(index) { return 16 }
+        // A database can extend an actively mapped WAL index even
+        // when the block after its old run has already been allocated.
         var destination = find(count, for: index, growing: old != 0)
         if destination == nil {
             // Unlinked descriptors keep their data through close and the

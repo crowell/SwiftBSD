@@ -108,8 +108,8 @@ struct PackageInodes {
 // slot and extent numbers, never physical addresses.
 struct PackagePayload {
     #if XFCE
-    // The combined desktop keeps all 768 MiB of user frames. Place its
-    // file window beyond both the image and the supervisor alias.
+    // The desktop's file cache is disjoint from the image, both
+    // physical frame banks and the supervisor aliases.
     #if arch(x86_64)
     static let base: UInt64 = 0x9000_0000
     #else
@@ -984,6 +984,38 @@ enum UserSpace {
         return true
     }
 
+    #if XFCE
+    // The cache holds contiguous runs. Growing a mapped file can require
+    // moving its bytes, even when plenty of free blocks remain elsewhere.
+    // Walk every live alias once, including children with inactive tables.
+    // Source and destination can overlap, so never rescan a moved leaf.
+    static func moveFileViews(from first: Int, to destination: Int, blocks: Int) {
+        let start = PackagePayload.base + UInt64(DataVolume.offset(DataVolume.fileCount + first))
+        let end = start + UInt64(blocks * DataVolume.slotBytes)
+        let target = PackagePayload.base + UInt64(DataVolume.offset(DataVolume.fileCount + destination))
+        var remaining = 0
+        for i in first..<(first + blocks) {
+            unsafe remaining += views.pages[viewIndex(DataVolume.fileCount + i)]
+        }
+        for process in 0..<pidMax {
+            let table = base(Int(process))
+            for i in 0..<pageCount(table) {
+                let leaf = table + i * 8
+                let old = RAM.get(leaf + tableBytes)
+                let pa = old & addressMask
+                guard old & external != 0, pa >= start, pa < end else { continue }
+                let fresh = target + (pa - start)
+                precondition(accountFile(old, adding: false))
+                rebind(leaf, to: fresh)
+                precondition(accountFile(RAM.get(leaf + tableBytes), adding: true))
+                remaining -= 1
+                if remaining == 0 { return }
+            }
+        }
+        precondition(remaining == 0)
+    }
+    #endif
+
     static func mapFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64, size: UInt64,
                         protection: UInt64, writable: Bool) -> Bool {
         let capacity: Int
@@ -1093,9 +1125,15 @@ enum UserSpace {
     // changes its PA in both views, never its permissions. The active
     // mapping obeys break-before-make, inactive roots flush on activation.
     private static func relocate(_ leaf: UInt64, to fresh: UInt64) {
-        let bits = RAM.get(leaf)
         let backing = RAM.get(leaf + tableBytes)
         precondition(backing & (anonymous | external | UserPage.executable) == anonymous)
+        RAM.copy(from: backing & addressMask, to: fresh, count: page)
+        rebind(leaf, to: fresh)
+    }
+
+    private static func rebind(_ leaf: UInt64, to fresh: UInt64) {
+        let bits = RAM.get(leaf)
+        let backing = RAM.get(leaf + tableBytes)
         let active = leaf >= leaves && leaf - leaves < tableBytes
         var va = active ? (leaf - leaves) / 8 * page : 0
         #if XFCE && PACKAGES
@@ -1104,7 +1142,6 @@ enum UserSpace {
             va = base + (va & (block - 1))
         }
         #endif
-        RAM.copy(from: backing & addressMask, to: fresh, count: page)
         RAM.set(leaf, 0)
         RAM.set(leaf + tableBytes, 0)
         if active { flush_page(va, alias + va) }

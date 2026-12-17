@@ -358,7 +358,8 @@ def install_firefox(console):
     console.run("while ! test -s /tmp/firefox-status; do sleep 1; done")
     console.run("tail -c 2048 /data/firefox.log", diagnostic=True)
     console.run('test "$(cat /tmp/firefox-status)" = 0')
-    console.run("! grep -q 'Cannot install .*installed as .*pkgnew' /data/firefox.log")
+    # pkg can exit zero after errors while committing the SQLite database.
+    console.run("test -s /data/firefox.log && ! grep -Ei 'sqlite error|Cannot install .*installed as .*pkgnew' /data/firefox.log")
     print(f"Firefox installation in Xfce Terminal took {time.monotonic() - started:.2f} s", flush=True)
     verify_firefox(console)
 
@@ -370,6 +371,9 @@ def graphics(console, directory, args, http=None):
     start_xorg(console)
     if args.xfce:
         launch(console, directory)
+        if args.reopen and args.online_firefox:
+            console.run("firefox --version", b"\nMozilla Firefox ")
+            console.run("firefox --help", b"\nUsage: firefox [ options ... ] [URL]\n")
         if args.apps:
             from session import open_desktop_apps
             open_desktop_apps(console, directory, interactive=args.hold)
