@@ -1,3 +1,7 @@
+#if !hasFeature(Embedded)
+import Synchronization
+#endif
+
 // FreeBSD LP64 sysctls and timekeeping for the single-CPU kernel.
 struct SystemInfo {
     private struct Clock {
@@ -8,8 +12,182 @@ struct SystemInfo {
     private static let clock = Clock()
     static func start() { _ = clock }
     static var frequency: UInt64 { clock.frequency }
-    static var bootEpoch: UInt64? { clock.epoch }
+    static var bootEpoch: UInt64? { origin?.seconds }
     static var monotonicTicks: UInt64 { clock_ticks() &- clock.ticks }
+
+    // Only the guest realtime clock is adjustable. Never touch the device
+    // RTC or change the counter used for scheduling and resource accounting.
+    // Seconds in the origin are a two's-complement time_t. Setting the wall
+    // clock to zero after startup legitimately gives a negative boottime.
+    struct Stamp: Sendable, Equatable {
+        var seconds: UInt64
+        var nanos: UInt64
+
+        func shifted(_ micros: Int64, _ remainder: Int64 = 0) -> Stamp {
+            if micros == 0 && remainder == 0 { return self }
+            let n = Int64(nanos) + (micros % 1_000_000) * 1000 + remainder + 1_000_000_000
+            let s = micros / 1_000_000 + n / 1_000_000_000 - 1
+            return Stamp(seconds: seconds &+ UInt64(bitPattern: s), nanos: UInt64(n % 1_000_000_000))
+        }
+    }
+
+    struct WallClock: Sendable, Equatable {
+        var base: Stamp? = clock.epoch.map { Stamp(seconds: $0, nanos: 0) }
+        var correction: Int64 = 0
+        var start: UInt64 = 0
+
+        // Integrate FreeBSD's adjtime rates in constant time. Beyond one
+        // second the rate is 5 ms/s, then 500 us/s for the final second.
+        private func progress(_ now: UInt64) -> (Int64, Int64) {
+            guard correction != 0, now > start else { return (0, 0) }
+            let amount = correction.magnitude
+            let fast = (amount - min(amount, 1_000_000) + 4999) / 5000
+            let t = now - clock.ticks, origin = start - clock.ticks
+            let a = (t % frequency) * 1_000_000_000 / frequency
+            let b = (origin % frequency) * 1_000_000_000 / frequency
+            let seconds = t / frequency - origin / frequency - (a < b ? 1 : 0)
+            let fastPart = min(seconds, fast) * 5000
+            let slow = seconds - min(seconds, fast)
+            if slow >= (amount - fastPart + 499) / 500 { return (correction, 0) }
+            // Keep sub-microsecond progress so a negative slew doesn't
+            // step backwards at each microsecond boundary.
+            let fraction = ((a + 1_000_000_000 - b) % 1_000_000_000) / (seconds < fast ? 200 : 2000)
+            let done = fastPart + slow * 500 + fraction / 1000
+            if done >= amount { return (correction, 0) }
+            let remainder = Int64(fraction % 1000)
+            return correction < 0 ? (-Int64(done), -remainder) : (Int64(done), remainder)
+        }
+
+        func applied(_ now: UInt64) -> Int64 { progress(now).0 }
+
+        func adjusted(_ stamp: Stamp, at now: UInt64) -> Stamp {
+            let (micros, remainder) = progress(now)
+            return stamp.shifted(micros, remainder)
+        }
+
+        func at(_ now: UInt64) -> Stamp? {
+            guard let base, now >= clock.ticks, (1000...16_000_000_000).contains(frequency) else { return nil }
+            let t = now - clock.ticks
+            let n = base.nanos + t % frequency * 1_000_000_000 / frequency
+            let s = base.seconds &+ (t / frequency) &+ (n / 1_000_000_000)
+            let value = adjusted(Stamp(seconds: s, nanos: n % 1_000_000_000), at: now)
+            return value.seconds <= Int64.max ? value : nil
+        }
+
+        mutating func rebase(at now: UInt64, to requested: Stamp) {
+            let t = now - clock.ticks
+            let n = t % frequency * 1_000_000_000 / frequency
+            let borrow: UInt64 = n > requested.nanos ? 1 : 0
+            base = Stamp(seconds: requested.seconds &- (t / frequency) &- borrow,
+                         nanos: requested.nanos + borrow * 1_000_000_000 - n)
+            start = now
+        }
+    }
+
+    // The single CPU enters the kernel with interrupts masked. Keep the
+    // isolated mutation here. Host tests use a lock for Swift concurrency.
+    #if hasFeature(Embedded)
+    private nonisolated(unsafe) static var mapping = WallClock()
+    private(set) static var wall: WallClock {
+        get { unsafe mapping }
+        set { unsafe mapping = newValue }
+    }
+    #else
+    private static let mapping = Mutex(WallClock())
+    private(set) static var wall: WallClock {
+        get { mapping.withLock { $0 } }
+        set { mapping.withLock { $0 = newValue } }
+    }
+    #endif
+    static var realtime: (seconds: UInt64, nanos: UInt64)? {
+        guard let value = wall.at(clock_ticks()) else { return nil }
+        return (value.seconds, value.nanos)
+    }
+    private static var origin: Stamp? {
+        let value = wall
+        return value.base.map { value.adjusted($0, at: clock_ticks()) }
+    }
+
+    // Find the first counter tick at or beyond a realtime target. An active
+    // slew can change the rate twice, so bound the search by the slowest rate.
+    static func realtimeDeadline(_ seconds: UInt64, _ nanos: UInt64) -> UInt64? {
+        let source = wall, now = clock_ticks()
+        guard let current = source.at(now) else { return nil }
+        if seconds < current.seconds || (seconds == current.seconds && nanos <= current.nanos) { return now }
+        let borrow: UInt64 = nanos < current.nanos ? 1 : 0
+        let whole = seconds - current.seconds - borrow
+        let part = (nanos + 1_000_000_000 * borrow - current.nanos) * frequency
+        let fraction = (part + 999_999_999) / 1_000_000_000
+        guard fraction <= UInt64.max - now, whole <= (UInt64.max - now - fraction) / frequency else { return nil }
+        let duration = whole * frequency + fraction
+        if source.applied(now) == source.correction { return now + duration }
+        var low = now, high = now + duration
+        high += min(UInt64.max - high, duration / 100 + frequency / 1000)
+        while low < high {
+            let mid = low + (high - low) / 2
+            guard let sample = source.at(mid) else { high = mid; continue }
+            if sample.seconds < seconds || (sample.seconds == seconds && sample.nanos < nanos) { low = mid + 1 }
+            else { high = mid }
+        }
+        return high
+    }
+
+    private static func readTime(_ pointer: UInt64) -> Stamp? {
+        UserSpace.read(pointer, 16) { Stamp(seconds: $0.littleWord(at: 0), nanos: $0.littleWord(at: 8)) }
+    }
+
+    private static func adjust(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        let input = r.x0 == 0 ? nil : readTime(r.x0)
+        if r.x0 != 0 && input == nil { return .error(14) }
+        if input != nil && uid != 0 { return .error(1) }
+        let now = clock_ticks()
+        var value = wall
+        guard let current = value.at(now) else { return .error(5) }
+        let left = value.correction - value.applied(now)
+        if let input {
+            let (seconds, overflow) = Int64(bitPattern: input.seconds).multipliedReportingOverflow(by: 1_000_000)
+            let (change, invalid) = seconds.addingReportingOverflow(Int64(bitPattern: input.nanos))
+            guard !overflow, !invalid else { return .error(22) }
+            value.rebase(at: now, to: current)
+            value.correction = change
+            wall = value
+        }
+        if r.x1 != 0 {
+            let old = Stamp(seconds: 0, nanos: 0).shifted(left)
+            guard UserSpace.write(r.x1, 16, { bytes in
+                for i in 0..<8 {
+                    bytes[i] = UInt8(truncatingIfNeeded: old.seconds >> (8 * i))
+                    bytes[i + 8] = UInt8(truncatingIfNeeded: (old.nanos / 1000) >> (8 * i))
+                }
+            }) else { return .error(14) }
+        }
+        return .value(0)
+    }
+
+    private static func setTime(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        let posix = r.x8 == 233
+        let input = !posix && r.x0 == 0 ? nil : readTime(posix ? r.x1 : r.x0)
+        if input == nil && (posix || r.x0 != 0) { return .error(14) }
+        // FreeBSD copies in the obsolete timezone field but does not use it.
+        if !posix && r.x1 != 0 && UserSpace.read(r.x1, 8, { _ in true }) == nil { return .error(14) }
+        guard uid == 0 else { return .error(1) }
+        guard var input else { return .value(0) }
+        if posix {
+            guard r.x0 & 0xffff_ffff == 0, input.seconds <= 8000 * 365 * 86400,
+                  input.nanos < 1_000_000_000 else { return .error(22) }
+            input.nanos = input.nanos / 1000 * 1000 // kern_clock_settime converts to timeval
+        } else {
+            guard input.seconds <= Int64.max, input.nanos < 1_000_000 else { return .error(22) }
+            input.nanos *= 1000
+        }
+        let now = clock_ticks()
+        guard now >= clock.ticks, (1000...16_000_000_000).contains(frequency) else { return .error(5) }
+        var value = wall
+        value.correction -= value.applied(now)
+        value.rebase(at: now, to: input)
+        wall = value
+        return .value(0)
+    }
 
     // The platform retries the hardware generator and uses zero to report
     // failure. Callers must propagate the failure instead of supplying a seed.
@@ -77,9 +255,7 @@ struct SystemInfo {
 
         mutating func generate(_ address: UInt64, count: UInt64) -> ResultCode {
             guard count > 0 && count <= 2048 else { return .error(22) }
-            let hz = SystemInfo.frequency
-            guard hz != 0, hz <= UInt64.max / 10_000_000,
-                  let epoch = SystemInfo.bootEpoch else { return .error(5) }
+            guard let sample = SystemInfo.realtime else { return .error(5) }
             if identity == nil {
                 let bits = cpu_random()
                 guard bits != 0 else { return .error(5) }
@@ -87,9 +263,7 @@ struct SystemInfo {
                 identity = (bits & ~UInt64(0xc0)) | 0x10080
             }
             guard let node = identity else { return .error(5) }
-            let ticks = SystemInfo.monotonicTicks
-            let seconds = epoch &+ ticks / hz
-            let now = 0x01b2_1dd2_1381_4000 &+ seconds &* 10_000_000 &+ (ticks % hz) * 10_000_000 / hz
+            let now = 0x01b2_1dd2_1381_4000 &+ sample.seconds &* 10_000_000 &+ sample.nanos / 100
             // Keep batches disjoint even if the counter hasn't advanced.
             let first = max(next, now & 0x0fff_ffff_ffff_ffff)
             guard first + count <= 1 << 60 else { return .error(5) }
@@ -133,13 +307,15 @@ struct SystemInfo {
             } else {
                 let now = clock_ticks()
                 guard now >= clock.ticks else { return .error(5) }
-                let ticks = now - clock.ticks
-                seconds = ticks / hz
                 if wall {
-                    guard let epoch = clock.epoch else { return .error(5) }
-                    seconds += epoch
+                    guard let value = Self.wall.at(now) else { return .error(5) }
+                    seconds = value.seconds
+                    if id != 13 { fraction = timeval ? value.nanos / 1000 : value.nanos }
+                } else {
+                    let ticks = now - clock.ticks
+                    seconds = ticks / hz
+                    fraction = (ticks % hz) * 1_000_000_000 / hz
                 }
-                if id != 13 { fraction = (ticks % hz) * (timeval ? 1_000_000 : 1_000_000_000) / hz }
             }
             guard UserSpace.write(out, 16, { bytes in
                 for i in 0..<8 {
@@ -154,6 +330,14 @@ struct SystemInfo {
 
     // Convert relative durations or absolute times to a hardware deadline.
     // Round up to a whole tick so a short interval cannot end prematurely.
+    static func wallSleep(_ r: UserFrame) -> Bool {
+        guard r.x8 == 244, r.x1 & 0xffff_ffff == 1 else { return false }
+        switch r.x0 & 0xffff_ffff {
+        case 0, 9, 10, 13: return true
+        default: return false
+        }
+    }
+
     static func sleepError(_ r: UserFrame, wait: (UInt64) -> UInt64 = clock_wait) -> UInt64 {
         let posix = r.x8 == 244
         let request = posix ? r.x2 : r.x0
@@ -173,17 +357,17 @@ struct SystemInfo {
         let hz = clock.frequency
         guard hz >= 1000, hz <= 16_000_000_000 else { return 5 }
         let now = clock_ticks()
-        var interval = seconds
         if flags == 1 && wall {
-            guard let epoch = clock.epoch else { return 5 }
-            if seconds < epoch { return 0 }
-            interval -= epoch
+            guard Self.wall.base != nil else { return 5 }
+            guard let deadline = realtimeDeadline(seconds, nanos) else { return 22 }
+            if deadline <= clock_ticks() { return 0 }
+            return wait(deadline) == 0 ? 45 : 0
         }
         let base = flags == 1 ? clock.ticks : now
         let fraction = (nanos * hz + 999_999_999) / 1_000_000_000
         guard fraction <= UInt64.max - base,
-              interval <= (UInt64.max - base - fraction) / hz else { return 22 }
-        let deadline = base + interval * hz + fraction
+              seconds <= (UInt64.max - base - fraction) / hz else { return 22 }
+        let deadline = base + seconds * hz + fraction
         if deadline <= now { return 0 }
         return wait(deadline) == 0 ? 45 : 0
     }
@@ -499,8 +683,13 @@ struct SystemInfo {
         case .pidMax: return number(UserSpace.pidMax)
         case .osreldate: return number(1502000)
         case .boottime:
-            guard let epoch = clock.epoch else { return .error(5) }
-            return number(epoch, 16) // timeval with zero microseconds
+            guard let origin else { return .error(5) }
+            return reply(16) { bytes in
+                for i in 0..<bytes.count {
+                    let word = i < 8 ? origin.seconds : origin.nanos / 1000
+                    bytes[i] = UInt8(truncatingIfNeeded: word >> ((i % 8) * 8))
+                }
+            }
         case .ncpu: return number(1)
         case .pagesize: return number(4096)
         #if arch(x86_64)
@@ -515,7 +704,8 @@ struct SystemInfo {
     static func call(_ r: UserFrame, uid: UInt64 = 0) -> ResultCode? {
         switch r.x8 {
         case 116, 232, 234: return time(r)
-        case 122, 233: return .error(1) // settimeofday, clock_settime
+        case 122, 233: return setTime(r, uid: uid)
+        case 140: return adjust(r, uid: uid)
         case 202, 570: return sysctl(r, uid: uid)
         case 240, 244:
             let error = sleepError(r)

@@ -212,11 +212,8 @@ struct FileTime {
     var nanos: UInt64 = 0
 
     static var now: Self? {
-        let hz = SystemInfo.frequency
-        guard (1000...16_000_000_000).contains(hz), let epoch = SystemInfo.bootEpoch else { return nil }
-        let ticks = SystemInfo.monotonicTicks
-        guard epoch <= UInt64(Int64.max) - ticks / hz else { return nil }
-        return Self(seconds: epoch + ticks / hz, nanos: (ticks % hz) * 1_000_000_000 / hz)
+        guard let wall = SystemInfo.realtime else { return nil }
+        return Self(seconds: wall.seconds, nanos: wall.nanos)
     }
 
     func before(_ other: Self) -> Bool {
@@ -2814,11 +2811,12 @@ struct Filesystem {
         guard clock == 0 || clock == 4 || clock == 5, flags & ~(Self.closeOnExec | 4) == 0
         else { return .error(22) }
         guard (1000...16_000_000_000).contains(SystemInfo.frequency),
-              let origin = clock == 0 ? SystemInfo.bootEpoch : 0, origin <= UInt32.max else { return .error(5) }
+              clock != 0 || SystemInfo.realtime != nil else { return .error(5) }
         for fd in 0..<descriptorLimit where descriptors[fd] == nil {
             guard let slot = Table.available() else { return .error(23) }
             Table.access { table in
-                table.timers[slot] = TimerFD(inode: table.nextTimerInode, uid: uid, gid: groups.effective, epoch: origin)
+                table.timers[slot] = TimerFD(inode: table.nextTimerInode, uid: uid, gid: groups.effective,
+                                             realtime: clock == 0)
                 table.nextTimerInode &+= 1
             }
             install(.timer(slot), flags: flags, at: fd, slot: slot)
@@ -2840,7 +2838,14 @@ struct Filesystem {
         guard let file = node(fd) else { return .error(9) }
         guard case .timer(let slot) = file else { return .error(22) }
         return Table.access { $0.timers[slot]!.control(spec, absolute: r.x1 & 1 != 0,
+                                                      cancel: r.x1 & 2 != 0,
                                                       output: r.x8 == 587 ? r.x3 : r.x1) }
+    }
+
+    static func clockChanged(from old: FileTime, to new: FileTime) {
+        Table.access { table in
+            for i in 0..<table.timers.count { table.timers[i]?.jump(from: old, to: new) }
+        }
     }
 
     // Sleep on the open description. Another thread may replace the fd
@@ -2896,7 +2901,11 @@ struct Filesystem {
             if case .error = moved { return moved }
             guard case .value(8) = moved else { return .error(22) }
         }
-        if timer { value = Table.access { $0.timers[slot]!.consume() } }
+        if timer {
+            let reply = Table.access { $0.timers[slot]!.consume() }
+            guard case .value(let ticks) = reply, ticks != 0 else { return reply }
+            value = ticks
+        }
         if !writing && (timer ? value : count) == 0 { return .error(35) }
         for offset in 0..<8 where chunks[offset].length != 0 {
             let part = chunks[offset]

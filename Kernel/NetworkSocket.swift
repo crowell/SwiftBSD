@@ -6,6 +6,7 @@ struct NetworkSocket {
         var source = NetworkAddress()
         var size = 0
         var timestamp: UInt64 = 0 // monotonic nanoseconds
+        var arrived: (seconds: UInt64, nanos: UInt64)?
     }
 
     var proto: UInt8 = 0
@@ -69,7 +70,9 @@ struct NetworkSocket {
         let n = packet.count - start
         guard !readClosed, queued < messages.count, n <= bytes.count - used else { return }
         if proto != 6 {
-            messages[(first + queued) % messages.count] = Datagram(source: source, size: n, timestamp: now)
+            // A later clock step must not change a queued packet's timestamp.
+            messages[(first + queued) % messages.count] = Datagram(
+                source: source, size: n, timestamp: now, arrived: SystemInfo.realtime)
             queued += 1
         }
         for i in 0..<n { bytes[(head + used + i) % bytes.count] = packet.bytes[start + i] }

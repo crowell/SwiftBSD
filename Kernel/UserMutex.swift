@@ -18,11 +18,16 @@ struct UserMutex {
     typealias Wake = (Key, Int) -> Int
     private(set) var key: Key?
     private(set) var deadline: UInt64?
+    private(set) var realtime = false
     private var interrupted: UInt64?
     private var remainder: UInt64?
     private static let contested: UInt64 = 0x8000_0000
 
     mutating func interrupt(_ errno: UInt64) { interrupted = errno }
+
+    mutating func retime(_ ticks: UInt64) {
+        if realtime { deadline = ticks }
+    }
 
     private static func read(_ address: UInt64, _ size: UInt64 = 4) -> UInt64? {
         UserSpace.read(address, size) { bytes in
@@ -63,6 +68,7 @@ struct UserMutex {
             }
         }
         deadline = 0 // already expired, but the operation can still succeed
+        realtime = SystemInfo.wallSleep(sleep)
         let error = SystemInfo.sleepError(sleep) { deadline = $0; return 1 }
         return error == 0 ? nil : .error(error)
     }
@@ -214,7 +220,7 @@ struct UserMutex {
         key = nil
         defer {
             interrupted = nil
-            if key == nil { deadline = nil; remainder = nil }
+            if key == nil { deadline = nil; remainder = nil; realtime = false }
         }
         if retry {
             if let error = interrupted {

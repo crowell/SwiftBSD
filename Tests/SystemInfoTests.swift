@@ -155,6 +155,50 @@ struct SystemInfoTests {
         precondition(SystemInfo.call(r) == .error(2)) // [0,6,7] is not hw.pagesize
     }
 
+    private static func wallTime(_ generator: inout SystemInfo.UUIDGenerator) {
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, uid: UInt64 = 0) -> ResultCode? {
+            SystemInfo.call(.init(x0: a, x1: b, x8: number), uid: uid)
+        }
+        func input(_ seconds: UInt64, _ fraction: UInt64) {
+            UserSpace.put(256, seconds); UserSpace.put(264, fraction)
+        }
+        input(.max, 0)
+        precondition(call(122, 256) == .error(22))
+        precondition(call(122, 0, .max, uid: 1) == .error(14))
+        precondition(call(233, 4, 256, uid: 1) == .error(1))
+        precondition(call(233, 0, .max, uid: 1) == .error(14))
+        input(252_288_000_001, 0)
+        precondition(call(233, 0, 256) == .error(22))
+        input(UInt64(Int64.max), 0)
+        precondition(call(140, 256) == .error(22))
+        let start = clock_ticks(), uptime = SystemInfo.monotonicTicks
+        input(0, 123_456_789)
+        precondition(call(233, 0, 256) == .value(0))
+        precondition(SystemInfo.realtime!.seconds == 0 && SystemInfo.realtime!.nanos == 123_456_000)
+        precondition(Int64(bitPattern: SystemInfo.bootEpoch!) < 0 && SystemInfo.monotonicTicks == uptime)
+        precondition(generator.generate(512, count: 1) == .value(0))
+        precondition(UserSpace.word(512) > 0x11b2_1dd2_1381_4000 + 946684800 * 10_000_000)
+
+        input(100, 0)
+        precondition(call(122, 256) == .value(0))
+        input(2, 0)
+        precondition(call(140, 256) == .value(0))
+        // 5 ms/s until the final second, then 500 us/s.
+        precondition(SystemInfo.realtimeDeadline(302, 500_000) == start + 201_000_000)
+        counter.withLock { $0 += 201_000_000 }
+        precondition(call(140, 0, 512, uid: 1) == .value(0))
+        precondition(UserSpace.word(512) == 0 && UserSpace.word(520) == 999_500)
+        input(.max, 990_000) // -10 ms
+        precondition(call(140, 256) == .value(0))
+        precondition(SystemInfo.realtimeDeadline(303, 0) == start + 202_000_000)
+        counter.withLock { $0 += 1_000_000 }
+        precondition(SystemInfo.realtime!.seconds == 303 && SystemInfo.realtime!.nanos == 0)
+        input(0, 0)
+        precondition(call(140, 256, 512) == .value(0))
+        precondition(UserSpace.word(512) == .max && UserSpace.word(520) == 990_500)
+        precondition(SystemInfo.monotonicTicks == uptime + 202_000_000)
+    }
+
     static func main() {
         precondition(SystemInfo.unixSeconds(0x0219_7001_0100_0000) == 0)
         precondition(SystemInfo.unixSeconds(0x0220_0002_2900_0000) == 951782400)
@@ -278,6 +322,7 @@ struct SystemInfoTests {
         UserSpace.put(128, 0)
         precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(128) == 0x030201)
         startupQueries()
+        wallTime(&generator)
         print("System information and clock tests passed")
     }
 }

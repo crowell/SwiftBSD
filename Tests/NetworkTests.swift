@@ -9,7 +9,7 @@ func cpu_random() -> UInt64 { 0xffff_fffe }
 enum SystemInfo {
     static let frequency: UInt64 = 1000
     static let monotonicTicks: UInt64 = 1
-    static let bootEpoch: UInt64? = 123
+    static var realtime: (seconds: UInt64, nanos: UInt64)? = (123, 456_789)
 }
 enum UserSpace {
     static var page = [UInt8](repeating: 0, count: 4096)
@@ -174,6 +174,12 @@ struct NetworkTests {
         precondition(UserSpace.get(512, 1) == 0x45 && UserSpace.get(600, 2) == 0)
         precondition(UserSpace.get(244, 4) == 0x10 && UserSpace.get(240, 4) == 32)
         precondition(UserSpace.get(408) == 6 && UserSpace.get(416) == 1 && UserSpace.get(424) == 123)
+        put(144, 0)
+        precondition(call(2, option) == .value(0))
+        precondition(call(2, send) == .value(8) && net.service(now: 1_000_000_234))
+        SystemInfo.realtime = (0, 0)
+        precondition(call(2, message) == .value(24))
+        precondition(UserSpace.get(408) == 2 && UserSpace.get(416) == 123 && UserSpace.get(424) == 456)
         for i in 0...2 { net.release(i) }
         precondition(net.open(type: 2, protocolNumber: 0, uid: 1) == .value(0))
     }

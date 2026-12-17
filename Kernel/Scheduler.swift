@@ -1090,6 +1090,12 @@ struct Scheduler {
                 if case .error(4) = check { task.process.signals.post(2) }
                 task.timeout = nil
                 result = check
+            case 122, 140, 233:
+                let previous = SystemInfo.wall
+                result = task.process.dispatch(r)
+                if previous != SystemInfo.wall {
+                    clockChanged(from: previous, step: r.x8 != 140)
+                }
             case 240, 244:
                 var deadline: UInt64?
                 let error = SystemInfo.sleepError(r) { deadline = $0; return 1 }
@@ -1320,6 +1326,38 @@ struct Scheduler {
 }
 
 extension Scheduler {
+    // Rebase absolute wall waits, never relative sleeps or CPU clocks.
+    // Recover each target from the prior mapping without dereferencing
+    // sleeping threads' address spaces or trusting mutable user buffers.
+    private mutating func clockChanged(from old: SystemInfo.WallClock, step: Bool) {
+        let now = clock_ticks()
+        if step, let prior = old.at(now), let current = SystemInfo.wall.at(now), prior != current {
+            Filesystem.clockChanged(from: FileTime(seconds: prior.seconds, nanos: prior.nanos),
+                                    to: FileTime(seconds: current.seconds, nanos: current.nanos))
+        }
+        func rebase(_ deadline: UInt64) -> UInt64 {
+            guard deadline > now, let target = old.at(deadline) else { return deadline }
+            return SystemInfo.realtimeDeadline(target.seconds, target.nanos) ?? .max
+        }
+        func adjust(_ t: inout Thread) {
+            if case .timer(let end) = t.state, SystemInfo.wallSleep(t.frame) {
+                t.state = .timer(rebase(end))
+            } else if let end = t.timeout {
+                switch t.frame.x8 {
+                case 441, 459, 460: t.timeout = rebase(end)
+                case 454 where t.umtx.realtime:
+                    let deadline = rebase(end)
+                    t.timeout = deadline
+                    t.umtx.retime(deadline)
+                default: break
+                }
+            }
+        }
+        for i in 0..<slots.count where slots[i] != nil { adjust(&slots[i]!.thread) }
+        for i in 0..<threads.count where threads[i] != nil { adjust(&threads[i]!) }
+        wakeIO() // recompute timerfd read, poll, select and kevent waits
+    }
+
     private mutating func openOrDuplicate(_ r: UserFrame, _ task: inout Task) -> ResultCode {
         let pid: UInt64
         let opening = r.x8 == 603

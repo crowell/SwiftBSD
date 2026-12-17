@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 303 | 3 | 108 |
-| native | arm64 | 414 | 300 | 3 | 111 |
+| native | amd64 | 414 | 306 | 1 | 107 |
+| native | arm64 | 414 | 303 | 1 | 110 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -99,7 +99,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 118 | `getsockopt` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 120 | `readv` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 121 | `writev` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift), [Syscalls](../../Kernel/Syscalls.swift) |
-| 122 | `settimeofday` | rejected | rejected | [SystemInfo](../../Kernel/SystemInfo.swift) |
+| 122 | `settimeofday` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 123 | `fchown` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 124 | `fchmod` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 126 | `setreuid` | partial | partial | [Credentials](../../Kernel/Credentials.swift) |
@@ -113,7 +113,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 136 | `mkdir` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 137 | `rmdir` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 138 | `utimes` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 140 | `adjtime` | absent | absent | — |
+| 140 | `adjtime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 147 | `setsid` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 148 | `quotactl` | absent | absent | — |
 | 154 | `nlm_syscall` | absent | absent | — |
@@ -151,7 +151,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 230 | `shmdt` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 231 | `shmget` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 232 | `clock_gettime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
-| 233 | `clock_settime` | rejected | rejected | [SystemInfo](../../Kernel/SystemInfo.swift) |
+| 233 | `clock_settime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 234 | `clock_getres` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 235 | `ktimer_create` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 236 | `ktimer_delete` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |

@@ -12,7 +12,7 @@ extension FileTime {
     }
 
     func since(_ earlier: Self) -> Self {
-        if before(earlier) { return Self() }
+        if seconds < earlier.seconds || (seconds == earlier.seconds && nanos < earlier.nanos) { return Self() }
         let borrow: UInt64 = nanos < earlier.nanos ? 1 : 0
         return Self(seconds: seconds - earlier.seconds - borrow,
                     nanos: nanos + borrow * 1_000_000_000 - earlier.nanos)
@@ -39,73 +39,98 @@ struct TimerFD {
 
     let inode: UInt64
     let uid, gid: UInt64
-    let epoch: UInt64
+    private let realtime: Bool
+    private var wall = false
+    private var notifyJump = false
+    private var cancelOnSet = false
+    private var interrupted: ResultCode?
     private var times = FileTimes()
     private var expiration: FileTime?
     private var interval = FileTime()
     private var count: UInt64 = 0
     private var revision: UInt64 = 0
 
-    init(inode: UInt64, uid: UInt64, gid: UInt64, epoch: UInt64) {
+    init(inode: UInt64, uid: UInt64, gid: UInt64, realtime: Bool) {
         self.inode = inode
         self.uid = uid
         self.gid = gid
-        self.epoch = epoch
+        self.realtime = realtime
         if let now = FileTime.now { times.birth = now }
     }
 
     private var now: FileTime {
+        if wall { return FileTime.now ?? FileTime(seconds: UInt64(Int64.max)) }
         let ticks = SystemInfo.monotonicTicks, hz = SystemInfo.frequency
-        return FileTime(seconds: epoch + ticks / hz, nanos: ticks % hz * 1_000_000_000 / hz)
+        return FileTime(seconds: ticks / hz, nanos: ticks % hz * 1_000_000_000 / hz)
+    }
+
+    mutating func jump(from old: FileTime, to new: FileTime) {
+        guard notifyJump else { return }
+        refresh(wall ? old : now)
+        guard expiration != nil else { return }
+        if cancelOnSet { interrupted = .error(85) } // ECANCELED
+        else if new.before(old) { interrupted = .value(0) } // FreeBSD TFD_ZREAD
+        revision &+= 1
     }
 
     // Advance directly to the first period strictly after now. Preserve
     // the phase even if the process slept through millions of periods.
     private mutating func refresh(_ time: FileTime) {
-        guard let due = expiration, !time.before(due) else { return }
+        guard let due = expiration, due.since(time).zero else { return }
         revision &+= 1
-        count &+= 1
+        if count < .max { count += 1 }
         guard !interval.zero else { expiration = nil; return }
         let elapsed = time.since(due).ticks(1_000_000_000)
         let period = interval.ticks(1_000_000_000)
-        count &+= elapsed / period
+        count += min(.max - count, elapsed / period)
         let extra = elapsed % period
         let remainder = FileTime(seconds: extra / 1_000_000_000, nanos: extra % 1_000_000_000)
-        expiration = time.plus(interval.since(remainder))
+        // Only the first absolute expiration follows clock steps. Repeats
+        // retain their phase in uptime, but still receive jump notifications.
+        let initial = wall
+        wall = false
+        expiration = (initial ? now : time).plus(interval.since(remainder))
     }
 
     mutating func sample() -> Sample {
-        let time = now
-        refresh(time)
+        refresh(now)
         var deadline: UInt64?
         if let expiration {
-            let ticks = clock_ticks()
-            let delay = expiration.since(time).ticks(SystemInfo.frequency)
-            deadline = ticks + min(delay, UInt64.max - ticks)
+            if wall {
+                deadline = SystemInfo.realtimeDeadline(expiration.seconds, expiration.nanos) ?? .max
+            } else {
+                let ticks = clock_ticks()
+                let delay = expiration.since(now).ticks(SystemInfo.frequency)
+                deadline = ticks + min(delay, UInt64.max - ticks)
+            }
         }
         return Sample(count: count, revision: revision, deadline: deadline)
     }
 
-    mutating func consume() -> UInt64 {
+    mutating func consume() -> ResultCode {
         refresh(now)
         if let time = FileTime.now { times.access = time }
-        defer { count = 0 }
-        return count
+        defer { count = 0; interrupted = nil }
+        if let interrupted { return interrupted }
+        return count == 0 ? .error(35) : .value(count)
     }
 
-    mutating func control(_ set: Spec?, absolute: Bool, output: UInt64) -> ResultCode {
-        let time = now
-        refresh(time)
+    mutating func control(_ set: Spec?, absolute: Bool, cancel: Bool, output: UInt64) -> ResultCode {
+        refresh(now)
         let previous = interval
-        let remaining = expiration?.since(time) ?? FileTime()
+        let remaining = expiration?.since(now) ?? FileTime()
         if let set {
             interval = set.interval
-            // CLOCK_REALTIME has a fixed epoch. The kernel rejects wall
-            // clock changes, so CANCEL_ON_SET has no discontinuity to report.
-            expiration = set.value.zero ? nil : absolute ? set.value : time.plus(set.value)
+            wall = realtime && absolute
+            notifyJump = wall
+            cancelOnSet = wall && cancel
+            let pending = interrupted
+            interrupted = nil
+            expiration = set.value.zero ? nil : absolute ? set.value : now.plus(set.value)
             count = 0
             revision &+= 1
             if let when = FileTime.now { times.touch(when) }
+            if wall, !set.value.zero, case .error(85) = pending { return .error(85) }
             if output == 0 { return .value(0) }
         }
         return UserSpace.write(output, 32) { data in

@@ -27,6 +27,16 @@ enum SystemInfo {
     static var monotonicTicks: UInt64 = 123456
 }
 #endif
+extension SystemInfo {
+    static var realtime: (seconds: UInt64, nanos: UInt64)? {
+        guard let bootEpoch else { return nil }
+        return (bootEpoch + monotonicTicks / frequency, monotonicTicks % frequency * 1_000_000_000 / frequency)
+    }
+    static func realtimeDeadline(_ seconds: UInt64, _ nanos: UInt64) -> UInt64? {
+        guard let now = FileTime.now else { return nil }
+        return FileTime(seconds: seconds, nanos: nanos).since(now).ticks(frequency)
+    }
+}
 func cpu_random() -> UInt64 { UserSpace.randomWord }
 func uart_ready() -> UInt8 { UserSpace.input.isEmpty ? 0 : 1 }
 func uart_read() -> UInt8 { UserSpace.input.removeFirst() }
@@ -893,6 +903,16 @@ struct FSTests {
         precondition(fs.call(read) == .error(35))
         fs.onExec()
         precondition(fs.call(read) == .error(9))
+        precondition(fs.call(frame(585, 0, 4)) == .value(3))
+        let old = FileTime.now!
+        let future = old.plus(FileTime(seconds: 60))
+        spec(0, future.seconds, future.nanos)
+        precondition(fs.call(frame(587, 3, 3, 256)) == .value(0))
+        Filesystem.clockChanged(from: old, to: future)
+        precondition(fs.call(read) == .error(85) && fs.call(read) == .error(35))
+        precondition(fs.call(frame(587, 3, 1, 256)) == .value(0))
+        Filesystem.clockChanged(from: old, to: FileTime())
+        precondition(fs.call(read) == .value(0) && fs.call(read) == .error(35))
     }
 
     static func sysvSemaphores() {

@@ -2,11 +2,12 @@
 // the remaining 29, including a single pending notification per timer.
 struct PosixTimers {
     private struct Timer {
-        let epoch: UInt64
+        let realtime: Bool
         let signal: UInt32
         let target: UInt32?
         let value: UInt64
         var due = FileTime()
+        var wall = false
         var period = FileTime()
         var lastOverrun: UInt64 = 0
     }
@@ -22,9 +23,10 @@ struct PosixTimers {
     private(set) var active: UInt32 = 0
     var allocated: Bool { used != 0 }
 
-    private static func now(_ epoch: UInt64) -> FileTime {
+    private static func now(_ wall: Bool) -> FileTime {
+        if wall { return FileTime.now ?? FileTime(seconds: UInt64(Int64.max)) }
         let ticks = SystemInfo.monotonicTicks, hz = SystemInfo.frequency
-        return FileTime(seconds: epoch + ticks / hz, nanos: (ticks % hz) * 1_000_000_000 / hz)
+        return FileTime(seconds: ticks / hz, nanos: (ticks % hz) * 1_000_000_000 / hz)
     }
 
     private mutating func create(_ r: UserFrame) -> ResultCode {
@@ -40,12 +42,11 @@ struct PosixTimers {
             value = payload
             thread = tid & 0xffff_ffff
         }
-        let epoch: UInt64
-        switch r.x0 & 0xffff_ffff {
+        let clock = r.x0 & 0xffff_ffff
+        switch clock {
         case 0:
-            guard let origin = SystemInfo.bootEpoch else { return .error(5) }
-            epoch = origin
-        case 4: epoch = 0
+            guard SystemInfo.realtime != nil else { return .error(5) }
+        case 4: break
         default: return .error(22)
         }
         guard notify == 0 || ((notify == 1 || notify == 4) && (1...128).contains(signal)) else {
@@ -53,7 +54,7 @@ struct PosixTimers {
         }
         guard id < timers.count else { return .error(35) }
         guard UserSpace.write(r.x2, 4, { $0.put(0, UInt64(id), width: 4) }) else { return .error(14) }
-        timers[id] = Timer(epoch: epoch, signal: UInt32(signal),
+        timers[id] = Timer(realtime: clock == 0, signal: UInt32(signal),
                            target: notify == 4 ? UInt32(thread) : nil, value: value)
         used |= 1 << id
         return .value(0)
@@ -87,7 +88,7 @@ struct PosixTimers {
             return .value(0)
         }
         if r.x8 == 239 { return .value(timer.lastOverrun) }
-        let now = Self.now(timer.epoch)
+        let now = Self.now(timer.wall)
         let period = timer.period
         var remaining = timer.due.since(now)
         if remaining.zero && !timer.due.zero { remaining.nanos = 1 }
@@ -101,7 +102,8 @@ struct PosixTimers {
             } else {
                 guard let interval = Self.fix(interval) else { return .error(22) }
                 timer.period = interval
-                timer.due = r.x1 & 1 == 0 ? now.plus(value) : value
+                timer.wall = timer.realtime && r.x1 & 1 != 0
+                timer.due = r.x1 & 1 == 0 ? Self.now(false).plus(value) : value
                 active |= 1 << id
             }
             timers[id] = timer
@@ -128,9 +130,9 @@ struct PosixTimers {
     // repeated overruns until a handler or sigwait accepts the notification.
     mutating func expire(_ id: Int, ticks: UInt64, earliest: inout UInt64?) -> Event? {
         guard var timer = timers[id], !timer.due.zero else { return nil }
-        let now = Self.now(timer.epoch)
+        let now = Self.now(timer.wall)
         var count: UInt64 = 0
-        if !now.before(timer.due) {
+        if timer.due.since(now).zero {
             count = 1
             if timer.period.zero {
                 active &= ~(1 << id)
@@ -145,7 +147,10 @@ struct PosixTimers {
             }
             timers[id] = timer
         }
-        if !timer.due.zero {
+        if timer.wall && !timer.due.zero {
+            let deadline = SystemInfo.realtimeDeadline(timer.due.seconds, timer.due.nanos) ?? .max
+            earliest = min(earliest ?? .max, deadline)
+        } else if !timer.due.zero {
             let delay = timer.due.since(now).ticks(SystemInfo.frequency)
             earliest = min(earliest ?? .max, ticks + min(delay, UInt64.max - ticks))
         }

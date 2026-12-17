@@ -131,15 +131,15 @@ struct NetworkIO {
         var ancillary: UInt64 = 0
         if socket.timestamp && socket.proto != 6 && control != 0 {
             if controlLength >= 32 {
-                let seconds = message.timestamp / 1_000_000_000
-                let fraction = message.timestamp % 1_000_000_000
-                let epoch = socket.monotonic ? 0 : SystemInfo.bootEpoch
-                guard let epoch, UserSpace.write(control, 32, { bytes in
+                let stamp = socket.monotonic
+                    ? (message.timestamp / 1_000_000_000, message.timestamp % 1_000_000_000)
+                    : message.arrived
+                guard let stamp, UserSpace.write(control, 32, { bytes in
                     bytes.field(0, 32)
                     bytes.field(4, 0xffff) // SOL_SOCKET
                     bytes.field(8, socket.monotonic ? 6 : 2, 8) // SCM_MONOTONIC or SCM_TIMESTAMP, zero pad
-                    bytes.field(16, epoch + seconds, 8)
-                    bytes.field(24, socket.monotonic ? fraction : fraction / 1000, 8)
+                    bytes.field(16, stamp.0, 8)
+                    bytes.field(24, socket.monotonic ? stamp.1 : stamp.1 / 1000, 8)
                 }) else { return false }
                 ancillary = 32
             } else { resultFlags |= 0x20 } // MSG_CTRUNC
