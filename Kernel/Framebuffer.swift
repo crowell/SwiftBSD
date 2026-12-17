@@ -30,6 +30,8 @@ enum Framebuffer {
         var attached = false
         var input = DisplayInput()
         var vt = VideoTerminal()
+        var owner: Int?
+        var mouse = SystemMouse()
     }
     private nonisolated(unsafe) static var state = State()
     private static func access<T>(_ body: (inout State) -> T) -> T {
@@ -99,22 +101,55 @@ enum Framebuffer {
         access { $0.vt.graphics && $0.vt.controller == slot }
     }
 
-    // Poll the actual QEMU keyboard. There is no path to the serial
-    // terminal queue, including when a process has both descriptors.
-    static func poll() -> Bool {
+    static func mouseOpen(_ slot: Int) -> Bool {
         access { state in
-            guard state.attached, state.vt.controller != nil else { return false }
-            var input = state.input
-            input.poll({ state.vt.key($0, down: $1) }, { _, _, _ in })
-            state.input = input
-            return state.vt.count != 0
+            guard state.owner == nil else { return false }
+            state.owner = slot
+            return true
         }
     }
 
-    static func read(_ address: UInt64, _ count: UInt64) -> ResultCode {
+    static func mouseClose(_ slot: Int) {
+        access { state in
+            if state.owner == slot {
+                state.mouse = SystemMouse()
+                state.owner = nil
+            }
+        }
+    }
+
+    static func mouseIoctl(_ command: UInt64, _ address: UInt64) -> ResultCode {
+        access { $0.mouse.ioctl(command, address) }
+    }
+
+    // Poll the actual QEMU keyboard and pointer. There is no path to the serial
+    // terminal queue, including when a process has both descriptors.
+    static func poll() -> Bool {
+        access { state in
+            guard state.attached, state.vt.controller != nil || state.owner != nil else { return false }
+            let before = state.vt.count + state.mouse.count
+            var input = state.input
+            input.poll({
+                if state.vt.controller != nil { state.vt.key($0, down: $1) }
+            }, {
+                if state.owner != nil { state.mouse.update($0, $1, $2) }
+            })
+            state.input = input
+            return before != state.vt.count + state.mouse.count
+        }
+    }
+
+    static func ready(mouse: Bool) -> Bool {
+        _ = poll()
+        return access { mouse ? $0.mouse.count != 0 : $0.vt.count != 0 }
+    }
+
+    static func read(_ address: UInt64, _ count: UInt64, mouse: Bool) -> ResultCode {
         if count == 0 { return .value(0) }
         guard count <= Int.max else { return .error(22) }
-        guard poll() else { return .error(35) }
+        _ = poll()
+        if mouse { return access { $0.mouse.read(address, count) } }
+        guard access({ $0.vt.count != 0 }) else { return .error(35) }
         return access { $0.vt.read(address, Int(count)) }
     }
 }

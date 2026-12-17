@@ -21,7 +21,11 @@ enum Pipes {
         }
     }
 
+    #if NETWORK && LOCAL_SOCKETS
+    private typealias Table = InlineArray<32, Endpoint>
+    #else
     private typealias Table = InlineArray<8, Endpoint>
+    #endif
     #if hasFeature(Embedded)
     private nonisolated(unsafe) static var table = Table(repeating: Endpoint())
     #else
@@ -169,6 +173,46 @@ enum Pipes {
         }
     }
 
+    #if NETWORK && LOCAL_SOCKETS
+    // Snapshot of validated iovecs from NetworkIO. Publish or dequeue
+    // data only after the whole transfer succeeds, including across wrap.
+    static func send(_ index: Int, _ io: NetworkIO) -> ResultCode {
+        enqueue(index, Int(io.size)) { queue, n in
+            var offset = 0
+            for i in 0..<io.count {
+                let vector = io.vectors[i]
+                let length = min(Int(vector.size), n - offset)
+                if length != 0 && !queue.stage(vector.address, length, offset: offset) { return false }
+                offset += length
+                if offset == n { break }
+            }
+            return true
+        }
+    }
+
+    static func receive(_ index: Int, _ io: NetworkIO, _ n: Int) -> ResultCode {
+        access { entries in
+            precondition(n >= 0 && n <= entries[index].used && n <= io.size)
+            let capacity = entries[index].bytes.count
+            let head = entries[index].head
+            var offset = 0
+            for i in 0..<io.count where offset < n {
+                let vector = io.vectors[i]
+                let length = min(Int(vector.size), n - offset)
+                if length != 0 && !UserSpace.write(vector.address, UInt64(length), { data in
+                    for j in 0..<length { data[j] = entries[index].bytes[(head + offset + j) % capacity] }
+                }) { return .error(14) }
+                offset += length
+            }
+            if io.flags & 2 == 0 {
+                entries[index].head = (head + n) % capacity
+                entries[index].used -= n
+            }
+            return .value(UInt64(n))
+        }
+    }
+
+    #endif
     static func write(_ index: Int, _ address: UInt64, _ count: UInt64) -> ResultCode {
         guard count <= Int.max else { return .error(22) }
         return enqueue(index, Int(count)) { queue, n in queue.stage(address, n, offset: 0) }

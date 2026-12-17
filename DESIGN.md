@@ -14,9 +14,11 @@ startup script can complete with individual rc.d services skipped or failed.
 2. [Main.swift](Kernel/Main.swift) installs page tables, checks the release
    volume in full builds, starts the clock and probes the preemption timer.
 3. The login image starts FreeBSD's own `/sbin/init` as PID 1 without
-   arguments. Its two site files configure a read-only root, no additional
-   disks and a service sequence through `mountcritlocal`. The stock
-   `/etc/rc` uses `rcorder` to determine its dependencies.
+   arguments. The site profile adds root mount and resolver configuration,
+   `rc.conf` and the link from `/etc/motd` to `/var/run/motd`. FreeBSD
+   `rcorder` drives both phases of the original `/etc/rc`, including late
+   mounts, generation of `os-release` and the final date. Services such as
+   sshd, cron, syslogd and automatic network configuration are disabled.
    The single-user image passes `-s`. The compact demo instead
    starts a sequence of directly launched user programs.
 4. [ELF.swift](Kernel/ELF.swift) checks the ELF64 machine, headers, segments
@@ -65,9 +67,27 @@ loading and copyin/copyout use the supervisor view. User buffers are
 checked for range overflow and permissions on every covered page before
 the kernel borrows a span. No user address is trusted as a Swift pointer.
 
-The frame bitmap lives in kernel memory. New mappings start zeroed.
-Fork makes a private copy of each resident page, honoring `INHERIT_ZERO`
-for that mapping. A guard reserves virtual space without taking a frame.
+The frame bitmap, owner counts and memory commitments live in kernel
+memory. Fork shares private pages while write-protecting both views.
+User stores fault on the first write. Kernel copyout validates the full
+range before separating any shared pages. A single owner can restore
+write access without copying. Other writers get a private 4 KiB copy.
+The allocator reserves space at fork for all possible writers. Each
+`INHERIT_ZERO` mapping in the child starts with zero contents.
+
+Large anonymous mappings and the unused stack share a read-only zero
+page until first write. The four argument pages start private. Each lazy
+page still costs one commitment, so the fault handler can allocate even
+when the reported free count reaches zero. The handler invalidates the
+affected user and supervisor translations and retries the instruction
+within the current scheduling budget. A timer interrupt still preempts it.
+
+Full images map complete, aligned, executable pages directly from the
+read-only release volume. This lets processes share the same physical
+code for libc and the dynamic linker, including across successive execs.
+Partial pages and memory beyond the end of a segment use zero-padded
+private frames. This prevents a mapping from exposing neighboring data.
+A guard reserves virtual space without taking a frame.
 An ordinary `PROT_NONE` mapping retains its contents. Only a guard accepts a
 fixed replacement. Unmapping releases both the frame and the reservation.
 Executable file mappings come from the read-only volume. The supervisor
@@ -117,24 +137,43 @@ a synthetic directory tree for fast tests.
 
 The full root is read-only and ignores set-ID privilege elevation. A serial
 console and a small set of device nodes populate `/dev`. A shared volatile
-volume provides `/tmp`, `/var/run` and `/var/tmp`. Mount reporting counts
-that capacity once under `/tmp`. All changes disappear on shutdown.
+volume provides `/tmp`, `/var/run`, `/var/log`, `/var/msgs` and `/var/tmp`.
+With storage enabled, `/data` uses a separate virtio-blk disk identified
+by its serial. The disk holds two checksummed snapshots. Recovery selects
+the newest valid generation. The driver refuses unrelated disks.
+
+The network profile attaches virtio-net and configures the IPv4 address,
+default route and DNS for QEMU user networking. FreeBSD programs inspect
+the interface and routes with `ifconfig`, `route` and `netstat`. The
+configuration is fixed. The application-facing API supports a subset of
+IPv4, ICMP, UDP and TCP. There is no inbound port forwarding.
+
+The X11 profile exposes the active scanout to privileged clients through
+`/dev/ttyv0` and `/dev/fb0`. Mappings enforce descriptor access and NX.
+The kernel leaves their supervisor aliases invalid and rejects copyin
+and copyout for these ranges. The X server reads the keyboard through the video terminal
+and pointer packets through `/dev/sysmouse`. Its Unix socket lives under
+`/tmp/.X11-unix`. The [Xorg tests](Tools/desktop/README.md)
+exercise real FreeBSD packages on a dedicated single-user image.
 
 | Resource | Current ceiling |
 | --- | --- |
 | Processes | 17 slots, including init and unreaped children |
 | User memory | 128 MiB address space per process, 65,536 physical 4 KiB frames shared across processes |
 | File descriptors | 19 per process and 128 shared open descriptions |
-| Pipes and Unix stream socket pairs | Four shared pairs with 16 KiB per direction |
-| Temporary volume | 32 slots, up to 64 KiB per file, with directories sharing the same slots |
+| Pipes and Unix stream socket pairs | Four shared pairs with 16 KiB per direction, 16 pairs in the X11 profile |
+| Temporary volume | 32 slots shared by files and directories, up to 64 KiB per file |
+| Persistent data | 96 slots shared by files and directories, up to 64 KiB per file |
 
 ## Testing the boundaries
 
 Run `make check-all` to execute the host tests and QEMU matrix serially.
 `make check-vm` adds [MemoryChecks.swift](Tests/MemoryChecks.swift) to two
 special kernel builds. They exercise real page tables and check frame
-counts before and after fork and unmapping. Each then runs the ordinary
-FreeBSD rescue binary and dynamically linked shell.
+counts before and after fork, memory exhaustion, copyout and unmapping.
+Each then runs the ordinary FreeBSD rescue binary and dynamically linked
+shell. `make check-vm-full` adds the real release, checks executable page
+sharing and padding, and boots the original FreeBSD single-user init.
 
 [isolation.py](Tests/isolation.py) builds disposable probes and verifies
 the expected fault address, program counter and processor exception. The

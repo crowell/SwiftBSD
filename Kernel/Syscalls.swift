@@ -226,6 +226,9 @@ struct Process {
             return result
         }
         if let result = signals.call(r) { return result }
+        #if NETWORK && LOCAL_SOCKETS
+        if let result = fs.localCall(r, uid: uid, pid: pid) { return result }
+        #endif
         if let result = fs.call(r, uid: uid, mayYield: true) { return result }
         if let result = Mounts.call(r, fs: fs, uid: uid) { return result }
         if let result = SystemInfo.call(r, uid: uid) { return result }
@@ -301,11 +304,14 @@ struct Process {
         return r
     }
 
-    // Return a terminating signal on a child fault or normalize the syscall.
-    static func trap(_ r: inout UserFrame, isChild: Bool) -> UInt16? {
+    enum TrapResult {
+        case syscall, preempt, retry, signal(UInt16)
+    }
+
+    static func trap(_ r: inout UserFrame, isChild: Bool) -> TrapResult {
         // Assembly saves and restores the complete frame synchronously.
         let esr = unsafe run_user(&r)
-        if esr == .max { return 0 } // timer interrupt
+        if esr == .max { return .preempt }
         #if arch(x86_64)
         let syscall = esr == 0
         #else
@@ -319,21 +325,21 @@ struct Process {
             // a stage-1 table walk or an abort with invalid FAR.
             let writeFault = (esr >> 26) & 0x3f == 0x24 && esr & 0x7ff == 0x4f
             #endif
-            if writeFault && UserSpace.splitWrite(r.far) { return 0 }
+            if writeFault && UserSpace.splitWrite(r.far) { return .retry }
             if isChild {
                 #if arch(x86_64)
                 switch esr & 255 {
-                case 0, 16, 19: return 8  // SIGFPE
-                case 6: return 4          // SIGILL
-                case 1, 3: return 5       // SIGTRAP
-                default: return 11        // SIGSEGV
+                case 0, 16, 19: return .signal(8)  // SIGFPE
+                case 6: return .signal(4)          // SIGILL
+                case 1, 3: return .signal(5)       // SIGTRAP
+                default: return .signal(11)        // SIGSEGV
                 }
                 #else
                 switch esr >> 26 {
-                case 0: return 4
-                case 0x3c: return 5
-                case 0x22, 0x26: return 10 // SIGBUS
-                default: return 11
+                case 0: return .signal(4)
+                case 0x3c: return .signal(5)
+                case 0x22, 0x26: return .signal(10) // SIGBUS
+                default: return .signal(11)
                 }
                 #endif
             }
@@ -364,7 +370,7 @@ struct Process {
         Console.write(" "); Console.hex(r.x5)
         Console.write("\n")
         #endif
-        return nil
+        return .syscall
     }
 }
 

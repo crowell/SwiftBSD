@@ -258,10 +258,18 @@ struct Scheduler {
                 }
                 return
             }
-            if !task.retry, let signal = Process.trap(&task.frame, isChild: task.process.pid != root + 1) {
-                if signal == 0 { return }
-                finish(&task, signal)
-                return
+            if !task.retry {
+                switch Process.trap(&task.frame, isChild: task.process.pid != root + 1) {
+                case .syscall: break
+                case .preempt: return
+                case .retry:
+                    // A resolved page fault consumes one step of this slice.
+                    // Retry the store without rotating the entire run queue.
+                    continue
+                case .signal(let signal):
+                    finish(&task, signal)
+                    return
+                }
             }
             let retrying = task.retry
             task.retry = false
@@ -355,7 +363,11 @@ struct Scheduler {
                 if case .error(32) = result {
                     let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
                                    (r.x8 == 28 && r.x2 & 0x20000 != 0) // MSG_NOSIGNAL
+                    #if NETWORK && LOCAL_SOCKETS
+                    if !noSignal && !task.process.fs.suppressesSignal(r.x0) { task.process.signals.post(13) }
+                    #else
                     if !noSignal { task.process.signals.post(13) }
+                    #endif
                 }
                 if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
                 if case .error(35) = result, task.process.fs.shouldBlock(r) {
@@ -364,7 +376,7 @@ struct Scheduler {
                     return
                 }
                 switch r.x8 {
-                case 3, 4, 6, 27...30, 90, 92, 98, 121, 133, 134, 541, 575: wakeIO()
+                case 3, 4, 6, 27...30, 90, 92, 98, 120, 121, 133, 134, 541, 575: wakeIO()
                 default: break
                 }
             }

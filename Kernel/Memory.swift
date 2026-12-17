@@ -422,9 +422,9 @@ enum UserSpace {
         }
         RAM.set(leaf, 0)
         RAM.set(leaf + tableBytes, 0)
-        flush_tlb()
+        flush_page(address, alias + address)
         bind(leaf, pa, 3, inherit: old)
-        flush_tlb()
+        flush_page(address, alias + address)
         return true
     }
 
@@ -518,6 +518,7 @@ enum UserSpace {
         install(image, bytes)
         if let linker, let library { install(linker, library) }
         // Only the argument block needs eager writable kernel access.
+        precondition(InitialStack.maximumBytes <= end - stack && InitialStack.maximumBytes % Int(page) == 0)
         let args = end - UInt64(InitialStack.maximumBytes)
         mapZero(stack, args, 3)
         map(args, end, 3)

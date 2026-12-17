@@ -320,6 +320,13 @@ system desktop smoke-desktop smoke-system:
 system-x86_64 desktop-x86_64 network-x86_64 smoke-system-x86_64 smoke-desktop-x86_64 smoke-network-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile $(patsubst %-x86_64,%,$@)
 
+.build/test-LocalStreams: Tests/LocalStreamsTests.swift Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/Credentials.swift Kernel/Pipe.swift Kernel/LocalStreams.swift Kernel/World.swift Kernel/BaseImage.swift $(wildcard Kernel/Network*.swift) | .build
+	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -DNETWORK -DLOCAL_SOCKETS -module-cache-path .build/host-cache $^ -o $@
+.PHONY: test-local
+test-local: .build/test-LocalStreams
+	$<
+test: test-local
+
 .build/test-Network: Tests/NetworkTests.swift Tests/InterfacesTests.swift Kernel/Interfaces.swift $(wildcard Kernel/Network*.swift) | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -DNETWORK -DINTERFACES -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-network check-network check-system check-desktop
@@ -346,7 +353,10 @@ system-uefi desktop-uefi smoke-system-uefi smoke-desktop-uefi system-image-uefi 
 .PHONY: test-desktop
 test-desktop: .build/test-DisplayNotes
 	$<
-test: test-desktop
+test: test-desktop test-system-mouse
+.PHONY: test-system-mouse
+test-system-mouse: .build/test-SystemMouse
+	$<
 
 .PHONY: check-notes
 check-notes: override DATA_DISK = @DISK@

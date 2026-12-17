@@ -77,6 +77,11 @@ uart_read:
 enable_mmu:
     mov %rdi, %cr3
     ret
+.global flush_page
+flush_page:
+    invlpg (%rdi)
+    invlpg (%rsi)
+    ret
 flush_tlb:
     mov %cr3, %rax
     mov %rax, %cr3

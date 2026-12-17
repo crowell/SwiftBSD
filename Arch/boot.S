@@ -77,6 +77,16 @@ enable_mmu:
     ret
 
 .global flush_tlb, clean_code, sync_code
+.global flush_page
+flush_page:
+    lsr x0, x0, #12
+    lsr x1, x1, #12
+    dsb ishst
+    tlbi vaale1, x0
+    tlbi vaale1, x1
+    dsb ish
+    isb
+    ret
 flush_tlb:
     dsb ishst
     tlbi vmalle1
