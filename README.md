@@ -56,8 +56,8 @@ sync && /sbin/reboot -pq
 ```
 
 Run the same host command again. Check `pkg info` and run the programs
-without reinstalling. The package manager
-installs the oniguruma library automatically for jq. Use
+without reinstalling. The package manager installs the oniguruma library
+automatically for jq. Use
 `pkg delete -y tree unzip jq` and `pkg autoremove -y` for removal. You can
 also use `pkg add /packages/tree.pkg` to install a staged archive directly.
 
@@ -70,7 +70,9 @@ booting. Substitute `x86_64` for the Intel image. Rebuilding the image resets
 the selection to the defaults plus any explicit `--include` options.
 
 Each CPU gets its own 320 MiB sparse disk with two snapshots,
-128 entries including directories, and a 1 MiB limit per file. The paths
+128 entries including directories, and a 1 MiB limit per file. Installing
+all three examples together left two free entries in the tested ARM64
+image. Check `df -i /data` and remove packages before trying others. The paths
 `/usr/local`, `/data/pkgdb` and `/data/cache` persist there. The release base
 remains read-only. Always sync before a quick reboot. Use a different
 `PACKAGE_DISK=.local/another-arm64.raw` for a new experiment. The package
@@ -165,6 +167,15 @@ three verified serial boots. These timings exclude Xorg and the desktop.
 | --- | ---: | ---: |
 | ARM64 virt | 2.95 s (2.85–2.97 s) | 2.70 s (2.67–2.81 s) |
 | x86_64 BIOS | 3.98 s (3.92–4.01 s) | 3.73 s (3.64–3.73 s) |
+
+The next 12-boot comparison interleaved the previous serial kernels
+and the builds with package support available as a separate profile.
+Each cell again shows three TCG boots. The ranges overlap on both CPUs.
+
+| Target | Before at `5083845` | After at `54d6f6b` |
+| --- | ---: | ---: |
+| ARM64 virt | 2.81 s (2.68–2.94 s) | 2.79 s (2.79–2.86 s) |
+| x86_64 BIOS | 3.72 s (3.61–3.85 s) | 3.81 s (3.69–3.91 s) |
 
 The original kernel copied every resident page at each fork during rc.
 The kernel now shares those pages until first write, reuses

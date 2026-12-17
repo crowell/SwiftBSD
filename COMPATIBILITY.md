@@ -28,6 +28,12 @@ No row implies full conformance.
 * Only the small `/data` filesystem survives shutdown. The boot volume
   contains a read-only copy of the release files. The guest cannot yet
   replace the system image through the normal FreeBSD upgrade process.
+* [Package boots](README.md#install-freebsd-packages-in-a-persistent-guest)
+  use an architecture-specific `/data` volume. FreeBSD pkg-static installs
+  unmodified archives into a writable `/usr/local` linked to `/data/local`.
+  The SQLite database, cache and installed programs survive a cold boot.
+  The self-contained repository exercises local package management. The
+  official online catalogue exceeds this disk's file-size limit.
 
 ## Reproduce failures and measure changes
 
@@ -40,6 +46,7 @@ make audit-base
 make check-vm-full check-vm-xfce
 make check-reference REFERENCE_FLAGS=--fetch
 make observe-abi
+make check-packages check-packages-reference
 make check-stack
 make check-network check-storage check-system
 make gaps-xfce ACCEL=hvf
@@ -90,30 +97,70 @@ The reference probes assert specific results, errors and side effects. A
 single probe can use many calls, and a successful return can still hide an
 untested error path.
 
-The `b4bea2e` survey used the 414 native slots in FreeBSD 15.2. The
-ABI volume contains 41 tests. The separate pthread and IPC volumes add four
-more for the stock comparisons. All 45 passed on SwiftBSD and FreeBSD
+The `54d6f6b` survey used the 414 native slots in FreeBSD 15.2. The
+ABI volume contained 59 tests. The pthread and IPC volumes added four
+more for the stock comparisons. All 63 passed on SwiftBSD and FreeBSD
 GENERIC on each architecture. Only the ABI volume contributes to the two
-runtime columns below.
+runtime columns below. The numbers include calls that completed with
+an error in one invocation and returned a value in another.
 
 | CPU | Partial routes across profiles | Explicitly rejected | No route | Entered in ABI guest | Returned a value at least once |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| amd64 | 307 | 1 | 106 | 244 | 226 |
-| arm64 | 303 | 1 | 110 | 242 | 223 |
+| amd64 | 350 | 1 | 63 | 307 | 285 |
+| arm64 | 346 | 1 | 67 | 307 | 282 |
 
-The rejected call is `unmount`. Both diagnostic guests saw unsupported
-operations on `read`, `flock`, `sched_setscheduler`, `rtprio_thread`, `mmap`
-and `procctl`. A single unsupported option can set that flag even if other
-uses of the same call succeeded. ARM64 also saw the expected `break` result.
+Both diagnostic guests saw unsupported operations on `read`, `flock`,
+`sched_setscheduler`, `rtprio_thread`, `mmap` and `procctl`. A single
+unsupported option can set that flag even when other uses of the call work.
+The same stock release returns `ENOSYS` for `shmsys` and all three
+`ffclock_*` calls on both CPUs, plus `break`, `semsys` and `msgsys` on
+ARM64. The inventory keeps these missing dispatch paths visible.
+
+The package suite runs separately on both architectures. It checks aliased
+file mappings, permissions and lifetime after close, fork and unlink.
+It runs FreeBSD pkg-static against a private database, adds archives and
+installs packages by name. It verifies checksums, runs tree, decompresses
+a fixture with unzip, and checks that jq pulls in oniguruma. Lookup of
+both shared libraries in the runtime linker cache checks that post-install
+scripts ran. Arithmetic, regex and dependency removal tests check the actual
+programs. SwiftBSD also verifies persistence across separate QEMU processes.
+The GENERIC comparison runs inside a disposable guest chroot and also
+creates a repository with `pkg repo`.
 
 | Area | Exercised behavior and limits |
 | --- | --- |
-| Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Extended attributes are volatile. Handles require root and expire with the read-only release mount. Descriptor execution is limited to ELF files. |
-| Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The system runs one CPU. Shared-address-space `rfork` remains unsupported. |
-| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. Shared memory has eight segments of up to 8 MiB each and eight attachments per process. POSIX `shm_open2` remains absent. |
+| Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Volatile mounts support extended attributes, POSIX.1e ACLs, hard links, FIFOs and handle-based links. Handles require root. Hard links require owner or root. Descriptor execution is limited to ELF files. Chroot confines pathname and interpreter lookup. |
+| Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover legacy thread creation, atomic credential changes and timer profiling. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
+| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. System V supports eight segments of up to 8 MiB each and eight attachments per process. POSIX shared memory supports 16 objects of up to 8 MiB each. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
+| Kernel discovery | FreeBSD `kldstat` enumerates the kernel image and actual built-in components. External FreeBSD kernel modules cannot load. |
+| Audit | Six BSM calls preserve process audit IDs, sessions, terminal IDs and masks. There is no audit event trail. |
+| Accounting | FreeBSD `lastcomm` reads per-process exit records. Integral RSS and block I/O counters remain zero. Records are skipped when the bounded log fills. |
 | Heap | On amd64, `break` grows into unoccupied pages and checks resource limits. Shrink preserves unrelated mappings and protected image pages. FreeBSD 15.2 arm64 returns `ENOSYS` for this slot. The ARM64 probe expects that result and the dispatch inventory still lists the slot as absent. |
 | Asynchronous I/O | Regular-file operations and memory locking run on later kernel entries. The current implementation accepts up to 16 requests per process and eight vectors per request with `SIGEV_NONE`. |
-| Time | POSIX timers, timer descriptors, per-thread and process CPU time, and privileged changes to the guest wall clock. Clock adjustments and kernel environment changes disappear on reboot. |
+| Time | POSIX timers, timer descriptors, per-thread and process CPU time, and privileged changes to the guest wall clock. NTP reads and bounded frequency adjustments work. Automatic phase discipline and PPS remain unsupported. Clock adjustments disappear on reboot. |
+
+## Remaining interfaces
+
+The survey found 63 missing native routes common to the two architectures.
+The counts below group them by subsystem. `unmount` is a separate explicit
+rejection. ARM64 also lacks `sysarch` and the three CPU-specific gaps
+listed above. See the [generated inventory](Tools/abi/coverage.md) for
+current per-call status after the survey.
+
+| Subsystem | Common missing slots |
+| --- | ---: |
+| Mandatory access control and security labels | 10 |
+| Capsicum mode, rights, ioctl and fcntl limits | 9 |
+| Jail configuration, descriptors and attachment | 7 |
+| Mounts, quotas, swap, undelete and extended attribute control | 7 |
+| Resource accounting and limits through rctl | 5 |
+| NFS, RPC TLS and other filesystem service hooks | 5 |
+| Dynamic kernel module operations and symbol lookup | 4 |
+| Process tracing, kernel tracing and user trace records | 4 |
+| SCTP | 4 |
+| Audit events and audit administration | 3 |
+| Feed-forward clock operations | 3 |
+| Legacy shared memory multiplexer and `__setugid` | 2 |
 
 ## Remaining work, in priority order
 
