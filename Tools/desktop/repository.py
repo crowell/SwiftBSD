@@ -23,7 +23,8 @@ ROOTS = ("xfce4-conf", "xfce4-session", "xfce4-panel", "xfce4-wm",
 
 
 DESKTOP = ROOTS + (
-    "xfce4-desktop", "xfce4-settings", "xf86-input-keyboard", "xf86-input-mouse",
+    "xfce4-desktop", "xfce4-settings", "xfce4-appfinder", "iceauth", "xset", "xrandr",
+    "gdk-pixbuf-extra", "librsvg2-rust", "adwaita-icon-theme-legacy", "shared-mime-info",
     "xprop", "xwininfo", "dejavu", "gsettings-desktop-schemas",
     "hicolor-icon-theme", "adwaita-icon-theme", "mousepad", "thunar",
 )
@@ -171,7 +172,7 @@ def stage(directory, abi, plan=False, offline=False, expected=None, desktop=Fals
     full = closure(rows, ["xfce", "xorg-server", "xf86-video-scfb", "xinit"], False)
     chosen = closure(rows, DESKTOP if desktop else ROOTS, True)
     print(f"{abi} signed index SHA256 {digest}")
-    for title, subset in (("Full dependency graph", full), ("Probe", chosen)):
+    for title, subset in (("Full dependency graph", full), ("Xfce" if desktop else "Probe", chosen)):
         size = sum(p["pkgsize"] for p in subset.values())
         disk = sum(p["flatsize"] for p in subset.values())
         print(f"{title}: {len(subset)} packages, {size / MIB:.1f} MiB compressed, "

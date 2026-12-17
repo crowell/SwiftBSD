@@ -38,18 +38,24 @@ DESKTOP_BIN = {
     "xfce4-about", "xfce4-popup-applicationsmenu", "mousepad", "Thunar", "thunar",
     "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "dbus-monitor", "gdbus",
     "xprop", "xwininfo", "fc-list", "fc-match", "gtk3-demo", "gtk-launch",
+    "iceauth", "xset", "xrandr", "xfce4-appfinder", "xfce4-session-logout", "startxfce4",
+    "xfconf-query", "gsettings", "dbus-update-activation-environment",
 }
+
+
+DESKTOP_PATHS = {"bin/" + program for program in DESKTOP_BIN}
 
 
 def selected(path, desktop=False):
     if desktop and path.startswith("/usr/local/"):
         name = path[len("/usr/local/"):]
-        if name in {"bin/" + program for program in DESKTOP_BIN} or name.startswith((
+        if name in DESKTOP_PATHS or name.startswith((
                 "lib/xorg/modules/input/", "lib/xfce4/", "lib/gdk-pixbuf-2.0/",
-                "etc/xdg/", "share/xfce4/", "share/xfwm4/", "share/themes/Default/xfwm4/",
+                "etc/xdg/", "share/pixmaps/", "share/xfce4/", "share/xfwm4/", "share/themes/Default/xfwm4/",
                 "share/glib-2.0/schemas/", "share/applications/", "share/desktop-directories/",
                 "share/backgrounds/xfce/", "share/fonts/dejavu/", "share/dbus-1/services/",
-                "share/icons/hicolor/", "share/icons/Adwaita/")):
+                "share/icons/hicolor/", "share/icons/Adwaita/", "share/mime/packages/",
+                "share/X11/locale/", "share/gtksourceview-4/")):
             return True
     return (path in REQUIRED or path == XKB or path.startswith(KEYMAPS + "/")
             or path == "/usr/local/share/dbus-1/session.conf"
@@ -105,6 +111,36 @@ def append_member(nodes, output, archive, item, machine, desktop=False):
     output.write(payload)
 
 
+def desktop_config(nodes, output):
+    # Guest-only settings for an ephemeral, single-user workstation.
+    # FreeBSD pkg normally populates its MIME database with an install-time
+    # trigger. Keep only the essential image formats used by GTK here.
+    files = {
+        "/etc/machine-id": (secrets.token_hex(16) + "\n").encode("ascii"),
+        "/usr/local/etc/fonts/fonts.conf": (
+            b'<fontconfig><dir>/usr/local/share/fonts/dejavu</dir>'
+            b'<cachedir prefix="xdg">fontconfig</cachedir></fontconfig>\n'),
+        "/usr/local/share/mime/globs2": (
+            b"50:image/png:*.png\n50:image/jpeg:*.jpg\n50:image/jpeg:*.jpeg\n"
+            b"50:image/svg+xml:*.svg\n50:image/gif:*.gif\n50:application/x-desktop:*.desktop\n"),
+        "/usr/local/share/mime/magic": (
+            b"MIME-Magic\0\n[80:image/png]\n>0=\0\4\x89PNG\n[80:image/jpeg]\n>0=\0\3\xff\xd8\xff\n"
+            b"[80:image/gif]\n>0=\0\4GIF8\n[80:image/svg+xml]\n>0=\0\4<svg+200\n"),
+    }
+    for filename, data in files.items():
+        path = filename.encode("ascii")
+        if path in nodes:
+            raise ValueError(f"guest configuration would replace {filename}")
+        parent_dirs(nodes, path)
+        entry = tarfile.TarInfo("." + filename)
+        entry.mode = 0o444
+        entry.size = len(data)
+        # BaseImage requires page alignment for every regular file.
+        output.write(bytes(-output.tell() % 4096))
+        nodes[path] = BASE["Node"](entry, output.tell(), len(data))
+        output.write(data)
+
+
 def image(abi, directory, rows, output, desktop=False):
     machine, release = MACHINES[abi]
     with release.open("rb") as source:
@@ -124,14 +160,11 @@ def image(abi, directory, rows, output, desktop=False):
                     if selected(item.name, desktop) and not item.isdir():
                         append_member(nodes, output, archive, item, machine, desktop)
     if desktop:
-        data = (secrets.token_hex(16) + "\n").encode("ascii")
-        entry = tarfile.TarInfo("./etc/machine-id")
-        entry.mode = 0o444
-        entry.size = len(data)
-        if b"/etc/machine-id" in nodes:
-            raise ValueError("release already provides machine-id")
-        nodes[b"/etc/machine-id"] = BASE["Node"](entry, output.tell(), len(data))
-        output.write(data)
+        desktop_config(nodes, output)
+        for name in ("xfdesktop", "xfsettingsd", "xfce4-appfinder", "Thunar", "thunar",
+                     "iceauth", "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send"):
+            if ("/usr/local/bin/" + name).encode() not in nodes:
+                raise ValueError(f"missing Xfce component: {name}")
     for path in REQUIRED:
         if path.encode() not in nodes:
             raise ValueError(f"missing probe file: {path}")
