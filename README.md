@@ -177,6 +177,16 @@ Each cell again shows three TCG boots. The ranges overlap on both CPUs.
 | ARM64 virt | 2.81 s (2.68–2.94 s) | 2.79 s (2.79–2.86 s) |
 | x86_64 BIOS | 3.72 s (3.61–3.85 s) | 3.81 s (3.69–3.91 s) |
 
+A repeat after the tracing and package-disk changes at `c25f1e8` used
+the same baseline binaries. The x86_64 median increased by 80 ms (2.2%).
+The small samples do not identify a cause. The ARM64 median changed by
+10 ms. Run `Tools/bench-boot.py` on the same host to compare revisions.
+
+| Target | Before at `5083845` | After at `c25f1e8` |
+| --- | ---: | ---: |
+| ARM64 virt | 2.63 s (2.63–2.64 s) | 2.62 s (2.61–2.62 s) |
+| x86_64 BIOS | 3.59 s (3.56–3.61 s) | 3.67 s (3.62–3.67 s) |
+
 The original kernel copied every resident page at each fork during rc.
 The kernel now shares those pages until first write, reuses
 immutable executable pages, and avoids clearing untouched stacks and heaps.
