@@ -72,7 +72,7 @@ struct NetworkIO {
                 controlLength = bytes.field(40)
             }) != nil else { return 14 }
             if !receiving && controlLength > 0 { return 45 }
-        } else if r.x8 != 121 { // read, write, recvfrom, sendto
+        } else if r.x8 != 121 && r.x8 != 120 { // read, write, recvfrom, sendto
             if r.x8 == 29 || r.x8 == 133 {
                 flags = r.x3 & 0xffff_ffff
                 name = r.x4
@@ -83,7 +83,7 @@ struct NetworkIO {
             vectors[0] = Vector(address: pointer, size: size)
             return size > Int.max ? 22 : nil
         }
-        guard entries <= vectors.count else { return r.x8 == 121 ? 22 : 40 }
+        guard entries <= vectors.count else { return r.x8 == 120 || r.x8 == 121 ? 22 : 40 }
         count = Int(entries)
         if count == 0 { return nil }
         guard UserSpace.read(pointer, entries * 16, { bytes -> Void in

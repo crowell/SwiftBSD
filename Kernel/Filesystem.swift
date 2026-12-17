@@ -220,6 +220,9 @@ struct TemporaryFile {
     }
 
     var parent = -1
+    #if NETWORK && LOCAL_SOCKETS
+    var socket = false
+    #endif
     var isDirectory = false
     var name = Name()
     var opens = 0
@@ -479,6 +482,9 @@ struct Filesystem {
         case control(Int, uid: UInt32, gid: UInt32)
         #endif
         #endif
+        #if NETWORK && LOCAL_SOCKETS
+        case local(Int, uid: UInt32, gid: UInt32)
+        #endif
         case channel(Int, uid: UInt32, gid: UInt32)
 
         var baseIndex: Int? {
@@ -534,6 +540,9 @@ struct Filesystem {
             case .control(let i, _, _): UInt64(448 + i)
             #endif
             #endif
+            #if NETWORK && LOCAL_SOCKETS
+            case .local(let index, _, _): UInt64(320 + index)
+            #endif
             case .channel(let index, _, _): UInt64(256 + index)
             }
         }
@@ -565,6 +574,9 @@ struct Filesystem {
             case .control: 5
             #endif
             #endif
+            #if NETWORK && LOCAL_SOCKETS
+            case .local: 5
+            #endif
             case .channel: 5
             default: 1
             }
@@ -586,6 +598,9 @@ struct Filesystem {
             #if INTERFACES
             if case .control = self { return true }
             #endif
+            #endif
+            #if NETWORK && LOCAL_SOCKETS
+            if case .local = self { return true }
             #endif
             if case .channel = self { return true }
             return device
@@ -609,12 +624,22 @@ struct Filesystem {
             case .control: 0o140666
             #endif
             #endif
+            #if NETWORK && LOCAL_SOCKETS
+            case .local: 0o140666
+            #endif
             case .channel(let index, _, _): Pipes.socketInfo(index)?.mode ?? 0o010000
             case .dir(.tmp), .dir(.varTmp): 0o041777
             case .dir(.run), .dir(.log), .dir(.msgs), .dir(.data): 0o040755
             case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
             case .dir: 0o040555
-            case .temporary(let i): Table.withVolume { 0o100000 | $0[i].attributes.mode }
+            case .temporary(let i): Table.withVolume { volume in
+                #if NETWORK && LOCAL_SOCKETS
+                let type: UInt64 = volume[i].socket ? 0o140000 : 0o100000
+                #else
+                let type: UInt64 = 0o100000
+                #endif
+                return type | volume[i].attributes.mode
+            }
             }
         }
 
@@ -681,6 +706,9 @@ struct Filesystem {
             if case .control(let i, _, _) = self { return Interfaces.count(i) }
             #endif
             #endif
+            #if NETWORK && LOCAL_SOCKETS
+            if case .local(let i, _, _) = self { return Table.access { $0.local.count(i) } }
+            #endif
             if case .channel(let i, _, _) = self { return Pipes.count(i) }
             if case .temporary(let i) = self { return Table.withVolume { UInt64($0[i].size) } }
             return contents { UInt64($0.count) } ?? 0
@@ -698,6 +726,15 @@ struct Filesystem {
             switch self {
             #if INTERFACES
             case .control(_, let uid, let gid):
+                links = 0
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                deviceID = .max
+                ioSize = 16384
+                blocks = 0
+            #endif
+            #if NETWORK && LOCAL_SOCKETS
+            case .local(_, let uid, let gid):
                 links = 0
                 owner = UInt64(uid)
                 group = UInt64(gid)
@@ -826,6 +863,9 @@ struct Filesystem {
         private var logMounted = false
         private var varTmpMounted = false
         var volume = Volume(repeating: TemporaryFile())
+        #if NETWORK && LOCAL_SOCKETS
+        var local = LocalStreams()
+        #endif
         var files = InlineArray<128, File?>(repeating: nil)
         static let capacity = 65536
 
@@ -945,6 +985,10 @@ struct Filesystem {
                 #endif
                 #if GRAPHICS && FRAMEBUFFER
                 case .video: Framebuffer.vtClose(slot)
+                #endif
+                #if NETWORK && LOCAL_SOCKETS
+                case .local(let i, _, _):
+                    if let inode = table.local.close(i) { table.volume[inode].opens -= 1 }
                 #endif
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)): table.volume[i].opens -= 1
@@ -1131,63 +1175,70 @@ struct Filesystem {
     private func lookup(_ address: UInt64, at fd: Int = -100, allowEmpty: Bool = false,
                         uid: UInt64, mkdir: Bool = false, changingName: Bool = false,
                         follow: Bool = true) -> Lookup {
-        UserSpace.string(address) { source -> Lookup in
-            guard source.count < 1024 else { return .error(63) }
-            if source.isEmpty && !allowEmpty { return .error(2) }
-            var current = Node.dir(cwd)
-            if !source.isEmpty && source[0] == 47 {
-                current = .dir(.root)
-            } else if fd != -100 { // AT_FDCWD
-                guard let dir = node(fd) else { return .error(9) }
-                current = dir
-            }
+        UserSpace.string(address) {
+            resolve($0, at: fd, allowEmpty: allowEmpty, uid: uid, mkdir: mkdir,
+                    changingName: changingName, follow: follow)
+        } ?? .error(14)
+    }
 
-            var path = Path(source)
-            var i = 0
-            var links = 0
-            while i < path.count {
-                guard let dir = current.directory else { return .error(20) }
-                if path.bytes[i] == 47 { i += 1; continue }
-                if case .scratch(let index) = dir, Table.withVolume({ $0[index].name.count }) == 0 {
+    private func resolve(_ source: Span<UInt8>, at fd: Int = -100, allowEmpty: Bool = false,
+                         uid: UInt64, mkdir: Bool = false, changingName: Bool = false,
+                         follow: Bool = true) -> Lookup {
+        guard source.count < 1024 else { return .error(63) }
+        if source.isEmpty && !allowEmpty { return .error(2) }
+        var current = Node.dir(cwd)
+        if !source.isEmpty && source[0] == 47 {
+            current = .dir(.root)
+        } else if fd != -100 { // AT_FDCWD
+            guard let dir = node(fd) else { return .error(9) }
+            current = dir
+        }
+
+        var path = Path(source)
+        var i = 0
+        var links = 0
+        while i < path.count {
+            guard let dir = current.directory else { return .error(20) }
+            if path.bytes[i] == 47 { i += 1; continue }
+            if case .scratch(let index) = dir, Table.withVolume({ $0[index].name.count }) == 0 {
+                return .error(2)
+            }
+            if let e = current.access(1, uid: uid, groups: groups) { return .error(e) }
+            let start = i
+            while i < path.count && path.bytes[i] != 47 { i += 1 }
+            guard i - start <= 255 else { return .error(63) }
+            let match: Node
+            do {
+                let name = path.bytes.span.extracting(start..<i)
+                var next = i
+                while next < path.count && path.bytes[next] == 47 { next += 1 }
+                if changingName && next == path.count {
+                    if name.equals(".") { return .error(22) }
+                    if name.equals("..") { return .error(22) }
+                }
+                guard let child = dir.child(name) else {
+                    if i == path.count || (mkdir && next == path.count) {
+                        return .missing(dir, TemporaryFile.Name(name))
+                    }
                     return .error(2)
                 }
-                if let e = current.access(1, uid: uid, groups: groups) { return .error(e) }
-                let start = i
-                while i < path.count && path.bytes[i] != 47 { i += 1 }
-                guard i - start <= 255 else { return .error(63) }
-                let match: Node
-                do {
-                    let name = path.bytes.span.extracting(start..<i)
-                    var next = i
-                    while next < path.count && path.bytes[next] == 47 { next += 1 }
-                    if changingName && next == path.count {
-                        if name.equals(".") { return .error(22) }
-                        if name.equals("..") { return .error(22) }
-                    }
-                    guard let child = dir.child(name) else {
-                        if i == path.count || (mkdir && next == path.count) {
-                            return .missing(dir, TemporaryFile.Name(name))
-                        }
-                        return .error(2)
-                    }
-                    match = child
-                }
-                if let link = match.symlink, i < path.count || (follow && !changingName && !mkdir) {
-                    guard links < 32 else { return .error(62) } // ELOOP
-                    links += 1
-                    let end = i
-                    guard let fits = BaseImage.contents(link, { path.replacePrefix(end, with: $0) })
-                    else { return .error(5) }
-                    guard fits else { return .error(63) }
-                    // Relative targets start at the containing directory.
-                    if path.bytes[0] == 47 { current = .dir(.root) }
-                    i = 0
-                } else {
-                    current = match
-                }
+                match = child
             }
-            return .found(current)
-        } ?? .error(14)
+            if let link = match.symlink, i < path.count || (follow && !changingName && !mkdir) {
+                guard links < 32 else { return .error(62) } // ELOOP
+                links += 1
+                let end = i
+                guard let fits = BaseImage.contents(link, { path.replacePrefix(end, with: $0) })
+                else { return .error(5) }
+                guard fits else { return .error(63) }
+                // Relative targets start at the containing directory.
+                if path.bytes[0] == 47 { current = .dir(.root) }
+                i = 0
+            } else {
+                current = match
+            }
+        }
+        return .found(current)
     }
 
     func mountID(path: UInt64, uid: UInt64 = 0) -> ResultCode {
@@ -1205,6 +1256,9 @@ struct Filesystem {
         #if INTERFACES
         if case .control = entry { return .error(9) }
         #endif
+        #endif
+        #if NETWORK && LOCAL_SOCKETS
+        if case .local = entry { return .error(9) }
         #endif
         if case .channel = entry { return .error(9) }
         return .value(entry.mount)
@@ -1344,6 +1398,9 @@ struct Filesystem {
                 table.changed(i)
                 table.volume[i].name = name
                 table.volume[i].parent = parent
+                #if NETWORK && LOCAL_SOCKETS
+                table.volume[i].socket = false
+                #endif
                 table.volume[i].isDirectory = directory
                 let bits = mode & ~mask & (directory ? 0o1777 : 0o777)
                 table.volume[i].attributes = FilePermissions(uid: uid, gid: groups.effective, mode: bits)
@@ -1527,6 +1584,9 @@ struct Filesystem {
             }
         case .found(let node):
             if flags & 0xa00 == 0xa00 { return .error(17) }
+            #if NETWORK && LOCAL_SOCKETS
+            if node.mode & 0o170000 == 0o140000 { return .error(45) }
+            #endif
             if node.symlink != nil { return .error(31) } // O_NOFOLLOW
             if flags & 0x20000 != 0 && node.directory == nil { return .error(20) }
             let requested: UInt64 = (flags & 3 == 1 ? 0 : 4) | (flags & 0x403 != 0 ? 2 : 0)
@@ -1684,6 +1744,9 @@ struct Filesystem {
         case .framebuffer: return events & 0x41 // read returns EOF
         case .video: return Framebuffer.poll() ? events & 0x41 : 0
         #endif
+        #if NETWORK && LOCAL_SOCKETS
+        case .local(let i, _, _): return Table.access { $0.local.poll(i, events) }
+        #endif
         case .channel(let index, _, _): return Pipes.poll(index, events)
         case .console:
             var ready = events & 4 // synchronous output
@@ -1747,6 +1810,15 @@ struct Filesystem {
         #if GRAPHICS && FRAMEBUFFER
         case .video: return r.x8 == 3
         #endif
+        #if NETWORK && LOCAL_SOCKETS
+        case .local:
+            switch r.x8 {
+            case 27, 28: return r.x2 & 0x80 == 0
+            case 29, 133: return r.x3 & 0x80 == 0
+            case 3, 4, 30, 120, 121, 541: return true
+            default: return false
+            }
+        #endif
         case .console: return r.x8 == 3
         case .channel:
             if r.x8 == 29 || r.x8 == 133 { return r.x3 & 0x80 == 0 } // MSG_DONTWAIT
@@ -1781,6 +1853,9 @@ struct Filesystem {
         #if INTERFACES
         if case .control = entry { return .error(22) }
         #endif
+        #endif
+        #if NETWORK && LOCAL_SOCKETS
+        if case .local = entry { return .error(22) }
         #endif
         if case .channel = entry { return .error(22) }
         if r.x8 == 34 || r.x8 == 35 || r.x8 == 391 || r.x8 == 540 {
@@ -1964,6 +2039,9 @@ struct Filesystem {
             case .found(let entry):
                 if entry.directory != nil { return .error(21) }
                 guard let index = entry.temporaryIndex else { return .error(30) }
+                #if NETWORK && LOCAL_SOCKETS
+                if Table.withVolume({ $0[index].socket }) { return .error(22) }
+                #endif
                 if let e = entry.access(2, uid: uid, groups: groups) { return .error(e) }
                 return Table.resize(index, r.x1)
             }
@@ -2181,3 +2259,96 @@ struct Filesystem {
         } ?? .error(14)
     }
 }
+
+#if NETWORK && LOCAL_SOCKETS
+extension Filesystem {
+    func suppressesSignal(_ descriptor: UInt64) -> Bool {
+        guard case .local(let index, _, _) = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return false }
+        return Table.access { $0.local.suppressesSignal(index) }
+    }
+
+    private func localPath(_ index: Int, _ r: UserFrame, uid: UInt64, pid: UInt64) -> ResultCode {
+        var address = LocalAddress()
+        if let error = address.load(r.x1, length: r.x2 & 0xffff_ffff) { return .error(error) }
+        let binding = r.x8 == 104
+        if binding && !Table.access({ $0.local.canBind(index) }) { return .error(22) }
+        let resolved = address.path { resolve($0, uid: uid, follow: !binding) }
+        switch resolved {
+        case .error(let error): return .error(error)
+        case .found(let node):
+            if binding { return .error(48) } // EADDRINUSE
+            guard case .temporary(let inode) = node, Table.withVolume({ $0[inode].socket }) else {
+                return .error(38)
+            }
+            if let error = node.access(2, uid: uid, groups: groups) { return .error(error) }
+            let who = LocalPeer(uid: uid, pid: pid, groups: groups)
+            return Table.access { $0.local.connect(index, inode: inode, credentials: who) }
+        case .missing(let directory, let name):
+            guard binding else { return .error(2) }
+            // The persistent disk format stores regular files and directories only.
+            guard let parent = directory.temporaryParent else { return .error(30) }
+            guard !Table.onDisk(parent) else { return .error(45) }
+            switch create(in: directory, name: name, mode: 0o777, uid: uid, directory: false) {
+            case .found(.temporary(let inode)):
+                Table.access { table in
+                    table.volume[inode].socket = true
+                    table.volume[inode].opens += 1
+                    table.local.bind(index, inode: inode, address: address)
+                }
+                return .value(0)
+            case .error(let error): return .error(error)
+            default: return .error(5)
+            }
+        }
+    }
+
+    // A pending socket already owns its endpoint. Reserve both descriptor
+    // resources before dequeueing, including on a retry after EAGAIN.
+    private mutating func localDescriptor(flags: UInt64, uid: UInt64,
+                                          open: (inout LocalStreams) -> ResultCode) -> ResultCode {
+        var target: Int?
+        for fd in 0..<descriptorLimit where descriptors[fd] == nil { target = fd; break }
+        guard let target else { return .error(24) }
+        guard let slot = Table.available() else { return .error(23) }
+        let result = Table.access { open(&$0.local) }
+        guard case .value(let index) = result else { return result }
+        let owner = UInt32(truncatingIfNeeded: uid)
+        let group = UInt32(truncatingIfNeeded: groups.effective)
+        install(.local(Int(index), uid: owner, gid: group),
+                flags: Self.socketFlags(flags), at: target, slot: slot)
+        return .value(UInt64(target))
+    }
+
+    mutating func localCall(_ r: UserFrame, uid: UInt64, pid: UInt64) -> ResultCode? {
+        switch r.x8 {
+        case 97:
+            let type = r.x1 & 0xffff_ffff
+            guard r.x0 & 0xffff_ffff == 1, type & ~0x7000_0000 == 1 else { return nil }
+            guard r.x2 & 0xffff_ffff == 0 else { return .error(43) }
+            return localDescriptor(flags: type, uid: uid) { streams in
+                guard let index = streams.open() else { return .error(55) }
+                return .value(UInt64(index))
+            }
+        case 3, 4, 27...32, 54, 98, 104...106, 118, 120, 121, 133, 134, 541: break
+        default: return nil
+        }
+        let fd = Int(Int32(truncatingIfNeeded: r.x0))
+        guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot), case .local(let index, _, _) = file.node else { return nil }
+        switch r.x8 {
+        case 98, 104: return localPath(index, r, uid: uid, pid: pid)
+        case 106:
+            let who = LocalPeer(uid: uid, pid: pid, groups: groups)
+            return Table.access { $0.local.listen(index, backlog: Int32(truncatingIfNeeded: r.x1), credentials: who) }
+        case 30, 541:
+            let flags = r.x8 == 541 ? r.x3 & 0xffff_ffff : (file.flags & 4 != 0 ? 0x2000_0000 : 0)
+            guard flags & ~0x7000_0000 == 0 else { return .error(22) }
+            return localDescriptor(flags: flags, uid: uid) {
+                $0.accept(index, address: r.x1, length: r.x2)
+            }
+        case 54 where r.x1 != 0x4004_667f: return nil
+        default: return Table.access { $0.local.call(index, r) }
+        }
+    }
+}
+#endif

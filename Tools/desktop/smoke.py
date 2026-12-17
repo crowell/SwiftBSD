@@ -53,12 +53,11 @@ def command(args, directory, serial):
                   "-drive", f"file={kernel},format=raw,if=ide,snapshot=on"]
     if not args.x11:
         return flags + ["-nic", "none"]
-    flags += ["-device", "ramfb", "-netdev", "user,id=net0,restrict=on"]
+    flags += ["-device", "ramfb", "-nic", "none"]
     if arm:
         return flags + ["-global", "virtio-mmio.force-legacy=true",
-                        "-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
-                        "-device", "virtio-net-device,netdev=net0"]
-    return flags + ["-vga", "none", "-device", "virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0"]
+                        "-device", "virtio-keyboard-device", "-device", "virtio-tablet-device"]
+    return flags + ["-vga", "none"]
 
 
 class Console:
@@ -101,9 +100,9 @@ class Console:
 
 
 def graphics(console, directory, args):
-    console.send("export DISPLAY=127.0.0.1:1")
-    console.send("/usr/local/libexec/Xorg :1 -nolock -noreset -listen tcp -nolisten inet6 "
-                 "-nolisten local -nolisten unix -logfile /tmp/Xorg.log -verbose 3 &")
+    console.send("export DISPLAY=:1")
+    console.send("/usr/local/libexec/Xorg :1 -nolock -noreset -nolisten tcp "
+                 "-logfile /tmp/Xorg.log -verbose 3 &")
     console.send("server=$!")
     console.until(b"scfb: SaveScreen done\n")
     console.run("xdpyinfo", b"1024x768 pixels")

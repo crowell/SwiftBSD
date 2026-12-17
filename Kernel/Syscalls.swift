@@ -226,6 +226,9 @@ struct Process {
             return result
         }
         if let result = signals.call(r) { return result }
+        #if NETWORK && LOCAL_SOCKETS
+        if let result = fs.localCall(r, uid: uid, pid: pid) { return result }
+        #endif
         if let result = fs.call(r, uid: uid, mayYield: true) { return result }
         if let result = Mounts.call(r, fs: fs, uid: uid) { return result }
         if let result = SystemInfo.call(r, uid: uid) { return result }

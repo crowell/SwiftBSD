@@ -62,7 +62,7 @@ extension Span where Element == UInt8 {
         return true
     }
 }
-#if !STORAGE
+#if !STORAGE && !LOCAL_SOCKETS
 @main
 struct FSTests {
     static func expectExecError(_ fs: Filesystem, _ path: UInt64, _ expected: UInt64, uid: UInt64 = 0) {
