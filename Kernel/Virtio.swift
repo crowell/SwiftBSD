@@ -9,11 +9,13 @@ enum VirtioDMA {
     #endif
     static let network = storage + (4 << 20)
 
+    static let entropy = network + (4 << 20)
+
     // The sole Swift pointer conversion. Callers must own the buffer for
     // the duration of this closure and finish before publishing the head.
     static func withBytes(_ address: UInt64, _ count: Int,
                           _ body: (inout MutableSpan<UInt8>) -> Void) {
-        let end = network + (4 << 20)
+        let end = entropy + (4 << 20)
         precondition(address >= storage && address < end && count > 0 && count <= end - address)
         let p = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(address))!
         let buffer = unsafe UnsafeMutableBufferPointer(start: p, count: count)
@@ -23,17 +25,21 @@ enum VirtioDMA {
 }
 
 struct VirtioDevice {
-    enum Kind: UInt32 { case network = 1, block = 2 }
+    enum Kind: UInt32 { case network = 1, block = 2, entropy = 4 }
     private var base: UInt32 = 0
     private(set) var features: UInt32 = 0
     fileprivate private(set) var kind = Kind.block
-    fileprivate var dma: UInt64 { kind == .block ? VirtioDMA.storage : VirtioDMA.network }
+    fileprivate var dma: UInt64 { switch kind {
+        case .block: VirtioDMA.storage
+        case .network: VirtioDMA.network
+        case .entropy: VirtioDMA.entropy
+        } }
 
     #if arch(x86_64)
     private static func locate(_ kind: Kind) -> UInt32? {
         // Only QEMU TCG, bus 0, function 0, fixed slots. Never select
         // another disk, in particular the UEFI boot device.
-        guard x86_tcg_features() != 0 else { return nil }
+        guard kind != .entropy, x86_tcg_features() != 0 else { return nil }
         let selector: UInt32 = kind == .block ? 0x8000_2800 : 0x8000_3000
         let saved = virtio_read32(0xcf8)
         defer { virtio_write32(0xcf8, saved) }
