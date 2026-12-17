@@ -544,6 +544,7 @@ struct Filesystem {
         case framebuffer, video, mouse
         #endif
         case world(Int, Bool), temporary(Int), base(Int)
+        case revoked(tty: Bool)
         #if NETWORK
         case inet(Int, uid: UInt32, gid: UInt32)
         #if INTERFACES
@@ -608,6 +609,7 @@ struct Filesystem {
             case .dir(let dir): dir.inode
             case .motd: 32
             case .binary: 33
+            case .revoked: 0
             case .console: 34
             case .null: 35
             case .tty: 36
@@ -685,7 +687,7 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: true
             #endif
-            case .pty, .console, .null, .tty, .zero, .random: true
+            case .pty, .console, .null, .tty, .zero, .random, .revoked: true
             default: false
             }
         }
@@ -720,6 +722,7 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: 0o020600
             #endif
+            case .revoked: 0
             case .console: Table.access { 0o020000 | $0.terminal.mode }
             case .null, .tty, .zero: 0o020666
             case .random: 0o020644
@@ -837,6 +840,7 @@ struct Filesystem {
         }
 
         func stat(_ address: UInt64) -> ResultCode {
+            if case .revoked = self { return .error(9) }
             if case .mq(let i) = self { return PosixMQ.access { $0.stat(i, address) } }
             if case .process(let i) = self {
                 guard let description = Table.access({ $0.processes[i] }) else { return .error(9) }
@@ -962,7 +966,7 @@ struct Filesystem {
     // A descriptor belongs to one process. Its open file description
     // (including offset and status flags) survives dup and fork by reference.
     private struct File {
-        let node: Node
+        var node: Node
         var flags: UInt32
         var offset = 0
         var references = 1
@@ -1091,6 +1095,7 @@ struct Filesystem {
         }
         // /dev/console and /dev/ttyu0 name the same serial device.
         var terminal = FilePermissions()
+        var serialGeneration: UInt64 = 0
         var randomInput: UInt64 = 0
         private var runtimeMounted = false
         private var logMounted = false
@@ -1363,6 +1368,7 @@ struct Filesystem {
     private var mask: UInt64 = 0o022
     private var cwd: Directory = .root
     private var line = SerialLine()
+    private var serialGeneration: UInt64 = 0
 
     init() { self.init(console: true) }
 
@@ -1382,6 +1388,14 @@ struct Filesystem {
             if let i = node.temporaryIndex {
                 table.volume[i].opens += 1
             }
+            if node == .console && serialGeneration != table.serialGeneration {
+                // Discard old line input and terminal control, preserving
+                // the process session for a fresh TIOCSCTTY.
+                let session = line.session
+                line = SerialLine()
+                line.session = session
+                serialGeneration = table.serialGeneration
+            }
             table.files[slot] = File(node: node, flags: flags & 15,
                                      chargeUID: UInt32(truncatingIfNeeded: chargeUID), lock: lock)
         }
@@ -1397,7 +1411,7 @@ struct Filesystem {
                   let fg = Pseudoterminal.withPair(pty.index, { $0.foreground }) else { return nil }
             return (Node.pty(pty.index, master: false).inode, fg)
         }
-        guard let fg = line.foreground else { return nil }
+        guard let fg = line.foreground, Table.access({ $0.serialGeneration }) == serialGeneration else { return nil }
         return (Node.console.inode, fg)
     }
 
@@ -2252,7 +2266,7 @@ struct Filesystem {
                 entry = .pty(pty.index, master: false)
                 if let e = entry.access(requested, uid: uid, groups: groups) { return .error(e) }
             } else {
-                if node == .tty && line.foreground == nil { return .error(6) }
+                if node == .tty && controllingTTY == nil { return .error(6) }
                 entry = node == .tty ? .console : node
             }
         }
@@ -2898,6 +2912,7 @@ struct Filesystem {
                 return Kqueue.Status(data: 0, ready: ready, revision: $0.revision)
             }
         }
+        if case .revoked = file.node { return Kqueue.Status(data: 0, eof: true, ready: true) }
         if case .process = file.node { return nil }
         if case .kqueue = file.node { return nil } // no recursion into the queue bank
         if case .ksem = file.node { return nil }
@@ -2934,6 +2949,7 @@ struct Filesystem {
         if fd < 0 { return 0 }
         switch node(fd) {
         case nil: return 0x20 // POLLNVAL
+        case .revoked: return events & ~UInt16(0x1ff) == 0 ? 0x10 | (events & 0x41) : 0x20
         #if NETWORK
         case .inet(let index, _, _): return Network.poll(index, events)
         #if INTERFACES
@@ -3086,6 +3102,7 @@ struct Filesystem {
         if case .local = entry { return .error(22) }
         #endif
         if case .channel = entry { return .error(22) }
+        if case .revoked = entry { return .error(9) }
         if case .mq(let i) = entry {
             return PosixMQ.access { $0.change(i, r, uid: uid, groups: groups) }
         }
@@ -3349,6 +3366,43 @@ struct Filesystem {
         return result
     }
 
+    // Revoke every open description, including aliases in other processes.
+    // Keep the descriptor numbers and file status flags, but sever the link
+    // to the live device. A later close must not touch a reopened terminal.
+    private func revoke(_ path: UInt64, uid: UInt64) -> ResultCode {
+        let device: Node
+        switch lookup(path, uid: uid) {
+        case .error(let error): return .error(error)
+        case .missing: return .error(2)
+        case .found(let node): device = node
+        }
+        guard device.device else { return .error(22) }
+        guard uid == 0 || uid == device.permissions?.uid else { return .error(1) }
+        let tty: Bool
+        switch device {
+        case .console, .pty(_, false): tty = true
+        case .null, .random, .zero: tty = false
+        default: return .error(45)
+        }
+        return Table.access { table in
+            var found = false
+            for i in 0..<table.files.count where table.files[i]?.node == device {
+                if !found {
+                    if case .pty(let index, false) = device {
+                        guard Pseudoterminal.revoke(index) else { return .error(35) }
+                    }
+                    if device == .console {
+                        guard table.serialGeneration < .max else { return .error(35) }
+                        table.serialGeneration += 1
+                    }
+                    found = true
+                }
+                table.files[i]?.node = .revoked(tty: tty)
+            }
+            return .value(0)
+        }
+    }
+
     private mutating func perform(_ r: UserFrame, uid: UInt64, mayYield: Bool) -> ResultCode? {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         #if NETWORK
@@ -3569,6 +3623,7 @@ struct Filesystem {
                 if let e = entry.access(2, uid: uid, groups: groups) { return .error(e) }
                 return Table.resize(index, r.x1)
             }
+        case 56: return revoke(r.x0, uid: uid)
         case 551: return node(fd)?.stat(r.x1) ?? .error(9)
         case 12, 13, 33, 58, 376, 489, 500, 552: // chdir, access, readlink and *at
             let at = r.x8 == 489 || r.x8 == 500 || r.x8 == 552
@@ -3625,6 +3680,16 @@ struct Filesystem {
         case 3, 4, 6, 41, 54, 90, 92, 95, 120, 121, 289, 290, 475, 476, 478, 480, 550, 554:
             guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                   let file = Table.file(handle.slot) else { return .error(9) }
+            if case .revoked(let tty) = file.node {
+                switch r.x8 {
+                case 3, 120:
+                    guard file.flags & 3 != 1 else { return .error(9) }
+                    return tty ? .value(0) : .error(6)
+                case 4, 121: return .error(file.flags & 3 == 0 ? 9 : 6)
+                case 54: return .error(25)
+                default: break
+                }
+            }
             if case .notify(let index, _, _) = file.node {
                 if r.x8 == 3 { return Table.access { $0.notify.queues[index].read(r.x1, r.x2) } }
                 if r.x8 == 54 && r.x1 == 0x4004_667f {

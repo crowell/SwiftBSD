@@ -43,6 +43,7 @@ struct Process {
     var info = ProcessInfo()
     var fs = Filesystem()
     var memory = MemoryUsage()
+    var wireFuture = false
 
     private func collect(_ vector: UInt64, environment: Bool,
                          into args: inout ExecArguments) -> UInt64? {
@@ -111,6 +112,7 @@ struct Process {
         }
         footprint.peak = max(memory.peak, footprint.peak)
         memory = footprint
+        wireFuture = false
         info = updated
         anon = AnonymousMemory()
         guardAllocated = false
@@ -170,6 +172,13 @@ struct Process {
 
     private mutating func mmap(_ r: UserFrame) -> ResultCode {
         if let error = ExtendedError.mappingError(r) { return .error(error) }
+        if wireFuture && !UserSpace.canWire(r.x1, limit: resources.lockLimit) { return .error(12) }
+        let result = installMap(r)
+        if wireFuture, case .value(let address) = result { UserSpace.wireMapped(address, r.x1) }
+        return result
+    }
+
+    private mutating func installMap(_ r: UserFrame) -> ResultCode {
         // The FreeBSD ABI passes flags and the file descriptor as int.
         let flags = r.x3 & 0xffff_ffff
         let prot = r.x2 & 0xffff_ffff
@@ -320,6 +329,21 @@ struct Process {
                 memory.unmapped(resident: backed)
             }
             return ok ? .value(0) : .error(22)
+        case 203, 204:
+            return UserSpace.lock(r.x0, r.x1, limit: resources.lockLimit, unlocking: r.x8 == 204)
+        case 324: // mlockall(MCL_CURRENT | MCL_FUTURE)
+            let flags = UInt32(truncatingIfNeeded: r.x0)
+            guard flags > 0 && flags <= 3 else { return .error(22) }
+            if flags & 1 != 0 {
+                guard memory.virtual <= resources.lockLimit else { return .error(12) }
+                UserSpace.lockAll(unlocking: false)
+            }
+            if flags & 2 != 0 { wireFuture = true }
+            return .value(0)
+        case 325:
+            wireFuture = false
+            UserSpace.lockAll(unlocking: true)
+            return .value(0)
         case 477: return mmap(r)
         case 250: // minherit(INHERIT_ZERO) for libc arc4random state
             guard r.x2 == 3, UserSpace.inheritZero(r.x0, r.x1) else { return .error(22) }

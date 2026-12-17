@@ -264,6 +264,7 @@ struct Scheduler {
                 child.hasDescriptor = true
                 child.waitByPID = flags & 4 == 0 // PD_NOWAITPID
             }
+            child.process.wireFuture = false
             child.process.fs.onFork()
             child.process.signals.onFork()
             ResultCode.value(0).apply(to: &child.frame)
@@ -293,7 +294,8 @@ struct Scheduler {
         case 2: value = process.memory.data
         case 3: value = process.memory.stack
         case 5: value = process.memory.resident
-        case 6, 12, 14: value = 0 // No mlock, swap reservations or shared umtx
+        case 6: value = UserSpace.lockedBytes
+        case 12, 14: value = 0 // No swap reservations or shared umtx
         case 7:
             var count: UInt64 = process.credentials.realUID == uid ? 1 : 0
             for i in 0..<slots.count where slots.span[i]?.process.credentials.realUID == uid { count += 1 }
@@ -698,7 +700,7 @@ struct Scheduler {
                 switch trap {
                 case .syscall: break
                 case .preempt:
-                    if aio.pending { aio.service(); wakeIO() }
+                    if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }
                     return
                 case .retry:
                     task.threadUsage.faults &+= 1
@@ -721,14 +723,14 @@ struct Scheduler {
             // Submit returns to user mode first. On the next entry, give
             // aio_cancel and aio_error a chance to observe pending work.
             if aio.pending && r.x8 != 316 && r.x8 != 317 {
-                aio.service()
+                aio.service(limit: task.process.resources.lockLimit)
                 wakeIO()
             }
             switch r.x8 {
-            case 255...257, 314...317, 359, 465, 578, 579:
+            case 255...257, 314...317, 359, 465, 543, 578, 579:
                 let reply = aio.call(r, fs: task.process.fs, deadline: &task.timeout,
-                                          now: clock_ticks(), hz: SystemInfo.frequency)
-                if r.x8 == 316 || r.x8 == 317 { aio.service() }
+                                     limit: task.process.resources.lockLimit, now: clock_ticks(), hz: SystemInfo.frequency)
+                if r.x8 == 316 || r.x8 == 317 { aio.service(limit: task.process.resources.lockLimit) }
                 guard let reply else {
                     task.state = .io
                     task.retry = true
@@ -1109,7 +1111,7 @@ struct Scheduler {
                     if r.x1 == 0x8004_667e { wakeIO() } // FIONBIO
                     if r.x1 == 0x8008_7467 { terminalEvents(&task) }
                     if (0x802c_7414...0x802c_7416).contains(r.x1) { wakeIO() }
-                case 4, 6, 90, 92, 121, 575:
+                case 4, 6, 56, 90, 92, 121, 575:
                     terminalEvents(&task)
                     wakeIO()
                 case 3, 27...30, 98, 120, 131, 133, 134, 541, 587: wakeIO()

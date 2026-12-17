@@ -463,7 +463,9 @@ enum UserSpace {
         for i in 0..<(end / page) {
             let from = source + i * 8
             let to = target + i * 8
-            var bits = RAM.get(from)
+            // The child inherits the contents but no user page locks.
+            let original = RAM.get(from)
+            var bits = original & ~wired
             guard bits != 0 else { continue }
             precondition(RAM.get(to) == 0)
             if bits == UserPage.guardEntry {
@@ -490,6 +492,14 @@ enum UserSpace {
                 let prot: UInt64 = bits == UserPage.inaccessible ? 0 :
                     (permits(bits, writing: true) || bits & copyOnWrite != 0 ? 3 : 1)
                 bind(to, pa, prot, inherit: old)
+                continue
+            }
+            if original & wired != 0 && permits(bits, writing: true) {
+                // The parent's next store must not fault. The private page
+                // was already budgeted by the normal COW preflight.
+                let fresh = acquire()
+                RAM.copy(from: old & addressMask, to: fresh, count: page)
+                bind(to, fresh, 3, inherit: old)
                 continue
             }
             unsafe frames.retain(frameIndex(old & addressMask))
@@ -766,7 +776,9 @@ enum UserSpace {
         let limit = (address + count + mask) & ~mask
         var va = start
         repeat {
-            guard RAM.get(slot(va)) != 0 else { return .error(12) }
+            let bits = RAM.get(slot(va))
+            guard bits != 0 else { return .error(12) }
+            if flags & 2 != 0 && bits & wired != 0 { return .error(16) } // MS_INVALIDATE
             #if GRAPHICS && FRAMEBUFFER
             if RAM.get(slot(va) + tableBytes) & (video | 1) == video { return .error(45) }
             #endif
@@ -785,6 +797,82 @@ enum UserSpace {
         return .value(0)
     }
 
+    // The user leaf has its own software bit 58, independent of the
+    // supervisor alias's anonymous tag. Removing a mapping drops its lock,
+    // including on exec and shmdt. All backing stores are resident. Wiring
+    // also resolves writable COW now, before returning to user mode.
+    private static let wired: UInt64 = 1 << 58
+
+    static var lockedBytes: UInt64 {
+        var bytes: UInt64 = 0
+        let table = leaves
+        for i in 0..<(end / page) where RAM.get(table + i * 8) & wired != 0 { bytes += page }
+        return bytes
+    }
+
+    static func canWire(_ length: UInt64, limit: UInt64) -> Bool {
+        guard length <= end else { return false }
+        let rounded = (length + mask) & ~mask
+        // FreeBSD charges the whole requested range at preflight even
+        // when some pages are already locked. Locks themselves do not nest.
+        return rounded <= limit && lockedBytes <= limit - rounded
+    }
+
+    private static func wire(_ va: UInt64) {
+        let leaf = slot(va)
+        if RAM.get(leaf) & copyOnWrite != 0 {
+            // splitWrite consumes the existing reservation, never new quota.
+            guard splitWrite(va) else { preconditionFailure() }
+        }
+        RAM.set(leaf, RAM.get(leaf) | wired)
+    }
+
+    // Bulk wiring skips holes, guard reservations and PROT_NONE. A
+    // bulk unlock also reaches pages made inaccessible after wiring.
+    private static func setLocks(_ start: UInt64, _ stop: UInt64, unlocking: Bool) {
+        var va = start
+        while va < stop {
+            let leaf = slot(va)
+            let bits = RAM.get(leaf)
+            if unlocking {
+                if bits & wired != 0 { RAM.set(leaf, bits & ~wired) }
+            } else if bits & wired == 0 && permits(bits, writing: false) {
+                wire(va)
+            }
+            va += page
+        }
+    }
+
+    // Only after a successful, quota-checked mmap or shmat.
+    static func wireMapped(_ address: UInt64, _ count: UInt64) {
+        precondition(address & mask == 0 && address < end && count <= end - address)
+        setLocks(address, (address + count + mask) & ~mask, unlocking: false)
+    }
+
+    static func lock(_ address: UInt64, _ count: UInt64, limit: UInt64,
+                     unlocking: Bool = false) -> ResultCode {
+        let (last, overflow) = address.addingReportingOverflow(count)
+        guard !overflow, last <= UInt64.max - mask else { return .error(22) }
+        let start = address & ~mask
+        let stop = (last + mask) & ~mask
+        guard unlocking || canWire(stop - start, limit: limit) else { return .error(12) }
+        if start == stop { return .value(0) }
+        guard stop <= end else { return .error(12) }
+        // Validate the entire interval before modifying a single page.
+        var va = start
+        while va < stop {
+            let bits = RAM.get(slot(va))
+            guard bits != 0 && (unlocking || permits(bits, writing: false)) else { return .error(12) }
+            va += page
+        }
+        setLocks(start, stop, unlocking: unlocking)
+        return .value(0)
+    }
+
+    static func lockAll(unlocking: Bool) {
+        setLocks(0, end, unlocking: unlocking)
+    }
+
     static func advise(_ address: UInt64, _ count: UInt64, behavior: UInt64) -> ResultCode {
         if behavior == 10 { return .error(45) } // MADV_PROTECT needs procctl
         guard behavior < 10, address <= end, count <= end - address else { return .error(22) }
@@ -799,7 +887,7 @@ enum UserSpace {
             let pa = old & addressMask
             // MADV_FREE can discard anonymous memory only. Never discard an
             // ELF page, private file data, guard, trampoline or device page.
-            if old & anonymous != 0 && pa != zeroPage {
+            if old & anonymous != 0 && pa != zeroPage && RAM.get(leaf) & wired == 0 {
                 let bits = RAM.get(leaf)
                 let prot: UInt64 = bits == UserPage.inaccessible ? 0 :
                     (permits(bits, writing: true) || bits & copyOnWrite != 0 ? 3 : 1)
@@ -863,7 +951,8 @@ enum UserSpace {
                     release(slot(va))
                 }
             } else if RAM.get(slot(va)) != UserPage.guardEntry {
-                RAM.set(slot(va), 0)
+                // Retain only the software lock tag in the invalid leaf.
+                RAM.set(slot(va), RAM.get(slot(va)) & wired)
                 // Break the supervisor mapping too before changing its PA.
                 if prot == 3 {
                     let backing = slot(va) + tableBytes
@@ -880,12 +969,8 @@ enum UserSpace {
                 if RAM.get(slot(va)) != UserPage.guardEntry {
                     let backing = RAM.get(slot(va) + tableBytes)
                     let pa = backing & addressMask
-                    if backing & external != 0 {
-                        RAM.set(slot(va), prot == 0 ? UserPage.inaccessible : entry(pa, prot))
-                        va += page
-                        continue
-                    }
-                    if prot == 3 {
+                    let locked = RAM.get(slot(va)) & wired != 0
+                    if prot == 3 && backing & external == 0 {
                         // A read-only mapping may have been shared at fork.
                         // Restore both writable views immediately if exclusive.
                         if pa >= Platform.imageStart {
@@ -900,6 +985,7 @@ enum UserSpace {
                     } else {
                         RAM.set(slot(va), prot == 0 ? UserPage.inaccessible : entry(pa, prot))
                     }
+                    if locked { wire(va) }
                 }
                 va += page
             }

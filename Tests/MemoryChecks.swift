@@ -128,6 +128,7 @@ enum MemoryChecks {
               UserSpace.change(data, page, 3), UserSpace.read(data, 1, { $0[0] }) == 0x74,
               UserSpace.change(base, size, nil), UserSpace.availableFrames == initial,
               place(size) == base else { Console.failure("VM cleanup") }
+        wiring(base: base, page: page, initial: initial)
         exhaustion(base: base, page: page, initial: initial)
         #if FULL_BASE
         guard World.withFile("/bin/sh", { text($0, base: base, page: page, initial: initial) }) != nil
@@ -214,6 +215,46 @@ enum MemoryChecks {
 
     // 16 owners of a 16 MiB region commit the entire 256 MiB budget.
     // Leave one process slot empty to exercise a failed fork.
+    private static func wiring(base: UInt64, page: UInt64, initial: Int) {
+        let size = 16 * page // lazy zero-backed mapping
+        guard UserSpace.populate(base, size, 3),
+              UserSpace.reserveGuard(base + size, page),
+              case .error(22) = UserSpace.lock(.max, 1, limit: size),
+              case .error(22) = UserSpace.lock(.max - 1, 1, limit: size),
+              case .error(12) = UserSpace.lock(base, size + page, limit: size + page),
+              UserSpace.lockedBytes == 0,
+              case .value(0) = UserSpace.lock(base, 1, limit: page),
+              !UserSpace.splitWrite(base), UserSpace.lockedBytes == page,
+              case .error(12) = UserSpace.lock(base, page, limit: page),
+              case .value(0) = UserSpace.lock(base, page, limit: 2 * page),
+              UserSpace.lockedBytes == page,
+              UserSpace.write(base, 1, { $0[0] = 0x55 }),
+              case .value(0) = UserSpace.advise(base, page, behavior: 5),
+              UserSpace.read(base, 1, { $0[0] }) == 0x55,
+              UserSpace.clone(into: 1), !UserSpace.splitWrite(base),
+              UserSpace.lockedBytes == page else { Console.failure("VM mlock") }
+        UserSpace.activate(1)
+        guard UserSpace.lockedBytes == 0,
+              UserSpace.write(base, 1, { $0[0] = 0x77 })
+        else { Console.failure("VM unwired child") }
+        UserSpace.activate(0)
+        guard UserSpace.read(base, 1, { $0[0] }) == 0x55,
+              UserSpace.change(base, page, 0), UserSpace.lockedBytes == page,
+              !UserSpace.accessible(base, 1), UserSpace.change(base, page, 3),
+              UserSpace.lockedBytes == page, !UserSpace.splitWrite(base),
+              UserSpace.change(base + page, page, 0),
+              case .error(12) = UserSpace.lock(base + page, page, limit: size)
+        else { Console.failure("VM wired mprotect") }
+        UserSpace.lockAll(unlocking: false)
+        guard UserSpace.lockedBytes == size - page, !UserSpace.splitWrite(base + 2 * page),
+              UserSpace.change(base, page, nil), UserSpace.lockedBytes == size - 2 * page
+        else { Console.failure("VM mlockall") }
+        UserSpace.lockAll(unlocking: true)
+        UserSpace.destroy(1)
+        guard UserSpace.lockedBytes == 0, UserSpace.change(base, size + page, nil),
+              UserSpace.availableFrames == initial else { Console.failure("VM munlockall") }
+    }
+
     private static func exhaustion(base: UInt64, page: UInt64, initial: Int) {
         let owners = Int(UserSpace.pidMax) - 1
         let pages = initial / owners

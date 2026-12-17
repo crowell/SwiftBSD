@@ -11,6 +11,8 @@ struct ProcessResources {
     }
 
     private var processes = Limit(ProcessCapacity.count)
+    private var locked = Limit(ProcessResources.ceiling(6)!)
+    var lockLimit: UInt64 { locked.current }
     #if XFCE
     private var descriptors = Limit(64)
     #else
@@ -125,12 +127,12 @@ struct ProcessResources {
         case 0: return UInt64(Int64.max) // no CPU-time cap
         #if XFCE
         case 1: return 131072
-        case 5, 10: return 256 << 20
+        case 5, 6, 10: return 256 << 20
         case 8: return 64
         case 15: return 128 * 16384
         #else
         case 1: return 65536            // largest writable /tmp file
-        case 5, 10: return 128 << 20    // resident and virtual address space
+        case 5, 6, 10: return 128 << 20    // resident and virtual address space
         case 8: return 19               // per-process descriptor table
         case 15: return 8 * 16384       // pipe queues
         #endif
@@ -139,7 +141,7 @@ struct ProcessResources {
         case 7: return ProcessCapacity.count
         case 13: return 32 // shared kqueue pool
         case 11: return 8 // pseudoterminals
-        case 4, 6, 9, 12, 14: return 0 // no cores, mlock, sockets, swap or shared umtx
+        case 4, 9, 12, 14: return 0 // no cores, sockets, swap or shared umtx
         default: return nil
         }
     }
@@ -147,7 +149,7 @@ struct ProcessResources {
     private mutating func limit(_ r: UserFrame, uid: UInt64) -> ResultCode {
         let key = r.x0 & 0xffff_ffff
         guard let ceiling = Self.ceiling(key) else { return .error(22) }
-        let old = key == 7 ? processes : key == 8 ? descriptors : Limit(ceiling)
+        let old = key == 6 ? locked : key == 7 ? processes : key == 8 ? descriptors : Limit(ceiling)
         if r.x8 == 194 {
             return UserSpace.write(r.x1, 16) { bytes in
                 bytes.storeWord(old.current, at: 0)
@@ -165,6 +167,7 @@ struct ProcessResources {
         var next = Limit(max(floor, min(maximum, ceiling)))
         next.current = max(floor, min(current, next.maximum))
         switch key {
+        case 6: locked = next
         case 7: processes = next
         case 8: descriptors = next
         default:

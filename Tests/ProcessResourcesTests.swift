@@ -167,7 +167,7 @@ struct ProcessResourcesTests {
         precondition(call(523, 223, 33) == .value(0) && resources.loginClass[32] == 0)
 
         let infinity = UInt64(Int64.max)
-        let ceilings: [UInt64] = [infinity, 65536, 32 << 20, 2 << 20, 0, 128 << 20, 0,
+        let ceilings: [UInt64] = [infinity, 65536, 32 << 20, 2 << 20, 0, 128 << 20, 128 << 20,
                                   17, 19, 0, 128 << 20, 8, 0, 32, 0, 8 * 16384]
         for (index, ceiling) in ceilings.enumerated() {
             let key = UInt64(index)
@@ -185,6 +185,13 @@ struct ProcessResourcesTests {
         UserSpace.limits(1024, 2048)
         precondition(call(195, 3, 16) == .error(45))
         precondition(call(194, 3, 16) == .value(0) && word(16) == 2 << 20)
+        UserSpace.limits(4096, 8192)
+        precondition(call(195, 6, 16, uid: 1000) == .value(0) && resources.lockLimit == 4096)
+        let forked = resources
+        UserSpace.limits(16384, 16384)
+        precondition(call(195, 6, 16, uid: 1000) == .error(1))
+        precondition(call(195, 6, 16) == .value(0) && resources.lockLimit == 16384)
+        precondition(forked.lockLimit == 4096)
         UserSpace.limits(4, 9)
         precondition(call(195, 8, 16, uid: 1000) == .value(0))
         precondition(resources.descriptorLimit == 4 && call(89, 0) == .value(4))

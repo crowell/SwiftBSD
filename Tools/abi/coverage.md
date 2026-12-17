@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 282 | 4 | 128 |
-| native | arm64 | 414 | 279 | 4 | 131 |
+| native | amd64 | 414 | 288 | 4 | 122 |
+| native | arm64 | 414 | 285 | 4 | 125 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
 
@@ -65,7 +65,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 53 | `sigaltstack` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 54 | `ioctl` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift), [Syscalls](../../Kernel/Syscalls.swift) |
 | 55 | `reboot` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 56 | `revoke` | absent | absent | — |
+| 56 | `revoke` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 57 | `symlink` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 58 | `readlink` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 59 | `execve` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -136,8 +136,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 195 | `setrlimit` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 198 | `__syscall` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 202 | `__sysctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
-| 203 | `mlock` | absent | absent | — |
-| 204 | `munlock` | absent | absent | — |
+| 203 | `mlock` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 204 | `munlock` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 205 | `undelete` | absent | absent | — |
 | 206 | `futimes` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 207 | `getpgid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -195,8 +195,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 316 | `aio_cancel` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 317 | `aio_error` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 321 | `yield` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 324 | `mlockall` | absent | absent | — |
-| 325 | `munlockall` | absent | absent | — |
+| 324 | `mlockall` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 325 | `munlockall` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 326 | `__getcwd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 327 | `sched_setparam` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 328 | `sched_getparam` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
@@ -374,7 +374,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 540 | `chflagsat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 541 | `accept4` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 542 | `pipe2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 543 | `aio_mlock` | absent | absent | — |
+| 543 | `aio_mlock` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 544 | `procctl` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 545 | `ppoll` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 546 | `futimens` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |

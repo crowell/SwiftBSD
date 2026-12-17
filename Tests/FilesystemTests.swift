@@ -41,6 +41,10 @@ enum UserSpace {
         return body(memory.span.extracting(Int(address)..<Int(address + length)))
     }
     static var memory = [UInt8](repeating: 0xee, count: 8192)
+    static func lock(_ address: UInt64, _ count: UInt64, limit: UInt64) -> ResultCode {
+        guard address == 4096, count <= 4096, limit >= 4096 else { return .error(12) }
+        return .value(0)
+    }
     static func string<T>(_ address: UInt64, limit: UInt64 = 4096, tooLong: T? = nil,
                           _ body: (Span<UInt8>) -> T) -> T? {
         guard address > 0, address < memory.count,
@@ -83,12 +87,53 @@ struct FSTests {
         precondition(actual == expected)
     }
 
+    // init and getty revoke either name of the shared serial device.
+    // This is an in-memory fixture, never the host's actual console.
+    private static func revokeConsole() {
+        var fs = Filesystem()
+        fs.newSession(11)
+        func path(_ name: String) -> UInt64 {
+            let data = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...data.count, with: data)
+            return 1
+        }
+        func frame(_ number: UInt64, _ fd: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> UserFrame {
+            UserFrame(x0: fd, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: number)
+        }
+        precondition(fs.call(frame(54, 0, 0x2000_7461)) == .value(0))
+        precondition(fs.controllingTTY?.foreground == 11)
+        precondition(fs.call(frame(5, path("/dev/ttyu0"), 2)) == .value(3))
+        precondition(fs.call(frame(41, 3)) == .value(4))
+        var peer = fs
+        peer.onFork()
+        precondition(peer.call(frame(56, path("/etc/motd"))) == .error(22))
+        precondition(peer.call(frame(56, path("/dev/console")), uid: 7) == .error(1))
+        precondition(fs.call(frame(4, 1, 1, 1)) == nil)
+        precondition(peer.call(frame(56, path("/dev/console"))) == .value(0))
+        precondition(fs.controllingTTY == nil && peer.controllingTTY == nil)
+        precondition(fs.call(frame(5, path("/dev/tty"), 2)) == .error(6))
+        precondition(fs.call(frame(3, 0, 3000, 1)) == .value(0))
+        precondition(fs.call(frame(4, 1, 1, 1)) == .error(6))
+        precondition(fs.call(frame(54, 3, 0x402c7413, 3000)) == .error(25))
+        precondition(peer.call(frame(551, 4, 3000)) == .error(9))
+        precondition(peer.readiness(4, 5) == 0x11)
+        precondition(fs.call(frame(5, path("/dev/console"), 2)) == .value(5))
+        precondition(fs.call(frame(54, 5, 0x2000_7461)) == .value(0))
+        precondition(fs.controllingTTY?.foreground == 11)
+        peer.onExit()
+        precondition(fs.call(frame(4, 5, 1, 1)) == nil)
+        precondition(fs.call(frame(56, path("/dev/ttyu0"))) == .value(0))
+        precondition(fs.call(frame(4, 5, 1, 1)) == .error(6))
+        fs.onExit()
+    }
+
     static func main() throws {
         let archive = URL(fileURLWithPath: CommandLine.arguments[1])
         Platform.world = Array(try Data(contentsOf: archive))
         Platform.machine = UInt16(Platform.world[4]) | UInt16(Platform.world[5]) << 8
         precondition(Platform.machine == 183 || Platform.machine == 62)
         precondition(World.count > 0)
+        revokeConsole()
 
         var fs = Filesystem()
         func path(_ value: String) -> UInt64 {
@@ -554,7 +599,7 @@ struct FSTests {
         }
         func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> ResultCode? {
             let r = UserFrame(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: n)
-            let result = aio.call(r, fs: fs, deadline: &end, now: now, hz: 1000)
+            let result = aio.call(r, fs: fs, deadline: &end, limit: 4096, now: now, hz: 1000)
             if result != nil { end = nil }
             return result
         }
@@ -574,6 +619,15 @@ struct FSTests {
         }
         let word = UserSpace.word
         precondition(call(315, 0) == .error(35))
+        // AIO memory locking ignores the descriptor and reports the
+        // service-time limit error through the normal completion queue.
+        block(512, .max, data: 4096)
+        precondition(call(543, 512) == .value(0) && aio.pending)
+        aio.service(limit: 0)
+        precondition(call(317, 512) == .value(12) && call(314, 512) == .error(12))
+        precondition(call(543, 512) == .value(0))
+        aio.service(limit: 4096)
+        precondition(call(314, 512) == .value(0))
         precondition(file(5, path("/tmp/aio"), 0xa02, 0o600) == .value(3))
         precondition(file(41, 3) == .value(4))
         precondition(file(10, 1) == .value(0))
@@ -587,7 +641,7 @@ struct FSTests {
         precondition(file(6, 3) == .value(0))
         precondition(file(5, path("/tmp/other"), 0xa02, 0o600) == .value(3))
         put(512 + 16, 0)
-        aio.service()
+        aio.service(limit: 4096)
         precondition(!aio.pending && call(317, 512) == .value(0))
         precondition(file(3, 3, 320, 4) == .value(0))
         precondition(file(3, 4, 320, 4) == .value(4) && word(320, 4) == 0x44434241)
@@ -611,7 +665,7 @@ struct FSTests {
 
         block(512, data: 8191)
         precondition(call(255, 512) == .value(0))
-        aio.service()
+        aio.service(limit: 4096)
         precondition(call(317, 512) == .value(14) && call(314, 512) == .error(14))
         block(512, 99)
         precondition(call(255, 512) == .error(9) && call(317, 512) == .value(9))

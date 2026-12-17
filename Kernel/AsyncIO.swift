@@ -1,5 +1,5 @@
 // FreeBSD 15.2 sys/sys/aio.h and sys/kern/vfs_aio.c, LP64. Per-process
-// regular-file AIO runs at a later kernel entry in the submitting address
+// file and memory AIO runs at a later kernel entry in the submitting address
 // space. Only numeric user addresses survive the submission. Never keep a
 // borrowed user span or resolve a possibly reused descriptor during service.
 struct AsyncIO {
@@ -34,11 +34,16 @@ struct AsyncIO {
     // Fork starts with a new queue. Exit and successful exec drop references
     // even for completions that were never consumed by the application.
     mutating func discard() {
-        for i in 0..<queued { Filesystem.releaseAIO(queue[i]!.slot) }
-        for i in 0..<finished { Filesystem.releaseAIO(done[i]!.slot) }
+        for i in 0..<queued { Self.release(queue[i]!.slot) }
+        for i in 0..<finished { Self.release(done[i]!.slot) }
         queued = 0
         finished = 0
         initialized = false
+    }
+
+    private static func release(_ slot: Int) {
+        // LIO_MLOCK has no descriptor and never acquires a file slot.
+        if slot >= 0 { Filesystem.releaseAIO(slot) }
     }
 
     private static func word(_ bytes: Span<UInt8>, _ start: Int) -> UInt64 {
@@ -108,21 +113,23 @@ struct AsyncIO {
                 }) else { return fail(14) }
                 if !valid { return fail(22) }
             }
-        } else if kind & 3 != 0 {
+        } else if kind & 3 != 0 || kind == 32 {
             job.vectors[0] = Vector(address: address, length: length)
             job.count = 1
         }
-        switch fs.retainAIO(fd, operation: kind) {
-        case .error(let e): return fail(e)
-        case .value(let slot): job.slot = Int(slot)
+        if kind != 32 {
+            switch fs.retainAIO(fd, operation: kind) {
+            case .error(let e): return fail(e)
+            case .value(let slot): job.slot = Int(slot)
+            }
         }
         if kind == 0 { return .value(0) } // LIO_NOP acquired no reference
         if kind & 3 != 0 && offset > Int.max {
-            Filesystem.releaseAIO(job.slot)
+            Self.release(job.slot)
             return fail(22)
         }
         guard Self.publish(key, .error(36)) else {
-            Filesystem.releaseAIO(job.slot)
+            Self.release(job.slot)
             return .error(14)
         }
         queue[queued] = job
@@ -138,10 +145,15 @@ struct AsyncIO {
         finished += 1
     }
 
-    mutating func service() {
+    mutating func service(limit: UInt64) {
         for i in 0..<queued {
             let job = queue[i]!
-            complete(job, Filesystem.performAIO(job))
+            if job.operation == 32 {
+                let buffer = job.vectors[0]
+                complete(job, UserSpace.lock(buffer.address, buffer.length, limit: limit))
+            } else {
+                complete(job, Filesystem.performAIO(job))
+            }
         }
         queued = 0
     }
@@ -150,7 +162,7 @@ struct AsyncIO {
         var kept = 0
         for i in 0..<queued {
             let job = queue[i]!
-            if job.fd == fd && (key == 0 || key == job.key) {
+            if job.slot >= 0 && job.fd == fd && (key == 0 || key == job.key) {
                 complete(job, .error(85)) // ECANCELED
             } else {
                 queue[kept] = job
@@ -166,7 +178,7 @@ struct AsyncIO {
         let job = done[index]!
         finished -= 1
         for j in index..<finished { done[j] = done[j + 1] }
-        Filesystem.releaseAIO(job.slot)
+        Self.release(job.slot)
         _ = Self.publish(job.key, job.result)
         return job.result
     }
@@ -185,7 +197,7 @@ struct AsyncIO {
         return nil
     }
 
-    private mutating func list(_ r: UserFrame, fs: borrowing Filesystem) -> ResultCode {
+    private mutating func list(_ r: UserFrame, fs: borrowing Filesystem, limit: UInt64) -> ResultCode {
         let suspend = r.x8 == 315
         let count = Int(UInt32(truncatingIfNeeded: suspend ? r.x1 : r.x2))
         let mode = UInt32(truncatingIfNeeded: r.x0)
@@ -211,7 +223,7 @@ struct AsyncIO {
                 for j in 0..<finished where done[j]?.key == keys[i] { return .value(0) }
                 for j in 0..<queued where queue[j]?.key == keys[i] { matched = true }
             }
-            if matched { service() }
+            if matched { service(limit: limit) }
             return .value(0)
         }
         initialized = true
@@ -222,17 +234,18 @@ struct AsyncIO {
                 else if error == 0 { error = 35 }
             }
         }
-        if mode == 1 { service() } // LIO_WAIT does not consume completions
+        if mode == 1 { service(limit: limit) } // LIO_WAIT does not consume completions
         return error == 0 ? .value(0) : .error(error)
     }
 
     // A nil return means aio_waitcomplete is waiting for another thread's
     // submission. The scheduler retains the absolute timeout across retries.
     mutating func call(_ r: UserFrame, fs: borrowing Filesystem, deadline: inout UInt64?,
-                       now: UInt64, hz: UInt64) -> ResultCode? {
+                       limit: UInt64, now: UInt64, hz: UInt64) -> ResultCode? {
         switch r.x8 {
         case 255: return submit(r.x0, op: 2, fs: fs)
         case 256: return submit(r.x0, op: 1, fs: fs)
+        case 543: return submit(r.x0, op: 32, fs: fs)
         case 578: return submit(r.x0, op: 5, fs: fs)
         case 579: return submit(r.x0, op: 6, fs: fs)
         case 465:
@@ -243,7 +256,7 @@ struct AsyncIO {
             if r.x8 == 315, let e = Self.timeout(r.x2, deadline: &deadline, now: now, hz: hz) {
                 return .error(e)
             }
-            return list(r, fs: fs)
+            return list(r, fs: fs, limit: limit)
         case 314:
             for i in 0..<finished where done[i]?.key == r.x0 { return reap(i) }
             return .error(22)
@@ -255,7 +268,7 @@ struct AsyncIO {
         case 359:
             if let e = Self.timeout(r.x1, deadline: &deadline, now: now, hz: hz) { return .error(e) }
             initialized = true
-            if finished == 0 { service() }
+            if finished == 0 { service(limit: limit) }
             let key = finished == 0 ? 0 : done[0]!.key
             guard UserSpace.write(r.x0, 8, { $0.put(0, key) }) else { return .error(14) }
             if finished > 0 { return reap(0) }

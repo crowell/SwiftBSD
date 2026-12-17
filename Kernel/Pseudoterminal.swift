@@ -134,6 +134,28 @@ struct Pseudoterminal {
         withPair(handle.index) { $0.masterOpen && $0.generation == handle.generation }
     }
 
+    // Invalidate all slave opens and old controlling-terminal handles.
+    // The master remains open and can acquire a new slave at the same path.
+    static func revoke(_ index: Int) -> Bool {
+        access { pool in
+            guard pool.generation < .max else { return false }
+            pool.generation += 1
+            pool.pending &= ~(1 << index)
+            pool.pairs[index].generation = pool.generation
+            pool.pairs[index].signals = 0
+            pool.pairs[index].session = nil
+            pool.pairs[index].foreground = nil
+            pool.pairs[index].slaveOpens = 0
+            pool.pairs[index].input.truncate(0)
+            pool.pairs[index].output.truncate(0)
+            pool.pairs[index].input.revision &+= 1
+            pool.pairs[index].output.revision &+= 1
+            pool.pairs[index].complete = 0
+            pool.pairs[index].eofPending = false
+            return true
+        }
+    }
+
     mutating func openSlave() -> Bool {
         guard masterOpen else { return false }
         hadSlave = true

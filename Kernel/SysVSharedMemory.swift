@@ -144,6 +144,7 @@ struct SysVSharedMemory {
         let hint = r.x2 & 0o20000 == 0 ? r.x1 : r.x1 & ~4095
         for j in 0..<views.count where views[j] == nil {
             let size = segments[i].size
+            if p.wireFuture && !UserSpace.canWire(size, limit: p.resources.lockLimit) { return .error(12) }
             guard let address = p.anon.allocate(hint: hint, length: size, protection: readOnly ? 1 : 3,
                     flags: r.x1 == 0 ? 0x1002 : 0x5012, descriptor: .max, offset: 0)
             else { return .error(p.anon.error) }
@@ -152,6 +153,7 @@ struct SysVSharedMemory {
             segments[i].count += 1
             segments[i].last = p.pid
             segments[i].attached = now
+            if p.wireFuture { UserSpace.wireMapped(address, size) }
             p.memory.mapped(size)
             return .value(address)
         }
