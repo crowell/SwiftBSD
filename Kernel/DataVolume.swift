@@ -707,6 +707,20 @@ struct DataVolume {
         return !pending || Self.crc(part.span.extracting(0..<length)) == store.sums[block]
     }
 
+    // A sendfile or copy_file_range cursor may resume in the middle of
+    // a block. Only the caller's requested suffix may reach the socket.
+    func window(_ i: Int, size: Int, at offset: Int, count: Int,
+                _ body: (Span<UInt8>) -> ResultCode) -> ResultCode {
+        guard offset < size && count > 0 else { return .value(0) }
+        let n = offset / Self.slotBytes
+        let first = offset % Self.slotBytes
+        let length = min(Self.slotBytes, size - n * Self.slotBytes)
+        var block = Block(repeating: 0)
+        guard readBlock(i, n, length, &block) else { return .error(5) }
+        let end = first + min(length - first, count)
+        return body(block.span.extracting(first..<end))
+    }
+
     func readRun(_ i: Int, size: Int, at offset: Int, into output: inout MutableSpan<UInt8>) -> Bool {
         guard offset >= 0, output.count <= size - offset else { return false }
         var block = Block(repeating: 0)

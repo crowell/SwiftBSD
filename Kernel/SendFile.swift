@@ -1,8 +1,7 @@
 // FreeBSD 15.2 sendfile(2). The scheduler owns the cursor, not the process
 // fd table. Both open descriptions remain pinned across a blocking write.
-// Files and POSIX shm pages are already resident and their bytes are copied
-// into the socket ring. No disk I/O, cache hints or SF_SYNC page holds are
-// needed here. Never retain a span or user mapping across a suspension.
+// Copy each bounded file window or POSIX shm page into the socket ring.
+// Never retain a span or user mapping across a suspension.
 struct SendFile {
     let input: Int
     let output: Int

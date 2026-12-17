@@ -372,6 +372,41 @@ struct PackagePoolTests {
         precondition(out == [0x67, 0x52])
         precondition(call(480, 4, 0) == .value(0))
         precondition(call(3, 4, 128, 1) == .value(0))
+        // Interleave two direct writers, force an implicit seal and
+        // copy across a block boundary using explicit off_t cursors.
+        precondition(call(5, path("/data/sibling"), 0x202, 0o600) == .value(6))
+        precondition(call(476, 4, 64, 2, edge - 1) == .value(2))
+        precondition(call(476, 6, 65, 1, last) == .value(1))
+        let offIn: UInt64 = 192, offOut: UInt64 = 200
+        precondition(UserSpace.write(offIn, 16) {
+            $0.storeWord(edge - 2, at: 0)
+            $0.storeWord(edge - 1, at: 8)
+        })
+        let copy = UserFrame(x0: 4, x1: offIn, x2: 6, x3: offOut, x4: 3, x5: 0, x8: 569)
+        precondition(fs.call(copy) == .value(3))
+        precondition(UserSpace.read(offIn, 16) {
+            $0.littleWord(at: 0) == edge + 1 && $0.littleWord(at: 8) == edge + 2
+        } == true)
+        precondition(call(475, 6, 128, 3, edge - 1) == .value(3))
+        precondition(Array(UserSpace.memory[128..<131]) == [0, 0x67, 0x52])
+        precondition(UserSpace.write(offIn, 16) {
+            $0.storeWord(edge, at: 0)
+            $0.storeWord(1, at: 8)
+        })
+        precondition(call(580, 6, 1, offIn) == .value(0))
+        precondition(call(95, 6) == .value(0))
+        precondition(call(475, 6, 128, 3, edge - 1) == .value(3))
+        precondition(Array(UserSpace.memory[128..<131]) == [0, 0, 0x52])
+        read(edge - 1, [0x67, 0x52])
+        // A private cold run must follow bank switches after unlink
+        // without retaining a directory record or exposing another inode.
+        precondition(call(10, path("/data/sibling")) == .value(0))
+        precondition(call(476, 4, 65, 1, last) == .value(1))
+        precondition(call(95, 4) == .value(0))
+        precondition(call(475, 6, 128, 2, edge) == .value(2))
+        precondition(Array(UserSpace.memory[128..<130]) == [0, 0x52])
+        precondition(call(6, 6) == .value(0))
+        precondition(call(480, 4, 0) == .value(0))
         VirtioBlock.failFlush = true
         VirtioBlock.transferred = 0
         precondition(call(480, 4, last) == .error(5))

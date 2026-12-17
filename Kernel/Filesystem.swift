@@ -990,6 +990,22 @@ struct Filesystem {
             }
         }
 
+        // Consume one bounded source span before any write or sleep.
+        func window(at offset: Int, count: Int, _ body: (Span<UInt8>) -> ResultCode) -> ResultCode {
+            #if PACKAGES && XFCE
+            if case .temporary(let i) = self, let result = Table.access({ table -> ResultCode? in
+                let size = table.volume[i].size
+                guard table.volume[i].extent < 0 && table.direct(i, size) else { return nil }
+                return table.disk.window(i, size: size, at: offset, count: count, body)
+            }) { return result }
+            #endif
+            return contents { bytes -> ResultCode in
+                guard offset < bytes.count else { return .value(0) }
+                let end = offset + min(count, bytes.count - offset)
+                return body(bytes.extracting(offset..<end))
+            } ?? .error(5)
+        }
+
         var size: UInt64 {
             if case .shm(let i) = self { return PosixSHM.access { $0.length(i) } }
             if let info = metadata { return info.size }
@@ -1705,8 +1721,11 @@ struct Filesystem {
         }
 
         func direct(_ index: Int, _ length: Int) -> Bool {
-            Self.onDisk(index) && DataVolume.expanded &&
-                (disk.staged == index || max(length, volume[index].size) > DataVolume.streamThreshold)
+            guard Self.onDisk(index), DataVolume.expanded else { return false }
+            if disk.staged == index { return true }
+            guard max(length, volume[index].size) > DataVolume.streamThreshold else { return false }
+            // Keep writes through an existing mapped extent coherent.
+            return length > DataVolume.capacity || !volume[index].pinned(index)
         }
 
         mutating func stream(_ index: Int, size: Int, at offset: Int, _ data: Span<UInt8>) -> UInt64? {
@@ -4970,20 +4989,23 @@ struct Filesystem {
     // same filesystem table, even different portions of the same file.
     private static func copyBytes(_ source: Node, at start: Int, to index: Int,
                                   offset: Int, length: Int) -> UInt64? {
+        #if PACKAGES && XFCE
+        var buffer = InlineArray<65536, UInt8>(repeating: 0)
+        #else
         var buffer = InlineArray<4096, UInt8>(repeating: 0)
+        #endif
         var done = 0
         while done < length {
-            let n = min(length - done, buffer.count)
-            let read = source.contents { bytes in
-                guard start + done + n <= bytes.count else { return false }
-                for i in 0..<n { buffer[i] = bytes[start + done + i] }
-                return true
+            let count = min(length - done, buffer.count)
+            let read = source.window(at: start + done, count: count) { bytes in
+                for i in 0..<bytes.count { buffer[i] = bytes[i] }
+                return .value(UInt64(bytes.count))
             }
-            guard read == true else { return 5 }
-            if case .error(let e) = Table.write(index, buffer.span.extracting(0..<n), at: offset + done) {
+            guard case .value(let n) = read, n > 0 else { return 5 }
+            if case .error(let e) = Table.write(index, buffer.span.extracting(0..<Int(n)), at: offset + done) {
                 return e
             }
-            done += n
+            done += Int(n)
         }
         return nil
     }
@@ -5003,11 +5025,9 @@ struct Filesystem {
         if file.stream && !file.node.device { return .error(29) }
         if allocating && file.flags & 3 == 0 { return .error(9) }
         guard file.node.mode & 0o170000 == 0o100000 else { return .error(19) }
-        // Advisory cache hints need no I/O. The entire release image and
-        // all temporary and persistent file payloads are already resident.
+        // Advisory cache hints need no synchronous I/O.
         if !allocating { return .value(0) }
         guard case .temporary(let index) = file.node else { return .error(30) }
-        // A writable slot reserves its entire capacity at creation time.
         if offset + length <= file.node.size { return .value(0) }
         return Table.resize(index, offset + length)
     }
@@ -5043,6 +5063,18 @@ struct Filesystem {
         let end = min(file.node.size, offset + length)
         if offset < end {
             #if PACKAGES && XFCE
+            if Table.access({ $0.direct(index, Int(end)) }) {
+                let zero = InlineArray<65536, UInt8>(repeating: 0)
+                var at = Int(offset)
+                while at < end {
+                    let count = min(zero.count, Int(end) - at)
+                    if case .error(let e) = Table.write(index, zero.span.extracting(0..<count), at: at) {
+                        return finish(.error(e), UInt64(at), offset + length - UInt64(at))
+                    }
+                    at += count
+                }
+                return finish(.value(0), end, 0)
+            }
             guard Table.access({ $0.ensureResident(index) }) else { return finish(.error(5), offset, length) }
             #endif
             Table.access { table in
@@ -6099,12 +6131,9 @@ extension Filesystem {
                     $0.sendFile(i, at: job.position, count: job.remaining, endpoint: job.endpoint)
                 }
             } else {
-                result = file.contents { bytes -> ResultCode in
-                    guard job.position < bytes.count else { return .value(0) }
-                    let size = min(job.remaining, bytes.count - job.position)
-                    let data = bytes.extracting(job.position..<(job.position + size))
-                    return Pipes.sendFile(job.endpoint, data)
-                } ?? .error(5)
+                result = file.window(at: job.position, count: job.remaining) {
+                    Pipes.sendFile(job.endpoint, $0)
+                }
             }
             switch result {
             case .error(let e): return e
