@@ -48,6 +48,10 @@ struct Scheduler {
 
     private struct Task {
         var process: Process
+        // During RFSPAWN only the child may run in the parent's VM.
+        // The parent's slot stays live, even with pending fatal signals.
+        var lendingVM = false
+        var borrowedVM: Int?
         var attachments = SysVSharedMemory.Attachments(repeating: nil)
         var frame: UserFrame
         var state = State.ready
@@ -234,18 +238,23 @@ struct Scheduler {
         let syscall = parent.frame.x8
         let descriptor = syscall == 518 || syscall == 600
         let flags = parent.frame.x1 & 0xffff_ffff
-        var empty = false, detached = false
+        var empty = false, detached = false, spawning = false
         if syscall == 251 || syscall == 600 {
-            let rf = (descriptor ? parent.frame.x2 : parent.frame.x0) & 0xffff_ffff
+            var rf = (descriptor ? parent.frame.x2 : parent.frame.x0) & 0xffff_ffff
             let copy: UInt64 = 4, proc: UInt64 = 16, nowait: UInt64 = 64, clear: UInt64 = 4096
             let procdesc: UInt64 = 1 << 28, spawn: UInt64 = 1 << 31
-            if rf & spawn != 0 { return .error(rf == spawn ? 45 : 22) }
+            if rf & spawn != 0 {
+                guard rf == spawn else { return .error(22) }
+                guard parent.borrowedVM == nil else { return .error(45) }
+                spawning = true
+                rf = copy | proc | (descriptor ? procdesc : 0)
+            }
             // sys/unistd.h: reject unknown flags, RFSTOPPED and RFHIGHPID.
             guard rf & ~0x1ff9_7074 == 0, (rf & procdesc != 0) == descriptor,
                   !descriptor || rf & proc != 0, rf & (copy | clear) != (copy | clear),
                   rf & 0x0ff0_0000 == 0 || rf & 0x80000 != 0,
                   (rf >> 20) & 255 <= 128 else { return .error(22) }
-            // No shared VM, shared signals, or alternate parent signals.
+            // No general RFMEM, shared signals, or alternate parent signals.
             guard rf & ~(copy | proc | nowait | clear | procdesc) == 0 else { return .error(45) }
             empty = rf & clear != 0
             detached = rf & nowait != 0
@@ -271,7 +280,7 @@ struct Scheduler {
         guard count < parent.process.resources.processLimit else { return .error(35) }
         let pid = parent.process.pid
         for i in (root + 1)..<slots.count where slots[i] == nil && i + 1 != pid {
-            guard UserSpace.clone(into: i) else { return .error(12) }
+            guard spawning || UserSpace.clone(into: i) else { return .error(12) }
             // Copy out after cloning the address space, before acquiring
             // any inherited references. Install in the parent only.
             var updated: Filesystem?
@@ -288,12 +297,20 @@ struct Scheduler {
             }
             var child = Task(process: parent.process, frame: parent.frame)
             child.attachments = parent.attachments
-            sharedMemory.inherit(parent.attachments)
+            if spawning {
+                // No page or SysV attachment references are duplicated.
+                // Child slot i remains empty until an exec attempt.
+                child.borrowedVM = Int(pid) - 1
+                parent.lendingVM = true
+            } else {
+                sharedMemory.inherit(parent.attachments)
+                child.process.memory.peak = child.process.memory.resident
+                child.process.wireFuture = false
+            }
             child.extended = parent.extended
             child.setID = parent.setID
             child.domainPolicy = parent.domainPolicy
             child.enforceOnExec = parent.enforceOnExec
-            child.process.memory.peak = child.process.memory.resident
             child.process.ppid = detached ? UInt64(root + 1) : pid
             child.process.pid = UInt64(i + 1)
             if let updated {
@@ -301,9 +318,8 @@ struct Scheduler {
                 child.hasDescriptor = true
                 child.waitByPID = !detached && flags & 4 == 0 // PD_NOWAITPID
             }
-            child.process.wireFuture = false
             child.process.fs.onFork(empty: empty)
-            child.process.signals.onFork()
+            child.process.signals.onFork(dropCaught: spawning)
             ResultCode.value(0).apply(to: &child.frame)
             #if arch(x86_64)
             child.frame.x2 = 1
@@ -682,6 +698,24 @@ struct Scheduler {
         }
     }
 
+    // A lender cannot exit or be reaped until released. The scheduler
+    // delivers pending signals only when its own slot next runs.
+    private mutating func saveMap(_ task: borrowing Task) {
+        guard let owner = task.borrowedVM else { return }
+        slots[owner]!.process.updateMap(from: task.process)
+        slots[owner]!.attachments = task.attachments
+    }
+
+    private mutating func detachMap(_ task: inout Task) {
+        if let owner = task.borrowedVM {
+            slots[owner]!.lendingVM = false
+            task.borrowedVM = nil
+            task.attachments = .init(repeating: nil)
+        } else {
+            sharedMemory.discard(&task.attachments)
+        }
+    }
+
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
         #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
         if task.desktopSession { Display.rootSession(false) }
@@ -697,8 +731,9 @@ struct Scheduler {
         terminalEvents(&task)
         let pid = task.process.pid
         Filesystem.systemV { $0.exit(pid) }
+        saveMap(task)
         UserSpace.destroy(Int(pid) - 1)
-        sharedMemory.discard(&task.attachments)
+        detachMap(&task)
         task.state = .zombie(status)
         if task.waitByPID && task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
         for i in 0..<slots.count {
@@ -1050,9 +1085,18 @@ struct Scheduler {
                 if let reply = task.process.signals.context(&task.frame) { task.complete(reply, r) }
                 continue
             case 59, 492: // execve, fexecve
-                if let failure = task.process.exec(&task.frame) { task.complete(failure, r) }
-                else {
-                    sharedMemory.discard(&task.attachments)
+                saveMap(task)
+                let slot = task.borrowedVM == nil ? nil : Int(task.process.pid) - 1
+                if let failure = task.process.exec(&task.frame, freshSlot: slot) {
+                    // Even a partially built image must leave the borrowed
+                    // VM intact. libc writes the exec error there before exit.
+                    if let owner = task.borrowedVM, let slot {
+                        UserSpace.activate(owner)
+                        UserSpace.destroy(slot)
+                    }
+                    task.complete(failure, r)
+                } else {
+                    detachMap(&task)
                     #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
                     let parent = task.process.ppid
                     let login = parent > 0 && parent <= slots.count &&
@@ -1220,6 +1264,7 @@ struct Scheduler {
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif
             task.complete(result, r)
+            if task.lendingVM { yielded = true; return }
         }
     }
 
@@ -1262,7 +1307,8 @@ struct Scheduler {
             }
             for distance in 1...slots.count {
                 let i = (previous + distance) % slots.count
-                guard let state = slots[i]?.state, slots[i]?.stopped == false else { continue }
+                guard let state = slots[i]?.state, slots[i]?.stopped == false,
+                      slots[i]?.lendingVM == false else { continue }
                 if case .zombie = state { continue }
                 // Keep the common non-threaded path free of register copies.
                 if slots[i]!.peers == 0 {
@@ -1341,7 +1387,7 @@ struct Scheduler {
         var queues = ProcessSlots<AsyncIO>(repeating: AsyncIO())
         slots[active] = Task(process: process, frame: Process.entry(pc: pc, stack: stack))
         while true {
-            UserSpace.activate(active)
+            UserSpace.activate(slots[active]!.borrowedVM ?? active)
             var task = slots[active]!
             slots[active] = nil
             runSlice(&task, aio: &queues[active], environment: &environment)

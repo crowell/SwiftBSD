@@ -148,7 +148,8 @@ struct SignalState {
         return pending.add(signal, notice)
     }
 
-    mutating func onFork() {
+    mutating func onFork(dropCaught: Bool = false) {
+        if dropCaught { resetCaught() }
         pending = PendingSignals()
         shared = PendingSignals()
         timers = PosixTimers()
@@ -277,6 +278,10 @@ struct SignalState {
             timers = PosixTimers()
         }
         alternate = AlternateStack()
+        resetCaught()
+    }
+
+    private mutating func resetCaught() {
         for i in 0..<actions.count where actions[i].handler != 1 { actions[i] = Action() }
     }
 

@@ -63,12 +63,16 @@ struct Process {
 
     private struct Interpreters {
         let shell, linker: Filesystem.Interpreter
+        let freshSlot: Int?
 
         func loadImage(_ bytes: Span<UInt8>, _ args: borrowing ExecArguments, directLinker: Bool,
                        footprint: inout MemoryUsage, errno: inout UInt64) -> UserFrame? {
             let script = args.shellScript
             func load(_ image: Span<UInt8>) -> Executable? {
-                Executable.loadELF(image, directLinker: !script && directLinker) { body in
+                // All user strings have been staged. From here on only
+                // kernel-owned bytes are used to construct the new image.
+                if let freshSlot { UserSpace.activate(freshSlot) }
+                return Executable.loadELF(image, directLinker: !script && directLinker) { body in
                     switch linker.contents(body) {
                     case .value(let loaded): return loaded
                     case .error(let error): errno = error; return nil
@@ -86,7 +90,17 @@ struct Process {
         }
     }
 
-    mutating func exec(_ r: inout UserFrame) -> ResultCode? {
+    // The parent of an RFSPAWN child retains the page tables. Copy back
+    // only the bookkeeping for the shared address space, never credentials,
+    // file descriptors or signal dispositions.
+    mutating func updateMap(from child: borrowing Process) {
+        memory = child.memory
+        anon = child.anon
+        guardAllocated = child.guardAllocated
+        wireFuture = child.wireFuture
+    }
+
+    mutating func exec(_ r: inout UserFrame, freshSlot: Int? = nil) -> ResultCode? {
         var args = ExecArguments()
         if let e = collect(r.x1, environment: false, into: &args) { return .error(e) }
         if let e = collect(r.x2, environment: true, into: &args) { return .error(e) }
@@ -96,7 +110,8 @@ struct Process {
         var footprint = MemoryUsage()
         var errno: UInt64 = 8
         let interpreters = Interpreters(shell: .init("/bin/sh".utf8Span.span, in: fs, uid: uid),
-                                         linker: .init("/libexec/ld-elf.so.1".utf8Span.span, in: fs, uid: uid))
+                                         linker: .init("/libexec/ld-elf.so.1".utf8Span.span, in: fs, uid: uid),
+                                         freshSlot: freshSlot)
         let loaded: Filesystem.ExecutableResult<UserFrame?>
         if r.x8 == 492 {
             loaded = fs.descriptorExecutable(r.x0, uid: uid) { path, bytes in
