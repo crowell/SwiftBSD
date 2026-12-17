@@ -342,37 +342,110 @@ enum UserSpace {
     // mappings in one or more processes. The scheduler manages its lifetime.
     struct SharedPages {
         private var indices = InlineArray<2048, UInt32>(repeating: 0)
-        private var count = 0
+        private(set) var count = 0
+
+        func frame(_ n: Int) -> Int {
+            precondition(n >= 0 && n < count)
+            return Int(indices[n])
+        }
 
         mutating func allocate(_ length: UInt64) -> Bool {
             precondition(count == 0 && length > 0 && length & mask == 0)
-            guard length / page <= indices.count, length / page <= free else { return false }
-            count = Int(length / page)
-            for i in 0..<count {
+            return resize(Int(length / page))
+        }
+
+        mutating func resize(_ desired: Int) -> Bool {
+            guard desired >= 0, desired <= indices.count, desired - count <= free else { return false }
+            while count > desired {
+                count -= 1
+                unsafe frames.release(Int(indices[count]))
+            }
+            while count < desired {
                 let pa = acquire()
                 RAM.zero(pa, page)
-                indices[i] = UInt32(frameIndex(pa))
+                indices[count] = UInt32(frameIndex(pa))
+                count += 1
             }
             return true
         }
 
-        mutating func destroy() {
-            for i in 0..<count { unsafe frames.release(Int(indices[i])) }
-            count = 0
+        mutating func destroy() { _ = resize(0) }
+
+        func clearTail(from offset: Int) {
+            let pa = pool + UInt64(frame(offset / 4096)) * page
+            let within = UInt64(offset) & mask
+            RAM.zero(pa + within, page - within)
+        }
+
+        // User I/O may point back into this very mapping. Stage one page
+        // at a time so no two borrowed spans alias the same physical bytes.
+        func transfer(at offset: Int, address: UInt64, count n: Int, writing: Bool) -> Bool {
+            guard offset >= 0, n >= 0, n <= count * 4096 - offset,
+                  accessible(address, UInt64(n), writing: !writing) else { return false }
+            var buffer = InlineArray<4096, UInt8>(repeating: 0)
+            var moved = 0
+            while moved < n {
+                let start = offset + moved
+                let within = start & 4095
+                let pa = pool + UInt64(frame(start / 4096)) * page + UInt64(within)
+                let part = min(n - moved, 4096 - within)
+                let user = address + UInt64(moved)
+                if writing {
+                    guard UserSpace.read(user, UInt64(part), { input in
+                        for j in 0..<part { buffer[j] = input[j] }
+                        return true
+                    }) == true else { return false }
+                    RAM.copy(buffer.span.extracting(0..<part), to: pa)
+                } else {
+                    RAM.read(pa, part) { input in
+                        for j in 0..<part { buffer[j] = input[j] }
+                    }
+                    guard UserSpace.write(user, UInt64(part), { output in
+                        for j in 0..<part { output[j] = buffer[j] }
+                    }) else { return false }
+                }
+                moved += part
+            }
+            return true
         }
 
         func attach(_ address: UInt64, readOnly: Bool) -> Bool {
-            guard mappingLimit(address, UInt64(count) * page, replacing: false) != nil else { return false }
-            for i in 0..<count {
-                let pa = pool + UInt64(indices[i]) * page
+            map(address, start: 0, count: count, prot: readOnly ? 1 : 3, writable: !readOnly, shared: true)
+        }
+
+        func map(_ address: UInt64, start: Int, count n: Int, prot: UInt64,
+                 writable: Bool, shared: Bool) -> Bool {
+            guard start >= 0, n > 0, n <= count - start, shared || n <= free,
+                  prot == 0 || prot == 1 || prot == 3 && (!shared || writable),
+                  mappingLimit(address, UInt64(n) * page, replacing: false) != nil else { return false }
+            for i in 0..<n {
+                let pa = pool + UInt64(frame(i + start)) * page
                 let leaf = slot(address + UInt64(i) * page)
-                bind(leaf, pa, readOnly ? 1 : 3)
-                let alias = RAM.get(leaf + tableBytes) | external
-                RAM.set(leaf + tableBytes, readOnly ? readProtected(alias) : alias)
+                if shared {
+                    bind(leaf, pa, prot)
+                    let alias = RAM.get(leaf + tableBytes) | external
+                    RAM.set(leaf + tableBytes, writable ? alias : readProtected(alias))
+                } else {
+                    let copy = acquire()
+                    RAM.copy(from: pa, to: copy, count: page)
+                    bind(leaf, copy, prot)
+                }
             }
             flush_tlb()
             return true
         }
+    }
+
+    // Only valid external RAM entries are shared memory. Framebuffer
+    // supervisor aliases are invalid and must never enter this path.
+    private static func sharedFrame(_ backing: UInt64) -> Int? {
+        guard backing & (external | 1) == (external | 1) else { return nil }
+        return frameIndex(backing & addressMask)
+    }
+
+    private static func accountAlias(_ backing: UInt64, adding: Bool) {
+        guard let index = sharedFrame(backing) else { return }
+        PosixSHM.access { $0.alias(index, writable: readProtected(backing) != backing, adding: adding) }
     }
 
     static func detachShared(_ address: UInt64, length: UInt64) {
@@ -421,6 +494,8 @@ enum UserSpace {
             unsafe frames.releaseZero()
         } else if charged(backing) {
             unsafe frames.release(frameIndex(backing & addressMask))
+        } else {
+            accountAlias(backing, adding: false)
         }
         RAM.set(slot, 0)
         RAM.set(slot + tableBytes, 0)
@@ -489,6 +564,7 @@ enum UserSpace {
             }
             if old & addressMask == zeroPage || !charged(old) {
                 if old & addressMask == zeroPage { unsafe frames.reserveZero() }
+                else { accountAlias(old, adding: true) }
                 RAM.set(to + tableBytes, old)
                 RAM.set(to, bits)
                 continue
@@ -1038,7 +1114,10 @@ enum UserSpace {
         var va = address
         if prot == nil {
             while va < limit {
-                if RAM.get(slot(va) + tableBytes) & (external | 1) == (external | 1) { return false }
+                // System V uses shmdt on the entire attachment. POSIX
+                // mappings follow normal page-granular munmap semantics.
+                if let index = sharedFrame(RAM.get(slot(va) + tableBytes)),
+                   !PosixSHM.access({ $0.owns(index) }) { return false }
                 va += page
             }
         } else if let prot {

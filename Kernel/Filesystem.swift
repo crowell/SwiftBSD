@@ -554,6 +554,7 @@ struct Filesystem {
         case channel(Int, uid: UInt32, gid: UInt32)
         case process(Int) // scheduler slot pinned by this open description
         case mq(Int)
+        case shm(Int)
         case kqueue(Int)
         case ksem(Int)
         case notify(Int, uid: UInt32, gid: UInt32)
@@ -634,6 +635,7 @@ struct Filesystem {
             #endif
             case .pty(let i, let master): UInt64((master ? 72 : 64) + i)
             case .kqueue(let i): UInt64(1024 + i)
+            case .shm(let i): PosixSHM.access { $0.inode(i) }
             case .process, .ksem, .mq: 0
             case .notify(let i, _, _): UInt64(1536 + i)
             case .event(let i, _): UInt64(2048 + i)
@@ -674,7 +676,7 @@ struct Filesystem {
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
             #endif
-            case .channel, .process, .mq, .kqueue, .ksem, .event, .timer, .notify: 5
+            case .channel, .process, .mq, .shm, .kqueue, .ksem, .event, .timer, .notify: 5
             default: 1
             }
         }
@@ -734,6 +736,7 @@ struct Filesystem {
             #endif
             case .pty: 0o020600
             case .kqueue, .timer: 0
+            case .shm(let i): PosixSHM.access { 0o100000 | $0.mode(i) }
             case .mq(let i): PosixMQ.access { 0o010000 | $0.permissions(i).mode }
             case .process(let i): Table.access { $0.processes[i]?.mode ?? 0 }
             case .ksem(let i): Table.access { 0o100000 | $0.semaphores.attributes(i).mode }
@@ -812,6 +815,7 @@ struct Filesystem {
         }
 
         var size: UInt64 {
+            if case .shm(let i) = self { return PosixSHM.access { $0.length(i) } }
             if let info = metadata { return info.size }
             if case .dir(let dir) = self {
                 var total: UInt64 = 0
@@ -838,6 +842,7 @@ struct Filesystem {
 
         func stat(_ address: UInt64) -> ResultCode {
             if case .revoked = self { return .error(9) }
+            if case .shm(let i) = self { return PosixSHM.access { $0.stat(i, address) } }
             if case .mq(let i) = self { return PosixMQ.access { $0.stat(i, address) } }
             if case .process(let i) = self {
                 guard let description = Table.access({ $0.processes[i] }) else { return .error(9) }
@@ -1469,6 +1474,7 @@ struct Filesystem {
                     if let inode = table.local.close(i) { table.volume[inode].opens -= 1 }
                 #endif
                 case .pty(let i, let master): Pseudoterminal.withPair(i) { $0.close(master: master) }
+                case .shm(let i): PosixSHM.access { $0.close(i) }
                 case .mq(let i): PosixMQ.access { $0.close(i) }
                 case .process(let i):
                     // Each independent open has its own kill-on-close
@@ -1577,7 +1583,7 @@ struct Filesystem {
         if l.mount != r.mount { return .value(3) } // unlike object types
         switch (l, r) {
         case (.ksem(let a), .ksem(let b)), (.mq(let a), .mq(let b)),
-             (.process(let a), .process(let b)): return .value(a < b ? 1 : 2)
+             (.shm(let a), .shm(let b)), (.process(let a), .process(let b)): return .value(a < b ? 1 : 2)
         case (.channel, .channel), (.timer, .timer), (.event, .event),
              (.kqueue, .kqueue), (.notify, .notify): return .value(x < y ? 1 : 2)
         default:
@@ -2535,6 +2541,15 @@ struct Filesystem {
         return .value(UInt64(target))
     }
 
+    private static func writeBytes(_ node: Node, _ address: UInt64, _ count: UInt64,
+                                   _ position: Int) -> ResultCode {
+        if case .shm(let i) = node {
+            return PosixSHM.access { $0.transfer(i, at: position, address: address, count: count, writing: true) }
+        }
+        guard case .temporary(let index) = node else { return .error(9) }
+        return writeBytes(index, address, count, position)
+    }
+
     private static func writeBytes(_ index: Int, _ address: UInt64,
                                    _ count: UInt64, _ position: Int) -> ResultCode {
         if count == 0 { return .value(0) }
@@ -2581,8 +2596,7 @@ struct Filesystem {
             let v = job.vectors[i]
             let result: ResultCode
             if writing {
-                guard let index = file.node.temporaryIndex else { return .error(9) }
-                result = writeBytes(index, v.address, v.length, file.offset)
+                result = writeBytes(file.node, v.address, v.length, file.offset)
             } else {
                 result = read(file, into: v.address, count: v.length)
             }
@@ -2602,12 +2616,11 @@ struct Filesystem {
     }
 
     private static func write(_ file: File, _ r: UserFrame) -> (ResultCode, Int) {
-        guard case .temporary(let index) = file.node else { return (.error(9), file.offset) }
         // FreeBSD vn_write applies IO_APPEND even to pwrite[v]. A
         // positioned write still leaves the open description offset alone.
         let start = file.flags & 8 != 0 ? Int(file.node.size) : file.offset
         func transfer(_ address: UInt64, _ count: UInt64, _ position: Int) -> ResultCode {
-            writeBytes(index, address, count, position)
+            writeBytes(file.node, address, count, position)
         }
         let result = r.x8 == 121 || r.x8 == 290
             ? vectors(r, start: start, transfer) : transfer(r.x1, r.x2, start)
@@ -2663,6 +2676,9 @@ struct Filesystem {
 
     private static func read(_ file: File, into address: UInt64, count: UInt64) -> ResultCode {
         guard file.node.directory == nil else { return .error(21) }
+        if case .shm(let i) = file.node {
+            return PosixSHM.access { $0.transfer(i, at: file.offset, address: address, count: count, writing: false) }
+        }
         guard count <= Int.max else { return .error(22) }
         func copy(_ source: Span<UInt8>) -> ResultCode {
             let n = min(Int(count), max(0, source.count - file.offset))
@@ -3141,7 +3157,7 @@ struct Filesystem {
         guard fd >= 0, fd < descriptors.count, let descriptor = descriptors[fd],
               let file = Table.file(descriptor.slot) else { return .error(9) }
         switch file.node {
-        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process, .mq: break
+        case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process, .mq, .shm: break
         case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
         default: return .error(45)
         }
@@ -3391,6 +3407,9 @@ struct Filesystem {
         #endif
         if case .channel = entry { return .error(22) }
         if case .revoked = entry { return .error(9) }
+        if case .shm(let i) = entry {
+            return PosixSHM.access { $0.change(i, r, uid: uid, groups: groups) }
+        }
         if case .mq(let i) = entry {
             return PosixMQ.access { $0.change(i, r, uid: uid, groups: groups) }
         }
@@ -3691,6 +3710,12 @@ struct Filesystem {
         }
     }
 
+    func sharedMemory(_ number: UInt64) -> (index: Int, writable: Bool)? {
+        guard number < descriptors.count, let handle = descriptors[Int(number)],
+              let file = Table.file(handle.slot), case .shm(let i) = file.node else { return nil }
+        return (i, file.flags & 3 == 2)
+    }
+
     private mutating func perform(_ r: UserFrame, uid: UInt64, mayYield: Bool) -> ResultCode? {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         #if NETWORK
@@ -3758,6 +3783,17 @@ struct Filesystem {
                     flags: flags, at: available, slot: slot)
             return .value(UInt64(available))
         #endif
+        case 482, 571: // FreeBSD 12 shm_open and shm_open2
+            for available in 0..<descriptorLimit where descriptors[available] == nil {
+                guard let slot = Table.available() else { return .error(23) }
+                let opened = PosixSHM.access { $0.named(r, mask: mask, uid: uid, groups: groups) }
+                guard case .value(let i) = opened else { return opened }
+                let flags = UInt32(truncatingIfNeeded: r.x1) | (r.x8 == 482 ? Self.closeOnExec : 0)
+                install(.shm(Int(i)), flags: flags, at: available, slot: slot, chargeUID: uid)
+                return .value(UInt64(available))
+            }
+            return .error(24)
+        case 483, 572: return PosixSHM.access { $0.named(r, mask: mask, uid: uid, groups: groups) }
         case 131: return flock(fd, r.x1)
         case 209: return poll(r)
         case 5: return open(.path(r.x0, -100), flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
@@ -4062,6 +4098,10 @@ struct Filesystem {
                 #endif
                 return file.node.stream ? .error(22) : .value(0)
             case 480: // ftruncate
+                if case .shm(let i) = file.node {
+                    guard file.flags & 3 == 2 else { return .error(22) }
+                    return PosixSHM.access { $0.truncate(i, length: r.x1) }
+                }
                 guard let i = file.node.temporaryIndex, file.flags & 3 != 0 else { return .error(22) }
                 return Table.resize(i, r.x1)
             case 120, 289, 475: // readv, preadv, pread
@@ -4085,6 +4125,7 @@ struct Filesystem {
                 let start = r.x2 == 0 ? 0 : r.x2 == 1 ? file.offset : Int(file.node.size)
                 let (next, overflow) = start.addingReportingOverflow(Int(truncatingIfNeeded: r.x1))
                 guard !overflow, next >= 0 else { return .error(22) }
+                if case .shm = file.node, next > file.node.size { return .error(22) }
                 Table.access { $0.files[handle.slot]?.offset = next }
                 return .value(UInt64(next))
             case 54:
@@ -4147,6 +4188,9 @@ struct Filesystem {
                     guard arg >= 0 && arg <= 15 else { return .error(22) }
                     Table.access { $0.files[handle.slot]?.flags = (file.flags & 3) | (UInt32(arg) & 12) }
                     return .value(0)
+                case 19, 20:
+                    guard case .shm(let i) = file.node else { return .error(22) }
+                    return PosixSHM.access { $0.seal(i, r, writable: file.flags & 3 == 2) }
                 case 21: return .value(0) // F_ISUNIONSTACK
                 default: return nil
                 }

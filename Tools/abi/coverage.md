@@ -11,10 +11,10 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 307 | 1 | 106 |
-| native | arm64 | 414 | 303 | 1 | 110 |
-| legacy | amd64 | 85 | 5 | 0 | 80 |
-| legacy | arm64 | 85 | 2 | 0 | 83 |
+| native | amd64 | 414 | 310 | 1 | 103 |
+| native | arm64 | 414 | 306 | 1 | 107 |
+| legacy | amd64 | 85 | 6 | 0 | 79 |
+| legacy | arm64 | 85 | 3 | 0 | 82 |
 
 ## Native calls
 
@@ -320,7 +320,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 479 | `truncate` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 480 | `ftruncate` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 481 | `thr_kill2` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 483 | `shm_unlink` | absent | absent | — |
+| 483 | `shm_unlink` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 484 | `cpuset` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 485 | `cpuset_setid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 486 | `cpuset_getid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
@@ -400,8 +400,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 568 | `funlinkat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 569 | `copy_file_range` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 570 | `__sysctlbyname` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |
-| 571 | `shm_open2` | absent | absent | — |
-| 572 | `shm_rename` | absent | absent | — |
+| 571 | `shm_open2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
+| 572 | `shm_rename` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 573 | `sigfastblock` | partial | partial | [Signals](../../Kernel/Signals.swift) |
 | 574 | `__realpathat` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 575 | `close_range` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -520,7 +520,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 424 | `swapoff` | absent | absent | — |
 | 434 | `_umtx_lock` | absent | absent | — |
 | 435 | `_umtx_unlock` | absent | absent | — |
-| 482 | `shm_open` | absent | absent | — |
+| 482 | `shm_open` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 493 | `fstatat` | absent | absent | — |
 | 498 | `mknodat` | absent | absent | — |
 | 509 | `closefrom` | absent | absent | — |

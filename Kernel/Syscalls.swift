@@ -199,6 +199,23 @@ struct Process {
         default: options = mode
         }
         var memory = anon
+        if let object = fs.sharedMemory(fd) {
+            let type = options & 0x00ff_ffff
+            guard type == 1 || type == 2 else { return .error(22) }
+            guard prot == 0 || prot == 1 || prot == 3 else { return .error(13) }
+            guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
+                                           flags: 0x1002 | (options & 0xff00_0000), descriptor: .max, offset: 0)
+            else { return .error(memory.error) }
+            let result = PosixSHM.access {
+                $0.map(object.index, writable: object.writable, at: va, offset: r.x5,
+                       size: r.x1, prot: prot, shared: type == 1)
+            }
+            if case .value = result {
+                self.memory.mapped(r.x1)
+                anon = memory
+            }
+            return result
+        }
         #if GRAPHICS && FRAMEBUFFER
         if let access = fs.framebufferMode(fd, uid: uid) {
             guard case .value(let mode) = access else { return access }

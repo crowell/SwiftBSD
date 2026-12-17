@@ -43,6 +43,44 @@ func uart_read() -> UInt8 { UserSpace.input.removeFirst() }
 func uart_write(_ byte: UInt8) { UserSpace.output.append(byte) }
 
 enum UserSpace {
+    // Host equivalent of the VM backing. The ABI guest tests exercise
+    // real page mappings, copy-on-write, fork and exec.
+    struct SharedPages {
+        private var storage: [UInt8] = []
+        private var indices: [Int] = []
+        private static var next = 0
+        var count: Int { indices.count }
+        func frame(_ n: Int) -> Int { indices[n] }
+        mutating func resize(_ size: Int) -> Bool {
+            if size > count {
+                let n = size - count
+                guard n <= 2048, Self.next + n <= 65536 else { return false }
+                indices.append(contentsOf: Self.next..<(Self.next + n))
+                Self.next += n
+                storage.append(contentsOf: repeatElement(0, count: n * 4096))
+            } else {
+                storage.removeLast((count - size) * 4096)
+                indices.removeLast(count - size)
+            }
+            return true
+        }
+        mutating func destroy() { _ = resize(0) }
+        mutating func clearTail(from offset: Int) {
+            for i in offset..<((offset + 4095) & ~4095) { storage[i] = 0 }
+        }
+        mutating func transfer(at offset: Int, address: UInt64, count: Int, writing: Bool) -> Bool {
+            if writing {
+                return UserSpace.read(address, UInt64(count)) { input in
+                    for i in 0..<count { storage[offset + i] = input[i] }
+                    return true
+                } == true
+            }
+            return UserSpace.write(address, UInt64(count)) { output in
+                for i in 0..<count { output[i] = storage[offset + i] }
+            }
+        }
+    }
+
     static var randomWord: UInt64 = 0x8877_6655_4433_2211
     static var input: [UInt8] = []
     static var output: [UInt8] = []
@@ -137,6 +175,37 @@ struct FSTests {
         fs.onExit()
     }
 
+    private static func sharedMemory() {
+        var fs = Filesystem()
+        func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: 0, x5: 0, x8: n))
+        }
+        UserSpace.memory.replaceSubrange(40..<44, with: [47, 97, 98, 0])
+        UserSpace.memory.replaceSubrange(50..<54, with: [47, 99, 100, 0])
+        precondition(call(571, 40, 0xa02, 0o600) == .value(3))
+        precondition(call(480, 3, 4097) == .value(0))
+        precondition(call(476, 3, 40, 4, 4095) == .value(2))
+        precondition(call(572, 40, 50, 1) == .value(0))
+        precondition(call(571, 40) == .error(2))
+        precondition(call(482, 50) == .value(4))
+        precondition(call(92, 4, 1) == .value(1))
+        precondition(call(483, 50) == .value(0))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(475, 4, 100, 2, 4095) == .value(2))
+        precondition(UserSpace.memory[100] == 47 && UserSpace.memory[101] == 97)
+        fs.onExec()
+        precondition(call(475, 4, 100, 2) == .error(9))
+        for _ in 0..<32 {
+            precondition(call(571, 1, 2, 0o600, 3) == .value(3))
+            precondition(call(476, 3, 40, 2) == .value(2))
+            precondition(call(92, 3, 19, 8) == .value(0))
+            precondition(call(92, 3, 20) == .value(8))
+            precondition(call(6, 3) == .value(0))
+        }
+        fs.onExit()
+    }
+
     static func main() throws {
         let archive = URL(fileURLWithPath: CommandLine.arguments[1])
         Platform.world = Array(try Data(contentsOf: archive))
@@ -144,6 +213,7 @@ struct FSTests {
         precondition(Platform.machine == 183 || Platform.machine == 62)
         precondition(World.count > 0)
         revokeConsole()
+        sharedMemory()
 
         var fs = Filesystem()
         func path(_ value: String) -> UInt64 {
