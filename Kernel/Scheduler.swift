@@ -205,13 +205,38 @@ struct Scheduler {
     private mutating func post(_ signal: UInt64, to index: Int) {
         guard var target = slots[index] else { return }
         if case .zombie = target.state { return }
-        target.process.signals.post(signal)
+        postProcess(signal, to: &target.process)
         if target.process.signals.ready {
             var thread = target.thread
             Self.interrupt(&thread)
             target.thread = thread
         }
         slots[index] = target
+    }
+
+    private mutating func postProcess(_ signal: UInt64, to process: inout Process) {
+        if !process.signals.block.contains(signal) {
+            process.signals.post(signal)
+            return
+        }
+        if peerCount > 0 {
+            for i in 0..<threads.count where threads[i]?.pid == process.pid {
+                guard var t = threads[i], !t.mask.contains(signal) else { continue }
+                Self.postPeer(signal, to: &t, using: &process.signals)
+                threads[i] = t
+                return
+            }
+        }
+        process.signals.post(signal, deferred: true)
+    }
+
+    private static func postPeer(_ signal: UInt64, to t: inout Thread, using signals: inout SignalState) {
+        swap(&signals.pending, &t.pending)
+        swap(&signals.block, &t.mask)
+        signals.post(signal)
+        if signals.ready { interrupt(&t) }
+        swap(&signals.block, &t.mask)
+        swap(&signals.pending, &t.pending)
     }
 
     private mutating func notifyJobParent(_ pid: UInt64) {
@@ -235,7 +260,7 @@ struct Scheduler {
         }
         var matched = false, denied = false
         if matches(process) {
-            process.signals.post(signal)
+            postProcess(signal, to: &process)
             matched = true
         }
         for i in 0..<slots.count {
@@ -259,7 +284,7 @@ struct Scheduler {
             }
             if changed {
                 if target.ppid == process.pid {
-                    if process.signals.wantsJobEvents { process.signals.post(20) }
+                    if process.signals.wantsJobEvents { postProcess(20, to: &process) }
                 } else { notifyJobParent(target.ppid) }
             }
         }
@@ -365,6 +390,13 @@ struct Scheduler {
                 task.timeout = nil
                 result = status
             case 442: // thr_suspend
+                // Validate the interval before consuming an earlier thr_wake.
+                if r.x0 != 0 {
+                    guard let valid = UserSpace.read(r.x0, 16, {
+                        $0.littleWord(at: 0) <= Int64.max && $0.littleWord(at: 8) < 1_000_000_000
+                    }) else { result = .error(14); break }
+                    guard valid else { result = .error(22); break }
+                }
                 if task.wakePending {
                     task.wakePending = false
                     result = .value(0)
@@ -537,12 +569,11 @@ struct Scheduler {
                 let slice = SystemInfo.frequency / (pendingIO ? 1000 : 2)
                 let until = now + min(deadline - now, slice)
                 if clock_wait(until) == 0 {
-                    for i in 0..<slots.count {
-                        if case .timer = slots[i]?.state {
-                            let error: ResultCode = slots[i]?.frame.x8 == 244 ? .value(45) : .error(45)
-                            error.apply(to: &slots[i]!.frame)
-                            slots[i]?.state = .ready
-                        }
+                    for j in 0..<threads.count where threads[j] != nil {
+                        Self.clockFailure(&threads[j]!)
+                    }
+                    for i in 0..<slots.count where slots[i] != nil {
+                        Self.clockFailure(&slots[i]!.thread)
                     }
                 }
             }
@@ -618,6 +649,53 @@ extension Scheduler {
         thread.state = .ready
     }
 
+    // A failed hardware wait must release all finite waits, including
+    // parked peers. Untimed waits still require their normal wake event.
+    private static func clockFailure(_ thread: inout Thread) {
+        switch thread.state {
+        case .timer: break
+        case .io, .umtx, .parked:
+            guard thread.timeout != nil else { return }
+            if case .io = thread.state, let mask = thread.saved {
+                thread.mask = mask
+                thread.saved = nil
+            }
+        default: return
+        }
+        interrupt(&thread, errno: 45)
+    }
+
+    #if VM_CHECKS
+    // Fault injection without changing the platform clock. Exercise the
+    // same transitions for a saved peer and the active register frame.
+    static func checkClockFailure(_ zeroWord: UInt64) -> Bool {
+        var t = Thread(pid: 1, tid: 100001, frame: UserFrame(), state: .parked, mask: .init())
+        clockFailure(&t)
+        guard case .parked = t.state else { return false } // no timeout
+        t.timeout = 1
+        clockFailure(&t)
+        guard case .ready = t.state, t.timeout == nil else { return false }
+        t.state = .io
+        t.retry = true
+        t.timeout = 1
+        t.saved = SignalState.Mask(lo: 2)
+        clockFailure(&t)
+        guard case .ready = t.state, !t.retry, t.mask.lo == 2, t.saved == nil else { return false }
+        t.frame.x0 = zeroWord
+        t.frame.x1 = 15
+        t.frame.x2 = 0
+        guard t.umtx.call(t.frame, tid: t.tid, wake: { _, _ in 0 }) == nil else { return false }
+        t.state = .umtx
+        t.retry = true
+        t.timeout = 1
+        clockFailure(&t)
+        guard case .ready = t.state, t.retry, t.timeout == nil,
+              case .error(45) = t.umtx.call(t.frame, tid: t.tid, wake: { _, _ in 0 })
+        else { return false }
+        return t.umtx.key == nil
+    }
+    #endif
+
     private mutating func startThread(_ task: inout Task) -> ResultCode {
         guard nextID < 0x8000_0000 else { return .error(35) }
         for i in 0..<threads.count where threads[i] == nil {
@@ -670,13 +748,13 @@ extension Scheduler {
 
     // A signal that races a wakeup must still interrupt a pending retry.
     // UMTX waiter accounting must finish in the owner's address space.
-    private static func interrupt(_ thread: inout Thread) {
+    private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4) {
         switch thread.state {
         case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked:
             if thread.umtx.key != nil {
-                thread.umtx.interrupt(4)
+                thread.umtx.interrupt(errno)
             } else {
-                let result: ResultCode = thread.frame.x8 == 244 ? .value(4) : .error(4)
+                let result: ResultCode = thread.frame.x8 == 244 ? .value(errno) : .error(errno)
                 result.apply(to: &thread.frame)
                 thread.retry = false
             }
@@ -716,12 +794,7 @@ extension Scheduler {
         }
         for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
             guard var t = threads[i], id == .max || id == t.tid else { continue }
-            swap(&task.process.signals.pending, &t.pending)
-            swap(&task.process.signals.block, &t.mask)
-            task.process.signals.post(signal)
-            if task.process.signals.ready { Self.interrupt(&t) }
-            swap(&task.process.signals.block, &t.mask)
-            swap(&task.process.signals.pending, &t.pending)
+            Self.postPeer(signal, to: &t, using: &task.process.signals)
             threads[i] = t
             found = true
         }

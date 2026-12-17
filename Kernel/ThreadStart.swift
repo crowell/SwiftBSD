@@ -10,14 +10,18 @@ enum ThreadStart {
         guard size >= 48, size <= 104 else { return .error(22) }
         var args = InlineArray<10, UInt64>(repeating: 0)
         guard UserSpace.read(r.x0, size, { bytes in
-            for i in 0..<min(args.count, bytes.count / 8) { args[i] = bytes.littleWord(at: i * 8) }
-            if bytes.count >= 68 { args[8] = UInt64(bytes[64]) | UInt64(bytes[65]) << 8 |
-                UInt64(bytes[66]) << 16 | UInt64(bytes[67]) << 24 }
+            // FreeBSD zero-fills the tail of a short thr_param, including
+            // the high bytes of a partially supplied pointer or flag word.
+            for i in 0..<min(args.count * 8, bytes.count) {
+                args[i / 8] |= UInt64(bytes[i]) << ((i % 8) * 8)
+            }
             return true
         }) == true else { return .error(14) }
         // Explicit scheduling policies and kernel-suspended starts need
         // different semantics. libthr implements its own suspended start.
-        guard args[8] & ~6 == 0, args[9] == 0 else { return .error(45) }
+        let flags = args[8] & 0xffff_ffff // four padding bytes before rtp
+        guard flags & ~7 == 0 else { return .error(22) }
+        guard flags & 1 == 0, args[9] == 0 else { return .error(45) }
         let stack = args[2], length = args[3]
         let (top, overflow) = stack.addingReportingOverflow(length)
         let aligned = top & ~UInt64(15)

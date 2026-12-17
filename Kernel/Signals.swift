@@ -5,6 +5,18 @@ struct SignalState {
         var lo: UInt64 = 0
         var hi: UInt64 = 0
         static let unmaskable: UInt64 = (1 << 8) | (1 << 16) // KILL, STOP
+        func contains(_ signal: UInt64) -> Bool {
+            guard signal > 0, signal <= 128 else { return false }
+            return (signal <= 64 ? lo : hi) & (1 << ((signal - 1) & 63)) != 0
+        }
+        mutating func insert(_ signal: UInt64) {
+            if signal <= 64 { lo |= 1 << (signal - 1) }
+            else { hi |= 1 << (signal - 65) }
+        }
+        mutating func remove(_ signal: UInt64) {
+            if signal <= 64 { lo &= ~(1 << (signal - 1)) }
+            else { hi &= ~(1 << (signal - 65)) }
+        }
     }
     private struct Action {
         var handler: UInt64 = 0
@@ -14,6 +26,10 @@ struct SignalState {
     private var actions = InlineArray<128, Action>(repeating: Action())
     var block = Mask()
     var pending = Mask()
+    // Unlike a pthread_kill notification, a process signal blocked by
+    // every thread remains available to the first thread to unblock it.
+    private var shared = Mask()
+    private var all: Mask { Mask(lo: pending.lo | shared.lo, hi: pending.hi | shared.hi) }
     var saved: Mask?
 
     private func ignored(_ signal: UInt64) -> Bool {
@@ -26,12 +42,12 @@ struct SignalState {
     }
 
     private mutating func remove(_ signal: UInt64) {
-        if signal <= 64 { pending.lo &= ~(1 << (signal - 1)) }
-        else { pending.hi &= ~(1 << (signal - 65)) }
+        pending.remove(signal)
+        shared.remove(signal)
     }
 
     var ready: Bool {
-        (pending.lo & ~block.lo) != 0 || (pending.hi & ~block.hi) != 0
+        (all.lo & ~block.lo) != 0 || (all.hi & ~block.hi) != 0
     }
 
     static func stops(_ signal: UInt64) -> Bool {
@@ -50,19 +66,20 @@ struct SignalState {
         return true
     }
 
-    mutating func post(_ signal: UInt64) {
+    mutating func post(_ signal: UInt64, deferred: Bool = false) {
         if signal == 19 {
             remove(17); remove(18); remove(21); remove(22)
         } else if Self.stops(signal) {
             remove(19)
         }
         guard signal > 0, signal <= 128, !ignored(signal) else { return }
-        if signal <= 64 { pending.lo |= 1 << (signal - 1) }
-        else { pending.hi |= 1 << (signal - 65) }
+        if deferred { shared.insert(signal) }
+        else { pending.insert(signal) }
     }
 
     mutating func onFork() {
         pending = Mask()
+        shared = Mask()
         saved = nil
     }
 
@@ -86,10 +103,11 @@ struct SignalState {
     // when the default action applies or a handler cannot be installed.
     mutating func deliver(_ r: inout UserFrame) -> UInt16? {
         while ready {
-            let lo = pending.lo & ~block.lo
+            let lo = all.lo & ~block.lo
             let signal = UInt64(lo != 0 ? lo.trailingZeroBitCount + 1 :
-                               (pending.hi & ~block.hi).trailingZeroBitCount + 65)
-            remove(signal)
+                               (all.hi & ~block.hi).trailingZeroBitCount + 65)
+            if pending.contains(signal) { pending.remove(signal) }
+            else { shared.remove(signal) }
             if ignored(signal) { continue }
             let index = Int(signal - 1)
             let action = actions[index]
@@ -102,10 +120,7 @@ struct SignalState {
             if action.flags & 4 != 0 { actions[index] = Action() }
             block.lo |= action.mask.lo
             block.hi |= action.mask.hi
-            if action.flags & 16 == 0 {
-                if signal <= 64 { block.lo |= 1 << (signal - 1) }
-                else { block.hi |= 1 << (signal - 65) }
-            }
+            if action.flags & 16 == 0 { block.insert(signal) }
             return nil
         }
         return nil
@@ -126,8 +141,8 @@ struct SignalState {
         switch r.x8 {
         case 343: // sigpending
             return UserSpace.write(r.x0, 16) {
-                $0.storeWord(pending.lo, at: 0)
-                $0.storeWord(pending.hi, at: 8)
+                $0.storeWord(all.lo, at: 0)
+                $0.storeWord(all.hi, at: 8)
             } ? .value(0) : .error(14)
         case 340: // sigprocmask
             var next = block

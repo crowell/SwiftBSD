@@ -33,6 +33,7 @@ enum MemoryChecks {
               !UserSpace.accessible(extra, 1),
               !UserSpace.installMapping(extra, page, 3, nil, replacing: true)
         else { Console.failure("VM overlay") }
+        guard Scheduler.checkClockFailure(data) else { Console.failure("VM failed clock wait") }
 
         // Unmapping drops both the data and its zero-on-fork policy.
         guard UserSpace.change(extra, page, 3), UserSpace.write(extra, 1, { $0[0] = 0x7a }),
