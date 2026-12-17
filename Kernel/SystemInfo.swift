@@ -15,6 +15,54 @@ struct SystemInfo {
     static var bootEpoch: UInt64? { origin?.seconds }
     static var monotonicTicks: UInt64 { clock_ticks() &- clock.ticks }
 
+    #if FFCLOCK
+    // The scheduler owns this boot's single estimate. The kernel enters
+    // on one CPU with interrupts masked, so publishing the complete copy
+    // serializes readers and writers without another unsafe global.
+    struct FeedForwardClock {
+        // FreeBSD 15.2 sys/timeffc.h on LP64: bintime, update_ffcount,
+        // leapsec_next, period and two packed words of error/status/leaps.
+        // Preserve every byte, including the trailing byte of padding.
+        private var words = InlineArray<7, UInt64>(repeating: 0)
+
+        init() {
+            // The RTC supplies whole seconds at clock.ticks. ARM64 pairs
+            // CNTVCT with CNTFRQ. x86_64 uses the CPUID/PIT calibrated TSC.
+            // Match ffclock_reset_clock's even Q0.64 nominal period.
+            guard let epoch = clock.epoch, frequency != 0 else { return }
+            words[0] = epoch
+            words[2] = clock.ticks
+            words[4] = ((UInt64(1) << 63) / frequency) << 1
+            words[6] = 1 // FFCLOCK_STA_UNSYNC until a daemon supplies an estimate
+        }
+
+        mutating func call(_ r: UserFrame, uid: UInt64) -> ResultCode {
+            switch r.x8 {
+            case 241: // ffclock_getcounter
+                let counter = clock_ticks()
+                guard counter != 0 else { return .error(35) } // EAGAIN
+                return UserSpace.write(r.x0, 8) { $0.put(0, counter) } ? .value(0) : .error(14)
+            case 242: // ffclock_setestimate
+                guard uid == 0 else { return .error(1) } // PRIV_CLOCK_SETTIME before copyin
+                guard let next = UserSpace.read(r.x0, 56, { input in
+                    var value = InlineArray<7, UInt64>(repeating: 0)
+                    for i in 0..<value.count { value[i] = input.littleWord(at: i * 8) }
+                    return value
+                }) else { return .error(14) }
+                // The default feedback clock, scheduler, and absolute
+                // deadlines remain independent of the supplied parameters.
+                words = next
+                return .value(0)
+            case 243: // ffclock_getestimate
+                return UserSpace.write(r.x0, 56) { output in
+                    for i in 0..<words.count { output.put(i * 8, words[i]) }
+                } ? .value(0) : .error(14)
+            default: return .error(78)
+            }
+        }
+    }
+    #endif
+
     // Only the guest realtime clock is adjustable. Never touch the device
     // RTC or change the counter used for scheduling and resource accounting.
     // Seconds in the origin are a two's-complement time_t. Setting the wall
@@ -417,6 +465,9 @@ struct SystemInfo {
         case ifoffEnabled = 0x0400_0401_0402_0400, ifoffLoop = 0x0400_0401_0402_0401
         case ifoffOther = 0x0400_0401_0402_0402, ifoffBPF = 0x0400_0401_0402_0403
         case cpuSetSize = 0x0001_0407_0400, cpuSetMinimum = 0x0001_0407_0401
+        #if FFCLOCK
+        case ffclock = 0x0001_0405_0401, ffclockVersion = 0x0001_0408_0400_0400
+        #endif
         case racct = 0x0001_0406_0400
         case devctlQueue = 0x0006_0401_0400
         #if NETWORK
@@ -498,6 +549,10 @@ struct SystemInfo {
             case .osreldate: body("kern.osreldate")
             case .ident: body("kern.ident")
             case .build: body("kern.build_id")
+            #if FFCLOCK
+            case .ffclock: body("kern.features.ffclock")
+            case .ffclockVersion: body("kern.sysclock.ffclock.version")
+            #endif
             case .racct: body("kern.racct.enable")
             case .devname: body("kern.devname")
             case .pidMax: body("kern.pid_max")
@@ -599,6 +654,10 @@ struct SystemInfo {
             if Key.osreldate.withName({ name.equals($0) }) { return .osreldate }
             if Key.ident.withName({ name.equals($0) }) { return .ident }
             if Key.build.withName({ name.equals($0) }) { return .build }
+            #if FFCLOCK
+            if Key.ffclock.withName({ name.equals($0) }) { return .ffclock }
+            if Key.ffclockVersion.withName({ name.equals($0) }) { return .ffclockVersion }
+            #endif
             if Key.racct.withName({ name.equals($0) }) { return .racct }
             if Key.devname.withName({ name.equals($0) }) { return .devname }
             if Key.pidMax.withName({ name.equals($0) }) { return .pidMax }
@@ -635,6 +694,9 @@ struct SystemInfo {
             case .inet, .fibs, .currentFib, .tcpLog, .udpLog, .tcpExtensions, .tcpKeepalive,
                  .dropSynFin, .broadcastEcho, .dropRedirect, .logRedirect, .forward,
                  .sourceRoute, .acceptSource, .arpProxy: body(2, "I")
+            #endif
+            #if FFCLOCK
+            case .ffclock, .ffclockVersion: body(2, "I")
             #endif
             case .cpuSetSize, .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
                  .pidMax, .osreldate, .maxProc, .maxFiles,
@@ -776,6 +838,10 @@ struct SystemInfo {
             let result = reply(min(space, 256)) { complete = random(&$0) }
             return complete ? result : .error(5)
         case .console: return string("ttyu0,/ttyu0,")
+        #if FFCLOCK
+        case .ffclock: return number(1)
+        case .ffclockVersion: return number(2)
+        #endif
         case .racct:
             #if RACCT
             return number(1)

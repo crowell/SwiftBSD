@@ -12,6 +12,7 @@ import time
 
 
 # Fixed guest program names, source files and serial success markers.
+FFCLOCK = (("ffclock", "Tests/abi/ffclock.c"),)
 RCTL = (("rctl", "Tests/rctl.c"),)
 THREADS = (("pthread", "Tests/threads.c"),)
 IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"), ("socketat", "Tests/socketat.c"))
@@ -82,8 +83,11 @@ def verify_links(output):
 def run(argv, probes=THREADS):
     commands = [""]  # Accept /bin/sh at the single-user prompt.
     expected = [b"System halted"]
+    extra = " enabled" if probes is FFCLOCK else ""
+    if probes is FFCLOCK:
+        expected.append(b"ffclock calibration and shared estimate passed")
     for name, _ in probes:
-        commands.extend([f"/usr/bin/{name}-probe", f"echo {name}-status=$?"])
+        commands.extend([f"/usr/bin/{name}-probe{extra}", f"echo {name}-status=$?"])
         expected.extend([f"{name} probe passed".encode(), f"{name}-status=0".encode()])
     # Exercise real PT_INTERP placement for the six largest release ELF
     # layouts. Trace library resolution without starting any RPC services.
@@ -163,7 +167,7 @@ def run(argv, probes=THREADS):
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     action, _, suite = command.partition("-")
-    probes = {"": THREADS, "ipc": IPC, "abi": ABI, "rctl": RCTL}.get(suite)
+    probes = {"": THREADS, "ipc": IPC, "abi": ABI, "rctl": RCTL, "ffclock": FFCLOCK}.get(suite)
     if not probes or any(not name.isascii() or not name.isalnum() for name, _ in probes):
         raise SystemExit("Expected a known nonempty suite with alphanumeric probe names")
     if len(sys.argv) == 5 and action == "build":
@@ -171,4 +175,4 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 3 and action == "run":
         run(sys.argv[2:], probes)
     else:
-        raise SystemExit("usage: threads.py build[-ipc|-abi|-rctl] CLANG BASE.txz TEST.img | run[-ipc|-abi|-rctl] QEMU [flags...]")
+        raise SystemExit("usage: threads.py build[-ipc|-abi|-rctl] CLANG BASE.txz TEST.img | run[-ipc|-abi|-rctl|-ffclock] QEMU [flags...]")

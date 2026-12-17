@@ -228,6 +228,13 @@ gaps-xfce: $(OUT)/XfceGaps.img $(XFCE_IMAGE) $(MACHINE)
 	python3 -u Tools/desktop/smoke.py x86_64 --system --kernel $< --qemu "$(QEMU_X86)"
 	python3 -B Tools/abi/gaps.py .build/xfce/amd64/session.log
 
+.PHONY: smoke-ffclock
+$(OUT)/ffclock.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DFFCLOCK -emit-object $(KERNEL) -o $@
+$(OUT)/FeedForward.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/ffclock.o
+smoke-ffclock: $(OUT)/FeedForward.img $(OUT)/abi.img $(MACHINE)
+	python3 Tests/threads.py run-ffclock $(X86_DEVICES) $(X86_VOLUME) -nic none
+
 .PHONY: smoke-rctl
 $(OUT)/rctl.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DRACCT -emit-object $(KERNEL) -o $@

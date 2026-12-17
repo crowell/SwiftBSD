@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 387 | 11 | 16 |
-| native | arm64 | 414 | 384 | 11 | 19 |
+| native | amd64 | 414 | 390 | 11 | 13 |
+| native | arm64 | 414 | 387 | 11 | 16 |
 | legacy | amd64 | 85 | 6 | 0 | 79 |
 | legacy | arm64 | 85 | 3 | 0 | 82 |
 
@@ -159,9 +159,9 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 238 | `ktimer_gettime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 239 | `ktimer_getoverrun` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 240 | `nanosleep` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
-| 241 | `ffclock_getcounter` | absent | absent | — |
-| 242 | `ffclock_setestimate` | absent | absent | — |
-| 243 | `ffclock_getestimate` | absent | absent | — |
+| 241 | `ffclock_getcounter` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
+| 242 | `ffclock_setestimate` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
+| 243 | `ffclock_getestimate` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 244 | `clock_nanosleep` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 247 | `clock_getcpuclockid2` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 248 | `ntp_gettime` | partial | partial | [SystemInfo](../../Kernel/SystemInfo.swift) |

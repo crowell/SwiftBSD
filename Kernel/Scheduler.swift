@@ -234,6 +234,9 @@ struct Scheduler {
     private var armed: UInt64 = 0
     private var root = 0
     private var uuids = SystemInfo.UUIDGenerator()
+    #if FFCLOCK
+    private var feedForward = SystemInfo.FeedForwardClock()
+    #endif
 
     private mutating func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
         ProcessInfo.call(r) { rows, peers, includeThreads in
@@ -1284,6 +1287,10 @@ struct Scheduler {
                 if case .error(4) = check { task.process.signals.post(2) }
                 task.timeout = nil
                 result = check
+            #if FFCLOCK
+            case 241...243:
+                result = feedForward.call(r, uid: task.process.uid)
+            #endif
             case 122, 140, 176, 233:
                 let previous = SystemInfo.wall
                 result = task.process.dispatch(r)

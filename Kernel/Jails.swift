@@ -294,6 +294,9 @@ struct Jails {
              240, 244, 253, 289, 326, 331, 340, 341, 343, 345, 346, 360, 361, 376,
              416, 417, 421...423, 429, 431, 432, 456, 475, 477, 478, 489, 500,
              532, 551, 552, 554, 563, 570, 573, 592: return true
+        #if FFCLOCK
+        case 241, 243: return true // unprivileged reads, never setestimate
+        #endif
         case 487, 561: return r.x2 == .max // only the calling task
         case 5, 499:
             // Read-only opens. No creation or truncation.

@@ -513,6 +513,19 @@ check-stack: .build/xfce-system.o
 	python3 -B Tools/check-stack.py --objdump $(SWIFTBIN)llvm-objdump $< .build/x86_64/xfce-system.o
 
 # Keep the syscall survey out of release and ordinary benchmark images.
+.PHONY: smoke-ffclock smoke-ffclock-x86_64 check-ffclock
+.build/ffclock.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DFFCLOCK -emit-object $(KERNEL) -o $@
+.build/ffclock.elf: .build/ffclock.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/base-guest.o
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+smoke-ffclock: .build/ffclock.elf .build/abi.img $(QEMU_DEP)
+	python3 Tests/threads.py run-ffclock $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none
+smoke-ffclock-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-ffclock
+check-ffclock: smoke-ffclock smoke-ffclock-x86_64
+	python3 -B Tools/abi/reference.py arm64 $(REFERENCE_FLAGS) --only ffclock
+	python3 -B Tools/abi/reference.py amd64 $(REFERENCE_FLAGS) --only ffclock
+
 .PHONY: smoke-rctl smoke-rctl-x86_64 check-rctl
 .build/rctl.o: $(KERNEL) Arch/platform.h Makefile | .build
 	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DRACCT -emit-object $(KERNEL) -o $@
