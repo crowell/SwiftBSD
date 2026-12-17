@@ -71,8 +71,8 @@ the selection to the defaults plus any explicit `--include` options.
 
 Each CPU gets its own 320 MiB sparse disk with two snapshots,
 128 entries including directories, and a 1 MiB limit per file. Installing
-all three examples together left two free entries in the tested ARM64
-image. Check `df -i /data` and remove packages before trying others. The paths
+all three examples together left two free entries on each architecture.
+Check `df -i /data` and remove packages before trying others. The paths
 `/usr/local`, `/data/pkgdb` and `/data/cache` persist there. The release base
 remains read-only. Always sync before a quick reboot. Use a different
 `PACKAGE_DISK=.local/another-arm64.raw` for a new experiment. The package

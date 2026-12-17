@@ -97,24 +97,28 @@ The reference probes assert specific results, errors and side effects. A
 single probe can use many calls, and a successful return can still hide an
 untested error path.
 
-The `54d6f6b` survey used the 414 native slots in FreeBSD 15.2. The
-ABI volume contained 59 tests. The pthread and IPC volumes added four
-more for the stock comparisons. All 63 passed on SwiftBSD and FreeBSD
+The `a441a25` survey used the 414 native slots in FreeBSD 15.2. The
+ABI volume contained 62 tests. The pthread and IPC volumes added four
+more for the stock comparisons. All 66 passed on SwiftBSD and FreeBSD
 GENERIC on each architecture. Only the ABI volume contributes to the two
 runtime columns below. The numbers include calls that completed with
 an error in one invocation and returned a value in another.
 
 | CPU | Partial routes across profiles | Explicitly rejected | No route | Entered in ABI guest | Returned a value at least once |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| amd64 | 350 | 1 | 63 | 307 | 285 |
-| arm64 | 346 | 1 | 67 | 307 | 282 |
+| amd64 | 352 | 1 | 61 | 317 | 287 |
+| arm64 | 349 | 1 | 64 | 318 | 285 |
 
 Both diagnostic guests saw unsupported operations on `read`, `flock`,
 `sched_setscheduler`, `rtprio_thread`, `mmap` and `procctl`. A single
 unsupported option can set that flag even when other uses of the call work.
-The same stock release returns `ENOSYS` for `shmsys` and all three
-`ffclock_*` calls on both CPUs, plus `break`, `semsys` and `msgsys` on
-ARM64. The inventory keeps these missing dispatch paths visible.
+On both stock kernels, 12 missing routes also return `ENOSYS` for the
+tested inputs. These include `shmsys`, the three `ffclock_*` calls,
+`__setugid`, `nnpfs_syscall`, `afs3_syscall` and the five `rctl_*` calls.
+The last five depend on resource accounting being disabled in the guest.
+FreeBSD arm64 also returns `ENOSYS` for `break`, `semsys` and `msgsys`.
+The inventory keeps these missing paths visible. Optional modules and
+different boot settings can change results on stock kernels.
 
 The package suite runs separately on both architectures. It checks aliased
 file mappings, permissions and lifetime after close, fork and unlink.
@@ -132,6 +136,8 @@ creates a repository with `pkg repo`.
 | Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Volatile mounts support extended attributes, POSIX.1e ACLs, hard links, FIFOs and handle-based links. Handles require root. Hard links require owner or root. Descriptor execution is limited to ELF files. Chroot confines pathname and interpreter lookup. |
 | Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover legacy thread creation, atomic credential changes and timer profiling. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
 | IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. System V supports eight segments of up to 8 MiB each and eight attachments per process. POSIX shared memory supports 16 objects of up to 8 MiB each. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
+| Machine-specific operations | amd64 reads and sets the FS base. ARM64 `sysarch(ARM64_GUARD_PAGE)` enforces branch targets on BTI-capable CPUs across fork and protection changes. SwiftBSD leaves the BTI auxiliary-vector bit clear. SVE state is unsupported and `ARM64_GET_SVE_VL` returns `EINVAL`. |
+| Tracing | A process can use `ktrace` to enable and clear its own `KTRFAC_USER` records. The `utrace` probe checks FreeBSD version 1 headers, thread IDs, exact payloads and error handling. Other facilities, inherited traces, tracing another process and clearing all users of a trace file remain unsupported. |
 | Kernel discovery | FreeBSD `kldstat` enumerates the kernel image and actual built-in components. External FreeBSD kernel modules cannot load. |
 | Audit | Six BSM calls preserve process audit IDs, sessions, terminal IDs and masks. There is no audit event trail. |
 | Accounting | FreeBSD `lastcomm` reads per-process exit records. Integral RSS and block I/O counters remain zero. Records are skipped when the bounded log fills. |
@@ -141,11 +147,11 @@ creates a repository with `pkg repo`.
 
 ## Remaining interfaces
 
-The survey found 63 missing native routes common to the two architectures.
+The survey found 61 missing native routes common to the two architectures.
 The counts below group them by subsystem. `unmount` is a separate explicit
-rejection. ARM64 also lacks `sysarch` and the three CPU-specific gaps
-listed above. See the [generated inventory](Tools/abi/coverage.md) for
-current per-call status after the survey.
+rejection. ARM64 also lacks the three CPU-specific slots listed above.
+See the [generated inventory](Tools/abi/coverage.md) for current per-call
+status after the survey.
 
 | Subsystem | Common missing slots |
 | --- | ---: |
@@ -156,7 +162,7 @@ current per-call status after the survey.
 | Resource accounting and limits through rctl | 5 |
 | NFS, RPC TLS and other filesystem service hooks | 5 |
 | Dynamic kernel module operations and symbol lookup | 4 |
-| Process tracing, kernel tracing and user trace records | 4 |
+| Process tracing with `ptrace` and `pdptrace` | 2 |
 | SCTP | 4 |
 | Audit events and audit administration | 3 |
 | Feed-forward clock operations | 3 |
