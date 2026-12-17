@@ -6,6 +6,29 @@ FreeBSD's own `/sbin/init` runs as PID 1. Its runtime linker, libraries,
 `/etc/rc`, getty, PAM, login and shell run in hardware user mode. The
 kernel handles their system calls directly.
 
+## Boot Xfce with a browser and terminal
+
+On Apple silicon, install the Xcode command line tools, standalone QEMU
+with Cocoa and HVF, Python 3.9 or newer, OpenSSL, curl and zstd. From this
+checkout, launch a FreeBSD desktop with Dillo and Xfce Terminal already open.
+
+```sh
+python3 Tools/run.py --system --apps --bootstrap-swift --fetch
+```
+
+The first run can download a verified Swift toolchain to `.tools`, the pinned
+FreeBSD base and signed-catalogue packages. After setup, use
+`python3 Tools/run.py --system --apps`. Add `--arch x86_64` for the emulated
+Intel guest. For a temporary guest without a NIC or disk, omit `--system`.
+Use `--doctor` to check the host or `--smoke` to test headlessly with a
+disposable disk. See the [desktop guide](Tools/desktop/README.md).
+
+Try `uname -m` in Xfce Terminal and follow **About this browser** in Dillo.
+Press Return in the **host** terminal to sync and shut down. Only `/data`
+persists. The guest runs as root, and system mode can reach the host network.
+Use trusted content only. This is an experimental OS. See the
+[compatibility report and roadmap](COMPATIBILITY.md) before relying on it.
+
 ## Boot to a FreeBSD login
 
 On Apple silicon install Xcode command line tools and either QEMU or UTM
@@ -85,7 +108,7 @@ make xfce-system ACCEL=hvf
 ```
 
 This opens a local QEMU window and starts the stock FreeBSD Xfce session
-on the ARM64 Swift kernel. The panel launches Mousepad, Thunar and Settings.
+on the ARM64 Swift kernel. The panel launches Mousepad, Thunar, Settings, Xfce Terminal and Dillo.
 Press Enter in the launching terminal to shut down. The first boot downloads
 and verifies the package set. Later boots reuse the local image.
 
@@ -167,6 +190,10 @@ temporary services to host loopback and resolve a test name inside the guest.
 | `make check-network` | Stock ping, nc, local DNS, TCP streams and a checksummed HTTP download on both CPUs |
 | `make check-system` | Full rc, login, job control, ifconfig, gateway ping, disk write and shutdown on both CPUs |
 | `make check-threads` | Dynamically linked FreeBSD pthreads on both CPUs, including TLS, signals and timed waits |
+| `make check-abi` | FreeBSD libc probes in [Tests/abi](Tests/abi) on both CPUs |
+| `make check-ipc` | Descriptor passing, pseudoterminal I/O, foreground signals and a real shell |
+| `make check-vm-xfce` | All 32 desktop process slots with copy-on-write isolation on both CPUs |
+| `make gaps-xfce ACCEL=hvf`, `make gaps-xfce-x86_64` | Trace unsupported operations in real desktop applications |
 | `make check-xfce` | Stock Xfce windows, pixels, pointer and keyboard on both CPUs |
 | `make check-desktop` | QMP keyboard, pointer, pixels, window dragging, shell and poweroff on both CPUs |
 | `make check-notes` | Save in ARM64 Notes, cold boot the same disk on x86 and verify text in Notes and cat |
@@ -182,8 +209,10 @@ temporary services to host loopback and resolve a test name inside the guest.
   checked spans, fixed storage and `-no-allocations`. Assembly, firmware,
   DMA, page tables and serialized shared state remain trusted. See
   [the design notes](DESIGN.md).
-* One CPU runs up to 17 processes with 19 descriptors per process. The
-  physical frame pool is 256 MiB. Fork reserves private capacity and shares pages until a write.
+* One CPU runs up to 17 processes with 19 descriptors each in ordinary
+  profiles and 32 processes with 64 descriptors each in Xfce. The frame
+  pools are 256 and 640 MiB respectively. Both support 64 additional
+  thread contexts. Fork reserves capacity and shares pages until a write.
 * The custom data filesystem has 96 file or directory slots, 64 KiB per
   file and 6 MiB of payload. It uses two checksummed snapshots. UFS,
   ZFS, a writable root, package installation and persistent user accounts

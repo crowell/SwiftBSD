@@ -5,13 +5,18 @@ and a standalone QEMU build with HVF, Cocoa, ramfb, virtio-rng and QMP.
 The package tools need Python 3.9+, curl, OpenSSL and zstd.
 
 ```sh
-make xfce-system ACCEL=hvf
+python3 Tools/run.py --system --apps --fetch
 ```
 
-QEMU opens a native 1024×768 window. The **SwiftBSD** menu and the three
-icons beside it launch Text Editor (Mousepad), File Manager (Thunar) and
-Settings. Save files in `/data`, then press Enter in the launching terminal
-to sync the disk and shut down. Closing QEMU directly can lose unsaved work.
+QEMU opens a native 1024×768 window. With `--apps` the launcher opens Dillo on
+a local page and Xfce Terminal with FreeBSD `/bin/sh`. The **SwiftBSD**
+menu and the five icons beside it launch Text Editor (Mousepad), File
+Manager (Thunar), Settings, Terminal and Web Browser. Dillo is a small
+graphical HTML browser. Use simple pages that do not require JavaScript.
+Omit `--apps` for an empty desktop, or `--system` for an isolated session.
+Use `--arch x86_64` for emulation on Apple silicon. Save files in `/data`,
+then press Enter in the launching terminal to sync the disk and shut down.
+Closing QEMU directly can lose unsaved work.
 
 | Guest | FreeBSD rc, IPv4 and persistent storage | Single-user, temporary and offline |
 | --- | --- | --- |
@@ -42,9 +47,10 @@ framebuffer is software rendered with compositing off.
 
 **Use these images only for experiments.** The session runs as root.
 FreeBSD base and packages are read-only. Files saved in `/tmp` are lost
-on shutdown. The menu includes a small set of applications. File monitoring,
-thumbnail services, power management, session saving and some settings are
-unavailable. The kernel has a 17-process limit and partial libthr support.
+on shutdown. The menu includes a small set of applications. File monitoring
+via inotify covers temporary files and directories only. Thumbnail services,
+power management, session saving and some settings are unavailable. The
+Xfce kernel has a 32-process limit and partial libthr support.
 D-Bus and GTK may report missing services or file monitors on the guest serial
 console.
 
@@ -59,17 +65,32 @@ make smoke-xfce-x86_64
 
 The system tests use a temporary disk and restricted QEMU networking.
 They check late rc output, the IPv4 address and a disk write.
-Every headless test checks Xorg, the window manager property, actual session
-processes and rendered panel and wallpaper pixels. It clicks the panel to
-open Mousepad, types through QEMU's keyboard, checks the modified document
-title and opens Thunar and Settings. Interactive boots skip the injected
+The default smoke tests check Xorg, the window manager property, actual session
+processes and rendered panel and wallpaper pixels. They click the panel, check
+the Xfce Terminal child shell and type a command that changes its X11 title.
+They open Dillo, verify rendered start-page pixels, follow a local link,
+open Mousepad, type through QEMU's keyboard, check the modified document
+title and open Thunar and Settings. Interactive boots skip the injected
 input. Screenshots go to `.build/xfce/aarch64/xfce.ppm` and
 `.build/xfce/aarch64/xfce-input.ppm`. For x86_64, look under
 `.build/xfce/amd64/`.
 
-The desktop cache uses `desktop-selection.json` and `xfce.img`. Its package
+To test guest HTTP without external connectivity, use the following command
+after building the system profile. It serves one generated page at a random
+host loopback port and uses QEMU guest forwarding under `restrict=on`.
+The test checks the request, a random page title and rendered pixels.
+
+```sh
+python3 Tools/desktop/smoke.py arm64 --system --accel hvf --http
+```
+
+A headless `python3 Tools/run.py --system --smoke --apps` checks both
+applications open together and saves `xfce-desktop.ppm`. The normal
+headless test saves `xfce-terminal.ppm` and `xfce-browser.ppm` separately.
+
+The desktop cache uses `desktop-apps-selection.json` and `xfce.img`. Its package
 selection is separate from the smaller X11 probe. The tested ARM64 catalogue
-provided 143 packages (101.2 MiB compressed) for this selection. To rebuild
+provided 157 packages (111.3 MiB compressed) for this selection. To rebuild
 from cached, authenticated packages, use
 
 ```sh

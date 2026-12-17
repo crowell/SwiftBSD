@@ -174,11 +174,28 @@ The implemented libthr subset includes private waits and wakes, mutex and
 reader/writer locks, condition variables, semaphores, TLS, directed signals,
 suspend and wake, creation, exit and join. Process-shared locks,
 robust mutexes and full directed signal semantics are incomplete.
-The local transport supports FreeBSD credential messages for D-Bus. It
-does not transfer file descriptors. Temporary regular files support hard
-links for ICE authority locks.
+The local transport supports credential messages and bounded SCM_RIGHTS
+for regular files, pipes and selected device descriptors. Socket descriptors
+remain excluded to avoid reference cycles. The Xfce profile supports hard
+links on temporary files for ICE authority locks. Volatile mounts also
+support symlinks, advisory locks and explicit timestamp updates.
 
-The resource limits below describe the ordinary profiles. Xfce has 64
+FreeBSD inotify watches volatile files and directories. Each queued record
+owns its name so that a later rename cannot alter a pending event. The
+queue reserves space for an overflow marker. Watches on the read-only
+release, devices and persistent storage are unsupported.
+
+Pseudoterminal pairs have shared termios state, bounded input and output
+queues and a generation number. Interrupt, stop, resize and hangup signals
+are routed to the matching controlling terminal and foreground process group.
+Kqueue supports descriptor, user and relative timer events. Eventfd provides
+shared counter and semaphore modes. Interval timers currently support
+ITIMER_REAL. Alternate signal stacks and CPU contexts are per thread.
+Both libthr and the signal machinery run on one CPU.
+
+The resource limits below describe the ordinary profiles. Xfce has 32
+process slots. Its extra leaf tables occupy MiB 33 through 47 relative
+to the page table root, clear of DMA and firmware. Xfce has 64
 descriptors per process, 384 shared open descriptions, 64 pipe pairs and
 128 temporary entries of up to 128 KiB each.
 
@@ -189,6 +206,9 @@ descriptors per process, 384 shared open descriptions, 64 pipe pairs and
 | File descriptors | 19 per process and 128 shared open descriptions |
 | Pipes and Unix stream socket pairs | Four shared pairs with 16 KiB per direction, 16 pairs in the X11 profile |
 | Temporary volume | 32 slots shared by files and directories, up to 64 KiB per file |
+| Event queues | 32 queues with 64 registrations each |
+| Inotify | 16 instances, each with 24 watches and 32 queued records plus overflow |
+| Pseudoterminals | 8 pairs, 8 KiB queues in each direction |
 | Persistent data | 96 slots shared by files and directories, up to 64 KiB per file |
 
 ## Testing the boundaries

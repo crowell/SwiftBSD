@@ -1,0 +1,97 @@
+# FreeBSD compatibility
+
+SwiftBSD boots packaged FreeBSD 15.2 programs on its own Swift kernel. The
+working target is userland binary compatibility on arm64 and amd64. A
+production installation, arbitrary ports and existing FreeBSD kernel modules
+are outside the capabilities of these images.
+
+**Start with the [per-syscall inventory](Tools/abi/coverage.md).** It covers
+all native and legacy entries in the release table. Each partial entry links
+to its Swift dispatch site. A working program can still encounter missing
+features, and a working syscall can leave many flag combinations untested.
+No row implies full conformance.
+
+## What a boot demonstrates
+
+* FreeBSD's runtime linker and libc run the packaged binaries. The system
+  profile starts `/sbin/init`, runs `/etc/rc` under [site settings](Config/rc.conf)
+  and reaches getty, login and a real shell. Several services are disabled.
+* The Xfce profile logs in as root via the guest serial console. A host
+  launcher prepares a temporary home and starts Xorg, D-Bus and Xfce.
+  The applications come from FreeBSD packages. The panel layout, start
+  page, Xorg configuration and package selection are SwiftBSD-specific.
+* Graphical tests check X11 windows, processes, pixels and actual pointer
+  and keyboard events. They run commands through Xfce Terminal and follow
+  a link in Dillo. A separate HTTP test serves a generated response from
+  a controlled loopback endpoint. This leaves public web compatibility,
+  HTTPS interoperability and application security unproven.
+* Only the small `/data` filesystem survives shutdown. The boot volume
+  contains a read-only copy of the release files. The guest cannot yet
+  replace the system image through the normal FreeBSD upgrade process.
+
+## Reproduce failures and measure changes
+
+Run from the repository root. Run suites one at a time to keep test disks,
+logs and shared build artifacts separate.
+
+```sh
+make check-all
+make check-vm-full check-vm-xfce
+make check-abi
+make check-threads
+make check-ipc
+make check-network check-storage check-system
+make gaps-xfce ACCEL=hvf
+make gaps-xfce-x86_64
+python3 Tools/bench-boot.py --runs 3
+```
+
+Omit `ACCEL=hvf` on hosts without Apple ARM virtualization. The gap targets
+use a separate diagnostic build and run the full desktop test. They list
+unsupported operations by program. Prioritize missing operations that
+prevent a documented workload from completing. A feature probe with a
+working fallback can be lower priority. Save each guest's `session.log`
+before starting another desktop on that architecture.
+
+`make check-abi` cross-links [small C programs](Tests/abi) against the
+verified FreeBSD archive and stages them in temporary guest images. Add
+an alphanumeric file such as `Tests/abi/example.c` with a normal `main`.
+Check return values, errno, output memory and visible side effects. Print
+`example probe passed` and exit zero only after every assertion succeeds.
+For behavior that differs between environments, run the same input on a
+stock FreeBSD reference system and explicitly identify SwiftBSD-only
+expectations. An upstream ATF/Kyua run is still needed.
+
+## Remaining work, in priority order
+
+| Area | Next acceptance test |
+| --- | --- |
+| ABI correctness | Compare upstream libc, libthr, syscall and POSIX tests against the same stock release on both CPUs. Include error paths, ioctl and sysctl layouts, signal restart, descriptors, resource usage and VM protection flags. |
+| Security and users | Run Xfce and services as an unprivileged user. Check credential transitions, permission enforcement, Capsicum rights and capability mode with negative tests. Add jails, auditing and isolation tests before exposing services. |
+| VM and IPC | Run applications using shared mappings, POSIX and System V shared memory, robust process-shared mutexes and full kqueue filters. Stress teardown, descriptor reuse and memory pressure. |
+| Persistent system | Boot a writable standard filesystem and recover after a forced shutdown. Verify cross-CPU mounts, fsync and rename ordering, ownership, links, timestamps, package install, upgrade and rollback. UFS and ZFS remain unimplemented. |
+| Network | Exercise DHCP, IPv6, DNS, routing changes, real listeners, packet loss, TCP congestion and retransmission, and long-running service workloads. Current tests focus on static IPv4 and QEMU user networking. |
+| Scheduling and performance | Remove fixed process, thread and descriptor ceilings. Add synchronization around shared tables before enabling additional CPUs. Measure login, desktop paint, input latency, idle CPU and sustained workloads separately. |
+| Hardware and distribution | Validate ACPI, interrupts, time, PCI discovery, NVMe/AHCI, USB input, NICs, entropy and display on physical Intel systems. Then validate boot media, installation, updates and recovery on a published hardware matrix. QEMU UEFI is an emulation test. |
+
+FreeBSD kernel drivers and modules rely on internal kernel APIs, locking,
+memory management and object layouts. Reusing a FreeBSD executable does
+not establish that a FreeBSD kernel module can be loaded. Drivers require
+a port, a separate implementation or a deliberately supported compatibility
+layer.
+
+## Follow upstream
+
+The [CI workflow](.github/workflows/freebsd-abi.yml) checks the guest release
+and FreeBSD main on pushes, pull requests and weekly. It compares syscall
+numbers, names, flags and declaration digests. It also verifies the
+published inventory. See the [audit guide](Tools/abi/README.md) for local
+commands, JSON output, pin updates and limitations.
+
+For each release, keep the old guest pin while testing the new userland.
+Review changed calls, generated headers, struct offsets, ioctls, sysctls,
+ELF metadata and library behavior. Import or extend behavioral tests and
+compare both architectures. Only update the guest pins, package catalogues
+and compatibility claims after recording failures and resolving regressions.
+The automated check detects declaration drift. It cannot implement new
+features, detect every layout change or prove unchanged semantics.
