@@ -343,6 +343,26 @@ def check_editors(console):
     console.run("cat /data/nvim-keys /data/vim-keys", b"\nnvim keyboard test\nvim keyboard test\n")
 
 
+def verify_firefox(console):
+    console.run("df -hi /data && pkg info -e firefox && test -x /usr/local/bin/firefox")
+    console.run("test /usr/local/bin/libdeflate-gzip -ef /usr/local/bin/libdeflate-gunzip")
+    console.run("id messagebus && pkg check -d -a -q && pkg check -s -a -q")
+    console.run("sync")
+
+
+def install_firefox(console):
+    # Run the real pkg in a terminal child. Keep its long progress log off
+    # the bounded UART buffer and off the small volatile /tmp filesystem.
+    started = time.monotonic()
+    console.send("""xfce4-terminal --disable-server -x /bin/sh -c 'pkg install -y firefox >/data/firefox.log 2>&1; echo $? >/tmp/firefox-status' &""")
+    console.run("while ! test -s /tmp/firefox-status; do sleep 1; done")
+    console.run("tail -c 2048 /data/firefox.log", diagnostic=True)
+    console.run('test "$(cat /tmp/firefox-status)" = 0')
+    console.run("! grep -q 'Cannot install .*installed as .*pkgnew' /data/firefox.log")
+    print(f"Firefox installation in Xfce Terminal took {time.monotonic() - started:.2f} s", flush=True)
+    verify_firefox(console)
+
+
 def graphics(console, directory, args, http=None):
     if args.xfce:
         from session import prepare, launch, exercise, check_http
@@ -365,6 +385,9 @@ def graphics(console, directory, args, http=None):
                     if b"FreeBSD-ports repository update completed." in line:
                         print(line.decode(), f"({time.monotonic() - start:.2f} s)", flush=True)
                 catalogue_check(console)
+                if args.online_firefox:
+                    install_firefox(console)
+                    return
             else:
                 console.run("pkg update -f")
             console.run("pkg install -y tree jq")
@@ -450,7 +473,7 @@ def smoke(args, directory, work):
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
-        session.deadline = time.monotonic() + (1000 if args.online else 360 if args.xfce else 120)
+        session.deadline = time.monotonic() + (3600 if args.online_firefox else 1000 if args.online else 360 if args.xfce else 120)
         console = Console(session, reader, sender, started)
         try:
             if args.system:
@@ -477,6 +500,14 @@ def smoke(args, directory, work):
                 console.send("export MALLOC_CONF=retain:false,narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0")
                 console.send("export PKG_CONFIG_FILE=/packages/online.conf")
                 console.run("/usr/local/bin/pkg -vv", b"/usr/share/keys/pkg")
+            if args.reopen and args.online_firefox:
+                verify_firefox(console)
+                console.send("/sbin/reboot -pq")
+                console.until(b"System halted")
+                if guest.wait(timeout=10):
+                    raise RuntimeError("QEMU exited with an error")
+                print("PASS Firefox package integrity and cold boot")
+                return
             if args.packages and args.reopen:
                 console.run("cksum </data/large", b"3645778696 33554434")
                 console.run("rm /data/large")
@@ -541,6 +572,8 @@ def main():
     parser.add_argument("--data-disk", type=Path,
                         help="persistent data disk for interactive --system boots")
     parser.add_argument("--online", action="store_true")
+    parser.add_argument("--online-firefox", action="store_true",
+                        help="install Firefox and verify packages after reboot on a disposable disk")
     parser.add_argument("--packages", action="store_true", help="use the Xfce package image and persistent disk")
     parser.add_argument("--apps", action="store_true", help="open Dillo and Xfce Terminal together")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
@@ -548,6 +581,10 @@ def main():
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--qemu")
     args = parser.parse_args()
+    if args.online_firefox:
+        if not args.packages or args.hold or args.http:
+            parser.error("--online-firefox requires a disposable --packages desktop without --http")
+        args.online = True
     if args.packages:
         args.system = True
     package_disk_defaults(parser, args, PROJECT, args.hold)

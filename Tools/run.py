@@ -37,6 +37,8 @@ def parse(argv):
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--online", action="store_true",
                         help="guest pkg uses FreeBSD quarterly over HTTPS (interactive --packages default)")
+    source.add_argument("--online-firefox", action="store_true",
+                        help="with --packages --smoke, install Firefox from quarterly in Xfce Terminal")
     source.add_argument("--local", action="store_true",
                         help="use only staged packages and the offline package disk")
     parser.add_argument("--include", action="append", default=[], metavar="NAME",
@@ -62,6 +64,10 @@ def parse(argv):
     args = parser.parse_args(argv)
     apple = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
     args.arch = args.arch or ("arm64" if apple else "x86_64")
+    if args.online_firefox:
+        if not args.smoke or not args.packages:
+            parser.error("--online-firefox requires --packages --smoke")
+        args.online = True
     if (args.online or args.local) and not args.packages:
         parser.error("--online and --local require --packages")
     if args.online and args.include:
@@ -236,7 +242,7 @@ def boot(args, qemu, make):
         if args.disk_gib:
             launch.extend(["--disk-gib", str(args.disk_gib)])
         if args.online:
-            launch.append("--online")
+            launch.append("--online-firefox" if args.online_firefox else "--online")
     if args.apps:
         launch.append("--apps")
     if not args.smoke:

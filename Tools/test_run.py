@@ -152,6 +152,18 @@ class Runner(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 run.parse(invalid)
 
+    def test_firefox_requires_a_disposable_package_disk(self):
+        for flags in ([], ["--packages"], ["--smoke"], ["--packages", "--smoke", "--local"],
+                      ["--packages", "--smoke", "--include", "zip"]):
+            with self.assertRaises(SystemExit):
+                run.parse(["--online-firefox", *flags])
+        args = run.parse(["--packages", "--smoke", "--online-firefox"])
+        self.assertTrue(args.online)
+        launch = run.boot(args, "qemu", "make")[1]
+        self.assertIn("--online-firefox", launch)
+        self.assertNotIn("--hold", launch)
+        self.assertNotIn("--data-disk", launch)
+
     def test_apps_with_and_without_a_window(self):
         for options in (["--apps"], ["--apps", "--system", "--smoke"]):
             args = run.parse(options)
