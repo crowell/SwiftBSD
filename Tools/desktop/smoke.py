@@ -27,7 +27,7 @@ CHECKS = (
 )
 
 
-def command(args, directory, serial):
+def command(args, directory, serial, http=None):
     arm = args.arch == "arm64"
     out = BUILD if arm else BUILD / "x86_64"
     executable = "qemu-system-aarch64" if arm else "qemu-system-x86_64"
@@ -73,7 +73,11 @@ def command(args, directory, serial):
         subprocess.run([sys.executable, PROJECT / "Tools" / "data-disk.py", disk], check=True)
         nic = "virtio-net-device" if arm else "virtio-net-pci,disable-modern=on,addr=0x06"
         block = "virtio-blk-device" if arm else "virtio-blk-pci,disable-modern=on,addr=0x05"
-        flags += ["-netdev", "user,id=net0" + ("" if args.hold else ",restrict=on"),
+        net = "user,id=net0" + ("" if args.hold else ",restrict=on")
+        if http is not None:
+            # Only this guest destination may reach our ephemeral loopback server.
+            net += f",guestfwd=tcp:10.0.2.100:8080-tcp:127.0.0.1:{http.server_port}"
+        flags += ["-netdev", net,
                   "-device", nic + ",netdev=net0",
                   "-drive", f"if=none,id=storage,format=raw,file={disk}",
                   "-device", block + ",drive=storage,serial=SwiftBSD-data"]
@@ -217,14 +221,16 @@ def xeyes(console, directory):
     input_events(console, directory, frame)
 
 
-def graphics(console, directory, args):
+def graphics(console, directory, args, http=None):
     if args.xfce:
-        from session import prepare, launch, exercise
+        from session import prepare, launch, exercise, check_http
         prepare(console)
     start_xorg(console)
     if args.xfce:
         launch(console, directory)
-        if args.apps:
+        if http is not None:
+            check_http(console, directory, http)
+        elif args.apps:
             from session import open_desktop_apps
             open_desktop_apps(console, directory)
         elif not args.hold:
@@ -275,7 +281,11 @@ def smoke(args, directory, work):
             return fd
 
         reader, sender = fifo("uart.out"), fifo("uart.in")
-        argv = command(args, directory, work / "uart")
+        http = None
+        if args.http:
+            from session import local_server
+            http = local_server(stack)
+        argv = command(args, directory, work / "uart", http)
         started = time.monotonic()
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
@@ -308,7 +318,7 @@ def smoke(args, directory, work):
             for line, prefix in CHECKS:
                 console.run("/usr/local/" + line, b"\n" + prefix)
             if args.x11:
-                graphics(console, directory, args)
+                graphics(console, directory, args, http)
             elif args.diagnose:
                 diagnose(console)
             if args.hold and guest.poll() is not None:
@@ -341,6 +351,8 @@ def main():
     parser.add_argument("--x11", action="store_true", help="start Xorg and verify real client pixels")
     parser.add_argument("--diagnose", action="store_true", help="also print unscored Xfce session failures")
     parser.add_argument("--system", action="store_true", help="boot multiuser rc with virtio storage and IPv4")
+    parser.add_argument("--http", action="store_true",
+                        help="with --system, test Dillo against a temporary HTTP server on host loopback")
     parser.add_argument("--data-disk", type=Path, default=PROJECT / ".local/data.raw",
                         help="persistent data disk for interactive --system boots")
     parser.add_argument("--apps", action="store_true", help="open Dillo and Xfce Terminal together")
@@ -349,6 +361,8 @@ def main():
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--qemu")
     args = parser.parse_args()
+    if args.http and (not args.system or args.hold or args.apps):
+        parser.error("--http requires a headless --system boot without --apps")
     if args.vnc is not None and (not args.hold or not 0 <= args.vnc <= 99):
         parser.error("--vnc requires --hold and a display number between 0 and 99")
     if args.system:

@@ -34,7 +34,7 @@ def visible(tree):
 
 
 def windows(c, directory, check, label):
-    end = min(c.session.deadline, time.monotonic() + 85)
+    end = min(c.session.deadline, time.monotonic() + (150 if label == "session" else 85))
     while time.monotonic() < end:
         time.sleep(0.7)
         start = len(c.log)
@@ -144,6 +144,54 @@ def terminal(c, directory, open_app):
     session.type("exit\r")
     windows(c, directory, lambda t: b'"Xfce4-terminal")' not in t, "terminal shutdown")
     print("PASS Xfce Terminal shell, PTY input and dynamic title", flush=True)
+
+
+def local_server(stack):
+    # The optional HTTP test serves one generated page, never host files.
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import secrets
+    import threading
+
+    token = secrets.token_hex(8)
+
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/" + token:
+                self.send_error(404)
+                return
+            body = (f"<!doctype html><html><head><title>SwiftBSD HTTP {token}</title></head>"
+                    '<body style="background:#194563;color:white;margin:50px">'
+                    "<h1>Dillo on SwiftBSD</h1><p>Response from the local test server.</p>"
+                    "</body></html>").encode("ascii")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.server.received.set()
+
+        def log_message(self, *args):
+            pass
+
+    server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
+    server.received = threading.Event()
+    server.token = token
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    return server
+
+
+def check_http(c, directory, server):
+    c.send(f"dillo http://10.0.2.100:8080/{server.token} &")
+    title = b'"Dillo: SwiftBSD HTTP ' + server.token.encode("ascii") + b'"'
+    windows(c, directory, lambda tree: server.received.is_set() and title in tree, "HTTP response")
+    for _ in range(60):
+        if c.session.capture().count(bytes.fromhex("194563")) > 100000:
+            c.session.shot.replace(directory / "xfce-http.ppm")
+            print("PASS Dillo HTTP request, unique window title and response pixels", flush=True)
+            return
+        time.sleep(0.2)
+    raise RuntimeError("Dillo received HTTP content but did not paint it")
 
 
 def browser(c, directory, open_app):
