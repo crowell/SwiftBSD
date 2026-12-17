@@ -828,12 +828,88 @@ enum UserSpace {
         return pa == zeroPage || (pa >= pool && pa < poolEnd && backing & external == 0)
     }
 
+    // The last 14 MiB before the frame pool are already supervisor-mapped
+    // on both CPUs. The UEFI map uses root + [48,49) MiB. This optional
+    // md provider never aliases a page table, DMA buffer or regular frame.
+    private static let swapStart = root + (50 << 20)
+    private static func onSwap(_ pa: UInt64) -> Bool { pa >= swapStart && pa < pool }
+
+    // Memory-backed swap stays directly addressable. Replacing a page
+    // changes its PA in both views, never its permissions. The active
+    // mapping obeys break-before-make, inactive roots flush on activation.
+    private static func relocate(_ leaf: UInt64, to fresh: UInt64) {
+        let bits = RAM.get(leaf)
+        let backing = RAM.get(leaf + tableBytes)
+        precondition(backing & (anonymous | external | UserPage.executable) == anonymous)
+        let active = leaf >= leaves && leaf - leaves < tableBytes
+        let va = active ? (leaf - leaves) / 8 * page : 0
+        RAM.copy(from: backing & addressMask, to: fresh, count: page)
+        RAM.set(leaf, 0)
+        RAM.set(leaf + tableBytes, 0)
+        if active { flush_page(va, alias + va) }
+        RAM.set(leaf + tableBytes, backing & ~addressMask | fresh)
+        RAM.set(leaf, bits & 1 != 0 ? bits & ~addressMask | fresh : bits)
+        if active { flush_page(va, alias + va) }
+    }
+
+    private static func pageOut(_ leaf: UInt64) {
+        let backing = RAM.get(leaf + tableBytes)
+        guard backing & (anonymous | heap | external | UserPage.executable) == anonymous else { return }
+        let pa = backing & addressMask
+        guard pa >= pool, pa < poolEnd, RAM.get(leaf) & (wired | copyOnWrite | sharedReadOnly) == 0,
+              unsafe !frames.shared(frameIndex(pa)) else { return }
+        let index = SwapDevice.take(leaf)
+        relocate(leaf, to: swapStart + UInt64(index) * page)
+        unsafe frames.release(frameIndex(pa))
+    }
+
+    private static func pageIn(_ leaf: UInt64, _ pa: UInt64) {
+        relocate(leaf, to: acquire())
+        SwapDevice.release(Int((pa - swapStart) / page), leaf: leaf)
+    }
+
+    // An allocation that would fail can reclaim private anonymous pages
+    // without reducing the COW credits reserved for future user writes.
+    private static func reclaim(_ requested: Int) -> Bool {
+        guard SwapDevice.remaining >= requested - free else { return false }
+        for index in 0..<Int(pidMax) {
+            let table = base(index)
+            for i in (AnonymousMemory.lowerBound / page)..<pageCount(table) {
+                pageOut(table + i * 8)
+                if free >= requested { return true }
+                if SwapDevice.remaining == 0 { return false }
+            }
+        }
+        return false
+    }
+
+    static func swap(enabling: Bool, force: Bool = false) -> ResultCode {
+        if enabling {
+            guard !SwapDevice.active else { return .error(16) }
+            precondition(swapStart + UInt64(SwapDevice.blocks) * page == pool)
+        } else {
+            guard SwapDevice.active else { return .error(22) }
+            // Force waives the low-water reserve, never physical capacity.
+            // The full preflight guarantees all or nothing, including
+            // pages belonging to sleeping processes and protected pages.
+            guard free >= SwapDevice.used + (force ? 0 : 2) else { return .error(12) }
+            for i in 2..<SwapDevice.blocks {
+                let leaf = SwapDevice.owner(i)
+                if leaf != 0 { pageIn(leaf, swapStart + UInt64(i) * page) }
+            }
+        }
+        SwapDevice.enable(enabling)
+        return .value(0)
+    }
+
     private static func release(_ slot: UInt64) {
         let backing = RAM.get(slot + tableBytes)
         if backing & addressMask == zeroPage {
             unsafe frames.releaseZero()
         } else if charged(backing) {
             unsafe frames.release(frameIndex(backing & addressMask))
+        } else if onSwap(backing & addressMask) {
+            SwapDevice.release(Int(((backing & addressMask) - swapStart) / page), leaf: slot)
         } else {
             accountAlias(backing, adding: false)
         }
@@ -863,7 +939,7 @@ enum UserSpace {
         let table = leaves + tableBytes
         for i in 0..<pageCount(leaves) {
             let old = RAM.get(table + i * 8)
-            if charged(old) || (forFork && old & UserPage.zeroOnFork != 0) { count += 1 }
+            if charged(old) || (forFork && (old & UserPage.zeroOnFork != 0 || onSwap(old & addressMask))) { count += 1 }
         }
         return count
     }
@@ -936,6 +1012,16 @@ enum UserSpace {
             if Platform.inImage(old & addressMask) && old & UserPage.zeroOnFork != 0 {
                 unsafe frames.reserveZero()
                 bind(to, zeroPage, bits == UserPage.inaccessible ? 0 : 1, inherit: old)
+                continue
+            }
+            // A memory disk page has one owner. Fork gives the child a
+            // normal frame and never installs a second alias of the slot.
+            if onSwap(old & addressMask) {
+                let fresh = acquire()
+                if old & UserPage.zeroOnFork != 0 { RAM.zero(fresh, page) }
+                else { RAM.copy(from: old & addressMask, to: fresh, count: page) }
+                RAM.set(to + tableBytes, old & ~addressMask | fresh)
+                RAM.set(to, bits & 1 != 0 ? bits & ~addressMask | fresh : bits)
                 continue
             }
             if old & addressMask == zeroPage || !charged(old) {
@@ -1351,7 +1437,7 @@ enum UserSpace {
         } else if prot == 0 {
             reserve(address, limit, marker: uncommitted)
         } else {
-            guard pages <= free else { outOfMemory(); return false }
+            guard pages <= free || reclaim(pages) else { outOfMemory(); return false }
             if pages >= 16 { mapZero(address, limit, prot, tag: anonymous) }
             else { map(address, limit, prot, tag: anonymous) }
             flush_tlb()
@@ -1471,8 +1557,21 @@ enum UserSpace {
     static func advise(_ address: UInt64, _ count: UInt64, behavior: UInt64) -> ResultCode {
         if behavior == 10 { return .error(45) } // MADV_PROTECT needs procctl
         guard behavior < 10, address <= end, count <= end - address else { return .error(22) }
-        // The remaining advice concerns read-ahead, pageout, writeback and
-        // core dumping. All pages are resident and private on this pager.
+        if (behavior == 3 || behavior == 4) && SwapDevice.active && count != 0 {
+            var va = address & ~mask
+            while va < address + count {
+                let leaf = slot(va)
+                if behavior == 4 { // MADV_DONTNEED
+                    if SwapDevice.remaining == 0 { break }
+                    pageOut(leaf)
+                } else { // MADV_WILLNEED
+                    if free == 0 { break }
+                    let pa = RAM.get(leaf + tableBytes) & addressMask
+                    if onSwap(pa) { pageIn(leaf, pa) }
+                }
+                va += page
+            }
+        }
         guard behavior == 5 else { return .value(0) }
         var va = address & ~mask
         let limit = (address + count + mask) & ~mask
@@ -1482,7 +1581,8 @@ enum UserSpace {
             let pa = old & addressMask
             // MADV_FREE can discard anonymous memory only. Never discard an
             // ELF page, private file data, guard, trampoline or device page.
-            if old & (anonymous | UserPage.executable) == anonymous && pa != zeroPage && RAM.get(leaf) & wired == 0 {
+            if old & (anonymous | UserPage.executable) == anonymous && pa != zeroPage &&
+               RAM.get(leaf) & wired == 0 && (!onSwap(pa) || free > 0) {
                 let bits = RAM.get(leaf)
                 let prot: UInt64 = bits == UserPage.inaccessible ? 0 :
                     (permits(bits, writing: true) || bits & copyOnWrite != 0 ? 3 : 1)
@@ -1542,7 +1642,8 @@ enum UserSpace {
                 if bits == uncommitted && prot != 0 {
                     newBytes += page
                     copies += 1
-                } else if prot == 3 && Platform.inImage(backing & addressMask) {
+                } else if (prot == 3 && Platform.inImage(backing & addressMask)) ||
+                          (prot == 5 && onSwap(backing & addressMask)) {
                     copies += 1
                 }
                 guard copies <= free else { failure(12); return false }
@@ -1574,6 +1675,11 @@ enum UserSpace {
                     release(slot(va))
                 }
             } else if RAM.get(slot(va)) != UserPage.guardEntry && RAM.get(slot(va)) != uncommitted {
+                // Executable pages must remain in normal frames.
+                if prot == 5 {
+                    let pa = RAM.get(slot(va) + tableBytes) & addressMask
+                    if onSwap(pa) { pageIn(slot(va), pa) }
+                }
                 #if arch(arm64)
                 // Clean before removing write access and invalidate the
                 // instruction cache once, after publishing all new leaves.
@@ -1614,7 +1720,7 @@ enum UserSpace {
                             let fresh = acquire()
                             RAM.copy(from: pa, to: fresh, count: page)
                             bind(slot(va), fresh, prot, inherit: backing)
-                        } else if unsafe pa == zeroPage || frames.shared(frameIndex(pa)) {
+                        } else if unsafe pa == zeroPage || (!onSwap(pa) && frames.shared(frameIndex(pa))) {
                             RAM.set(slot(va) + tableBytes, backing & ~UserPage.executable)
                             RAM.set(slot(va), entry(pa, 1) | copyOnWrite)
                         } else {

@@ -474,6 +474,7 @@ struct SystemInfo {
         case maxProc = 0x10006, maxFiles = 0x10007, argMax = 0x10008, groups = 0x10012
         case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
+        case swapTotal = 0x20400, swapCount = 0x20401, swapInfo = 0x20402, firstSwap = 0x204020000
         case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
         case mac = 0x0400_0401, macVersion = 0x0400_0401_0400, macLabeled = 0x0400_0401_0401
         case ifoff = 0x0400_0401_0402
@@ -575,6 +576,10 @@ struct SystemInfo {
             case .cpuSetSize: body("kern.sched.cpusetsize")
             case .cpuSetMinimum: body("kern.sched.cpusetsizemin")
             case .ncpu: body("hw.ncpu")
+            case .swapTotal: body("vm.swap_total")
+            case .swapCount: body("vm.nswapdev")
+            case .swapInfo: body("vm.swap_info")
+            case .firstSwap: body("vm.swap_info.0")
             case .availPages: body("hw.availpages")
             case .devctlQueue: body("hw.bus.devctl_queue")
             #if NETWORK
@@ -649,6 +654,10 @@ struct SystemInfo {
             }
             if Key.rootMountHold.withName({ name.equals($0) }) { return .rootMountHold }
             if Key.localBase.withName({ name.equals($0) }) { return .localBase }
+            if name.equals("vm.swap_total") { return .swapTotal }
+            if name.equals("vm.nswapdev") { return .swapCount }
+            if name.equals("vm.swap_info") { return .swapInfo }
+            if name.equals("vm.swap_info.0") { return .firstSwap }
             if name.equals("hw.availpages") { return .availPages }
             if name.equals("security.mac.ifoff") { return .ifoff }
             if name.equals("security.mac.ifoff.enabled") { return .ifoffEnabled }
@@ -694,10 +703,12 @@ struct SystemInfo {
 
         func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
             switch self {
-            case .mac, .ifoff: body(1, "N")
+            case .mac, .ifoff, .swapInfo: body(1, "N")
+            case .firstSwap: body(5, "S,xswdev")
+            case .swapCount: body(2, "I")
             case .ifoffEnabled, .ifoffLoop, .ifoffOther, .ifoffBPF: body(2, "I")
             case .cpuSetMinimum, .macVersion: body(6, "IU")
-            case .macLabeled: body(9, "QU")
+            case .macLabeled, .swapTotal: body(9, "QU")
             case .availPages: body(7, "L")
             case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
@@ -846,6 +857,21 @@ struct SystemInfo {
             }
             if r.x4 != 0, case .value = result { MACInterface.active = policy }
             return result
+        case .swapTotal: return number(SwapDevice.active ? UInt64(SwapDevice.blocks) * 4096 : 0, 8)
+        case .swapCount: return number(SwapDevice.active ? 1 : 0)
+        case .swapInfo: return .error(22) // the handler requires an index
+        case .firstSwap:
+            guard SwapDevice.active else { return .error(2) }
+            // FreeBSD LP64 struct xswdev, version 2. Device zero in the
+            // list is md1. Report actual occupied slots, excluding labels.
+            let words: InlineArray<4, UInt64> = [
+                2, SwapDevice.id, UInt64(SwapDevice.blocks) << 32, UInt64(SwapDevice.used)
+            ]
+            return reply(32) { data in
+                for i in 0..<data.count {
+                    data[i] = UInt8(truncatingIfNeeded: words[i / 8] >> ((i % 8) * 8))
+                }
+            }
         case .macVersion: return number(6)
         case .macLabeled: return number(0, 8) // no policy labels any object
         case .random: // KERN_ARND
@@ -907,6 +933,7 @@ struct SystemInfo {
         case .devname:
             guard r.x5 == 8 else { return .error(22) }
             guard let device = UserSpace.read(r.x4, 8, { $0.littleWord(at: 0) }) else { return .error(14) }
+            if device == SwapDevice.id { return string("md1") }
             guard device == 34 else { return .error(2) }
             return string("ttyu0")
         case .pidMax: return number(UserSpace.pidMax)

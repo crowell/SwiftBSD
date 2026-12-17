@@ -5,6 +5,7 @@ enum MemoryChecks {
     #if XFCE
     static func run() {
         let initial = UserSpace.availableFrames
+        swap(base: AnonymousMemory.highStart, initial: initial)
         #if PACKAGES
         let first = AnonymousMemory.highStart
         let length: UInt64 = 192 << 20
@@ -163,6 +164,7 @@ enum MemoryChecks {
         #if arch(x86_64)
         heap(base: base, page: page, initial: initial)
         #endif
+        swap(base: base, initial: initial)
         wiring(base: base, page: page, initial: initial)
         exhaustion(base: base, page: page, initial: initial)
         #if FULL_BASE
@@ -338,6 +340,43 @@ enum MemoryChecks {
     }
     #endif
 
+    private static func swap(base: UInt64, initial: Int) {
+        let page: UInt64 = 4096
+        let size = 3 * page
+        guard case .value = UserSpace.swap(enabling: true),
+              UserSpace.populate(base, size, 3),
+              UserSpace.write(base, size, { $0.update(repeating: 0xa5) }),
+              case .value = UserSpace.advise(base, size, behavior: 4),
+              SwapDevice.used == 3, UserSpace.availableFrames == initial,
+              UserSpace.inheritZero(base, page),
+              UserSpace.change(base + page, page, 1),
+              UserSpace.clone(into: 1), UserSpace.availableFrames == initial - 3
+        else { Console.failure("VM swap debit") }
+        UserSpace.activate(1)
+        guard UserSpace.read(base, 1, { $0[0] }) == 0,
+              UserSpace.read(base + page, 1, { $0[0] }) == 0xa5,
+              !UserSpace.write(base + page, 1, { $0[0] = 1 }),
+              UserSpace.write(base + 2 * page, 1, { $0[0] = 1 })
+        else { Console.failure("VM swap fork") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.read(base + 2 * page, 1, { $0[0] }) == 0xa5,
+              case .value = UserSpace.advise(base, page, behavior: 3),
+              SwapDevice.used == 2, UserSpace.availableFrames == initial - 1,
+              UserSpace.change(base + page, page, 3),
+              UserSpace.write(base + page, 1, { $0[0] = 0x5a }),
+              UserSpace.change(base + page, page, 5), UserSpace.executable(base + page),
+              !UserSpace.write(base + page, 1, { $0[0] = 0 }),
+              UserSpace.read(base + page, 1, { $0[0] }) == 0x5a,
+              SwapDevice.used == 1, UserSpace.availableFrames == initial - 2,
+              case .value = UserSpace.advise(base + 2 * page, page, behavior: 5),
+              SwapDevice.used == 0, UserSpace.availableFrames == initial - 3,
+              UserSpace.read(base + 2 * page, 1, { $0[0] }) == 0,
+              UserSpace.change(base, size, nil), UserSpace.availableFrames == initial,
+              case .value = UserSpace.swap(enabling: false)
+        else { Console.failure("VM swap promotion") }
+    }
+
     private static func exhaustion(base: UInt64, page: UInt64, initial: Int) {
         let owners = Int(UserSpace.pidMax) - 1
         let pages = initial / owners
@@ -398,6 +437,19 @@ enum MemoryChecks {
         guard !UserSpace.accessible(base + page, 1), UserSpace.change(base + page, page, 3),
               UserSpace.read(edge, 2, { $0[0] == 0x41 && $0[1] == 0x42 }) == true,
               UserSpace.availableFrames == 0 else { Console.failure("VM parent isolation") }
+        // The next allocation would fail without swap. Reclaim one
+        // private page. Forced swapoff may not discard that page, even
+        // with no ordinary frames left. Retry after releasing one frame.
+        guard case .value = UserSpace.swap(enabling: true),
+              UserSpace.populate(base + size, page, 3),
+              UserSpace.availableFrames == 0, SwapDevice.used == 1,
+              case .error(12) = UserSpace.swap(enabling: false, force: true),
+              SwapDevice.used == 1, SwapDevice.active,
+              UserSpace.change(base + size, page, nil),
+              case .value = UserSpace.swap(enabling: false, force: true),
+              SwapDevice.used == 0, !SwapDevice.active, UserSpace.availableFrames == 0,
+              UserSpace.read(edge, 2, { $0[0] == 0x41 && $0[1] == 0x42 }) == true
+        else { Console.failure("VM swap at capacity") }
         for index in 1..<owners { UserSpace.destroy(index) }
         guard UserSpace.availableFrames == initial - pages, UserSpace.change(base, size, nil),
               UserSpace.availableFrames == initial else { Console.failure("VM reservation cleanup") }

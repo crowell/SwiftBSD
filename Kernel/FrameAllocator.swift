@@ -71,3 +71,44 @@ struct FrameAllocator {
         }
     }
 }
+
+// A dedicated 14 MiB memory disk. Reserve the first 8 KiB for the
+// disk label as swaponsomething() does. A page has exactly one owner,
+// identified by its kernel leaf address. No user pointer or device
+// contents ever select a mapping. Only VM operations mutate this table.
+enum SwapDevice {
+    static let id: UInt64 = 42
+    static let blocks = 3584
+    static let usable = blocks - 2
+
+    nonisolated(unsafe) private static var owners = InlineArray<3584, UInt64>(repeating: 0)
+    nonisolated(unsafe) private static var cursor = 2
+    nonisolated(unsafe) private static var enabled = false
+    nonisolated(unsafe) private static var count = 0
+    static var active: Bool { unsafe enabled }
+    static var used: Int { unsafe count }
+    static var remaining: Int { active ? usable - used : 0 }
+
+    static func enable(_ on: Bool) {
+        precondition(used == 0)
+        unsafe enabled = on
+    }
+
+    static func owner(_ index: Int) -> UInt64 { unsafe owners[index] }
+
+    static func take(_ leaf: UInt64) -> Int {
+        precondition(remaining > 0 && leaf != 0)
+        var i = unsafe cursor
+        while owner(i) != 0 { i = i + 1 < blocks ? i + 1 : 2 }
+        unsafe owners[i] = leaf
+        unsafe cursor = i + 1 < blocks ? i + 1 : 2
+        unsafe count += 1
+        return i
+    }
+
+    static func release(_ index: Int, leaf: UInt64) {
+        precondition(used > 0 && leaf != 0 && owner(index) == leaf)
+        unsafe owners[index] = 0
+        unsafe count -= 1
+    }
+}

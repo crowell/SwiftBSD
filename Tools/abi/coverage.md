@@ -11,10 +11,10 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 396 | 12 | 6 |
-| native | arm64 | 414 | 393 | 12 | 9 |
-| legacy | amd64 | 85 | 6 | 0 | 79 |
-| legacy | arm64 | 85 | 3 | 0 | 82 |
+| native | amd64 | 414 | 398 | 12 | 4 |
+| native | arm64 | 414 | 395 | 12 | 7 |
+| legacy | amd64 | 85 | 7 | 0 | 78 |
+| legacy | arm64 | 85 | 4 | 0 | 81 |
 
 ## Native calls
 
@@ -80,7 +80,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 81 | `getpgrp` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 82 | `setpgid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 83 | `setitimer` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
-| 85 | `swapon` | absent | absent | — |
+| 85 | `swapon` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 86 | `getitimer` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 89 | `getdtablesize` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 90 | `dup2` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -411,7 +411,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 579 | `aio_readv` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 580 | `fspacectl` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 581 | `sched_getcpu` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
-| 582 | `swapoff` | absent | absent | — |
+| 582 | `swapoff` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 583 | `kqueuex` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 584 | `membarrier` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 585 | `timerfd_create` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
@@ -517,7 +517,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 396 | `statfs` | absent | absent | — |
 | 397 | `fstatfs` | absent | absent | — |
 | 398 | `fhstatfs` | absent | absent | — |
-| 424 | `swapoff` | absent | absent | — |
+| 424 | `swapoff` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 434 | `_umtx_lock` | absent | absent | — |
 | 435 | `_umtx_unlock` | absent | absent | — |
 | 482 | `shm_open` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |

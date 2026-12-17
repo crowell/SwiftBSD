@@ -369,6 +369,12 @@ struct Process {
         case 17:
             return UserSpace.resizeBreak(r.x0, usage: &memory, resources: resources, wireFuture: wireFuture)
         #endif
+        case 85, 424, 582: // swapon, freebsd13_swapoff, swapoff
+            guard uid == 0 && jid == 0 else { return .error(1) }
+            let flags = r.x8 == 582 ? UInt32(truncatingIfNeeded: r.x1) : 0
+            guard flags <= 1 else { return .error(22) }
+            if case .error(let error) = fs.swapTarget(r.x0, enabling: r.x8 == 85) { return .error(error) }
+            return UserSpace.swap(enabling: r.x8 == 85, force: flags == 1)
         case 300...309, 337, 444: return KernelModules.call(r, uid: uid)
         case 36: // sync
             #if STORAGE

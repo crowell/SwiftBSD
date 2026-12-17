@@ -101,6 +101,10 @@ def run(argv, probes=THREADS):
         commands.extend(["/sbin/kldstat -v", "echo kldstat-status=$?",
                          "/sbin/kldstat -m swiftbsd/pty", "echo modstat-status=$?"])
         expected.extend([b"kldstat-status=0", b"modstat-status=0"])
+        commands.extend(["/sbin/swapon /dev/md1", "echo swapon-status=$?",
+                         "/usr/sbin/swapinfo -k", "echo swapinfo-status=$?",
+                         "/sbin/swapoff /dev/md1", "echo swapoff-status=$?"])
+        expected.extend([b"swapon-status=0", b"swapinfo-status=0", b"swapoff-status=0"])
         commands.extend(["/usr/bin/nfsstat -z", "echo nfsstat-status=$?"])
         expected.extend([b"nfsstat-status=0", b"Rpc Counts:", b"Server Info:"])
         for path in LINK_TARGETS:
@@ -162,6 +166,8 @@ def run(argv, probes=THREADS):
         if (b"Contains modules:" not in verbose or b"swiftbsd/pty" not in verbose or
                 not any(line.split() == [b"1", b"1", b"swiftbsd/pty"] for line in module.splitlines())):
             raise SystemExit("Missing kernel or built-in driver in kldstat output")
+        if not any(line.split() == [b"/dev/md1", b"14336", b"0", b"14336", b"0%"] for line in lines):
+            raise SystemExit("swapinfo did not report the empty memory disk")
         verify_links(output)
     if code or not sent or missing:
         raise SystemExit(f"Guest checks failed (QEMU status {code}, missing {missing})")

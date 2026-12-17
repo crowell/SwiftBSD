@@ -50,6 +50,7 @@ by the optimizer. It cannot establish a bound on nested call depth.
 | --- | --- | --- |
 | Kernel text | `0x40200000` | `0x10000000` |
 | Page table region | `0x44000000` | `0x14000000` |
+| Optional md1 swap, 14 MiB | `0x47200000` | `0x17200000` |
 | User frame pool, 256 MiB | `0x48000000` | `0x18000000` |
 | Supervisor virtual alias of active user space | `0x58000000` | `0x80000000` |
 | Full release volume, up to 1 GiB | `0x80000000` | `0x40000000` |
@@ -78,6 +79,18 @@ range before separating any shared pages. A single owner can restore
 write access without copying. Other writers get a private 4 KiB copy.
 The allocator reserves space at fork for all possible writers. Each
 `INHERIT_ZERO` mapping in the child starts with zero contents.
+
+Root can enable the dedicated RAM disk with `swapon /dev/md1` and inspect
+it with `swapinfo -k`. It uses 14 MiB of the gap between the firmware map
+and the frame pool, with two pages reserved for the disk label. Under
+anonymous allocation pressure or `MADV_DONTNEED`, private unwired data
+pages can migrate into the disk to free regular frames. The new backing
+remains directly mapped with the same access protections. Raw disk opens
+are disabled. Fork copies a migrated page into a new child frame. No two
+mappings share a swap slot. `MADV_WILLNEED`, execution permission changes
+and `swapoff /dev/md1` restore regular frames. Swapoff preflights all used
+slots before moving any of them. Even forced removal fails with `ENOMEM`
+if a page would be lost. There is no physical disk paging or NFS swap.
 
 Large anonymous mappings and the unused stack share a read-only zero
 page until first write. The four argument pages start private. Each lazy

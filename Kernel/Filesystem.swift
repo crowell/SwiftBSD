@@ -603,7 +603,7 @@ struct Filesystem {
                     #endif
                 }
                 #endif
-                guard entry("console", .console), entry("null", .null), entry("random", .random),
+                guard entry("md1", .memoryDisk), entry("console", .console), entry("null", .null), entry("random", .random),
                       entry("tty", .tty), entry("ttyu0", .console), entry("urandom", .random) else { return }
                 _ = entry("zero", .zero)
             case .rescue:
@@ -655,7 +655,7 @@ struct Filesystem {
     }
 
     private enum Node: Equatable {
-        case dir(Directory), motd, binary, console, null, tty, zero, random
+        case dir(Directory), motd, binary, console, null, tty, zero, random, memoryDisk
         #if GRAPHICS && FRAMEBUFFER
         case framebuffer, video, mouse
         #endif
@@ -730,6 +730,7 @@ struct Filesystem {
             case .revoked: 0
             case .console: 34
             case .null: 35
+            case .memoryDisk: SwapDevice.id
             case .tty: 36
             case .zero: 37
             #if GRAPHICS && FRAMEBUFFER
@@ -787,7 +788,7 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: 2
             #endif
-            case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random: 2
+            case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random, .memoryDisk: 2
             case .dir(.data): 4
             #if PACKAGES && XFCE
             case .dir(.base(let index)): Filesystem.dataMounted && DataVolume.localParent(index) != nil ? 4 : 1
@@ -813,7 +814,7 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: true
             #endif
-            case .pty, .console, .null, .tty, .zero, .random, .revoked: true
+            case .pty, .console, .null, .tty, .zero, .random, .memoryDisk, .revoked: true
             default: false
             }
         }
@@ -853,6 +854,7 @@ struct Filesystem {
             case .console: Table.access { 0o020000 | $0.terminal.mode }
             case .null, .tty, .zero: 0o020666
             case .random: 0o020644
+            case .memoryDisk: 0o020600
             #if NETWORK
             case .inet: 0o140666
             #if INTERFACES
@@ -927,6 +929,7 @@ struct Filesystem {
                 return requested & 1 != 0 || (requested != 0 && uid != 0) ? 13 : nil
             }
             #endif
+            if self == .memoryDisk && (requested & 1 != 0 || (requested != 0 && uid != 0)) { return 13 }
             if self == .random && requested & 2 != 0 && uid != 0 { return 13 }
             if requested & 2 != 0 && !device { return 30 }
             return requested & 1 != 0 && mode & 1 == 0 ? 13 : nil
@@ -3423,6 +3426,9 @@ struct Filesystem {
             let requested: UInt64 = search ? 1 : (flags & 3 == 1 ? 0 : 4) | (flags & 0x403 != 0 ? 2 : 0)
             if node.directory != nil && requested & 2 != 0 { return .error(21) }
             if let e = node.access(requested, uid: uid, groups: groups) { return .error(e) }
+            // This provider belongs to the pager. Never expose its raw
+            // backing or permit ordinary reads/writes of other tasks' data.
+            if node == .memoryDisk { return .error(16) }
             if node == .tty, let pty {
                 guard Pseudoterminal.active(pty) else { return .error(6) }
                 entry = .pty(pty.index, master: false)
@@ -3851,6 +3857,18 @@ struct Filesystem {
                 if let e = deletionPermission(i, uid: uid) { return .error(e) }
             } else if entry.mount == 1 { return .error(30) }
             return .error(17) // EEXIST, including a dangling symlink
+        }
+    }
+
+    // Resolve under the caller's root and cwd, following the last symlink.
+    // Only the private memory disk is a disk provider. Local regular
+    // swapfiles require an md(4) mapping on FreeBSD as well.
+    func swapTarget(_ path: UInt64, enabling: Bool) -> ResultCode {
+        switch lookup(path, uid: 0) {
+        case .error(let e): return .error(e)
+        case .missing: return .error(2)
+        case .found(let node):
+            return node == .memoryDisk ? .value(0) : .error(enabling ? 15 : 22)
         }
     }
 
