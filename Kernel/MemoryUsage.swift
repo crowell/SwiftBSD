@@ -2,6 +2,11 @@
 // separate from residency. Shared image and zero pages are resident in
 // each process, while a guard reservation has no backing page.
 struct MemoryUsage {
+    #if arch(x86_64)
+    // The break is dataBase + data. Fork copies these together, and
+    // successful exec replaces both with the main ELF's data segment.
+    var dataBase: UInt64 = 0
+    #endif
     var data: UInt64 = 0
     var stack: UInt64 = 0
     var resident: UInt64 = 0

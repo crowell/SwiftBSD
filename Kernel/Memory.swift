@@ -311,6 +311,13 @@ enum UserSpace {
     // Bit 58 is software-owned in these arm64 and amd64 leaf formats.
     // Keep the tag only in the supervisor alias, across fork and COW.
     private static let anonymous: UInt64 = 1 << 58
+    // amd64 supervisor-alias software bit. Only writable main data and
+    // break allocations may be released by a later heap contraction.
+    #if arch(x86_64)
+    private static let heap: UInt64 = 1 << 57
+    #else
+    private static let heap: UInt64 = 0
+    #endif
 
     private static func bind(_ slot: UInt64, _ pa: UInt64, _ prot: UInt64, inherit: UInt64 = 0) {
         #if arch(x86_64)
@@ -318,7 +325,7 @@ enum UserSpace {
         #else
         let bits = normal | pxn | uxn | 3
         #endif
-        let policy = (inherit & (UserPage.zeroOnFork | anonymous)) | (prot == 5 ? UserPage.executable : 0)
+        let policy = (inherit & (UserPage.zeroOnFork | anonymous | heap)) | (prot == 5 ? UserPage.executable : 0)
         let backing = pa | bits | policy
         let permanent = pa == zeroPage || pa >= Platform.imageStart
         precondition(!permanent || (pa == zeroPage ? prot != 5 : (prot == 1 || prot == 5)))
@@ -572,7 +579,7 @@ enum UserSpace {
     }
 
     private static func mapBytes(_ va: UInt64, _ limit: UInt64, _ prot: UInt64,
-                                 _ data: Span<UInt8>, direct: ImagePages?) {
+                                 _ data: Span<UInt8>, direct: ImagePages?, tag: UInt64 = 0) {
         if let direct {
             map(va & ~mask, direct.first, prot)
             map(direct.limit, limit, prot)
@@ -587,7 +594,7 @@ enum UserSpace {
             RAM.copy(data.extracting(0..<Int(direct.first - va)), to: alias + va)
             RAM.copy(data.extracting(Int(direct.limit - va)..<data.count), to: alias + direct.limit)
         } else {
-            map(va & ~mask, limit, prot)
+            map(va & ~mask, limit, prot, tag: tag)
             flush_tlb()
             RAM.copy(data, to: alias + va)
         }
@@ -601,6 +608,9 @@ enum UserSpace {
     private static func required(_ image: ELFImage, _ bytes: Span<UInt8>, linker: Bool,
                                  memory: inout MemoryUsage) -> Int? {
         var previous = linker ? image.base : page
+        #if arch(x86_64)
+        var textBase: UInt64 = 0, textSize: UInt64 = 0
+        #endif
         let ceiling: UInt64
         if linker && image.base == ELFImage.highLinkerBase {
             ceiling = trampoline
@@ -617,7 +627,21 @@ enum UserSpace {
             previous = (limit + mask) & ~mask
             let length = previous - (va & ~mask)
             memory.mapped(length)
+            #if arch(x86_64)
+            // imgact_elf.c selects the last data PT_LOAD, treating the
+            // largest executable segment as text. Use text as a fallback.
+            if !linker {
+                if segment.flags == 5 && length > textSize {
+                    textBase = va & ~mask
+                    textSize = length
+                } else {
+                    memory.dataBase = va & ~mask
+                    memory.data = length
+                }
+            }
+            #else
             if !linker && segment.flags == 6 { memory.data += length }
+            #endif
             count += Int(length / page)
             if segment.flags == 4 || segment.flags == 5 {
                 let start = Int(segment.offset)
@@ -625,6 +649,12 @@ enum UserSpace {
                 count -= ImagePages(va, segment.flags == 5 ? 5 : 1, data)?.count ?? 0
             }
         }
+        #if arch(x86_64)
+        if !linker && memory.dataBase == 0 {
+            memory.dataBase = textBase
+            memory.data = textSize
+        }
+        #endif
         return count
     }
 
@@ -651,7 +681,11 @@ enum UserSpace {
         }
         guard needed <= free || needed <= free + committedPages() else { return nil }
         discard(leaves)
+        #if arch(x86_64)
+        install(image, bytes, dataBase: memory.dataBase)
+        #else
         install(image, bytes)
+        #endif
         if let linker, let library { install(linker, library) }
         // Only the argument block needs eager writable kernel access.
         precondition(InitialStack.maximumBytes <= stackTop - stack && InitialStack.maximumBytes % Int(page) == 0)
@@ -668,7 +702,7 @@ enum UserSpace {
         return memory
     }
 
-    private static func install(_ image: ELFImage, _ bytes: Span<UInt8>) {
+    private static func install(_ image: ELFImage, _ bytes: Span<UInt8>, dataBase: UInt64 = 0) {
         for i in 0..<image.phnum {
             guard let segment = image.segment(at: i, in: bytes), segment.memorySize > 0 else { continue }
             let va = segment.address + image.base
@@ -680,11 +714,12 @@ enum UserSpace {
             // zero filling. Reserve full writable BSS pages on the zero
             // page with the same per-page COW budget as anonymous memory.
             let fileLimit = (va + segment.fileSize + mask) & ~mask
+            let tag = prot == 3 && va & ~mask == dataBase ? heap : 0
             if prot == 3 && limit - fileLimit >= 16 * page {
-                mapZero(fileLimit, limit, prot)
-                mapBytes(va, fileLimit, prot, data, direct: nil)
+                mapZero(fileLimit, limit, prot, tag: tag)
+                mapBytes(va, fileLimit, prot, data, direct: nil, tag: tag)
             } else {
-                mapBytes(va, limit, prot, data, direct: ImagePages(va, prot, data))
+                mapBytes(va, limit, prot, data, direct: ImagePages(va, prot, data), tag: tag)
             }
         }
     }
@@ -758,6 +793,63 @@ enum UserSpace {
     static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) -> Bool {
         installMapping(address, count, prot, nil, replacing: false)
     }
+
+    #if arch(x86_64)
+    // FreeBSD sys/vm/vm_unix.c kern_break. The heap normally starts
+    // below the mmap arena, so do not relax mmap's address constraints.
+    static func resizeBreak(_ address: UInt64, usage: inout MemoryUsage,
+                            resources: borrowing ProcessResources, wireFuture: Bool) -> ResultCode {
+        let base = usage.dataBase
+        guard base >= page, base < trampoline, base & mask == 0,
+              usage.data <= trampoline - base, usage.data & mask == 0 else { return .error(12) }
+        let old = base + usage.data
+        let new = (address &+ mask) & ~mask // unsigned round_page, as in kern_break
+        if new < base || new == old { return .value(old) }
+        if new > old {
+            let length = new - old
+            let lockLimit = resources.lockLimit
+            guard new <= trampoline, new - base <= resources.dataLimit,
+                  length <= resources.virtualLimit, usage.virtual <= resources.virtualLimit - length,
+                  length / page <= free, !wireFuture || canWire(length, limit: lockLimit)
+            else { return .error(12) }
+            var va = old
+            while va < new {
+                guard RAM.get(slot(va)) == 0 else { return .error(12) }
+                va += page
+            }
+            mapZero(old, new, 3, tag: heap | anonymous)
+            flush_tlb()
+            if wireFuture { wireMapped(old, length) }
+            usage.mapped(length)
+        } else {
+            // munmap may have punched holes in the heap. Preflight every
+            // leaf before releasing any frame, including COW reservations.
+            // Preserve unrelated mappings installed into a hole.
+            var va = new, removed: UInt64 = 0
+            while va < old {
+                let leaf = slot(va)
+                if RAM.get(leaf) != 0 {
+                    guard RAM.get(leaf + tableBytes) & heap != 0 else { return .error(12) }
+                    removed += page
+                }
+                va += page
+            }
+            guard removed <= usage.virtual, removed <= usage.resident else { return .error(12) }
+            va = new
+            while va < old {
+                let leaf = slot(va)
+                if RAM.get(leaf) != 0 {
+                    release(leaf)
+                    usage.unmapped(resident: true)
+                }
+                va += page
+            }
+            flush_tlb()
+        }
+        usage.data = new - base
+        return .value(new)
+    }
+    #endif
 
     // rtld first reserves an address interval with MAP_GUARD, then
     // overlays private file segments and zero-filled BSS using MAP_FIXED.

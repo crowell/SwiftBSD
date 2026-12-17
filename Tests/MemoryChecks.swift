@@ -128,6 +128,9 @@ enum MemoryChecks {
               UserSpace.change(data, page, 3), UserSpace.read(data, 1, { $0[0] }) == 0x74,
               UserSpace.change(base, size, nil), UserSpace.availableFrames == initial,
               place(size) == base else { Console.failure("VM cleanup") }
+        #if arch(x86_64)
+        heap(base: base, page: page, initial: initial)
+        #endif
         wiring(base: base, page: page, initial: initial)
         exhaustion(base: base, page: page, initial: initial)
         #if FULL_BASE
@@ -255,6 +258,40 @@ enum MemoryChecks {
               UserSpace.availableFrames == initial else { Console.failure("VM munlockall") }
     }
 
+    #if arch(x86_64)
+    private static func heap(base: UInt64, page: UInt64, initial: Int) {
+        let start = base - page, end = base + 2 * page
+        var usage = MemoryUsage(dataBase: start)
+        func resize(_ address: UInt64) -> ResultCode {
+            UserSpace.resizeBreak(address, usage: &usage, resources: ProcessResources(), wireFuture: true)
+        }
+        // A collision at the last page must leave the entire prefix empty.
+        guard UserSpace.reserveGuard(base + page, page),
+              case .error(12) = resize(end), !UserSpace.accessible(start, 1),
+              !UserSpace.occupied(base), UserSpace.occupied(base + page),
+              usage.data == 0, UserSpace.availableFrames == initial,
+              UserSpace.change(base + page, page, nil),
+              case .error(12) = resize(start + ProcessResources().dataLimit + 1),
+              case .value(let actual) = resize(end - 1), actual == end,
+              usage.data == 3 * page, UserSpace.lockedBytes == 3 * page,
+              !UserSpace.executable(start), UserSpace.write(start, 1, { $0[0] = 0x55 })
+        else { Console.failure("VM heap growth") }
+
+        // An unrelated mmap in a hole cannot be discarded by shrinking.
+        guard UserSpace.change(base + page, page, nil, removed: { usage.unmapped(resident: $0) }),
+              UserSpace.populate(base + page, page, 3),
+              UserSpace.write(base + page, 1, { $0[0] = 0x77 }),
+              case .error(12) = resize(start), usage.data == 3 * page,
+              UserSpace.read(start, 1, { $0[0] }) == 0x55,
+              UserSpace.read(base + page, 1, { $0[0] }) == 0x77,
+              UserSpace.change(base + page, page, nil),
+              case .value(let final) = resize(start), final == start,
+              usage.data == 0, usage.virtual == 0, usage.resident == 0,
+              UserSpace.availableFrames == initial, UserSpace.lockedBytes == 0
+        else { Console.failure("VM heap shrink") }
+    }
+    #endif
+
     private static func exhaustion(base: UInt64, page: UInt64, initial: Int) {
         let owners = Int(UserSpace.pidMax) - 1
         let pages = initial / owners
@@ -271,6 +308,13 @@ enum MemoryChecks {
         guard UserSpace.availableFrames == 0, !UserSpace.clone(into: owners),
               !UserSpace.populate(base + size, page, 3), !UserSpace.occupied(base + size)
         else { Console.failure("VM exhausted budget") }
+        #if arch(x86_64)
+        var usage = MemoryUsage(dataBase: base + size)
+        guard case .error(12) = UserSpace.resizeBreak(base + size + page, usage: &usage,
+                                                       resources: ProcessResources(), wireFuture: false),
+              usage.data == 0, !UserSpace.occupied(base + size)
+        else { Console.failure("VM exhausted heap") }
+        #endif
         UserSpace.activate(owners)
         guard !UserSpace.occupied(base), !UserSpace.occupied(base + size - page)
         else { Console.failure("VM partial child") }

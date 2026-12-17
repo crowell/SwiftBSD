@@ -13,6 +13,11 @@ struct ProcessResources {
     private var processes = Limit(ProcessCapacity.count)
     private var locked = Limit(ProcessResources.ceiling(6)!)
     var lockLimit: UInt64 { locked.current }
+    #if arch(x86_64)
+    // Both limits are currently immutable (see limit below).
+    var dataLimit: UInt64 { Self.ceiling(2)! }
+    var virtualLimit: UInt64 { Self.ceiling(10)! }
+    #endif
     #if XFCE
     private var descriptors = Limit(64)
     #else

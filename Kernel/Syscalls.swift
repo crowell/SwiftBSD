@@ -284,6 +284,10 @@ struct Process {
         switch r.x8 {
         case 4, 121:  // write, writev
             return r.x8 == 4 ? output(r.x1, r.x2) : writev(r.x1, r.x2)
+        #if arch(x86_64)
+        case 17:
+            return UserSpace.resizeBreak(r.x0, usage: &memory, resources: resources, wireFuture: wireFuture)
+        #endif
         case 36: // sync
             #if STORAGE
             if !Filesystem.sync() { return .error(5) }

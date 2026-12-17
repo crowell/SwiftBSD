@@ -11,7 +11,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 306 | 1 | 107 |
+| native | amd64 | 414 | 307 | 1 | 106 |
 | native | arm64 | 414 | 303 | 1 | 110 |
 | legacy | amd64 | 85 | 5 | 0 | 80 |
 | legacy | arm64 | 85 | 2 | 0 | 83 |
@@ -34,7 +34,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 13 | `fchdir` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 15 | `chmod` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 16 | `chown` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 17 | `break` | absent | absent | — |
+| 17 | `break` | partial | absent | [Syscalls](../../Kernel/Syscalls.swift) |
 | 20 | `getpid` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 21 | `mount` | absent | absent | — |
 | 22 | `unmount` | rejected | rejected | [Syscalls](../../Kernel/Syscalls.swift) |
