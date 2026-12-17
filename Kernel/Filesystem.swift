@@ -179,24 +179,6 @@ private struct TemporaryFile {
         size = max(size, offset + n)
         return .value(UInt64(n))
     }
-
-    typealias Volume = InlineArray<8, TemporaryFile>
-    #if hasFeature(Embedded)
-    private nonisolated(unsafe) static var volume = Volume(repeating: TemporaryFile())
-    #else
-    private static var volume = Volume(repeating: TemporaryFile())
-    #endif
-
-    // Embedded Swift has no global actors. The synchronous scheduler runs
-    // only one kernel call at a time on a single CPU. No interrupt handler
-    // accesses this storage. The body must not reenter the volume or yield.
-    static func access<T>(_ body: (inout Volume) -> T) -> T {
-        #if hasFeature(Embedded)
-        unsafe body(&volume)
-        #else
-        body(&volume)
-        #endif
-    }
 }
 
 struct Filesystem {
@@ -271,8 +253,8 @@ struct Filesystem {
                       entry("pwd", .binary), entry("sh", .binary) else { return }
                 _ = entry("test", .binary)
             case .tmp:
-                for index in 0..<TemporaryFile.access({ $0.count }) {
-                    let name = TemporaryFile.access { $0[index].name }
+                for index in 0..<Table.withVolume({ $0.count }) {
+                    let name = Table.withVolume { $0[index].name }
                     if name.count > 0 && !body(name.bytes.span.extracting(0..<name.count), .temporary(index)) { return }
                 }
             case .etc:
@@ -331,13 +313,13 @@ struct Filesystem {
             case .pipe: 0o010000
             case .dir(.tmp): 0o041777
             case .dir: 0o040555
-            case .temporary(let i): TemporaryFile.access { 0o100000 | $0[i].permissions }
+            case .temporary(let i): Table.withVolume { 0o100000 | $0[i].permissions }
             }
         }
 
         func access(_ requested: UInt64, uid: UInt64) -> UInt64? {
             if case .temporary(let i) = self {
-                return TemporaryFile.access { volume in
+                return Table.withVolume { volume in
                     let owner = volume[i].uid == uid
                     let granted = uid == 0 ? 6 : (volume[i].permissions >> (owner ? 6 : 0)) & 7
                     return requested & ~granted == 0 ? nil : 13
@@ -350,7 +332,7 @@ struct Filesystem {
         func contents<T>(_ body: (Span<UInt8>) -> T) -> T? {
             switch self {
             case .temporary(let i):
-                let snapshot = TemporaryFile.access { $0[i] }
+                let snapshot = Table.withVolume { $0[i] }
                 return body(snapshot.data.span.extracting(0..<snapshot.size))
             case .binary: return Platform.withRescue(body)
             case .motd: return body(Filesystem.motd.utf8Span.span)
@@ -369,7 +351,7 @@ struct Filesystem {
                 return total
             }
             if case .pipe(let i, _) = self { return Pipes.count(i) }
-            if case .temporary(let i) = self { return TemporaryFile.access { UInt64($0[i].size) } }
+            if case .temporary(let i) = self { return Table.withVolume { UInt64($0[i].size) } }
             return contents { UInt64($0.count) } ?? 0
         }
 
@@ -386,7 +368,7 @@ struct Filesystem {
                 blockSize = 4096
             }
             if case .temporary(let i) = self {
-                (links, owner) = TemporaryFile.access { ($0[i].name.count == 0 ? 0 : 1, $0[i].uid) }
+                (links, owner) = Table.withVolume { ($0[i].name.count == 0 ? 0 : 1, $0[i].uid) }
             }
             return UserSpace.write(address, 224) { data in // sys/sys/stat.h
                 data.update(repeating: 0)
@@ -404,30 +386,107 @@ struct Filesystem {
         }
     }
 
+    // A descriptor belongs to one process. Its open file description
+    // (including offset and status flags) survives dup and fork by reference.
     private struct File {
         let node: Node
         var flags: UInt32
         var offset = 0
+        var references = 1
     }
 
-    // Descriptor flags are private to one fd. Duplicates refer to the
-    // same open file description and therefore share position and F_SETFL.
     private struct Descriptor {
         let slot: Int
         var closeOnExec: Bool
         var closeOnFork = false
     }
+
+    private struct Table {
+        typealias Volume = InlineArray<8, TemporaryFile>
+        var volume = Volume(repeating: TemporaryFile())
+        var files = InlineArray<128, File?>(repeating: nil)
+
+        #if hasFeature(Embedded)
+        private nonisolated(unsafe) static var shared = Table()
+        #else
+        private static var shared = Table()
+        #endif
+
+        // One CPU runs each filesystem operation to completion. Interrupt
+        // handlers never touch this storage. Do not yield, switch processes
+        // or reenter access while the table is borrowed. Embedded Swift has
+        // no global actors, so isolate the one shared borrow here.
+        static func access<T>(_ body: (inout Table) -> T) -> T {
+            #if hasFeature(Embedded)
+            unsafe body(&shared)
+            #else
+            body(&shared)
+            #endif
+        }
+
+        static func withVolume<T>(_ body: (inout Volume) -> T) -> T {
+            access { body(&$0.volume) }
+        }
+
+        static func file(_ slot: Int) -> File? { access { $0.files[slot] } }
+
+        static func available(after index: Int = -1) -> Int? {
+            access { table in
+                for i in (index + 1)..<table.files.count where table.files[i] == nil { return i }
+                return nil
+            }
+        }
+
+        static func retain(_ slot: Int) {
+            access { $0.files[slot]?.references += 1 }
+        }
+
+        static func release(_ slot: Int) {
+            access { table in
+                guard let file = table.files[slot] else { return }
+                if file.references > 1 {
+                    table.files[slot]?.references -= 1
+                    return
+                }
+                // A pipe endpoint and a temporary inode each take one
+                // reference per open description, independent of aliases.
+                switch file.node {
+                case .pipe(let i, _): Pipes.release(i)
+                case .temporary(let i): table.volume[i].opens -= 1
+                default: break
+                }
+                table.files[slot] = nil
+            }
+        }
+    }
+
     private var descriptors = InlineArray<19, Descriptor?>(repeating: nil)
-    private var files = InlineArray<19, File?>(repeating: nil)
     private var mask: UInt64 = 0o022
     private var cwd: Directory = .root
     private var line = SerialLine()
 
-    init() {
+    init() { self.init(console: true) }
+
+    private init(console: Bool) {
+        guard console else { return }
         for fd in 0...2 {
-            descriptors[fd] = Descriptor(slot: fd, closeOnExec: false)
-            files[fd] = File(node: .console, flags: fd == 0 ? 0 : 1)
+            guard let slot = Table.available() else { break }
+            install(.console, flags: fd == 0 ? 0 : 1, at: fd, slot: slot)
         }
+    }
+
+    // The caller checks descriptor and description capacity before any
+    // operation that can create or truncate a file.
+    private mutating func install(_ node: Node, flags: UInt32, at fd: Int, slot: Int) {
+        Table.access { table in
+            if case .temporary(let i) = node {
+                if flags & 0x400 != 0 { table.volume[i].size = 0 }
+                table.volume[i].opens += 1
+            }
+            table.files[slot] = File(node: node, flags: flags & 15)
+        }
+        descriptors[fd] = Descriptor(slot: slot, closeOnExec: flags & Self.closeOnExec != 0,
+                                     closeOnFork: flags & Self.closeOnFork != 0)
     }
 
     var controllingTTY: (device: UInt64, foreground: UInt64)? {
@@ -444,26 +503,23 @@ struct Filesystem {
 
     private func node(_ fd: Int) -> Node? {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd] else { return nil }
-        return files[handle.slot]?.node
+        return Table.file(handle.slot)?.node
     }
 
     private mutating func close(_ fd: Int) {
         guard let handle = descriptors[fd] else { return }
         descriptors[fd] = nil
-        for i in 0..<descriptors.count where descriptors[i]?.slot == handle.slot { return }
-        if case .temporary(let i) = files[handle.slot]?.node {
-            TemporaryFile.access { $0[i].opens -= 1 }
-        }
-        if case .pipe(let i, _) = files[handle.slot]?.node { Pipes.release(i) }
-        files[handle.slot] = nil
+        Table.release(handle.slot)
     }
 
+    // A newly copied process initially owns no references. Claim exactly
+    // the descriptors inherited by the child, skipping FD_CLOFORK aliases.
     mutating func onFork() {
-        for slot in 0..<files.count {
-            if case .temporary(let i) = files[slot]?.node { TemporaryFile.access { $0[i].opens += 1 } }
-            if case .pipe(let i, _) = files[slot]?.node { Pipes.retain(i) }
+        for fd in 0..<descriptors.count {
+            guard let handle = descriptors[fd] else { continue }
+            if handle.closeOnFork { descriptors[fd] = nil }
+            else { Table.retain(handle.slot) }
         }
-        for fd in 0..<descriptors.count where descriptors[fd]?.closeOnFork == true { close(fd) }
     }
 
     mutating func onExit() {
@@ -482,18 +538,12 @@ struct Filesystem {
             if first == nil { first = fd } else { second = fd; break }
         }
         guard let first, let second else { return .error(24) }
-        guard let (a, b) = Pipes.allocate() else { return .error(23) }
-        // FreeBSD endpoints are bidirectional. Both have one live reference
-        // from allocate(). Two free descriptors imply two free file slots.
-        var next = first
-        for slot in 0..<files.count where files[slot] == nil {
-            let entry = Node.pipe(next == first ? a : b, uid)
-            files[slot] = File(node: entry, flags: 2 | (flags & 4))
-            descriptors[next] = Descriptor(slot: slot, closeOnExec: flags & Self.closeOnExec != 0,
-                                            closeOnFork: flags & Self.closeOnFork != 0)
-            if next == second { break }
-            next = second
-        }
+        guard let left = Table.available(), let right = Table.available(after: left),
+              let (a, b) = Pipes.allocate() else { return .error(23) } // ENFILE
+        // FreeBSD pipe endpoints are bidirectional. Allocate one open
+        // description per endpoint and unwind both on failed copyout.
+        install(.pipe(a, uid), flags: flags | 2, at: first, slot: left)
+        install(.pipe(b, uid), flags: flags | 2, at: second, slot: right)
         guard UserSpace.write(address, 8, { output in
             output.put(0, UInt64(first), width: 4)
             output.put(4, UInt64(second), width: 4)
@@ -511,6 +561,7 @@ struct Filesystem {
         if fixed && target == source { return .value(UInt64(source)) }
         for i in target..<descriptors.count where fixed || descriptors[i] == nil {
             if fixed { close(i) }
+            Table.retain(handle.slot)
             descriptors[i] = Descriptor(slot: handle.slot, closeOnExec: cloexec, closeOnFork: clofork)
             return .value(UInt64(i))
         }
@@ -560,7 +611,7 @@ struct Filesystem {
     }
 
     static func executable(_ path: UInt64) -> Bool {
-        Filesystem().canExecute(path)
+        Filesystem(console: false).canExecute(path)
     }
 
     func canExecute(_ path: UInt64) -> Bool {
@@ -570,7 +621,7 @@ struct Filesystem {
     func withContents<T>(_ fd: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         let index = Int(Int32(truncatingIfNeeded: fd))
         guard index >= 0, index < descriptors.count, let descriptor = descriptors[index],
-              let file = files[descriptor.slot], file.flags & 3 != 1 else { return nil }
+              let file = Table.file(descriptor.slot), file.flags & 3 != 1 else { return nil }
         return file.node.contents(body)
     }
 
@@ -591,6 +642,7 @@ struct Filesystem {
         var free: Int?
         for i in 0..<descriptors.count where descriptors[i] == nil { free = i; break }
         guard let target = free else { return .error(24) }
+        guard let slot = Table.available() else { return .error(23) }
         let entry: Node
         switch lookup(path, at: fd) {
         case .error(let e): return .error(e)
@@ -598,7 +650,7 @@ struct Filesystem {
             guard flags & 0x200 != 0 else { return .error(2) }
             guard dir == .tmp else { return .error(30) }
             guard flags & 0x20000 == 0 else { return .error(20) }
-            let created = TemporaryFile.access { files -> Int? in
+            let created = Table.withVolume { files -> Int? in
                 for i in 0..<files.count where files[i].opens == 0 && files[i].name.count == 0 {
                     files[i].name = name
                     files[i].uid = uid
@@ -619,19 +671,8 @@ struct Filesystem {
             if node == .tty && line.foreground == nil { return .error(6) }
             entry = node == .tty ? .console : node
         }
-        for i in 0..<files.count where files[i] == nil {
-            if case .temporary(let index) = entry {
-                TemporaryFile.access { volume in
-                    if flags & 0x400 != 0 { volume[index].size = 0 }
-                    volume[index].opens += 1
-                }
-            }
-            files[i] = File(node: entry, flags: flags & 15)
-            descriptors[target] = Descriptor(slot: i, closeOnExec: flags & Self.closeOnExec != 0,
-                                             closeOnFork: flags & Self.closeOnFork != 0)
-            return .value(UInt64(target))
-        }
-        return .error(24)
+        install(entry, flags: flags, at: target, slot: slot)
+        return .value(UInt64(target))
     }
 
     private static func write(_ file: File, _ r: UserFrame) -> (ResultCode, Int) {
@@ -643,7 +684,7 @@ struct Filesystem {
             guard position < 4096 else { return .error(27) }
             let length = min(count, UInt64(4096 - position))
             return UserSpace.read(address, length) { data in
-                TemporaryFile.access { $0[index].write(data, at: position) }
+                Table.withVolume { $0[index].write(data, at: position) }
             } ?? .error(14)
         }
         let result = r.x8 == 121 ? vectors(r, start: start, transfer) : transfer(r.x1, r.x2, start)
@@ -709,7 +750,20 @@ struct Filesystem {
         return .value(UInt64(count))
     }
 
-    mutating func call(_ r: UserFrame, uid: UInt64 = 0) -> ResultCode? {
+    // Called only after EAGAIN, before exposing it to userspace. The
+    // scheduler retries the same syscall after restoring this process.
+    func shouldBlock(_ r: UserFrame) -> Bool {
+        let fd = Int(Int32(truncatingIfNeeded: r.x0))
+        guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
+              let file = Table.file(handle.slot), file.flags & 4 == 0 else { return false }
+        switch file.node {
+        case .console: return r.x8 == 3
+        case .pipe: return r.x8 == 3 || r.x8 == 4 || r.x8 == 121
+        default: return false
+        }
+    }
+
+    mutating func call(_ r: UserFrame, uid: UInt64 = 0, mayYield: Bool = false) -> ResultCode? {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         switch r.x8 {
         case 5: return open(r.x0, at: -100, flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
@@ -743,7 +797,7 @@ struct Filesystem {
             }
             let toFD = Int(Int32(truncatingIfNeeded: r.x2))
             let destination = lookup(at ? r.x3 : r.x1, at: at ? toFD : -100)
-            return TemporaryFile.access { volume in
+            return Table.withVolume { volume in
                 guard uid == 0 || uid == volume[source].uid else { return .error(1) }
                 switch destination {
                 case .error(let e): return .error(e)
@@ -776,9 +830,9 @@ struct Filesystem {
                 }
                 if r.x8 == 479 {
                     if let e = entry.access(2, uid: uid) { return .error(e) }
-                    return TemporaryFile.access { $0[index].resize(r.x1) }
+                    return Table.withVolume { $0[index].resize(r.x1) }
                 }
-                return TemporaryFile.access { volume in
+                return Table.withVolume { volume in
                     guard uid == 0 || uid == volume[index].uid else { return .error(1) }
                     if r.x8 == 15 || r.x8 == 490 { volume[index].permissions = (at ? r.x2 : r.x1) & 0o777 }
                     else { volume[index].name.count = 0 }
@@ -841,7 +895,7 @@ struct Filesystem {
             return .value(0)
         case 3, 4, 6, 41, 54, 90, 92, 95, 121, 124, 475, 476, 478, 480, 554:
             guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
-                  let file = files[handle.slot] else { return .error(9) }
+                  let file = Table.file(handle.slot) else { return .error(9) }
             switch r.x8 {
             case 4, 121, 476: // write, writev, pwrite
                 guard file.flags & 3 != 0 else { return .error(9) }
@@ -861,12 +915,12 @@ struct Filesystem {
                     target.offset = Int(r.x3)
                 }
                 let (result, next) = Self.write(target, r)
-                if r.x8 != 476 { files[handle.slot]?.offset = next }
+                if r.x8 != 476 { Table.access { $0.files[handle.slot]?.offset = next } }
                 return result
             case 95: return file.node.stream ? .error(22) : .value(0) // no pending writes
             case 124, 480: // fchmod, ftruncate
                 guard case .temporary(let i) = file.node else { return .error(r.x8 == 124 ? 30 : 22) }
-                return TemporaryFile.access { volume in
+                return Table.withVolume { volume in
                     if r.x8 == 480 {
                         guard file.flags & 3 != 0 else { return .error(22) }
                         return volume[i].resize(r.x1)
@@ -888,7 +942,7 @@ struct Filesystem {
                 let start = r.x2 == 0 ? 0 : r.x2 == 1 ? file.offset : Int(file.node.size)
                 let (next, overflow) = start.addingReportingOverflow(Int(truncatingIfNeeded: r.x1))
                 guard !overflow, next >= 0 else { return .error(22) }
-                files[handle.slot]?.offset = next
+                Table.access { $0.files[handle.slot]?.offset = next }
                 return .value(UInt64(next))
             case 54:
                 if r.x1 == 0x4004_667f, case .pipe(let i, _) = file.node { // FIONREAD
@@ -916,7 +970,7 @@ struct Filesystem {
                 case 3: return .value(UInt64(file.flags)) // F_GETFL
                 case 4: // F_SETFL: O_NONBLOCK, O_APPEND
                     guard arg >= 0 && arg <= 15 else { return .error(22) }
-                    files[handle.slot]?.flags = (file.flags & 3) | (UInt32(arg) & 12)
+                    Table.access { $0.files[handle.slot]?.flags = (file.flags & 3) | (UInt32(arg) & 12) }
                     return .value(0)
                 case 21: return .value(0) // F_ISUNIONSTACK
                 default: return nil
@@ -927,11 +981,11 @@ struct Filesystem {
                     if case .pipe(let i, _) = file.node { return Pipes.read(i, r.x1, r.x2) }
                     if file.node == .null { return .value(0) }
                     if file.node == .console {
-                        return line.read(r.x1, r.x2, nonblocking: file.flags & 4 != 0)
+                        return line.read(r.x1, r.x2, nonblocking: mayYield || file.flags & 4 != 0)
                     }
                 }
                 let result = r.x8 == 3 ? Self.read(file, into: r.x1, count: r.x2) : Self.list(file, r)
-                if case .value(let bytes) = result { files[handle.slot]?.offset += Int(bytes) }
+                if case .value(let bytes) = result { Table.access { $0.files[handle.slot]?.offset += Int(bytes) } }
                 return result
             }
         default: return nil

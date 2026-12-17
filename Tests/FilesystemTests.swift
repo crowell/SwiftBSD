@@ -318,6 +318,89 @@ struct FSTests {
         precondition(call(3, 3, 3000, 8) == .value(0))
         precondition(call(6, 3) == .value(0))
         fs.onExit()
+
+        // A cooperative read preserves incomplete canonical input across
+        // retries. Nonblocking descriptors report EAGAIN to the process.
+        fs = Filesystem()
+        func frame(_ number: UInt64, _ fd: UInt64, _ address: UInt64 = 3000,
+                   _ count: UInt64 = 8) -> UserFrame {
+            .init(x0: fd, x1: address, x2: count, x3: 0, x4: 0, x5: 0, x8: number)
+        }
+        let console = frame(3, 0)
+        UserSpace.input = [97, 98]
+        UserSpace.output = []
+        precondition(fs.call(console, mayYield: true) == .error(35) && fs.shouldBlock(console))
+        precondition(fs.call(console, mayYield: true) == .error(35) && UserSpace.output == [97, 98])
+        UserSpace.input = [13]
+        precondition(fs.call(console, mayYield: true) == .value(3) && word(3000, 3) == 0x0a6261)
+        precondition(call(92, 0, 4, 4) == .value(0))
+        precondition(fs.call(console, mayYield: true) == .error(35) && !fs.shouldBlock(console))
+        precondition(!fs.shouldBlock(frame(4, 1)) && !fs.shouldBlock(frame(3, .max)))
+
+        // Inherited descriptors share offsets and file status flags,
+        // while FD_CLOEXEC is private and a fresh open is independent.
+        precondition(call(5, path("/etc/motd")) == .value(3))
+        precondition(call(41, 3) == .value(4))
+        precondition(call(5, path("/etc/motd")) == .value(5))
+        precondition(!fs.shouldBlock(frame(3, 3)))
+        child = fs
+        child.onFork()
+        precondition(childCall(3, 4, 3000, 2) == .value(2) && word(3000, 2) == 0x6557)
+        precondition(call(3, 3, 3000, 1) == .value(1) && word(3000, 1) == 108)
+        precondition(childCall(478, 3, 0, 1) == .value(3))
+        precondition(childCall(92, 4, 4, 4) == .value(0) && call(92, 3, 3) == .value(4))
+        precondition(call(92, 5, 3) == .value(0))
+        precondition(childCall(92, 3, 2, 1) == .value(0) && call(92, 3, 1) == .value(0))
+        precondition(call(6, 4) == .value(0))
+        child.onExec()
+        precondition(childCall(3, 3, 3000, 1) == .error(9))
+        precondition(childCall(3, 5, 3000, 1) == .value(1) && word(3000, 1) == 87)
+        child.onExit()
+        precondition(call(3, 3, 3000, 1) == .value(1) && word(3000, 1) == 99)
+        precondition(call(3, 5, 3000, 1) == .value(1) && word(3000, 1) == 101)
+        precondition(call(575, 3, .max) == .value(0))
+
+        // Only blocking pipe operations should be parked. Change
+        // O_NONBLOCK via an inherited alias while the queue is full.
+        precondition(call(542, 3000, 0) == .value(0))
+        let reader = frame(3, 3)
+        let writer = frame(4, 4, 1, 1)
+        let vector = frame(121, 4, 3000, 1)
+        precondition(fs.call(reader) == .error(35) && fs.shouldBlock(reader))
+        for _ in 0..<4 { precondition(call(4, 4, 1, 4096) == .value(4096)) }
+        for i in 0..<16 { UserSpace.memory[3000 + i] = i == 0 || i == 8 ? 1 : 0 }
+        precondition(fs.call(writer) == .error(35) && fs.shouldBlock(writer))
+        precondition(fs.call(vector) == .error(35) && fs.shouldBlock(vector))
+        child = fs
+        child.onFork()
+        precondition(childCall(92, 4, 4, 4) == .value(0))
+        precondition(fs.call(writer) == .error(35) && !fs.shouldBlock(writer))
+        precondition(fs.call(vector) == .error(35) && !fs.shouldBlock(vector))
+        child.onExit()
+        precondition(call(575, 3, .max) == .value(0))
+
+        // Fill the shared description table without exhausting this
+        // process's fd slots. Failed creates must leave no inode behind.
+        for _ in 0..<100 { precondition(Filesystem.executable(path("/bin/sh"))) }
+        var owners: [Filesystem] = []
+        let open = frame(5, path("/etc/motd"), 0, 0)
+        for i in 0..<8 {
+            var owner = fs
+            owner.onFork()
+            for j in 0..<(i == 7 ? 13 : 16) {
+                precondition(owner.call(open) == .value(UInt64(3 + j)))
+            }
+            owners.append(owner)
+        }
+        precondition(call(5, path("/tmp/full"), 0x201, 0o600) == .error(23))
+        precondition(call(33, path("/tmp/full")) == .error(2))
+        precondition(call(41, 1) == .value(3))
+        precondition(owners[0].call(frame(6, 3)) == .value(0))
+        precondition(call(542, 3000, 0) == .error(23))
+        precondition(owners[0].call(frame(6, 4)) == .value(0))
+        precondition(call(542, 3000, 0) == .value(0))
+        for i in owners.indices { owners[i].onExit() }
+        fs.onExit()
         print("Filesystem tests passed")
     }
 }
