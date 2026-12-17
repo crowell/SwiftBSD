@@ -373,7 +373,7 @@ def graphics(console, directory, args, http=None):
         if args.apps:
             from session import open_desktop_apps
             open_desktop_apps(console, directory, interactive=args.hold)
-        if args.packages and not args.hold:
+        if args.packages and not args.hold and not args.reopen:
             # Grow in 64 KiB writes past the former 16 MiB limit.
             # A nonzero first byte detects lost data during relocation.
             console.run("(printf S && dd if=/dev/zero bs=65536 count=512 && printf F) >/data/large")
@@ -522,16 +522,13 @@ def smoke(args, directory, work):
                 console.send("export PKG_CONFIG_FILE=/packages/online.conf")
                 console.run("/usr/local/bin/pkg -vv", b"/usr/share/keys/pkg")
             if args.reopen and args.online_firefox:
+                # Start a fresh Xfce session against the installed libraries.
+                # The running desktop on the first boot still had the originals mapped.
                 verify_firefox(console)
-                console.send("/sbin/reboot -pq")
-                console.until(b"System halted")
-                if guest.wait(timeout=10):
-                    raise RuntimeError("QEMU exited with an error")
-                print("PASS Firefox package integrity and cold boot")
-                return
+                print("PASS Firefox package integrity after cold boot")
             if args.packages and not args.hold and not args.online:
                 account_check(console, args.reopen)
-            if args.packages and args.reopen:
+            if args.packages and args.reopen and not args.online_firefox:
                 console.run("cksum </data/large", b"3645778696 33554434")
                 console.run("rm /data/large")
                 console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
@@ -596,7 +593,7 @@ def main():
                         help="persistent data disk for interactive --system boots")
     parser.add_argument("--online", action="store_true")
     parser.add_argument("--online-firefox", action="store_true",
-                        help="install Firefox and verify packages after reboot on a disposable disk")
+                        help="install Firefox, verify packages and restart Xfce after a cold boot")
     parser.add_argument("--packages", action="store_true", help="use the Xfce package image and persistent disk")
     parser.add_argument("--apps", action="store_true", help="open Dillo and Xfce Terminal together")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
