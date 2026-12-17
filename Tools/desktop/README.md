@@ -36,6 +36,15 @@ networking has no port forwards. The disk defaults to `.local/data.raw`
 and can be changed with `--data-disk PATH` or `DATA_DISK=path`. Only `/data`
 persists, with 96 entries and up to 64 KiB per file. Use one VM at a time per disk.
 
+For a 3 GiB [package desktop](../../README.md#install-from-xfce-terminal),
+use `python3 Tools/run.py --packages --online --apps --fetch`. It has its
+own per-architecture data disk, writable additions to `/usr/local` and
+a persistent package database. Try `pkg install -y zip jq` in Xfce
+Terminal. This mode enables QEMU user networking even for headless tests
+and starts a temporary host repository on IPv4 loopback. Only the host
+downloads and verifies the full signed quarterly catalogue. Omit `--online`
+to use just the staged packages.
+
 The single-user profile starts a shell directly from init. Both profiles
 use the guest shell to start the packaged Xorg server and execute
 [the session commands](session.py). The launcher prepares a

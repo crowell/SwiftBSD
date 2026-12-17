@@ -44,6 +44,8 @@ In the guest terminal try
 ```sh
 pkg install -y zip jq
 echo '[21,21]' | jq -M add
+pkg install -y fd-find
+fd -j 1 '^xfce4-terminal$' /usr/local/bin
 pkg check -s -a
 ```
 
@@ -327,6 +329,7 @@ temporary services to host loopback and resolve a test name inside the guest.
 | `make check-network` | Stock ping, nc, local DNS, TCP streams and a checksummed HTTP download on both CPUs |
 | `make check-system` | Full rc, login, job control, ifconfig, gateway ping, disk write and shutdown on both CPUs |
 | `make check-threads` | Dynamically linked FreeBSD pthreads on both CPUs, including TLS, signals and timed waits |
+| `make check-rctl` | Process accounting and thread denial rules with RACCT enabled in SwiftBSD and FreeBSD GENERIC on both CPUs |
 | `make check-packages` | Fresh install, cold reboot, checksums, execution and deletion on both CPUs |
 | `make check-packages-reference` | Stock GENERIC package and mapping tests using cached reference media from `make check-reference REFERENCE_FLAGS=--fetch` |
 | `make check-abi` | FreeBSD libc probes in [Tests/abi](Tests/abi) on both CPUs |
@@ -356,9 +359,10 @@ temporary services to host loopback and resolve a test name inside the guest.
   pools are 256 and 640 MiB respectively. Both support 64 additional
   thread contexts. Fork reserves capacity and shares pages until a write.
 * The custom data filesystem has 96 file or directory slots, 64 KiB per
-  file and 6 MiB of payload. It uses two checksummed snapshots. UFS,
-  ZFS, a writable root, package installation and persistent user accounts
-  still need work.
+  file and 6 MiB of payload in ordinary boots. Package profiles use larger
+  disks with separate limits. All three formats use two checksummed
+  snapshots. UFS, ZFS, a writable root, unrestricted package installation
+  and persistent user accounts still need work.
 * IPv4 is static at `10.0.2.15/24` with gateway `10.0.2.2` and QEMU DNS
   at `10.0.2.3`. The stack has eight sockets, TCP clients, guest-loopback
   listeners, UDP and ICMP. Interface reporting is read-only. IPv6, IP

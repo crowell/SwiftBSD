@@ -96,6 +96,22 @@ That suite uses the release's utilities to block and allow a ping and
 checks loopback TCP with the policy loaded. Host tests cover queued frames,
 receive filtering and writes on an existing loopback connection.
 
+### Resource accounting
+
+`make check-rctl REFERENCE_FLAGS=--fetch` builds SwiftBSD with `-DRACCT`
+and boots both stock GENERIC guests with `kern.racct.enable=1`. Omit the
+fetch flag for cached media. The [probe](../../Tests/rctl.c) exercises
+the five process rule and usage calls, checks pthread admission and denial,
+fork inheritance, replacement and removal. The SwiftBSD test also invokes
+FreeBSD's `rctl` utility. The ordinary guest leaves accounting disabled,
+as checked in [optional.c](../../Tests/abi/optional.c).
+
+Only privileged process subjects with `nthr:deny` limits are implemented.
+Usage includes CPU, virtual memory, wall time, process and thread counters.
+User, login class and jail rules, other actions and wildcard removal are
+unsupported. No combination of Capsicum, jail, MAC and RCTL features in
+these experimental guests provides a validated isolation boundary.
+
 ## Refreshing the baseline
 
 Use reviewed commit IDs from `baseline.json` to regenerate the existing

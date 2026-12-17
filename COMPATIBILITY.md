@@ -25,15 +25,17 @@ No row implies full conformance.
   a link in Dillo. A separate HTTP test serves a generated response from
   a controlled loopback endpoint. This leaves public web compatibility,
   HTTPS interoperability and application security unproven.
-* Only the small `/data` filesystem survives shutdown. The boot volume
-  contains a read-only copy of the release files. The guest cannot yet
-  replace the system image through the normal FreeBSD upgrade process.
-* [Package boots](README.md#install-freebsd-packages-in-a-persistent-guest)
-  use an architecture-specific `/data` volume. FreeBSD pkg-static installs
-  unmodified archives into a writable `/usr/local` linked to `/data/local`.
-  The SQLite database, cache and installed programs survive a cold boot.
-  The self-contained repository exercises local package management. The
-  official online catalogue exceeds this disk's file-size limit.
+* The base image is read-only. Ordinary system boots persist only `/data`.
+  [Serial package boots](README.md#install-freebsd-packages-in-a-serial-guest)
+  link `/usr/local` to `/data/local`. [Desktop package boots](README.md#install-from-xfce-terminal)
+  merge new files into the existing `/usr/local` tree. The installation
+  database, cache and added files survive shutdown. The image's preinstalled
+  files cannot be upgraded in place.
+* Desktop `--online` accepts exact names with `pkg install`. The host
+  authenticates the signed quarterly catalogue and serves selected rows and
+  verified archives to pkg-static through a temporary local HTTP service.
+  The guest cannot yet consume the full online catalogue directly. Host
+  verification and the guest's trust in that local connection are required.
 
 ## Reproduce failures and measure changes
 
@@ -47,6 +49,9 @@ make check-vm-full check-vm-xfce
 make check-reference REFERENCE_FLAGS=--fetch
 make observe-abi
 make check-packages check-packages-reference
+make check-rctl
+python3 Tools/run.py --packages --online --apps --fetch --smoke
+python3 Tools/run.py --packages --online --apps --fetch --smoke --arch x86_64
 make check-stack
 make check-network check-storage check-system
 make gaps-xfce ACCEL=hvf
@@ -97,28 +102,30 @@ The reference probes assert specific results, errors and side effects. A
 single probe can use many calls, and a successful return can still hide an
 untested error path.
 
-The `a441a25` survey used the 414 native slots in FreeBSD 15.2. The
-ABI volume contained 62 tests. The pthread and IPC volumes added four
-more for the stock comparisons. All 66 passed on SwiftBSD and FreeBSD
-GENERIC on each architecture. Only the ABI volume contributes to the two
-runtime columns below. The numbers include calls that completed with
-an error in one invocation and returned a value in another.
+The `aaaf51d` survey used the 414 native slots in FreeBSD 15.2.
+The ABI volume contained 71 tests. The pthread and IPC volumes added
+four more for the stock comparisons. All 75 passed on SwiftBSD and
+FreeBSD GENERIC on each architecture. Only the ABI volume contributes
+to the two runtime columns. These counts include calls that completed
+with an error in one invocation and returned a value in another.
 
 | CPU | Partial routes across profiles | Explicitly rejected | No route | Entered in ABI guest | Returned a value at least once |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| amd64 | 352 | 1 | 61 | 317 | 287 |
-| arm64 | 349 | 1 | 64 | 318 | 285 |
+| amd64 | 387 | 11 | 16 | 362 | 320 |
+| arm64 | 384 | 11 | 19 | 363 | 318 |
 
-Both diagnostic guests saw unsupported operations on `read`, `flock`,
-`sched_setscheduler`, `rtprio_thread`, `mmap` and `procctl`. A single
-unsupported option can set that flag even when other uses of the call work.
-On both stock kernels, 12 missing routes also return `ENOSYS` for the
-tested inputs. These include `shmsys`, the three `ffclock_*` calls,
-`__setugid`, `nnpfs_syscall`, `afs3_syscall` and the five `rctl_*` calls.
-The last five depend on resource accounting being disabled in the guest.
-FreeBSD arm64 also returns `ENOSYS` for `break`, `semsys` and `msgsys`.
-The inventory keeps these missing paths visible. Optional modules and
-different boot settings can change results on stock kernels.
+Both diagnostic guests saw unsupported operations on `read`, `mount`,
+`socket`, `flock`, `sched_setscheduler`, `rtprio_thread`, `mmap`
+and `procctl`. A single unsupported option can set that flag even when
+other uses of the call work.
+
+On both stock kernels, seven missing routes also returned `ENOSYS` for
+the tested inputs. These include `shmsys`, the three `ffclock_*` calls,
+`__setugid`, `nnpfs_syscall` and `afs3_syscall`. FreeBSD arm64 also
+returned `ENOSYS` for `break`, `semsys` and `msgsys`. The inventory
+keeps these missing paths visible. The five `rctl_*` calls returned
+`ENOSYS` in the default profile. The separate `make check-rctl` workload
+passed on SwiftBSD and stock FreeBSD with accounting enabled on both CPUs.
 
 The package suite runs separately on both architectures. It checks aliased
 file mappings, permissions and lifetime after close, fork and unlink.
@@ -131,40 +138,48 @@ programs. SwiftBSD also verifies persistence across separate QEMU processes.
 The GENERIC comparison runs inside a disposable guest chroot and also
 creates a repository with `pkg repo`.
 
+The separate online Xfce smoke test runs `pkg install -y zip` in a real
+Xfce Terminal child, creates an archive and checks its contents. The guest
+also installs tree, jq with oniguruma, and fd-find from quarterly. A Rust
+executable larger than 2 MiB searches the merged tree before and after a
+cold boot. The test verifies a 16,711,682-byte file on both boots, checks
+the package database and removes the installed software. The host checks
+which verified archives it served and validates the resulting disk snapshots.
+
 | Area | Exercised behavior and limits |
 | --- | --- |
 | Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Volatile mounts support extended attributes, POSIX.1e ACLs, hard links, FIFOs and handle-based links. Handles require root. Hard links require owner or root. Descriptor execution is limited to ELF files. Chroot confines pathname and interpreter lookup. |
 | Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover legacy thread creation, atomic credential changes and timer profiling. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
 | IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. System V supports eight segments of up to 8 MiB each and eight attachments per process. POSIX shared memory supports 16 objects of up to 8 MiB each. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
 | Machine-specific operations | amd64 reads and sets the FS base. ARM64 `sysarch(ARM64_GUARD_PAGE)` enforces branch targets on BTI-capable CPUs across fork and protection changes. SwiftBSD leaves the BTI auxiliary-vector bit clear. SVE state is unsupported and `ARM64_GET_SVE_VL` returns `EINVAL`. |
-| Tracing | A process can use `ktrace` to enable and clear its own `KTRFAC_USER` records. The `utrace` probe checks FreeBSD version 1 headers, thread IDs, exact payloads and error handling. Other facilities, inherited traces, tracing another process and clearing all users of a trace file remain unsupported. |
-| Kernel discovery | FreeBSD `kldstat` enumerates the kernel image and actual built-in components. External FreeBSD kernel modules cannot load. |
-| Audit | Six BSM calls preserve process audit IDs, sessions, terminal IDs and masks. There is no audit event trail. |
-| Accounting | FreeBSD `lastcomm` reads per-process exit records. Integral RSS and block I/O counters remain zero. Records are skipped when the bounded log fills. |
+| Cooperative tracing | Single-threaded children may opt in with `PT_TRACE_ME`. A parent can observe stops with waitpid and pdwait, query thread IDs and exec masks, continue or detach. Descriptor tracing requires `PD_PTRACE_CAP` and `CAP_PTRACE`. Attaching to running processes, memory or register access, stepping and signal injection remain unsupported. |
+| User tracing | A process can use `ktrace` to enable and clear its own `KTRFAC_USER` records. The `utrace` probe checks FreeBSD version 1 headers, thread IDs, exact payloads and error handling. Other facilities, inherited traces, tracing another process and clearing all users of a trace file remain unsupported. |
+| Kernel discovery | FreeBSD `kldstat` enumerates the image and built-in components. Root can look up the four read-only kernel identity symbols. The built-in Swift `mac_ifoff` policy supports load and unload. External FreeBSD kernel modules cannot load. |
+| Capability mode | The eight Capsicum entry points support mode entry, queries, monotonic descriptor rights and fcntl and ioctl limits. The probes cover inheritance, duplication, descriptor-relative lookup and denial paths. The syscall allowlist and handling of restricted descriptors are incomplete. |
+| Jails | Host root can create up to eight addressless jails. Tests run FreeBSD jail, jls, jexec and hostname, and check jail descriptors, membership, visibility and teardown. Attached guests have restricted read-only access and no network. Nested jails, VNET and general-purpose jailed services remain unsupported. |
+| MAC | Process and PID queries, optional absent labels, null-label execution and eight denial-only label paths match the tested GENERIC defaults. The optional interface policy controls traffic. This does not provide general MAC label enforcement. |
+| Mounts | Up to eight root-only tmpfs or fdescfs mounts at supported scratch directories or `/mnt`. Temporary files share a bounded pool. No nested mounts, forced unmounts, remounts or executable mounts. Descriptor views support numeric enumeration and open with shared offsets. |
+| Audit | Six BSM calls preserve process audit IDs, sessions, terminal IDs and masks. Privileged callers can open a trail, submit user BSM records, suspend, resume and disable logging. Writes are synchronous. Automatic kernel-event recording, audit pipes and most policy controls remain unsupported. |
+| Accounting | FreeBSD `lastcomm` reads per-process exit records. Integral RSS and block I/O counters remain zero. Records are skipped when the bounded log fills. An optional RACCT profile adds process usage and thread denial rules. See [the accounting test](Tools/abi/README.md#resource-accounting). |
 | Heap | On amd64, `break` grows into unoccupied pages and checks resource limits. Shrink preserves unrelated mappings and protected image pages. FreeBSD 15.2 arm64 returns `ENOSYS` for this slot. The ARM64 probe expects that result and the dispatch inventory still lists the slot as absent. |
 | Asynchronous I/O | Regular-file operations and memory locking run on later kernel entries. The current implementation accepts up to 16 requests per process and eight vectors per request with `SIGEV_NONE`. |
 | Time | POSIX timers, timer descriptors, per-thread and process CPU time, and privileged changes to the guest wall clock. NTP reads and bounded frequency adjustments work. Automatic phase discipline and PPS remain unsupported. Clock adjustments disappear on reboot. |
 
 ## Remaining interfaces
 
-The survey found 61 missing native routes common to the two architectures.
-The counts below group them by subsystem. `unmount` is a separate explicit
-rejection. ARM64 also lacks the three CPU-specific slots listed above.
-See the [generated inventory](Tools/abi/coverage.md) for current per-call
-status after the survey.
+The [generated inventory](Tools/abi/coverage.md) lists 16 missing native
+routes common to both CPUs. ARM64 has three additional missing routes.
+Eleven more calls have validation and error paths only. Eight are MAC
+label and policy calls. The other three match the tested tmpfs errors
+for `quotactl`, `undelete` and `extattrctl`. There is no quota backend,
+whiteout support or configurable external attribute store.
 
 | Subsystem | Common missing slots |
 | --- | ---: |
-| Mandatory access control and security labels | 10 |
-| Capsicum mode, rights, ioctl and fcntl limits | 9 |
-| Jail configuration, descriptors and attachment | 7 |
-| Mounts, quotas, swap, undelete and extended attribute control | 7 |
-| Resource accounting and limits through rctl | 5 |
-| NFS, RPC TLS and other filesystem service hooks | 5 |
-| Dynamic kernel module operations and symbol lookup | 4 |
-| Process tracing with `ptrace` and `pdptrace` | 2 |
+| Swap activation and removal | 2 |
+| NFS, network locks and RPC TLS | 3 |
+| AFS and NNPFS service hooks | 2 |
 | SCTP | 4 |
-| Audit events and audit administration | 3 |
 | Feed-forward clock operations | 3 |
 | Legacy shared memory multiplexer and `__setugid` | 2 |
 
@@ -173,7 +188,7 @@ status after the survey.
 | Area | Next acceptance test |
 | --- | --- |
 | ABI correctness | Compare upstream libc, libthr, syscall and POSIX tests against the same stock release on both CPUs. Include error paths, ioctl and sysctl layouts, signal restart, descriptors, resource usage and VM protection flags. |
-| Security and users | Run Xfce and services as an unprivileged user. Check credential transitions, permission enforcement, Capsicum rights and capability mode with negative tests. Add jails, auditing and isolation tests before exposing services. |
+| Security and users | Run Xfce and services as an unprivileged user. Check credential transitions, permission enforcement, Capsicum rights and capability mode with negative tests. Expand jail, auditing and isolation tests before exposing services. Treat all current guests as trusted. |
 | VM and IPC | Run applications using shared mappings, POSIX and System V shared memory, robust process-shared mutexes and full kqueue filters. Stress teardown, descriptor reuse and memory pressure. |
 | Persistent system | Boot a writable standard filesystem and recover after a forced shutdown. Verify cross-CPU mounts, fsync and rename ordering, ownership, links, timestamps, package install, upgrade and rollback. UFS and ZFS remain unimplemented. |
 | Network | Exercise DHCP, IPv6, DNS, routing changes, real listeners, packet loss, TCP congestion and retransmission, and long-running service workloads. Current tests focus on static IPv4 and QEMU user networking. |
