@@ -35,7 +35,7 @@ KEYMAPS = "/usr/local/share/xkeyboard-config-2"
 
 DESKTOP_BIN = {
     "xfdesktop", "xfsettingsd", "xfce4-settings-manager", "xfce4-appearance-settings",
-    "xfce4-about", "xfce4-popup-applicationsmenu", "mousepad", "Thunar", "thunar",
+    "xfce4-about", "xfce4-popup-applicationsmenu", "mousepad", "xfce4-terminal", "dillo", "dpid", "dpidc", "Thunar", "thunar",
     "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "dbus-monitor", "gdbus",
     "xprop", "xwininfo", "fc-list", "fc-match", "gtk3-demo", "gtk-launch",
     "iceauth", "xset", "xrandr", "xfce4-appfinder", "xfce4-session-logout", "startxfce4",
@@ -47,9 +47,11 @@ DESKTOP_PATHS = {"bin/" + program for program in DESKTOP_BIN}
 
 
 def selected(path, desktop=False):
+    if path.startswith("/usr/local/lib/libvte-2.91-gtk4.so"):
+        return False
     if desktop and path.startswith("/usr/local/"):
         name = path[len("/usr/local/"):]
-        if name in DESKTOP_PATHS or name.startswith((
+        if name in DESKTOP_PATHS or name == "libexec/dillo/dpi/file/file.dpi" or name.startswith((
                 "lib/xorg/modules/input/", "lib/xfce4/", "lib/gdk-pixbuf-2.0/",
                 "etc/xdg/", "share/pixmaps/", "share/xfce4/", "share/xfwm4/", "share/themes/Default/xfwm4/",
                 "share/glib-2.0/schemas/", "share/applications/", "share/desktop-directories/",
@@ -118,6 +120,32 @@ def desktop_config(nodes, output):
     files = {
         "/etc/machine-id": (secrets.token_hex(16) + "\n").encode("ascii"),
         "/usr/local/etc/swiftbsd-panel.sh": Path(__file__).with_name("panel.sh").read_bytes(),
+        "/usr/local/etc/dillo/dpidrc": (
+            b"dpi_dir=/usr/local/libexec/dillo/dpi\nproto.file=file/file.dpi\n"),
+        "/usr/local/etc/dillo/dillorc": (
+            b"start_page=file:///usr/local/share/swiftbsd/index.html\n"
+            b"home=file:///usr/local/share/swiftbsd/index.html\n"
+            b"geometry=880x610\n"),
+        "/usr/local/share/swiftbsd/index.html": (
+            b'<!doctype html><html><head><title>SwiftBSD Desktop</title><style>'
+            b'body {background:#f1f6fa; color:#152f45; font:16px sans-serif; margin:40px;}'
+            b'h1 {color:#ffffff; background:#144763; padding:30px;}'
+            b'h2 {color:#156b74;} code {font-weight:bold;}</style></head><body>'
+            b'<h1>Welcome to SwiftBSD</h1>'
+            b'<p>This desktop runs FreeBSD 15.2 programs on an Embedded Swift kernel.</p>'
+            b'<h2>Explore the guest</h2><p>Open Terminal from the panel. Try '
+            b'<code>uname -m</code>, <code>ps -ax</code> and <code>df -h</code>.</p>'
+            b'<h2>Save a file</h2><p>Use Mousepad to edit text. The quick desktop loses all changes '
+            b'at shutdown. In the system profile only <code>/data</code> persists.</p>'
+            b'<p><a href="about.html">About this browser</a> &nbsp; '
+            b'<a href="https://docs.freebsd.org/en/books/handbook/">FreeBSD Handbook (online)</a></p>'
+            b'</body></html>'),
+        "/usr/local/share/swiftbsd/about.html": (
+            b'<!doctype html><html><head><title>About Dillo</title></head><body>'
+            b'<h1>Dillo</h1><p>This local page is part of the SwiftBSD guest. '
+            b'The quick profile has no network device. The system profile uses QEMU user networking.</p>'
+            b'<p>The guest runs as root. Only open trusted pages.</p>'
+            b'<p><a href="index.html">Back to SwiftBSD</a></p></body></html>'),
         "/usr/local/etc/fonts/fonts.conf": (
             b'<fontconfig><dir>/usr/local/share/fonts/dejavu</dir>'
             b'<alias><family>Sans</family><prefer><family>DejaVu Sans</family></prefer></alias>'
@@ -172,9 +200,12 @@ def image(abi, directory, rows, output, desktop=False):
         desktop_config(nodes, output)
         for name in ("xfdesktop", "xfsettingsd", "xfce4-appfinder", "Thunar", "thunar",
                      "iceauth", "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "gdbus",
-                     "xwininfo", "xprop", "mousepad", "xfce4-settings-manager", "fc-match", "gsettings"):
+                     "xwininfo", "xprop", "mousepad", "xfce4-terminal", "dillo", "dpid", "dpidc", "xfce4-settings-manager", "fc-match", "gsettings"):
             if ("/usr/local/bin/" + name).encode() not in nodes:
                 raise ValueError(f"missing Xfce component: {name}")
+        for path in (b"/usr/local/lib/libvte-2.91.so.0", b"/usr/local/libexec/dillo/dpi/file/file.dpi"):
+            if path not in nodes:
+                raise ValueError(f"missing application component: {path!r}")
     for path in REQUIRED:
         if path.encode() not in nodes:
             raise ValueError(f"missing probe file: {path}")

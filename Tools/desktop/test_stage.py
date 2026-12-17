@@ -33,12 +33,14 @@ class Probe(unittest.TestCase):
 
     def test_desktop_selection_is_separate(self):
         for path in ("bin/xfdesktop", "bin/Thunar", "bin/mousepad", "bin/iceauth",
+                     "bin/xfce4-terminal", "bin/dillo", "libexec/dillo/dpi/file/file.dpi",
                      "share/themes/Default/xfwm4/themerc", "share/fonts/dejavu/DejaVuSans.ttf",
                      "lib/xfce4/panel/plugins/liblauncher.so"):
             self.assertFalse(stage.selected("/usr/local/" + path))
             self.assertTrue(stage.selected("/usr/local/" + path, desktop=True))
         for path in ("/etc/machine-id", "/usr/local/etc/swiftbsd-panel.sh", "/usr/local/sbin/pkg"):
             self.assertFalse(stage.selected(path, desktop=True))
+        self.assertFalse(stage.selected("/usr/local/lib/libvte-2.91-gtk4.so.0", desktop=True))
         self.assertTrue(set(repository.ROOTS) < set(repository.DESKTOP))
         self.assertEqual(len(repository.DESKTOP), len(set(repository.DESKTOP)))
 
@@ -81,6 +83,8 @@ class Probe(unittest.TestCase):
                 index = source.read()
             required = {b"/etc/rc.conf", b"/etc/fstab", b"/etc/resolv.conf",
                         b"/etc/machine-id", b"/usr/local/etc/swiftbsd-panel.sh",
+                        b"/usr/local/bin/xfce4-terminal", b"/usr/local/bin/dillo",
+                        b"/usr/local/share/swiftbsd/index.html", b"/usr/local/libexec/dillo/dpi/file/file.dpi",
                         b"/usr/local/bin/xfce4-session", b"/usr/local/bin/mousepad", b"/bin/sh"}
             for record in entry.iter_unpack(index[:strings - table]):
                 _, _, mode, _, _, _, _, address, length, _, start, _, amount = record
@@ -123,7 +127,7 @@ class Probe(unittest.TestCase):
                     key = tar.extractfile("packagesite.yaml.pub").read()
                     signature = tar.extractfile("packagesite.yaml.sig").read()
             packages = {}
-            for lock in ("selection.json", "desktop-selection.json"):
+            for lock in ("selection.json", "desktop-selection.json", "desktop-apps-selection.json"):
                 if (cache / lock).is_file():
                     selection = json.loads((cache / lock).read_text())
                     self.assertEqual(digest, selection["packagesite_sha256"])

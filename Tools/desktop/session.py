@@ -105,6 +105,72 @@ def launch(c, directory):
     print("PASS Xfce session, window manager, settings, panel, Thunar and desktop", shot, flush=True)
 
 
+def wait_for_focus(c, window):
+    for _ in range(25):
+        active = c.run("xprop -root _NET_ACTIVE_WINDOW", quiet=True)
+        if re.search(rb"window id # " + window + rb"\b", active):
+            return
+        time.sleep(0.2)
+    raise RuntimeError(f"guest window {window!r} did not receive focus")
+
+
+def terminal(c, directory, open_app):
+    session = c.session
+    title = b'"Terminal": ("xfce4-terminal" "Xfce4-terminal")'
+    tree = open_app(212, title)
+    window = re.search(rb'(0x[0-9a-f]+) ' + re.escape(title), tree).group(1)
+    wait_for_focus(c, window)
+    # Check VTE spawned a shell before injecting any input into the guest.
+    for _ in range(30):
+        processes = c.run("ps -axo pid,ppid,comm", quiet=True)
+        owner = re.search(rb"(?m)^ *([0-9]+) +[0-9]+ +xfce4-terminal *$", processes)
+        if owner and re.search(rb"(?m)^ *[0-9]+ +" + owner.group(1) + rb" +sh *$", processes):
+            break
+        time.sleep(0.3)
+    else:
+        raise RuntimeError("No /bin/sh process attached to Xfce Terminal")
+    session.pointer(600, 400, False)
+    session.type("uname -m\r")
+    # Issue OSC 2 through the *graphical* shell. Only a working keyboard,
+    # PTY, child process and terminal emulator can update its X title.
+    keys = {"'": "apostrophe", "\\": "backslash", "]": "bracket_right",
+            ";": "semicolon", " ": "spc", "-": "minus"}
+    for ch in r"printf '\033]2;swiftbsd-pty\007'":
+        session.key(keys.get(ch, ch))
+    session.key("ret")
+    windows(c, directory, lambda t: window + b' "Terminal - swiftbsd-pty"' in t, "terminal PTY")
+    session.capture()
+    session.shot.replace(directory / "xfce-terminal.ppm")
+    session.type("exit\r")
+    windows(c, directory, lambda t: b'"Xfce4-terminal")' not in t, "terminal shutdown")
+    print("PASS Xfce Terminal shell, PTY input and dynamic title", flush=True)
+
+
+def browser(c, directory, open_app):
+    session = c.session
+    open_app(250, b'"Dillo: SwiftBSD Desktop": ("dillo" "Dillo")')
+    # Verify the local page's blue heading and pale content area in ramfb.
+    for _ in range(60):
+        frame = session.capture()
+        if frame.count(b"\x14\x47\x63") > 40000 and frame.count(b"\xf1\xf6\xfa") > 150000:
+            break
+        time.sleep(0.2)
+    else:
+        raise RuntimeError("Dillo did not paint the local start page")
+    session.shot.replace(directory / "xfce-browser.ppm")
+    # Follow only the in-guest About link, then close the browser and its
+    # file service to free process slots for the other tests.
+    session.pointer(120, 490, False)
+    time.sleep(0.3)
+    session.click(120, 490)
+    windows(c, directory, lambda t: b'"Dillo: About Dillo"' in t, "browser navigation")
+    session.send("send-key", **{"keys": [dict(type="qcode", data=k) for k in ("ctrl", "q")],
+                                "hold-time": 50})
+    windows(c, directory, lambda t: b'("dillo" "Dillo")' not in t, "browser shutdown")
+    c.run("dpidc stop")
+    print("PASS Dillo launch, rendered local page and link navigation", flush=True)
+
+
 def exercise(c, directory):
     # Only the virtual keyboard and pointing device can activate these
     # launchers. Check the window manager's titles for the resulting changes.
@@ -114,6 +180,9 @@ def exercise(c, directory):
         time.sleep(0.35)
         session.click(x, 16)
         return windows(c, directory, lambda tree: title in tree, title)
+
+    terminal(c, directory, open_app)
+    browser(c, directory, open_app)
 
     tree = open_app(114, b'"Untitled 1 - Mousepad"')
     editor = re.search(rb'(0x[0-9a-f]+) "Untitled 1 - Mousepad"', tree).group(1)
@@ -129,13 +198,7 @@ def exercise(c, directory):
     else:
         raise RuntimeError("Mousepad did not paint its document")
     session.click(600, 450)
-    for _ in range(25):
-        active = c.run("xprop -root _NET_ACTIVE_WINDOW", quiet=True)
-        if re.search(rb"window id # " + editor + rb"\b", active):
-            break
-        time.sleep(0.2)
-    else:
-        raise RuntimeError("Mousepad did not receive focus")
+    wait_for_focus(c, editor)
     session.type("swiftbsd")
     windows(c, directory, lambda tree: b'"*Untitled 1 - Mousepad"' in tree, "modified document")
     session.capture()
@@ -143,6 +206,7 @@ def exercise(c, directory):
     print("PASS Xfce panel click and keyboard input in Mousepad", flush=True)
     open_app(148, b'"tmp - Thunar"')
     open_app(185, b'"Settings": ("xfce4-settings-manager"')
+    time.sleep(1)
     session.capture()
     session.shot.replace(directory / "xfce-apps.ppm")
     print("PASS Thunar and Settings launched from the Xfce panel", flush=True)

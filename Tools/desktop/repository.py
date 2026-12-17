@@ -26,7 +26,7 @@ DESKTOP = ROOTS + (
     "xfce4-desktop", "xfce4-settings", "xfce4-appfinder", "iceauth", "xset", "xrandr",
     "gdk-pixbuf-extra", "librsvg2-rust", "adwaita-icon-theme-legacy", "shared-mime-info",
     "xprop", "xwininfo", "dejavu", "gsettings-desktop-schemas",
-    "hicolor-icon-theme", "adwaita-icon-theme", "mousepad", "thunar",
+    "hicolor-icon-theme", "adwaita-icon-theme", "mousepad", "thunar", "xfce4-terminal", "dillo",
 )
 
 
@@ -104,6 +104,10 @@ def closure(rows, roots, libraries_only):
             raise ValueError(f"package missing or ambiguous: {name}")
         row = chosen[name] = rows[name]
         needs = set(row.get("shlibs_required", []))
+        if libraries_only and name == "vte3":
+            # FreeBSD packages both VTE ABIs. Xfce Terminal needs only the
+            # GTK3 library. Its GTK4 sibling alone needs these two libraries.
+            needs -= {"libgtk-4.so.1", "libgraphene-1.0.so.0"}
         for dep in row.get("deps", {}):
             if dep not in rows:
                 raise ValueError(f"{name}: missing or ambiguous dependency {dep}")
@@ -184,7 +188,7 @@ def stage(directory, abi, plan=False, offline=False, expected=None, desktop=Fals
     lock = {"abi": abi, "packagesite_sha256": digest,
             "packages": [{k: row[k] for k in ("name", "version", "path", "sum", "pkgsize")}
                          for row in chosen.values()]}
-    path = directory / ("desktop-selection.json" if desktop else "selection.json")
+    path = directory / ("desktop-apps-selection.json" if desktop else "selection.json")
     if path.is_symlink() or (path.exists() and lock != json.loads(path.read_text())):
         raise ValueError("catalogue changed relative to the cached selection, use a fresh workspace")
     if not path.exists():

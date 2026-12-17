@@ -1,5 +1,8 @@
 # Source in the guest's FreeBSD shell before starting Xfconf.
-mkdir -p /tmp/home/menu /tmp/home/.config/menus /tmp/home/.config/xfce4/xfconf/xfce-perchannel-xml || return 1
+mkdir -p /tmp/home/.dillo /tmp/home/menu /tmp/home/.config/menus /tmp/home/.config/xfce4/xfconf/xfce-perchannel-xml || return 1
+
+# Dillo loads local documents through its file plug-in on guest loopback.
+cat /usr/local/etc/dillo/dpidrc >/tmp/home/.dillo/dpidrc || return 1
 
 # Restrict the menu to applications included in this image.
 cat >/tmp/home/.config/menus/xfce-applications.menu <<'MENU'
@@ -27,6 +30,8 @@ launcher 2 'Text Editor' 'mousepad --disable-server' org.xfce.mousepad || return
 # open the directory without forwarding host file descriptors.
 launcher 3 'File Manager' 'gdbus call --session --dest org.xfce.Thunar --object-path /org/xfce/FileManager --method org.xfce.FileManager.DisplayFolder file:///tmp :1 ""' org.xfce.thunar || return 1
 launcher 4 'Settings' xfce4-settings-manager org.xfce.settings.manager || return 1
+launcher 9 'Terminal' 'xfce4-terminal --disable-server' org.xfce.terminal || return 1
+launcher 10 'Web Browser' 'dillo file:///usr/local/share/swiftbsd/index.html' dillo || return 1
 cat >/tmp/home/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml <<'PANEL'
 <channel name="xfce4-panel" version="1.0">
   <property name="configver" type="int" value="2"/>
@@ -44,6 +49,8 @@ cat >/tmp/home/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml <<'PANEL
         <value type="int" value="2"/>
         <value type="int" value="3"/>
         <value type="int" value="4"/>
+        <value type="int" value="9"/>
+        <value type="int" value="10"/>
         <value type="int" value="5"/>
         <value type="int" value="6"/>
         <value type="int" value="7"/>
@@ -65,6 +72,12 @@ cat >/tmp/home/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml <<'PANEL
     </property>
     <property name="plugin-4" type="string" value="launcher">
       <property name="items" type="array"><value type="string" value="4.desktop"/></property>
+    </property>
+    <property name="plugin-9" type="string" value="launcher">
+      <property name="items" type="array"><value type="string" value="9.desktop"/></property>
+    </property>
+    <property name="plugin-10" type="string" value="launcher">
+      <property name="items" type="array"><value type="string" value="10.desktop"/></property>
     </property>
     <property name="plugin-5" type="string" value="separator"/>
     <property name="plugin-6" type="string" value="tasklist"/>
