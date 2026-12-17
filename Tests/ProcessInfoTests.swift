@@ -114,6 +114,51 @@ struct ProcessInfoTests {
         precondition(query(4, 35) == .value(0) && UserSpace.word(32) == 0)
         precondition(query(2, 9) == .value(0) && UserSpace.word(32) == 0)
 
+        // Distinct effective, real and saved IDs, including a supplementary
+        // group equal to the effective GID. FreeBSD preserves both entries.
+        rows[16] = info.record(pid: 3, ppid: 2, uid: 101, group: 3, session: 2, state: .running,
+                               nice: -7, loginClass: Array("daemon\0ignored".utf8).span,
+                               realUID: 102, savedUID: 103, gid: 201, realGID: 202, savedGID: 203,
+                               groups: [UInt32(201), 501, 502].span)
+        UserSpace.put(32, 1088)
+        for (key, value): (UInt64, UInt64) in [(5, 101), (6, 102), (10, 202), (11, 201), (27, 201)] {
+            precondition(query(key, value) == .value(0) && UserSpace.word(32) == 1088)
+            precondition(name(0) == "ps")
+        }
+        precondition(UserSpace.word(64 + 168) == (102 << 32 | 101))
+        precondition(UserSpace.word(64 + 176) == (202 << 32 | 103))
+        precondition(UserSpace.word(64 + 184) == (4 << 32 | 203))
+        precondition(UserSpace.word(64 + 192) == (201 << 32 | 201))
+        precondition(UserSpace.word(64 + 200) == (502 << 32 | 501))
+        precondition(UserSpace.word(64 + 208) == 0 && UserSpace.word(64 + 588) == 0)
+        precondition(UserSpace.word(64 + 389) & 255 == 249) // signed char -7
+        precondition(UserSpace.word(64 + 484) == 0x0000_6e6f_6d65_6164) // daemon
+        for (key, value): (UInt64, UInt64) in [(5, 102), (6, 101), (10, 201), (11, 202), (11, 501)] {
+            precondition(query(key, value) == .value(0) && UserSpace.word(32) == 0)
+        }
+
+        // A full kinfo_proc holds the effective GID plus 15 others, and
+        // truncates the login class independently to 17 bytes plus NUL.
+        let ids = Array(UInt32(1)...64)
+        for n in [15, 16, 64] {
+            rows[16] = info.record(pid: 3, ppid: 2, uid: 1000, group: 3, session: 2, state: .running,
+                                   nice: 20, loginClass: Array("abcdefghijklmnopqrst".utf8).span,
+                                   groups: ids.span.extracting(0..<n))
+            UserSpace.put(32, 1088)
+            precondition(query(1, 3) == .value(0))
+            precondition(UserSpace.word(64 + 184) == (16 << 32 | 1000))
+            precondition(UserSpace.word(64 + 192) == (1 << 32 | 1000))
+            precondition(UserSpace.word(64 + 248) == (15 << 32 | 14))
+            precondition(UserSpace.word(64 + 256) == 0)
+            precondition(UserSpace.word(64 + 389) & 255 == 20)
+            precondition(UserSpace.word(64 + 500) == 113) // "q" followed by NUL
+            precondition(UserSpace.word(64 + 588) == (n > 15 ? 0x8000_0000 : 0))
+        }
+        UserSpace.put(32, 489)
+        UserSpace.put(64 + 489, .max)
+        precondition(query(1, 3) == .error(12) && UserSpace.word(32) == 489)
+        precondition(UserSpace.word(64 + 489) == .max)
+
         // A runnable sibling and an unreaped child in slots unrelated to PID.
         info.rename(Array("/bin/sleep".utf8).span)
         rows[7] = info.record(pid: 5, ppid: 2, uid: 1000, group: 5, session: 5,

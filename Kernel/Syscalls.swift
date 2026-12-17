@@ -102,6 +102,7 @@ struct Process {
         pid = asInit ? 1 : 2
         ppid = asInit ? 0 : 1
         credentials = Credentials(asInit ? 0 : 1000)
+        fs.groups = credentials.groups
         if !asInit { session = 2; group = 2 }
         path.withUTF8Buffer { buffer in
             // The command is copied out of this borrowed literal.
@@ -193,7 +194,10 @@ struct Process {
     }
 
     mutating func dispatch(_ r: UserFrame) -> ResultCode {
-        if let result = credentials.call(r) { return result }
+        if let result = credentials.call(r) {
+            fs.groups = credentials.groups
+            return result
+        }
         if let result = resources.call(r, pid: pid, uid: uid) {
             fs.descriptorLimit = resources.descriptorLimit
             return result

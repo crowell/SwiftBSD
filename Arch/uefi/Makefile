@@ -23,21 +23,22 @@ world-image: $(OUT)/Full.img
 $(OUT):
 	mkdir -p $@
 
-.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf .build/x86_64/Full.elf $(BASE): refresh
+.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf .build/x86_64/Full.elf .build/x86_64/Multi.elf $(BASE): refresh
 	$(MAKE) -f Arch/x86_64/Makefile $@
 
 $(OUT)/esp.bin: .build/x86_64/SwiftBSD.elf
 $(OUT)/SwiftBSD.bin: .build/x86_64/Shell.elf
 $(OUT)/SingleUser.bin: .build/x86_64/Init.elf
 $(OUT)/Full.bin: .build/x86_64/Full.elf
-$(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin $(OUT)/Full.bin: | $(OUT)
+$(OUT)/Multi.bin: .build/x86_64/Multi.elf
+$(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin $(OUT)/Full.bin $(OUT)/Multi.bin: | $(OUT)
 	$(OBJCOPY) -O binary $< $@
 
 $(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/x86_64/preflight.inc Arch/uefi/Makefile
 	$(CLANG) $(TARGET) -DPAYLOAD='"$(OUT)/$*.bin"' -c $< -o $@
 
-$(OUT)/Full.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(BASE))))
-$(OUT)/Full.loader.obj: $(BASE)
+$(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(BASE))))
+$(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj: $(BASE)
 $(OUT)/%.loader.obj: Arch/uefi/loader.c Arch/uefi/Makefile | $(OUT)
 	$(CLANG) $(TARGET) $(LOADER_FLAGS) -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
 	    -Wall -Wextra -Werror -c $< -o $@
@@ -51,7 +52,7 @@ $(OUT)/utm-qemu: Tools/utm-qemu.c | $(OUT)
 	clang -Wall -Wextra -Werror $< -F$(UTM)/Frameworks -Wl,-rpath,$(UTM)/Frameworks \
 	    -framework qemu-x86_64-softmmu -o $@
 
-$(OUT)/Full.img: $(BASE)
+$(OUT)/Full.img $(OUT)/Multi.img: $(BASE)
 $(OUT)/%.img: $(OUT)/%/$(APP) Arch/uefi/pack.py
 	python3 Arch/uefi/pack.py $< $@ $(filter $(BASE),$^)
 
@@ -65,9 +66,12 @@ smoke-init: COMMAND = python3 Tests/boot.py --init
 world smoke-world: $(OUT)/Full.img
 # Keep the top of Q35 low RAM above the reserved 1..2 GiB volume.
 # At 3 GiB the PCI split puts OVMF allocations inside that range.
-world smoke-world: RAM = 2560M
+world smoke-world multi-user smoke-login: RAM = 2560M
 smoke-world: COMMAND = python3 Tests/boot.py --world
-run shell smoke single-user smoke-init world smoke-world: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+.PHONY: multi-user smoke-login login-image
+multi-user smoke-login login-image: $(OUT)/Multi.img
+smoke-login: COMMAND = python3 Tests/boot.py --login
+run shell smoke single-user smoke-init world smoke-world multi-user smoke-login: $(filter $(OUT)/utm-qemu,$(QEMU_X86))
 	$(COMMAND) $(QEMU_X86) -machine q35 -nodefaults -cpu max,-avx,-fsgsbase -accel tcg -m $(RAM) -smp 1 \
 	    -display none -serial stdio -monitor none -nic none -no-reboot \
 	    -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \

@@ -5,9 +5,10 @@ import subprocess
 import sys
 import time
 
-world = sys.argv[1] == "--world"
-single_user = world or sys.argv[1] == "--init"
-argv = sys.argv[2:] if single_user else sys.argv[1:]
+login = sys.argv[1] == "--login"
+world = login or sys.argv[1] == "--world"
+init = world or sys.argv[1] == "--init"
+argv = sys.argv[2:] if init else sys.argv[1:]
 commands = (b'echo "shell=$((13*7))"\n/rescue/echo external\n/bin/ls -1 /\n'
             b'/bin/cat /etc/motd\necho status=$?\n/usr/bin/uname -sr\n')
 commands += (b"trap 'echo caught-USR1' USR1; kill -USR1 $$; echo resumed=$?\n"
@@ -28,10 +29,11 @@ if world:
     # files in /etc and exercise programs absent from the compact image.
     commands = commands.replace(b'/bin/cat /etc/motd', b'/bin/cat /etc/shells')
     commands = commands.replace(b'/usr/bin/rot13 < /etc/motd', b'echo FreeBSD | /usr/bin/rot13')
-    commands += (b'/sbin/sysctl hw.pagesize\n/usr/bin/basename /usr/bin/full-tree\n'
+    commands += (b'/sbin/mount\n/bin/df -kiT / /tmp /dev\n'
+                 b'/sbin/sysctl hw.pagesize\n/usr/bin/basename /usr/bin/full-tree\n'
                  b'test -f /etc/rc.d/NETWORKING && test -f /usr/share/misc/termcap && '
                  b'test -L /etc/termcap && echo base-ok\n')
-if single_user:
+if init:
     commands = b'\necho "pid=$$ parent=$PPID"\n' + commands + b'/usr/bin/id\n/bin/ps -axo pid,ppid,comm\n/sbin/reboot -pq\n'
 else:
     commands += b'exit 0\n'
@@ -40,7 +42,8 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT) as guest:
     output = b""
     sent = False
-    deadline = time.monotonic() + 90
+    user_sent = False
+    deadline = time.monotonic() + (180 if world else 120)
     try:
         while time.monotonic() < deadline:
             if not select.select([guest.stdout], [], [], 1)[0]:
@@ -53,8 +56,17 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             output += block
             if b"FAIL " in output or len(output) > 1024 * 1024:
                 sys.exit("Guest reported a fault or exceeded the serial output budget")
-            ready = (b"RETURN for /bin/sh:" in output if single_user
+            ready = (b"RETURN for /bin/sh:" in output if init
                      else output.count(b"/bin/sh via ld-elf.so.1 entry=") == 2)
+            if login:
+                if b"Login incorrect" in output or b"getty repeating" in output:
+                    sys.exit("FreeBSD console login failed")
+                if not user_sent and b"login: " in output:
+                    # An isolated, fresh release image has no configured password.
+                    guest.stdin.write(b"root\r")
+                    guest.stdin.flush()
+                    user_sent = True
+                ready = user_sent and b"root@swiftbsd:~ # " in output
             if not sent and ready:
                 guest.stdin.write(commands)
                 guest.stdin.flush()
@@ -68,10 +80,15 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     lines = output.replace(b"\r", b"").splitlines()
     if status or not sent:
         sys.exit("Unexpected guest exit")
-    if single_user:
+    if init:
         required = [b"pid=2 parent=1", b"System halted", b"uid=0(root) gid=0(wheel) groups=0(wheel)"]
         rows = [line.split() for line in lines]
-        for record in [b"1 0 init", b"2 1 sh", b"3 2 ps"]:
+        records = [b"1 0 init", b"2 1 sh", b"3 2 ps"]
+        if login:
+            required = [b"pid=3 parent=2", b"System halted",
+                        b"uid=0(root) gid=0(wheel) groups=0(wheel),5(operator)"]
+            records = [b"1 0 init", b"2 1 login", b"3 2 sh", b"4 3 ps"]
+        for record in records:
             if record.split() not in rows:
                 sys.exit("Missing process " + repr(record))
     else:
@@ -80,7 +97,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         required = [b"hello SwiftBSD", b"FreeBSD shell", b"42", b"/"]
     if world:
         required += [b"FreeBSD base mounted read-only", b"hw.pagesize: 4096", b"full-tree",
-                     b"base-ok", b"SerrOFQ"]
+                     b"base-ok", b"SerrOFQ", b"base on / (swiftbsd, local, nosuid, read-only)"]
     else:
         required += [b"Welcome to SwiftBSD.", b"Jrypbzr gb FjvsgOFQ."]
     required += [b"shell=91", b"external", b"etc", b"rescue", b"/tmp/a/b", b"cleaned=0",

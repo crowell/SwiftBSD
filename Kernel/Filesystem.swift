@@ -223,7 +223,7 @@ struct Filesystem {
     private static let closeOnExec: UInt32 = 0x0010_0000
 
     private enum Directory: Equatable {
-        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp
+        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, usrShare, usrMisc, tmp, run
         case scratch(Int), base(Int)
 
         var inode: UInt64 {
@@ -242,27 +242,36 @@ struct Filesystem {
             case .usrShare: 13
             case .usrMisc: 14
             case .tmp: 15
+            case .run: 16
             case .scratch(let index): UInt64(512 + index)
             case .base(let index): BaseImage.stat(index)?.inode ?? 0
             }
         }
 
-        // The fixed /tmp root needs no volume slot. Every other directory
-        // on the volume has an index that remains stable across renames.
+        // Distinct negative indices reserve the two mount roots. All
+        // other directory slots remain stable across renames.
         var temporaryParent: Int? {
             switch self {
             case .tmp: -1
+            case .run: -2
             case .scratch(let index): index
             default: nil
             }
         }
 
-        static func temporary(_ index: Int) -> Directory { index < 0 ? .tmp : .scratch(index) }
+        static func temporary(_ index: Int) -> Directory {
+            if index == -2 { return .run }
+            return index < 0 ? .tmp : .scratch(index)
+        }
 
         var parent: Directory {
             switch self {
             case .usrBin, .usrLib, .usrShare: .usr
             case .usrMisc: .usrShare
+            case .run:
+                if let index = BaseImage.lookup(BaseImage.root, "var".utf8Span.span) {
+                    .base(index)
+                } else { .root }
             case .scratch(let i): .temporary(Table.withVolume { $0[i].parent })
             case .base(let index):
                 if let ancestor = BaseImage.stat(index)?.parent, ancestor != BaseImage.root {
@@ -277,7 +286,7 @@ struct Filesystem {
             case .root: return 11
             case .usr: return 5
             case .usrShare: return 3
-            case .tmp, .scratch:
+            case .tmp, .run, .scratch:
                 let parent = temporaryParent
                 return Table.withVolume { volume in
                     var n: UInt64 = 2
@@ -306,6 +315,7 @@ struct Filesystem {
             case .usrShare: body("/usr/share")
             case .usrMisc: body("/usr/share/misc")
             case .tmp: body("/tmp")
+            case .run: body("/var/run")
             case .scratch, .base: nil
             }
         }
@@ -318,12 +328,16 @@ struct Filesystem {
             }
         }
 
-        // Replace only the two mount points. Every other name, including
+        // Replace only the mount points. Every other name, including
         // /rescue, comes directly from the active base image.
         private func imageChild(_ name: Span<UInt8>, index: Int) -> Node? {
             if self == .root {
                 if name.equals("tmp") { return .dir(.tmp) }
                 if name.equals("dev") { return .dir(.dev) }
+            }
+            if name.equals("run"), BaseImage.path(index, { $0.equals("/var/run") }) == true {
+                Table.mountRuntime(index)
+                return .dir(.run)
             }
             guard let info = BaseImage.stat(index) else { return nil }
             return info.mode & 0o170000 == 0o040000 ? .dir(.base(index)) : .base(index)
@@ -380,7 +394,7 @@ struct Filesystem {
                 guard entry("cat", .binary), entry("echo", .binary), entry("ls", .binary),
                       entry("pwd", .binary), entry("sh", .binary) else { return }
                 _ = entry("test", .binary)
-            case .tmp, .scratch:
+            case .tmp, .run, .scratch:
                 guard let parentIndex = temporaryParent else { return }
                 for i in 0..<Table.withVolume({ $0.count }) {
                     // End the borrow before calling the visitor. For
@@ -477,7 +491,7 @@ struct Filesystem {
         var mount: UInt64 {
             switch self {
             case .dir(.dev), .console, .null, .tty, .zero, .random: 2
-            case .dir(.tmp), .dir(.scratch), .temporary: 3
+            case .dir(.tmp), .dir(.run), .dir(.scratch), .temporary: 3
             case .pipe: 4
             default: 1
             }
@@ -506,6 +520,7 @@ struct Filesystem {
             case .random: 0o020444
             case .pipe: 0o010000
             case .dir(.tmp): 0o041777
+            case .dir(.run): 0o040755
             case .dir(.scratch(let i)): Table.withVolume { 0o040000 | $0[i].attributes.mode }
             case .dir: 0o040555
             case .temporary(let i): Table.withVolume { 0o100000 | $0[i].attributes.mode }
@@ -527,6 +542,7 @@ struct Filesystem {
             if let permissions {
                 return permissions.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
+            if self == .dir(.run) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
             if self == .random && requested & 2 != 0 { return 13 }
             if requested & 2 != 0 && !device && self != .dir(.tmp) { return 30 }
             return requested & 1 != 0 && mode & 1 == 0 ? 13 : nil
@@ -616,6 +632,7 @@ struct Filesystem {
         typealias Volume = InlineArray<32, TemporaryFile>
         // /dev/console and /dev/ttyu0 name the same serial device.
         var terminal = FilePermissions()
+        private var runtimeMounted = false
         var volume = Volume(repeating: TemporaryFile())
         var files = InlineArray<128, File?>(repeating: nil)
         // Keep the two MiB of payload separate from metadata. A flat,
@@ -669,6 +686,28 @@ struct Filesystem {
             #else
             body(&shared)
             #endif
+        }
+
+        // FreeBSD 15.2 ships four empty directories under /var/run.
+        // Seed them once from the mounted archive, preserving their modes
+        // and ownership. Subsequent changes live only in the volatile volume.
+        static func mountRuntime(_ directory: Int) {
+            access { table in
+                if table.runtimeMounted { return }
+                table.runtimeMounted = true
+                BaseImage.visit(directory) { name, child in
+                    guard let info = BaseImage.stat(child), info.mode & 0o170000 == 0o040000 else { return true }
+                    for i in 0..<table.volume.count where table.volume[i].opens == 0 && table.volume[i].name.count == 0 {
+                        table.volume[i].name = TemporaryFile.Name(name)
+                        table.volume[i].parent = -2
+                        table.volume[i].isDirectory = true
+                        table.volume[i].attributes = FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode & 0o1777)
+                        table.volume[i].size = 0
+                        return true
+                    }
+                    return false
+                }
+            }
         }
 
         static func withVolume<T>(_ body: (inout Volume) -> T) -> T {
@@ -973,10 +1012,14 @@ struct Filesystem {
             for i in 0..<name.count { buffer[start + 1 + i] = name.bytes[i] }
             dir = dir.parent
         }
-        guard start > 4 else { return .error(63) }
-        start -= 4
-        let prefix = "/tmp".utf8Span.span
-        for i in 0..<4 { buffer[start + i] = prefix[i] }
+        let fits = dir.withStaticPath { root in
+            let prefix = root.utf8Span.span
+            guard start > prefix.count else { return false }
+            start -= prefix.count
+            for i in 0..<prefix.count { buffer[start + i] = prefix[i] }
+            return true
+        }
+        guard fits == true else { return .error(63) }
         return copy(buffer.span.extracting(start..<buffer.count))
     }
 

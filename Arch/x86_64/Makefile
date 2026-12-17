@@ -98,3 +98,12 @@ $(OUT)/Full.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(
 smoke-world: COMMAND = python3 Tests/boot.py --world
 world smoke-world: $(OUT)/Full.img $(OUT)/base.img $(MACHINE)
 	$(COMMAND) $(subst 768M,2G,$(BOOT)) -device loader,file=$(OUT)/base.img,addr=0x40000000,force-raw=on
+
+.PHONY: multi-user
+$(OUT)/multi-kernel.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DMULTIUSER $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+$(OUT)/Multi.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/base-guest.o $(OUT)/multi-kernel.o
+.PHONY: smoke-login
+smoke-login: COMMAND = python3 Tests/boot.py --login
+multi-user smoke-login: $(OUT)/Multi.img $(OUT)/base.img $(MACHINE)
+	$(COMMAND) $(subst 768M,2G,$(BOOT)) -device loader,file=$(OUT)/base.img,addr=0x40000000,force-raw=on

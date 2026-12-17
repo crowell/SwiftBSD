@@ -194,3 +194,25 @@ smoke-world-uefi:
 	$(MAKE) -f Arch/uefi/Makefile smoke-world
 image-world-uefi:
 	$(MAKE) -f Arch/uefi/Makefile world-image
+
+.PHONY: multi-user multi-user-x86_64
+smoke-login: COMMAND = python3 Tests/boot.py --login
+multi-user smoke-login: .build/multi.elf .build/base.img $(QEMU_DEP)
+	$(COMMAND) $(QEMU) $(subst 512M,2G,$(QFLAGS)) -kernel $< \
+	    -device loader,file=.build/base.img,addr=0x80000000,force-raw=on
+multi-user-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile multi-user
+
+.PHONY: multi-user-uefi smoke-login smoke-login-x86_64 smoke-login-uefi image-login-uefi check-login
+multi-user-uefi:
+	$(MAKE) -f Arch/uefi/Makefile multi-user
+image-login-uefi:
+	$(MAKE) -f Arch/uefi/Makefile login-image
+smoke-login-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-login
+smoke-login-uefi:
+	$(MAKE) -f Arch/uefi/Makefile smoke-login
+check-login:
+	$(MAKE) smoke-login
+	$(MAKE) smoke-login-x86_64
+	$(MAKE) smoke-login-uefi

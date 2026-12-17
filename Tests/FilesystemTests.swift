@@ -458,6 +458,7 @@ struct FSTests {
         for i in owners.indices { owners[i].onExit() }
         fs.onExit()
         temporaryDirectories()
+        terminalOwnership()
         try fullFilesystem()
         print("Filesystem tests passed")
     }
@@ -693,6 +694,30 @@ struct FSTests {
         let url = URL(fileURLWithPath: CommandLine.arguments[2])
         Platform.base = try Data(contentsOf: url, options: .alwaysMapped)
         precondition(BaseImage.active && BaseImage.count > 30_000)
+        // The stock pam_xdg sequence uses a root-owned prefix, directory
+        // fds, fchownat and an exclusive per-session file in /var/run.
+        precondition(fs.mountID(path: path("/var/run")) == .value(3))
+        precondition(call(33, path("/var/run/ppp")) == .value(0))
+        precondition(call(136, path("/var/run/xdg"), 0o711) == .error(13))
+        precondition(call(136, path("/var/run/xdg"), 0o711, uid: 0) == .value(0))
+        precondition(call(33, path("/tmp/xdg")) == .error(2))
+        precondition(call(5, path("/var/run/xdg"), 0x20100, uid: 0) == .value(3))
+        precondition(call(496, 3, path("test"), 0o700, uid: 0) == .value(0))
+        precondition(call(491, 3, path("test"), 1000, 101, uid: 0) == .value(0))
+        precondition(call(552, 3, path("test"), 4000, 0) == .value(0))
+        precondition(word(4024, 2) == 0o40700 && word(4028, 4) == 1000 && word(4032, 4) == 101)
+        precondition(call(499, 3, path("test/xdg_session.1"), 0xa00, 0o700, uid: 0) == .value(4))
+        precondition(call(499, 3, path("test/xdg_session.1"), 0xa00, 0o700, uid: 0) == .error(17))
+        precondition(call(6, 4) == .value(0))
+        precondition(call(12, path("/var/run/xdg/test")) == .value(0))
+        precondition(call(326, 3000, 1024) == .value(0) && text(3000) == "/var/run/xdg/test")
+        precondition(call(12, path("../../..")) == .value(0))
+        precondition(call(326, 3000, 1024) == .value(0) && text(3000) == "/var")
+        precondition(call(503, 3, path("test/xdg_session.1"), 0, uid: 0) == .value(0))
+        precondition(call(503, 3, path("test"), 0x800, uid: 0) == .value(0))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(137, path("/var/run/xdg"), uid: 0) == .value(0))
+        precondition(call(12, path("/")) == .value(0))
         precondition(call(33, path("/etc/motd")) == .error(2))
         precondition(call(5, path("/etc/master.passwd")) == .error(13))
         precondition(call(33, path("/root/.profile")) == .error(13))
@@ -741,5 +766,80 @@ struct FSTests {
         precondition(call(5, path("/dev/zero")) == .value(4))
         precondition(call(136, path("/tmp/smoke"), 0o700) == .value(0))
         precondition(call(137, path("/tmp/smoke")) == .value(0))
+    }
+
+    static func terminalOwnership() {
+        var fs = Filesystem()
+        var user: UInt64 = 1000
+        fs.groups = GroupSet(100)
+        defer { fs.onExit() }
+        func path(_ name: String) -> UInt64 {
+            let bytes = Array(name.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+            return 1
+        }
+        func call(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0, _ e: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: d, x4: e, x5: 0, x8: number), uid: user)
+        }
+        let word = UserSpace.word
+        precondition(call(5, path("/dev/ttyu0"), 2) == .error(13))
+        precondition(call(33, path("/dev/console"), 4) == .error(13))
+        precondition(call(15, path("/dev/ttyu0"), 0o666) == .error(1))
+        precondition(call(16, path("/dev/console"), user, 100) == .error(1))
+        precondition(call(35, 1, 0) == .error(1))
+        precondition(call(4, 1, path("ok"), 2) == nil) // inherited console remains open
+        precondition(call(5, path("/dev"), 0x20000) == .value(3))
+
+        // getty resets the console. login clears flags before assigning
+        // owner and tty group. All paths and open fds see one inode.
+        user = 0
+        precondition(call(16, path("/dev/ttyu0"), 0, 0) == .value(0))
+        precondition(call(15, path("/dev/ttyu0"), 0o600) == .value(0))
+        precondition(call(34, path("/dev/ttyu0"), 0) == .value(0))
+        precondition(call(35, 1, 2) == .error(22) && call(35, 1, .max) == .error(45))
+        precondition(call(540, 3, path("ttyu0"), 0, 0x200) == .value(0))
+        precondition(call(491, 3, path("ttyu0"), 1000, 4, 0x1000) == .error(22))
+        precondition(call(491, 3, path("ttyu0"), 1000, 4, 0x200) == .value(0))
+        precondition(call(490, 3, path("console"), 0o620, 0) == .value(0))
+        precondition(call(551, 1, 4000) == .value(0))
+        precondition(word(4008, 8) == 34 && word(4024, 2) == 0o020620)
+        precondition(word(4028, 4) == 1000 && word(4032, 4) == 4)
+        user = 1000
+        precondition(call(5, path("/dev/console"), 2) == .value(4))
+        precondition(call(35, 4, 0) == .error(1)) // device chflags requires privilege
+        precondition(call(123, 4, 2000, 100) == .error(1))
+        precondition(call(123, 4, .max, 42) == .error(1))
+        precondition(call(123, 4, 0xffff_ffff, 100) == .value(0))
+        fs.groups.insert(4)
+        precondition(call(123, 4, .max, 4) == .value(0))
+        precondition(call(124, 4, 0o020) == .value(0))
+        precondition(call(33, path("/dev/ttyu0"), 2) == .error(13)) // owner class takes priority
+        precondition(call(490, 4, path(""), 0o620, 0x4000) == .value(0))
+        user = 2000
+        precondition(call(33, path("/dev/ttyu0"), 2) == .value(0))
+        precondition(call(33, path("/dev/ttyu0"), 4) == .error(13))
+        fs.groups = GroupSet(200)
+        precondition(call(33, path("/dev/ttyu0"), 2) == .error(13))
+        precondition(call(124, 4, 0o666) == .error(1))
+        user = 0
+        precondition(call(254, path("/dev/console"), 0, 0) == .value(0))
+        precondition(call(274, path("/dev/ttyu0"), 0o600) == .value(0))
+        precondition(call(575, 3, .max) == .value(0))
+
+        // Group ownership on writable files follows the effective group
+        // and grants access through either primary or supplementary groups.
+        user = 2000
+        precondition(call(5, path("/tmp/group"), 0x202, 0o640) == .value(3))
+        precondition(call(551, 3, 4000) == .value(0))
+        precondition(word(4028, 4) == user && word(4032, 4) == 200)
+        user = 1000
+        fs.groups = GroupSet(100)
+        precondition(call(33, path("/tmp/group"), 4) == .error(13))
+        fs.groups.insert(200)
+        precondition(call(33, path("/tmp/group"), 4) == .value(0))
+        precondition(call(33, path("/tmp/group"), 2) == .error(13))
+        user = 0
+        precondition(call(10, path("/tmp/group")) == .value(0))
     }
 }
