@@ -114,7 +114,7 @@ struct ProcessInfoTests {
         precondition(query(4, 35) == .value(0) && UserSpace.word(32) == 0)
         precondition(query(2, 9) == .value(0) && UserSpace.word(32) == 0)
 
-        // A suspended sibling and an unreaped child in slots unrelated to PID.
+        // A runnable sibling and an unreaped child in slots unrelated to PID.
         info.rename(Array("/bin/sleep".utf8).span)
         rows[7] = info.record(pid: 5, ppid: 2, uid: 1000, group: 5, session: 5,
                               tty: (34, 5), state: .runnable)
@@ -128,6 +128,9 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64 + 1088 + 72) == (5 << 32 | 17))
         precondition(UserSpace.word(64 + 1088 + 304) & 0xffff == 0x2a00)
         precondition(UserSpace.word(64 + 1088 + 388) & 255 == 5)
+        rows[12]?.ppid = 1 // Reparented before init collects it.
+        precondition(query(1, 17) == .value(0) && UserSpace.word(64 + 72) == (1 << 32 | 17))
+        precondition(name(0) == "sleep")
         rows[12] = nil
         precondition(query(1, 17) == .error(3)) // reaped
 

@@ -1,0 +1,283 @@
+// Single CPU, cooperative scheduling. A task runs in its own address space
+// until it blocks, exits, yields, or uses up its budget of system calls.
+// Keep the suspended frame in supervisor RAM. Retrying a blocked call never
+// re-enters user mode or depends on the instruction that issued the trap.
+struct Scheduler {
+    private enum State {
+        case ready, io, waiting, timer(UInt64), zombie(UInt16)
+    }
+
+    private struct Task {
+        var process: Process
+        var frame: UserFrame
+        var state = State.ready
+        var retry = false
+        var firstRun = false
+        var execed = false
+        var timeout: UInt64?
+
+        func record(running: Bool) -> ProcessInfo.Record {
+            let status: ProcessInfo.State
+            switch state {
+            case .ready: status = running ? .running : .runnable
+            case .zombie(let code): status = .zombie(code)
+            default: status = .sleeping
+            }
+            return process.info.record(pid: process.pid, ppid: process.ppid, uid: process.uid,
+                                       group: process.group, session: process.session,
+                                       tty: process.fs.controllingTTY, state: status)
+        }
+    }
+
+    private var slots = InlineArray<17, Task?>(repeating: nil)
+    private var root = 0
+
+    private func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
+        var rows = ProcessInfo.Rows(repeating: nil)
+        for i in 0..<slots.count { rows[i] = slots[i]?.record(running: false) }
+        rows[Int(current.process.pid) - 1] = current.record(running: true)
+        return ProcessInfo.call(r, rows: rows.span)
+    }
+
+    private mutating func fork(_ parent: Task) -> ResultCode {
+        let pid = parent.process.pid
+        for i in (root + 1)..<slots.count where slots[i] == nil && i + 1 != pid {
+            guard UserSpace.clone(into: i) else { return .error(12) }
+            var child = Task(process: parent.process, frame: parent.frame)
+            child.process.ppid = pid
+            child.process.pid = UInt64(i + 1)
+            child.process.fs.onFork()
+            child.firstRun = true
+            ResultCode.value(0).apply(to: &child.frame)
+            #if arch(x86_64)
+            child.frame.x2 = 1
+            #else
+            child.frame.x1 = 1
+            #endif
+            slots[i] = child
+            return .value(child.process.pid)
+        }
+        return .error(35)
+    }
+
+    private mutating func wait(_ task: Task) -> ResultCode? {
+        let r = task.frame
+        let requested = Int64(Int32(truncatingIfNeeded: r.x0))
+        guard r.x2 & 0xffff_fff8 == 0 else { return .error(22) }
+        var live = false
+        for i in 0..<slots.count {
+            guard let child = slots[i], child.process.ppid == task.process.pid else { continue }
+            let group = child.process.group
+            guard requested == -1 || requested == child.process.pid ||
+                  (requested == 0 && group == task.process.group) ||
+                  (requested < -1 && -requested == group) else { continue }
+            guard case .zombie(let status) = child.state else { live = true; continue }
+            if r.x1 != 0 && !UserSpace.write(r.x1, 4, { bytes in
+                bytes.update(repeating: 0)
+                bytes[0] = UInt8(truncatingIfNeeded: status)
+                bytes[1] = UInt8(status >> 8)
+            }) { return .error(14) }
+            if r.x3 != 0 && !UserSpace.write(r.x3, 144, { $0.update(repeating: 0) }) {
+                return .error(14)
+            }
+            slots[i] = nil
+            return .value(child.process.pid)
+        }
+        if !live { return .error(10) }
+        return r.x2 & 1 != 0 ? .value(0) : nil
+    }
+
+    private mutating func groupCall(_ r: UserFrame, _ process: inout Process) -> ResultCode {
+        let pid = r.x0 == 0 ? process.pid : r.x0 & 0xffff_ffff
+        guard pid > 0, pid <= slots.count else { return .error(3) }
+        let index = Int(pid) - 1
+        guard let target = pid == process.pid ? process : slots[index]?.process else { return .error(3) }
+        if r.x8 == 207 || r.x8 == 310 { return .value(r.x8 == 207 ? target.group : target.session) }
+        if pid != process.pid {
+            guard target.ppid == process.pid else { return .error(3) }
+            if slots[index]?.execed == true { return .error(13) }
+        }
+        let group = r.x1 == 0 ? pid : r.x1 & 0xffff_ffff
+        guard group <= Int32.max else { return .error(22) }
+        guard target.session == process.session, pid != target.session else { return .error(1) }
+        if group != pid && group != process.group {
+            var found = false
+            for i in 0..<slots.count where slots[i]?.process.group == group {
+                if slots[i]?.process.session == process.session { found = true; break }
+            }
+            if !found { return .error(1) }
+        }
+        if pid == process.pid { process.group = group }
+        else { slots[index]?.process.group = group }
+        return .value(0)
+    }
+
+    private mutating func wakeIO() {
+        for i in 0..<slots.count {
+            if case .io = slots[i]?.state { slots[i]?.state = .ready }
+        }
+    }
+
+    private mutating func finish(_ task: inout Task, _ status: UInt16) {
+        task.process.fs.onExit()
+        let pid = task.process.pid
+        UserSpace.destroy(Int(pid) - 1)
+        task.state = .zombie(status)
+        for i in 0..<slots.count {
+            if slots[i]?.process.ppid == pid { slots[i]?.process.ppid = UInt64(root + 1) }
+            if case .waiting = slots[i]?.state { slots[i]?.state = .ready }
+        }
+        wakeIO()
+    }
+
+    private mutating func runSlice(_ task: inout Task) {
+        if task.firstRun {
+            task.firstRun = false
+            if let (va, size) = task.process.inheritZero { UserSpace.clearOnFork(va, size) }
+        }
+        for _ in 0..<32 {
+            if !task.retry, let signal = Process.trap(&task.frame, isChild: task.process.pid != root + 1) {
+                finish(&task, signal)
+                return
+            }
+            task.retry = false
+            let r = task.frame
+            let result: ResultCode
+            switch r.x8 {
+            case 1:
+                finish(&task, UInt16(r.x0 & 255) << 8)
+                return
+            case 2, 66:
+                result = fork(task)
+            case 7:
+                guard let status = wait(task) else {
+                    task.state = .waiting
+                    task.retry = true
+                    return
+                }
+                result = status
+            case 59:
+                if let failure = task.process.exec(&task.frame) { failure.apply(to: &task.frame) }
+                else { task.execed = true; wakeIO() }
+                continue
+            case 82, 207, 310:
+                result = groupCall(r, &task.process)
+            #if arch(x86_64)
+            case 165:
+                result = Process.sysarch(&task.frame)
+            #endif
+            case 202:
+                result = processInfo(r, current: task) ?? task.process.dispatch(r)
+            case 209:
+                let ms = Int32(truncatingIfNeeded: r.x2)
+                let check = task.process.fs.poll(r)
+                if case .value(0) = check, ms != 0 {
+                    let now = clock_ticks()
+                    if ms > 0 && task.timeout == nil {
+                        let hz = clock_frequency()
+                        guard hz >= 1000 && hz <= 16_000_000_000 else {
+                            ResultCode.error(5).apply(to: &task.frame)
+                            continue
+                        }
+                        let ticks = UInt64(ms) * (hz / 1000) + (UInt64(ms) * (hz % 1000) + 999) / 1000
+                        task.timeout = now &+ ticks
+                    }
+                    if task.timeout == nil || now < task.timeout! {
+                        task.state = .io
+                        task.retry = true
+                        return
+                    }
+                }
+                task.timeout = nil
+                result = check
+            case 240, 244:
+                var deadline: UInt64?
+                let error = SystemInfo.sleepError(r) { deadline = $0; return 1 }
+                if let deadline {
+                    task.state = .timer(deadline)
+                    return
+                }
+                result = error == 0 || r.x8 == 244 ? .value(error) : .error(error)
+            case 331: // sched_yield
+                ResultCode.value(0).apply(to: &task.frame)
+                return
+            default:
+                result = task.process.dispatch(r)
+                if case .error(35) = result, task.process.fs.shouldBlock(r) {
+                    task.state = .io
+                    task.retry = true
+                    return
+                }
+                switch r.x8 {
+                case 3, 4, 6, 90, 92, 121, 575: wakeIO()
+                default: break
+                }
+            }
+            result.apply(to: &task.frame)
+        }
+    }
+
+    private mutating func next(after previous: Int) -> Int {
+        while true {
+            let now = clock_ticks()
+            var earliest: UInt64?
+            var pendingIO = false
+            for distance in 1...slots.count {
+                let i = (previous + distance) % slots.count
+                guard let state = slots[i]?.state else { continue }
+                switch state {
+                case .ready: return i
+                case .io:
+                    pendingIO = true
+                    if let deadline = slots[i]?.timeout { earliest = min(earliest ?? deadline, deadline) }
+                    if uart_ready() != 0 || (slots[i]?.timeout ?? .max) <= now {
+                        slots[i]?.state = .ready
+                        return i
+                    }
+                case .timer(let deadline):
+                    if now >= deadline {
+                        ResultCode.value(0).apply(to: &slots[i]!.frame)
+                        slots[i]?.state = .ready
+                        return i
+                    }
+                    earliest = min(earliest ?? deadline, deadline)
+                default: break
+                }
+            }
+            // The UART is polled. Bound input latency while a timer is pending.
+            if let deadline = earliest {
+                let until = pendingIO ? min(deadline, now &+ clock_frequency() / 100) : deadline
+                if clock_wait(until) == 0 {
+                    for i in 0..<slots.count {
+                        if case .timer = slots[i]?.state {
+                            let error: ResultCode = slots[i]?.frame.x8 == 244 ? .value(45) : .error(45)
+                            error.apply(to: &slots[i]!.frame)
+                            slots[i]?.state = .ready
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mutating func run(_ process: Process, pc: UInt64, stack: UInt64) -> UInt64 {
+        root = Int(process.pid) - 1
+        var active = root
+        slots[active] = Task(process: process, frame: Process.entry(pc: pc, stack: stack))
+        while true {
+            UserSpace.activate(active)
+            var task = slots[active]!
+            slots[active] = nil
+            runSlice(&task)
+            if case .zombie(let status) = task.state, active == root {
+                for i in 0..<slots.count where slots[i] != nil {
+                    slots[i]?.process.fs.onExit()
+                    UserSpace.destroy(i)
+                }
+                return UInt64(status >> 8)
+            }
+            slots[active] = task
+            active = next(after: active)
+        }
+    }
+}

@@ -1,13 +1,15 @@
 private func launch(_ path: StaticString, _ arg: StaticString?, _ second: StaticString?,
                     _ bytes: Span<UInt8>, asInit: Bool = false) {
+    UserSpace.activate(asInit ? 0 : 1)
     guard let executable = Executable.load(bytes),
           let sp = UserSpace.prepare(executable.image, path, arg, second)
     else { Console.failure("loading FreeBSD ELF") }
     Console.write("FreeBSD user "); Console.write(path)
     if executable.image.interpreted { Console.write(" via ld-elf.so.1") }
     Console.write(" entry="); Console.hex(executable.start); Console.write("\n")
-    var process = Process(path: path, asInit: asInit)
-    let status = process.run(pc: executable.start, stack: sp)
+    let process = Process(path: path, asInit: asInit)
+    var scheduler = Scheduler()
+    let status = scheduler.run(process, pc: executable.start, stack: sp)
     Console.write("exit="); Console.hex(status); Console.write("\n")
     guard status == 0 else { Console.failure("user program returned an error") }
 }

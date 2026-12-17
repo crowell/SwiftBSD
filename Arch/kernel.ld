@@ -27,7 +27,7 @@ SECTIONS {
         *(.bss .bss.* COMMON)
         . = ALIGN(16);
         bss_end = .;
-        . += 256K;
+        . += 2M;
         stack_top = .;
     } :rw
     ASSERT(. <= 0x44000000, "kernel overlaps reserved translation tables")

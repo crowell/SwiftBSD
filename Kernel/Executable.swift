@@ -4,7 +4,14 @@ struct Executable {
     let image: ELFImage
     let start: UInt64
 
-    static func load(_ bytes: Span<UInt8>) -> Executable? {
+    static func load(_ bytes: Span<UInt8>, shellScript: Bool = false) -> Executable? {
+        if shellScript {
+            return World.withFile("/bin/sh") { loadELF($0) } ?? nil
+        }
+        return loadELF(bytes)
+    }
+
+    private static func loadELF(_ bytes: Span<UInt8>) -> Executable? {
         guard let image = ELFImage.parse(bytes, machine: Platform.machine) else { return nil }
         if !image.interpreted {
             guard UserSpace.load(image, bytes) else { return nil }

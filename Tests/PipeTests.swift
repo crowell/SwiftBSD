@@ -39,7 +39,46 @@ struct PipeTests {
         Pipes.release(b)
         precondition(Pipes.read(a, 10, 11) == .value(10))
         precondition(Pipes.read(a, 10, 1) == .error(35))
+        // The sum of all iovec lengths controls PIPE_BUF atomicity. The
+        // first part fits but neither part may appear until both fit.
+        func iovec(_ at: Int, _ address: UInt64, _ length: UInt64) {
+            for i in 0..<8 {
+                UserSpace.memory[at + i] = UInt8(truncatingIfNeeded: address >> (8 * i))
+                UserSpace.memory[at + 8 + i] = UInt8(truncatingIfNeeded: length >> (8 * i))
+            }
+        }
+        iovec(20000, 100, 256)
+        iovec(20016, 500, 256)
+        precondition(Pipes.poll(a, 0x45) == 4)
+        precondition(Pipes.write(a, 0, 15873) == .value(15873))
+        precondition(Pipes.poll(a, 0x45) == 0 && Pipes.poll(b, 0x41) == 0x41)
+        precondition(Pipes.writev(a, 20000, 2) == .error(35))
+        precondition(Pipes.count(b) == 15873)
+        precondition(Pipes.read(b, 30000, 1) == .value(1))
+        precondition(Pipes.poll(a, 4) == 4)
+        precondition(Pipes.writev(a, 20000, 2) == .value(512))
+        precondition(Pipes.read(b, 1000, 15872) == .value(15872))
+        precondition(Pipes.read(b, 18000, 512) == .value(512))
+        let parts = UserSpace.memory[100..<356] + UserSpace.memory[500..<756]
+        precondition(UserSpace.memory[18000..<18512].elementsEqual(parts))
+
+        // A bad later vector must not publish preceding bytes. A long
+        // (> PIPE_BUF) write may return a partial count instead.
+        iovec(20016, .max, 2)
+        precondition(Pipes.writev(a, 20000, 2) == .error(14) && Pipes.count(b) == 0)
+        precondition(Pipes.writev(a, .max, 0) == .value(0))
+        precondition(Pipes.writev(a, .max, 1) == .error(14))
+        precondition(Pipes.writev(a, 20000, 1025) == .error(22))
+        iovec(20016, 0, UInt64(Int.max))
+        precondition(Pipes.writev(a, 20000, 2) == .error(22))
+        iovec(20016, 500, 257)
+        precondition(Pipes.write(a, 0, 16084) == .value(16084))
+        precondition(Pipes.writev(a, 20000, 2) == .value(300))
+        precondition(Pipes.read(b, 0, 16384) == .value(16384))
         Pipes.release(b)
+        precondition(Pipes.poll(a, 0x45) == 0x51 && Pipes.poll(a, 0) == 0x10)
+        precondition(Pipes.poll(a, 0x2001) == 0)
+        precondition(Pipes.writev(a, 20000, 2) == .error(32))
         precondition(Pipes.write(a, 0, 1) == .error(32))
         precondition(Pipes.read(a, 0, 1) == .value(0))
         var others = [(Int, Int)]()

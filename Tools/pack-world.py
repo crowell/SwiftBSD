@@ -18,9 +18,10 @@ PROGRAMS = {
     "/usr/bin/env", "/usr/bin/head", "/usr/bin/sed", "/usr/bin/sort",
     "/usr/bin/tail", "/usr/bin/tr", "/usr/bin/wc", "/usr/bin/which",
     "/sbin/reboot", "/sbin/halt", "/usr/bin/id", "/usr/bin/whoami",
-    "/usr/bin/grep", "/usr/bin/uname", "/sbin/init", "/libexec/ld-elf.so.1",
+    "/usr/bin/caesar", "/usr/bin/grep", "/usr/bin/uname", "/sbin/init", "/libexec/ld-elf.so.1",
 }
 DATA = {
+    "/bin/freebsd-version", "/usr/bin/rot13",
     "/etc/pwd.db", "/etc/nsswitch.conf", "/etc/group", "/etc/passwd", "/etc/ttys", "/etc/shells", "/etc/login.conf",
     "/usr/share/misc/termcap", "/usr/share/misc/termcap.db",
 }

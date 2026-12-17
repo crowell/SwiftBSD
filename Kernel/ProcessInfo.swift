@@ -139,26 +139,4 @@ struct ProcessInfo {
         guard UserSpace.write(r.x3, 8, { $0.storeWord(written, at: 0) }) else { return .error(14) }
         return written == size ? .value(0) : .error(12) // partial copy, ENOMEM
     }
-
-    // Adapter for the synchronous fork path until the scheduler populates Rows.
-    private var parents = InlineArray<2, Record?>(repeating: nil)
-    private var depth = 0
-
-    mutating func pushParent(pid: UInt64, ppid: UInt64, uid: UInt64, group: UInt64,
-                             session: UInt64, tty: Terminal? = nil) {
-        precondition(depth < parents.count)
-        parents[depth] = record(pid: pid, ppid: ppid, uid: uid, group: group,
-                                session: session, tty: tty, state: .sleeping)
-        depth += 1
-    }
-
-    func call(_ r: UserFrame, pid: UInt64, ppid: UInt64, uid: UInt64,
-              group: UInt64, session: UInt64, tty: Terminal? = nil) -> ResultCode? {
-        guard r.x8 == 202 else { return nil }
-        var rows = InlineArray<3, Record?>(repeating: nil)
-        for i in 0..<depth { rows[i] = parents[i] }
-        rows[depth] = record(pid: pid, ppid: ppid, uid: uid, group: group,
-                             session: session, tty: tty, state: .running)
-        return Self.call(r, rows: rows.span)
-    }
 }

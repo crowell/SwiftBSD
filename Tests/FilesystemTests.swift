@@ -337,6 +337,42 @@ struct FSTests {
         precondition(fs.call(console, mayYield: true) == .error(35) && !fs.shouldBlock(console))
         precondition(!fs.shouldBlock(frame(4, 1)) && !fs.shouldBlock(frame(3, .max)))
 
+        // Check FreeBSD's eight-byte pollfd encoding and overwrite only
+        // revents. Negative descriptors are ignored, invalid ones count.
+        func pollfd(_ i: Int, _ fd: Int32, _ events: UInt16) {
+            let start = 2000 + i * 8
+            for j in 0..<4 { UserSpace.memory[start + j] = UInt8(truncatingIfNeeded: fd >> (8 * j)) }
+            UserSpace.memory[start + 4] = UInt8(truncatingIfNeeded: events)
+            UserSpace.memory[start + 5] = UInt8(events >> 8)
+            UserSpace.memory[start + 6] = 255
+            UserSpace.memory[start + 7] = 255
+        }
+        func revents(_ i: Int) -> UInt64 { word(2006 + i * 8, 2) }
+        precondition(call(209, .max, 0) == .value(0) && call(209, .max, 1) == .error(14))
+        precondition(call(209, 2000, 1025) == .error(22) && call(209, 8185, 1) == .error(14))
+        precondition(call(5, path("/etc/motd")) == .value(3))
+        precondition(call(5, path("/tmp/poll"), 0x206, 0o600) == .value(4))
+        precondition(call(5, path("/dev/null"), 2) == .value(5))
+        precondition(call(5, path("/")) == .value(6))
+        for i in 0..<8 {
+            pollfd(i, [-1, 17, 0, 1, 3, 4, 5, 6][i], [1, 0, 0x41, 4, 1, 0x47, 5, 1][i])
+        }
+        UserSpace.input = [120]
+        UserSpace.output = []
+        precondition(call(209, 2000, 8) == .value(6))
+        precondition(word(2000, 6) == 0x1ffff_ffff)
+        precondition((0..<8).map(revents) == [0, 0x20, 0, 4, 1, 0x45, 5, 1])
+        precondition(UserSpace.output == [120])
+        UserSpace.input = [13]
+        precondition(fs.poll(frame(209, 2000, 8)) == .value(7) && revents(2) == 0x41)
+        precondition(call(209, 2016, 1) == .value(1) && UserSpace.output == [120, 10])
+        precondition(call(3, 0, 3000, 8) == .value(2) && word(3000, 2) == 0x0a78)
+        UserSpace.input = [4]
+        precondition(call(209, 2016, 1) == .value(1) && call(3, 0, 3000, 8) == .value(0))
+        precondition(call(209, 2016, 1) == .value(0) && revents(2) == 0)
+        precondition(call(10, path("/tmp/poll")) == .value(0))
+        precondition(call(575, 3, .max) == .value(0))
+
         // Inherited descriptors share offsets and file status flags,
         // while FD_CLOEXEC is private and a fresh open is independent.
         precondition(call(5, path("/etc/motd")) == .value(3))
@@ -377,6 +413,22 @@ struct FSTests {
         precondition(fs.call(writer) == .error(35) && !fs.shouldBlock(writer))
         precondition(fs.call(vector) == .error(35) && !fs.shouldBlock(vector))
         child.onExit()
+        // Freeing one byte does not make the endpoint writable for
+        // poll, or allow a two-byte writev to commit only one vector.
+        pollfd(0, 3, 0x41)
+        pollfd(1, 4, 4)
+        precondition(call(3, 3, 1000, 1) == .value(1))
+        for i in 0..<16 { UserSpace.memory[3016 + i] = UserSpace.memory[3000 + i] }
+        precondition(call(121, 4, 3000, 2) == .error(35))
+        precondition(call(54, 3, 0x4004667f, 4000) == .value(0) && word(4000, 4) == 16383)
+        precondition(call(209, 2000, 2) == .value(1) && revents(0) == 0x41 && revents(1) == 0)
+        precondition(call(3, 3, 1000, 511) == .value(511))
+        precondition(call(209, 2000, 2) == .value(2) && revents(1) == 4)
+        precondition(call(121, 4, 3000, 2) == .value(2))
+        precondition(call(6, 4) == .value(0))
+        pollfd(0, 3, 0x45)
+        pollfd(1, 3, 0)
+        precondition(call(209, 2000, 2) == .value(2) && revents(0) == 0x51 && revents(1) == 0x10)
         precondition(call(575, 3, .max) == .value(0))
 
         // Fill the shared description table without exhausting this

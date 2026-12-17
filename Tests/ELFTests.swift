@@ -41,7 +41,80 @@ struct ELFTests {
         return bytes
     }
 
+    // A PIE, its ET_DYN interpreter (no PT_INTERP), or a fixed-address
+    // dynamically linked executable. AT_PHDR is inferred from the RX load.
+    static func dynamicFixture(_ machine: UInt16, fixed: Bool = false, linker: Bool = false) -> [UInt8] {
+        let bias: UInt64 = fixed ? 0x400000 : 0
+        var bytes = [UInt8](repeating: 0, count: 352)
+        bytes.put(0, 0x0901_0102_464c_457f)
+        bytes.put(16, 1 << 32 | UInt64(machine) << 16 | (fixed ? 2 : 3))
+        bytes.put(24, bias + 316)
+        bytes.put(32, 64)
+        bytes.put(52, 0x0004_0038_0040, width: 6)
+        func header(_ i: Int, _ kind: UInt64, _ flags: UInt64, _ offset: UInt64,
+                    _ address: UInt64, _ size: UInt64, _ align: UInt64) {
+            let p = 64 + i * 56
+            bytes.put(p, kind | flags << 32)
+            bytes.put(p + 8, offset)
+            bytes.put(p + 16, bias + address)
+            bytes.put(p + 32, size)
+            bytes.put(p + 40, size)
+            bytes.put(p + 48, align)
+        }
+        if !linker {
+            let path = Array("/libexec/ld-elf.so.1\0".utf8)
+            header(0, 3, 4, 288, 288, UInt64(path.count), 1)
+            bytes.replaceSubrange(288..<(288 + path.count), with: path)
+        }
+        header(1, 1, 5, 0, 0, 320, 4096)
+        header(2, 1, 6, 320, 0x1140, 32, 4096)
+        header(3, 2, 6, 320, 0x1140, 32, 8)
+        bytes.put(320, 30) // DT_FLAGS followed by DT_NULL
+        return bytes
+    }
+
+    static func dynamicTests() {
+        for machine: UInt16 in [183, 62] {
+            let pie = dynamicFixture(machine)
+            let fixed = dynamicFixture(machine, fixed: true)
+            let rtld = dynamicFixture(machine, linker: true)
+            let app = ELFImage.parse(pie.span, machine: machine)!
+            precondition(app.interpreted && app.base == 0x200000)
+            precondition(app.entry == app.base + 316 && app.phdr == app.base + 64)
+            let exec = ELFImage.parse(fixed.span, machine: machine)!
+            precondition(exec.interpreted && exec.base == 0 && exec.entry == 0x400000 + 316)
+            let linker = ELFImage.parse(rtld.span, machine: machine, linker: true)!
+            precondition(!linker.interpreted && linker.base == ELFImage.linkerBase)
+            precondition(linker.entry == linker.base + 316 && linker.phdr == linker.base + 64)
+            precondition(ELFImage.parse(rtld.span, machine: machine) == nil)
+            precondition(ELFImage.parse(pie.span, machine: machine, linker: true) == nil)
+            precondition(ELFImage.parse(fixed.span, machine: machine, linker: true) == nil)
+        }
+        let pie = dynamicFixture(183)
+        let dynamic = 64 + 3 * 56
+        func reject(_ offset: Int, _ value: UInt64, _ width: Int = 8, line: UInt = #line) {
+            var bad = pie
+            bad.put(offset, value, width: width)
+            precondition(ELFImage.parse(bad.span) == nil, "accepted malformed PIE", line: line)
+        }
+        reject(64 + 8, .max)
+        reject(64 + 32, 20) // truncated interpreter path
+        reject(288, 0, 1)
+        reject(308, 65, 1) // missing NUL
+        reject(dynamic, 0) // missing PT_DYNAMIC
+        reject(dynamic + 8, .max)
+        reject(dynamic + 16, 0x1148) // wrong correspondence to PT_LOAD
+        reject(dynamic + 32, 17)
+        reject(dynamic + 32, .max)
+        reject(dynamic + 40, .max)
+        reject(336, 30) // no DT_NULL
+        reject(176 + 4, 2, 4) // table is unreadable
+        reject(176 + 32, 16) // end of table falls in BSS
+        reject(176 + 40, UInt64.max - 0x1140) // relocated address wraps
+    }
+
     static func main() throws {
+        dynamicTests()
         let bytes = fixture()
         let image = ELFImage.parse(bytes.span)!
         precondition(image.entry == 0x400114 && image.phdr == 0x400040 && image.phnum == 3)

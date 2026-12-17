@@ -7,6 +7,15 @@ enum Pipes {
         var bytes = InlineArray<16384, UInt8>(repeating: 0)
         var head = 0
         var used = 0
+
+        mutating func stage(_ address: UInt64, _ length: Int, offset: Int) -> Bool {
+            let start = head + used + offset
+            let capacity = bytes.count
+            return UserSpace.read(address, UInt64(length)) { input in
+                for i in 0..<length { bytes[(start + i) % capacity] = input[i] }
+                return true
+            } ?? false
+        }
     }
 
     private typealias Table = InlineArray<8, Endpoint>
@@ -76,22 +85,69 @@ enum Pipes {
         }
     }
 
-    static func write(_ index: Int, _ address: UInt64, _ count: UInt64) -> ResultCode {
+    // sys/kern/sys_pipe.c: POLLOUT requires at least PIPE_BUF free
+    // bytes. pollscan suppresses POLLOUT when it reports a hangup.
+    static func poll(_ index: Int, _ events: UInt16) -> UInt16 {
+        access { entries in
+            let peer = index ^ 1
+            let closed = entries[peer].references == 0
+            if closed && events & 0x2000 == 0 { return (events & 0x41) | 0x10 } // POLLINIGNEOF, POLLHUP
+            var ready: UInt16 = entries[index].used > 0 ? events & 0x41 : 0
+            if closed || entries[peer].bytes.count - entries[peer].used >= pipeBuffer {
+                ready |= events & 4
+            }
+            return ready
+        }
+    }
+
+    private static let pipeBuffer = 512 // PIPE_BUF, sys/sys/syslimits.h
+
+    // Publish only after every byte has been copied. An error in a later
+    // iovec leaves the queue unchanged, even when the ring wraps around.
+    private static func enqueue(_ index: Int, _ count: Int,
+                                _ stage: (inout Endpoint, Int) -> Bool) -> ResultCode {
         if count == 0 { return .value(0) }
-        guard count <= Int.max else { return .error(22) }
         let peer = index ^ 1
         return access { entries in
             guard entries[peer].references > 0 else { return .error(32) } // EPIPE
-            let capacity = entries[peer].bytes.count
-            let n = min(Int(count), capacity - entries[peer].used)
-            // A write of at most PIPE_BUF must either fit entirely or wait.
-            if n == 0 || (count <= 512 && n < count) { return .error(35) }
-            let start = entries[peer].head + entries[peer].used
-            return UserSpace.read(address, UInt64(n)) { input in
-                for i in 0..<n { entries[peer].bytes[(start + i) % capacity] = input[i] }
-                entries[peer].used += n
-                return ResultCode.value(UInt64(n))
-            } ?? .error(14)
+            let n = min(count, entries[peer].bytes.count - entries[peer].used)
+            if n == 0 || (count <= pipeBuffer && n < count) { return .error(35) }
+            guard stage(&entries[peer], n) else { return .error(14) }
+            entries[peer].used += n
+            return .value(UInt64(n))
         }
+    }
+
+    static func write(_ index: Int, _ address: UInt64, _ count: UInt64) -> ResultCode {
+        guard count <= Int.max else { return .error(22) }
+        return enqueue(index, Int(count)) { queue, n in queue.stage(address, n, offset: 0) }
+    }
+
+    static func writev(_ index: Int, _ address: UInt64, _ count: UInt64) -> ResultCode {
+        guard count <= 1024 else { return .error(22) }
+        if count == 0 { return .value(0) }
+        return UserSpace.read(address, count * 16) { vectors -> ResultCode in
+            func word(_ offset: Int) -> UInt64 {
+                var value: UInt64 = 0
+                for i in 0..<8 { value |= UInt64(vectors[offset + i]) << (8 * i) }
+                return value
+            }
+            var total = 0
+            for i in 0..<Int(count) {
+                let length = word(i * 16 + 8)
+                guard length <= Int.max - total else { return .error(22) }
+                total += Int(length)
+            }
+            return enqueue(index, total) { queue, n in
+                var copied = 0
+                for i in 0..<Int(count) {
+                    let length = min(Int(word(i * 16 + 8)), n - copied)
+                    if length > 0 && !queue.stage(word(i * 16), length, offset: copied) { return false }
+                    copied += length
+                    if copied == n { break }
+                }
+                return true
+            }
+        } ?? .error(14)
     }
 }

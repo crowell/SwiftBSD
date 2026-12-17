@@ -87,6 +87,42 @@ struct InitialStackTests {
         precondition(!args.append(empty.span, environment: false))
         check(build(args)!, argv, env: env)
 
+        // FreeBSD replaces the caller's argv[0] with the interpreter,
+        // optional unsplit argument, then the actual execve path.
+        func stage(_ line: String, _ arguments: inout ExecArguments, path: String = "/etc/rc") -> UInt64? {
+            arguments.stageScript(Array(line.utf8).span, path: Array(path.utf8).span)
+        }
+        let tail = Array(argv.dropFirst())
+        var script = args
+        precondition(script.stageScript(elf.span, path: Array("/bin/elf".utf8).span) == nil)
+        precondition(!script.shellScript)
+        check(build(script)!, argv, env: env)
+        precondition(stage("#! \t/bin/sh\t -e  -x\t \nexit 0\n", &script) == nil)
+        precondition(script.shellScript)
+        precondition(stage("#!/bin/sh\n", &script) == 8) // no script interpreter recursion
+        check(build(script)!, ["/bin/sh", "-e  -x", "/etc/rc"] + tail, env: env)
+        script = args
+        precondition(stage("#!/bin/sh \t\n", &script, path: "./relative") == nil)
+        check(build(script)!, ["/bin/sh", "./relative"] + tail, env: env)
+        script = args
+        precondition(stage("#!/bin/sh -\0ignored", &script) == nil)
+        check(build(script)!, ["/bin/sh", "-", "/etc/rc"] + tail, env: env)
+        let boundary = "#!/bin/sh" + String(repeating: " ", count: 4095 - 9)
+        script = args
+        precondition(stage(boundary + "\n", &script) == nil)
+        check(build(script)!, ["/bin/sh", "/etc/rc"] + tail, env: env)
+        script = args
+        for line in ["#!", "#!\t \n", "#!/bin/sh", boundary + " \n"] {
+            precondition(stage(line, &script) == 8)
+        }
+        precondition(stage("#!" + String(repeating: "x", count: 1024) + "\n", &script) == 63)
+        precondition(stage("#!/tmp/sh\n", &script) == 2)
+        precondition(stage("#!/bin/shx\n", &script) == 2)
+        precondition(stage("#!/bin/sh\r\n", &script) == 2)
+        precondition(stage("#!/bin/sh " + String(repeating: "x", count: 3392) + "\n", &script) == 7)
+        precondition(!script.shellScript)
+        check(build(script)!, argv, env: env)
+
         // One argument, no environment, last NUL directly below ps_strings.
         var full = ExecArguments()
         let payload = [UInt8](repeating: 120, count: 3383)
@@ -102,6 +138,8 @@ struct InitialStackTests {
             precondition(many.append(empty.span, environment: false))
         }
         precondition(!many.append(empty.span, environment: false))
+        precondition(stage("#!/bin/sh\n", &many) == 7)
+        precondition(!many.shellScript)
         check(build(many)!, [String](repeating: "", count: 376), env: [])
 
         precondition(build("x\0y", nil) == nil)

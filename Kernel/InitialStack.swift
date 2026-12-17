@@ -10,6 +10,7 @@ struct ExecArguments {
     fileprivate private(set) var used = 0
     fileprivate private(set) var argc = 0
     fileprivate private(set) var envc = 0
+    private(set) var shellScript = false
 
     mutating func append(_ bytes: Span<UInt8>, environment: Bool) -> Bool {
         guard environment ? argc > 0 : envc == 0 else { return false }
@@ -23,6 +24,51 @@ struct ExecArguments {
         used += bytes.count + 1
         if environment { envc += 1 } else { argc += 1 }
         return true
+    }
+
+    // FreeBSD sys/kern/imgact_shell.c treats the entire trimmed tail of the
+    // first line as one optional argument. Only the packed /bin/sh is allowed.
+    // Stage a replacement vector before discarding the old process image.
+    mutating func stageScript(_ file: Span<UInt8>, path: Span<UInt8>) -> UInt64? {
+        guard !shellScript else { return 8 } // ENOEXEC, no recursive scripts
+        guard file.count >= 2, file[0] == 35, file[1] == 33 else { return nil }
+        let limit = min(file.count, 4096)
+        func blank(_ byte: UInt8) -> Bool { byte == 32 || byte == 9 }
+        func terminator(_ byte: UInt8) -> Bool { byte == 10 || byte == 0 }
+        var i = 2
+        while i < limit && blank(file[i]) { i += 1 }
+        let start = i
+        while i < limit && !blank(file[i]) && !terminator(file[i]) { i += 1 }
+        guard i > start else { return 8 }
+        guard i - start < 1024 else { return 63 } // ENAMETOOLONG
+        let interpreter = file.extracting(start..<i)
+        while i < limit && blank(file[i]) { i += 1 }
+        let options = i
+        while i < limit && !terminator(file[i]) { i += 1 }
+        guard i < limit else { return 8 }
+        while i > options && blank(file[i - 1]) { i -= 1 }
+        let shell = "/bin/sh".utf8Span.span
+        guard interpreter.count == shell.count else { return 2 } // ENOENT
+        for j in 0..<shell.count where interpreter[j] != shell[j] { return 2 }
+        guard path.count > 0 else { return 2 }
+
+        var staged = ExecArguments()
+        guard staged.append(interpreter, environment: false),
+              options == i || staged.append(file.extracting(options..<i), environment: false),
+              staged.append(path, environment: false) else { return 7 } // E2BIG
+        // Replace argv[0], preserving all later arguments and the environment.
+        var offset = 0
+        for index in 0..<(argc + envc) {
+            let begin = offset
+            while storage[offset] != 0 { offset += 1 }
+            if index > 0 && !staged.append(storage.span.extracting(begin..<offset), environment: index >= argc) {
+                return 7
+            }
+            offset += 1
+        }
+        staged.shellScript = true
+        self = staged
+        return nil
     }
 
     fileprivate mutating func literal(_ value: StaticString, environment: Bool = false) -> Bool {

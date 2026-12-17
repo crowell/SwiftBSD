@@ -36,13 +36,13 @@ private struct SerialLine {
         length = 0
     }
 
-    mutating func read(_ address: UInt64, _ count: UInt64, nonblocking: Bool) -> ResultCode {
-        if count == 0 { return .value(0) }
-        guard count <= Int.max else { return .error(22) }
+    // Both read and poll run the line discipline. Poll may consume UART
+    // bytes into pending, but never consumes the resulting line or EOF.
+    mutating func prepare(nonblocking: Bool) -> UInt64? {
         let canonical = localFlags & 0x100 != 0
         let echo = localFlags & 8 != 0
         while !ready {
-            if nonblocking && uart_ready() == 0 { return .error(35) }
+            if nonblocking && uart_ready() == 0 { return 35 }
             var input = uart_read()
             if inputFlags & 0x20 != 0 { input &= 0x7f } // ISTRIP
             if input == 13 {
@@ -53,7 +53,7 @@ private struct SerialLine {
             func matches(_ index: Int) -> Bool { key != 255 && controls[index] == key }
             if localFlags & 0x80 != 0 && matches(8) { // VINTR
                 flush()
-                return .error(4)
+                return 4
             }
             if canonical && matches(0) { // VEOF
                 ready = true
@@ -76,6 +76,13 @@ private struct SerialLine {
                 ready = end
             }
         }
+        return nil
+    }
+
+    mutating func read(_ address: UInt64, _ count: UInt64, nonblocking: Bool) -> ResultCode {
+        if count == 0 { return .value(0) }
+        guard count <= Int.max else { return .error(22) }
+        if let error = prepare(nonblocking: nonblocking) { return .error(error) }
         let n = min(length - cursor, Int(count))
         if n > 0 {
             guard UserSpace.write(address, UInt64(n), { output in
@@ -750,6 +757,49 @@ struct Filesystem {
         return .value(UInt64(count))
     }
 
+    // FreeBSD pollfd is { int fd, short events, short revents }. Poll
+    // checks availability independently of O_NONBLOCK. The scheduler owns
+    // waiting and timeout handling, so this scan must never block.
+    mutating func poll(_ r: UserFrame) -> ResultCode {
+        let count = Int(UInt32(truncatingIfNeeded: r.x1))
+        guard count <= 1024 else { return .error(22) } // FD_SETSIZE
+        if count == 0 { return .value(0) }
+        var total: UInt64 = 0
+        var interrupted = false
+        let ok = UserSpace.write(r.x0, UInt64(count * 8)) { data in
+            for i in 0..<count {
+                let offset = i * 8
+                var bits: UInt32 = 0
+                for j in 0..<4 { bits |= UInt32(data[offset + j]) << (8 * j) }
+                let fd = Int(Int32(bitPattern: bits))
+                let events = UInt16(data[offset + 4]) | (UInt16(data[offset + 5]) << 8)
+                var ready: UInt16 = 0
+                if fd >= 0 {
+                    switch node(fd) {
+                    case nil: ready = 0x20 // POLLNVAL
+                    case .pipe(let index, _): ready = Pipes.poll(index, events)
+                    case .console:
+                        ready = events & 4 // synchronous output
+                        if events & 0x41 != 0 { // POLLIN | POLLRDNORM
+                            switch line.prepare(nonblocking: true) {
+                            case nil: ready |= events & 0x41
+                            case 4: interrupted = true; return
+                            default: break
+                            }
+                        }
+                    default:
+                        // Regular files, directories and /dev/null do not wait.
+                        if events & ~UInt16(0x1ff) == 0 { ready = events & 0x45 }
+                    }
+                }
+                data.put(offset + 6, UInt64(ready), width: 2)
+                if ready != 0 { total += 1 }
+            }
+        }
+        guard ok else { return .error(14) }
+        return interrupted ? .error(4) : .value(total)
+    }
+
     // Called only after EAGAIN, before exposing it to userspace. The
     // scheduler retries the same syscall after restoring this process.
     func shouldBlock(_ r: UserFrame) -> Bool {
@@ -766,6 +816,7 @@ struct Filesystem {
     mutating func call(_ r: UserFrame, uid: UInt64 = 0, mayYield: Bool = false) -> ResultCode? {
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         switch r.x8 {
+        case 209: return poll(r)
         case 5: return open(r.x0, at: -100, flags: UInt32(truncatingIfNeeded: r.x1), mode: r.x2, uid: uid)
         case 499: return open(r.x1, at: fd, flags: UInt32(truncatingIfNeeded: r.x2), mode: r.x3, uid: uid)
         case 542: return pipe(r.x0, flags: UInt32(truncatingIfNeeded: r.x1), uid: uid)
@@ -902,7 +953,7 @@ struct Filesystem {
                 if file.node.stream && r.x8 == 476 { return .error(29) }
                 if case .pipe(let i, _) = file.node {
                     if r.x8 == 4 { return Pipes.write(i, r.x1, r.x2) }
-                    return Self.vectors(r, start: 0) { address, length, _ in Pipes.write(i, address, length) }
+                    return Pipes.writev(i, r.x1, r.x2)
                 }
                 if file.node == .null {
                     if r.x8 == 4 { return r.x2 <= Int.max ? .value(r.x2) : .error(22) }

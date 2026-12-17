@@ -39,17 +39,10 @@ extension Span where Element == UInt8 {
 }
 
 struct Process {
-    private struct Zombie {
-        let pid: UInt64
-        let group: UInt64
-        let status: UInt64
-    }
-    private var children = InlineArray<8, Zombie?>(repeating: nil)
-    private var ppid: UInt64
-    private var depth: UInt64
-    private var info = ProcessInfo()
-    private var fs = Filesystem()
-    private var inheritZero: (UInt64, UInt64)?
+    var ppid: UInt64
+    var info = ProcessInfo()
+    var fs = Filesystem()
+    var inheritZero: (UInt64, UInt64)?
 
     private func collect(_ vector: UInt64, environment: Bool,
                          into args: inout ExecArguments) -> UInt64? {
@@ -65,7 +58,7 @@ struct Process {
         }
     }
 
-    private mutating func exec(_ r: inout UserFrame) -> ResultCode? {
+    mutating func exec(_ r: inout UserFrame) -> ResultCode? {
         var args = ExecArguments()
         if let e = collect(r.x1, environment: false, into: &args) { return .error(e) }
         if let e = collect(r.x2, environment: true, into: &args) { return .error(e) }
@@ -73,13 +66,18 @@ struct Process {
         var updated = info
         guard UserSpace.string(r.x0, { path in updated.rename(path); return true }) == true
         else { return .error(14) }
+        var errno: UInt64 = 8
         let loaded = fs.withExecutable(r.x0) { bytes -> UserFrame? in
-            guard let executable = Executable.load(bytes),
+            guard let error = UserSpace.string(r.x0, { args.stageScript(bytes, path: $0) })
+            else { errno = 14; return nil }
+            if let error { errno = error; return nil }
+            if args.shellScript { updated.rename("/bin/sh".utf8Span.span) }
+            guard let executable = Executable.load(bytes, shellScript: args.shellScript),
                   let sp = UserSpace.prepare(executable.image, args) else { return nil }
             return Self.entry(pc: executable.start, stack: sp)
         }
         guard let loaded else { return .error(2) }
-        guard let registers = loaded else { return .error(8) }
+        guard let registers = loaded else { return .error(errno) }
         r = registers
         info = updated
         anon = AnonymousMemory()
@@ -90,69 +88,16 @@ struct Process {
         return nil
     }
 
-    private mutating func fork(_ frame: UserFrame) -> ResultCode {
-        guard depth < 2 else { return .error(35) }
-        var slot = 0
-        while slot < children.count && children[slot] != nil { slot += 1 }
-        guard slot < children.count else { return .error(35) }
-        var child = self
-        child.info.pushParent(pid: pid, ppid: ppid, uid: uid, group: group, session: session, tty: fs.controllingTTY)
-        child.ppid = pid
-        // Give each active parent a disjoint PID range, including zombies.
-        child.pid = 2 + depth + (uid == 0 ? 0 : 1) + UInt64(2 * slot)
-        child.depth += 1
-        child.children = .init(repeating: nil)
-        var registers = frame
-        ResultCode.value(0).apply(to: &registers)
-        #if arch(x86_64)
-        registers.x2 = 1
-        #else
-        registers.x1 = 1
-        #endif
-        guard UserSpace.clone(into: Int(depth + 1)) else { return .error(12) }
-        UserSpace.activate(Int(depth + 1))
-        if let (va, size) = inheritZero { UserSpace.clearOnFork(va, size) }
-        child.fs.onFork()
-        let status = child.resume(&registers, isChild: true)
-        child.fs.onExit()
-        UserSpace.activate(Int(depth))
-        UserSpace.destroy(Int(depth + 1))
-        children[slot] = Zombie(pid: child.pid, group: child.group, status: status)
-        return .value(child.pid)
-    }
-
-    private mutating func wait(_ r: UserFrame) -> ResultCode {
-        let requested = Int64(Int32(truncatingIfNeeded: r.x0))
-        guard r.x2 & 0xffff_fff8 == 0 else { return .error(22) }
-        for slot in 0..<children.count {
-            guard let child = children[slot] else { continue }
-            guard requested == -1 || requested == child.pid ||
-                  (requested == 0 && child.group == group) ||
-                  (requested < -1 && -requested == child.group) else { continue }
-            if r.x1 != 0 && !UserSpace.write(r.x1, 4, { bytes in
-                for i in 0..<4 { bytes[i] = UInt8(truncatingIfNeeded: child.status >> (i * 8)) }
-            }) { return .error(14) }
-            // No resource accounting yet. Return a zero-initialized LP64 rusage.
-            if r.x3 != 0 && !UserSpace.write(r.x3, 144, { $0.update(repeating: 0) }) {
-                return .error(14)
-            }
-            children[slot] = nil
-            return .value(child.pid)
-        }
-        return .error(10) // ECHILD
-    }
-
-    private var pid: UInt64
-    private var session: UInt64 = 0
-    private var group: UInt64 = 0
+    var pid: UInt64
+    var session: UInt64 = 0
+    var group: UInt64 = 0
     private var login = false
-    private let uid: UInt64
+    let uid: UInt64
     private var signals = SignalState()
 
     init(path: StaticString, asInit: Bool = false) {
         pid = asInit ? 1 : 2
         ppid = asInit ? 0 : 1
-        depth = 0
         uid = asInit ? 0 : 1000
         if !asInit { session = 2; group = 2 }
         path.withUTF8Buffer { buffer in
@@ -246,13 +191,9 @@ struct Process {
 
     mutating func dispatch(_ r: UserFrame) -> ResultCode {
         if let result = signals.call(r) { return result }
-        if let result = fs.call(r, uid: uid) { return result }
-        if let result = info.call(r, pid: pid, ppid: ppid, uid: uid, group: group, session: session, tty: fs.controllingTTY) {
-            return result
-        }
+        if let result = fs.call(r, uid: uid, mayYield: true) { return result }
         if let result = SystemInfo.call(r) { return result }
         switch r.x8 {
-        case 7: return wait(r)
         case 4, 121:  // write, writev
             return r.x8 == 4 ? output(r.x1, r.x2) : writev(r.x1, r.x2)
         case 36: return .value(0) // sync on volatile filesystems
@@ -271,19 +212,6 @@ struct Process {
             session = pid
             fs.newSession(pid)
             return .value(pid)
-        case 82: // setpgid
-            let target = r.x0 == 0 ? pid : r.x0
-            let desired = r.x1 == 0 ? target : r.x1
-            if target != pid {
-                // This scheduler runs the child to completion before resuming its parent.
-                return .error(3)
-            }
-            guard pid != session, desired == pid || desired == group else { return .error(1) }
-            group = desired
-            return .value(0)
-        case 207, 310:
-            guard r.x0 == 0 || r.x0 == pid else { return .error(3) }
-            return .value(r.x8 == 207 ? group : session)
         case 50:
             guard uid == 0 else { return .error(1) }
             guard UserSpace.string(r.x0, { $0.equals("root") }) == true else { return .error(22) }
@@ -356,13 +284,6 @@ struct Process {
         }
     }
 
-    mutating func run(pc: UInt64, stack: UInt64) -> UInt64 {
-        var r = Self.entry(pc: pc, stack: stack)
-        let status = resume(&r, isChild: false)
-        fs.onExit()
-        return status >> 8
-    }
-
     static func entry(pc: UInt64, stack: UInt64) -> UserFrame {
         var r = UserFrame()
         r.pc = pc
@@ -376,86 +297,67 @@ struct Process {
         return r
     }
 
-    private mutating func resume(_ r: inout UserFrame, isChild: Bool) -> UInt64 {
-        while true {
-            // Assembly saves and restores the complete frame synchronously.
-            let esr = unsafe run_user(&r)
-            #if arch(x86_64)
-            let syscall = esr == 0
-            #else
-            let syscall = esr >> 26 == 0x15 && esr & 0xffff == 0
-            #endif
-            guard syscall else {
-                if isChild {
-                    #if arch(x86_64)
-                    switch esr & 255 {
-                    case 0, 16, 19: return 8  // SIGFPE
-                    case 6: return 4          // SIGILL
-                    case 1, 3: return 5       // SIGTRAP
-                    default: return 11        // SIGSEGV
-                    }
-                    #else
-                    switch esr >> 26 {
-                    case 0: return 4
-                    case 0x3c: return 5
-                    case 0x22, 0x26: return 10 // SIGBUS
-                    default: return 11
-                    }
-                    #endif
+    // Return a terminating signal on a child fault or normalize the syscall.
+    static func trap(_ r: inout UserFrame, isChild: Bool) -> UInt16? {
+        // Assembly saves and restores the complete frame synchronously.
+        let esr = unsafe run_user(&r)
+        #if arch(x86_64)
+        let syscall = esr == 0
+        #else
+        let syscall = esr >> 26 == 0x15 && esr & 0xffff == 0
+        #endif
+        guard syscall else {
+            if isChild {
+                #if arch(x86_64)
+                switch esr & 255 {
+                case 0, 16, 19: return 8  // SIGFPE
+                case 6: return 4          // SIGILL
+                case 1, 3: return 5       // SIGTRAP
+                default: return 11        // SIGSEGV
                 }
-                Console.write("FAIL user fault ")
-                Console.fault(esr, r.pc, r.far)
-            }
-            // libc and libthr also use syscall(2) and __syscall(2).
-            if r.x8 == 0 || r.x8 == 198 {
-                r.x8 = r.x0
-                r.x0 = r.x1
-                r.x1 = r.x2
-                r.x2 = r.x3
-                r.x3 = r.x4
-                r.x4 = r.x5
-                #if arch(arm64)
-                r.x5 = r.x6
                 #else
-                r.x5 = UserSpace.read(r.sp &+ 8, 8) { $0.littleWord(at: 0) } ?? 0
+                switch esr >> 26 {
+                case 0: return 4
+                case 0x3c: return 5
+                case 0x22, 0x26: return 10 // SIGBUS
+                default: return 11
+                }
                 #endif
             }
-            #if TRACE
-            Console.write("svc "); Console.hex(r.x8)
-            Console.write(" "); Console.hex(r.x0)
-            Console.write(" "); Console.hex(r.x1)
-            Console.write(" "); Console.hex(r.x2)
-            Console.write(" "); Console.hex(r.x3)
-            Console.write(" "); Console.hex(r.x4)
-            Console.write(" "); Console.hex(r.x5)
-            Console.write("\n")
-            #endif
-            if r.x8 == 1 { return (r.x0 & 255) << 8 }
-            if r.x8 == 2 || r.x8 == 66 {
-                let result = fork(r)
-                result.apply(to: &r)
-                continue
-            }
-            if r.x8 == 59 {
-                if let failure = exec(&r) { failure.apply(to: &r) }
-                continue
-            }
-            #if arch(x86_64)
-            if r.x8 == 165 {
-                let result = Self.sysarch(&r)
-                result.apply(to: &r)
-                continue
-            }
-            #endif
-            let result = dispatch(r)
-            result.apply(to: &r)
+            Console.write("FAIL user fault ")
+            Console.fault(esr, r.pc, r.far)
         }
+        // libc and libthr also use syscall(2) and __syscall(2).
+        if r.x8 == 0 || r.x8 == 198 {
+            r.x8 = r.x0
+            r.x0 = r.x1
+            r.x1 = r.x2
+            r.x2 = r.x3
+            r.x3 = r.x4
+            r.x4 = r.x5
+            #if arch(arm64)
+            r.x5 = r.x6
+            #else
+            r.x5 = UserSpace.read(r.sp &+ 8, 8) { $0.littleWord(at: 0) } ?? 0
+            #endif
+        }
+        #if TRACE
+        Console.write("svc "); Console.hex(r.x8)
+        Console.write(" "); Console.hex(r.x0)
+        Console.write(" "); Console.hex(r.x1)
+        Console.write(" "); Console.hex(r.x2)
+        Console.write(" "); Console.hex(r.x3)
+        Console.write(" "); Console.hex(r.x4)
+        Console.write(" "); Console.hex(r.x5)
+        Console.write("\n")
+        #endif
+        return nil
     }
 }
 
 #if arch(x86_64)
 extension Process {
-    fileprivate static func sysarch(_ r: inout UserFrame) -> ResultCode {
+    static func sysarch(_ r: inout UserFrame) -> ResultCode {
         switch r.x0 {
         case 129, 136: // AMD64_SET_FSBASE, AMD64_SET_TLSBASE
             guard let base = UserSpace.read(r.x1, 8, { $0.littleWord(at: 0) }) else {

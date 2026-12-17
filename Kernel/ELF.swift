@@ -1,5 +1,5 @@
-// Static FreeBSD ELF64 executables only. Decoding bytes individually also
-// handles images in unaligned boot buffers without binding them as C structs.
+// FreeBSD ELF64 executables and their runtime linker. Decode bytes individually
+// so unaligned boot buffers need no casts or rebinding to C structs.
 private extension Span where Element == UInt8 {
     func elf16(_ i: Int) -> UInt16 {
         UInt16(self[i]) | UInt16(self[i + 1]) << 8
@@ -55,6 +55,30 @@ struct ELFImage {
         return ELFSegment(bytes, at: tableOffset + index * 56)
     }
 
+    // The dynamic linker walks Elf64_Dyn entries in memory up to DT_NULL.
+    // Require the entire table to correspond to readable, file-backed bytes.
+    private func validDynamic(_ bytes: Span<UInt8>, at header: Int) -> Bool {
+        let offset = bytes.elf64(header + 8)
+        let address = bytes.elf64(header + 16)
+        let size = bytes.elf64(header + 32)
+        let memory = bytes.elf64(header + 40)
+        guard address & 7 == 0, size > 0, size & 15 == 0, size <= memory,
+              offset <= UInt64(bytes.count), size <= UInt64(bytes.count) - offset else { return false }
+        for index in 0..<phnum {
+            guard let load = segment(at: index, in: bytes), load.flags & 4 != 0,
+                  load.offset <= offset, offset + size <= load.offset + load.fileSize,
+                  memory <= load.memorySize - (offset - load.offset),
+                  load.address + (offset - load.offset) == address else { continue }
+            var cursor = Int(offset)
+            while cursor < Int(offset + size) {
+                if bytes.elf64(cursor) == 0 { return true }
+                cursor += 16
+            }
+            return false
+        }
+        return false
+    }
+
     static func parse(_ bytes: Span<UInt8>, machine: UInt16 = 183, linker: Bool = false) -> ELFImage? {
         // AArch64 instructions are fixed-width and aligned. An amd64 entry
         // can start on any byte of an executable mapping.
@@ -74,7 +98,7 @@ struct ELFImage {
         let type = bytes.elf16(16)
         guard type == 3 || (type == 2 && !linker) else { return nil }
         let base: UInt64 = type == 2 ? 0 : (linker ? linkerBase : 0x0020_0000)
-        var dynamic = false
+        var dynamic: Int?
         var interpreted = false
         let entry = bytes.elf64(24)
         let offset = bytes.elf64(32)
@@ -107,8 +131,8 @@ struct ELFImage {
                     table = load.address + (offset - load.offset)
                 }
             case 2: // PT_DYNAMIC. The stock runtime linker handles relocations.
-                guard !dynamic else { return nil }
-                dynamic = true
+                guard dynamic == nil else { return nil }
+                dynamic = i
             case 3:
                 let name = "/libexec/ld-elf.so.1\0".utf8Span.span
                 let offset = bytes.elf64(i + 8)
@@ -125,8 +149,10 @@ struct ELFImage {
             }
         }
         guard hasEntry, let table, declaredTable == nil || declaredTable == table else { return nil }
-        guard dynamic == (interpreted || linker), type != 3 || dynamic else { return nil }
-        return ELFImage(base: base, interpreted: interpreted, entry: entry + base,
-                        phdr: table + base, phnum: count, tableOffset: Int(offset))
+        guard (dynamic != nil) == (interpreted || linker), type != 3 || dynamic != nil else { return nil }
+        let image = ELFImage(base: base, interpreted: interpreted, entry: entry + base,
+                             phdr: table + base, phnum: count, tableOffset: Int(offset))
+        if let dynamic, !image.validDynamic(bytes, at: dynamic) { return nil }
+        return image
     }
 }

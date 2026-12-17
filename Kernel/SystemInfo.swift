@@ -97,7 +97,7 @@ struct SystemInfo {
 
     // Convert relative durations or absolute times to a hardware deadline.
     // Round up to a whole tick so a short interval cannot end prematurely.
-    private static func sleepError(_ r: UserFrame) -> UInt64 {
+    static func sleepError(_ r: UserFrame, wait: (UInt64) -> UInt64 = clock_wait) -> UInt64 {
         let posix = r.x8 == 244
         let request = posix ? r.x2 : r.x0
         guard let (seconds, nanos) = UserSpace.read(request, 16, {
@@ -128,7 +128,7 @@ struct SystemInfo {
               interval <= (UInt64.max - base - fraction) / hz else { return 22 }
         let deadline = base + interval * hz + fraction
         if deadline <= now { return 0 }
-        return clock_wait(deadline) == 0 ? 45 : 0
+        return wait(deadline) == 0 ? 45 : 0
     }
 
     // A two-component MIB packed as group << 16 | leaf. The final three
@@ -136,7 +136,7 @@ struct SystemInfo {
     private enum Key: UInt64 {
         case ostype = 0x10001, release = 0x10002, version = 0x10004, hostname = 0x1000a
         case boottime = 0x10015, osreldate = 0x10018, ident = 0x10400, build = 0x10401
-        case pidMax = 0x10402
+        case pidMax = 0x10402, devname = 0x10403
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
 
         static func named(_ name: Span<UInt8>) -> Key? {
@@ -148,6 +148,7 @@ struct SystemInfo {
             if name.equals("kern.osreldate") { return .osreldate }
             if name.equals("kern.ident") { return .ident }
             if name.equals("kern.build_id") { return .build }
+            if name.equals("kern.devname") { return .devname }
             if name.equals("kern.pid_max") { return .pidMax }
             if name.equals("hw.machine") { return .machine }
             if name.equals("hw.ncpu") { return .ncpu }
@@ -180,7 +181,7 @@ struct SystemInfo {
             key = result
         }
         guard let key else { return .error(2) }
-        guard translate || r.x4 == 0 else { return .error(1) }
+        guard translate || key == .devname || r.x4 == 0 else { return .error(1) }
 
         // Honor size queries and return a partial result with ENOMEM when
         // the caller's output buffer is short. No user pointers escape.
@@ -215,6 +216,11 @@ struct SystemInfo {
         case .hostname: return string("swiftbsd")
         case .ident: return string("SwiftBSD")
         case .build: return string("SwiftBSD-15.2")
+        case .devname:
+            guard r.x5 == 8 else { return .error(22) }
+            guard let device = UserSpace.read(r.x4, 8, { $0.littleWord(at: 0) }) else { return .error(14) }
+            guard device == 34 else { return .error(2) }
+            return string("console")
         case .pidMax: return number(UserSpace.pidMax)
         case .osreldate: return number(1502000)
         case .boottime:
