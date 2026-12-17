@@ -1,4 +1,4 @@
-// FreeBSD pipes and local stream socket pairs are bidirectional. Each
+// FreeBSD pipes and local socket pairs are bidirectional. Each
 // endpoint owns its incoming queue. The partner is always index ^ 1.
 // A pair can only be reused once both
 // endpoints have lost their last reference (including inherited references).
@@ -7,6 +7,10 @@ enum Pipes {
         var references = 0
         var generation: UInt64 = 0
         var socket = false
+        var seqpacket = false
+        // One bit per ring byte permits even a queue full of one-byte
+        // records, with no allocation or separate record-count limit.
+        var endings = InlineArray<256, UInt64>(repeating: 0)
         var sendingFile = false
         var receiveClosed = false
         var bytes = InlineArray<16384, UInt8>(repeating: 0)
@@ -14,6 +18,22 @@ enum Pipes {
         var drains: UInt64 = 0
         var head = 0
         var used = 0
+
+        // FreeBSD 15.2 uipc_soreceive_stream_or_seqpacket stops only
+        // at explicit M_EOR. A short receive preserves the unfinished tail.
+        func recordEnd() -> Int? {
+            guard seqpacket else { return nil }
+            var scanned = 0
+            while scanned < used {
+                let pos = (head + scanned) % bytes.count
+                let bit = pos & 63
+                let n = min(64 - bit, used - scanned)
+                let distance = (endings[pos >> 6] >> bit).trailingZeroBitCount
+                if distance < n { return scanned + distance + 1 }
+                scanned += n
+            }
+            return nil
+        }
 
         mutating func stage(_ address: UInt64, _ length: Int, offset: Int) -> Bool {
             let start = head + used + offset
@@ -48,13 +68,15 @@ enum Pipes {
         #endif
     }
 
-    static func allocate(socket: Bool = false) -> (Int, Int)? {
+    static func allocate(socket: Bool = false, seqpacket: Bool = false) -> (Int, Int)? {
         access { entries in
             for i in 0..<entries.count where i & 1 == 0 {
                 if entries[i].references != 0 || entries[i + 1].references != 0 { continue }
                 for j in i...(i + 1) {
                     entries[j].references = 1
                     entries[j].socket = socket
+                    entries[j].seqpacket = seqpacket
+                    if seqpacket { entries[j].endings = .init(repeating: 0) }
                     entries[j].receiveClosed = false
                     entries[j].used = 0
                     entries[j].head = 0
@@ -182,12 +204,12 @@ enum Pipes {
     // FreeBSD's soo_stat and uipc_sense expose the remaining readable
     // data, sender high-water mark and S_IFSOCK. The local stream protocol
     // records SHUT_WR on the receiver, not the sender's buffer.
-    static func socketInfo(_ index: Int) -> (mode: UInt64, capacity: UInt64)? {
+    static func socketInfo(_ index: Int) -> (mode: UInt64, capacity: UInt64, seqpacket: Bool)? {
         access { entries in
             guard entries[index].socket else { return nil }
             let eof = entries[index].receiveClosed || entries[index ^ 1].references == 0
             let readable = !eof || entries[index].used > 0
-            return (readable ? 0o140666 : 0o140222, UInt64(entries[index].bytes.count))
+            return (readable ? 0o140666 : 0o140222, UInt64(entries[index].bytes.count), entries[index].seqpacket)
         }
     }
 
@@ -214,11 +236,17 @@ enum Pipes {
         }
     }
 
-    static func read(_ index: Int, _ address: UInt64, _ count: UInt64, peek: Bool = false) -> ResultCode {
+    static func recordEnd(_ index: Int) -> Int? { access { $0[index].recordEnd() } }
+
+    static func read(_ index: Int, _ address: UInt64, _ count: UInt64, peek: Bool = false,
+                     skip: Int = 0) -> ResultCode {
         if count == 0 { return .value(0) }
         guard count <= Int.max else { return .error(22) }
         return access { entries in
-            let n = min(Int(count), entries[index].used)
+            let end = entries[index].recordEnd()
+            let available = end ?? entries[index].used
+            guard skip >= 0, skip <= available, peek || skip == 0 else { return .error(22) }
+            let n = min(Int(count), available - skip)
             if n == 0 {
                 let eof = entries[index].receiveClosed || entries[index ^ 1].references == 0
                 return eof ? .value(0) : .error(35)
@@ -226,9 +254,13 @@ enum Pipes {
             let capacity = entries[index].bytes.count
             let head = entries[index].head
             guard UserSpace.write(address, UInt64(n), { output in
-                for i in 0..<n { output[i] = entries[index].bytes[(head + i) % capacity] }
+                for i in 0..<n { output[i] = entries[index].bytes[(head + skip + i) % capacity] }
             }) else { return .error(14) }
             if !peek {
+                if end == n {
+                    let pos = (head + n - 1) % capacity
+                    entries[index].endings[pos >> 6] &= ~(UInt64(1) << (pos & 63))
+                }
                 entries[index].head = (head + n) % capacity
                 entries[index].used -= n
                 if n > 0 { entries[index].drains &+= 1 }
@@ -268,7 +300,7 @@ enum Pipes {
 
     // Publish only after every byte has been copied. An error in a later
     // iovec leaves the queue unchanged, even when the ring wraps around.
-    private static func enqueue(_ index: Int, _ count: Int, file: Bool = false,
+    private static func enqueue(_ index: Int, _ count: Int, file: Bool = false, eor: Bool = false,
                                 _ stage: (inout Endpoint, Int) -> Bool) -> ResultCode {
         if count == 0 { return .value(0) }
         let peer = index ^ 1
@@ -279,6 +311,10 @@ enum Pipes {
             if n == 0 || (!entries[index].socket && count <= pipeBuffer && n < count) { return .error(35) }
             guard stage(&entries[peer], n) else { return .error(14) }
             entries[peer].used += n
+            if eor && n == count && entries[peer].seqpacket {
+                let pos = (entries[peer].head + entries[peer].used - 1) % entries[peer].bytes.count
+                entries[peer].endings[pos >> 6] |= UInt64(1) << (pos & 63)
+            }
             entries[peer].arrivals &+= 1
             return .value(UInt64(n))
         }
@@ -364,12 +400,13 @@ enum Pipes {
         }
     }
 
-    static func write(_ index: Int, _ address: UInt64, _ count: UInt64, file: Bool = false) -> ResultCode {
+    static func write(_ index: Int, _ address: UInt64, _ count: UInt64,
+                      file: Bool = false, eor: Bool = false) -> ResultCode {
         guard count <= Int.max else { return .error(22) }
-        return enqueue(index, Int(count), file: file) { queue, n in queue.stage(address, n, offset: 0) }
+        return enqueue(index, Int(count), file: file, eor: eor) { queue, n in queue.stage(address, n, offset: 0) }
     }
 
-    static func writev(_ index: Int, _ address: UInt64, _ count: UInt64) -> ResultCode {
+    static func writev(_ index: Int, _ address: UInt64, _ count: UInt64, eor: Bool = false) -> ResultCode {
         guard count <= 1024 else { return .error(22) }
         if count == 0 { return .value(0) }
         return UserSpace.read(address, count * 16) { vectors -> ResultCode in
@@ -384,7 +421,7 @@ enum Pipes {
                 guard length <= Int.max - total else { return .error(22) }
                 total += Int(length)
             }
-            return enqueue(index, total) { queue, n in
+            return enqueue(index, total, eor: eor) { queue, n in
                 var copied = 0
                 for i in 0..<Int(count) {
                     let length = min(Int(word(i * 16 + 8)), n - copied)

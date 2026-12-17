@@ -124,6 +124,27 @@ struct PipeTests {
         precondition(Pipes.write(i, 1, 1) == .value(1) && Pipes.write(j, 2, 1) == .value(1))
         Pipes.release(i)
         Pipes.release(j)
-        print("PASS pipe and stream socket queues, short IO, shutdown, bounds, lifetime and reuse")
+        // Explicit EOR at the ring boundary and after wrap. A short
+        // receive must leave both the data and its eventual EOR intact.
+        let (w, r) = Pipes.allocate(socket: true, seqpacket: true)!
+        precondition(Pipes.write(w, 0, 16382) == .value(16382))
+        precondition(Pipes.read(r, 16384, 16382) == .value(16382))
+        precondition(Pipes.write(w, 1, 2, eor: true) == .value(2))
+        precondition(Pipes.write(w, 2, 65, eor: true) == .value(65))
+        precondition(Pipes.recordEnd(r) == 2)
+        precondition(Pipes.read(r, 17000, 100, peek: true) == .value(2) && Pipes.count(r) == 67)
+        precondition(Pipes.read(r, 17000, 1) == .value(1) && Pipes.recordEnd(r) == 1)
+        precondition(Pipes.read(r, 17000, 100) == .value(1) && Pipes.recordEnd(r) == 65)
+        precondition(Pipes.read(r, 17000, 100) == .value(65) && Pipes.recordEnd(r) == nil)
+        precondition(Pipes.write(w, 1, 16384) == .value(16384) && Pipes.recordEnd(r) == nil)
+        precondition(Pipes.read(r, 16384, 16384) == .value(16384))
+        precondition(Pipes.write(w, 3, 64, eor: true) == .value(64))
+        Pipes.release(w)
+        Pipes.release(r)
+        let (fresh, reused) = Pipes.allocate(socket: true, seqpacket: true)!
+        precondition(Pipes.write(fresh, 1, 1024) == .value(1024) && Pipes.recordEnd(reused) == nil)
+        Pipes.release(fresh)
+        Pipes.release(reused)
+        print("PASS pipe, stream and sequenced socket queues, short IO, shutdown, bounds, lifetime and reuse")
     }
 }

@@ -1,0 +1,81 @@
+// FreeBSD 15.2 unix(4) terminates SOCK_SEQPACKET records at MSG_EOR.
+// A short receive retains the tail, unlike the SOCK_DGRAM protocol.
+#include <sys/types.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CHECK(test) do {                                               \
+    if (!(test)) {                                                     \
+        fprintf(stderr, "seqpacket line %d failed (%s), errno %d\n",   \
+            __LINE__, #test, errno);                                   \
+        return 1;                                                      \
+    }                                                                  \
+} while (0)
+
+int
+main(void)
+{
+    int s[2], type, count, status;
+    socklen_t len = sizeof(type);
+    char buf[64];
+    CHECK(socketpair(AF_LOCAL, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, s) == 0);
+    CHECK(getsockopt(s[0], SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_SEQPACKET);
+    CHECK(fcntl(s[0], F_GETFD) & FD_CLOEXEC);
+    CHECK(recv(s[1], buf, sizeof(buf), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+
+    CHECK(write(s[0], "ab", 2) == 2);
+    CHECK(send(s[0], "c", 1, 0) == 1);
+    CHECK(send(s[0], "de", 2, MSG_EOR) == 2);
+    CHECK(send(s[0], "xyz", 3, MSG_EOR) == 3);
+    CHECK(ioctl(s[1], FIONREAD, &count) == 0 && count == 8);
+    struct iovec v[2] = {{buf, 1}, {buf + 1, sizeof(buf) - 1}};
+    struct msghdr msg = {.msg_iov = v, .msg_iovlen = 2};
+    CHECK(recvmsg(s[1], &msg, MSG_PEEK) == 5 && !memcmp(buf, "abcde", 5));
+    CHECK((msg.msg_flags & (MSG_EOR | MSG_PEEK)) == (MSG_EOR | MSG_PEEK));
+    v[1].iov_len = 1;
+    CHECK(recvmsg(s[1], &msg, 0) == 2 && !memcmp(buf, "ab", 2));
+    CHECK(!(msg.msg_flags & (MSG_TRUNC | MSG_EOR)));
+    v[1].iov_len = sizeof(buf) - 1;
+    CHECK(recvmsg(s[1], &msg, 0) == 3 && !memcmp(buf, "cde", 3));
+    CHECK(msg.msg_flags & MSG_EOR);
+    CHECK(read(s[1], buf, sizeof(buf)) == 3 && !memcmp(buf, "xyz", 3));
+
+    struct iovec out[] = {{"hello", 5}, {" world", 6}};
+    struct msghdr reply = {.msg_iov = out, .msg_iovlen = 2};
+    CHECK(sendmsg(s[1], &reply, MSG_EOR) == 11);
+    CHECK(sendmsg(s[1], &reply, MSG_EOR) == 11);
+    CHECK(recv(s[0], buf, 2, MSG_TRUNC) == 2 && !memcmp(buf, "he", 2));
+    CHECK(readv(s[0], v, 2) == 9 && !memcmp(buf, "llo world", 9));
+    CHECK(recv(s[0], buf, sizeof(buf), 0) == 11 && !memcmp(buf, "hello world", 11));
+
+    // pkg_script_run polls a nonblocking endpoint while a forked script
+    // writes its output to the other endpoint. Drain data before EOF.
+    CHECK(fcntl(s[0], F_SETFL, O_NONBLOCK) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        CHECK(close(s[0]) == 0);
+        CHECK(write(s[1], "script", 6) == 6);
+        CHECK(close(s[1]) == 0);
+        _exit(0);
+    }
+    CHECK(close(s[1]) == 0);
+    struct pollfd p = {.fd = s[0], .events = POLLIN};
+    CHECK(poll(&p, 1, 3000) == 1 && (p.revents & POLLIN));
+    CHECK(read(s[0], buf, sizeof(buf)) == 6 && !memcmp(buf, "script", 6));
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(read(s[0], buf, sizeof(buf)) == 0);
+    CHECK(send(s[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+    CHECK(close(s[0]) == 0);
+    puts("seqpacket probe passed");
+    return 0;
+}
