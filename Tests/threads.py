@@ -1,4 +1,4 @@
-"""Cross-link and run the pthread or IPC probes on a disposable FreeBSD image."""
+"""Cross-link and run FreeBSD libc probes on a disposable FreeBSD image."""
 import hashlib
 import os
 from pathlib import Path
@@ -14,6 +14,7 @@ import time
 # Fixed guest program names, source files and serial success markers.
 THREADS = (("pthread", "Tests/threads.c"),)
 IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"))
+ABI = tuple((p.stem, str(p)) for p in sorted(Path("Tests/abi").glob("*.c")))
 
 
 def build(clang, archive, image, probes=THREADS):
@@ -107,10 +108,13 @@ def run(argv, probes=THREADS):
 
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
-    probes = IPC if command.endswith("-ipc") else THREADS
-    if len(sys.argv) == 5 and command in ("build", "build-ipc"):
+    action, _, suite = command.partition("-")
+    probes = {"": THREADS, "ipc": IPC, "abi": ABI}.get(suite)
+    if not probes or any(not name.isascii() or not name.isalnum() for name, _ in probes):
+        raise SystemExit("Expected a known nonempty suite with alphanumeric probe names")
+    if len(sys.argv) == 5 and action == "build":
         build(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), probes)
-    elif len(sys.argv) >= 3 and command in ("run", "run-ipc"):
+    elif len(sys.argv) >= 3 and action == "run":
         run(sys.argv[2:], probes)
     else:
-        raise SystemExit("usage: threads.py build[-ipc] CLANG BASE.txz TEST.img | run[-ipc] QEMU [flags...]")
+        raise SystemExit("usage: threads.py build[-ipc|-abi] CLANG BASE.txz TEST.img | run[-ipc|-abi] QEMU [flags...]")

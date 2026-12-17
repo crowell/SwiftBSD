@@ -187,6 +187,12 @@ $(OUT)/threads.img: Tests/threads.py Tests/threads.c Tools/pack-base.py Config/r
 smoke-threads: $(OUT)/Full.img $(OUT)/threads.img $(MACHINE)
 	python3 Tests/threads.py run $(X86_DEVICES) $(X86_VOLUME) -nic none
 
+.PHONY: smoke-abi
+$(OUT)/abi.img: Tests/threads.py $(wildcard Tests/abi/*.c) Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build-abi $(CLANG) $(OUT)/base.txz $@
+smoke-abi: $(OUT)/Full.img $(OUT)/abi.img $(MACHINE)
+	python3 Tests/threads.py run-abi $(X86_DEVICES) $(X86_VOLUME) -nic none
+
 .PHONY: smoke-ipc
 $(OUT)/ipc.img: Tests/threads.py Tests/rights.c Tests/pty.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
 	python3 Tests/threads.py build-ipc $(CLANG) $(OUT)/base.txz $@

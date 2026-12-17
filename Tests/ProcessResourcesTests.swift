@@ -50,7 +50,66 @@ enum UserSpace {
 
 @main
 struct ProcessResourcesTests {
+    private static func scheduling() {
+        var resources = ProcessResources()
+        func call(_ number: UInt64, _ first: UInt64 = 0, _ second: UInt64 = 0,
+                  _ third: UInt64 = 0, uid: UInt64 = 0) -> ResultCode? {
+            resources.call(UserFrame(x0: first, x1: second, x2: third, x8: number),
+                           pid: 2, uid: uid)
+        }
+        let address: UInt64 = 201 // deliberately unaligned struct sched_param
+        func request(_ value: UInt64) {
+            precondition(UserSpace.write(address, 8) { $0.storeWord(value, at: 0) })
+        }
+        precondition(call(581) == .value(0))
+        precondition(call(331) == nil) // yield handled by the scheduler
+        precondition(call(330, 0) == .value(2))
+        precondition(call(330, 0xffff_ffff_0000_0002) == .value(2))
+        precondition(call(330, 1) == .error(45)) // another process
+        precondition(call(328, .max, .max) == .error(3))
+        for policy in 1...UInt64(3) {
+            precondition(call(332, policy) == .value(policy == 2 ? 167 : 31))
+            precondition(call(333, policy) == .value(0))
+        }
+        precondition(call(332, 4) == .error(22))
+        precondition(call(333, .max) == .error(22))
+        precondition(call(327, .max, .max) == .error(14)) // copyin first
+        precondition(call(329, 0, 2, 253, uid: 1000) == .error(14))
+        precondition(call(328, 2, 253) == .error(14))
+        request(.max)
+        precondition(call(328, 2, address) == .value(0))
+        precondition(UserSpace.word(address) == 0xffff_ffff_0000_0054)
+        precondition(call(327, 0, address, uid: 1000) == .value(0))
+        precondition(resources.sliceBudget == 32)
+        request(0)
+        precondition(call(327, 2, address, uid: 1000) == .value(0))
+        precondition(resources.sliceBudget == 16)
+        let child = resources
+        request(167)
+        precondition(call(329, 0, 2, address, uid: 1000) == .error(1))
+        precondition(call(329, 0, 2, address) == .value(0))
+        precondition(resources.sliceBudget > 32 && resources.nice == 0 && child.sliceBudget == 16)
+        for value in [UInt64(168), 256, 65536, 1 << 24, .max] {
+            request(value)
+            precondition(call(327, 0, address) == .error(22))
+        }
+        request(32)
+        precondition(call(329, 0, 3, address) == .error(22))
+        request(31)
+        precondition(call(329, 0, 0, address) == .error(22))
+        precondition(call(329, 0, 1, address) == .error(45))
+        precondition(call(329, 0, 3, address) == .error(45))
+        precondition(call(328, 0, address) == .value(0) && UserSpace.word(address) == 167)
+        precondition(call(334, 0, address) == .error(45)) // no timer online
+        resources.timerOnline = true
+        precondition(call(334, .max, address) == .error(3))
+        precondition(call(334, 2, 241) == .error(14))
+        precondition(call(334, 0, 240) == .value(0))
+        precondition(UserSpace.word(240) == 0 && UserSpace.word(248) == 10_000_000)
+    }
+
     static func main() {
+        scheduling()
         var resources = ProcessResources()
         func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
                   uid: UInt64 = 0) -> ResultCode? {
@@ -74,6 +133,7 @@ struct ProcessResourcesTests {
             precondition(resources.call(domain, pid: 2, uid: 1000) == .error(34))
         }
         precondition(call(20, 0) == nil)
+        precondition(call(89, 0) == .value(19))
         precondition(call(100, 0, 0) == .value(0) && resources.sliceBudget == 32)
         precondition(call(96, 0, 2, 100, uid: 1000) == .value(0))
         precondition(resources.nice == 20 && resources.sliceBudget == 12)
@@ -127,7 +187,7 @@ struct ProcessResourcesTests {
         precondition(call(194, 3, 16) == .value(0) && word(16) == 2 << 20)
         UserSpace.limits(4, 9)
         precondition(call(195, 8, 16, uid: 1000) == .value(0))
-        precondition(resources.descriptorLimit == 4)
+        precondition(resources.descriptorLimit == 4 && call(89, 0) == .value(4))
         UserSpace.limits(6, 10)
         precondition(call(195, 8, 16, uid: 1000) == .error(1))
         precondition(call(194, 8, 16) == .value(0) && word(16) == 4 && word(24) == 9)

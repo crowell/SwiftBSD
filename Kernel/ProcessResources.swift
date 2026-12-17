@@ -16,6 +16,8 @@ struct ProcessResources {
     #else
     private var descriptors = Limit(19)
     #endif
+    var timerOnline = false
+    private var timesharePriority: UInt8 = 84
     private(set) var nice: Int32 = 0
     private(set) var loginClass = InlineArray<33, UInt8>(repeating: 0) // MAXLOGNAME
     private var classLength = 0
@@ -28,7 +30,56 @@ struct ProcessResources {
 
     var processLimit: UInt64 { processes.current }
     var descriptorLimit: Int { Int(descriptors.current) }
-    var sliceBudget: Int { 32 - Int(nice) }
+    // Scale the syscall budget by 0.5...1.5, independently of nice. The
+    // midpoint preserves the default budget and timer preemption still wins.
+    var sliceBudget: Int { (32 - Int(nice)) * (84 + Int(timesharePriority)) / 168 }
+
+    // FreeBSD 15.2 sys/priority.h and kern/ksched.c. SCHED_OTHER spans
+    // PRI_MIN_TIMESHARE...PRI_MAX_TIMESHARE (56...223) in reverse order.
+    private static func maximumPriority(_ policy: UInt32) -> UInt8? {
+        switch policy {
+        case 2: return 167
+        case 1, 3: return 31 // FIFO and RR have ABI ranges, but cannot be enabled
+        default: return nil
+        }
+    }
+
+    private mutating func schedule(_ r: UserFrame, pid: UInt64, uid: UInt64) -> ResultCode {
+        let who = r.x0 & 0xffff_ffff
+        let setting = r.x8 == 327 || r.x8 == 329
+        var requested: UInt32 = 0
+        if setting {
+            // FreeBSD copies in struct sched_param (one signed int) before
+            // looking up the PID or checking the privilege to change policy.
+            guard let value = UserSpace.read(r.x8 == 327 ? r.x1 : r.x2, 4, { bytes in
+                UInt32(bytes[0]) | UInt32(bytes[1]) << 8 |
+                UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
+            }) else { return .error(14) }
+            requested = value
+        }
+        guard who == 0 || who == pid else { return .error(who > ProcessCapacity.count ? 3 : 45) }
+        switch r.x8 {
+        case 327, 329: // sched_setparam, sched_setscheduler
+            if r.x8 == 329 && uid != 0 { return .error(1) }
+            let policy: UInt32 = r.x8 == 327 ? 2 : UInt32(truncatingIfNeeded: r.x1)
+            guard let maximum = Self.maximumPriority(policy), requested <= maximum else { return .error(22) }
+            guard policy == 2 else { return .error(45) }
+            timesharePriority = UInt8(requested)
+            return .value(0)
+        case 328: // sched_getparam
+            return UserSpace.write(r.x1, 4) { bytes in
+                bytes.update(repeating: 0)
+                bytes[0] = timesharePriority
+            } ? .value(0) : .error(14)
+        case 330: return .value(2) // sched_getscheduler, SCHED_OTHER
+        default: // sched_rr_get_interval returns the system quantum for any policy.
+            guard timerOnline else { return .error(45) }
+            return UserSpace.write(r.x1, 16) { bytes in
+                bytes.storeWord(0, at: 0)
+                bytes.storeWord(10_000_000, at: 8) // 100 Hz in both Arch timers
+            } ? .value(0) : .error(14)
+        }
+    }
 
     private mutating func priority(_ r: UserFrame, pid: UInt64, uid: UInt64) -> ResultCode {
         let which = r.x0 & 0xffff_ffff
@@ -117,6 +168,13 @@ struct ProcessResources {
 
     mutating func call(_ r: UserFrame, pid: UInt64, uid: UInt64) -> ResultCode? {
         switch r.x8 {
+        case 89: return .value(descriptors.current) // getdtablesize
+        case 327...330, 334: return schedule(r, pid: pid, uid: uid)
+        case 332, 333: // sched_get_priority_max, sched_get_priority_min
+            guard let maximum = Self.maximumPriority(UInt32(truncatingIfNeeded: r.x0))
+            else { return .error(22) }
+            return .value(r.x8 == 332 ? UInt64(maximum) : 0)
+        case 581: return .value(0) // sched_getcpu, CPU 0 is the only online processor
         case 487, 561: // cpuset_getaffinity, cpuset_getdomain for the calling task
             let domain = r.x8 == 561
             if domain && !(8...32).contains(r.x3) { return .error(34) }

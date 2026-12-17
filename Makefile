@@ -417,6 +417,15 @@ smoke-threads-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-threads
 check-threads: test-umtx smoke-threads smoke-threads-x86_64
 
+.PHONY: smoke-abi smoke-abi-x86_64 check-abi
+.build/abi.img: Tests/threads.py $(wildcard Tests/abi/*.c) Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+	python3 Tests/threads.py build-abi $(CLANG) .build/base.txz $@
+smoke-abi: .build/base.elf .build/abi.img $(QEMU_DEP)
+	python3 Tests/threads.py run-abi $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none
+smoke-abi-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-abi
+check-abi: smoke-abi smoke-abi-x86_64
+
 # Run IPC tests on the local-socket kernel without package downloads,
 # graphical devices, networking or persistent storage.
 .PHONY: smoke-ipc smoke-ipc-x86_64 check-ipc
