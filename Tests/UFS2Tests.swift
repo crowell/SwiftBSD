@@ -316,6 +316,60 @@ struct UFS2Tests {
         print("FreeBSD newfs UFS2, block size \(size), hard links, symlinks and sparse read passed")
     }
 
+    // Fill a newfs fixture to the last fragment. Whole blocks include
+    // the file's own indirect tables. Keep the names short so creating
+    // them does not itself grow the directory and use another fragment.
+    private static func pressure(_ fs: UFS2<Disk>, _ disk: Disk, _ home: UFSInode, now: UInt64) {
+        func field(_ offset: Int, _ width: Int = 4, at base: Int = sb) -> Int {
+            (0..<width).reduce(0) { $0 | Int(disk.data[base + offset + $1]) << (8 * $1) }
+        }
+        func create(_ name: String) -> UFSInode {
+            fs.create(home, name.utf8Span.span, mode: 0o644, uid: 0, gid: 0, now: now)!
+        }
+        let initial = fs.usage()!
+        let b = Int(fs.blockSize), n = b / 8, f = Int(fs.fragmentSize)
+        let ipg = field(184), fpg = field(188)
+        let cg = Int(home.inode) / ipg
+        let group = (cg * fpg + field(12)) * f
+        let blocks = field(1016, 8), fragments = field(1032, 8)
+        let fill = create("f")
+        let files = (0..<fragments).map { create("x\($0)") }
+        // One single table, then a double root and a table per n blocks.
+        let tables = blocks <= 13 + n ? 1 : 2 + (blocks - 14) / (n + 1)
+        let bytes = [UInt8](repeating: 77, count: (blocks - tables) * b)
+        precondition(fs.replace(fill, from: bytes.span, now: now))
+        precondition(field(1016, 8) == 0 && fs.usage()!.free == UInt64(fragments))
+        let local = field(36, at: group)
+        precondition(local + 2 <= fragments)
+        func consume(_ i: Int) {
+            precondition(fs.write(files[i], offset: 0, from: "x".utf8Span.span, now: now) == 1)
+        }
+        for i in 0..<local { consume(i) }
+        precondition(field(36, at: group) == 0)
+        // Inodes in the full group, directory and long symlink contents
+        // in another. Leave both on the final image for FreeBSD to check.
+        let folder = fs.mkdir(home, "m".utf8Span.span, mode: 0o755, uid: 0, gid: 0, now: now)!
+        let path = String(repeating: "/", count: 200) + "dir/m"
+        let link = fs.symlink(home, "l".utf8Span.span, target: path.utf8Span.span, uid: 0, gid: 0, now: now)!
+        for file in [folder, link] {
+            let index = Int(file.inode)
+            precondition(index / ipg == cg)
+            let inode = (cg * fpg + field(16)) * f + index % ipg * 256
+            precondition(field(112, 8, at: inode) / fpg != cg)
+        }
+        for i in local..<(fragments - 2) { consume(i) }
+        precondition(fs.usage()?.free == 0)
+        let writes = disk.writes
+        precondition(fs.write(files.last!, offset: 0, from: "x".utf8Span.span, now: now) == nil)
+        precondition(fs.mkdir(home, "n".utf8Span.span, mode: 0o755, uid: 0, gid: 0, now: now) == nil)
+        precondition(fs.symlink(home, "o".utf8Span.span, target: path.utf8Span.span, uid: 0, gid: 0, now: now) == nil)
+        precondition(fs.writable() && disk.writes == writes)
+        precondition(fs.remove(home, "f".utf8Span.span, now: now))
+        for i in files.indices { precondition(fs.remove(home, "x\(i)".utf8Span.span, now: now)) }
+        let final = fs.usage()!
+        precondition(final.free + 2 == initial.free && final.available + 2 == initial.available)
+    }
+
     private static func indirect(_ fs: UFS2<Disk>, _ disk: Disk, now: UInt64) {
         // Start with a full map and data blocks written by FreeBSD.
         let file = fs.lookup("/dir/indirect".utf8Span.span)!
@@ -428,6 +482,7 @@ struct UFS2Tests {
         disk.data[bad] ^= 1
         precondition(create("fail") == nil && disk.writes == 0)
         disk.data[bad] ^= 1
+        pressure(fs, disk, home, now: now)
         indirect(fs, disk, now: now)
         precondition(fs.write(sparse, offset: 0, from: marker.utf8Span.span, now: now) == marker.utf8.count)
         precondition(read(fs, fs.stat(sparse.inode)!, 0, 4) == Array("chan".utf8))

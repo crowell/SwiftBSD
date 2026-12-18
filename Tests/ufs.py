@@ -59,6 +59,11 @@ for dev in vtbd2 vtbd3 vtbd4; do
     case "$dev" in vtbd2) b=4096;; vtbd3) b=32768;; vtbd4) b=65536;; esac
     test "$(stat -f '%z %b' /mnt/dir/indirect)" = "$((12*b+10)) $((14*b/512))"
     test "$(dd if=/mnt/dir/indirect bs=$b skip=12 2>/dev/null)" = persisted
+    test -d /mnt/dir/m
+    test -L /mnt/dir/l
+    test "$(readlink /mnt/dir/l)" = "$(printf '%0200d' 0 | tr 0 /)dir/m"
+    test ! -e /mnt/dir/n
+    test ! -e /mnt/dir/o
     test -f /mnt/dir/item-63
     test -f /mnt/dir/item-549
     n=$((b / 8))
