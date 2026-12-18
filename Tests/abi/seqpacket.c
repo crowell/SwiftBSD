@@ -21,9 +21,68 @@
     }                                                                  \
 } while (0)
 
+// LOCAL/DGRAM delimits each send, including zero-byte datagrams.
+// A short receive discards the rest of that datagram, unlike SEQPACKET.
+static int
+datagrams(void)
+{
+    int s[2], value;
+    socklen_t len = sizeof(value);
+    char buf[8193] = {0};
+    struct sockaddr addr;
+    CHECK(socketpair(AF_INET, SOCK_DGRAM, 0, s) == -1 && errno == EOPNOTSUPP);
+    CHECK(socketpair(AF_INET6, SOCK_STREAM, 0, s) == -1 && errno == EOPNOTSUPP);
+    CHECK(socketpair(AF_LOCAL, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 6, s) == 0);
+    CHECK(fcntl(s[0], F_GETFD) & FD_CLOEXEC);
+    CHECK(fcntl(s[1], F_GETFL) & O_NONBLOCK);
+    CHECK(getsockopt(s[0], SOL_SOCKET, SO_TYPE, &value, &len) == 0 && value == SOCK_DGRAM);
+    CHECK(getsockopt(s[0], SOL_SOCKET, SO_DOMAIN, &value, &len) == 0 && value == AF_LOCAL);
+    CHECK(getsockopt(s[0], SOL_SOCKET, SO_PROTOCOL, &value, &len) == 0 && value == 0);
+    len = sizeof(addr);
+    CHECK(getpeername(s[0], &addr, &len) == 0 && len == sizeof(addr));
+    CHECK(addr.sa_family == AF_LOCAL && addr.sa_len == sizeof(addr));
+    CHECK(getsockname(s[1], &addr, &len) == 0 && len == sizeof(addr));
+    CHECK(recv(s[1], buf, sizeof(buf), 0) == -1 && errno == EAGAIN);
+
+    struct iovec out[] = {{"foo", 3}, {"bar", 3}};
+    struct msghdr sendhdr = {.msg_iov = out, .msg_iovlen = 2};
+    CHECK(sendmsg(s[0], &sendhdr, 0) == 6);
+    CHECK(write(s[0], "abc", 3) == 3);
+    CHECK(ioctl(s[1], FIONREAD, &value) == 0 && value == 9);
+    struct iovec v[] = {{buf, 2}, {buf + 2, 2}};
+    struct msghdr msg = {.msg_iov = v, .msg_iovlen = 2, .msg_name = &addr, .msg_namelen = sizeof(addr)};
+    CHECK(recvmsg(s[1], &msg, MSG_PEEK) == 4 && !memcmp(buf, "foob", 4));
+    CHECK(msg.msg_namelen == sizeof(addr) && addr.sa_family == AF_LOCAL);
+    CHECK((msg.msg_flags & (MSG_PEEK | MSG_TRUNC | MSG_EOR)) == (MSG_PEEK | MSG_TRUNC));
+    CHECK(recvmsg(s[1], &msg, MSG_TRUNC) == 6 && !memcmp(buf, "foob", 4));
+    CHECK(msg.msg_flags & MSG_TRUNC);
+    CHECK(readv(s[1], v, 2) == 3 && !memcmp(buf, "abc", 3));
+    CHECK(writev(s[1], out, 2) == 6);
+    CHECK(recvfrom(s[0], buf, 1, MSG_TRUNC, &addr, &len) == 6 && buf[0] == 'f');
+    CHECK(len == sizeof(addr) && addr.sa_family == AF_LOCAL);
+    CHECK(read(s[0], buf, sizeof(buf)) == -1 && errno == EAGAIN);
+
+    struct pollfd p = {.fd = s[0], .events = POLLIN};
+    CHECK(write(s[1], "", 0) == 0);
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+    CHECK(read(s[0], buf, 1) == 0 && poll(&p, 1, 0) == 0);
+    CHECK(write(s[1], buf, 8193) == -1 && errno == EMSGSIZE);
+    CHECK(write(s[1], buf, 8192) == 8192);
+    CHECK(write(s[1], buf, 8192) == -1 && errno == ENOBUFS);
+    CHECK(close(s[1]) == 0);
+    CHECK(getpeername(s[0], &addr, &len) == -1 && errno == ENOTCONN);
+    CHECK(read(s[0], buf, 2) == 2);
+    CHECK(read(s[0], buf, 2) == -1 && errno == ECONNRESET);
+    CHECK(read(s[0], buf, 2) == -1 && errno == EAGAIN);
+    CHECK(write(s[0], buf, 1) == -1 && errno == EDESTADDRREQ);
+    CHECK(close(s[0]) == 0);
+    return 0;
+}
+
 int
 main(void)
 {
+    CHECK(datagrams() == 0);
     int s[2], type, count, status;
     socklen_t len = sizeof(type);
     char buf[64];

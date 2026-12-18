@@ -11,8 +11,14 @@ enum Pipes {
         var generation: UInt64 = 0
         var socket = false
         var seqpacket = false
-        // One bit per ring byte permits even a queue full of one-byte
-        // records, with no allocation or separate record-count limit.
+        var datagram = false
+        var reset = false
+        var sendClosed = false
+        // SEQPACKET stores one end bit per ring byte. DGRAM instead needs
+        // lengths, including zero. Reuse this storage as a ring of lengths
+        // for the 256 short messages that fit FreeBSD's default mbuf limit.
+        var first = 0
+        var records = 0
         var endings = InlineArray<256, UInt64>(repeating: 0)
         var sendingFile = false
         var receiveClosed = false
@@ -25,6 +31,7 @@ enum Pipes {
         // FreeBSD 15.2 uipc_soreceive_stream_or_seqpacket stops only
         // at explicit M_EOR. A short receive preserves the unfinished tail.
         func recordEnd() -> Int? {
+            if datagram { return records == 0 ? nil : Int(endings[first]) }
             guard seqpacket else { return nil }
             var scanned = 0
             while scanned < used {
@@ -36,6 +43,16 @@ enum Pipes {
                 scanned += n
             }
             return nil
+        }
+
+        mutating func discardDatagram() {
+            precondition(datagram && records > 0)
+            let length = Int(endings[first])
+            first = (first + 1) % endings.count
+            records -= 1
+            head = (head + length) % bytes.count
+            used -= length
+            drains &+= 1
         }
 
         mutating func stage(_ address: UInt64, _ length: Int, offset: Int) -> Bool {
@@ -71,7 +88,7 @@ enum Pipes {
         #endif
     }
 
-    static func allocate(socket: Bool = false, seqpacket: Bool = false) -> (Int, Int)? {
+    static func allocate(socket: Bool = false, seqpacket: Bool = false, datagram: Bool = false) -> (Int, Int)? {
         access { entries in
             for i in 0..<entries.count where i & 1 == 0 {
                 if entries[i].references != 0 || entries[i + 1].references != 0 { continue }
@@ -80,6 +97,11 @@ enum Pipes {
                     entries[j].socket = socket
                     entries[j].seqpacket = seqpacket
                     if seqpacket { entries[j].endings = .init(repeating: 0) }
+                    entries[j].datagram = datagram
+                    entries[j].reset = false
+                    entries[j].sendClosed = false
+                    entries[j].first = 0
+                    entries[j].records = 0
                     entries[j].receiveClosed = false
                     entries[j].used = 0
                     entries[j].head = 0
@@ -180,6 +202,7 @@ enum Pipes {
             precondition(entries[index].references > 0)
             entries[index].references -= 1
             if entries[index].references == 0 {
+                if entries[index].datagram { entries[index ^ 1].reset = true }
                 entries[index ^ 1].arrivals &+= 1
                 entries[index].drains &+= 1
             }
@@ -189,6 +212,11 @@ enum Pipes {
     static func event(_ index: Int, writing: Bool) -> (data: UInt64, ready: Bool, eof: Bool, revision: UInt64) {
         access { entries in
             let peer = index ^ 1
+            if entries[index].datagram {
+                if writing { return (socketCapacity, true, entries[index].sendClosed, entries[peer].drains) }
+                return (UInt64(entries[index].used), entries[index].records > 0 || entries[index].reset,
+                        entries[index].receiveClosed, entries[index].arrivals)
+            }
             let destination = writing ? peer : index
             let eof = entries[peer].references == 0 || entries[destination].receiveClosed
             if writing {
@@ -207,12 +235,23 @@ enum Pipes {
     // FreeBSD's soo_stat and uipc_sense expose the remaining readable
     // data, sender high-water mark and S_IFSOCK. The local stream protocol
     // records SHUT_WR on the receiver, not the sender's buffer.
-    static func socketInfo(_ index: Int) -> (mode: UInt64, capacity: UInt64, seqpacket: Bool)? {
+    static func socketInfo(_ index: Int) -> (mode: UInt64, capacity: UInt64, seqpacket: Bool,
+                                            datagram: Bool, connected: Bool)? {
         access { entries in
             guard entries[index].socket else { return nil }
-            let eof = entries[index].receiveClosed || entries[index ^ 1].references == 0
+            let connected = entries[index ^ 1].references != 0
+            let datagram = entries[index].datagram
+            let eof = entries[index].receiveClosed || (!datagram && !connected)
             let readable = !eof || entries[index].used > 0
-            return (readable ? 0o140666 : 0o140222, UInt64(entries[index].bytes.count), entries[index].seqpacket)
+            return (readable ? 0o140666 : 0o140222, socketCapacity, entries[index].seqpacket, datagram, connected)
+        }
+    }
+
+    static func takeError(_ index: Int) -> UInt64 {
+        access { entries in
+            guard entries[index].reset else { return 0 }
+            entries[index].reset = false
+            return 54 // ECONNRESET
         }
     }
 
@@ -223,7 +262,11 @@ enum Pipes {
         return access { entries in
             guard entries[index].socket else { return .error(38) }
             guard entries[index ^ 1].references > 0 else { return .error(57) }
-            if how != 0 {
+            if entries[index].datagram {
+                // Datagram shutdown changes local state only. Connected
+                // peers may still send after SHUT_RD (uipc_sosend_dgram).
+                if how != 0 { entries[index].sendClosed = true }
+            } else if how != 0 {
                 entries[index ^ 1].receiveClosed = true
                 entries[index ^ 1].arrivals &+= 1
                 entries[index ^ 1].drains &+= 1
@@ -234,6 +277,7 @@ enum Pipes {
                 entries[index].drains &+= 1
                 entries[index].used = 0
                 entries[index].head = 0
+                entries[index].records = 0
             }
             return .value(0)
         }
@@ -241,24 +285,39 @@ enum Pipes {
 
     static func recordEnd(_ index: Int) -> Int? { access { $0[index].recordEnd() } }
 
+    static func discardDatagram(_ index: Int) { access { $0[index].discardDatagram() } }
+
     static func read(_ index: Int, _ address: UInt64, _ count: UInt64, peek: Bool = false,
-                     skip: Int = 0) -> ResultCode {
-        if count == 0 { return .value(0) }
+                     skip: Int = 0, truncate: Bool = false) -> ResultCode {
         guard count <= Int.max else { return .error(22) }
         return access { entries in
+            let datagram = entries[index].datagram
+            if !datagram && count == 0 { return .value(0) }
             let end = entries[index].recordEnd()
+            if datagram && end == nil {
+                if entries[index].reset {
+                    if !peek { entries[index].reset = false }
+                    return .error(54)
+                }
+                return count == 0 || entries[index].receiveClosed ? .value(0) : .error(35)
+            }
             let available = end ?? entries[index].used
             guard skip >= 0, skip <= available, peek || skip == 0 else { return .error(22) }
             let n = min(Int(count), available - skip)
-            if n == 0 {
+            if n == 0 && !datagram {
                 let eof = entries[index].receiveClosed || entries[index ^ 1].references == 0
                 return eof ? .value(0) : .error(35)
             }
             let capacity = entries[index].bytes.count
             let head = entries[index].head
-            guard UserSpace.write(address, UInt64(n), { output in
+            let copied = n == 0 || UserSpace.write(address, UInt64(n), { output in
                 for i in 0..<n { output[i] = entries[index].bytes[(head + skip + i) % capacity] }
-            }) else { return .error(14) }
+            })
+            if datagram {
+                if !peek { entries[index].discardDatagram() }
+                return copied ? .value(UInt64(truncate ? available : n)) : .error(14)
+            }
+            guard copied else { return .error(14) }
             if !peek {
                 if end == n {
                     let pos = (head + n - 1) % capacity
@@ -278,6 +337,10 @@ enum Pipes {
         access { entries in
             let peer = index ^ 1
             let closed = entries[peer].references == 0
+            if entries[index].datagram {
+                let input = entries[index].records > 0 || entries[index].reset || entries[index].receiveClosed
+                return events & (input ? 0x45 : 4)
+            }
             // uipc_sopoll_stream_or_seqpacket tests a one-byte receive
             // low-water mark. POLLRDHUP tracks the incoming direction.
             if entries[index].socket {
@@ -305,9 +368,31 @@ enum Pipes {
     // iovec leaves the queue unchanged, even when the ring wraps around.
     private static func enqueue(_ index: Int, _ count: Int, file: Bool = false, eor: Bool = false,
                                 _ stage: (inout Endpoint, Int) -> Bool) -> ResultCode {
-        if count == 0 { return .value(0) }
         let peer = index ^ 1
         return access { entries in
+            if entries[index].datagram {
+                // unpdg_maxdgram, plus one 16-byte unnamed sockaddr per
+                // datagram against the sender's 16 KiB high-water mark.
+                guard count <= 8192 else { return .error(40) }
+                if entries[index].sendClosed { return .error(32) }
+                if entries[index].reset {
+                    entries[index].reset = false
+                    return .error(54)
+                }
+                guard entries[peer].references != 0 else { return .error(39) }
+                let records = entries[peer].records
+                guard records < entries[peer].endings.count,
+                      entries[peer].used + count + 16 * (records + 1) <= entries[peer].bytes.count
+                    else { return .error(55) }
+                guard count == 0 || stage(&entries[peer], count) else { return .error(14) }
+                let slot = (entries[peer].first + records) % entries[peer].endings.count
+                entries[peer].endings[slot] = UInt64(count)
+                entries[peer].records += 1
+                entries[peer].used += count
+                entries[peer].arrivals &+= 1
+                return .value(UInt64(count))
+            }
+            if count == 0 { return .value(0) }
             if !file && entries[index].sendingFile { return .error(35) }
             guard entries[peer].references > 0, !entries[peer].receiveClosed else { return .error(32) } // EPIPE
             let n = min(count, entries[peer].bytes.count - entries[peer].used)
@@ -411,7 +496,7 @@ enum Pipes {
 
     static func writev(_ index: Int, _ address: UInt64, _ count: UInt64, eor: Bool = false) -> ResultCode {
         guard count <= 1024 else { return .error(22) }
-        if count == 0 { return .value(0) }
+        if count == 0 { return write(index, 0, 0) }
         return UserSpace.read(address, count * 16) { vectors -> ResultCode in
             func word(_ offset: Int) -> UInt64 {
                 var value: UInt64 = 0

@@ -2567,20 +2567,32 @@ struct Filesystem {
 
     private mutating func socketpair(_ r: UserFrame, uid: UInt64, pid: UInt64 = 0) -> ResultCode {
         // FreeBSD 15.2 kern_socketpair strips SOCK_* flags before socreate.
-        guard UInt32(truncatingIfNeeded: r.x0) == 1 else { return .error(47) } // AF_LOCAL
+        let family = UInt32(truncatingIfNeeded: r.x0)
         let type = UInt32(truncatingIfNeeded: r.x1)
         let kind = type & ~0x7000_0000
-        guard UInt32(truncatingIfNeeded: r.x2) == 0, kind != 0 else { return .error(43) }
-        guard kind == 1 || kind == 5 else { return .error(41) } // STREAM, SEQPACKET
+        let proto = UInt32(truncatingIfNeeded: r.x2)
+        guard family == 1 || family == 2 || family == 28 else { return .error(47) }
+        guard kind != 0 else { return .error(43) }
+        // socreate resolves a protocol before checking for a pair
+        // operation. Internet protocols have no pru_connect2.
+        if family != 1 {
+            guard kind == 1 || kind == 2 || kind == 3 else { return .error(proto == 0 ? 41 : 43) }
+            if proto != 0 && !(kind == 1 && proto == 6 || kind == 2 && proto == 17 || kind == 3 && proto < 256) {
+                return .error(43)
+            }
+            return .error(45)
+        }
+        // FreeBSD local protocols are selected by type alone.
+        guard kind == 1 || kind == 2 || kind == 5 else { return .error(proto == 0 ? 41 : 43) }
         var flags: UInt32 = 0
         if type & 0x1000_0000 != 0 { flags |= Self.closeOnExec }
         if type & 0x2000_0000 != 0 { flags |= 4 }
         if type & 0x4000_0000 != 0 { flags |= Self.closeOnFork }
-        return pair(r.x3, flags: flags, uid: uid, socket: true, seqpacket: kind == 5, pid: pid)
+        return pair(r.x3, flags: flags, uid: uid, socket: true, seqpacket: kind == 5, datagram: kind == 2, pid: pid)
     }
 
     private mutating func pair(_ address: UInt64, flags: UInt32, uid: UInt64, socket: Bool,
-                               seqpacket: Bool = false, pid: UInt64 = 0) -> ResultCode {
+                               seqpacket: Bool = false, datagram: Bool = false, pid: UInt64 = 0) -> ResultCode {
         guard flags & ~(Self.closeOnExec | Self.closeOnFork | 4) == 0 else { return .error(22) }
         var first: Int?
         var second: Int?
@@ -2589,14 +2601,15 @@ struct Filesystem {
         }
         guard let first, let second else { return .error(24) }
         guard let left = Table.available(), let right = Table.available(after: left) else { return .error(23) }
-        guard let (a, b) = Pipes.allocate(socket: socket, seqpacket: seqpacket) else { return .error(socket ? 55 : 23) }
+        guard let (a, b) = Pipes.allocate(socket: socket, seqpacket: seqpacket, datagram: datagram)
+            else { return .error(socket ? 55 : 23) }
         // One open description per endpoint. Unwind both on failed copyout.
         let owner = UInt32(truncatingIfNeeded: uid)
         let group = UInt32(truncatingIfNeeded: groups.effective)
         var firstNode = Node.channel(a, uid: owner, gid: group)
         var secondNode = Node.channel(b, uid: owner, gid: group)
         #if NETWORK && LOCAL_SOCKETS
-        if socket && !seqpacket {
+        if socket && !seqpacket && !datagram {
             let peer = LocalPeer(uid: uid, pid: pid, groups: groups)
             guard let endpoints = Table.access({ $0.local.pair(a, b, peer: peer) }) else {
                 Pipes.release(a)
@@ -5801,17 +5814,32 @@ struct Filesystem {
         case 583: return newQueue(r.x0 & 0xffff_ffff, uid: uid)
         case 135: return socketpair(r, uid: uid)
         case 542: return pair(r.x0, flags: UInt32(truncatingIfNeeded: r.x1), uid: uid, socket: false)
-        case 27, 28, 29, 105, 118, 133, 134:
+        case 27, 28, 29, 31, 32, 105, 118, 133, 134:
             guard let entry = node(fd) else { return .error(9) }
             guard case .channel(let i, _, _) = entry, let socket = Pipes.socketInfo(i) else { return .error(38) }
             switch r.x8 {
             case 27, 28:
-                guard socket.seqpacket else { return .error(45) }
-                return Self.packetMessage(i, r)
+                guard socket.seqpacket || socket.datagram else { return .error(45) }
+                return Self.packetMessage(i, r, datagram: socket.datagram)
+            case 31, 32:
+                if r.x8 == 31 && !socket.connected { return .error(57) }
+                guard let size = Self.pairNameSize(r.x2), Self.pairName(r.x1, size, r.x2, full: true)
+                    else { return .error(14) }
+                return .value(0)
             case 29, 133: // recvfrom, sendto on an already connected pair
                 let flags = UInt32(truncatingIfNeeded: r.x3)
                 let receiving = r.x8 == 29
-                let allowed: UInt32 = socket.seqpacket ? (receiving ? 0x92 : 0x20088) : (receiving ? 0x82 : 0x80)
+                if receiving && socket.datagram {
+                    guard flags & ~0x92 == 0 else { return .error(45) }
+                    let size = r.x4 == 0 ? 0 : Self.pairNameSize(r.x5)
+                    guard let size else { return .error(14) }
+                    let hasSource = Pipes.recordEnd(i) != nil
+                    let result = Pipes.read(i, r.x1, r.x2, peek: flags & 2 != 0, truncate: flags & 16 != 0)
+                    if case .value = result, r.x4 != 0,
+                       !Self.pairName(r.x4, hasSource ? size : 0, r.x5) { return .error(14) }
+                    return result
+                }
+                let allowed: UInt32 = socket.seqpacket || socket.datagram ? (receiving ? 0x92 : 0x20088) : (receiving ? 0x82 : 0x80)
                 guard flags & ~allowed == 0, r.x4 == 0 else { return .error(45) }
                 if receiving { return Pipes.read(i, r.x1, r.x2, peek: flags & 2 != 0) }
                 return Pipes.write(i, r.x1, r.x2, eor: flags & 8 != 0)
@@ -5819,7 +5847,10 @@ struct Filesystem {
                 let value: UInt64
                 switch r.x2 & 0xffff_ffff {
                 case 0x1001, 0x1002: value = socket.capacity // SO_SNDBUF, SO_RCVBUF
-                case 0x1008: value = socket.seqpacket ? 5 : 1 // SO_TYPE
+                case 0x1007: value = Pipes.takeError(i) // SO_ERROR
+                case 0x1008: value = socket.seqpacket ? 5 : socket.datagram ? 2 : 1 // SO_TYPE
+                case 0x1016: value = 0 // SO_PROTOCOL
+                case 0x1019: value = 1 // SO_DOMAIN
                 default: return .error(42)
                 }
                 guard let size = UserSpace.read(r.x4, 4, { bytes in
@@ -6123,8 +6154,9 @@ struct Filesystem {
                 return Table.resize(i, r.x1, uid: uid)
             case 120, 289, 475: // readv, preadv, pread
                 guard file.flags & 3 != 1 else { return .error(9) }
-                if r.x8 == 120, case .channel(let i, _, _) = file.node, Pipes.socketInfo(i)?.seqpacket == true {
-                    return Self.readPacket(i, r, flags: 0, header: 0)
+                if r.x8 == 120, case .channel(let i, _, _) = file.node, let socket = Pipes.socketInfo(i),
+                   socket.seqpacket || socket.datagram {
+                    return Self.readPacket(i, r, flags: 0, datagram: socket.datagram)
                 }
                 guard !file.stream else { return .error(r.x8 == 120 ? 45 : 29) }
                 guard r.x8 == 120 || r.x3 <= Int.max else { return .error(22) }
@@ -6246,12 +6278,32 @@ struct Filesystem {
         }
     }
 
+    // uipc_usrreq.c uses a 16-byte sun_noname for unnamed local
+    // endpoints. Name queries report the full size even on truncation.
+    private static func pairNameSize(_ length: UInt64) -> UInt64? {
+        UserSpace.read(length, 4) { bytes in
+            var n: UInt64 = 0
+            for i in 0..<4 { n |= UInt64(bytes[i]) << (8 * i) }
+            return n
+        }
+    }
+
+    private static func pairName(_ address: UInt64, _ size: UInt64, _ length: UInt64, full: Bool = false) -> Bool {
+        let n = min(size, 16)
+        if n != 0 && !UserSpace.write(address, n, { bytes in
+            bytes.update(repeating: 0)
+            bytes[0] = 16
+            if n > 1 { bytes[1] = 1 }
+        }) { return false }
+        return UserSpace.write(length, 4) { $0.put(0, full ? 16 : n, width: 4) }
+    }
+
     // LP64 msghdr. Only connected, unaddressed data messages are
     // supported here. Never silently drop requested ancillary transfers.
-    private static func packetMessage(_ index: Int, _ r: UserFrame) -> ResultCode {
+    private static func packetMessage(_ index: Int, _ r: UserFrame, datagram: Bool) -> ResultCode {
         guard let message = UserSpace.read(r.x1, 48, { bytes in
             (fileWord(bytes, 0), fileWord(bytes, 16), fileWord(bytes, 24) & 0xffff_ffff,
-             fileWord(bytes, 40) & 0xffff_ffff)
+             fileWord(bytes, 40) & 0xffff_ffff, fileWord(bytes, 8) & 0xffff_ffff)
         }) else { return .error(14) }
         guard message.2 <= 1024 else { return .error(40) }
         let flags = r.x2 & 0xffff_ffff
@@ -6263,25 +6315,47 @@ struct Filesystem {
         var vectors = r
         vectors.x1 = message.1
         vectors.x2 = message.2
-        return readPacket(index, vectors, flags: flags, header: r.x1)
+        return readPacket(index, vectors, flags: flags, datagram: datagram,
+                          header: r.x1, name: message.0, size: message.4)
     }
 
-    private static func readPacket(_ index: Int, _ r: UserFrame, flags: UInt64, header: UInt64) -> ResultCode {
+    private static func readPacket(_ index: Int, _ r: UserFrame, flags: UInt64, datagram: Bool,
+                                   header: UInt64 = 0, name: UInt64 = 0, size: UInt64 = 0) -> ResultCode {
         let end = Pipes.recordEnd(index)
         let peek = flags & 2 != 0
+        // A datagram spans all iovecs. Peek into one record while
+        // scattering, then consume it once, including any unread tail.
+        let staged = datagram && end != nil
+        var fault = false
         let result = Self.vectors(r, start: 0) { address, length, offset in
             if end == offset { return .value(0) }
-            return Pipes.read(index, address, length, peek: peek, skip: peek ? offset : 0)
+            let part = Pipes.read(index, address, length, peek: peek || staged, skip: peek || staged ? offset : 0)
+            if case .error(14) = part { fault = true }
+            return part
         }
-        if header != 0, case .value(let n) = result {
-            let output = end == Int(n) ? flags | 8 : flags
-            guard UserSpace.write(header + 8, 4, { $0.update(repeating: 0) }),
+        if staged && !peek {
+            if case .value = result { Pipes.discardDatagram(index) }
+            else if fault { Pipes.discardDatagram(index) }
+        }
+        if staged && fault { return .error(14) }
+        guard case .value(let n) = result else { return result }
+        var output = flags
+        var reported = n
+        if datagram {
+            output &= ~16
+            if let end, end > Int(n) {
+                output |= 16
+                if flags & 16 != 0 { reported = UInt64(end) }
+            }
+        } else if end == Int(n) { output |= 8 }
+        if header != 0 {
+            guard pairName(name, staged && name != 0 ? size : 0, header + 8),
                   UserSpace.write(header + 40, 8, { bytes in
                       bytes.put(0, 0, width: 4)
                       bytes.put(4, output, width: 4)
                   }) else { return .error(14) }
         }
-        return result
+        return .value(reported)
     }
 
     // copyinuio validates the complete list before the first transfer.
@@ -6525,7 +6599,7 @@ extension Filesystem {
         switch socket.node {
         case .channel(let i, _, _):
             guard let info = Pipes.socketInfo(i) else { return reject(38) }
-            if info.seqpacket { return reject(22) }
+            if info.seqpacket || info.datagram { return reject(22) }
             endpoint = i
         #if NETWORK && LOCAL_SOCKETS
         case .local(let i, _, _):

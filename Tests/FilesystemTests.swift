@@ -1378,10 +1378,21 @@ struct FSTests {
             return ready
         }
 
-        precondition(call(135, 2, 1, 0, 3000) == .error(47)) // no Internet family
-        precondition(call(135, 1, 1, 6, 3000) == .error(43))
+        precondition(call(135, 0, 1, 0, 3000) == .error(47)) // EAFNOSUPPORT
+        precondition(call(135, 2, 1, 0, 3000) == .error(45)) // EOPNOTSUPP
+        precondition(call(135, 28, 2, 0, 3000) == .error(45))
+        precondition(call(135, 2, 1, 17, 3000) == .error(43))
         precondition(call(135, 1, 0, 0, 3000) == .error(43))
-        precondition(call(135, 1, 2, 0, 3000) == .error(41))
+        precondition(call(135, 1, 3, 0, 3000) == .error(41))
+        for _ in 0..<8 { precondition(call(135, 1, 2, 0, 8190) == .error(14)) }
+        precondition(call(135, 1, 0x7000_0002, 6, 3000) == .value(0))
+        precondition(word(3000, 4) == 3 && word(3004, 4) == 4)
+        for fd: UInt64 in [3, 4] {
+            precondition(call(92, fd, 1) == .value(5) && call(92, fd, 3) == .value(6))
+        }
+        precondition(call(4, 3, 1, 0) == .value(0) && readiness(4) == 0x45)
+        precondition(call(3, 4, 1, 1) == .value(0) && readiness(4) == 4)
+        precondition(call(575, 3, .max) == .value(0))
         precondition(call(135, 1, 0x8000_0001, 0, 3000) == .error(41))
         for _ in 0..<8 { precondition(call(135, 1, 1, 0, 8190) == .error(14)) }
         fs.descriptorLimit = 4
