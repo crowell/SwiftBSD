@@ -75,7 +75,9 @@ struct NetworkStack {
     var manager: LocalNLM?
     #if XFCE && PACKAGES
     // Browsers use concurrent streams, DNS sockets and speculative connections.
-    var sockets = InlineArray<32, NetworkSocket>(repeating: NetworkSocket())
+    // Construct the slots in place. The repeating-value initializer
+    // materializes a second 1.2 MiB socket table on the boot stack.
+    var sockets = InlineArray<32, NetworkSocket> { _ in NetworkSocket() }
     #else
     var sockets = InlineArray<8, NetworkSocket>(repeating: NetworkSocket())
     #endif
