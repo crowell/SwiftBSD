@@ -13,12 +13,24 @@ distinguishes entry coverage, successful returns and known limitations.
 
 ## Install with FreeBSD bsdinstall
 
-The experimental [UFS2 and ZFS installer](Arch/uefi/BSDINSTALL.md) builds
-bootable Intel USB and ISO media and creates installed VM disks for
-amd64 and ARM64. The Swift kernel reads FreeBSD files from the selected partition
-during UEFI boot, then starts init, rc and a text login. The runtime root
-is a read-only subset in memory. Physical Intel PCs remain unverified.
-Use a spare disk or disposable VM.
+The [native installer](Arch/uefi/BSDINSTALL.md) creates a FreeBSD GPT disk
+with a UFS2 or single-disk ZFS root for amd64 or ARM64. In QEMU, SwiftBSD
+can remount the boot filesystem read/write after UEFI exits. Boot files
+remain pinned. Use disposable disks. The ZFS writer has a bounded intent
+log, and physical Intel storage after boot remains unverified.
+
+The [installed Xfce profile](Arch/uefi/BSDINSTALL.md#install-the-native-xfce-desktop)
+adds Dillo, Xfce Terminal, outbound IPv4 and FreeBSD quarterly packages.
+Desktop home and package changes persist on a separate partition on the
+same disk. With a freshly built ARM64 desktop disk on Apple silicon, run
+
+```sh
+python3 -B Tools/distribution/desktop_boot.py --arch arm64 --accel hvf SwiftBSD-arm64-ufs.raw
+```
+
+In Xfce Terminal use `mount`, `echo hello > /root/my-file` and
+`pkg install -y jq`. Shut down with `/sbin/reboot -pq`, restart the same
+disk, and check `cat /root/my-file` and `jq --version`.
 
 ## Install the desktop from a bootable ISO
 

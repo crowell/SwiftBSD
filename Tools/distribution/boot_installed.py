@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot a read-only SwiftBSD raw or standalone qcow2 disk in a QEMU terminal."""
+"""Boot a SwiftBSD raw or standalone qcow2 disk in a QEMU terminal. Read-only by default."""
 import argparse
 import os
 from pathlib import Path

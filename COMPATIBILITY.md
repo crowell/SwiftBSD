@@ -35,7 +35,11 @@ No row implies full conformance.
   a link in Dillo. A separate HTTP test serves a generated response from
   a controlled loopback endpoint. This leaves public web compatibility,
   HTTPS interoperability and application security unproven.
-* The base image is read-only. Ordinary system boots persist only `/data`.
+* [Native installed guests](Arch/uefi/BSDINSTALL.md) can persist regular
+  files directly on UFS2 or single-disk ZFS. The immutable boot cache
+  still shadows installed binaries and some configuration files. The
+  ZFS writer is limited to 1,024 intent records before OpenZFS replay.
+* Ordinary image boots keep the base read-only and persist only `/data`.
   [Serial package boots](README.md#install-freebsd-packages-in-a-serial-guest)
   link `/usr/local` to `/data/local`. [Desktop package boots](README.md#install-from-xfce-terminal)
   merge new files into the existing `/usr/local` tree. The installation
@@ -317,7 +321,7 @@ Unjailed root can change SYSTEM attributes, as on FreeBSD 15.2 GENERIC.
 | ABI correctness | Compare upstream libc, libthr, syscall and POSIX tests against the same stock release on both CPUs. Include error paths, ioctl and sysctl layouts, signal restart, descriptors, resource usage and VM protection flags. |
 | Security and users | Run Xfce and services as an unprivileged user. Check credential transitions, permission enforcement, Capsicum rights and capability mode with negative tests. Expand jail, auditing and isolation tests before exposing services. Treat all current guests as trusted. |
 | VM and IPC | Run applications using shared mappings, POSIX and System V shared memory, robust process-shared mutexes and full kqueue filters. Stress teardown, descriptor reuse and memory pressure. |
-| Persistent system | Boot a writable standard filesystem and recover after a forced shutdown. Verify cross-CPU mounts, fsync and rename ordering, ownership, links, timestamps, package install, upgrade and rollback. The [native boot profile](Arch/uefi/BSDINSTALL.md) reads UFS2 and single-disk ZFS during UEFI boot. Runtime mounts, writes and recovery remain unimplemented. |
+| Persistent system | Boot a writable standard filesystem and recover after a forced shutdown. Verify cross-CPU mounts, fsync and rename ordering, ownership, links, timestamps, package install, upgrade and rollback. The [native boot profile](Arch/uefi/BSDINSTALL.md) remounts validated UFS2 and single-disk ZFS partitions on virtio. Cold boot and FreeBSD readback tests cover regular file changes. Full journal recovery, arbitrary pools and transactions, upgrades and physical disk drivers remain open. |
 | Network | Exercise DHCP, IPv6, DNS, routing changes, real listeners, packet loss, TCP congestion and retransmission, and long-running service workloads. Current tests focus on static IPv4 and QEMU user networking. |
 | Scheduling and performance | Remove fixed process, thread and descriptor ceilings. Add synchronization around shared tables before enabling additional CPUs. Measure login, desktop paint, input latency, idle CPU and sustained workloads separately. |
 | Hardware and distribution | Validate ACPI, interrupts, time, PCI discovery, NVMe/AHCI, USB input, NICs, entropy and display on physical Intel systems. Then validate boot media, installation, updates and recovery on a published hardware matrix. QEMU UEFI is an emulation test. |

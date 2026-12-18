@@ -101,6 +101,22 @@ class InstallTests(unittest.TestCase):
                 if arch == "arm64":
                     self.assertIn("virtio-rng-device", argv)
 
+    def test_explicit_network_and_native_disk(self):
+        self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
+        for arch, accel in (("amd64", "tcg"), ("arm64", "hvf")):
+            for writable, network in ((False, True), (True, False), (True, True)):
+                argv = launcher.boot_command(arch, "qemu", self.root, self.output, accel,
+                                             writable=writable, network=network)
+                self.assertEqual("user,id=net0" in argv, network)
+                self.assertEqual("-nic" in argv, not network)
+                self.assertFalse(any("hostfwd" in str(arg) for arg in argv))
+                block = [arg for arg in argv if str(arg).startswith(f"file={self.output},")]
+                self.assertEqual(len(block), 1)
+                self.assertEqual("readonly=on" in block[0], not writable)
+                self.assertEqual(any("serial=SwiftBSD-root" in str(arg) for arg in argv), writable)
+                if writable and arch == "amd64":
+                    self.assertTrue(any("addr=0x05,drive=root" in str(arg) for arg in argv))
+
     def test_standalone_qcow2(self):
         for version in (2, 3):
             header = bytearray(1024)

@@ -1,14 +1,14 @@
 # Install SwiftBSD with FreeBSD 15.2 bsdinstall
 
-This experimental profile boots to a **text login**. It uses the FreeBSD
-installer and disk formats on amd64 and arm64. The interactive USB and optical
+The native profiles boot to a **text login** or **Xfce**. Both use the
+FreeBSD installer and disk formats on amd64 and arm64. The interactive USB and optical
 installers target amd64 UEFI. Use the image builder below for either architecture.
 
 **Use a spare machine or VM with a disposable destination disk.** The
 installer erases the selected whole disk. Physical Intel hardware has yet
 to be validated. Keep any disks containing valuable data disconnected.
-The initial console account is root with an empty password. The supplied
-QEMU launcher disables networking and opens the installed disk read-only.
+The initial console account is root with an empty password. The text launcher defaults to offline and read-only. The desktop launcher
+enables outbound IPv4 and writes to the installed VM disk by default.
 
 ## What works after installation
 
@@ -18,23 +18,91 @@ then extracts the matching `base.txz` and the SwiftBSD EFI program.
 The installed system runs the Swift kernel. Its FreeBSD userland runs
 `/sbin/init`, `/etc/rc`, getty, PAM, login and a shell.
 
-The boot reader selects the files needed by the login profile and copies
-them to a read-only memory filesystem. The full FreeBSD base is on the
-disk, but only this subset is visible at runtime. Temporary files and
-other runtime changes vanish on reboot. There is **no writable UFS or
-ZFS mount**, journal or ZIL replay, disk driver for post-boot SATA or NVMe
-access, in-place upgrade, pkg installation, networking or Xfce in this
-profile. For the VM desktop use the [Xfce installer](INSTALL.md).
+After UEFI exits, SwiftBSD can attach the same disk through virtio-blk.
+It checks the root disk serial, both GPT copies and the identity captured
+from the firmware boot partition. A mismatch disables writes. Use the
+launchers below to supply the expected disk and network configuration.
+A read-only boot uses the cached base and cannot verify persistence.
 
-## Try an installed disk
+## Install the native Xfce desktop
+
+From the checkout, with the [desktop build prerequisites](../../README.md)
+installed, run one of the following sequences. Use an unused output path.
+The build uses a matching Xfce image and FreeBSD 15.2 release set. The
+installer provisions a sparse disk of about 20 GiB. The desktop VM needs
+7 GiB RAM for ARM64 or 6 GiB for amd64.
+
+### ARM64 on Apple silicon
+
+```sh
+make -f Arch/uefi/desktop.mk desktop-arm64 ACCEL=hvf
+python3 -B Tools/distribution/bsdinstall.py --arch arm64 --accel hvf --fs ufs \
+  --desktop --test --fetch --app .build/natdesk/arm64-hvf/BOOTAA64.EFI \
+  --output SwiftBSD-arm64-ufs.raw
+python3 -B Tools/distribution/desktop_boot.py --arch arm64 --accel hvf SwiftBSD-arm64-ufs.raw
+```
+
+### AMD64 under QEMU
+
+```sh
+make -f Arch/uefi/desktop.mk desktop-amd64
+python3 -B Tools/distribution/bsdinstall.py --arch amd64 --fs zfs \
+  --desktop --test --fetch --app .build/natdesk/amd64/BOOTX64.EFI \
+  --output SwiftBSD-amd64-zfs.raw
+python3 -B Tools/distribution/desktop_boot.py --arch amd64 SwiftBSD-amd64-zfs.raw
+```
+
+Either architecture accepts `--fs ufs` or `--fs zfs`. For software-emulated
+ARM64 use `ACCEL=tcg`, `.build/natdesk/arm64/BOOTAA64.EFI` and
+`--accel tcg`. The default interactive desktop has no forwarded ports.
+Pass `--offline` to restrict networking. The guest runs as root.
+
+Use Xfce Terminal to exercise both persistent filesystems.
+
+```sh
+mount
+df -h / /data
+echo hello > /root/my-file
+pkg install -y jq
+jq --version
+sync
+/sbin/reboot -pq
+```
+
+Open the same launcher again. Check `cat /root/my-file` and `pkg info jq`.
+The desktop home, installed packages, database and cache use a separate
+16 GiB SwiftBSD data partition on the same disk. The kernel merges package
+files under `/usr/local`. New regular files in `/root` go directly to
+UFS2 or ZFS. Temporary mounts such as `/tmp` are volatile.
+
+To verify the desktop with a private overlay, append `--test --fs ufs`
+or `--test --fs zfs` to the matching desktop launch command. Use
+`--test-online` in place of `--test` for the FreeBSD quarterly mirror.
+This runs two boots and checks a file written by Xfce Terminal, the package
+database and jq. A successful install of one package cannot establish
+compatibility with every dependency, daemon or post-install script.
+
+To distribute a standalone desktop with local Mac launchers, run
+
+```sh
+python3 -B Tools/distribution/native_bundle.py --arm64-ufs SwiftBSD-arm64-ufs.raw \
+  --amd64-zfs SwiftBSD-amd64-zfs.raw --output SwiftBSD-Xfce
+```
+
+The bundle supports any subset of the four architecture and filesystem
+combinations. Supply HVF images for ARM64. The tool compresses fresh raw
+disks, checks and compares the qcow2 copies and writes SHA256SUMS.
+Verify those hashes before the first writable boot.
+
+## Try an installed text login
 
 Use Python 3 and QEMU with the corresponding EDK2 firmware installed.
 The launcher also runs by itself next to the supplied standalone qcow2
 images. On Apple silicon use the HVF build.
 
 ```sh
-python3 boot_installed.py --arch arm64 --accel hvf SwiftBSD-arm64-hvf-ufs.qcow2
-python3 boot_installed.py --arch amd64 SwiftBSD-amd64-zfs.qcow2
+python3 boot_installed.py --writable --network --arch arm64 --accel hvf SwiftBSD-arm64-hvf-ufs.qcow2
+python3 boot_installed.py --writable --network --arch amd64 SwiftBSD-amd64-zfs.qcow2
 ```
 
 Select just one command. Match the ARM build to the accelerator. Use
@@ -52,8 +120,10 @@ mount
 
 The hostname file should contain `swiftbsd-native`. With the launcher,
 press Control-A then x to leave QEMU. The boot console identifies UFS2
-or ZFS. Inside the shell, `mount` identifies the read-only in-memory root
-as `swiftbsd`.
+or ZFS. Check for `/dev/vtbd0p2 on / (ufs, ...)` or `zroot/ROOT/default on /
+(zfs, ...)`. If the root is `base on / (swiftbsd, ...)`, the kernel is
+using its read-only fallback. Earlier disk images require a fresh install
+with the new kernel and layout.
 
 ## Build a disk from the checkout
 
@@ -69,7 +139,7 @@ make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1
 python3 -B Tools/distribution/bsdinstall.py --arch amd64 --fs ufs \
   --app .build/uefi/NativeLogin/EFI/BOOT/BOOTX64.EFI \
   --fetch --test --login --output SwiftBSD-amd64-ufs.raw
-python3 -B Tools/distribution/boot_installed.py --arch amd64 SwiftBSD-amd64-ufs.raw
+python3 -B Tools/distribution/boot_installed.py --writable --network --arch amd64 SwiftBSD-amd64-ufs.raw
 ```
 
 For ARM64 on Apple silicon use the hardware-accelerated build.
@@ -79,7 +149,7 @@ make -f Arch/uefi/Makefile native-arm64-efi NATIVE_LOGIN=1 ACCEL=hvf
 python3 -B Tools/distribution/bsdinstall.py --arch arm64 --fs zfs --accel hvf \
   --app .build/uefi/NativeLoginARM64-hvf/EFI/BOOT/BOOTAA64.EFI \
   --fetch --test --login --output SwiftBSD-arm64-hvf-zfs.raw
-python3 -B Tools/distribution/boot_installed.py --arch arm64 --accel hvf SwiftBSD-arm64-hvf-zfs.raw
+python3 -B Tools/distribution/boot_installed.py --writable --network --arch arm64 --accel hvf SwiftBSD-arm64-hvf-zfs.raw
 ```
 
 Both architectures accept `--fs ufs` or `--fs zfs`. For ARM64 software
@@ -157,6 +227,39 @@ optical media and the memstick image for a USB drive.
 5. After installation succeeds, shut down, remove the installer and choose
    the new disk's UEFI boot entry or its fallback EFI path. The installer
    leaves firmware boot order alone. Log in as `root` on the console.
+
+## Persistence tests and limits
+
+The text-login regression uses a disposable copy of an installer-created
+raw disk. It writes and reads files as a guest, pings the QEMU gateway,
+shuts down, boots again, then checks the disk under stock FreeBSD on the
+same CPU. Use `--directories` with UFS to exercise directory operations.
+The test requires the FreeBSD reference media and QEMU.
+
+```sh
+python3 -B Tests/installed_root.py --arch amd64 --fs ufs --directories SwiftBSD-amd64-ufs.raw
+python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-arm64-hvf-zfs.raw
+```
+
+* A pinned in-memory cache supplies boot files and configuration. Those
+  names remain immutable through the root VFS. The runtime filesystem
+  handles additional directory entries and regular file I/O. The kernel
+  currently holds up to 8,192 native entries outside the boot cache.
+* UFS writes require a clean installer-labelled `SwiftBSD_RW` volume.
+  Growth and truncation use direct blocks. In-place writes can also
+  access existing indirect blocks. Same-directory regular file rename,
+  unlink, mkdir and rmdir are supported within the writer's constraints.
+  Interrupted updates can require foreground FreeBSD fsck.
+* ZFS is experimental. The writer checks for an exported single-disk pool
+  and space for an append-only OpenZFS intent log. SwiftBSD reads back
+  its changes on boot. Up to 1,024 operations fit before a stock OpenZFS
+  import and replay are needed. A write records at most 4 KiB at once.
+  Do not assume the pool remains writable after an external import.
+  Keep a backup and use a disposable disk. SwiftBSD does not implement
+  the general OpenZFS allocator, transaction groups or log recycling.
+* Post-boot native access currently requires the validated QEMU virtio
+  layout. SATA and NVMe boot disks on physical PCs lack runtime drivers.
+  The physical Intel installer remains an experimental console path.
 
 ## Boot contract and limitations
 
