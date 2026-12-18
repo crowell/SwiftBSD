@@ -524,6 +524,26 @@ struct UFS2Tests {
             precondition(fs.symlink(home, "temp".utf8Span.span, target: name.utf8Span.span,
                                     uid: 0, gid: 0, now: now) == nil)
         }
+        // Move a nonempty directory, rejecting cycles and replacement
+        // of a nonempty target. Check both parents and the child's "..".
+        let relocated = fs.mkdir(home, "old".utf8Span.span, mode: 0o755, uid: 0, gid: 0, now: now)!
+        precondition(fs.link(fs.stat(nested.inode)!, in: relocated, "inside".utf8Span.span, now: now))
+        precondition(!rename("old", "sub"))
+        precondition(!fs.rename(home, "old".utf8Span.span, into: relocated, to: "bad".utf8Span.span, now: now))
+        precondition(!fs.rename(fs.stat(2)!, "dir".utf8Span.span, into: relocated, to: "bad".utf8Span.span, now: now))
+        let other = fs.mkdir(folder, "target".utf8Span.span, mode: 0o755, uid: 0, gid: 0, now: now)!
+        precondition(rename("old", "stage"))
+        let links = fs.stat(home.inode)!.links
+        precondition(fs.rename(home, "stage".utf8Span.span, into: folder, to: "target".utf8Span.span, now: now))
+        precondition(fs.stat(other.inode) == nil && fs.stat(home.inode)!.links == links - 1)
+        precondition(fs.lookup("/dir/sub/target/..".utf8Span.span)?.inode == folder.inode)
+        precondition(fs.lookup("/dir/sub/target/inside".utf8Span.span)?.inode == nested.inode)
+        precondition(fs.rename(folder, "target".utf8Span.span, into: home, to: "moved".utf8Span.span, now: now))
+        precondition(fs.lookup("/dir/moved/..".utf8Span.span)?.inode == home.inode)
+        precondition(fs.stat(home.inode)?.links == links && fs.stat(folder.inode)?.links == 2)
+        precondition(fs.mkdir(home, "old".utf8Span.span, mode: 0o755, uid: 0, gid: 0, now: now) != nil)
+        precondition(rename("moved", "old"))
+        precondition(fs.stat(home.inode)?.links == links)
         // Exhaust the initial inode table prefix in the first group.
         for i in 64..<550 { precondition(create("item-\(i)") != nil) }
         let b = fs.blockSize

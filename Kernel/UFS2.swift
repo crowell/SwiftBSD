@@ -1536,6 +1536,28 @@ extension UFS2 where Device: UFSWritableDevice {
         rename(directory, old, into: directory, to: new, now: now)
     }
 
+    // A directory must not become its own descendant. Require a chain
+    // all the way to ROOTINO and reject a cycle in malformed media.
+    private func moveAllowed(_ file: UFSInode, into destination: UFSInode) -> Bool {
+        var current = destination
+        var checkpoint = current.inode
+        var span: UInt64 = 1
+        var steps: UInt64 = 0
+        while current.inode != 2 {
+            guard current.inode != file.inode,
+                  let parent = lookup(current, "..".utf8Span.span), parent.directory,
+                  parent.inode != checkpoint else { return false }
+            current = parent
+            steps += 1
+            if steps == span {
+                checkpoint = current.inode
+                steps = 0
+                span *= 2
+            }
+        }
+        return true
+    }
+
     // Publish the replacement before retiring its predecessor. A power
     // loss between sectors leaves at least one name and requires fsck.
     func rename(_ directory: UFSInode, _ old: Span<UInt8>, into destination: UFSInode,
@@ -1546,17 +1568,30 @@ extension UFS2 where Device: UFSWritableDevice {
         guard valid(old), valid(new), directory.directory, destination.directory, loadSuper(&edit),
               let parent = loadInode(directory, &inode, &edit), let dest = loadInode(destination, &other, &edit),
               var from = record(parent, old), from.number > 2, var to = record(dest, new),
-              let handle = stat(from.number), handle.regular || handle.symlink,
+              let handle = stat(from.number), handle.regular || handle.symlink || handle.directory,
               let file = loadInode(handle, &source, &edit) else { return false }
         if to.number == file.inode { return true }
         let same = parent.inode == dest.inode
         let pos = Int(dest.inode % 2) * 256
         var image = other.mutableSpan._consumingExtracting(pos..<(pos + 256))
         var prior: UFSInode?
+        var backlink: Slot?
+        if file.directory {
+            guard parent.links > 2, file.links >= 2,
+                  lookup(file, ".".utf8Span.span)?.inode == file.inode,
+                  let link = record(file, "..".utf8Span.span), link.number == parent.inode else { return false }
+            if !same {
+                guard to.number != 0 || dest.links < 32767, image.span.ufs32(240) < UInt32.max,
+                      moveAllowed(file, into: dest) else { return false }
+                backlink = link
+            }
+        }
         if to.number != 0 {
-            guard let existing = stat(to.number), existing.regular || existing.symlink,
+            guard to.number > 2, let existing = stat(to.number),
                   let victim = loadInode(existing, &target, &edit),
-                  victim.links > 1 || canDrop(victim, &edit) else { return false }
+                  file.directory ? victim.directory && empty(victim, parent: dest)
+                                 : (victim.regular || victim.symlink),
+                  (!file.directory && victim.links > 1) || canDrop(victim, &edit) else { return false }
             prior = victim
         } else if same && from.end - from.start >= new.count + 9 {
             to = from
@@ -1576,20 +1611,36 @@ extension UFS2 where Device: UFSWritableDevice {
         var dir = block.mutableSpan
         guard device.read(to.sector, into: &dir) else { return false }
         if !same && from.sector == to.sector { return false }
-        stage(to, file.inode, new, type: file.symlink ? 10 : 8, &dir)
+        let index = Int(file.inode % 2) * 256
+        let parentSlot = Int(parent.inode % 2) * 256
+        if let link = backlink {
+            guard link.sector != from.sector, link.sector != to.sector,
+                  allocated((link.sector - start) / (fragmentSize / 512), 512, &edit) else { return false }
+            var child = source.mutableSpan
+            child.putUFS(image.span.ufs32(240) + 1, index + 240)
+            var original = inode.mutableSpan
+            original.putUFS(parent.links - 1, parentSlot + 2, 2)
+            if prior == nil { image.putUFS(dest.links + 1, 2, 2) }
+        } else if file.directory && prior != nil {
+            image.putUFS(dest.links - 1, 2, 2)
+        }
+        stage(to, file.inode, new, type: file.directory ? 4 : file.symlink ? 10 : 8, &dir)
         if from.sector != to.sector {
-            guard begin(&edit), device.write(to.sector, from: dir.span), device.flush(),
-                  device.read(from.sector, into: &dir) else { return false }
+            guard begin(&edit), device.write(to.sector, from: dir.span), device.flush() else { return false }
+            if let link = backlink {
+                guard device.read(link.sector, into: &dir), dir.span.ufs32(link.start) == parent.inode else { return false }
+                dir.putUFS(dest.inode, link.start)
+                guard device.write(link.sector, from: dir.span) else { return false }
+            }
+            guard device.read(from.sector, into: &dir) else { return false }
         }
         if from.sector != to.sector || from.start != to.start {
             stage(from, 0, Span(), type: 0, &dir)
         }
-        let index = Int(file.inode % 2) * 256
         guard begin(&edit), device.write(from.sector, from: dir.span),
               saveInode(file.inode, source.span.extracting(index..<(index + 256)), now: now, touch: false),
               saveInode(dest.inode, image.span, now: now) else { return false }
         if !same {
-            let parentSlot = Int(parent.inode % 2) * 256
             guard saveInode(parent.inode, inode.span.extracting(parentSlot..<(parentSlot + 256)), now: now)
             else { return false }
         }

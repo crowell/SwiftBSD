@@ -68,7 +68,9 @@ for dev in vtbd2 vtbd3 vtbd4; do
     test "$(stat -f '%z' /mnt/dir/multi)" = 25165824
     test "$(tail -c 3 /mnt/dir/multi)" = ZZZ
     test "$(dd if=/mnt/dir/multi bs=1 skip=16777215 count=3 2>/dev/null)" = ZZZ
-    test "$(stat -f '%u %g %Lp %l' /mnt/dir/sub/nested)" = '51 52 751 2'
+    test "$(stat -f '%u %g %Lp %l' /mnt/dir/sub/nested)" = '51 52 751 3'
+    test "$(cat /mnt/dir/old/inside)" = child
+    test "$(stat -f %i /mnt/dir/old/..)" = "$(stat -f %i /mnt/dir)"
     test "$(stat -f %i /mnt/dir/sub/hard)" = "$(stat -f %i /mnt/dir/sub/nested)"
     test "$(readlink /mnt/dir/short)" = sub/hard
     test "$(readlink /mnt/dir/long)" = "$(printf '%0600d' 0 | tr 0 /)dir/sub/nested"
