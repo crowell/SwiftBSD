@@ -1,7 +1,9 @@
 // A TCP listener and a peer on the guest loopback interface. No host service.
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,12 +14,24 @@
     return 1; } } while (0)
 
 static int
-option(int fd)
+get(int fd, int level, int option)
 {
     int value = -1;
     socklen_t length = sizeof(value);
-    return getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &value, &length) == 0 &&
+    return getsockopt(fd, level, option, &value, &length) == 0 &&
         length == sizeof(value) ? value : -1;
+}
+
+static int
+option(int fd)
+{
+    return get(fd, SOL_SOCKET, SO_NOSIGPIPE);
+}
+
+static int
+tcp(int fd, int option, int value)
+{
+    return setsockopt(fd, IPPROTO_TCP, option, &value, sizeof(value));
 }
 
 static volatile sig_atomic_t pipes;
@@ -45,13 +59,47 @@ main(void)
     CHECK(option(listener) == 0);
     CHECK(setsockopt(listener, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0);
     CHECK(option(listener) == SO_NOSIGPIPE);
+    CHECK(get(listener, IPPROTO_TCP, TCP_NODELAY) == 0);
+    CHECK(get(listener, IPPROTO_TCP, TCP_NOPUSH) == 0);
+    CHECK(get(listener, IPPROTO_TCP, TCP_KEEPIDLE) == 7200);
+    CHECK(get(listener, IPPROTO_TCP, TCP_KEEPINTVL) == 75);
+    CHECK(get(listener, IPPROTO_TCP, TCP_KEEPCNT) == 8);
+    CHECK(tcp(listener, TCP_KEEPIDLE, -1) < 0 && errno == EINVAL);
+    CHECK(tcp(listener, TCP_KEEPIDLE, 15) == 0);
+    CHECK(tcp(listener, TCP_KEEPINTVL, 7) == 0);
+    CHECK(tcp(listener, TCP_KEEPCNT, 3) == 0);
+    CHECK(setsockopt(listener, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) == 0);
+    CHECK(tcp(listener, TCP_NODELAY, 1) == 0);
+    CHECK(tcp(listener, TCP_NOPUSH, 1) == 0);
     CHECK(bind(listener, (void *)&addr, sizeof(addr)) == 0);
     CHECK(getsockname(listener, (void *)&addr, &size) == 0 && addr.sin_port);
     CHECK(listen(listener, 1) == 0);
     CHECK(connect(client, (void *)&addr, size) == 0);
     int peer = accept(listener, NULL, NULL);
     CHECK(peer >= 0 && option(peer) == SO_NOSIGPIPE && option(client) == 0);
+    // FreeBSD returns the actual flags for these TCP options.
+    CHECK(get(peer, IPPROTO_TCP, TCP_NODELAY) == 4);
+    CHECK(get(peer, IPPROTO_TCP, TCP_NOPUSH) == 0x1000);
+    CHECK(get(peer, IPPROTO_TCP, TCP_KEEPIDLE) == 15);
+    CHECK(get(peer, IPPROTO_TCP, TCP_KEEPINTVL) == 7);
+    CHECK(get(peer, IPPROTO_TCP, TCP_KEEPCNT) == 3);
+    CHECK(get(peer, SOL_SOCKET, SO_KEEPALIVE) == SO_KEEPALIVE);
+    CHECK(tcp(peer, TCP_KEEPIDLE, 0) == 0 && get(peer, IPPROTO_TCP, TCP_KEEPIDLE) == 7200);
+    CHECK(tcp(peer, TCP_KEEPINTVL, 0) == 0 && get(peer, IPPROTO_TCP, TCP_KEEPINTVL) == 75);
+    CHECK(tcp(peer, TCP_KEEPCNT, 0) == 0 && get(peer, IPPROTO_TCP, TCP_KEEPCNT) == 8);
+    // TCP_NOPUSH takes precedence over TCP_NODELAY. Turning it off or
+    // shutting down the write side publishes the previously held bytes.
+    struct pollfd p = {.fd = client, .events = POLLIN};
+    char buf[2];
+    CHECK(write(peer, "x", 1) == 1 && write(peer, "y", 1) == 1);
+    CHECK(poll(&p, 1, 30) == 0);
+    CHECK(tcp(peer, TCP_NOPUSH, 0) == 0);
+    CHECK(poll(&p, 1, 500) == 1 && read(client, buf, 2) == 2);
+    CHECK(buf[0] == 'x' && buf[1] == 'y');
+    CHECK(tcp(peer, TCP_NOPUSH, 1) == 0);
+    CHECK(write(peer, "z", 1) == 1 && poll(&p, 1, 30) == 0);
     CHECK(shutdown(peer, SHUT_WR) == 0);
+    CHECK(poll(&p, 1, 500) == 1 && read(client, buf, 2) == 1 && buf[0] == 'z');
     CHECK(write(peer, "a", 1) == -1 && errno == EPIPE && pipes == 0);
     CHECK(setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, &zero, sizeof(zero)) == 0);
     CHECK(option(peer) == 0 && option(listener) == SO_NOSIGPIPE);

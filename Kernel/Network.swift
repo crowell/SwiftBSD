@@ -146,7 +146,7 @@ struct NetworkStack {
         if sockets[index].tcp == .connecting { reclaim(index); return }
         sockets[index].detached = true
         sockets[index].finishWrite()
-        if sockets[index].outgoing.count == 0 && !sockets[index].ackNeeded { reclaim(index) }
+        if sockets[index].drained { reclaim(index) }
     }
 
     private mutating func arp(_ packet: NetworkFrame, now: UInt64) {
@@ -267,17 +267,25 @@ struct NetworkStack {
             if sockets[i].proto == 132 { continue }
             if sockets[i].tcp == .listening || sockets[i].tcp == .loopback { continue }
             if sockets[i].writeClosed { sockets[i].finishWrite() }
+            else if sockets[i].following.count != 0 { sockets[i].flushTCP() }
             // An outstanding packet or retransmission may predate a
             // policy change. Reject it before any ARP or driver call.
             if !wire || !loop {
                 let pending = sockets[i].outgoing.count > 0
                 let local = pending && NetworkAddress(ip: sockets[i].outgoing.get(30, 4)).local
-                if (!wire && sockets[i].ackNeeded) || (pending && !(local ? loop : wire)) {
+                if (!wire && (sockets[i].ackNeeded || sockets[i].following.count != 0)) ||
+                    (pending && !(local ? loop : wire)) {
                     sockets[i].fail(1)
                     if sockets[i].detached { reclaim(i) }
                     changed = true
                     continue
                 }
+            }
+            if sockets[i].drainExpired(now: now) { reclaim(i); continue }
+            if wire && sockets[i].keepaliveDue(now: now) {
+                let mac = resolve(sockets[i].peer.hop, now: now)
+                sockets[i].serviceKeepalive(now: now, mac: mac, driver: &driver)
+                if sockets[i].error != 0 { changed = true }
             }
             if sockets[i].ackNeeded, let mac = resolve(sockets[i].peer.hop, now: now) {
                 sockets[i].segment(&packet, flags: 0x10)
@@ -303,6 +311,7 @@ struct NetworkStack {
                     } else {
                         // Back off on missing ACKs. A stalled device must
                         // also be bounded, including after the last close.
+                        if sent { sockets[i].primarySent = true }
                         let delay: UInt64 = sent ? 500_000_000 << min(sockets[i].attempts, 2) : 250_000_000
                         sockets[i].retryAt = now &+ delay
                         sockets[i].attempts += 1
@@ -313,7 +322,10 @@ struct NetworkStack {
                     sockets[i].retryAt = now &+ 250_000_000
                 }
             }
-            if sockets[i].detached && sockets[i].outgoing.count == 0 && !sockets[i].ackNeeded {
+            if wire && sockets[i].canFollow, let mac = resolve(sockets[i].peer.hop, now: now) {
+                sockets[i].sendFollowing(mac, driver: &driver)
+            }
+            if sockets[i].detached && sockets[i].drained {
                 reclaim(i)
             }
         }

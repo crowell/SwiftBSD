@@ -114,7 +114,11 @@ extension NetworkStack {
         case 98, 104:
             return connect(r, index: index, nonblocking: nonblocking)
         case 105, 118:
-            return sockets[index].option(r)
+            let result = sockets[index].option(r)
+            if r.x8 == 105, !sockets[index].options.noPush, let peer = sockets[index].loopPeer {
+                sockets[peer].withheld = 0
+            }
+            return result
         case 134:
             let how = r.x1 & 0xffff_ffff
             guard how <= 2 else { return .error(22) }
@@ -122,6 +126,7 @@ extension NetworkStack {
             if how != 1 {
                 sockets[index].readClosed = true
                 sockets[index].used = 0
+                sockets[index].withheld = 0
                 sockets[index].queued = 0
                 updateLocalWindow(index)
             }
@@ -129,6 +134,7 @@ extension NetworkStack {
                 sockets[index].finishWrite()
                 if let peer = sockets[index].loopPeer {
                     sockets[index].finSent = true
+                    sockets[peer].withheld = 0
                     sockets[peer].finReceived = true
                 }
             }
@@ -152,28 +158,23 @@ private extension NetworkSocket {
         guard MACInterface.allows(loop: target.local) else { return .error(1) }
         let source = target.ip == NetworkAddress.loopback ? NetworkAddress.loopback : NetworkAddress.guest
         guard local.ip == 0 || local.ip == source else { return .error(49) }
-        let start = NetworkFrame.transport + (proto == 6 ? 20 : proto == 17 ? 8 : 0)
-        let n = proto == 6 ? min(Int(io.size), min(maximumPayload, window)) : Int(io.size)
+        if proto == 6 { return writeTCP(io) }
+        let start = NetworkFrame.transport + (proto == 17 ? 8 : 0)
+        let n = Int(io.size)
         var packet = NetworkFrame()
         guard n <= packet.bytes.count - start, proto != 1 || n >= 8 else { return .error(40) }
-        if proto == 6 && io.size == 0 { return .value(0) }
         guard writable else { return .error(35) }
         packet.count = start + n
         guard io.copyIn(&packet, at: start) else { return .error(14) }
-        if proto == 6 {
-            segment(&packet, flags: 0x18, length: n) // PSH + ACK
-            queue(packet, advance: n)
-        } else {
-            if proto == 17 {
-                packet.put(34, local.port)
-                packet.put(36, target.port)
-                packet.put(38, UInt64(n + 8))
-            } else if packet.get(34) != 0x0800 {
-                return .error(45) // raw ICMP sends limited to Echo Request
-            }
-            packet.finish(from: source, to: target.ip, proto: proto, ttl: ttl)
-            queue(packet)
+        if proto == 17 {
+            packet.put(34, local.port)
+            packet.put(36, target.port)
+            packet.put(38, UInt64(n + 8))
+        } else if packet.get(34) != 0x0800 {
+            return .error(45) // raw ICMP sends limited to Echo Request
         }
+        packet.finish(from: source, to: target.ip, proto: proto, ttl: ttl)
+        queue(packet)
         return .value(UInt64(n))
     }
 

@@ -66,6 +66,8 @@ struct NetworkTests {
         capacity()
         datagrams()
         tcp()
+        tcpOptions()
+        stalledTCP()
         sctp()
         timeout()
         interfacePolicy()
@@ -333,7 +335,7 @@ struct NetworkTests {
         let write = UserFrame(x1: 64, x2: 8, x8: 4)
         precondition(net.call(write, index: 0, nonblocking: false) == .value(8))
         _ = net.service(now: 4)
-        precondition(net.sockets[0].poll(5) == 0 && net.sockets[0].sendNext == 7)
+        precondition(net.sockets[0].poll(5) == 4 && net.sockets[0].sendNext == 7)
         let sent = net.driver.output.count
         _ = net.service(now: 500_000_003)
         precondition(net.driver.output.count == sent)
@@ -354,6 +356,124 @@ struct NetworkTests {
         net.release(0)
         _ = net.service(now: 500_000_007)
         precondition(net.driver.output.last?.bytes[47] == 0x11)
+    }
+
+    // Handshake with a memory-backed router. Exercise sequence wrap,
+    // delayed and cumulative ACKs, short writes and keepalive timers.
+    static func tcpOptions() {
+        var net = NetworkStack()
+        connect(&net, nonblocking: true)
+        var arp = NetworkFrame()
+        arp.arp(routerMAC, to: guest, replyTo: net.driver.mac)
+        arp.put(28, router, 4)
+        net.driver.input = arp
+        precondition(net.service(now: 2))
+        var peer = NetworkSocket()
+        peer.local = NetworkAddress(ip: router, port: 80)
+        peer.peer = NetworkAddress(ip: guest, port: net.driver.output[1].get(34))
+        peer.sendNext = 10
+        func ack(_ next: UInt32, _ now: UInt64, syn: Bool = false) {
+            var packet = NetworkFrame()
+            packet.ethernet(from: routerMAC, to: net.driver.mac)
+            peer.receiveNext = next
+            peer.segment(&packet, flags: syn ? 0x12 : 0x10)
+            net.driver.input = packet
+            precondition(net.service(now: now))
+        }
+        func option(_ name: UInt64, _ value: UInt64) {
+            UserSpace.put(192, value)
+            let r = UserFrame(x1: 6, x2: name, x3: 192, x4: 4, x8: 105)
+            precondition(net.call(r, index: 0, nonblocking: true) == .value(0))
+        }
+        func write(_ count: UInt64) {
+            let r = UserFrame(x1: 512, x2: count, x8: 4)
+            precondition(net.call(r, index: 0, nonblocking: true) == .value(count))
+        }
+        ack(.max, 3, syn: true)
+        peer.sendNext = 11
+        let start = net.driver.output.count
+        UserSpace.put(512, 0x00_cc_bb_aa)
+        write(3)
+        _ = net.service(now: 4)
+        write(2)
+        _ = net.service(now: 5)
+        precondition(net.driver.output.count == start + 1 && net.sockets[0].sendNext == 2)
+        // Enabling NODELAY permits another short segment before ACK.
+        option(1, 1)
+        _ = net.service(now: 6)
+        precondition(net.driver.output.count == start + 2 && net.sockets[0].sendNext == 4)
+        precondition(net.sockets[0].poll(4) == 0)
+        ack(2, 7)
+        precondition(net.sockets[0].poll(4) == 4 && net.sockets[0].sendNext == 4)
+        _ = net.service(now: 500_000_010)
+        var retry = net.driver.output.last!
+        precondition(retry.validateIPv4() == 34 && retry.get(38, 4) == 2 && retry.get(54) == 0xaabb)
+        ack(4, 500_000_011)
+        precondition(net.sockets[0].drained)
+        let before = net.driver.output.count
+        option(4, 1)
+        write(3)
+        let bad = UserFrame(x1: 4095, x2: 2, x8: 4)
+        precondition(net.call(bad, index: 0, nonblocking: true) == .error(14))
+        write(2)
+        _ = net.service(now: 500_000_012)
+        precondition(net.driver.output.count == before)
+        option(4, 0)
+        _ = net.service(now: 500_000_013)
+        let together = net.driver.output.last!
+        precondition(together.count == 59 && together.get(54, 5) == 0xaabbccaabb)
+        write(3)
+        _ = net.service(now: 500_000_014)
+        precondition(net.driver.output.count == before + 2)
+        ack(12, 500_000_015)
+        precondition(net.sockets[0].drained)
+        option(4, 1)
+        write(1460)
+        _ = net.service(now: 500_000_016)
+        precondition(net.driver.output.last?.count == 1514)
+        option(256, 2)
+        option(512, 1)
+        option(1024, 2)
+        let tick: UInt64 = 1_000_000_000
+        ack(1472, tick)
+        let sent = net.driver.output.count
+        _ = net.service(now: 3 * tick - 1)
+        precondition(net.driver.output.count == sent)
+        _ = net.service(now: 3 * tick)
+        var probe = net.driver.output.last!
+        precondition(probe.validateIPv4() == 34 && probe.count == 54 && probe.bytes[47] == 16)
+        precondition(probe.get(38, 4) == 1471 && net.sockets[0].sendNext == 1472)
+        ack(1472, 4 * tick)
+        _ = net.service(now: 5 * tick)
+        precondition(net.driver.output.count == sent + 1)
+        _ = net.service(now: 6 * tick)
+        _ = net.service(now: 7 * tick)
+        precondition(net.driver.output.count == sent + 3 && net.sockets[0].error == 0)
+        precondition(net.service(now: 8 * tick) && net.sockets[0].error == 60)
+    }
+
+    static func stalledTCP() {
+        var net = NetworkStack()
+        precondition(net.driver.start())
+        precondition(net.open(type: 1, protocolNumber: 6, uid: 0) == .value(0))
+        net.sockets[0].tcp = .connected
+        net.sockets[0].peer = NetworkAddress(ip: router, port: 80)
+        net.sockets[0].window = 4096
+        net.sockets[0].options.noPush = true
+        let r = UserFrame(x1: 64, x2: 8, x8: 4)
+        precondition(net.call(r, index: 0, nonblocking: true) == .value(8))
+        // A peer closes its receive window after we have accepted bytes.
+        precondition(net.sockets[0].acknowledge(0, window: 0))
+        net.release(0)
+        _ = net.service(now: 1)
+        precondition(net.sockets[0].proto == 6)
+        _ = net.service(now: 1_000_000_001)
+        precondition(net.driver.output.last?.get(12) == 0x0806)
+        _ = net.service(now: 1_250_000_001)
+        precondition(net.sockets[0].keepSent == 1)
+        precondition(net.sockets[0].acknowledge(0, window: 0))
+        _ = net.service(now: 10_000_000_001)
+        precondition(net.sockets[0].proto == 0)
     }
 
     static func interfacePolicy() {

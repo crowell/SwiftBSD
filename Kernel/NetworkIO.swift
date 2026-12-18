@@ -162,6 +162,19 @@ extension NetworkSocket {
             case (0, 4):
                 guard value > 0 && value <= 255 else { return .error(22) }
                 ttl = UInt8(value)
+            case (6, 1) where proto == 6: options.noDelay = value != 0
+            case (6, 4) where proto == 6:
+                options.noPush = value != 0
+                if !options.noPush { flushTCP() }
+            case (6, 256) where proto == 6: // TCP_KEEPIDLE, seconds
+                guard value <= UInt32.max / 1000 else { return .error(22) }
+                options.idle = value == 0 ? 7200 : value
+                keepAt = 0
+            case (6, 512) where proto == 6: // TCP_KEEPINTVL
+                guard value <= UInt32.max / 1000 else { return .error(22) }
+                options.interval = value == 0 ? 75 : value
+            case (6, 1024) where proto == 6: options.count = value == 0 ? 8 : value
+            case (0xffff, 8) where proto == 6: options.keepAlive = value != 0
             case (0xffff, 0x200) where proto != 1: reusePort = value != 0
             case (0xffff, 0x400) where proto != 6: timestamp = value != 0
             case (0xffff, 0x800): noSignal = value != 0 // SO_NOSIGPIPE
@@ -175,6 +188,12 @@ extension NetworkSocket {
         let value: UInt64
         switch (level, name) {
         case (0, 4): value = UInt64(ttl)
+        case (6, 1) where proto == 6: value = options.noDelay ? 4 : 0 // TF_NODELAY
+        case (6, 4) where proto == 6: value = options.noPush ? 0x1000 : 0 // TF_NOPUSH
+        case (6, 256) where proto == 6: value = options.idle
+        case (6, 512) where proto == 6: value = options.interval
+        case (6, 1024) where proto == 6: value = options.count
+        case (0xffff, 8) where proto == 6: value = options.keepAlive ? 8 : 0
         case (0xffff, 0x200) where proto != 1: value = reusePort ? 1 : 0
         case (0xffff, 2): value = tcp == .listening ? 1 : 0 // SO_ACCEPTCONN
         case (0xffff, 0x1011) where tcp == .listening: value = UInt64(backlog)
@@ -183,7 +202,7 @@ extension NetworkSocket {
         case (0xffff, 0x400): value = timestamp ? 1 : 0
         case (0xffff, 0x800): value = noSignal ? 0x800 : 0
         case (0xffff, 0x1001) where tcp == .loopback: value = UInt64(bytes.count)
-        case (0xffff, 0x1001): value = proto == 6 ? 1460 : proto == 17 ? 1472 : 1480
+        case (0xffff, 0x1001): value = proto == 6 ? 2920 : proto == 17 ? 1472 : 1480
         case (0xffff, 0x1002): value = UInt64(bytes.count)
         case (0xffff, 0x1007): value = error
         case (0xffff, 0x1008) where proto == 132: value = sctpPeeled ? 1 : 5

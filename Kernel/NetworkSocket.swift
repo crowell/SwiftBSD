@@ -42,6 +42,15 @@ struct NetworkSocket {
     var sctpNoDelay = false
     var sctpReceiveInfo = false
     var tcp = TCP.idle
+    var options = TCPOptions()
+    var following = NetworkFrame()
+    var followingSent = false
+    var primarySent = false
+    var keepAt: UInt64 = 0
+    var keepSent: UInt64 = 0
+    var keepRetry = false
+    var drainUntil: UInt64 = 0
+    var withheld = 0 // received loopback bytes held by the sender's TCP_NOPUSH
     var loopPeer: Int?
     var pending = InlineArray<4, Int>(repeating: 0)
     var pendingCount = 0
@@ -55,10 +64,12 @@ struct NetworkSocket {
     var finSent = false
     var finReceived = false
 
-    var available: Int { proto == 6 ? used : queued == 0 ? 0 : messages[first].size }
-    var readable: Bool { proto == 6 ? used != 0 : queued != 0 }
+    var available: Int { proto == 6 ? used - withheld : queued == 0 ? 0 : messages[first].size }
+    var readable: Bool { proto == 6 ? available != 0 : queued != 0 }
     var writable: Bool {
-        !writeClosed && outgoing.count == 0 && (proto != 6 || (stream && window > 0))
+        if writeClosed { return false }
+        if proto != 6 { return outgoing.count == 0 }
+        return tcp == .loopback ? window > 0 : tcp == .connected && sendSpace > 0
     }
     var stream: Bool { tcp == .connected || tcp == .loopback }
     var eof: Bool { readClosed || finReceived }
@@ -117,15 +128,14 @@ struct NetworkSocket {
         }
     }
 
-    // One outstanding segment. A new write waits for its cumulative ACK.
     // Advertise no window scaling, timestamps or selective ACK extensions.
-    func segment(_ packet: inout NetworkFrame, flags: UInt8, length: Int = 0) {
+    func segment(_ packet: inout NetworkFrame, flags: UInt8, length: Int = 0, probe: Bool = false) {
         let p = NetworkFrame.transport
         let syn = flags & 2 != 0
         packet.count = p + (syn ? 24 : 20) + length
         packet.put(p, local.port)
         packet.put(p + 2, peer.port)
-        packet.put(p + 4, UInt64(sendNext), 4)
+        packet.put(p + 4, UInt64(probe ? sendNext &- 1 : sendNext), 4)
         packet.put(p + 8, UInt64(receiveNext), 4)
         packet.bytes[p + 12] = syn ? 0x60 : 0x50
         packet.bytes[p + 13] = flags
@@ -137,6 +147,7 @@ struct NetworkSocket {
 
     mutating func queue(_ packet: consuming NetworkFrame, advance: Int = 0) {
         outgoing = packet
+        primarySent = false
         attempts = 0
         retryAt = 0
         sendNext &+= UInt32(advance)
@@ -145,6 +156,9 @@ struct NetworkSocket {
     mutating func fail(_ reason: UInt64) {
         error = reason
         outgoing.count = 0
+        following.count = 0
+        followingSent = false
+        primarySent = false
         ackNeeded = false
         if proto == 6 {
             tcp = .failed(reason)
@@ -199,12 +213,7 @@ struct NetworkSocket {
         guard seq == receiveNext else { ackNeeded = true; return }
         if flags & 4 != 0 { fail(54); return }
         guard flags & 0x12 == 0x10 else { return }
-        if ack == sendNext {
-            outgoing.count = 0
-            window = advertised
-        } else if outgoing.count == 0 || ack != outgoing.get(NetworkFrame.transport + 4, 4) {
-            return
-        }
+        guard acknowledge(ack, window: advertised) else { return }
         if size > 0 || flags & 1 != 0 {
             ackNeeded = true
             guard !finReceived, size <= bytes.count - used else { return }
@@ -219,7 +228,9 @@ struct NetworkSocket {
 
     mutating func finishWrite() {
         writeClosed = true
-        guard proto == 6, tcp == .connected, !finSent, outgoing.count == 0 else { return }
+        guard proto == 6, tcp == .connected, !finSent else { return }
+        flushTCP()
+        guard outgoing.count == 0, following.count == 0 else { return }
         var packet = NetworkFrame()
         segment(&packet, flags: 0x11) // FIN + ACK
         finSent = true

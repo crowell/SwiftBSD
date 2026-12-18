@@ -33,10 +33,12 @@ extension NetworkStack {
         let owner = sockets[listener].owner
         guard let child = allocate(6, uid: owner) else { return .error(55) }
         let noSignal = sockets[listener].noSignal
+        let options = sockets[listener].options
         let reuse = sockets[listener].reusePort
         let position = sockets[listener].pendingCount
 
         sockets[child].noSignal = noSignal
+        sockets[child].options = options
         sockets[child].reusePort = reuse
         sockets[child].attach(local: address, peer: source, index: client)
         sockets[client].attach(local: source, peer: address, index: child)
@@ -76,6 +78,7 @@ extension NetworkStack {
             }
         } else if let peer = sockets[index].loopPeer {
             sockets[peer].loopPeer = nil
+            sockets[peer].withheld = 0
             sockets[peer].finReceived = true
             sockets[peer].writeClosed = true
         }
@@ -94,7 +97,8 @@ extension NetworkStack {
         if io.name != 0 { return .error(56) }
         if io.size == 0 { return .value(0) }
         guard MACInterface.allows(loop: true) else { return .error(1) }
-        let result = sockets[peer].append(io)
+        let noPush = sockets[index].options.noPush
+        let result = sockets[peer].append(io, noPush: noPush)
         updateLocalWindow(peer)
         return result
     }
@@ -106,12 +110,13 @@ private extension NetworkSocket {
         self.peer = peer
         loopPeer = index
         tcp = .loopback
+        maximumPayload = 1460
         window = bytes.count
     }
 
     // Copy into unused ring storage. Publish the length only after every
     // source range has been read, including an iovec crossing the ring end.
-    mutating func append(_ io: NetworkIO) -> ResultCode {
+    mutating func append(_ io: NetworkIO, noPush: Bool) -> ResultCode {
         let n = min(Int(io.size), bytes.count - used)
         guard n > 0 else { return .error(35) }
         var copied = 0
@@ -124,7 +129,12 @@ private extension NetworkSocket {
             }) != nil else { return .error(14) }
             copied += length
         }
-        if !readClosed { used += copied }
+        if !readClosed {
+            used += copied
+            // Full segments can be delivered even while TCP_NOPUSH is set.
+            // Never hide the entire receive window from the peer.
+            withheld = noPush && used < bytes.count ? (withheld + copied) % maximumPayload : 0
+        }
         return .value(UInt64(copied))
     }
 }
