@@ -67,6 +67,7 @@ test: .build/test-KernelModules .build/test-ProcessInfo-XFCE
 .build/test-ProcessInfo-XFCE: Tests/ProcessInfoTests.swift Kernel/ProcessInfo.swift Kernel/ProcessSlots.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -DXFCE -module-cache-path .build/host-cache $^ -o $@
 .build/test-ProcessInfo .build/test-ProcessResources .build/test-FrameAllocator .build/test-SystemInfo .build/test-UserMutex: Kernel/ProcessSlots.swift
+.build/test-ProcessInfo .build/test-ProcessInfo-XFCE: Kernel/MemoryUsage.swift
 .build/test-InitialStack: Kernel/ELF.swift
 .build/test-SystemInfo: SAFE += -DNETWORK
 .build/test-SystemInfo: Kernel/FrameAllocator.swift

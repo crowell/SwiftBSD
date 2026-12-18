@@ -1874,7 +1874,7 @@ enum UserSpace {
                                  memory: inout MemoryUsage) -> Int? {
         var previous = linker ? image.base : page
         #if arch(x86_64)
-        var textBase: UInt64 = 0, textSize: UInt64 = 0
+        var textBase: UInt64 = 0
         #endif
         let ceiling: UInt64
         if linker && image.base == ELFImage.highLinkerBase {
@@ -1896,15 +1896,16 @@ enum UserSpace {
             // imgact_elf.c selects the last data PT_LOAD, treating the
             // largest executable segment as text. Use text as a fallback.
             if !linker {
-                if segment.flags == 5 && length > textSize {
+                if segment.flags == 5 && length > memory.text {
                     textBase = va & ~mask
-                    textSize = length
+                    memory.text = length
                 } else {
                     memory.dataBase = va & ~mask
                     memory.data = length
                 }
             }
             #else
+            if !linker && segment.flags == 5 { memory.text = max(memory.text, length) }
             if !linker && segment.flags == 6 { memory.data += length }
             #endif
             count += Int(length / page)
@@ -1917,7 +1918,7 @@ enum UserSpace {
         #if arch(x86_64)
         if !linker && memory.dataBase == 0 {
             memory.dataBase = textBase
-            memory.data = textSize
+            memory.data = memory.text
         }
         #endif
         return count

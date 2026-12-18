@@ -179,12 +179,14 @@ struct ProcessInfoTests {
                               tty: (34, 5), state: .runnable)
         rows[12] = info.record(pid: 17, ppid: 5, uid: 1000, group: 5, session: 5,
                                state: .zombie(0x2a00))
+        rows[12]!.footprint = .init(resident: 4096, virtual: 8192)
         UserSpace.put(32, 2 * 1088)
         precondition(query(3, 5) == .value(0) && UserSpace.word(32) == 2 * 1088)
         precondition(UserSpace.word(64 + 80) == (5 << 32 | 5)) // different session
         precondition(UserSpace.word(64 + 388) & 255 == 2)
         precondition(UserSpace.word(64 + 568) == 0xffff_ffff) // runnable, off CPU
         precondition(UserSpace.word(64 + 1088 + 72) == (5 << 32 | 17))
+        precondition(UserSpace.word(64 + 1088 + 256) == 0 && UserSpace.word(64 + 1088 + 264) == 0)
         precondition(UserSpace.word(64 + 1088 + 304) & 0xffff == 0x2a00)
         precondition(UserSpace.word(64 + 1088 + 388) & 255 == 5)
         rows[7]?.state = .stopped
@@ -220,6 +222,7 @@ struct ProcessInfoTests {
         peer = .init(pid: 3, tid: 100103, name: threadName, priority: 5, runnable: false)
         rows[16] = info.record(pid: 3, ppid: 2, uid: 1000, group: 3, session: 2, state: .running,
                                thread: main, threadCount: 2)
+        rows[16]!.footprint = .init(text: 16384, data: 4096, stack: 32768, resident: 65536, virtual: 131072)
         rows[16]!.started = (123, 456)
         rows[16]!.thread.usage = .init(userUS: 1_900_001, systemUS: 500_000, maxRSS: 16,
                                        faults: 37, voluntary: 4, involuntary: 5)
@@ -235,6 +238,9 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64 + 1088 + 388) & 255 == 3)
         precondition(UserSpace.word(64 + 1088 + 394) == 0x4847464544434241)
         precondition(UserSpace.word(64 + 1088 + 502) & 0xffff_ffff == 0x535251)
+        precondition(UserSpace.word(64 + 256) == 131072 && UserSpace.word(64 + 264) == 16)
+        precondition(UserSpace.word(64 + 280) == 4 && UserSpace.word(64 + 288) == 1)
+        precondition(UserSpace.word(64 + 296) == 8 && UserSpace.word(64 + 1088 + 264) == 16)
         precondition(UserSpace.word(64 + 328) == 2_400_001 && UserSpace.word(64 + 1088 + 328) == 500)
         precondition(UserSpace.word(64 + 336) == 123 && UserSpace.word(64 + 344) == 456)
         precondition(UserSpace.word(64 + 352) == 4 && UserSpace.word(64 + 360) == 500_000)

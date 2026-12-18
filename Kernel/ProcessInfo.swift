@@ -59,6 +59,7 @@ struct ProcessInfo {
         fileprivate let groupOverflow: Bool
         var started: (seconds: UInt64, micros: UInt64) = (0, 0)
         var children = Usage()
+        var footprint = MemoryUsage()
 
         func matches(_ selector: UInt64, _ argument: UInt64) -> Bool {
             switch selector {
@@ -106,6 +107,17 @@ struct ProcessInfo {
             put(184, savedGID)
             put(188, UInt64(groupCount), 2)
             for i in 0..<groupCount { put(192 + 4 * i, UInt64(groups[i])) }
+            // ki_size counts bytes. The resident set and segment sizes
+            // are page counts. A zombie no longer owns an address space.
+            switch state {
+            case .zombie: break
+            default:
+                put(256, footprint.virtual, 8)
+                put(264, footprint.resident / 4096, 8)
+                put(280, footprint.text / 4096, 8)
+                put(288, footprint.data / 4096, 8)
+                put(296, footprint.stack / 4096, 8)
+            }
             put(328, thread.usage.runtime, 8)
             put(336, started.seconds, 8)
             put(344, started.micros, 8)

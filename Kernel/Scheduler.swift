@@ -233,6 +233,7 @@ struct Scheduler {
             // expose only the named thread's counters in each record.
             row.thread.usage = (includeThreads ? threadUsage : usage).snapshot
             row.children = children.snapshot
+            row.footprint = process.memory
             if let start = SystemInfo.wall.at(started) {
                 row.started = (start.seconds, start.nanos / 1000)
             }

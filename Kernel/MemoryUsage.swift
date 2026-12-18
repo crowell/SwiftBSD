@@ -7,6 +7,7 @@ struct MemoryUsage {
     // successful exec replaces both with the main ELF's data segment.
     var dataBase: UInt64 = 0
     #endif
+    var text: UInt64 = 0
     var data: UInt64 = 0
     var stack: UInt64 = 0
     var resident: UInt64 = 0
