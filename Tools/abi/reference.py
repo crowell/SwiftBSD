@@ -139,8 +139,6 @@ def payload(path, probes, *, workers=0):
         # Never use the installer, the test volume, or an existing disk.
         # md0 holds /tmp. Only create the new provider inside the guest.
         script.append("mdconfig -a -t malloc -s 14m -u 1 || exit 2")
-    if "sctp" in probes:
-        script.extend(["ifconfig lo0 127.0.0.1 up", "kldload -n sctp", "sleep 1"])
     if "ksem" in probes:
         script.append("kldload -n sem")
     if "mqueue" in probes:
@@ -155,6 +153,10 @@ def payload(path, probes, *, workers=0):
         # on IPv6 and IPv4 instead of getting an immediate route error.
         order = sorted(probes, key=lambda key: (key != "rpc", key))
         for name in order:
+            if name == "sctp":
+                # Earlier RPC tests need the original route-free guest.
+                script.extend(["ifconfig lo0 127.0.0.1 up || exit 2",
+                               "kldload -n sctp || exit 2", "sleep 1"])
             program = probes[name]
             binary = name + "-probe"
             add(binary, program)
