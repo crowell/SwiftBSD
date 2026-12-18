@@ -77,6 +77,8 @@ struct ZFSVdev {
     private let exported: Bool
     private(set) var clean = false
     private let configTXG: UInt64
+    private var primaryTrailer = InlineArray<40, UInt8>(repeating: 0)
+    private var uberSector: UInt64 = 0
     private(set) var txg: UInt64 = 0
     private(set) var timestamp: UInt64 = 0
     private(set) var root: ZFSPointer?
@@ -107,6 +109,7 @@ struct ZFSVdev {
         ashift = Int(shift)
         allocationSectors = size / 512
         configTXG = tx
+        for i in 0..<40 { primaryTrailer[i] = label[label.count - 40 + i] }
         exported = state == 1
         msArray = ZFSConfig.number(vdev, "metaslab_array") ?? 0
         msShift = ZFSConfig.number(vdev, "metaslab_shift") ?? 0
@@ -158,12 +161,13 @@ struct ZFSVdev {
                       ZFSBlock.label(ub, offset: (base + 256) * 512 + UInt64(i)) else { continue }
                 candidate.txg = tx
                 candidate.timestamp = time
+                candidate.uberSector = base + 256 + UInt64(i / 512)
                 candidate.root = ZFSPointer(ub, 40)
             }
             // Reject write access unless all four exported labels agree
             // on both the allocator geometry and the current MOS.
-            if candidate.exported, candidate.txg > 0 {
-                if let old = selected, old.txg == candidate.txg,
+            if candidate.exported, candidate.txg == candidate.configTXG {
+                if let old = selected, old.txg == candidate.txg, old.timestamp == candidate.timestamp,
                    old.allocationSectors == candidate.allocationSectors,
                    old.msArray == candidate.msArray, old.msShift == candidate.msShift,
                    old.configTXG == candidate.configTXG,
@@ -180,6 +184,25 @@ struct ZFSVdev {
         }
         selected?.clean = agreeing == 4
         return selected
+    }
+
+    // An exclusive, stable device is still required. Detect replacement or
+    // a new import before issuing a log write by checking both the primary
+    // label signature and the selected MOS pointer against their originals.
+    func stillExported(read: ZFSRead) -> Bool {
+        guard clean, let root else { return false }
+        var sector = InlineArray<512, UInt8>(repeating: 0)
+        do {
+            var bytes = sector.mutableSpan
+            guard read(255, &bytes) else { return false }
+        }
+        guard sector.span.extracting(472..<512).zfsEquals(primaryTrailer.span) else { return false }
+        do {
+            var bytes = sector.mutableSpan
+            guard read(uberSector, &bytes) else { return false }
+        }
+        return sector.span.zfs64(16) == txg && sector.span.zfs64(32) == timestamp &&
+               sector.span.extracting(40..<168).zfsEquals(root.raw.span)
     }
 
     // Verify a physical copy before decompression. The DVA offset excludes

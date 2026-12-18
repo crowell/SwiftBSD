@@ -101,7 +101,7 @@ struct ZFS {
               dsl.raw[4] == 12, dsl.bonusSize >= 48 else { return nil }
         let used = dsl.raw.span.zfs64(dsl.bonus + 40)
         var intent = ZFSIntent()
-        guard intent.open(ds, dataset: id, mos: mos, on: disk, cache: &cache, read: read) else { return nil }
+        guard intent.open(ds, dataset: id, mos: mos, meta: meta, on: disk, cache: &cache, read: read) else { return nil }
         return Self(identity: identity, intent: intent, rootID: rootID, committedBytes: used,
                     cache: cache, disk: disk, meta: meta, root: root, layouts: layouts,
                     modeID: UInt16(truncatingIfNeeded: mode), sizeID: UInt16(truncatingIfNeeded: size))
@@ -156,39 +156,60 @@ struct ZFS {
         return true
     }
 
-    private mutating func directory(_ path: Span<UInt8>, read: ZFSRead) -> (ZFSNode, UInt64)? {
+    private mutating func directory(_ path: Span<UInt8>, read: ZFSRead) -> (ZFSNode?, UInt64)? {
         guard path.count > 0, path.count < 1024, path[0] == 47 else { return nil }
         if path.count == 1 { return (root, rootID) }
-        var node = root, start = 1, object = rootID
+        var node: ZFSNode? = root
+        var start = 1, object = rootID
         for i in 1...path.count {
             if i < path.count && path[i] != 47 { continue }
             let name = path.extracting(start..<i)
-            guard validName(name),
-                  let value = node.zap(name, on: disk, cache: &cache, read: read)?.scalar,
-                  let next = meta.object(value & 0xffff_ffff_ffff, on: disk, cache: &cache, read: read),
-                  next.type == 20 else { return nil }
-            object = value & 0xffff_ffff_ffff
-            node = next
+            guard validName(name) else { return nil }
+            switch intent.find(object, name: name, read: read) {
+            case let .added(id, attrs):
+                guard attrs.mode & 0o170000 == 0o040000 else { return nil }
+                node = nil
+                object = id
+            case .base:
+                guard let value = node?.zap(name, on: disk, cache: &cache, read: read)?.scalar,
+                      let next = meta.object(value & 0xffff_ffff_ffff, on: disk, cache: &cache, read: read),
+                      next.type == 20 else { return nil }
+                object = value & 0xffff_ffff_ffff
+                node = next
+            default: return nil
+            }
             start = i + 1
         }
         return (node, object)
     }
 
-    private mutating func entry(_ path: Span<UInt8>, read: ZFSRead) -> (UInt64, Int, ZFSValue)? {
+    private mutating func entry(_ path: Span<UInt8>, read: ZFSRead) -> (UInt64, Int, ZFSFile?)? {
         guard path.count >= 2, path.count < 1024, path[0] == 47 else { return nil }
         var slash = path.count - 1
         while path[slash] != 47 { slash -= 1 }
         let name = path.extracting((slash + 1)..<path.count)
         guard validName(name),
-              let (dir, parent) = directory(path.extracting(0..<max(1, slash)), read: read),
-              let value = dir.zap(name, on: disk, cache: &cache, read: read),
-              value.count == 0 else { return nil }
-        return (parent, slash + 1, value)
+              let (dir, parent) = directory(path.extracting(0..<max(1, slash)), read: read) else { return nil }
+        switch intent.find(parent, name: name, read: read) {
+        case .missing: return (parent, slash + 1, nil)
+        case let .added(id, attrs): return (parent, slash + 1, created(id, attrs))
+        case .base:
+            guard let dir else { return (parent, slash + 1, nil) }
+            guard let value = dir.zap(name, on: disk, cache: &cache, read: read), value.count == 0
+                else { return nil }
+            guard let scalar = value.scalar else { return (parent, slash + 1, nil) }
+            guard let file = committed(scalar & 0xffff_ffff_ffff, read: read) else { return nil }
+            return (parent, slash + 1, file)
+        case nil: return nil
+        }
     }
 
     private func created(_ object: UInt64, _ attrs: ZFSIntent.Creation) -> ZFSFile {
-        ZFSFile(object: object, size: intent.size(object, base: 0), mode: attrs.mode,
-                uid: attrs.uid, gid: attrs.gid, links: 1, mtime: attrs.time, generation: txg + 1, identity: identity)
+        let (size, links) = attrs.mode & 0o170000 == 0o040000
+            ? intent.directoryCounts(object, size: 2, links: 2)
+            : (intent.size(object, base: 0), UInt64(1))
+        return ZFSFile(object: object, size: size, mode: attrs.mode, uid: attrs.uid, gid: attrs.gid,
+                       links: links, mtime: attrs.time, generation: txg + 1, identity: identity)
     }
 
     mutating func visitCreated(in path: Span<UInt8>, read: ZFSRead,
@@ -202,9 +223,12 @@ struct ZFS {
     private mutating func committed(_ object: UInt64, read: ZFSRead) -> ZFSFile? {
         guard let node = meta.object(object, on: disk, cache: &cache, read: read),
               let file = attributes(node, object: object, read: read) else { return nil }
-        if !file.regular { return file }
-        return ZFSFile(object: object, size: intent.size(object, base: file.size), mode: file.mode,
-                       uid: file.uid, gid: file.gid, links: file.links, mtime: file.mtime,
+        if !file.regular && !file.directory { return file }
+        let (size, links) = file.directory
+            ? intent.directoryCounts(object, size: file.size, links: file.links)
+            : (intent.size(object, base: file.size), file.links)
+        return ZFSFile(object: object, size: size, mode: file.mode,
+                       uid: file.uid, gid: file.gid, links: links, mtime: file.mtime,
                        generation: file.generation, identity: identity)
     }
 
@@ -212,14 +236,15 @@ struct ZFS {
                         _ visit: (Span<UInt8>, ZFSFile) -> Bool) -> Bool {
         guard let (directory, parent) = directory(path, read: read) else { return false }
         var more = true, valid = true
-        guard directory.entries(on: disk, read: read, { name, value in
+        guard directory?.entries(on: disk, read: read, { name, value in
+            if intent.removed(value & 0xffff_ffff_ffff) { return true }
             guard validName(name), let file = committed(value & 0xffff_ffff_ffff, read: read) else {
                 valid = false
                 return false
             }
             more = visit(name, file)
             return more
-        }), valid else { return false }
+        }) != false, valid else { return false }
         if !more { return true }
         return intent.visit(parent, read: read) { name, object, attrs in
             visit(name, created(object, attrs))
@@ -228,15 +253,7 @@ struct ZFS {
 
     mutating func info(_ path: Span<UInt8>, read: ZFSRead) -> ZFSFile? {
         if path.count == 1 && path[0] == 47 { return committed(rootID, read: read) }
-        guard let (parent, index, value) = entry(path, read: read) else { return nil }
-        if let id = value.scalar { return committed(id & 0xffff_ffff_ffff, read: read) }
-        var result: ZFSFile?
-        guard intent.visit(parent, read: read, { name, object, attrs in
-            if !name.zfsEquals(path.extracting(index..<path.count)) { return true }
-            result = created(object, attrs)
-            return false
-        }) else { return nil }
-        return result
+        return entry(path, read: read)?.2
     }
 
     // Allocate object numbers above the last committed dnode block.
@@ -252,19 +269,33 @@ struct ZFS {
 
     mutating func create(_ path: Span<UInt8>, mode: UInt64, uid: UInt64, gid: UInt64, read: ZFSRead,
                          write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> ZFSFile? {
-        guard writable, (mode & ~0o100777) == 0, uid < UInt32.max, gid < UInt32.max,
-              let (parent, index, value) = entry(path, read: read), value.scalar == nil else { return nil }
+        add(path, type: 0o100000, mode: mode, uid: uid, gid: gid, read: read, write: write, flush: flush)
+    }
+
+    mutating func mkdir(_ path: Span<UInt8>, mode: UInt64, uid: UInt64, gid: UInt64, read: ZFSRead,
+                        write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> ZFSFile? {
+        add(path, type: 0o040000, mode: mode, uid: uid, gid: gid, read: read, write: write, flush: flush)
+    }
+
+    private mutating func add(_ path: Span<UInt8>, type: UInt64, mode: UInt64, uid: UInt64, gid: UInt64,
+                              read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> ZFSFile? {
+        guard writable, mode & ~(type | 0o777) == 0, uid < UInt32.max, gid < UInt32.max,
+              let (parent, index, value) = entry(path, read: read), value == nil,
+              let object = unusedObject() else { return nil }
         let name = path.extracting(index..<path.count)
         for i in 0..<name.count where name[i] >= 128 { return nil }
-        var exists = false
-        guard intent.visit(parent, read: read, { other, _, _ in
-            exists = name.zfsEquals(other)
-            return !exists
-        }), !exists, let object = unusedObject() else { return nil }
-        let attrs = ZFSIntent.Creation(mode: mode | 0o100000, uid: uid, gid: gid, time: disk.timestamp)
-        guard intent.append(object, at: parent, bytes: name, create: attrs, read: read, write: write,
-                            flush: flush) else { return nil }
+        let attrs = ZFSIntent.Creation(mode: mode | type, uid: uid, gid: gid, time: disk.timestamp)
+        guard intent.append(object, on: disk, at: parent, bytes: name, create: attrs, read: read,
+                            write: write, flush: flush) else { return nil }
         return created(object, attrs)
+    }
+
+    mutating func unlink(_ path: Span<UInt8>, read: ZFSRead,
+                         write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+        guard writable, let (parent, index, file) = entry(path, read: read),
+              let file, file.regular, file.links == 1 else { return false }
+        return intent.append(file.object, on: disk, at: parent, bytes: path.extracting(index..<path.count),
+                             remove: true, read: read, write: write, flush: flush)
     }
 
     mutating func readLink(_ file: ZFSFile, into bytes: inout MutableSpan<UInt8>, read: ZFSRead) -> Int? {
@@ -300,7 +331,8 @@ struct ZFS {
     }
 
     private mutating func current(_ file: ZFSFile, read: ZFSRead) -> Bool {
-        guard file.identity == identity, file.regular, file.links == 1, writable else { return false }
+        guard file.identity == identity, file.regular, file.links == 1, writable,
+              !intent.removed(file.object) else { return false }
         if intent.created(file.object) { return file.generation == txg + 1 }
         guard let node = meta.object(file.object, on: disk, cache: &cache, read: read),
               let attrs = attributes(node, object: file.object, read: read) else { return false }
@@ -311,13 +343,13 @@ struct ZFS {
                         write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
         guard current(file, read: read) else { return false }
         if bytes.isEmpty { return true }
-        return intent.append(file.object, at: offset, bytes: bytes, read: read, write: write, flush: flush)
+        return intent.append(file.object, on: disk, at: offset, bytes: bytes, read: read, write: write, flush: flush)
     }
 
     mutating func truncate(_ file: ZFSFile, size: UInt64, read: ZFSRead,
                            write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
         guard current(file, read: read) else { return false }
-        return intent.append(file.object, at: size, bytes: Span(), read: read, write: write, flush: flush)
+        return intent.append(file.object, on: disk, at: size, bytes: Span(), read: read, write: write, flush: flush)
     }
 
     func fileSize(_ path: Span<UInt8>, read: ZFSRead) -> UInt64? {

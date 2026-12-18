@@ -24,7 +24,7 @@ private final class Disk {
         let data = [UInt8](try! file.read(upToCount: bytes.count)!)
         precondition(data.count == bytes.count)
         for i in 0..<bytes.count { bytes[i] = data[i] }
-        if corrupt == sector { bytes[400] ^= 1 }
+        if corrupt == sector { bytes[480] ^= 1 }
         return true
     }
 
@@ -118,6 +118,44 @@ struct ZFSWriteTests {
         precondition(!pool.writable && disk.written.count == 9)
         disk.corrupt = nil
         pool = disk.open()!
+        // Changed label, corrupted predecessor and occupied successor
+        // must all stop writes before any submission to the device.
+        for sector in [UInt64(255), disk.written.last!, disk.written.last! + 32] {
+            disk.corrupt = sector
+            precondition(!pool.truncate(added, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
+            precondition(!pool.writable && disk.written.count == 9)
+            disk.corrupt = nil
+            pool = disk.open()!
+        }
+        let child = "/root/dir/file"
+        let directory = pool.mkdir("/root/dir".utf8Span.span, mode: 0o755, uid: 0, gid: 0,
+                                   read: disk.read, write: disk.write, flush: disk.flush)!
+        precondition(directory.directory && directory.size == 2 && directory.links == 2)
+        precondition(!pool.unlink("/root/dir".utf8Span.span, read: disk.read, write: disk.write, flush: disk.flush))
+        let temporary = pool.create(child.utf8Span.span, mode: 0o600, uid: 0, gid: 0,
+                                    read: disk.read, write: disk.write, flush: disk.flush)!
+        precondition(pool.write(temporary, offset: 0, from: "discard".utf8Span.span,
+                                read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.unlink(child.utf8Span.span, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.unlink("/root/obsolete".utf8Span.span, read: disk.read, write: disk.write, flush: disk.flush))
+        pool = disk.open()!
+        precondition(pool.info(child.utf8Span.span, read: disk.read) == nil)
+        precondition(pool.info("/root/obsolete".utf8Span.span, read: disk.read) == nil)
+        precondition(!pool.truncate(temporary, size: 1, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.unlink(child.utf8Span.span, read: disk.read, write: disk.write, flush: disk.flush))
+        let replacement = pool.create(child.utf8Span.span, mode: 0o644, uid: 0, gid: 0,
+                                      read: disk.read, write: disk.write, flush: disk.flush)!
+        precondition(replacement.object != temporary.object)
+        precondition(pool.write(replacement, offset: 0, from: "replacement".utf8Span.span,
+                                read: disk.read, write: disk.write, flush: disk.flush))
+        var visits = 0
+        precondition(pool.visit(in: "/root/dir".utf8Span.span, read: disk.read) { name, file in
+            precondition(name.zfsEquals("file".utf8Span.span) && file.object == replacement.object)
+            visits += 1
+            return true
+        })
+        precondition(visits == 1)
+
         // Cross a 32-slot dnode block boundary, reopening with an
         // uncommitted creation in the directory before the next append.
         for i in 0..<40 {
@@ -138,6 +176,8 @@ struct ZFSWriteTests {
         default: preconditionFailure()
         }
         let pool = disk.open()!
+        precondition(disk.contents("/root/dir/file", pool) == Array("replacement".utf8))
+        precondition(disk.contents("/root/obsolete", pool) == nil)
         precondition(disk.contents(newPath, pool) == Array("SwiftBSD created twice\n".utf8))
         precondition(disk.contents(newPath, pool, offset: 15) == Array("d twice\n".utf8))
         precondition(disk.contents(path, pool) == Array("SwiftBSD ZFS\n".utf8))
