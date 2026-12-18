@@ -26,26 +26,26 @@ def table(kind, packages, start=START, flags=0):
     return entries
 
 
-def header(entries, backup, guid=128):
+def header(entries, backup, guid=128, first=34, last=CAPACITY - 34):
     block = bytearray(512)
     primary, secondary = 1, CAPACITY - 1
     if backup:
         primary, secondary = secondary, primary
     pack_into("<8sIIIIQQQQ16sQIII", block, 0, b"EFI PART", 65536, 92, 0, 0, primary,
-              secondary, 34, CAPACITY - 34, UUID(int=guid).bytes_le, CAPACITY - 33 if backup else 2,
+              secondary, first, last, UUID(int=guid).bytes_le, CAPACITY - 33 if backup else 2,
               128, 128, crc32(entries))
     pack_into("<I", block, 16, crc32(block[:92]))
     return block
 
 
-def check(path, entries, result="reject", packages=0, *, bad_crc=False, guid=128):
+def check(path, entries, result="reject", packages=0, *, bad_crc=False, **backup):
     with path.open("wb") as f:
         f.seek(512)
         f.write(header(entries, False))
         f.write(entries)
         f.seek((CAPACITY - 33) * 512)
         f.write(entries)
-        f.write(header(entries, True, guid))
+        f.write(header(entries, True, **backup))
         if bad_crc:
             f.seek(1024)
             f.write(b"X")
@@ -61,5 +61,8 @@ with TemporaryDirectory() as work:
         check(disk, table(kind, True, flags=1 << 60))
         check(disk, table(kind, True), bad_crc=True)
         check(disk, table(kind, True), guid=10)
+        # Both partitions still fit and both CRCs validate individually.
+        check(disk, table(kind, True), first=35)
+        check(disk, table(kind, True), last=CAPACITY - 35)
     check(disk, table(ESP, True))
     print("Native GPT validation passed")

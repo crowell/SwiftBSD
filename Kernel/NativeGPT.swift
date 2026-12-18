@@ -22,7 +22,7 @@ struct NativeGPT: Equatable {
     static let length = 33 * 512
     let start, sectors, packages, packageSectors: UInt64
     let zfs: Bool
-    private let guidLo, guidHi, crc: UInt64
+    private let guidLo, guidHi, crc, first, last: UInt64
 
     // The primary header precedes its array. The backup follows it.
     init?(_ bytes: Span<UInt8>, capacity: UInt64, backup: Bool) {
@@ -34,7 +34,8 @@ struct NativeGPT: Equatable {
         guidLo = h.gptWord(56)
         guidHi = h.gptWord(64)
         crc = h.gptWord(84) >> 32
-        let first = h.gptWord(40), last = h.gptWord(48)
+        first = h.gptWord(40)
+        last = h.gptWord(48)
         guard h.gptWord(0) == 0x5452_4150_2049_4645,
               h.gptWord(8) == (92 << 32) | 65536, h.gptWord(16) == h.gptCRC(zero: 16),
               h.gptWord(24) == (backup ? capacity - 1 : 1),
@@ -71,6 +72,7 @@ struct NativeGPT: Equatable {
     static func == (lhs: NativeGPT, rhs: NativeGPT) -> Bool {
         lhs.start == rhs.start && lhs.sectors == rhs.sectors && lhs.zfs == rhs.zfs &&
         lhs.packages == rhs.packages && lhs.packageSectors == rhs.packageSectors &&
+        lhs.first == rhs.first && lhs.last == rhs.last &&
         lhs.guidLo == rhs.guidLo && lhs.guidHi == rhs.guidHi && lhs.crc == rhs.crc
     }
 }
