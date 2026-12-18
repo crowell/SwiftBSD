@@ -26,10 +26,24 @@ private extension Span where Element == UInt8 {
     // ffs_calc_sbhash and ffs_verify_dinode_ckhash use CRC-32C with
     // an all-ones seed, no final complement and a zeroed check field.
     func ufsCRC(_ initial: UInt32 = .max, zero: Int = -4, polynomial: UInt32 = 0x82f63b78) -> UInt32 {
+        // Build the byte table locally. The boot loader may call this
+        // before the kernel has initialized writable global storage.
+        var table = InlineArray<256, UInt32>(repeating: 0)
+        var bit: UInt32 = 1
+        var stride = 128
+        while stride > 0 {
+            bit = (bit >> 1) ^ (bit & 1 == 0 ? 0 : polynomial)
+            var i = 0
+            while i < 256 {
+                table[i + stride] = table[i] ^ bit
+                i += stride * 2
+            }
+            stride /= 2
+        }
         var crc = initial
         for i in 0..<count {
-            if i < zero || i >= zero + 4 { crc ^= UInt32(self[i]) }
-            for _ in 0..<8 { crc = (crc >> 1) ^ (crc & 1 == 0 ? 0 : polynomial) }
+            let byte: UInt8 = i < zero || i >= zero + 4 ? self[i] : 0
+            crc = (crc >> 8) ^ table[Int(UInt8(truncatingIfNeeded: crc) ^ byte)]
         }
         return crc
     }
@@ -1156,11 +1170,27 @@ extension UFS2 where Device: UFSWritableDevice {
               let file = loadInode(handle, &block, &edit) else { return false }
         if bytes.isEmpty && length == nil { return true }
         let size = length ?? max(offset + UInt64(bytes.count), file.size)
+        guard size <= edit.sb.span.ufs64(1328) else { return false }
         let slot = Int(file.inode % 2) * 256
         var data = block.mutableSpan._consumingExtracting(slot..<(slot + 256))
         let range = offset..<(offset + UInt64(bytes.count))
         var grow = size != file.size
-        if !grow {
+        if grow && offset == file.size && offset > 0 && !bytes.isEmpty {
+            // A contiguous append inside the allocated tail changes no
+            // pointers or fragment counts. store() still validates the
+            // extent and allocation bits before the first write.
+            let block = (offset - 1) / blockSize
+            if (size - 1) / blockSize == block && (block >= 12 ||
+                extent(file.size, Int(block)) == extent(size, Int(block))) {
+                var cache = Indirect()
+                guard let addr = fileSector(file, block: block, cache: &cache) else { return false }
+                if addr != 0 {
+                    data.putUFS(size, 16, 8)
+                    grow = false
+                }
+            }
+        }
+        if !grow && size == file.size {
             if bytes.isEmpty { return true }
             var cache = Indirect()
             for i in (offset / blockSize)...((range.upperBound - 1) / blockSize) {
@@ -1170,7 +1200,7 @@ extension UFS2 where Device: UFSWritableDevice {
         }
         if grow && !resize(file, size, &data, &edit, overwriting: range) { return false }
         guard let proposed = UFSInode(file.inode, data.span, check: false),
-              store(proposed, offset, bytes, &edit), saveGroup(&edit), !grow || device.flush(),
+              store(proposed, offset, bytes, &edit), saveGroup(&edit), (!grow && size == file.size) || device.flush(),
               saveInode(file.inode, data.span, now: now), retire(file, data.span, &edit) else { return false }
         return finish(&edit, now: now)
     }
@@ -1210,15 +1240,22 @@ extension UFS2 where Device: UFSWritableDevice {
     private func record(_ parent: UFSInode, _ name: Span<UInt8>) -> Slot? {
         var slot = Slot()
         let need = (name.count + 12) & ~3
-        var block = UFSSector(repeating: 0)
+        var block = InlineArray<65536, UInt8>(repeating: 0)
         var cache = Indirect()
+        var base: UInt64 = 0
         for i in 0..<(parent.size / 512) {
-            guard let base = fileSector(parent, block: i / (blockSize / 512), cache: &cache),
-                  base != 0 else { return nil }
-            let addr = base + i % (blockSize / 512)
-            var dst = block.mutableSpan
-            guard device.read(addr, into: &dst) else { return nil }
-            let p = block.span
+            let within = i % (blockSize / 512)
+            if within == 0 {
+                guard let addr = fileSector(parent, block: i / (blockSize / 512), cache: &cache),
+                      addr != 0 else { return nil }
+                base = addr
+                let count = Int(min(blockSize, parent.size - i * 512))
+                var dst = block.mutableSpan._consumingExtracting(0..<count)
+                guard device.read(addr, into: &dst) else { return nil }
+            }
+            let addr = base + within
+            let begin = Int(within * 512)
+            let p = block.span.extracting(begin..<(begin + 512))
             var off = 0
             while off < 512 {
                 guard off <= 500 else { return nil }

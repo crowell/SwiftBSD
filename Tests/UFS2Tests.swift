@@ -552,14 +552,20 @@ struct UFS2Tests {
         let huge = create("triple")!
         // A sparse write straddling the double/triple boundary requires
         // two data blocks, two double table blocks and three triple blocks.
-        precondition(fs.write(huge, offset: triple - 1, from: "XYZ".utf8Span.span, now: now) == 3)
+        precondition(fs.write(huge, offset: triple - 1, from: "XY".utf8Span.span, now: now) == 2)
+        // The allocated tail can be extended without reallocating any
+        // of its three tables or writing an allocation bitmap.
+        let beforeAppend = disk.writes
+        precondition(fs.write(huge, offset: triple + 1, from: "Z".utf8Span.span, now: now) == 1)
+        precondition(disk.writes - beforeAppend == 4)
         let mapped = fs.stat(huge.inode)!
         precondition(mapped.size == triple + 2 && mapped.blocks == 7 * b / 512)
         precondition(read(fs, mapped, Int(triple) - 3, 8) == [0, 0, 88, 89, 90])
         let large = create("multi")!
         // A single transaction spanning more than one cylinder group.
         // With 4 KiB blocks it also needs several double-indirect leaves.
-        let bytes = [UInt8](repeating: 90, count: 24 << 20)
+        let count = disk.sectors >= 256 * 2048 ? 160 << 20 : 24 << 20
+        let bytes = [UInt8](repeating: 90, count: count)
         let usage = fs.usage()!
         precondition(fs.replace(large, from: bytes.span, now: now))
         precondition(read(fs, fs.stat(large.inode)!, (16 << 20) - 1, 3) == [90, 90, 90])
@@ -568,8 +574,12 @@ struct UFS2Tests {
         precondition(fs.replace(large, from: bytes.span, now: now))
         // Exhaustion has to be reported before any groups are dirtied.
         let writes = disk.writes
-        let impossible = [UInt8](repeating: 0, count: 64 << 20)
-        precondition(!fs.replace(large, from: impossible.span, now: now))
+        if count == 24 << 20 {
+            let impossible = [UInt8](repeating: 0, count: 64 << 20)
+            precondition(!fs.replace(large, from: impossible.span, now: now))
+        } else {
+            precondition(fs.write(large, offset: UInt64(count), from: bytes.span, now: now) == nil)
+        }
         precondition(disk.writes == writes && fs.writable())
         precondition(fs.stat(large.inode)?.size == UInt64(bytes.count))
         let next = UFS2(disk)!
@@ -586,8 +596,8 @@ struct UFS2Tests {
         // leaves it read-only. Do not publish this second image.
         disk.failFlush = true
         precondition(!fs.truncate(file, size: 0, now: now))
-        let count = disk.writes
-        precondition(!fs.writable() && !UFS2(disk)!.writable() && create("refuse") == nil && disk.writes == count)
+        let failedWrites = disk.writes
+        precondition(!fs.writable() && !UFS2(disk)!.writable() && create("refuse") == nil && disk.writes == failedWrites)
         print("UFS2 sparse and multi-group writes through triple indirection, block size \(fs.blockSize), cold reads and failure guards passed")
     }
 

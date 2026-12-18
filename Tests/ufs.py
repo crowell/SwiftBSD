@@ -65,7 +65,9 @@ for dev in vtbd2 vtbd3 vtbd4; do
     triple=$(((12 + n + n*n) * b))
     test "$(stat -f '%z %b' /mnt/dir/triple)" = "$((triple+2)) $((7*b/512))"
     test "$(tail -c 3 /mnt/dir/triple)" = XYZ
-    test "$(stat -f '%z' /mnt/dir/multi)" = 25165824
+    length=25165824
+    if [ "$dev" = vtbd3 ]; then length=@NATIVE_BYTES@; fi
+    test "$(stat -f '%z' /mnt/dir/multi)" = "$length"
     test "$(tail -c 3 /mnt/dir/multi)" = ZZZ
     test "$(dd if=/mnt/dir/multi bs=1 skip=16777215 count=3 2>/dev/null)" = ZZZ
     test "$(stat -f '%u %g %Lp %l' /mnt/dir/sub/nested)" = '51 52 751 3'
@@ -101,6 +103,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cpu", choices=REFERENCE["RELEASE"])
     parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--large", action="store_true",
+                        help="write a dense 160 MiB file on the 32 KiB desktop UFS2 geometry")
     parser.add_argument("--accel", choices=("auto", "tcg", "hvf"), default="auto")
     args = parser.parse_args()
     emulator = "qemu-system-aarch64" if args.cpu == "arm64" else "qemu-system-x86_64"
@@ -119,7 +123,7 @@ def main():
         volumes = [work / f"ufs-{size}.img" for size in (4096, 32768, 65536)]
         for volume in volumes:
             with volume.open("xb") as out:
-                out.truncate(64 << 20)
+                out.truncate((256 if args.large and volume == volumes[1] else 64) << 20)
             argv.extend(["-drive", f"file={volume},if=virtio,format=raw"])
         REFERENCE["run"](args.cpu, argv, CACHE / f"ufs-{args.cpu}.log")
         test = ROOT / ".build/test-UFS2"
@@ -130,7 +134,8 @@ def main():
         offset = 524 * 4096 - 3
         expected = sample[:offset] + marker + sample[offset + len(marker):]
         verify = work / "check.tar"
-        bundle(verify, CHECK, "expected", expected)
+        length = (160 if args.large else 24) << 20
+        bundle(verify, CHECK.replace(b"@NATIVE_BYTES@", str(length).encode("ascii")), "expected", expected)
         argv = REFERENCE["command"](args.cpu, qemu, firmware, media, verify, args.accel)
         for volume in volumes:
             argv.extend(["-drive", f"file={volume}.swift,if=virtio,format=raw,snapshot=on"])
