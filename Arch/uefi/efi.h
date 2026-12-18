@@ -99,13 +99,30 @@ static inline int reserve(BootServices *bs, uint64_t address, size_t count) {
     return 0;
 }
 
-#ifdef FULL_BASE
-_Static_assert(BASE_BYTES >= 24 && BASE_BYTES < (1 << 30), "invalid base image size");
+typedef struct {
+    uint32_t id;
+    uint8_t removable, present, partition, read_only, cached;
+    uint32_t block, align;
+    uint64_t last;
+} Media;
+typedef struct Block {
+    uint64_t revision;
+    Media *media;
+    void *reset;
+    Status (*read)(struct Block *, uint32_t, uint64_t, size_t, void *);
+    Status (*write)(struct Block *, uint32_t, uint64_t, size_t, void *);
+    Status (*flush)(struct Block *);
+} Block;
+_Static_assert(offsetof(Media, last) == 24, "EFI_BLOCK_IO_MEDIA");
 
 typedef struct {
     uint32_t revision;
     void *parent, *system, *device;
 } LoadedImage;
+
+#ifdef FULL_BASE
+_Static_assert(BASE_BYTES >= 24 && BASE_BYTES < (1 << 30), "invalid base image size");
+
 typedef struct File {
     uint64_t revision;
     Status (*open)(struct File *, struct File **, const uint16_t *, uint64_t, uint64_t);

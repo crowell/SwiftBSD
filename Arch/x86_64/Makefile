@@ -342,3 +342,12 @@ packages smoke-packages: $(OUT)/Packages.img .build/pkg/amd64/root.img $(MACHINE
 	$(if $(filter packages,$@),python3 Tools/data-disk.py --packages "$(DATA_DISK)")
 	@$(if $(filter packages,$@),echo "Local packages only. For the FreeBSD catalogue run python3 Tools/run.py --packages --apps --fetch --arch x86_64 on the host.")
 	$(COMMAND) $(X86_DEVICES) $(X86_VOLUME) $(X86_NET) $(DISK_FLAGS) $(X86_BLOCK)
+
+$(OUT)/native-world.bin: $(OUT)/world.bin Arch/uefi/native-world.py
+	python3 -B Arch/uefi/native-world.py $< $@
+$(OUT)/native-guest.o: $(ARCH)/guest.S $(OUT)/native-world.bin $(OUT)/rescue
+	$(CLANG) -target x86_64-none-none-elf -DNATIVE_ROOT -DRESCUE_BYTES=$$(($$(wc -c < $(OUT)/rescue))) -c $< -o $@
+$(OUT)/native.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) -DINTERACTIVE -DNATIVE_ROOT -DNATIVE_ZFS $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+$(OUT)/Native.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/native-guest.o $(OUT)/native.o $(ARCH)/kernel.ld
+	$(LD_LLD) -T $(ARCH)/kernel.ld -u swiftbsd_boot_files --gc-sections -o $@ $(filter %.o,$^)

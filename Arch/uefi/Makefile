@@ -237,3 +237,37 @@ endif
 check-intel-console: $(OUT)/SwiftBSD.img $(OUT)/Multi.img $(filter $(OUT)/utm-qemu,$(QEMU_X86))
 	python3 -B Tests/IntelConsole.py --qemu "$(QEMU_X86)" --code "$(OVMF_CODE)" --variables "$(OVMF_VARS)" --format "$(OVMF_VARS_FORMAT)" $(OUT)/SwiftBSD.img
 	python3 -B Tests/IntelConsole.py --qemu "$(QEMU_X86)" --code "$(OVMF_CODE)" --variables "$(OVMF_VARS)" --format "$(OVMF_VARS_FORMAT)" --login $(OUT)/Multi.img
+
+# FreeBSD boot1.efi starts this app from /boot/loader.efi on UFS2 or ZFS.
+ARM_NATIVE := $(OUT)/NativeARM64$(ARM_SUFFIX)
+.PHONY: native-efi native-arm64-efi
+native-efi: $(OUT)/Native/$(APP)
+native-arm64-efi: $(ARM_NATIVE)/$(ARM_APP)
+.build/x86_64/Native.elf: refresh
+	$(MAKE) -f Arch/x86_64/Makefile $@
+.build/native$(ARM_SUFFIX).elf: refresh
+	$(MAKE) $@
+$(OUT)/Native.bin: .build/x86_64/Native.elf
+$(ARM_NATIVE).bin: .build/native$(ARM_SUFFIX).elf
+$(OUT)/Native.bin $(ARM_NATIVE).bin: | $(OUT)
+	$(OBJCOPY) -O binary $< $@
+$(ARM_NATIVE).obj: Arch/uefi/arm64.S $(ARM_NATIVE).bin Arch/uefi/Makefile
+	$(CLANG) $(ARM_TARGET) -DPAYLOAD='"$(ARM_NATIVE).bin"' -c $< -o $@
+
+$(OUT)/Native.loader.obj: Arch/uefi/loader.c .build/x86_64/Native.elf
+$(ARM_NATIVE).loader.obj: Arch/uefi/arm64.c .build/native$(ARM_SUFFIX).elf
+$(OUT)/Native.loader.obj $(OUT)/Native.stack.obj: ARCH_FLAGS = $(TARGET) -mno-red-zone
+$(ARM_NATIVE).loader.obj $(ARM_NATIVE).stack.obj: ARCH_FLAGS = $(ARM_TARGET) -DBASE_BYTES=0
+$(OUT)/Native.loader.obj $(ARM_NATIVE).loader.obj: Arch/uefi/native.h Arch/uefi/efi.h Arch/uefi/Makefile | $(OUT)
+	$(CLANG) $(ARCH_FLAGS) -DNATIVE_ROOT -DNATIVE_ENTRY=0x$$($(SWIFTBIN)llvm-nm $(filter %.elf,$^) | awk '$$3=="swiftbsd_boot_files"{print $$1}') \
+	    -O2 -ffreestanding -fno-stack-protector -Wall -Wextra -Werror -c $(filter %.c,$^) -o $@
+$(OUT)/Native.stack.obj $(ARM_NATIVE).stack.obj: Arch/uefi/native.S Arch/uefi/Makefile | $(OUT)
+	$(CLANG) $(ARCH_FLAGS) -c $< -o $@
+$(OUT)/Native/$(APP): NATIVE_MACHINE = /machine:x64
+$(ARM_NATIVE)/$(ARM_APP): NATIVE_MACHINE = /machine:arm64 /base:0xe0000000
+$(OUT)/Native/$(APP): $(OUT)/Native.obj $(OUT)/Native.loader.obj $(OUT)/Native.stack.obj
+$(ARM_NATIVE)/$(ARM_APP): $(ARM_NATIVE).obj $(ARM_NATIVE).loader.obj $(ARM_NATIVE).stack.obj
+$(OUT)/Native/$(APP) $(ARM_NATIVE)/$(ARM_APP):
+	mkdir -p $(dir $@)
+	$(LLD_LINK) $(NATIVE_MACHINE) /nodefaultlib /subsystem:efi_application \
+	    /entry:efi_main /dynamicbase /timestamp:0 /out:$@ $^

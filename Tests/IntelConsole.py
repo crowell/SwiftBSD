@@ -62,7 +62,7 @@ class Console(Session):
             time.sleep(0.25)
         raise TimeoutError(f"Waiting for {marker!r}\n{screen}")
 
-    def exercise(self, login, capture):
+    def exercise(self, login, capture, native):
         if login:
             self.expect("login:", 600)
             self.type("root\r")
@@ -72,6 +72,9 @@ class Console(Session):
             self.expect("$ ", 10)
         self.type("/usr/bin/uname -sr\r")
         self.expect("FreeBSD 15.2-RELEASE", 15)
+        if native:
+            self.type("/bin/cat /etc/hostname\r")
+            self.expect("\nswiftbsd-native\n", 10)
         self.type("echo checkx")
         self.key("backspace")
         self.type("ed\r")
@@ -92,6 +95,8 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("--login", action="store_true")
     parser.add_argument("--capture", type=Path)
+    parser.add_argument("--native", action="store_true")
+    parser.add_argument("--bus", choices=("virtio", "nvme", "sata"), default="virtio")
     parser.add_argument("--qemu", default=os.getenv("QEMU_X86", "qemu-system-x86_64"))
     parser.add_argument("--code", default=os.getenv("OVMF_CODE", firmware + "/edk2-x86_64-code.fd"))
     parser.add_argument("--variables", default=os.getenv("OVMF_VARS", firmware + "/edk2-i386-vars.fd"))
@@ -104,12 +109,16 @@ def main():
             "-device", "VGA", "-serial", "none", "-monitor", "none", "-qmp", "stdio",
             "-nic", "none", "-no-reboot",
             "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=" + args.code,
-            "-drive", f"if=pflash,unit=1,format={fmt},snapshot=on,file={args.variables}",
-            "-drive", f"if=virtio,format=raw,readonly=on,file={args.image}"]
+            "-drive", f"if=pflash,unit=1,format={fmt},snapshot=on,file={args.variables}"]
+    if not args.image.is_file():
+        parser.error("expected a regular disk image")
+    device = {"virtio": "virtio-blk-pci", "nvme": "nvme,serial=SwiftBSD", "sata": "ide-hd,bus=ide.0"}
+    argv += ["-drive", f"if=none,id=installed,format=raw,snapshot=on,file={str(args.image).replace(',', ',,')}",
+             "-device", f"{device[args.bus]},drive=installed"]
     with tempfile.TemporaryDirectory() as tmp:
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
             try:
-                Console(guest, Path(tmp), None).exercise(args.login, args.capture)
+                Console(guest, Path(tmp), None).exercise(args.login, args.capture, args.native)
             finally:
                 if guest.poll() is None:
                     guest.kill()

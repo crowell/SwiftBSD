@@ -753,6 +753,18 @@ test: test-package-disk test-virtqueue test-virtio-block
 test-virtqueue: .build/test-VirtQueue
 	$<
 
+# Read the compact world's bytes from a FreeBSD partition at UEFI boot.
+.build/native-world.bin: .build/world.bin Arch/uefi/native-world.py
+	python3 -B Arch/uefi/native-world.py $< $@
+.build/native-guest.o: Arch/guest.S .build/native-world.bin .build/rescue
+	$(CLANG) -target aarch64-none-none-elf -DNATIVE_ROOT -DRESCUE_BYTES=$$(($$(wc -c < .build/rescue))) -c $< -o $@
+.build/native.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DINTERACTIVE -DVIRTIO -DNATIVE_ROOT -DNATIVE_ZFS $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+.build/native.elf: .build/time.o
+.build/native-hvf.elf: .build/time-hvf.o
+.build/native.elf .build/native-hvf.elf: .build/native.o .build/native-guest.o .build/virtio.o $(filter-out .build/time.o .build/guest.o,$(OBJS)) Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld -u swiftbsd_boot_files --gc-sections -o $@ $(filter %.o,$^)
+
 .PHONY: test-ufs2
 test-ufs2: .build/test-UFS2
 	$<

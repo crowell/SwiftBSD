@@ -84,3 +84,25 @@ enum World {
         #endif
     }
 }
+
+#if NATIVE_ROOT
+extension World {
+    static func loadNative(_ image: inout MutableSpan<UInt8>,
+                           _ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -> UInt64 {
+        let count = fileCount(image.span)
+        guard count > 0 else { return 2 }
+        var path = InlineArray<96, UInt8>(repeating: 0)
+        for index in 0..<count {
+            guard let item = Entry(image.span, index: index, count: count) else { return 2 }
+            for i in 0..<item.path.count { path[i] = image[item.path.lowerBound + i] }
+            let name = path.span.extracting(0..<item.path.count)
+            var slot = image._mutatingExtracting(item.contents)
+            // The compact namespace flattens this release symlink.
+            if name.equals("/etc/termcap") {
+                if !load("/usr/share/misc/termcap".utf8Span.span, &slot) { return UInt64(100 + index) }
+            } else if !load(name, &slot) { return UInt64(100 + index) }
+        }
+        return 0
+    }
+}
+#endif

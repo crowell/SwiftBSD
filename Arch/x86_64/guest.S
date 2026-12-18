@@ -1,9 +1,13 @@
 .section .guest,"a",@progbits
-#if !defined(FULL_BASE) && !defined(WORLD_ONLY)
+#ifdef NATIVE_ROOT
+.skip RESCUE_BYTES
+#elif !defined(FULL_BASE) && !defined(WORLD_ONLY)
 .incbin ".build/x86_64/rescue"
 #endif
 .section .world,"a",@progbits
-#ifndef FULL_BASE
+#ifdef NATIVE_ROOT
+.incbin ".build/x86_64/native-world.bin"
+#elif !defined(FULL_BASE)
 .incbin ".build/x86_64/world.bin"
 #endif
 

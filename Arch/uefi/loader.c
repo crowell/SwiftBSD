@@ -1,4 +1,7 @@
 #include "efi.h"
+#ifdef NATIVE_ROOT
+#include "native.h"
+#endif
 
 extern int cpu_supported(void);
 extern int com1_present(void);
@@ -180,6 +183,12 @@ Status efi_main(void *image, SystemTable *system) {
 #endif
     for (size_t i = 0; i < kernel.size; ++i)
         ((uint8_t *)base)[i] = kernel.bytes[i];
+#ifdef NATIVE_ROOT
+    if (!native_load(system, image, base, 0x14000000)) {
+        bs->release(base, pages);
+        return unsupported(system, L"SwiftBSD: cannot load installed userland.\r\n");
+    }
+#endif
     for (size_t i = 0; i < 5 * 512; ++i)
         root[i] = 0;
     map_gib(0);

@@ -1,6 +1,9 @@
 // QEMU virt presents the machine description in the EFI configuration
 // table. The existing EL1 entry expects a copy at the start of RAM.
 #include "efi.h"
+#ifdef NATIVE_ROOT
+#include "native.h"
+#endif
 
 extern _Noreturn void enter_arm64(uint64_t kernel_end, uint64_t volume_end);
 static const uintptr_t start = 0x40000000;
@@ -88,14 +91,22 @@ Status efi_main(void *image, SystemTable *system) {
         return unsupported(system, L"SwiftBSD: high RAM unavailable. Check guest RAM size.\r\n");
     }
 
+#ifndef NATIVE_ROOT
     if (system->console) system->console->print(system->console, L"SwiftBSD: loading BASE.IMG\r\n");
     const uint16_t *error = load_base(image, bs, (uint8_t *)volume, 183);
     if (error) {
         release_ram(bs);
         return unsupported(system, error);
     }
+#endif
     for (size_t i = 0; i < length; ++i) ((uint8_t *)start)[i] = dtb[i];
     for (size_t i = 0; i < kernel.size; ++i) ((uint8_t *)entry)[i] = kernel.bytes[i];
+#ifdef NATIVE_ROOT
+    if (!native_load(system, image, entry, tables)) {
+        release_ram(bs);
+        return unsupported(system, L"SwiftBSD: cannot load installed userland.\r\n");
+    }
+#endif
     if (system->console) system->console->print(system->console, L"SwiftBSD: UEFI ARM64\r\n");
 
     // Use the reserved scratch region above the kernel. Only GetMemoryMap
