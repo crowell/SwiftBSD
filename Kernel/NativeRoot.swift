@@ -68,27 +68,9 @@ private func populate(alternate: Bool, _ load: (Span<UInt8>, inout MutableSpan<U
         guard size >= 24, size < 1 << 30 else { return 2 }
         var result: UInt64 = 2
         _ = fillRegion(volume, size) {
+            result = BaseImage.populate(manifest, &$0, separateLocal: alternate, load)
             #if XFCE && PACKAGES && NATIVE_DISK
-            // The installed package tree can change size or disappear.
-            // Select the immutable tree once. Never retry an individual
-            // failed load against the mutable copy.
-            result = BaseImage.populate(manifest, &$0) { path, bytes in
-                let prefix = "/usr/local/".utf8Span.span
-                guard alternate, path.count >= prefix.count,
-                      path.extracting(0..<prefix.count).equals("/usr/local/") else {
-                    return load(path, &bytes)
-                }
-                let root = "/boot/swiftbsd-local/".utf8Span.span
-                let suffix = path.extracting(prefix.count...)
-                var redirected = InlineArray<1024, UInt8>(repeating: 0)
-                guard !suffix.isEmpty, suffix.count < redirected.count - root.count else { return false }
-                for i in 0..<root.count { redirected[i] = root[i] }
-                for i in 0..<suffix.count { redirected[root.count + i] = suffix[i] }
-                return load(redirected.span.extracting(0..<(root.count + suffix.count)), &bytes)
-            }
             if result == 0 { unsafe BootIdentity.separateLocal = alternate ? 1 : 0 }
-            #else
-            result = BaseImage.populate(manifest, &$0, load)
             #endif
             return result == 0
         }

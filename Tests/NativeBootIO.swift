@@ -69,17 +69,23 @@ private final class Partition: UFSBlockDevice {
         var files = 0, bytes = 0
         let result: UInt64
         let start = ContinuousClock.now
+        let bootPath = "/boot/swiftbsd-local"
+        let local = bootPath.utf8Span.span
         if disk.layout.zfs {
             guard var pool = ZFS.open(sectors: disk.sectors, read: disk.read) else { throw Failure.invalidImage }
-            result = BaseImage.populate(manifest.span, &target) { path, output in
+            let directory = pool.info(local, read: disk.read)
+            if let directory, !directory.directory { throw Failure.invalidImage }
+            result = BaseImage.populate(manifest.span, &target, separateLocal: directory != nil) { path, output in
                 files += 1
                 bytes += output.count
                 return pool.readExact(path, into: &output, read: disk.read)
             }
         } else {
             guard let fs = UFS2(disk) else { throw Failure.invalidImage }
+            let directory = fs.lookup(local, follow: false)
+            if let directory, !directory.directory { throw Failure.invalidImage }
             var reader = UFS2.BootReader(fs)
-            result = BaseImage.populate(manifest.span, &target) { path, output in
+            result = BaseImage.populate(manifest.span, &target, separateLocal: directory != nil) { path, output in
                 files += 1
                 bytes += output.count
                 return reader.readExact(path, into: &output)

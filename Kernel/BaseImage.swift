@@ -165,6 +165,7 @@ extension BaseImage {
     // and symlinks) and suffix (inodes and path strings) of the image.
     // The middle consists of page-aligned slots for the installed files.
     static func populate(_ manifest: Span<UInt8>, _ image: inout MutableSpan<UInt8>,
+                         separateLocal: Bool = false,
                          _ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -> UInt64 {
         guard manifest.count >= 28 else { return 2 }
         let cut = manifest.baseWord(0), table = manifest.baseWord(20)
@@ -175,13 +176,33 @@ extension BaseImage {
         for i in table..<image.count { image[i] = manifest[4 + cut + i - table] }
         guard let header = Header(image.span) else { return 2 }
         var path = InlineArray<1024, UInt8>(repeating: 0)
+        let localPrefix = "/usr/local/"
+        let bootPrefix = "/boot/swiftbsd-local/"
+        let prefix = localPrefix.utf8Span.span
+        let immutable = bootPrefix.utf8Span.span
         for index in 0..<header.count {
             guard let item = Entry(image.span, header, index) else { return 2 }
             if item.metadata.mode & 0o170000 != 0o100000 || item.payload.isEmpty ||
                 item.payload.lowerBound < cut || item.metadata.inode != UInt64(index + 1024) { continue }
-            for i in 0..<item.path.count { path[i] = image[item.path.lowerBound + i] }
+            // Resolve the immutable tree before borrowing the file's
+            // destination. A failed load must never fall back to a package
+            // replacement with a different length.
+            var redirect = separateLocal
+            if item.path.count <= prefix.count { redirect = false }
+            if redirect {
+                for i in 0..<prefix.count where image[item.path.lowerBound + i] != prefix[i] {
+                    redirect = false
+                    break
+                }
+            }
+            let skip = redirect ? prefix.count : 0
+            let start = redirect ? immutable.count : 0
+            let length = start + item.path.count - skip
+            guard length < path.count else { return 2 }
+            for i in 0..<start { path[i] = immutable[i] }
+            for i in start..<length { path[i] = image[item.path.lowerBound + skip + i - start] }
             var slot = image._mutatingExtracting(item.payload)
-            if !load(path.span.extracting(0..<item.path.count), &slot) { return UInt64(100 + index) }
+            if !load(path.span.extracting(0..<length), &slot) { return UInt64(100 + index) }
         }
         return 0
     }
