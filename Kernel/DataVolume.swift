@@ -173,6 +173,7 @@ struct DataVolume {
         for i in 0..<pool.blocks.count where UserSpace.needsFileSync(Self.fileCount + i) {
             guard let owner = pool.blocks[i].owner, Self.slots.contains(owner) else { continue }
             pool.blocks[i].banks = 0
+            pool.blocks[i].dirtyPages = .max
             #if NATIVE_DISK
             if NativeDesktop.active { NativeDesktop.changed(owner) }
             #endif
@@ -1203,7 +1204,7 @@ struct DataVolume {
             #endif
             #if NATIVE_DISK
             if NativeDesktop.active && restored {
-                for block in files[i].run { pool.blocks[block].banks = 1 }
+                for block in files[i].run { pool.blocks[block].dirtyPages = 0 }
             }
             #endif
             guard restored else {

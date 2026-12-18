@@ -945,7 +945,30 @@ struct PackagePoolTests {
         }
     }
 
+    private static func pageWrites() {
+        var pool = PackagePool()
+        let index = DataVolume.firstSlot
+        pool.claim(index, 2..<5)
+        for i in 2..<5 {
+            precondition(pool.blocks[i].dirtyPages == .max)
+            pool.blocks[i].dirtyPages = 0
+        }
+        pool.invalidate(2, 4096..<8192)
+        pool.invalidate(2, 65535..<65537)
+        pool.invalidate(2, 65536 + 8191 ..< 3 * 65536)
+        precondition(!pool.dirty(2 * 16) && pool.dirty(2 * 16 + 1))
+        precondition(pool.blocks[2].dirtyPages == 0x8002)
+        precondition(pool.blocks[3].dirtyPages == .max && pool.blocks[4].dirtyPages == .max)
+        pool.relocate(index, from: 2, to: 3, count: 3)
+        precondition(pool.blocks[2].owner == nil && pool.blocks[3].dirtyPages == 0x8002)
+        pool.relocate(index, from: 3, to: 1, count: 3)
+        precondition(pool.blocks[4].owner == nil && pool.blocks[5].owner == nil)
+        precondition(pool.blocks[1].dirtyPages == 0x8002 && pool.blocks[3].owner == index)
+        pool.release(index, 1..<4)
+    }
+
     static func main() throws {
+        pageWrites()
         let path = URL(fileURLWithPath: CommandLine.arguments[1])
         VirtioBlock.fixture = try Data(contentsOf: path, options: .alwaysMapped)
         if CommandLine.arguments.last == "--dirty-move" { movedDirty() }

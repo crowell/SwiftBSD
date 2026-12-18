@@ -9,6 +9,8 @@ struct PackagePool {
         var slot: UInt32 = 0
         var owner: Int? { slot == 0 ? nil : Int(slot) - 1 }
         var banks: UInt8 = 0
+        // One bit per 4 KiB page in a native desktop cache block.
+        var dirtyPages: UInt16 = 0
         var length: UInt32 = 0
         var checksum: UInt32 = 0
     }
@@ -21,7 +23,7 @@ struct PackagePool {
     mutating func claim(_ index: Int, _ range: Range<Int>) {
         for i in range {
             precondition(blocks[i].owner == nil)
-            blocks[i] = Block(slot: UInt32(index + 1))
+            blocks[i] = Block(slot: UInt32(index + 1), dirtyPages: .max)
         }
     }
 
@@ -38,7 +40,28 @@ struct PackagePool {
         if range.isEmpty { return }
         for i in (first + range.lowerBound / DataVolume.slotBytes)..<(first + Self.count(range.upperBound)) {
             blocks[i].banks = 0
+            let base = (i - first) * DataVolume.slotBytes
+            let low = max(0, range.lowerBound - base) / 4096
+            let high = (min(DataVolume.slotBytes, range.upperBound - base) - 1) / 4096
+            blocks[i].dirtyPages |= (UInt16.max << low) & (UInt16.max >> (15 - high))
         }
+    }
+
+    // Moving the cache does not invalidate native disk data. Preserve
+    // the exact dirty pages even for overlapping compaction moves.
+    mutating func relocate(_ owner: Int, from start: Int, to destination: Int, count: Int) {
+        guard start != destination else { return }
+        for n in 0..<count {
+            let step = start < destination ? count - 1 - n : n
+            let src = start + step, dst = destination + step
+            precondition(blocks[src].owner == owner && blocks[dst].owner == nil)
+            blocks[dst] = blocks[src]
+            blocks[src] = Block()
+        }
+    }
+
+    func dirty(_ page: Int) -> Bool {
+        blocks[page / 16].dirtyPages & (UInt16(1) << (page % 16)) != 0
     }
 
     private mutating func move(_ index: Int, to destination: Int,
@@ -47,8 +70,17 @@ struct PackagePool {
         if destination == start { return }
         let size = files[index].size
         let n = Self.count(size)
+        #if NATIVE_DISK
+        if NativeDesktop.active {
+            relocate(index, from: start, to: destination, count: n)
+        } else {
+            release(index, start..<(start + n))
+            claim(index, destination..<(destination + n))
+        }
+        #else
         release(index, start..<(start + n))
         claim(index, destination..<(destination + n))
+        #endif
         // Retain a mapped partial page's zero tail too. No guest task
         // can run between the memmove and the page table update.
         let mapped = files[index].pinned(index)

@@ -363,16 +363,24 @@ extension NativeFiles {
             return complete && valid
         }
         // Finish walking the pool before the caller can re-enter it.
+        // Fresh directories append their children consecutively during
+        // boot. Start at the earliest observed child, including existing
+        // entries and slots reused after an unlink. This avoids rescanning
+        // every earlier package entry once for each new directory.
+        var lower = unsafe used
         guard BaseImage.path(parent, { path in
             unsafe pool?.visit(in: path, read: VirtioBlock.readRoot) { name, file in
                 if let base = pinnedEntry(parent, name) { pinned(base); return true }
-                if find(parent, name) != nil { return true }
-                valid = register(name, metadata(file, parent)) != nil
-                return valid
+                guard let i = find(parent, name) ?? register(name, metadata(file, parent)) else {
+                    valid = false
+                    return false
+                }
+                lower = min(lower, i - first)
+                return true
             } == true
         }) == true, valid else { return false }
         let count = unsafe used
-        for n in 0..<count {
+        for n in lower..<count {
             let item = unsafe entries[n]
             if item.file?.parent != parent { continue }
             if !body(item.leaf.bytes.span.extracting(0..<item.leaf.count), first + n) { break }

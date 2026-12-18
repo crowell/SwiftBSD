@@ -225,20 +225,25 @@ enum NativeDesktop {
         if file.linked != nil || file.isSymlink { return true }
         if !file.isDirectory && file.extent >= 0 {
             let start = DataVolume.offset(file.backing(i))
-            // The existing mmap and write paths invalidate individual
-            // cache blocks. Coalesce consecutive dirty blocks, leaving
-            // untouched database pages out of the ZFS log.
+            // SQLite frequently changes one page in a much larger extent.
+            // Coalesce adjacent dirty pages, clipping the last at EOF.
             let range = file.run
-            var cursor = range.lowerBound
-            while cursor < range.upperBound {
-                if pool.blocks[cursor].banks != 0 { cursor += 1; continue }
+            let base = range.lowerBound * 16
+            let end = base + (file.size + 4095) / 4096
+            var cursor = base
+            while cursor < end {
+                if cursor % 16 == 0 && pool.blocks[cursor / 16].dirtyPages == 0 {
+                    cursor += 16
+                    continue
+                }
+                if !pool.dirty(cursor) { cursor += 1; continue }
                 let first = cursor
-                while cursor < range.upperBound && pool.blocks[cursor].banks == 0 { cursor += 1 }
-                let low = (first - range.lowerBound) * DataVolume.slotBytes
-                let high = min(file.size, (cursor - range.lowerBound) * DataVolume.slotBytes)
+                while cursor < end && pool.dirty(cursor) { cursor += 1 }
+                let low = (first - base) * 4096
+                let high = min(file.size, (cursor - base) * 4096)
                 guard bytes.withBytes((start + low)..<(start + high), { write(id, offset: low, $0) }) else { return false }
-                for block in first..<cursor { pool.blocks[block].banks = 1 }
             }
+            for block in range { pool.blocks[block].dirtyPages = 0 }
             if NativeFiles.stat(id)?.size != UInt64(file.size) && !NativeFiles.truncate(id, size: UInt64(file.size)) {
                 return false
             }
