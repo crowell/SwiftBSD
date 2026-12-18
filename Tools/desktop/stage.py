@@ -178,7 +178,7 @@ def desktop_config(nodes, output, autostart=False, *, provenance=None, cron=Fals
             b'<p>In Terminal, run <code>pkg install neovim</code> or '
             b'<code>pkg install firefox</code>. The FreeBSD quarterly mirror needs Internet access.</p>'
             b'<h2>Keep your work</h2>'
-            b'<p>Your home directory and packages live on the data disk. To shut down, run '
+            b'<p>Files in <code>/data/home</code> and installed packages survive a reboot. To shut down, run '
             b'<code>sync &amp;&amp; /sbin/reboot -pq</code>.</p>'
             b'<p>This preview runs as root. Use trusted code and test data.</p>'
             b'<a href="about.html">About this browser</a> &nbsp; '
