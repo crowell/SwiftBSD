@@ -25,6 +25,8 @@ TESTS = {
 WAIT_VARIANTS = ("waitpid waitid wait3 wait4 wait6 waitpid_options waitid_options "
                  "wait3_options wait4_options wait6_options")
 LIBC = {
+    "chroot": "",
+    "getlogin": "",
     "getrusage": "getrusage_err getrusage_sig",
     "getitimer": "getitimer_empty getitimer_err setitimer_basic setitimer_err setitimer_old",
     "setrlimit": "setrlimit_current setrlimit_err setrlimit_nofile_1",
@@ -138,6 +140,21 @@ KERN = {
 }
 # These sys/kern binaries ship under their bare names without a _test suffix.
 KERN_PROCESS = {
+    # sys/kern/timerfd is installed without a _test suffix. The performance
+    # case requires SMP. argument_checks uses uninitialized times at line 499
+    # after a failed gettime. Tests/abi/timerfd.c checks initialized inputs.
+    "timerfd": (
+        "timerfd__many_timers timerfd__simple_timer timerfd__simple_periodic_timer "
+        "timerfd__complex_periodic_timer timerfd__reset_periodic_timer "
+        "timerfd__reenable_periodic_timer timerfd__expire_five timerfd__simple_gettime "
+        "timerfd__simple_blocking_periodic_timer timerfd__upgrade_simple_to_complex "
+        "timerfd__absolute_timer timerfd__absolute_timer_in_the_past timerfd__reset_absolute "
+        "timerfd__argument_overflow timerfd__short_evfilt_timer_timeout "
+        "timerfd__unmodified_errno timerfd__reset_to_very_long timerfd__missed_events "
+        "timerfd_root__zero_read_on_abs_realtime timerfd_root__read_on_abs_realtime_no_interval "
+        "timerfd_root__cancel_on_set timerfd_root__cancel_on_set_init "
+        "timerfd_root__clock_change_notification timerfd_root__advance_time_no_cancel"
+    ),
     "basic_signal": "signal_test",
     "kill_zombie": "kill_zombie",
     "sigaltstack": "ss_onstack",
@@ -165,6 +182,24 @@ GROUPS = (("lib/libc/sys", LIBC), ("lib/libc/c063", C063), ("lib/libthr", LIBTHR
 CASES = {name: cases for _, group in GROUPS for name, cases in group.items()}
 if len(CASES) != sum(len(group) for _, group in GROUPS):
     raise ValueError("Two upstream test binaries share a guest name")
+
+
+# Respect the require.user metadata when invoking ATF without Kyua.
+# mkdir_perm and unlink_perm require a writable root. The native chroot
+# probe checks both in a disposable tree on the writable test volume.
+UNPRIVILEGED = {
+    "access": "access_access",
+    "chroot": "chroot_perm",
+    "getlogin": "setlogin_perm",
+    "link": "link_perm",
+    "mkfifo": "mkfifo_perm",
+    "mknod": "mknod_perm",
+    "setrlimit": "setrlimit_nproc setrlimit_perm",
+    "setuid": "setuid_perm",
+    "truncate": "ftruncate_err truncate_err",
+    "o_search": ("o_search_perm1 o_search_perm2 o_search_unpriv_flag1 o_search_unpriv_flag2 "
+                 "o_search_nord o_search_revokex"),
+}
 
 
 def programs(cpu, directory):
@@ -200,10 +235,18 @@ def driver(prefix, *, ufs=False):
               '"incorrectly returns 0 instead of EINVAL on ufs:"*) xfail=$((xfail + 1)) ;;'] if ufs else [])
     lines = ["#!/bin/sh", "ulimit -c 0", "export __RUNNING_INSIDE_ATF_RUN=internal-yes-value",
              "failed=0 passed=0 xfail=0", "cd /tmp || exit 2",
-             "run() {", '    prog="$1"; shift', '    for name do',
+             "run() {", '    user="$1"; prog="$2"; shift 2', '    for name do',
              '        echo "BEGIN $prog:$name"',
              '        mkdir work && cd work || exit 2',
-             f'        {prefix}/atf-"$prog" -r result "$name"',
+             '        if [ "$user" = nobody ]; then',
+             '            chown 65534:65534 . || exit 2',
+             '            src=""',
+             '            if [ "$name" = truncate_err ]; then src="-s /tmp"; fi',
+             '            chroot -u 65534 -g 65534 -G 65534 / /bin/sh -c '
+             f"""'cd /tmp/work && exec "$@"' sh {prefix}/atf-"$prog" $src -r result "$name" """,
+             '        else',
+             f'            {prefix}/atf-"$prog" -r result "$name"',
+             '        fi',
              '        rc=$?', '        result=$(cat result)',
              '        echo "ATF $prog:$name $rc $result"',
              '        case "$prog:$name:$rc:$result" in',
@@ -214,8 +257,17 @@ def driver(prefix, *, ufs=False):
              '        esac',
              '        cd .. && rm -rf work || exit 2',
              '    done', '}']
-    lines.extend(f"run {name} {cases}" for name, cases in CASES.items())
-    count = sum(len(names.split()) for names in CASES.values())
+    # The ATF source directory must be writable as a filesystem, with a
+    # root-owned non-writable fixture, so truncate fails with EACCES.
+    if prefix != "/tmp":
+        lines.append(f"ln -s {prefix}/atf-truncate /tmp/atf-truncate || exit 2")
+    lines.append("touch /tmp/truncate_test.root_owned && chmod 0644 /tmp/truncate_test.root_owned || exit 2")
+    count = 0
+    for user, group in (("root", CASES), ("nobody", UNPRIVILEGED)):
+        for name, cases in group.items():
+            if cases:
+                lines.append(f"run {user} {name} {cases}")
+                count += len(cases.split())
     lines += ['echo "ATF $passed passed, $xfail expected failure, failure flag $failed"',
               f'[ "$failed" = 0 ] && [ "$((passed + xfail))" = {count} ] || exit 1',
               'echo "atf probe passed"']

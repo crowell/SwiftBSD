@@ -44,6 +44,17 @@ child(int test, const char *program)
         fexecve(image, args, env);
         CHECK(0);
     }
+    if (test == 4) {
+        // The installer media has a read-only root. Run these permission
+        // checks against the writable test filesystem on both kernels.
+        CHECK(close(fd) == 0 && chroot("box") == 0 && chdir("/") == 0);
+        CHECK(mkdir("/usr", 0755) == 0 && mkdir("/etc", 0755) == 0);
+        CHECK(mkdir("/root", 0700) == 0 && setuid(65534) == 0);
+        CHECK(mkdir("/usr/missing", 0500) == -1 && errno == EACCES);
+        CHECK(unlink("/etc") == -1 && (errno == EACCES || errno == EPERM));
+        CHECK(unlink("/root/.profile") == -1 && errno == EACCES);
+        return 0;
+    }
     int outside = open(".", O_RDONLY | O_DIRECTORY);
     CHECK(outside >= 0);
     CHECK((test == 2 ? chroot("box") : fchroot(fd)) == 0);
@@ -91,7 +102,7 @@ main(int argc, char **argv)
     CHECK(fchroot(-1) == -1 && errno == EBADF);
     int file = open("/bin/sh", O_RDONLY);
     CHECK(file >= 0 && fchroot(file) == -1 && errno == ENOTDIR && close(file) == 0);
-    for (int test = 0; test < 4; ++test) {
+    for (int test = 0; test < 5; ++test) {
         pid_t pid = fork();
         CHECK(pid >= 0);
         if (pid == 0)
@@ -100,6 +111,7 @@ main(int argc, char **argv)
         CHECK(waitpid(pid, &status, 0) == pid && status == 0);
     }
     CHECK(unlink("box/sub/rel") == 0 && unlink("box/abs") == 0 && unlink("box/missing") == 0);
+    CHECK(rmdir("box/usr") == 0 && rmdir("box/etc") == 0 && rmdir("box/root") == 0);
     CHECK(rmdir("box/sub") == 0 && rmdir("box") == 0 && chdir("/") == 0 && rmdir(work) == 0);
     puts("chroot probe passed");
     return 0;

@@ -495,7 +495,7 @@ temporary services to host loopback and resolve a test name inside the guest.
   [the design notes](DESIGN.md).
 * One CPU runs up to 17 processes with 19 descriptors each in ordinary
   profiles, 32 processes in Xfce and 64 in Xfce with packages. Both
-  desktops allow 256 descriptors per process and share 768 open file
+  desktops allow 384 descriptors per process and share 768 open file
   descriptions. The frame pools are 256 MiB for ordinary boots, 640 MiB
   for Xfce and 3,840 MiB for Xfce with packages at the launcher's default
   RAM size. On amd64, PIDs above 32 need a free 4 MiB table region each

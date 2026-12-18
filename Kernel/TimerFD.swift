@@ -43,7 +43,10 @@ struct TimerFD {
     private var wall = false
     private var notifyJump = false
     private var cancelOnSet = false
-    private var interrupted: ResultCode?
+    // sys_timerfd.c sets TFD_READ after reporting a clock jump. In that
+    // state poll and kevent suppress readiness until the next read or arm.
+    private enum Jump { case none, cancelled, zeroRead, read }
+    private var jump = Jump.none
     private var times = FileTimes()
     private var expiration: FileTime?
     private var interval = FileTime()
@@ -68,8 +71,8 @@ struct TimerFD {
         guard notifyJump else { return }
         refresh(wall ? old : now)
         guard expiration != nil else { return }
-        if cancelOnSet { interrupted = .error(85) } // ECANCELED
-        else if new.before(old) { interrupted = .value(0) } // FreeBSD TFD_ZREAD
+        if cancelOnSet { jump = .cancelled }
+        else if new.before(old) { jump = .zeroRead }
         revision &+= 1
     }
 
@@ -93,6 +96,7 @@ struct TimerFD {
     }
 
     mutating func sample() -> Sample {
+        if jump == .read { return Sample(count: 0, revision: revision, deadline: nil) }
         refresh(now)
         var deadline: UInt64?
         if let expiration {
@@ -110,8 +114,12 @@ struct TimerFD {
     mutating func consume() -> ResultCode {
         refresh(now)
         if let time = FileTime.now { times.access = time }
-        defer { count = 0; interrupted = nil }
-        if let interrupted { return interrupted }
+        defer { count = 0 }
+        if jump == .cancelled || jump == .zeroRead {
+            defer { jump = .read }
+            return jump == .cancelled ? .error(85) : .value(0)
+        }
+        jump = .none
         return count == 0 ? .error(35) : .value(count)
     }
 
@@ -124,13 +132,13 @@ struct TimerFD {
             wall = realtime && absolute
             notifyJump = wall
             cancelOnSet = wall && cancel
-            let pending = interrupted
-            interrupted = nil
+            let pending = jump
+            jump = .none
             expiration = set.value.zero ? nil : absolute ? set.value : now.plus(set.value)
             count = 0
             revision &+= 1
             if let when = FileTime.now { times.touch(when) }
-            if wall, !set.value.zero, case .error(85) = pending { return .error(85) }
+            if wall, !set.value.zero, pending == .cancelled { return .error(85) }
             if output == 0 { return .value(0) }
         }
         return UserSpace.write(output, 32) { data in

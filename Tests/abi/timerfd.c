@@ -74,6 +74,21 @@ main(void)
     CHECK(event.filter == EVFILT_READ && !(event.flags & EV_ERROR) && event.data == 1);
     CHECK(close(q) == 0 && close(fd) == 0 && close(alias) == 0);
 
+    // Validate initialized inputs on a closed descriptor. A failed
+    // gettime does not initialize its output. Invalid times take priority
+    // over EBADF, but valid times on the same descriptor must yield EBADF.
+    struct itimerspec closed = {
+        .it_interval = { 0x7ffda48, 0x7ffdac8 },
+        .it_value = { 0x2024740, 0x2024740 }
+    };
+    CHECK(timerfd_gettime(fd, &closed) == -1 && errno == EBADF);
+    CHECK(timerfd_settime(fd, 0, &closed, NULL) == -1 && errno == EBADF);
+    closed.it_interval.tv_nsec = 1000000000;
+    CHECK(timerfd_settime(fd, 0, &closed, NULL) == -1 && errno == EINVAL);
+    closed.it_interval.tv_nsec = 0;
+    closed.it_value.tv_sec = -1;
+    CHECK(timerfd_settime(fd, 0, &closed, NULL) == -1 && errno == EINVAL);
+
     // Absolute realtime in the past counts missed periods in one read.
     fd = timerfd_create(CLOCK_REALTIME, 0);
     CHECK(fd >= 0);

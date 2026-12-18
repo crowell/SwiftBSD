@@ -346,7 +346,7 @@ user time and total CPU time respectively. Alternate signal stacks and CPU
 contexts are per thread.
 Both libthr and the signal machinery run on one CPU.
 
-The resource limits below describe the ordinary profiles. Xfce has 256
+The resource limits below describe the ordinary profiles. Xfce has 384
 descriptors per process, 768 shared open descriptions, 192 pipe pairs and
 128 temporary entries of up to 128 KiB each. Xfce without packages has
 32 process slots. Its extra leaf tables occupy MiB 33 through 47 relative

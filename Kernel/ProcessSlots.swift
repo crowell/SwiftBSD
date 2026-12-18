@@ -1,7 +1,8 @@
 // One process slot holds a thread per PID. The remaining threads share
 // the peer pool. IPC waiters must cover both, including sleeping senders.
 #if XFCE
-typealias DescriptorSlots<Element> = InlineArray<256, Element>
+// 384 descriptors at 16 bytes keep the per-process array at 6 KiB.
+typealias DescriptorSlots<Element> = InlineArray<384, Element>
 typealias OpenFileSlots<Element> = InlineArray<768, Element>
 typealias PeerSlots<Element> = InlineArray<384, Element>
 #if PACKAGES

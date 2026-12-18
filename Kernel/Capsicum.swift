@@ -5,10 +5,18 @@ struct Capability {
     private static let secondTag: UInt64 = 1 << 58
     private static let primary: UInt64 = (1 << 44) - 1
     private static let secondary: UInt64 = (1 << 25) - 1
-    private var first = primary
-    // Only 25 bits of the second ABI word are rights. Keep the tag at
-    // the copyin/copyout boundary so a descriptor can fit in 24 bytes.
+    // The two ABI words carry 44 and 25 rights. Keep the tags at the
+    // syscall boundary and store the masks in 10 bytes, aligned to four.
+    private var firstLow = UInt32(truncatingIfNeeded: primary)
     private var second = UInt32(secondary)
+    private var firstHigh = UInt16(primary >> 32)
+    private var first: UInt64 {
+        get { UInt64(firstLow) | (UInt64(firstHigh) << 32) }
+        set {
+            firstLow = UInt32(truncatingIfNeeded: newValue)
+            firstHigh = UInt16(newValue >> 32)
+        }
+    }
     private var fcntls: UInt8 = 0x78
     // Zero means unrestricted. One means no ioctl. Other values index
     // immutable lists in a shared bank, so fork never copies a 2 KiB list.

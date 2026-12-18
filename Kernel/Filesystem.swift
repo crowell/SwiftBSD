@@ -1390,11 +1390,26 @@ struct Filesystem {
     }
 
     private struct Descriptor {
-        let slot: Int
-        var capability = Capability()
+        var capability: Capability
+        private let index: UInt16
         var closeOnExec: Bool
-        var closeOnFork = false
+        var closeOnFork: Bool
+
+        // The shared table has at most 768 entries. Preserve Int for all
+        // indexing and narrow only a kernel-allocated slot, never a user fd.
+        var slot: Int { Int(index) }
+
+        init(slot: Int, capability: Capability = Capability(), closeOnExec: Bool, closeOnFork: Bool = false) {
+            self.capability = capability
+            index = UInt16(slot)
+            self.closeOnExec = closeOnExec
+            self.closeOnFork = closeOnFork
+        }
     }
+
+    #if !hasFeature(Embedded)
+    static var descriptorStride: Int { MemoryLayout<Descriptor?>.stride }
+    #endif
 
     private struct ProcessDescription {
         var opens = 1
@@ -5527,7 +5542,12 @@ struct Filesystem {
             if case .error = result { return result }
         } else {
             guard uid == 0 || uid == attributes.uid else { return .error(1) }
-            let mask: UInt64 = entry.device ? 0o7777 : entry.directory != nil ? 0o1777 : 0o777
+            if uid != 0 && entry.directory == nil && value & 0o1000 != 0 {
+                return .error(79) // EFTYPE, PRIV_VFS_STICKYFILE
+            }
+            // Persistent non-directories only store the low nine bits.
+            let sticky = entry.directory != nil || entry.temporaryIndex.map { !Table.onDisk($0) } == true
+            let mask: UInt64 = entry.device ? 0o7777 : sticky ? 0o1777 : 0o777
             attributes.mode = value & mask
         }
         if let i = entry.temporaryIndex {

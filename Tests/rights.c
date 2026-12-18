@@ -150,16 +150,16 @@ main(void)
         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)
     };
     CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, pair) == 0);
-    // Cross three LP64 fd_mask boundaries. The low and high aliases
+    // Cross five LP64 fd_mask boundaries. The low and high aliases
     // must both be reported, then both clear when the byte is consumed.
     struct rlimit limit;
     int ceiling;
     size_t length = sizeof(ceiling);
-    CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur >= 256);
+    CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur >= 384);
     CHECK(sysctlbyname("kern.maxfilesperproc", &ceiling, &length, NULL, 0) == 0);
-    CHECK(length == sizeof(ceiling) && ceiling >= 256);
-    int high = fcntl(pair[0], F_DUPFD_CLOEXEC, 255);
-    CHECK(high == 255 && fcntl(high, F_GETFD) == FD_CLOEXEC);
+    CHECK(length == sizeof(ceiling) && ceiling >= 384);
+    int high = fcntl(pair[0], F_DUPFD_CLOEXEC, 383);
+    CHECK(high == 383 && fcntl(high, F_GETFD) == FD_CLOEXEC);
     CHECK(write(pair[1], "x", 1) == 1);
     fd_set set;
     FD_ZERO(&set);
@@ -174,7 +174,21 @@ main(void)
     struct timespec instant = {0};
     CHECK(pselect(high + 1, &set, NULL, NULL, &instant, NULL) == 0);
     CHECK(!FD_ISSET(pair[0], &set) && !FD_ISSET(high, &set));
-    CHECK(close(high) == 0);
+    // Round-trip both sides of bit 32 and each mask's highest right
+    // through a restricted high-numbered descriptor and its alias.
+    cap_rights_t subset, observed;
+    cap_rights_init(&subset, CAP_READ, CAP_CONNECT, CAP_GETPEERNAME,
+        CAP_FCHROOT, CAP_PTRACE, CAP_FCNTL);
+    CHECK(cap_rights_limit(high, &subset) == 0);
+    CHECK(cap_fcntls_limit(high, CAP_FCNTL_GETFL) == 0);
+    int alias = dup(high);
+    CHECK(alias >= 0 && cap_rights_get(alias, &observed) == 0);
+    CHECK(memcmp(&subset, &observed, sizeof(subset)) == 0);
+    uint32_t allowed;
+    CHECK(cap_fcntls_get(alias, &allowed) == 0 && allowed == CAP_FCNTL_GETFL);
+    cap_rights_set(&observed, CAP_WRITE);
+    CHECK(cap_rights_limit(alias, &observed) == -1 && errno == ENOTCAPABLE);
+    CHECK(close(alias) == 0 && close(high) == 0);
     FD_SET(high, &set);
     CHECK(select(high + 1, &set, NULL, NULL, &zero) == -1 && errno == EBADF);
 
