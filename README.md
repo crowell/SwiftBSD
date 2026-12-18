@@ -107,13 +107,25 @@ firefox --version
 ```
 
 The Firefox install test covers dependencies, hard links, service accounts
-and checksums across a cold boot on both CPUs. On ARM64, the FreeBSD Firefox
-package has displayed a local page in Xfce. Try
-`firefox /usr/local/share/swiftbsd/index.html` in Xfce Terminal.
-Use a package desktop with the updated kernel and a fresh boot after
-installing libraries. Browser subprocesses can still exhaust resources.
-The [desktop tests](Tools/desktop/README.md) include a separate check
-for an actual painted page.
+and checksums across a cold boot on both CPUs. After installing Firefox,
+restart with the same disk. This opens Xfce Terminal and the guest's Firefox
+on the local desktop page.
+
+```sh
+python3 Tools/run.py --packages --firefox --fetch
+```
+
+Include your original `--data-disk PATH` and `--arch` if you used them.
+The launcher leaves a missing installation to the guest's package manager.
+Both architectures have displayed a local page, opened a second tab and
+returned to the original tab in the FreeBSD browser. ARM64 has also
+rendered the FreeBSD homepage over HTTPS. Browser subprocesses can still
+exhaust resources. To repeat the [desktop acceptance test](Tools/desktop/README.md)
+on a disposable disk, run
+
+```sh
+python3 Tools/run.py --packages --smoke --online-firefox --firefox-gui --fetch
+```
 
 The base remains read-only. Package files can cover bundled files,
 and removing those copies reveals the originals. FreeBSD service

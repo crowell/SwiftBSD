@@ -165,6 +165,26 @@ class Runner(unittest.TestCase):
         self.assertNotIn("--hold", launch)
         self.assertNotIn("--data-disk", launch)
 
+    def test_installed_browser_and_cold_boot_test_are_separate(self):
+        for arch in ("arm64", "x86_64"):
+            args = run.parse(["--arch", arch, "--packages", "--firefox", "--data-disk", "browser.raw"])
+            _, launch = run.boot(args, "qemu", "make")
+            self.assertIn("--firefox", launch)
+            self.assertIn("--hold", launch)
+            self.assertIn("--online", launch)
+            self.assertNotIn("--online-firefox", launch)
+            self.assertTrue(launch[launch.index("--data-disk") + 1].endswith("browser.raw"))
+        args = run.parse(["--packages", "--smoke", "--online-firefox", "--firefox-gui"])
+        _, launch = run.boot(args, "qemu", "make")
+        self.assertIn("--firefox-gui", launch)
+        self.assertNotIn("--hold", launch)
+        self.assertNotIn("--data-disk", launch)
+        for flags in (["--firefox"], ["--packages", "--smoke", "--firefox"],
+                      ["--packages", "--firefox-gui"],
+                      ["--packages", "--smoke", "--online-firefox", "--firefox-gui", "--apps"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                run.parse(flags)
+
     def test_apps_with_and_without_a_window(self):
         for options in (["--apps"], ["--apps", "--system", "--smoke"]):
             args = run.parse(options)

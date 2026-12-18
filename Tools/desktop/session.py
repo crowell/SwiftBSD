@@ -199,6 +199,20 @@ def local_server(stack):
     return server
 
 
+def launch_firefox(c, directory, *, terminal_open):
+    if not terminal_open:
+        c.send("xfce4-terminal --disable-server --geometry=60x14+445+405 &")
+        windows(c, directory, lambda tree: b'"Xfce4-terminal")' in tree, "Xfce Terminal")
+    # This mode never installs packages or replaces an existing profile.
+    installed = c.run("if test -x /usr/local/bin/firefox; then echo browser-installed; fi", quiet=True)
+    if b"\nbrowser-installed\n" not in installed:
+        print("Firefox is missing on this disk. In Xfce Terminal run pkg install firefox, "
+              "then restart the guest.", flush=True)
+        return
+    c.send("firefox /usr/local/share/swiftbsd/index.html &")
+    print("Starting the installed Firefox with the guest's desktop page.", flush=True)
+
+
 def firefox_window(tree, title):
     # Use the client's absolute screen position after Xfwm reparents it.
     # Firefox also creates an unmapped 10x10 startup window.

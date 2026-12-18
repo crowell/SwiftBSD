@@ -381,6 +381,9 @@ def graphics(console, directory, args, http=None):
         if args.apps:
             from session import open_desktop_apps
             open_desktop_apps(console, directory, interactive=args.hold)
+        if args.hold and args.firefox:
+            from session import launch_firefox
+            launch_firefox(console, directory, terminal_open=args.apps)
         if args.packages and not args.hold and not args.reopen:
             # Grow in 64 KiB writes past the former 16 MiB limit.
             # A nonzero first byte detects lost data during relocation.
@@ -602,6 +605,8 @@ def main():
     parser.add_argument("--online", action="store_true")
     parser.add_argument("--online-firefox", action="store_true",
                         help="install Firefox, verify packages and restart Xfce after a cold boot")
+    parser.add_argument("--firefox", action="store_true",
+                        help="with --packages --hold, launch the guest's installed Firefox and a terminal")
     parser.add_argument("--firefox-gui", action="store_true",
                         help="after --online-firefox, check the browser window and local page pixels")
     parser.add_argument("--packages", action="store_true", help="use the Xfce package image and persistent disk")
@@ -611,6 +616,8 @@ def main():
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--qemu")
     args = parser.parse_args()
+    if args.firefox and (not args.packages or not args.hold):
+        parser.error("--firefox requires --packages --hold")
     if args.firefox_gui and (not args.online_firefox or args.apps):
         parser.error("--firefox-gui requires --online-firefox without --apps")
     if args.online_firefox:

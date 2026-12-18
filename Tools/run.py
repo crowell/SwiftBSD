@@ -48,6 +48,10 @@ def parse(argv):
                         help="interactive --system or --packages disk, never automatically expanded")
     parser.add_argument("--doctor", action="store_true",
                         help="check prerequisites only, never install, download, build or boot")
+    parser.add_argument("--firefox", action="store_true",
+                        help="with --packages, open Xfce Terminal and the guest's installed Firefox")
+    parser.add_argument("--firefox-gui", action="store_true",
+                        help="with --online-firefox, test rendered pages and tabs on the second boot")
     parser.add_argument("--apps", action="store_true",
                         help="open Dillo and Xfce Terminal together on the desktop")
     parser.add_argument("--smoke", action="store_true",
@@ -64,6 +68,10 @@ def parse(argv):
     args = parser.parse_args(argv)
     apple = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
     args.arch = args.arch or ("arm64" if apple else "x86_64")
+    if args.firefox and (not args.packages or args.smoke):
+        parser.error("--firefox requires an interactive --packages desktop")
+    if args.firefox_gui and (not args.online_firefox or args.apps):
+        parser.error("--firefox-gui requires --online-firefox without --apps")
     if args.online_firefox:
         if not args.smoke or not args.packages:
             parser.error("--online-firefox requires --packages --smoke")
@@ -245,6 +253,10 @@ def boot(args, qemu, make):
             launch.append("--online-firefox" if args.online_firefox else "--online")
     if args.apps:
         launch.append("--apps")
+    if args.firefox:
+        launch.append("--firefox")
+    if args.firefox_gui:
+        launch.append("--firefox-gui")
     if not args.smoke:
         launch.append("--hold")
         if args.system:

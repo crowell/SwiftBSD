@@ -45,6 +45,9 @@ quarterly, selects its own mirrors and checks repository signatures.
 Select `--local` for the small offline repository. Headless tests use
 that repository unless explicitly started with `--online` or `--online-firefox`.
 
+On a disk with Firefox already installed, `python3 Tools/run.py --packages --firefox`
+starts Firefox and Terminal. Add `--apps` to open Dillo too.
+
 To test Firefox on a disposable package desktop, run
 `python3 Tools/desktop/smoke.py arm64 --accel hvf --packages --online-firefox --firefox-gui`
 after building the package kernel and image. On amd64 use `x86_64 --accel tcg`.
