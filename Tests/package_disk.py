@@ -365,11 +365,13 @@ def test(driver, pool=None):
             assert "usable generation 1" in tool(v2, "--packages", "--check")
             publish(disk, table, b"x" * 1023)
             assert "usable generation 2" in tool(v2, "--packages", "--check")
+            assert "usable generation 2" in tool(v2, "--packages")
             # Damage the last payload byte, preserving the header and table.
             disk.seek((160 << 20) + 130 * 512 + (9 << 20) - 1)
             disk.write(b"\0")
             disk.flush()
             assert "usable generation 1" in tool(v2, "--packages", "--check")
+            assert "usable generation 1" in tool(v2, "--packages")
             disk.seek(512)
             disk.write(bytes(512))
             disk.flush()

@@ -224,8 +224,23 @@ def generation(disk, start, layout=DATA, *, copy_to=None):
     return gen
 
 
+def boot_generation(disk, layout):
+    """Validate the newest usable bank, falling back exactly as mount does."""
+    def hint(start):
+        # The generation field controls read order only. generation()
+        # rechecks the entire header, directory and payload before use.
+        disk.seek(start * 512 + 8)
+        return int.from_bytes(disk.read(8), "little")
+
+    for start in sorted(layout.starts, key=hint, reverse=True):
+        valid = generation(disk, start, layout)
+        if valid:
+            return valid
+    return 0
+
+
 @contextmanager
-def checked(path, layout, *, migrating=False):
+def checked(path, layout, *, migrating=False, boot=False):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise SystemExit(f"Refusing non-disk path {path}")
@@ -244,14 +259,18 @@ def checked(path, layout, *, migrating=False):
             fcntl.lockf(disk, fcntl.LOCK_SH | fcntl.LOCK_NB)
         if not os.path.samestat(info, os.fstat(disk.fileno())) or disk.read(512) != layout.identity:
             raise SystemExit(f"Unrecognized SwiftBSD data disk {path}")
-        banks = [generation(disk, sector, layout) for sector in layout.starts]
+        # Explicit --check and migration always inspect both snapshots.
+        if boot and not migrating:
+            banks = [boot_generation(disk, layout)]
+        else:
+            banks = [generation(disk, sector, layout) for sector in layout.starts]
         if not any(banks):
             raise SystemExit(f"No intact SwiftBSD snapshots on {path}. Original disk left unchanged.")
         yield disk, layout, banks, info
 
 
-def verify(path, layout=DATA):
-    with checked(path, layout) as (_, actual, banks, _):
+def verify(path, layout=DATA, *, boot=False):
+    with checked(path, layout, boot=boot) as (_, actual, banks, _):
         print(f"{path} verified, newest usable generation {max(banks)} ({actual.size >> 20} MiB)")
 
 
@@ -286,7 +305,7 @@ def expand(path, target, layout):
 def prepare(path, layout=DATA):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.path.lexists(path):
-        return verify(path, layout)
+        return verify(path, layout, boot=True)
     # Publish a complete, flushed image with an atomic no-replace link.
     # A crash before publication cannot expose a partially formatted disk.
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".swiftbsd-") as disk:
