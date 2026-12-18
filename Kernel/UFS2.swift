@@ -236,6 +236,10 @@ struct UFS2<Device: UFSBlockDevice> {
     // must discard the destination on failure, including any partial data.
     func read(_ file: UFSInode, offset: UInt64, into bytes: inout MutableSpan<UInt8>) -> Int? {
         guard file.regular || file.symlink else { return nil }
+        return readPayload(file, offset: offset, into: &bytes)
+    }
+
+    private func readPayload(_ file: UFSInode, offset: UInt64, into bytes: inout MutableSpan<UInt8>) -> Int? {
         guard offset < file.size else { return 0 }
         let count = Int(min(UInt64(bytes.count), file.size - offset))
         if file.symlink && file.size < 120 {
@@ -285,7 +289,22 @@ struct UFS2<Device: UFSBlockDevice> {
     // sys/ufs/ufs/dir.h. Entries never cross a DIRBLKSIZ boundary. A
     // callback returning false stops a successful walk, including . and ..
     func visit(_ directory: UFSInode, _ body: (Span<UInt8>, UInt64) -> Bool) -> Bool {
+        visit(directory, cached: Span(), body)
+    }
+
+    private func visit(_ directory: UFSInode, cached: Span<UInt8>,
+                       _ body: (Span<UInt8>, UInt64) -> Bool) -> Bool {
         guard directory.directory else { return false }
+        if !cached.isEmpty {
+            guard cached.count == directory.size else { return false }
+            var pos = 0
+            while pos < cached.count {
+                guard let more = entries(cached.extracting(pos..<(pos + 512)), body) else { return false }
+                if !more { return true }
+                pos += 512
+            }
+            return true
+        }
         var buffer = UFSSector(repeating: 0)
         var cache = Indirect()
         var base: UInt64 = 0
@@ -325,15 +344,62 @@ struct UFS2<Device: UFSBlockDevice> {
     }
 
     func lookup(_ directory: UFSInode, _ name: Span<UInt8>) -> UFSInode? {
+        lookup(directory, name, cached: Span())
+    }
+
+    private func lookup(_ directory: UFSInode, _ name: Span<UInt8>, cached: Span<UInt8>) -> UFSInode? {
         guard name.count > 0, name.count <= 255 else { return nil }
         var found: UInt64 = 0
-        guard visit(directory, { entry, number in
+        guard visit(directory, cached: cached, { entry, number in
             guard entry.count == name.count else { return true }
             for i in 0..<name.count where entry[i] != name[i] { return true }
             found = number
             return false
         }), found != 0 else { return nil }
         return stat(found)
+    }
+
+    // Manifest paths are grouped by directory. Keep a single directory only
+    // during the read-only EFI walk. Never share it with the writable mount.
+    struct BootReader {
+        private let fs: UFS2
+        private var parent: UFSInode?
+        private var prefix = InlineArray<1024, UInt8>(repeating: 0)
+        private var length = 0
+        private var data = InlineArray<65536, UInt8>(repeating: 0)
+
+        init(_ fs: UFS2) { self.fs = fs }
+
+        private func matches(_ path: Span<UInt8>) -> Bool {
+            guard path.count == length else { return false }
+            for i in 0..<length where prefix[i] != path[i] { return false }
+            return true
+        }
+
+        mutating func readExact(_ path: Span<UInt8>, into output: inout MutableSpan<UInt8>) -> Bool {
+            guard path.count > 1, path.count < 1024, path[0] == 47 else { return false }
+            var split = path.count
+            while path[split - 1] != 47 { split -= 1 }
+            let dir = path.extracting(0..<split)
+            if !matches(dir) {
+                guard let node = fs.lookup(dir), node.directory else { return false }
+                length = 0 // A failed refill may have overwritten the old directory.
+                if node.size <= data.count {
+                    let source = fs
+                    var buffer = data.mutableSpan._consumingExtracting(0..<Int(node.size))
+                    guard source.readPayload(node, offset: 0, into: &buffer) == Int(node.size) else { return false }
+                }
+                for i in 0..<split { prefix[i] = path[i] }
+                length = split
+                parent = node
+            }
+            guard let parent else { return false }
+            let count = parent.size <= data.count ? Int(parent.size) : 0
+            guard let node = fs.lookup(parent, path.extracting(split...), cached: data.span.extracting(0..<count)),
+                  let file = node.symlink ? fs.lookup(path) : node, file.regular,
+                  file.size == output.count else { return false }
+            return fs.read(file, offset: 0, into: &output) == Int(file.size)
+        }
     }
 
     // Absolute paths are local to this filesystem. Relative link targets

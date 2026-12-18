@@ -1,7 +1,7 @@
 // FreeBSD bsdinstall uses a 128-by-128 GPT, ESP first and UFS2 or
 // FreeBSD ZFS second. Optionally a third partition backs the desktop
 // package volume. Never derive a writable range solely from a type GUID.
-#if NATIVE_DISK
+#if NATIVE_DISK || NATIVE_BOOT_IO
 private extension Span where Element == UInt8 {
     func gptWord(_ i: Int) -> UInt64 {
         var value: UInt64 = 0

@@ -149,6 +149,25 @@ struct UFS2Tests {
             let tail = fs.lookup(path.utf8Span.span)!
             precondition(tail.inode == 34 && read(fs, tail, 1, 8) == Array("ello\n".utf8))
         }
+        var boot = UFS2.BootReader(fs)
+        var payload = [UInt8](repeating: 0, count: 6)
+        func load(_ path: String) -> Bool {
+            var target = payload.mutableSpan
+            return boot.readExact(path.utf8Span.span, into: &target)
+        }
+        precondition(load("/tail") && payload == Array("hello\n".utf8))
+        let cached = disk.reads
+        precondition(load("/tail") && disk.reads == cached + 2) // inode and data only
+        for path in ["/link", "/long", "/dir/tail", "/tail", "//./tail"] {
+            precondition(load(path) && payload == Array("hello\n".utf8))
+        }
+        for path in ["", "/", "tail", "/tail/", "/data", "/absent", "/loop", "/tail/child"] {
+            precondition(!load(path))
+        }
+        disk.failure = 185
+        precondition(!load("/dir/tail"))
+        disk.failure = nil
+        precondition(load("/tail"))
         let link = fs.lookup("/link".utf8Span.span, follow: false)!
         precondition(link.symlink && read(fs, link, 2, 4) == Array("il".utf8))
         for path in ["", "tail", "/missing", "/tail/", "/loop", "/tail/x",

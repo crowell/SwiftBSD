@@ -63,11 +63,8 @@ private func populate(_ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -
 public func bootFiles(_ context: UInt64, _ sectors: UInt64, _ transfer: ReadBlocks) -> UInt64 {
     let disk = BootPartition(sectors: sectors, context: context, transfer: transfer)
     if let ufs = UFS2(disk) {
-        let result = populate { path, bytes in
-            guard let file = ufs.lookup(path), file.regular, file.size == UInt64(bytes.count) else { return false }
-            let size = bytes.count
-            return ufs.read(file, offset: 0, into: &bytes) == size
-        }
+        var reader = UFS2.BootReader(ufs)
+        let result = populate { path, bytes in reader.readExact(path, into: &bytes) }
         #if NATIVE_DISK
         if result == 0 {
             unsafe BootIdentity.sectors = sectors

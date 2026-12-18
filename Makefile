@@ -748,6 +748,9 @@ test-virtio-block: .build/test-VirtioBlock
 	python3 -B Tests/virtio_block.py $<
 test: test-package-disk test-virtqueue test-virtio-block test-native-gpt
 
+.build/native-boot-io: Tests/NativeBootIO.swift Kernel/BaseImage.swift Kernel/NativeGPT.swift Kernel/UFS2.swift $(wildcard Kernel/ZFS*.swift) | .build
+	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_ROOT -DFULL_BASE -DNATIVE_BOOT_IO -module-cache-path .build/host-cache $^ -o $@
+
 .build/test-NativeGPT: Tests/NativeGPTTests.swift Kernel/NativeGPT.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-native-gpt

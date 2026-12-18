@@ -267,6 +267,46 @@ python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-ar
   layout. SATA and NVMe boot disks on physical PCs lack runtime drivers.
   The physical Intel installer remains an experimental console path.
 
+## Renew a SwiftBSD ZFS log
+
+After a clean guest shutdown, use the following command from the SwiftBSD
+checkout. Keep the original image as a backup. Choose a fresh output name
+and allow space for temporary copies. The tool needs a host Swift compiler,
+QEMU, qemu-img and matching FreeBSD 15.2 installer media. Use `--fetch`
+to obtain missing media.
+
+```sh
+python3 -B Tools/distribution/zfs_checkpoint.py --arch amd64 --fetch \
+  SwiftBSD-amd64-zfs.raw --output renewed.qcow2
+python3 -B Tools/distribution/desktop_boot.py --arch amd64 renewed.qcow2
+```
+
+Substitute `arm64` and the appropriate disk for an ARM guest. The example
+boots a desktop disk. For a console image use `boot_installed.py`. Input
+and output may each be a raw image or a standalone qcow2 file. Only use
+trusted SwiftBSD images. The tool gives FreeBSD the ZFS partition of a
+private copy, imports and replays the pool, scrubs it, primes a new log,
+exports and checks allocation accounting. It verifies the same pool and
+boot dataset and 1,024 free records before publishing the new file.
+Keep using the new path for subsequent boots. An old launcher still
+opens its original disk. This is an offline maintenance step.
+
+## Measure startup reads
+
+With the guest powered off, run the same Swift manifest walk against the
+raw image and the matching manifest from its desktop build.
+
+```sh
+make .build/native-boot-io
+.build/native-boot-io arm64 SwiftBSD-arm64-ufs.raw .build/natdesk/arm64-hvf/manifest.bin
+.build/native-boot-io amd64 SwiftBSD-amd64-zfs.raw .build/natdesk/amd64/manifest.bin
+```
+
+Compare `read_requests` and `read_bytes` on the same input before and after
+a change. They count calls to the root partition, including filesystem
+metadata. The GPT checks happen separately. `host_time` measures only the
+host-side file loading pass. Use the QEMU tests for time to login and Xfce.
+
 ## Boot contract and limitations
 
 * FreeBSD's unmodified `boot1.efi` runs from the ESP and loads SwiftBSD
