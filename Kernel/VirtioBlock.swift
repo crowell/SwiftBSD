@@ -205,6 +205,8 @@ enum VirtioBlock {
     nonisolated(unsafe) private static var disk = Driver()
     static var sectors: UInt64 { unsafe disk.capacity }
     #if NATIVE_DISK
+    enum Storage { case virtio, ahci, nvme }
+    static var transport: Storage { .virtio }
     static var ufsSource: String { "/dev/vtbd0p2" }
     static func attachRoot() -> NativeGPT? { unsafe disk.attach() }
     static func start() -> Bool { attachRoot() != nil && sectors != 0 }
