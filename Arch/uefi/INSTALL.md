@@ -89,7 +89,7 @@ The kernel validates the partition table, bounds and volume identity
 before enabling data writes. It also supports the original pair of separate
 boot and data disks.
 
-FreeBSD's [bsdinstall](https://cgit.freebsd.org/src/tree/usr.sbin/bsdinstall/scripts/auto)
-uses FreeBSD disk management, root filesystems and boot configuration.
-SwiftBSD currently needs its own EFI handoff and storage format. An ordinary
-FreeBSD UFS or ZFS installation cannot boot by replacing its kernel file.
+For a text login from a disk partitioned by FreeBSD's own installer, see
+[Install with bsdinstall](BSDINSTALL.md). That profile uses FreeBSD's
+boot1.efi and a SwiftBSD EFI handoff. Replacing just the kernel file on
+an existing FreeBSD installation is unsupported.

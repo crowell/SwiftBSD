@@ -96,6 +96,7 @@ def main():
     parser.add_argument("--login", action="store_true")
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--native", action="store_true")
+    parser.add_argument("--utm", action="store_true", help="use the bsdinstall UTM machine settings")
     parser.add_argument("--bus", choices=("virtio", "nvme", "sata"), default="virtio")
     parser.add_argument("--qemu", default=os.getenv("QEMU_X86", "qemu-system-x86_64"))
     parser.add_argument("--code", default=os.getenv("OVMF_CODE", firmware + "/edk2-x86_64-code.fd"))
@@ -104,12 +105,19 @@ def main():
     args = parser.parse_args()
     fmt = args.format or ("qcow2" if args.variables.startswith(firmware) else "raw")
     cpu = "Broadwell-noTSX,-hypervisor,-avx,-fsgsbase,-pcid,-tsc-deadline,-invpcid"
-    argv = [args.qemu, "-machine", "q35", "-nodefaults", "-cpu", cpu, "-accel", "tcg",
-            "-m", "2560M" if args.login else "1G", "-smp", "1", "-display", "none",
+    machine, ram = "q35", "2560M" if args.login else "1G"
+    if args.utm:
+        machine, cpu, ram = "q35,vmport=off", "max,-avx,-fsgsbase", "3584M"
+    argv = [args.qemu, "-machine", machine, "-nodefaults", "-cpu", cpu, "-accel", "tcg",
+            "-m", ram, "-smp", "1", "-display", "none",
             "-device", "VGA", "-serial", "none", "-monitor", "none", "-qmp", "stdio",
             "-nic", "none", "-no-reboot",
             "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=" + args.code,
             "-drive", f"if=pflash,unit=1,format={fmt},snapshot=on,file={args.variables}"]
+    if args.utm:
+        # QEMU honors the virtual power-off port when the hypervisor
+        # bit is visible. Keep the final screen available for QMP.
+        argv += ["-no-shutdown", "-device", "virtio-rng-pci"]
     if not args.image.is_file():
         parser.error("expected a regular disk image")
     device = {"virtio": "virtio-blk-pci", "nvme": "nvme,serial=SwiftBSD", "sata": "ide-hd,bus=ide.0"}

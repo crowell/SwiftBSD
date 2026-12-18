@@ -82,6 +82,21 @@ class UTMTests(unittest.TestCase):
         self.assertIn("-device virtio-blk-pci,disable-modern=on,addr=0x05,drive=driveSystem,bootindex=1", args)
         self.assertIn("-device virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0", args)
 
+    def test_bsdinstall(self):
+        with self.assertRaises(ValueError):
+            utm.create("arm64", self.bundle, self.root, bsdinstall=True)
+        with patch.object(utm.subprocess, "run"):
+            utm.create("amd64", self.bundle, self.root, bsdinstall=True)
+        config = plistlib.loads((self.bundle / "config.plist").read_bytes())
+        self.assertEqual(config["System"]["Target"], "q35")
+        self.assertEqual(config["System"]["MemorySize"], 3584)
+        self.assertEqual(config["Display"][0]["Hardware"], "VGA")
+        self.assertTrue(config["QEMU"]["PS2Controller"])
+        self.assertEqual(config["Network"], [])
+        args = config["QEMU"]["AdditionalArguments"]
+        self.assertIn("-nic none", args)
+        self.assertIn("-device virtio-blk-pci,drive=driveSystem,bootindex=1", args)
+
     def test_never_replace(self):
         self.bundle.mkdir()
         existing = self.bundle / "config.plist"

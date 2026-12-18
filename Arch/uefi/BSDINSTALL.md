@@ -1,0 +1,183 @@
+# Install SwiftBSD with FreeBSD 15.2 bsdinstall
+
+This experimental profile boots to a **text login**. It uses the FreeBSD
+installer and disk formats on amd64 and arm64. The interactive USB and optical
+installers target amd64 UEFI. Use the image builder below for either architecture.
+
+**Use a spare machine or VM with a disposable destination disk.** The
+installer erases the selected whole disk. Physical Intel hardware has yet
+to be validated. Keep any disks containing valuable data disconnected.
+The initial console account is root with an empty password. The supplied
+QEMU launcher disables networking and opens the installed disk read-only.
+
+## What works after installation
+
+FreeBSD GENERIC runs the installer. Its stock `bsdinstall script` creates
+a GPT, EFI system partition and either UFS2 or a single-disk ZFS pool,
+then extracts the matching `base.txz` and the SwiftBSD EFI program.
+The installed system runs the Swift kernel. Its FreeBSD userland runs
+`/sbin/init`, `/etc/rc`, getty, PAM, login and a shell.
+
+The boot reader selects the files needed by the login profile and copies
+them to a read-only memory filesystem. The full FreeBSD base is on the
+disk, but only this subset is visible at runtime. Temporary files and
+other runtime changes vanish on reboot. There is **no writable UFS or
+ZFS mount**, journal or ZIL replay, disk driver for post-boot SATA or NVMe
+access, in-place upgrade, pkg installation, networking or Xfce in this
+profile. For the VM desktop use the [Xfce installer](INSTALL.md).
+
+## Try an installed disk
+
+Use Python 3 and QEMU with the corresponding EDK2 firmware installed.
+The launcher also runs by itself next to the supplied standalone qcow2
+images. On Apple silicon use the HVF build.
+
+```sh
+python3 boot_installed.py --arch arm64 --accel hvf SwiftBSD-arm64-hvf-ufs.qcow2
+python3 boot_installed.py --arch amd64 SwiftBSD-amd64-zfs.qcow2
+```
+
+Select just one command. Match the ARM build to the accelerator. Use
+`--accel tcg` for the ARM64 TCG images. By default the launcher looks for
+`edk2-*.fd` in QEMU's share/qemu directory. Pass `--firmware DIR` to
+override it. Log in as `root`. Try these commands in the guest.
+
+```sh
+uname -srm
+cat /etc/hostname
+ps -axo pid,ppid,comm
+mount
+/sbin/reboot -pq
+```
+
+The hostname file should contain `swiftbsd-native`. With the launcher,
+press Control-A then x to leave QEMU. The boot console identifies UFS2
+or ZFS. Inside the shell, `mount` identifies the read-only in-memory root
+as `swiftbsd`.
+
+## Build a disk from the checkout
+
+Use the [SwiftBSD development toolchain](../../README.md) and a QEMU
+system emulator for the guest. Run the commands from the repository
+root. Use a new output filename each time. The scripts check the pinned
+FreeBSD release hashes. `--fetch` downloads missing installer media.
+Each run creates a new 4 GiB sparse disk file in a private directory.
+`--test` publishes the result only after a successful cold boot.
+
+```sh
+make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1
+python3 -B Tools/distribution/bsdinstall.py --arch amd64 --fs ufs \
+  --app .build/uefi/NativeLogin/EFI/BOOT/BOOTX64.EFI \
+  --fetch --test --login --output SwiftBSD-amd64-ufs.raw
+python3 -B Tools/distribution/boot_installed.py --arch amd64 SwiftBSD-amd64-ufs.raw
+```
+
+For ARM64 on Apple silicon use the hardware-accelerated build.
+
+```sh
+make -f Arch/uefi/Makefile native-arm64-efi NATIVE_LOGIN=1 ACCEL=hvf
+python3 -B Tools/distribution/bsdinstall.py --arch arm64 --fs zfs --accel hvf \
+  --app .build/uefi/NativeLoginARM64-hvf/EFI/BOOT/BOOTAA64.EFI \
+  --fetch --test --login --output SwiftBSD-arm64-hvf-zfs.raw
+python3 -B Tools/distribution/boot_installed.py --arch arm64 --accel hvf SwiftBSD-arm64-hvf-zfs.raw
+```
+
+Both architectures accept `--fs ufs` or `--fs zfs`. For ARM64 software
+emulation use `ACCEL=tcg`, `--accel tcg` and the application under
+`.build/uefi/NativeLoginARM64/`. ARM64 requires QEMU virt, a device tree,
+PL011, the ARM generic timer and a random source. These tests use GICv3
+for HVF, GICv2 for TCG and a VirtIO random device.
+
+## Build an interactive Intel USB installer
+
+Use the amd64 EFI application above. The builder starts a temporary
+FreeBSD VM to expand the release mini-memstick, add verified packages and
+connect the Install menu item to SwiftBSD. The helper uses the host's
+architecture by default. Both QEMU system emulators are needed on Apple
+silicon when testing Intel media. No physical disk is passed to this VM.
+
+```sh
+python3 -B Tools/distribution/interactive.py \
+  --app .build/uefi/NativeLogin/EFI/BOOT/BOOTX64.EFI \
+  --fetch --test --login --output SwiftBSD-amd64-memstick.img
+```
+
+The test boots the USB image as a virtual disk, checks refused choices,
+installs both filesystems on disposable targets and boots each target
+alone. Adding `--test-pc` exercises a USB mass-storage source on xHCI
+with SATA and NVMe destinations.
+
+## Install from the amd64 ISO in UTM
+
+Use the supplied blank `SwiftBSD-Install.utm` machine and
+`SwiftBSD-amd64-bsdinstall.iso`. The machine is configured for
+emulated x86-64, UEFI, a VGA console, a PS/2 keyboard, no networking
+and a 32 GiB sparse virtual disk. It is separate from the Xfce preview.
+
+1. Open the blank machine in UTM and choose the ISO in its CD drive.
+   Use only one optical drive. The installer expects `cd0`.
+2. Boot the machine, select **Install** and check the empty virtual disk
+   size and model. The USB and optical menus use the same prompts.
+   Enter the virtual disk name, then `ufs` or `zfs` and the exact
+   confirmation printed on screen.
+3. Shut down after installation completes. Eject the ISO in UTM and
+   start the same machine again. Log in as `root`.
+
+To build the ISO from the trusted memstick image above and generate
+an empty machine on macOS with UTM installed, run the following.
+
+```sh
+python3 -B Tools/distribution/interactive_iso.py \
+  --image SwiftBSD-amd64-memstick.img --output SwiftBSD-amd64-bsdinstall.iso \
+  --fetch --test --login
+python3 -B Tools/distribution/utm.py amd64 SwiftBSD-Install.utm --bsdinstall
+```
+
+The ISO builder uses FreeBSD makefs and an EFI El Torito boot image.
+It checks the volume label, boot catalog and SHA-256. Use the ISO as
+optical media and the memstick image for a USB drive.
+
+## Install on an Intel test machine
+
+1. Check the [Intel CPU, memory and console requirements](README.md#physical-intel-machines).
+   Use x64 UEFI that permits unsigned applications, NX, RDRAND and four-level
+   paging. Use at least 4 GiB RAM on a PC. The current build needs free RAM
+   at 256–640 MiB and another 124 MiB starting at 1 GiB.
+   For local input use a PS/2 keyboard and a compatible GOP display.
+   A firmware USB keyboard can stop working when firmware services end.
+   An on-board 16550 COM1 port at 115200 8N1 is an alternative.
+2. Verify the download checksums. Use a disk imaging utility to write the
+   **memstick image to a disposable USB stick** of at least 2 GB. Confirm
+   its identity first. Imaging erases the stick. Boot that stick in UEFI mode.
+3. Choose **Install** at the SwiftBSD welcome screen. Check the model,
+   serial and size of the destination. Enter the name of an idle disk with
+   512-byte logical sectors and at least 4 GiB. Blank input cancels.
+4. Select `ufs` or `zfs`. Read the disk details again. Only type the exact
+   erase phrase displayed by the installer if the whole disk can be erased.
+5. After installation succeeds, shut down, remove the installer and choose
+   the new disk's UEFI boot entry or its fallback EFI path. The installer
+   leaves firmware boot order alone. Log in as `root` on the console.
+
+## Boot contract and limitations
+
+* FreeBSD's unmodified `boot1.efi` runs from the ESP and loads SwiftBSD
+  from `/boot/loader.efi` on the root filesystem. The release loader is
+  preserved as `/boot/loader.freebsd.efi`. This is a custom handoff, and
+  a normal FreeBSD kernel or kernel modules are not installed.
+* The Swift filesystem readers use partition-relative EFI Block I/O before
+  exiting boot services. The login manifest supplies the release paths,
+  lengths, directory metadata, links and four configuration files. All
+  other nonempty regular files come from the installed partition. Changing
+  file sizes or boot environments can prevent startup. The compact test
+  profile omits `NATIVE_LOGIN=1` and boots a small shell directly.
+* The UFS reader supports little-endian UFS2 with direct and indirect
+  blocks, sparse regions and symbolic links. ZFS support is limited to
+  compatible single-disk pools, 512-byte dnodes, regular files in the boot
+  dataset, up to 128 KiB records, uncompressed or LZ4 data, and Fletcher4
+  or SHA-256 checksums. Encryption, RAID, other datasets and ZFS symlink
+  traversal are outside this boot path. Use the installer-generated layout.
+* `make test-ufs2 test-zfs` runs offline reader tests. The commands
+  `python3 -B Tests/ufs.py amd64` and `python3 -B Tests/zfs.py amd64`
+  use FreeBSD to create additional test filesystems. Substitute `arm64`
+  to run those checks on ARM. The boot checks verify the EFI handoff,
+  installed hostname, startup scripts, process tree, shell and shutdown.

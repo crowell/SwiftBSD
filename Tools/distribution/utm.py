@@ -87,10 +87,32 @@ def configuration(arch, name):
     }
 
 
-def create(arch, output, resources=RESOURCES):
+def installer_configuration(arch, name):
+    if arch != "amd64":
+        raise ValueError("The bsdinstall ISO requires an amd64 machine")
+    config = configuration(arch, name)
+    config["System"].update(Target="q35", MemorySize=3584)
+    # Use the standard VGA device for the firmware GOP mode and the
+    # built-in PS/2 keyboard. Keep this root console offline.
+    config["Display"][0]["Hardware"] = "VGA"
+    config["QEMU"]["MachinePropertyOverride"] = "vmport=off"
+    config["QEMU"]["AdditionalArguments"] = [
+        "-serial none", "-nic none", "-device virtio-rng-pci",
+        "-device virtio-blk-pci,drive=driveSystem,bootindex=1",
+    ]
+    config["Information"]["Notes"] = (
+        "Select the SwiftBSD amd64 bsdinstall ISO in the CD drive. Install to the new "
+        "virtual disk. Shut down and eject the ISO before starting the installed system. "
+        "This is an experimental read-only text login. The root password is empty."
+    )
+    return config
+
+
+def create(arch, output, resources=RESOURCES, *, bsdinstall=False):
     if output.suffix != ".utm":
         raise ValueError("choose a new directory ending in .utm")
-    config = configuration(arch, output.stem)
+    profile = installer_configuration if bsdinstall else configuration
+    config = profile(arch, output.stem)
     variables = resources / ("edk2-arm-vars.fd" if arch == "arm64" else "edk2-i386-vars.fd")
     output = output.absolute()
     output.mkdir(mode=0o700)
@@ -115,9 +137,11 @@ def main():
     parser.add_argument("output", type=Path, metavar="DEST.utm")
     parser.add_argument("--resources", type=Path, default=RESOURCES,
                         help="UTM.app/Contents/Resources/qemu directory")
+    parser.add_argument("--bsdinstall", action="store_true",
+                        help="configure for the amd64 FreeBSD-based text installer")
     args = parser.parse_args()
     try:
-        create(args.arch, args.output, args.resources)
+        create(args.arch, args.output, args.resources, bsdinstall=args.bsdinstall)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(f"Open {args.output} in UTM and select the {args.arch} installer ISO in the CD drive.")

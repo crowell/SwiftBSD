@@ -11,13 +11,22 @@ FreeBSD 15.2 syscall slots on both CPUs and compares the same probe
 executables against stock FreeBSD. The [compatibility report](COMPATIBILITY.md)
 distinguishes entry coverage, successful returns and known limitations.
 
-## Install from a bootable ISO
+## Install with FreeBSD bsdinstall
+
+The experimental [UFS2 and ZFS installer](Arch/uefi/BSDINSTALL.md) builds
+bootable Intel USB and ISO media and creates installed VM disks for
+amd64 and ARM64. The Swift kernel reads FreeBSD files from the selected partition
+during UEFI boot, then starts init, rc and a text login. The runtime root
+is a read-only subset in memory. Physical Intel PCs remain unverified.
+Use a spare disk or disposable VM.
+
+## Install the desktop from a bootable ISO
 
 The [ISO installation guide](Arch/uefi/INSTALL.md) covers UTM on macOS
 and the QEMU tests for both architectures. Each ISO installs offline to
 one blank virtual disk. Eject the CD and start the VM again to open
 Xfce, Dillo and Xfce Terminal. The guest runs as root. Use a disposable VM.
-Physical PC installation is unsupported.
+This desktop ISO requires a VM.
 
 With the desktop build prerequisites in place, build the Apple silicon
 ISO and a new 32 GiB UTM machine from the repository root.
@@ -528,8 +537,9 @@ temporary services to host loopback and resolve a test name inside the guest.
 * The custom data filesystem has 96 file or directory slots, 64 KiB per
   file and 6 MiB of payload in ordinary boots. Package profiles use larger
   disks with separate limits. All three formats use two checksummed
-  snapshots. UFS, ZFS, a writable root, unrestricted package installation
-  and persistent user accounts still need work.
+  snapshots. The separate UFS2 and ZFS boot readers provide read-only
+  access before the firmware handoff. A writable standard root, unrestricted
+  package installation and persistent user accounts still need work.
 * IPv4 is static at `10.0.2.15/24` with gateway `10.0.2.2` and QEMU DNS
   at `10.0.2.3`. The Xfce packages profile has 32 IPv4 sockets with 32 KiB
   receive buffers. Other profiles have eight sockets with 16 KiB buffers.
