@@ -96,7 +96,10 @@ echo allocate > "$tmp"
 fsync "$tmp"
 rm "$tmp"
 zpool export swiftwrite""")
-FINAL = CHECK.replace(b"zpool export swiftwrite", b"""test "$(cat /tmp/test/root/generation)" = next
+FINAL = CHECK.replace(b'/root/hard)" = linked', b'/root/hard)" = update')
+FINAL = FINAL.replace(b"zpool export swiftwrite", b"""test "$(stat -f '%Lp' /tmp/test/root/linked)" = 640
+test ! -e /tmp/test/root/temporary-alias
+test "$(cat /tmp/test/root/generation)" = next
 zpool export swiftwrite""")
 
 

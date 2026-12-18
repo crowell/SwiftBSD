@@ -343,7 +343,7 @@ struct ZFSWriteTests {
         let scratch = "/root/scratch".utf8Span.span
         let file = pool.create(scratch, mode: 0o600, uid: 0, gid: 0,
                                read: disk.read, write: disk.write, flush: disk.flush)!
-        precondition(pool.write(file, offset: 0, from: "linked".utf8Span.span, read: disk.read,
+        precondition(pool.write(file, offset: 0, from: "original".utf8Span.span, read: disk.read,
                                 write: disk.write, flush: disk.flush))
         let temp = "/root/another".utf8Span.span
         let name = source.utf8Span.span
@@ -355,8 +355,10 @@ struct ZFSWriteTests {
         precondition(pool.link(scratch, to: name, read: disk.read, write: disk.write, flush: disk.flush))
         pool = disk.open()!
         precondition(pool.info(name, read: disk.read)?.links == 3)
-        precondition(!pool.write(file, offset: 0, from: "oops".utf8Span.span, read: disk.read,
-                                 write: disk.write, flush: disk.flush))
+        precondition(pool.truncate(file, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.write(file, offset: 0, from: "linked".utf8Span.span, read: disk.read,
+                                write: disk.write, flush: disk.flush))
+        precondition(disk.contents(source, pool) == Array("linked".utf8))
         precondition(pool.unlink(scratch, read: disk.read, write: disk.write, flush: disk.flush))
         precondition(pool.rename(temp, to: final, read: disk.read, write: disk.write, flush: disk.flush))
         precondition(pool.link(path.utf8Span.span, to: temp, read: disk.read, write: disk.write, flush: disk.flush))
@@ -365,13 +367,44 @@ struct ZFSWriteTests {
         precondition(pool.info(path.utf8Span.span, read: disk.read)?.links == 1)
     }
 
+    private static func committedAliases(_ disk: Disk, _ pool: inout ZFS) {
+        let name = source.utf8Span.span
+        let alias = "/root/temporary-alias".utf8Span.span
+        let file = pool.info(name, read: disk.read)!
+        let bytes = "update".utf8Span.span
+        let count = disk.written.count
+        // A committed hard link may refer to a pinned executable. Without
+        // explicit verification by the VFS all four operations must fail.
+        precondition(!pool.link(name, to: alias, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.truncate(file, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.writeSome(file, offset: 0, from: bytes, read: disk.read,
+                                    write: disk.write, flush: disk.flush) == nil)
+        precondition(pool.setattr(name, mode: 0o640, uid: 0, gid: 0, read: disk.read,
+                                  write: disk.write, flush: disk.flush) == nil)
+        precondition(disk.written.count == count)
+        precondition(pool.link(name, to: alias, read: disk.read, write: disk.write, flush: disk.flush,
+                               aliasesVerified: true))
+        precondition(pool.truncate(file, size: 0, read: disk.read, write: disk.write, flush: disk.flush,
+                                   aliasesVerified: true))
+        precondition(pool.writeSome(file, offset: 0, from: bytes, read: disk.read, write: disk.write,
+                                    flush: disk.flush, aliasesVerified: true) == bytes.count)
+        precondition(disk.contents(destination, pool) == Array("update".utf8))
+        precondition(pool.setattr(alias, mode: 0o640, uid: 0, gid: 0, read: disk.read,
+                                  write: disk.write, flush: disk.flush, aliasesVerified: true) != nil)
+        precondition(pool.info(name, read: disk.read)?.mode == 0o100640)
+        precondition(pool.unlink(alias, read: disk.read, write: disk.write, flush: disk.flush))
+    }
+
     private static func verifyHardLinks(_ disk: Disk, _ original: ZFS) {
         var pool = original
         let file = pool.info(source.utf8Span.span, read: disk.read)!
         let alias = pool.info(destination.utf8Span.span, read: disk.read)!
         precondition(file.links == 2 && alias.links == 2 && alias.object == file.object)
-        precondition(disk.contents(source, pool) == Array("linked".utf8))
-        precondition(disk.contents(destination, pool) == Array("linked".utf8))
+        let initial = CommandLine.arguments[1] == "write"
+        let expected = Array((initial ? "linked" : "update").utf8)
+        precondition(disk.contents(source, pool) == expected)
+        precondition(disk.contents(destination, pool) == expected)
+        if !initial { precondition(alias.mode == 0o100640) }
         var count = 0
         precondition(pool.visit(in: "/root".utf8Span.span, read: disk.read) { name, attrs in
             if attrs.object == file.object {
@@ -450,6 +483,7 @@ struct ZFSWriteTests {
             precondition(pool.write(entry, offset: 0, from: "next".utf8Span.span,
                                     read: disk.read, write: disk.write, flush: disk.flush))
             precondition(pool.remainingTransactions == pool.transactionCapacity - 2)
+            committedAliases(disk, &pool)
         case "verify": break
         default: preconditionFailure()
         }

@@ -346,10 +346,11 @@ struct ZFS {
     }
 
     mutating func link(_ source: Span<UInt8>, to destination: Span<UInt8>, read: ZFSRead,
-                       write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+                       write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool,
+                       aliasesVerified: Bool = false) -> Bool {
         guard writable, let file = info(source, read: read), file.regular, file.editable,
               file.mode & 0o6000 == 0, file.links > 0, file.links < 32767,
-              file.links == 1 || intent.created(file.object),
+              file.links == 1 || aliasesVerified || intent.created(file.object),
               let (parent, index, value) = entry(destination, read: read), value == nil,
               editableDirectory(parent, read: read) else { return false }
         let name = destination.extracting(index..<destination.count)
@@ -365,10 +366,12 @@ struct ZFS {
     }
 
     mutating func setattr(_ path: Span<UInt8>, mode: UInt64, uid: UInt64, gid: UInt64,
-                          read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> ZFSFile? {
+                          read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool,
+                          aliasesVerified: Bool = false) -> ZFSFile? {
         guard writable, mode <= 0o1777, uid < UInt32.max, gid < UInt32.max,
               let file = info(path, read: read), file.editable,
-              file.directory || (file.regular && (file.links == 1 || intent.created(file.object))) else { return nil }
+              file.directory || (file.regular && file.links > 0 &&
+                  (file.links == 1 || aliasesVerified || intent.created(file.object))) else { return nil }
         let operation = ZFSIntent.Operation.setattr(mode: mode, uid: uid, gid: gid)
         guard intent.append(file.object, on: disk, at: 0, bytes: Span(), operation: operation,
                             read: read, write: write, flush: flush) else { return nil }
@@ -499,14 +502,17 @@ struct ZFS {
         return count
     }
 
-    private mutating func current(_ file: ZFSFile, read: ZFSRead) -> Bool {
+    // Log-created objects cannot alias a committed boot executable. For
+    // older files the VFS must check every alias before permitting writes.
+    private mutating func current(_ file: ZFSFile, aliasesVerified: Bool, read: ZFSRead) -> Bool {
         guard file.identity == identity, file.regular, writable else { return false }
         if intent.created(file.object) {
-            return file.generation == txg + 1 && intent.links(file.object, base: 1) == 1
+            return file.generation == txg + 1 && intent.links(file.object, base: 1) > 0
         }
         guard let node = meta.object(file.object, on: disk, cache: &cache, read: read),
               let attrs = attributes(node, object: file.object, read: read) else { return false }
-        return attrs.editable && file.generation == attrs.generation && intent.links(file.object, base: attrs.links) == 1
+        let links = intent.links(file.object, base: attrs.links)
+        return attrs.editable && file.generation == attrs.generation && links > 0 && (links == 1 || aliasesVerified)
     }
 
     mutating func write(_ file: ZFSFile, offset: UInt64, from bytes: Span<UInt8>, read: ZFSRead,
@@ -518,8 +524,10 @@ struct ZFS {
     // One immediate TX_WRITE per block. On partial I/O report exactly
     // the prefix committed, flushed and verified before the failure.
     mutating func writeSome(_ file: ZFSFile, offset: UInt64, from bytes: Span<UInt8>, read: ZFSRead,
-                            write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Int? {
-        guard offset <= UInt64(Int64.max) - UInt64(bytes.count), current(file, read: read) else { return nil }
+                            write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool,
+                            aliasesVerified: Bool = false) -> Int? {
+        guard offset <= UInt64(Int64.max) - UInt64(bytes.count),
+              current(file, aliasesVerified: aliasesVerified, read: read) else { return nil }
         var done = 0
         while done < bytes.count {
             let end = done + min(Self.maxWriteSize, bytes.count - done)
@@ -532,8 +540,9 @@ struct ZFS {
     }
 
     mutating func truncate(_ file: ZFSFile, size: UInt64, read: ZFSRead,
-                           write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
-        guard current(file, read: read) else { return false }
+                           write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool,
+                           aliasesVerified: Bool = false) -> Bool {
+        guard current(file, aliasesVerified: aliasesVerified, read: read) else { return false }
         return intent.append(file.object, on: disk, at: size, bytes: Span(), read: read, write: write, flush: flush)
     }
 
