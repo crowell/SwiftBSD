@@ -1,8 +1,10 @@
-# x86_64 UEFI boot
+# SwiftBSD UEFI boot
 
-Run these targets from the repository root using GNU Make. They reuse
-the x86_64 kernel and its unmodified FreeBSD binaries. Building the EFI
+Run these targets from the repository root using GNU Make. Each image
+includes the kernel and unmodified FreeBSD binaries. Building the EFI
 application also requires Clang, `llvm-objcopy`, `lld-link` and Python 3.
+
+## x86_64 with OVMF
 
 | Command | Result |
 | --- | --- |
@@ -77,6 +79,33 @@ above the PCI gap leaves OVMF's low memory allocations untouched. The
 test attaches the boot disk at PCI slot 7, the writable virtio data disk
 at slot 5 and the network adapter at slot 6. Firmware variables use a
 temporary overlay.
+
+## ARM64 with EDK2
+
+The AArch64 EFI application boots a QEMU virt guest from a GPT disk
+containing `EFI/BOOT/BOOTAA64.EFI` and `BASE.IMG`. It takes the device
+tree from the EFI configuration table and checks the available RAM before
+copying the kernel and the staged FreeBSD filesystem into place. The
+kernel takes over at EL1 after the application exits boot services.
+
+```sh
+make -f Arch/uefi/Makefile system-arm64-image
+make -f Arch/uefi/Makefile packages-arm64-image
+make -f Arch/uefi/Makefile smoke-system-arm64
+make -f Arch/uefi/Makefile smoke-packages-arm64
+```
+
+The default TCG images are `.build/uefi/SystemARM64.img` and
+`.build/uefi/XfcePackagesARM64.img`. On Apple Silicon add `ACCEL=hvf`
+to build and test the GICv3 variants, which have a `-hvf.img` suffix.
+Override `ARM_CODE` to point at another `edk2-aarch64-code.fd` file.
+Use `STAGE_FLAGS=--offline` with a complete local package cache.
+
+The system profile takes 3 GiB of RAM and the desktop 7 GiB. The top
+GiB stays available for firmware. QEMU uses `acpi=off` to publish the
+device tree. The immutable boot disk is on virtio PCI. The kernel uses
+legacy virtio MMIO for the writable data disk and network adapter. The
+tests create fresh data files and boot without direct kernel injection.
 
 ## Physical Intel machines
 

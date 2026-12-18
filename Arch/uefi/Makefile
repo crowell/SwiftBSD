@@ -26,7 +26,11 @@ world-image: $(OUT)/Full.img
 .PHONY: packages-image
 packages-image: $(OUT)/XfcePackages.img
 
-$(XPKG): Tools/desktop/stage.py Tools/desktop/repository.py Tools/desktop/panel.sh Tools/packages.py Tools/desktop/quarterly.py Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf
+DESKTOP_INPUTS := Tools/desktop/stage.py Tools/desktop/repository.py Tools/desktop/panel.sh \
+    Tools/packages.py Tools/desktop/quarterly.py \
+    Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf
+
+$(XPKG): $(DESKTOP_INPUTS)
 	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/rescue
 	python3 Tools/desktop/stage.py x86_64 --xfce --packages --image $(STAGE_FLAGS)
 
@@ -55,7 +59,7 @@ $(OUT)/XfcePackages.loader.obj: LOADER_FLAGS += -DXFCE_PACKAGES
 $(OUT)/XfcePackages.loader.obj: $(XPKG)
 $(OUT)/Full.loader.obj: $(BASE)
 $(OUT)/Multi.loader.obj $(OUT)/System.loader.obj $(OUT)/Desktop.loader.obj: $(SITE)
-$(OUT)/%.loader.obj: Arch/uefi/loader.c Arch/uefi/Makefile | $(OUT)
+$(OUT)/%.loader.obj: Arch/uefi/loader.c Arch/uefi/efi.h Arch/uefi/Makefile | $(OUT)
 	$(CLANG) $(TARGET) $(LOADER_FLAGS) -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
 	    -Wall -Wextra -Werror -c $< -o $@
 
@@ -116,3 +120,62 @@ run shell smoke single-user smoke-init world smoke-world multi-user smoke-login 
 smoke-packages: $(OUT)/XfcePackages.img $(filter $(OUT)/utm-qemu,$(QEMU_X86))
 	python3 -Bu Arch/uefi/smoke-packages.py --qemu "$(QEMU_X86)" --image "$<" \
 	    --code "$(OVMF_CODE)" --variables "$(OVMF_VARS)" --format "$(OVMF_VARS_FORMAT)"
+
+# ARM64 boots through EDK2 with no kernel or filesystem injected by QEMU.
+ARM_CODE ?= $(UTM)/Resources/qemu/edk2-aarch64-code.fd
+QEMU_ARM ?= $(if $(shell command -v qemu-system-aarch64),qemu-system-aarch64,.build/utm-qemu)
+ACCEL ?= tcg
+ARM_SUFFIX = $(if $(filter hvf,$(ACCEL)),-hvf)
+ARM_APP := EFI/BOOT/BOOTAA64.EFI
+ARM_TARGET := -target aarch64-pc-windows-msvc
+ARM_XFCE := $(OUT)/XfcePackagesARM64$(ARM_SUFFIX)
+ARM_SYSTEM := $(OUT)/SystemARM64$(ARM_SUFFIX)
+ARM_XPKG := .build/xfce/aarch64/xfce-pkg.img
+ARM_SITE := .build/site.img
+ARM_VOLUMES := $(ARM_XPKG) $(ARM_SITE)
+
+.PHONY: packages-arm64-image system-arm64-image smoke-packages-arm64 smoke-system-arm64
+packages-arm64-image: $(ARM_XFCE).img
+system-arm64-image: $(ARM_SYSTEM).img
+
+$(ARM_XPKG): $(DESKTOP_INPUTS)
+	$(MAKE) .build/rescue
+	python3 Tools/desktop/stage.py arm64 --xfce --packages --image $(STAGE_FLAGS)
+
+.build/xfce-packages$(ARM_SUFFIX).elf .build/system$(ARM_SUFFIX).elf $(ARM_SITE) .build/utm-qemu: refresh
+	$(MAKE) $@
+
+$(ARM_XFCE).bin: .build/xfce-packages$(ARM_SUFFIX).elf
+$(ARM_SYSTEM).bin: .build/system$(ARM_SUFFIX).elf
+$(ARM_XFCE).bin $(ARM_SYSTEM).bin: | $(OUT)
+	$(OBJCOPY) -O binary $< $@
+
+$(ARM_XFCE).obj $(ARM_SYSTEM).obj: $(OUT)/%.obj: Arch/uefi/arm64.S $(OUT)/%.bin Arch/uefi/Makefile
+	$(CLANG) $(ARM_TARGET) -DPAYLOAD='"$(OUT)/$*.bin"' -c $< -o $@
+
+$(ARM_XFCE).loader.obj: ARM_PROFILE = -DXFCE_PACKAGES
+$(ARM_XFCE).loader.obj: $(ARM_XPKG)
+$(ARM_SYSTEM).loader.obj: $(ARM_SITE)
+$(ARM_XFCE).loader.obj $(ARM_SYSTEM).loader.obj: Arch/uefi/arm64.c Arch/uefi/efi.h Arch/uefi/Makefile | $(OUT)
+	$(CLANG) $(ARM_TARGET) -DFULL_BASE $(ARM_PROFILE) -DBASE_BYTES=$$(($$(wc -c < $(filter $(ARM_VOLUMES),$^)))) \
+	    -O2 -ffreestanding -fno-stack-protector -Wall -Wextra -Werror -c Arch/uefi/arm64.c -o $@
+
+# Load the EFI app itself in the final GiB, outside the reserved kernel RAM.
+$(ARM_XFCE)/$(ARM_APP): PREFERRED = 0x1e0000000
+$(ARM_SYSTEM)/$(ARM_APP): PREFERRED = 0xe0000000
+$(ARM_XFCE)/$(ARM_APP) $(ARM_SYSTEM)/$(ARM_APP): $(OUT)/%/$(ARM_APP): $(OUT)/%.loader.obj $(OUT)/%.obj
+	mkdir -p $(dir $@)
+	$(LLD_LINK) /machine:arm64 /nodefaultlib /subsystem:efi_application /base:$(PREFERRED) \
+	    /entry:efi_main /dynamicbase /timestamp:0 /out:$@ $^
+
+$(ARM_XFCE).img: $(ARM_XPKG)
+$(ARM_SYSTEM).img: $(ARM_SITE)
+$(ARM_XFCE).img $(ARM_SYSTEM).img: $(OUT)/%.img: $(OUT)/%/$(ARM_APP) Arch/uefi/pack.py
+	python3 Arch/uefi/pack.py --arch arm64 $(OUT)/$*/$(ARM_APP) $@ $(filter $(ARM_VOLUMES),$^)
+
+smoke-packages-arm64: $(ARM_XFCE).img
+smoke-system-arm64: $(ARM_SYSTEM).img
+smoke-system-arm64: TEST_PROFILE = --system
+smoke-packages-arm64 smoke-system-arm64: $(filter .build/utm-qemu,$(QEMU_ARM))
+	python3 -Bu Arch/uefi/smoke-packages.py --arm64 --accel "$(ACCEL)" --qemu "$(QEMU_ARM)" \
+	    --image "$(filter %.img,$^)" --code "$(ARM_CODE)" $(TEST_PROFILE)

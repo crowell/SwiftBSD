@@ -18,8 +18,25 @@ def command(args, work):
     disk = work / "data.raw"
     if any("," in str(path) for path in (args.image, args.code, args.variables, work)):
         raise ValueError("QEMU drive paths cannot contain commas")
-    subprocess.run([sys.executable, ROOT / "Tools/data-disk.py", "--desktop", "--size-gib", "4", disk],
-                   check=True)
+    profile = [] if args.system else ["--desktop", "--size-gib", "4"]
+    subprocess.run([sys.executable, ROOT / "Tools/data-disk.py", *profile, disk], check=True)
+    if args.arm64:
+        hvf = args.accel == "hvf"
+        machine = "virt,gic-version=3,acpi=off" if hvf else "virt,gic-version=2,acpi=off"
+        serial = "SwiftBSD-data" if args.system else "SwiftBSD-pkg3"
+        control = ["-serial", "stdio"] if args.system else ["-qmp", "stdio", "-serial", "pipe:" + str(work / "uart")]
+        display = [] if args.system else ["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
+                                          "-device", "ramfb"]
+        return [args.qemu, "-machine", machine, "-nodefaults", "-cpu", "host" if hvf else "max",
+                "-accel", args.accel, "-m", "3G" if args.system else "7G", "-smp", "1",
+                "-display", "none", "-monitor", "none", *control, "-no-reboot",
+                "-bios", args.code, "-global", "virtio-mmio.force-legacy=true",
+                "-drive", f"if=none,id=boot,format=raw,readonly=on,file={args.image}",
+                "-device", "virtio-blk-pci,drive=boot,bootindex=1",
+                "-drive", f"if=none,id=storage,format=raw,file={disk}",
+                "-device", f"virtio-blk-device,drive=storage,serial={serial}",
+                "-netdev", "user,id=net0,restrict=on", "-device", "virtio-net-device,netdev=net0",
+                "-device", "virtio-rng-device", *display]
     return [args.qemu, "-machine", "pc,max-ram-below-4g=3G", "-nodefaults", "-cpu", "max,-avx,-fsgsbase",
             "-accel", "tcg", "-m", "6G", "-smp", "1", "-display", "none", "-monitor", "none",
             "-qmp", "stdio", "-serial", "pipe:" + str(work / "uart"), "-no-reboot",
@@ -44,17 +61,21 @@ def smoke(args):
             stack.callback(os.close, fd)
             return fd
 
-        reader, sender = fifo("uart.out"), fifo("uart.in")
         argv = command(args, work)
+        if args.system:
+            subprocess.run([sys.executable, ROOT / "Tests/boot.py", "--system", *argv], check=True)
+            return
+        reader, sender = fifo("uart.out"), fifo("uart.in")
         start = time.monotonic()
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
         console = Console(session, reader, sender, start)
         try:
-            console.until(b"login: ")
+            if not console.until(b"login: ", timeout=100):
+                raise TimeoutError("firmware did not reach login")
             print(f"UEFI login after {time.monotonic() - start:.2f} s")
-            for line in (b"SwiftBSD: UEFI x64", b"FreeBSD base mounted read-only",
+            for line in (b"SwiftBSD: UEFI ARM64" if args.arm64 else b"SwiftBSD: UEFI x64", b"FreeBSD base mounted read-only",
                          b"Mounted /data on virtio-blk", b"IPv4 online", b"Mounting late filesystems:"):
                 if line not in console.log:
                     raise RuntimeError(f"missing boot marker {line!r}")
@@ -82,9 +103,15 @@ def smoke(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--qemu", default="qemu-system-x86_64")
+    parser.add_argument("--arm64", action="store_true")
+    parser.add_argument("--system", action="store_true", help="ARM64 headless system media")
+    parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
+    parser.add_argument("--qemu", required=True)
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--code", type=Path, required=True)
-    parser.add_argument("--variables", type=Path, required=True)
-    parser.add_argument("--format", choices=("raw", "qcow2"), required=True)
-    smoke(parser.parse_args())
+    parser.add_argument("--variables", type=Path)
+    parser.add_argument("--format", choices=("raw", "qcow2"))
+    args = parser.parse_args()
+    if not args.arm64 and (args.system or not args.variables or not args.format or args.accel != "tcg"):
+        parser.error("x86_64 requires TCG and firmware variables")
+    smoke(args)

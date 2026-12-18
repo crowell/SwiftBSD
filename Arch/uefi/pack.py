@@ -1,4 +1,4 @@
-"""Build a GPT disk with a FAT32 ESP, EFI/BOOT/BOOTX64.EFI and optional BASE.IMG.
+"""Build a GPT disk with a FAT32 ESP, an EFI boot application and optional BASE.IMG.
 
 All three directories fit in one cluster each, followed by contiguous
 files. Stream the large immutable volume separately. No device access.
@@ -12,7 +12,10 @@ import argparse
 import tempfile
 
 
-def build(disk, app, base_size):
+MACHINES = {"x86_64": (b"BOOTX64 EFI", 62), "arm64": (b"BOOTAA64EFI", 183)}
+
+
+def build(disk, app, base_size, arch="x86_64"):
     sectors = len(disk) // 512
     cluster = 8 if sectors >= 320 * 2048 else 1
     cluster_bytes = cluster * 512
@@ -81,13 +84,13 @@ def build(disk, app, base_size):
         entry(directory, 0, b".", directory)
         entry(directory, 1, b"..", parent)
     entry(3, 2, b"BOOT", 4)
-    entry(4, 2, b"BOOTX64 EFI", 5, 0x20, len(app))
+    entry(4, 2, MACHINES[arch][0], 5, 0x20, len(app))
     pos = data * 512 + 3 * cluster_bytes
     disk[pos:pos + len(app)] = app
     return pos + app_count * cluster_bytes
 
 
-def write_image(source, output, base):
+def write_image(source, output, base, arch="x86_64"):
     if output.resolve() == source.resolve() or (base and output.resolve() == base.resolve()):
         raise ValueError("output must differ from input files")
     app = source.read_bytes()
@@ -102,7 +105,7 @@ def write_image(source, output, base):
         try:
             temp.truncate(length)
             with mmap(temp.fileno(), length) as disk:
-                offset = build(disk, app, size)
+                offset = build(disk, app, size, arch)
             if base:
                 temp.seek(offset)
                 with base.open("rb") as data:
@@ -111,8 +114,8 @@ def write_image(source, output, base):
                         block = data.read(n)
                         if len(block) != n:
                             raise ValueError("truncated BASE.IMG")
-                        if not pos and unpack("<4sII", block[:12]) != (b"SBF1", 62, size):
-                            raise ValueError("expected amd64 SBF1 image of matching size")
+                        if not pos and unpack("<4sII", block[:12]) != (b"SBF1", MACHINES[arch][1], size):
+                            raise ValueError(f"expected {arch} SBF1 image of matching size")
                         temp.write(block)
                     if data.read(1):
                         raise ValueError("BASE.IMG grew while packing")
@@ -127,5 +130,6 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("base", type=Path, nargs="?")
+    parser.add_argument("--arch", choices=MACHINES, default="x86_64")
     args = parser.parse_args()
-    write_image(args.source, args.output, args.base)
+    write_image(args.source, args.output, args.base, args.arch)
