@@ -45,6 +45,9 @@ struct ZFS {
         return used + min(totalBytes - used, intent.reservedBytes)
     }
     var remainingTransactions: Int { intent.remaining }
+    var pendingTransactions: Int { intent.count }
+    var transactionCapacity: Int { intent.capacity }
+    static let maxWriteSize = 8192 - 376
     private var cache: ZFSCache
     private struct DirectoryCache {
         var path = InlineArray<1024, UInt8>(repeating: 0)
@@ -81,7 +84,7 @@ struct ZFS {
         return dsl.raw.span.zfs64(dsl.bonus + 8)
     }
 
-    static func open(sectors: UInt64, read: ZFSRead) -> Self? {
+    static func open(sectors: UInt64, runtime: Bool = false, read: ZFSRead) -> Self? {
         var cache = ZFSCache()
         guard let disk = ZFSVdev.select(sectors: sectors, read: read), let pointer = disk.root,
               let mos = ZFSNode.objectSet(pointer, kind: 1, on: disk, read: read),
@@ -112,7 +115,11 @@ struct ZFS {
               dsl.raw[4] == 12, dsl.bonusSize >= 48 else { return nil }
         let used = dsl.raw.span.zfs64(dsl.bonus + 40)
         var intent = ZFSIntent()
-        guard intent.open(ds, dataset: id, mos: mos, meta: meta, on: disk, cache: &cache, read: read) else { return nil }
+        guard intent.open(ds, dataset: id, mos: mos, meta: meta, used: used, runtime: runtime,
+                          on: disk, cache: &cache, read: read) else {
+            intent.discard()
+            return nil
+        }
         return Self(identity: identity, intent: intent, rootID: rootID, committedBytes: used,
                     cache: cache, disk: disk, meta: meta, root: root, layouts: layouts,
                     modeID: UInt16(truncatingIfNeeded: mode), sizeID: UInt16(truncatingIfNeeded: size))
@@ -411,9 +418,24 @@ struct ZFS {
 
     mutating func write(_ file: ZFSFile, offset: UInt64, from bytes: Span<UInt8>, read: ZFSRead,
                         write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
-        guard current(file, read: read) else { return false }
-        if bytes.isEmpty { return true }
-        return intent.append(file.object, on: disk, at: offset, bytes: bytes, read: read, write: write, flush: flush)
+        guard bytes.count <= Self.maxWriteSize * remainingTransactions else { return false }
+        return writeSome(file, offset: offset, from: bytes, read: read, write: write, flush: flush) == bytes.count
+    }
+
+    // One immediate TX_WRITE per block. On partial I/O report exactly
+    // the prefix committed, flushed and verified before the failure.
+    mutating func writeSome(_ file: ZFSFile, offset: UInt64, from bytes: Span<UInt8>, read: ZFSRead,
+                            write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Int? {
+        guard offset <= UInt64(Int64.max) - UInt64(bytes.count), current(file, read: read) else { return nil }
+        var done = 0
+        while done < bytes.count {
+            let end = done + min(Self.maxWriteSize, bytes.count - done)
+            guard intent.append(file.object, on: disk, at: offset + UInt64(done),
+                                bytes: bytes.extracting(done..<end), read: read, write: write, flush: flush)
+                else { return done == 0 ? nil : done }
+            done = end
+        }
+        return done
     }
 
     mutating func truncate(_ file: ZFSFile, size: UInt64, read: ZFSRead,

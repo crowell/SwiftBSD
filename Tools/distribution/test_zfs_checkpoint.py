@@ -36,8 +36,8 @@ class CheckpointTests(unittest.TestCase):
         self.image.write_bytes(self.data)
         self.output = self.root / "new.raw"
         self.args = Namespace(image=self.image, output=self.output, arch="arm64", accel="tcg", fetch=False)
-        self.old = tool.Pool(534528, 7852032, 356, 441, 88, 69, 0, 0)
-        self.fresh = self.old._replace(txg=93, writable=1, remaining=1024)
+        self.old = tool.Pool(534528, 7852032, 356, 441, 88, 69, 0, 0, 8191)
+        self.fresh = self.old._replace(txg=93, writable=1, remaining=12287, capacity=12287)
 
     def test_rejects_special_inputs_before_starting_tools(self):
         fifo, link = self.root / "fifo.raw", self.root / "symlink.raw"
@@ -103,7 +103,7 @@ class CheckpointTests(unittest.TestCase):
     def test_renewal_requires_identity_txg_and_writable_empty_log(self):
         tool.verify_pool(self.old, self.fresh)
         for field in self.fresh._fields:
-            value = {"txg": self.old.txg, "writable": 0, "remaining": 1023}.get(field, 1)
+            value = {"txg": self.old.txg, "writable": 0, "remaining": 12286}.get(field, 1)
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 tool.verify_pool(self.old, self.fresh._replace(**{field: value}))
 
@@ -137,8 +137,8 @@ class CheckpointTests(unittest.TestCase):
             self.assertNotIn(self.image, argv)
             shutil.copyfile(argv[-2], argv[-1])
 
-        for pool, expected in ((self.fresh, "1024 of 1024"),
-                               (self.fresh._replace(remaining=7), "7 of 1024"),
+        for pool, expected in ((self.fresh, "12287 of 12287"),
+                               (self.fresh._replace(remaining=7), "7 of 12287"),
                                (self.fresh._replace(writable=0, remaining=0), "Read-only")):
             result = io.StringIO()
             with patch.object(tool.subprocess, "run", side_effect=convert), \

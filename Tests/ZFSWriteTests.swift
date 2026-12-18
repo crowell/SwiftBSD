@@ -5,6 +5,8 @@ private final class Disk {
     private let file: FileHandle
     let sectors: UInt64 = 4 << 21
     var written: [UInt64] = []
+    private var seen = Set<UInt64>()
+    var reads = 0
     var corrupt: UInt64?
     var blank: UInt64?
     var flushes = 0
@@ -25,6 +27,7 @@ private final class Disk {
         let data = [UInt8](try! file.read(upToCount: bytes.count)!)
         precondition(data.count == bytes.count)
         for i in 0..<bytes.count { bytes[i] = data[i] }
+        reads += 1
         if blank == sector { bytes.update(repeating: 0) }
         if corrupt == sector { bytes[480] ^= 1 }
         return true
@@ -33,13 +36,12 @@ private final class Disk {
     func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
         precondition(bytes.count == (written.isEmpty ? 4096 : 8192))
         precondition(sector >= 8192 && sector < sectors - 1024 - 16 && sector % 8 == 0)
-        precondition(!written.contains(sector))
+        precondition(seen.insert(sector).inserted)
         try! file.seek(toOffset: sector * 512)
         let original = try! file.read(upToCount: bytes.count)!
         precondition(original.count == bytes.count && original.allSatisfy { $0 == 0 })
         try! file.seek(toOffset: sector * 512)
-        var data = Data()
-        for i in 0..<bytes.count { data.append(bytes[i]) }
+        let data = Data((0..<bytes.count).map { bytes[$0] })
         try! file.write(contentsOf: data)
         written.append(sector)
         return true
@@ -232,22 +234,62 @@ struct ZFSWriteTests {
         precondition(disk.written.count == count + 8)
     }
 
+    // Larger than a 256 MiB metaslab and the former 1024-record log.
+    // Exercise multi-block appends and reads across both ZIL and index
+    // boundaries. Recheck the whole payload independently in FreeBSD.
+    private static let bulk = "/root/catalogue"
+    private static let size = (256 << 20) + 131072
+    private static func pattern() -> [UInt8] {
+        (0..<131072).map { UInt8(truncatingIfNeeded: $0 ^ ($0 >> 8) ^ ($0 >> 15)) }
+    }
+
+    private static func large(_ disk: Disk) {
+        var pool = disk.open()!
+        print("ZFS intent log capacity", pool.transactionCapacity)
+        let file = pool.create(bulk.utf8Span.span, mode: 0o644, uid: 0, gid: 0,
+                               read: disk.read, write: disk.write, flush: disk.flush)!
+        let chunk = pattern()
+        for offset in stride(from: 0, to: size, by: chunk.count) {
+            precondition(pool.writeSome(file, offset: UInt64(offset), from: chunk.span,
+                                        read: disk.read, write: disk.write, flush: disk.flush) == chunk.count)
+        }
+        precondition(pool.info(bulk.utf8Span.span, read: disk.read)?.size == UInt64(size))
+        precondition(pool.pendingTransactions > 32768)
+        precondition(zip(disk.written.dropFirst(), disk.written.dropFirst(2)).contains { $1 != $0 + 16 })
+        let before = disk.written.count
+        precondition(!pool.write(file, offset: UInt64(Int64.max) - UInt64(chunk.count - 1), from: chunk.span,
+                                 read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(disk.written.count == before)
+    }
+
+    private static func verifyLarge(_ disk: Disk, _ pool: ZFS) {
+        let chunk = pattern()
+        let two = chunk + chunk
+        for offset in [0, ZFS.maxWriteSize - 1, 65533, 131071, 134217725, size - 8192] {
+            let start = offset % chunk.count
+            let calls = disk.reads
+            precondition(disk.contents(bulk, pool, offset: UInt64(offset)) == Array(two[start..<(start + 8192)]))
+            if pool.pendingTransactions > 32768 { precondition(disk.reads - calls <= 8) }
+        }
+    }
+
     static func main() throws {
         let disk = try Disk()
         switch CommandLine.arguments[1] {
         case "write":
             change(disk)
             move(disk)
+            large(disk)
         case "retire":
             // OpenZFS replay advanced the TXG, retired the original chain
             // and allocated another blank head. Verify a second chain.
             var pool = disk.open()!
-            precondition(pool.writable && pool.remainingTransactions == 1024)
+            precondition(pool.writable && pool.remainingTransactions > 0 && pool.pendingTransactions == 0)
             let entry = pool.create("/root/generation".utf8Span.span, mode: 0o644, uid: 0, gid: 0,
                                     read: disk.read, write: disk.write, flush: disk.flush)!
             precondition(pool.write(entry, offset: 0, from: "next".utf8Span.span,
                                     read: disk.read, write: disk.write, flush: disk.flush))
-            precondition(pool.remainingTransactions == 1022)
+            precondition(pool.remainingTransactions == pool.transactionCapacity - 2)
         case "verify": break
         default: preconditionFailure()
         }
@@ -267,6 +309,7 @@ struct ZFSWriteTests {
             let path = "/root/name-\(i)"
             precondition(disk.contents(path, pool) == Array(path.utf8))
         }
+        verifyLarge(disk, pool)
         print("Swift ZFS contents verified, txg", pool.txg)
     }
 }

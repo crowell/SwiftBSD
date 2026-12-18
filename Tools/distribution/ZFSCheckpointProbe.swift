@@ -61,6 +61,6 @@ struct ZFSCheckpointProbe {
             else { throw Failure.architecture }
         let id = pool.identity
         print(layout.start, layout.sectors, id.poolGUID, id.vdevGUID, id.bootDataset,
-              id.txg, pool.writable ? 1 : 0, pool.remainingTransactions)
+              id.txg, pool.writable ? 1 : 0, pool.remainingTransactions, pool.transactionCapacity)
     }
 }

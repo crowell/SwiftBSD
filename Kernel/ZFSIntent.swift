@@ -43,49 +43,211 @@ struct ZFSIntent {
         var targetLength = 0
         var targetHash: UInt64 = 0
         var replaced: UInt64 = 0
+        // High bit means a truncate has superseded the base size.
+        var end: UInt64 = 0
+        // All chains run newest to oldest. Zero ends a chain. Store
+        // ordinal + 1 so no sentinel can alias the first log record.
+        var byObject: UInt32 = 0
+        var byReplacement: UInt32 = 0
+        var byParent: UInt32 = 0
+        var bySource: UInt32 = 0
+        var byTarget: UInt32 = 0
+        var byRange: UInt32 = 0
         var creation: Bool { kind == 1 || kind == 2 }
         var removal: Bool { kind == 5 || kind == 6 }
         var nameStart: Int { creation ? 288 : removal ? 224 : 232 }
         var targetStart: Int { nameStart + Int(length) + 1 }
     }
 
+    // Only verified metadata is retained. Never store file data, raw
+    // pointers, or addresses from disk. Reserve the next slot *before*
+    // touching stable storage. At EFI time the kernel frame allocator is
+    // not active yet, so use its reserved boot memory. At runtime grow
+    // from the private physical page budget and release it on open error.
+    private struct Index {
+        #if NATIVE_ROOT && hasFeature(Embedded)
+        #if NATIVE_DISK
+        private var pages = UserSpace.SharedPages()
+        #endif
+        var runtime = false
+        // Every record fits in one physical page, including padding.
+        private static let stride = 128
+        mutating func reserve(_ index: Int) -> Bool {
+            precondition(BootRecords.bytes >= ZFSIntent.replayBytes)
+            let end = (index + 1) * Self.stride
+            guard end <= BootRecords.bytes else { return false }
+            #if NATIVE_DISK
+            if runtime {
+                let required = (end + 4095) / 4096
+                return required <= pages.count || pages.resize(required)
+            }
+            #endif
+            return true
+        }
+
+        mutating func discard() {
+            #if NATIVE_DISK
+            if runtime { pages.destroy() }
+            #endif
+        }
+
+        mutating func append(_ record: Record, at index: Int) {
+            let offset = index * Self.stride
+            var data = InlineArray<96, UInt8>(repeating: 0)
+            data.put(0, record.kind)
+            data.put(8, record.object)
+            data.put(16, record.offset)
+            data.put(24, record.length)
+            data.put(32, record.nameHash)
+            data.put(40, UInt64(record.targetLength))
+            data.put(48, record.targetHash)
+            data.put(56, record.replaced)
+            data.put(64, record.end)
+            data.put(72, UInt64(record.byObject) | (UInt64(record.byReplacement) << 32))
+            data.put(80, UInt64(record.byParent) | (UInt64(record.bySource) << 32))
+            data.put(88, UInt64(record.byTarget) | (UInt64(record.byRange) << 32))
+            let bytes = data.span
+            #if NATIVE_DISK
+            if runtime {
+                precondition(pages.writeChunk(at: offset, bytes: bytes))
+                return
+            }
+            #endif
+            precondition(BootRecords.write(at: offset, bytes: bytes))
+        }
+
+        private static func unpack(_ bytes: Span<UInt8>) -> Record {
+            Record(kind: bytes.zfs64(0), object: bytes.zfs64(8), offset: bytes.zfs64(16),
+                   length: bytes.zfs64(24), nameHash: bytes.zfs64(32), targetLength: Int(bytes.zfs64(40)),
+                   targetHash: bytes.zfs64(48), replaced: bytes.zfs64(56), end: bytes.zfs64(64),
+                   byObject: bytes.zfs32(72), byReplacement: bytes.zfs32(76),
+                   byParent: bytes.zfs32(80), bySource: bytes.zfs32(84),
+                   byTarget: bytes.zfs32(88), byRange: bytes.zfs32(92))
+        }
+
+        subscript(_ link: UInt32) -> Record {
+            let offset = (Int(link) - 1) * Self.stride, length = 96
+            #if NATIVE_DISK
+            if runtime {
+                return pages.withChunk(at: offset, count: length, Self.unpack)!
+            }
+            #endif
+            return BootRecords.read(at: offset, count: length, Self.unpack)!
+        }
+        #else
+        private var entries = [Record]()
+        var runtime = false
+        mutating func reserve(_ index: Int) -> Bool { true }
+        mutating func discard() {}
+        mutating func append(_ record: Record, at index: Int) {
+            precondition(index == entries.count)
+            entries.append(record)
+        }
+        subscript(_ link: UInt32) -> Record { entries[Int(link) - 1] }
+        #endif
+    }
+
     private var enabled = false
     private var headed = false
     private var head: UInt64 = 0
-    private var start: UInt64 = 0
     private var guid0: UInt64 = 0
     private var guid1: UInt64 = 0
     private var dataset: UInt64 = 0
     private var sequence: UInt64 = 0
     private var txg: UInt64 = 0
-    private var records = InlineArray<1024, Record>(repeating: Record())
-    private var count = 0
-    // A boot may read thousands of unrelated vnodes after a large write.
-    // A clear bit proves there are no records affecting that object. A set
-    // bit is only a hint, so collisions still take the full checked path.
-    private var changed = InlineArray<128, UInt64>(repeating: 0)
-    private mutating func mark(_ id: UInt64) {
-        changed[Int((id >> 6) & 127)] |= 1 << (id & 63)
+    private var records = Index()
+    private(set) var count = 0
+    private(set) var capacity = 0
+    private(set) var highestCreated: UInt64 = 0
+    var writable: Bool { enabled && count < capacity }
+    var remaining: Int { enabled ? capacity - count : 0 }
+    var reservedBytes: UInt64 { headed ? UInt64(count + 1) * 8192 : 0 }
+
+    private typealias Heads = InlineArray<1024, UInt32>
+    private var objects = Heads(repeating: 0)
+    private var replacements = Heads(repeating: 0)
+    private var parents = Heads(repeating: 0)
+    private var sources = Heads(repeating: 0)
+    private var targets = Heads(repeating: 0)
+    private var sizes = Heads(repeating: 0)
+    private var truncates = Heads(repeating: 0)
+    private var ranges = InlineArray<8192, UInt32>(repeating: 0)
+    private static let truncated: UInt64 = 1 << 63
+    private static func bucket(_ id: UInt64) -> Int { Int(id & 1023) }
+    private static func range(_ object: UInt64, _ offset: UInt64) -> Int {
+        Int(((object &* 65537) ^ (offset >> 16)) & 8191)
     }
 
-    private func affected(_ id: UInt64) -> Bool {
-        changed[Int((id >> 6) & 127)] & (1 << (id & 63)) != 0
+    private func latest(_ object: UInt64) -> UInt64 {
+        var i = sizes[Self.bucket(object)]
+        while i != 0 {
+            let record = records[i]
+            if record.object == object { return record.end }
+            i = record.byObject
+        }
+        return 0
     }
 
     private mutating func remember(_ event: Record) {
-        if event.creation { highestCreated = max(highestCreated, event.object) }
-        mark(event.object)
-        if event.creation || event.removal || event.kind == 8 { mark(event.offset) }
-        if event.replaced != 0 { mark(event.replaced) }
-        records[count] = event
+        var op = event
+        let link = UInt32(count + 1)
+        let id = Self.bucket(op.object)
+        if op.kind == 9 || op.kind == 10 {
+            if op.kind == 9 {
+                let bucket = Self.range(op.object, op.offset)
+                let last = latest(op.object)
+                op.end = (last & Self.truncated) | max(last & ~Self.truncated, op.offset + op.length)
+                op.byRange = ranges[bucket]
+                ranges[bucket] = link
+            } else {
+                op.end = Self.truncated | op.offset
+                op.byRange = truncates[id]
+                truncates[id] = link
+            }
+            op.byObject = sizes[id]
+            sizes[id] = link
+        } else {
+            if op.creation { highestCreated = max(highestCreated, op.object) }
+            op.byObject = objects[id]
+            objects[id] = link
+            let parent = Self.bucket(op.offset)
+            op.byParent = parents[parent]
+            parents[parent] = link
+            let key = Self.bucket(op.nameHash ^ op.offset)
+            op.bySource = sources[key]
+            sources[key] = link
+            if op.kind == 8 {
+                let target = Self.bucket(op.targetHash ^ op.offset)
+                op.byTarget = targets[target]
+                targets[target] = link
+                if op.replaced != 0 {
+                    let old = Self.bucket(op.replaced)
+                    op.byReplacement = replacements[old]
+                    replacements[old] = link
+                }
+            }
+        }
+        records.append(op, at: count)
         count += 1
     }
 
-    private(set) var highestCreated: UInt64 = 0
-    var writable: Bool { enabled && count < records.count }
-    var remaining: Int { enabled ? records.count - count : 0 }
-    var reservedBytes: UInt64 { headed ? UInt64(count + 1) * 8192 : 0 }
+    mutating func discard() { records.discard() }
 
+    // Match the EFI scratch reservation on every writer, including
+    // offline tools. Each checked 16 MiB region holds 2048 ZIL blocks.
+    // A full index fits in the boot reservation, even on larger pools.
+    static let replayBytes = 128 << 20
+    private var regions = InlineArray<512, UInt32>(repeating: 0)
+    private var regionCount = 0
+
+    private mutating func include(_ slab: Int, shift: UInt64, excluding used: InlineArray<1024, Bool>) {
+        let count = 1 << (shift - 24)
+        for i in stride(from: count - 1, through: 0, by: -1) where !used[i] {
+            if regionCount == regions.count { break }
+            regions[regionCount] = UInt32(slab * count + i)
+            regionCount += 1
+        }
+    }
     // In the log spacemap each double-word extent uses 512-byte units
     // relative to its vdev. Rule out every touched metaslab, even for a
     // free, and reject unrecognized or incomplete extent encodings.
@@ -119,8 +281,8 @@ struct ZFSIntent {
     // regions. Decode only one-word space map entries, in ashift units
     // relative to that metaslab. Exclude both allocations and frees, even
     // when their net contribution is zero. Reject an inconsistent total.
-    static func unusedRegion(_ words: Span<UInt8>, msShift: UInt64, ashift: Int,
-                             allocated: UInt64) -> UInt64? {
+    private static func touchedRegions(_ words: Span<UInt8>, msShift: UInt64, ashift: Int,
+                             allocated: UInt64) -> InlineArray<1024, Bool>? {
         guard (24...34).contains(msShift), (9...12).contains(ashift), !words.isEmpty,
               words.count <= 131072, words.count % 8 == 0 else { return nil }
         var touched = InlineArray<1024, Bool>(repeating: false)
@@ -144,6 +306,13 @@ struct ZFSIntent {
             for j in first...last { touched[j] = true }
         }
         guard used << ashift == allocated else { return nil }
+        return touched
+    }
+
+    static func unusedRegion(_ words: Span<UInt8>, msShift: UInt64, ashift: Int,
+                             allocated: UInt64) -> UInt64? {
+        guard let touched = touchedRegions(words, msShift: msShift, ashift: ashift, allocated: allocated)
+            else { return nil }
         let regions = 1 << (msShift - 24)
         for i in stride(from: regions - 1, through: 0, by: -1) where !touched[i] {
             return UInt64(i) << (24 - 9)
@@ -155,8 +324,8 @@ struct ZFSIntent {
     // Check the log spacemap ZAP as well, or there could still be
     // outstanding allocation records. After replay OpenZFS may own the
     // previous log's metaslab. Prefer a completely unused metaslab.
-    private static func pristine(_ mos: ZFSNode, head: UInt64, on disk: ZFSVdev, cache: inout ZFSCache,
-                                 read: ZFSRead) -> UInt64? {
+    private mutating func pristine(_ mos: ZFSNode, on disk: ZFSVdev, cache: inout ZFSCache,
+                                 read: ZFSRead) -> Bool {
         var buf = ZFSBuffer(repeating: 0)
         guard (24...34).contains(disk.msShift), disk.msArray > 0,
               let directory = mos.object(1, on: disk, cache: &cache, read: read),
@@ -168,44 +337,52 @@ struct ZFSIntent {
               zap.blockSize <= 4096,
               let maps = mos.object(disk.msArray, on: disk, cache: &cache, read: read),
               maps.type == 2, maps.lastBlock == 0,
-              maps.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
+              maps.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return false }
         let shift = disk.msShift - 9
         let slabs = disk.allocationSectors >> shift
         var candidates = InlineArray<16384, Bool>(repeating: false)
-        guard slabs >= 2, slabs <= UInt64(maps.blockSize / 8), slabs <= candidates.count else { return nil }
+        guard slabs >= 2, slabs <= UInt64(maps.blockSize / 8), slabs <= candidates.count else { return false }
         for i in 1..<Int(slabs) {
             candidates[i] = UInt64(i) != head >> shift
         }
-        guard zap.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
+        guard zap.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return false }
         for i in stride(from: 64, to: zap.blockSize, by: 64) where buf[i + 14] != 0 {
             guard let log = mos.object(buf.span.zfs64(i), on: disk, cache: &cache, read: read),
-                  exclude(&candidates, log: log, on: disk, cache: &cache, read: read) else { return nil }
+                  Self.exclude(&candidates, log: log, on: disk, cache: &cache, read: read) else { return false }
         }
-        guard maps.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
+        guard maps.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return false }
         let order = stride(from: Int(slabs) - 1, through: 1, by: -1)
+        // Existing chains start at the *start* of the highest empty
+        // metaslab. Keep this deterministic prefix for older disks.
+        let parts = 1 << (disk.msShift - 24)
         for i in order where candidates[i] && buf.span.zfs64(i * 8) == 0 {
-            return UInt64(i) << shift
-        }
-        // Bound fallback I/O on a long-lived pool with no empty metaslabs.
-        var words = ZFSBuffer(repeating: 0)
-        var checked = 0
-        for i in order where candidates[i] {
-            checked += 1
-            guard checked <= 32,
-                  let map = mos.object(buf.span.zfs64(i * 8), on: disk, cache: &cache, read: read),
-                  map.type == 8, map.raw[4] == 7, map.bonusSize >= 24 else { return nil }
-            let length = map.raw.span.zfs64(map.bonus + 8)
-            if map.lastBlock != 0 || length == 0 || length > map.blockSize { continue }
-            guard map.load(0, on: disk, into: &words, cache: &cache, read: read) else { return nil }
-            if let relative = unusedRegion(words.span.extracting(0..<Int(length)), msShift: disk.msShift,
-                                           ashift: disk.ashift, allocated: map.raw.span.zfs64(map.bonus + 16)) {
-                return (UInt64(i) << shift) + relative
+            for part in 0..<parts {
+                if regionCount == regions.count { return true }
+                regions[regionCount] = UInt32(i * parts + part)
+                regionCount += 1
             }
         }
-        return nil
+        if regionCount > 0 { return true }
+        // Otherwise try regions untouched by the allocations and frees
+        // in the complete one-word map of each eligible metaslab.
+        var words = ZFSBuffer(repeating: 0)
+        for i in order where candidates[i] {
+            guard let map = mos.object(buf.span.zfs64(i * 8), on: disk, cache: &cache, read: read),
+                  map.type == 8, map.raw[4] == 7, map.bonusSize >= 24 else { return false }
+            let length = map.raw.span.zfs64(map.bonus + 8)
+            if map.lastBlock != 0 || length == 0 || length > map.blockSize { continue }
+            guard map.load(0, on: disk, into: &words, cache: &cache, read: read) else { return false }
+            if let touched = Self.touchedRegions(words.span.extracting(0..<Int(length)), msShift: disk.msShift,
+                                                  ashift: disk.ashift, allocated: map.raw.span.zfs64(map.bonus + 16)) {
+                include(i, shift: disk.msShift, excluding: touched)
+                if regionCount == regions.count { break }
+            }
+        }
+        return regionCount > 0
     }
 
     mutating func open(_ root: ZFSPointer, dataset id: UInt64, mos: ZFSNode, meta: ZFSNode,
+                       used: UInt64, runtime: Bool,
                        on disk: ZFSVdev, cache: inout ZFSCache, read: ZFSRead) -> Bool {
         var objectSet = ZFSBuffer(repeating: 0)
         guard disk.fetch(root, type: 11, level: 0, into: &objectSet, read: read) else { return false }
@@ -234,8 +411,14 @@ struct ZFSIntent {
             // Do not silently ignore a damaged continuation of this TXG.
             return buf.span.zfs64(88) != txg || buf.span.zfs64(136) != 184
         }
-        guard let first = Self.pristine(mos, head: head, on: disk, cache: &cache, read: read) else { return empty }
-        start = first
+        guard pristine(mos, on: disk, cache: &cache, read: read) else { return empty }
+        // Reserve a blank successor, and leave at least two bytes free
+        // for each byte claimed when OpenZFS replays the pending data.
+        let total = ((disk.allocationSectors * 512) >> disk.msShift) << disk.msShift
+        guard used < total, total - used >= 6 * 8192 else { return empty }
+        capacity = min(regionCount * 2048, Int((total - used) / (3 * 8192))) - 1
+        guard sequence < UInt64.max - UInt64(capacity + 1) else { return empty }
+        records.runtime = runtime
         enabled = disk.clean
         if empty {
             // Refuse to initialize a new chain over stale log data. A
@@ -249,10 +432,10 @@ struct ZFSIntent {
         }
         guard valid(-1, block: &buf), buf.span.zfs64(136) == 184 else { return false }
         headed = true
-        while count <= records.count {
+        while count <= capacity {
             guard load(count, into: &buf, read: read) else { return false }
             if buf.span.zfsZero {
-                if count == records.count { return true }
+                if count == capacity { return true }
                 // A blank inside a longer chain must not silently discard
                 // its successors, even with a torn or zeroed sector.
                 guard load(count + 1, into: &buf, read: read) else { return false }
@@ -262,7 +445,7 @@ struct ZFSIntent {
                 }
                 return true
             }
-            guard count < records.count, valid(count, block: &buf),
+            guard count < capacity, records.reserve(count), valid(count, block: &buf),
                   var event = decode(count, buf.span) else { return false }
             // Removal and rename records store names only. Resolve
             // them against prior log entries and the committed ZAP.
@@ -302,7 +485,8 @@ struct ZFSIntent {
     // Index -1 is the existing head. Every other offset is derived from
     // validated pool geometry, never from an uncommitted next-block DVA.
     private func sector(_ index: Int) -> UInt64 {
-        8192 + (index < 0 ? head : start + UInt64(index) * 16)
+        if index < 0 { return 8192 + head }
+        return 8192 + (UInt64(regions[index / 2048]) << 15) + UInt64(index % 2048) * 16
     }
 
     private func load(_ index: Int, into buf: inout ZILBlock, read: ZFSRead) -> Bool {
@@ -389,7 +573,7 @@ struct ZFSIntent {
         }
         guard b <= UInt64(Int64.max) else { return nil }
         if kind == 9 {
-            guard n > 0, n <= 4096, n <= UInt64(Int64.max) - b,
+            guard n > 0, n <= ZFS.maxWriteSize, n <= UInt64(Int64.max) - b,
                   used == 376 + ((n + 7) & ~7), data.extracting(240..<376).zfsZero else { return nil }
         } else if kind != 10 || used != 240 || n != 0 { return nil }
         return Record(kind: kind, object: a, offset: b, length: n)
@@ -411,7 +595,7 @@ struct ZFSIntent {
     mutating func append(_ object: UInt64, on disk: ZFSVdev, at offset: UInt64, bytes: Span<UInt8>,
                          operation: Operation = .data, target: Span<UInt8> = Span(),
                          read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
-        guard writable, object > 0, bytes.count <= 4096 else { return false }
+        guard writable, object > 0, bytes.count <= ZFS.maxWriteSize else { return false }
         let n = UInt64(bytes.count)
         var block = ZILBlock(repeating: 0)
         switch operation {
@@ -452,7 +636,7 @@ struct ZFSIntent {
         block.put(192, block.span.zfs64(136) - 184)
         block.put(200, txg)
         block.put(208, UInt64(count + 1))
-        guard var event = decode(count, block.span) else { return false }
+        guard var event = decode(count, block.span), records.reserve(count) else { return false }
         event.object = object
         if case let .rename(replacing) = operation { event.replaced = replacing }
         enabled = false
@@ -474,80 +658,117 @@ struct ZFSIntent {
     }
 
     func size(_ object: UInt64, base: UInt64) -> UInt64 {
-        guard affected(object) else { return base }
-        var current = base
-        for i in 0..<count where records[i].object == object {
-            let op = records[i]
-            if op.kind == 10 { current = op.offset }
-            if op.kind == 9 { current = max(current, op.offset + op.length) }
-        }
-        return current
+        let end = latest(object)
+        return end & Self.truncated != 0 ? end & ~Self.truncated : max(end, base)
     }
 
+    // A write can straddle at most two 64 KiB ranges. Merge the chains
+    // for this and the previous range with the object's truncates. Newest
+    // wins, including zeroed bytes. A page read need not scan a large
+    // SQLite file's full history or fetch superseded log blocks.
     func overlay(_ object: UInt64, offset: UInt64, count n: Int, into bytes: inout MutableSpan<UInt8>,
                  read: ZFSRead) -> Bool {
-        guard affected(object) else { return true }
+        if sizes[Self.bucket(object)] == 0 { return true }
         let end = offset + UInt64(n)
         var block = ZILBlock(repeating: 0)
-        for i in 0..<count where records[i].object == object {
-            let op = records[i]
-            let low = max(offset, op.offset)
-            if low >= end { continue }
-            if op.kind == 10 {
-                for j in Int(low - offset)..<n { bytes[j] = 0 }
-            } else if op.kind == 9 {
-                let high = min(end, op.offset + op.length)
-                if high <= low { continue }
-                guard load(i, into: &block, read: read), valid(i, block: &block) else { return false }
-                for j in 0..<Int(high - low) {
-                    bytes[Int(low - offset) + j] = block[376 + Int(low - op.offset) + j]
+        var start = offset
+        while start < end {
+            let limit = min(end, (start | 65535) + 1)
+            var a = ranges[Self.range(object, start)]
+            var b: UInt32 = start < 65536 ? 0 : ranges[Self.range(object, start - 65536)]
+            var c = truncates[Self.bucket(object)]
+            var covered = InlineArray<1024, UInt64>(repeating: 0)
+            var remaining = Int(limit - start)
+            while remaining > 0 {
+                let link = max(max(a, b), c)
+                if link == 0 { break }
+                let op = records[link]
+                if link == a { a = op.byRange }
+                else if link == b { b = op.byRange }
+                else { c = op.byRange }
+                if op.object != object { continue }
+                let low = max(start, op.offset)
+                let high = op.kind == 10 ? limit : min(limit, op.offset + op.length)
+                if low >= high { continue }
+                var verified = false
+                for pos in low..<high {
+                    let i = Int(pos - start)
+                    let mask = UInt64(1) << (i & 63)
+                    if covered[i / 64] & mask != 0 { continue }
+                    if !verified {
+                        let index = Int(link) - 1
+                        guard load(index, into: &block, read: read), valid(index, block: &block) else { return false }
+                        verified = true
+                    }
+                    bytes[Int(pos - offset)] = op.kind == 10 ? 0 : block[376 + Int(pos - op.offset)]
+                    covered[i / 64] |= mask
+                    remaining -= 1
                 }
             }
+            start = limit
         }
         return true
     }
 
-    func created(_ object: UInt64) -> Bool {
-        guard affected(object) else { return false }
-        for i in 0..<count where records[i].object == object && records[i].creation { return true }
-        return false
+    private func creation(_ object: UInt64) -> UInt32 {
+        var i = objects[Self.bucket(object)]
+        while i != 0 {
+            let op = records[i]
+            if op.object == object && op.creation { return i }
+            i = op.byObject
+        }
+        return 0
     }
 
+    func created(_ object: UInt64) -> Bool { creation(object) != 0 }
+
     func removed(_ object: UInt64) -> Bool {
-        guard affected(object) else { return false }
-        for i in 0..<count {
+        var i = objects[Self.bucket(object)]
+        while i != 0 {
             let op = records[i]
-            if (op.removal && op.object == object) || (op.kind == 8 && op.replaced == object) { return true }
+            if op.removal && op.object == object { return true }
+            i = op.byObject
+        }
+        i = replacements[Self.bucket(object)]
+        while i != 0 {
+            let op = records[i]
+            if op.replaced == object { return true }
+            i = op.byReplacement
         }
         return false
     }
 
-    func moved(_ object: UInt64, after index: Int = -1) -> Bool {
-        guard affected(object) else { return false }
-        for i in (index + 1)..<count where records[i].kind == 8 && records[i].object == object {
-            return true
+    func moved(_ object: UInt64, after link: UInt32 = 0) -> Bool {
+        var i = objects[Self.bucket(object)]
+        while i > link {
+            let op = records[i]
+            if op.kind == 8 && op.object == object { return true }
+            i = op.byObject
         }
         return false
     }
 
     func directoryCounts(_ object: UInt64, size: UInt64, links: UInt64) -> (UInt64, UInt64) {
-        guard affected(object) else { return (size, links) }
-        var n = size, l = links
-        for i in 0..<count where records[i].offset == object {
-            switch records[i].kind {
-            case 1: if n < .max { n += 1 }
-            case 2:
-                if n < .max { n += 1 }
-                if l < .max { l += 1 }
-            case 5: if n > 2 { n -= 1 }
-            case 6:
-                if n > 2 { n -= 1 }
-                if l > 2 { l -= 1 }
-            case 8: if records[i].replaced != 0 && n > 2 { n -= 1 }
+        var entries = 0, directories = 0
+        var i = parents[Self.bucket(object)]
+        while i != 0 {
+            let op = records[i]
+            i = op.byParent
+            if op.offset != object { continue }
+            switch op.kind {
+            case 1: entries += 1
+            case 2: entries += 1; directories += 1
+            case 5: entries -= 1
+            case 6: entries -= 1; directories -= 1
+            case 8: if op.replaced != 0 { entries -= 1 }
             default: break
             }
         }
-        return (n, l)
+        func applying(_ delta: Int, to n: UInt64) -> UInt64 {
+            if delta > 0 { return n + min(.max - n, UInt64(delta)) }
+            return n - min(max(n, 2) - 2, UInt64(-delta))
+        }
+        return (applying(entries, to: size), applying(directories, to: links))
     }
 
     // Only a filter. Every candidate is checked against the full name
@@ -563,26 +784,30 @@ struct ZFSIntent {
     }
 
     private func original(_ object: UInt64, read: ZFSRead) -> Entry? {
-        for i in 0..<count where records[i].creation && records[i].object == object {
-            var block = ZILBlock(repeating: 0)
-            guard load(i, into: &block, read: read), valid(i, block: &block) else { return nil }
-            return .added(object, Self.attrs(block.span))
-        }
-        return .added(object, nil)
+        let link = creation(object)
+        if link == 0 { return .added(object, nil) }
+        var block = ZILBlock(repeating: 0)
+        let index = Int(link) - 1
+        guard load(index, into: &block, read: read), valid(index, block: &block) else { return nil }
+        return .added(object, Self.attrs(block.span))
     }
 
     func find(_ parent: UInt64, name: Span<UInt8>, read: ZFSRead) -> Entry? {
-        guard affected(parent) else { return .base }
+        if parents[Self.bucket(parent)] == 0 { return .base }
         let hash = Self.key(name)
+        let key = Self.bucket(hash ^ parent)
+        var a = sources[key], b = targets[key]
         var block = ZILBlock(repeating: 0)
-        var index = count
-        while index > 0 {
-            index -= 1
-            let op = records[index]
-            if op.offset != parent || !(op.creation || op.removal || op.kind == 8) { continue }
+        while a != 0 || b != 0 {
+            let link = max(a, b)
+            let op = records[link]
+            if link == a { a = op.bySource }
+            if link == b { b = op.byTarget }
+            if op.offset != parent { continue }
             let source = op.length == name.count && op.nameHash == hash
             let target = op.kind == 8 && op.targetLength == name.count && op.targetHash == hash
             if !source && !target { continue }
+            let index = Int(link) - 1
             guard load(index, into: &block, read: read), valid(index, block: &block) else { return nil }
             if source && name.zfsEquals(block.span.extracting(op.nameStart..<(op.nameStart + name.count))) {
                 return op.creation ? .added(op.object, Self.attrs(block.span)) : .missing
@@ -595,13 +820,16 @@ struct ZFSIntent {
     }
 
     func visit(_ parent: UInt64, read: ZFSRead, _ body: (Span<UInt8>, UInt64, Creation?) -> Bool) -> Bool {
-        guard affected(parent) else { return true }
         var block = ZILBlock(repeating: 0)
-        for i in 0..<count where records[i].offset == parent {
-            let op = records[i]
-            if !op.creation && op.kind != 8 { continue }
-            if removed(op.object) || moved(op.object, after: i) { continue }
-            guard load(i, into: &block, read: read), valid(i, block: &block) else { return false }
+        var i = parents[Self.bucket(parent)]
+        while i != 0 {
+            let link = i
+            let op = records[link]
+            i = op.byParent
+            if op.offset != parent || (!op.creation && op.kind != 8) { continue }
+            if removed(op.object) || moved(op.object, after: link) { continue }
+            let index = Int(link) - 1
+            guard load(index, into: &block, read: read), valid(index, block: &block) else { return false }
             if op.creation {
                 let name = block.span.extracting(288..<(288 + Int(op.length)))
                 if !body(name, op.object, Self.attrs(block.span)) { break }

@@ -2,6 +2,7 @@
 """Check Swift ZIL writes and recovery with stock FreeBSD 15.2 boots."""
 
 import argparse
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = runpy.run_path(str(ROOT / "Tools/abi/reference.py"))
 WORK = ROOT / ".build/zfsrw"
 
-# Both boots use installer snapshots and read-only tar payloads. vtbd2
+# All boots use installer snapshots and read-only tar payloads. vtbd2
 # is a new sparse *file* in a temporary directory owned by this test.
 CREATE = b"""set -eu
 kldload -n zfs
@@ -37,6 +38,11 @@ zpool export swiftwrite
 echo REFERENCE-DONE
 """
 
+digest = hashlib.sha256()
+chunk = bytes((i ^ (i >> 8) ^ (i >> 15)) & 255 for i in range(131072))
+for _ in range(2049):
+    digest.update(chunk)
+
 CHECK = b"""set -eu
 kldload -n zfs
 zpool import -N swiftwrite
@@ -56,12 +62,13 @@ test "$(cat /tmp/test/root/dir/file)" = replacement
 for i in $(jot 40 0); do
     test "$(cat /tmp/test/root/name-$i)" = "/root/name-$i"
 done
+test "$(sha256 -q /tmp/test/root/catalogue)" = EXPECTED_SHA256
 zpool scrub -w swiftwrite
 zpool status swiftwrite
 zpool export swiftwrite
 zdb -e -bc swiftwrite
 echo REFERENCE-DONE
-"""
+""".replace(b"EXPECTED_SHA256", digest.hexdigest().encode())
 
 
 # Force a new log head on the mounted dataset before exporting. No

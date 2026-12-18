@@ -21,7 +21,6 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = installer.reference
-LOG_CAPACITY = 1024
 
 
 class Pool(NamedTuple):
@@ -33,6 +32,7 @@ class Pool(NamedTuple):
     txg: int
     writable: int
     remaining: int
+    capacity: int
 
 
 def fingerprint(info):
@@ -138,7 +138,7 @@ def inspect(tool, arch, disk):
 def verify_pool(old, renewed):
     if old[:5] != renewed[:5] or renewed.txg <= old.txg:
         raise RuntimeError("Expected a newer transaction group on the same boot dataset")
-    if renewed.writable != 1 or renewed.remaining != LOG_CAPACITY:
+    if renewed.writable != 1 or not renewed.capacity or renewed.remaining != renewed.capacity:
         raise RuntimeError("FreeBSD did not leave a fresh writable SwiftBSD intent log")
 
 
@@ -224,7 +224,7 @@ def checkpoint(args):
                 raise ValueError("Source changed during inspection. Shut down the guest and retry.")
             print(f"SwiftBSD ZFS {args.arch}, txg {before.txg}")
             if before.writable:
-                print(f"Writable, {before.remaining} of {LOG_CAPACITY} intent log records available")
+                print(f"Writable, {before.remaining} of {before.capacity} intent log records available")
             else:
                 print("Read-only, no intent log records available to SwiftBSD")
             return
