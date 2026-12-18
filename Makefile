@@ -476,7 +476,7 @@ check-threads80 check-threads256:
 	python3 -B Tools/abi/reference.py amd64 --$(@:check-%=%) $(REFERENCE_FLAGS)
 
 # Selected unmodified FreeBSD release ATF executables on both kernels.
-.PHONY: fetch-atf smoke-atf smoke-atf-x86_64 check-atf
+.PHONY: fetch-atf smoke-atf smoke-atf-x86_64 check-atf inventory-atf
 fetch-atf:
 	python3 -B Tools/abi/atf.py fetch arm64
 	python3 -B Tools/abi/atf.py fetch amd64
@@ -489,6 +489,10 @@ smoke-atf: .build/xfce-packages$(ARM_ACCEL_SUFFIX).elf .build/atf.img $(QEMU_DEP
 	python3 -B Tools/abi/atf.py run arm64 $(subst 2G,4G,$(ARM_DEVICES)) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device
 smoke-atf-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-atf
+inventory-atf: .build/rescue
+	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/rescue
+	python3 -B Tools/abi/atf.py inventory arm64 $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/atf.py inventory amd64 $(REFERENCE_FLAGS)
 check-atf: smoke-atf smoke-atf-x86_64
 	python3 -B Tools/abi/atf.py stock arm64 $(REFERENCE_FLAGS)
 	python3 -B Tools/abi/atf.py stock amd64 $(REFERENCE_FLAGS)

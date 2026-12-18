@@ -1139,6 +1139,13 @@ enum UserSpace {
     // are shared RAM, invalid entries are unmapped framebuffer aliases.
     private static let external = UserPage.guardEntry << 1
 
+    // A valid external alias never has the anonymous bit except while a
+    // private file view borrows its initial data from a volatile inode.
+    // The supervisor alias and user leaf both stay read-only until split.
+    private static func privateFile(_ backing: UInt64) -> Bool {
+        backing & (external | anonymous | 1) == (external | anonymous | 1)
+    }
+
     // POSIX objects and System V segments own each frame exactly once,
     // even with many mappings in one or more processes.
     struct SharedPages {
@@ -1282,6 +1289,7 @@ enum UserSpace {
     // already be borrowed when exec discards the old address space.
     private struct FileViews {
         var pages = PackagePayload.Views<Int>(repeating: 0)
+        var borrowed = InlineArray<128, Int>(repeating: 0)
         var writers = PackagePayload.Views<Int>(repeating: 0)
         var modified = PackagePayload.Views<Bool>(repeating: false)
     }
@@ -1315,6 +1323,13 @@ enum UserSpace {
         let i = viewIndex(file)
         let delta = adding ? 1 : -1
         unsafe views.pages[i] += delta
+        if privateFile(backing) {
+            unsafe views.borrowed[i] += delta
+            // The same deferred frame budget as a demand-zero page. Fork,
+            // unmap and exit all pass through this accounting path.
+            if adding { unsafe frames.reserveZero() }
+            else { unsafe frames.releaseZero() }
+        }
         if (DataVolume.slots.contains(file) || file >= DataVolume.fileCount) && readProtected(backing) != backing {
             unsafe views.writers[i] += delta
             unsafe views.modified[i] = true
@@ -1363,6 +1378,65 @@ enum UserSpace {
     }
     #endif
 
+    // Inline backing can move only if all live aliases are private.
+    static func canDetachPrivateViews(_ index: Int) -> Bool {
+        guard index >= 0, index < DataVolume.fileCount, !DataVolume.slots.contains(index) else { return false }
+        let i = viewIndex(index)
+        return unsafe views.borrowed[i] > 0 && views.pages[i] == views.borrowed[i]
+    }
+
+    // A shrinking file may need its slot back before the last private
+    // munmap. Preserve the original snapshot behavior for those views.
+    // Shared mappings still pin the inode. Only walk live tables when
+    // every remaining alias is private and a slot really must be released.
+    static func detachPrivateViews(_ index: Int) -> Bool {
+        guard canDetachPrivateViews(index) else { return false }
+        var remaining = unsafe views.borrowed[viewIndex(index)]
+        let start = PackagePayload.base + UInt64(PackagePayload.offset(index))
+        let end = start + UInt64(DataVolume.temporaryBytes)
+        for process in 0..<pidMax {
+            let table = base(Int(process))
+            for n in 0..<pageCount(table) {
+                let leaf = table + n * 8
+                let old = RAM.get(leaf + tableBytes)
+                let pa = old & addressMask
+                guard privateFile(old), pa >= start, pa < end else { continue }
+                precondition(accountFile(old, adding: false))
+                let fresh = acquire()
+                RAM.copy(from: pa, to: fresh, count: page)
+                RAM.set(leaf + tableBytes, old & ~(external | anonymous))
+                rebind(leaf, to: fresh)
+                remaining -= 1
+                if remaining == 0 { return true }
+            }
+        }
+        preconditionFailure()
+    }
+
+    // Complete pages in the inode's own slot can be borrowed without
+    // copying. Movable cache extents and partial tails never enter here.
+    static func mapPrivateFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64,
+                               size: UInt64, protection: UInt64) -> Bool {
+        guard index >= 0, index < DataVolume.fileCount, !DataVolume.slots.contains(index),
+              size <= DataVolume.temporaryBytes, offset <= size, length <= size - offset,
+              offset & mask == 0, length & mask == 0, length / page <= free,
+              protection == 1 || protection == 3,
+              let limit = mappingLimit(address, length, replacing: false) else { return false }
+        let base = PackagePayload.base + UInt64(PackagePayload.offset(index)) + offset
+        var va = address
+        while va < limit {
+            let leaf = slot(va)
+            bind(leaf, base + (va - address), 1)
+            let backing = readProtected(RAM.get(leaf + tableBytes)) | external | anonymous
+            RAM.set(leaf + tableBytes, backing)
+            if protection == 3 { RAM.set(leaf, RAM.get(leaf) | copyOnWrite) }
+            precondition(accountFile(backing, adding: true))
+            va += page
+        }
+        flush_tlb()
+        return true
+    }
+
     // Resolve a process-shared semaphore by tmpfs inode and byte offset.
     // A private mapping, supervisor alias, disk cache or anonymous frame
     // must never select another process's waiters by virtual address.
@@ -1370,7 +1444,7 @@ enum UserSpace {
         guard va & 3 == 0, inTables(va, 4) else { return nil }
         let backing = RAM.get(slot(va) + tableBytes)
         let pa = backing & addressMask
-        guard backing & (external | 1) == (external | 1),
+        guard backing & (external | 1) == (external | 1), !privateFile(backing),
               pa >= PackagePayload.base, pa < PackagePayload.end else { return nil }
         let offset = Int(pa - PackagePayload.base)
         let index = PackagePayload.index(at: offset)
@@ -1645,7 +1719,8 @@ enum UserSpace {
                     if forFork {
                         if old & UserPage.zeroOnFork != 0 { count += 1 }
                     } else if unsafe !frames.shared(frameIndex(old & addressMask)) { count += 1 }
-                } else if charged(old) || (forFork && (old & UserPage.zeroOnFork != 0 || onSwap(old & addressMask))) {
+                } else if charged(old) || privateFile(old) ||
+                          (forFork && (old & UserPage.zeroOnFork != 0 || onSwap(old & addressMask))) {
                     count += 1
                 }
             }
@@ -1913,10 +1988,18 @@ enum UserSpace {
         let leaf = slot(address)
         let bits = RAM.get(leaf)
         guard bits & copyOnWrite != 0, permits(bits, writing: false) else { return false }
-        let old = RAM.get(leaf + tableBytes)
+        var old = RAM.get(leaf + tableBytes)
         precondition(old & UserPage.executable == 0)
         var pa = old & addressMask
-        if pa == zeroPage {
+        if privateFile(old) {
+            // The VM does not yield between dropping the alias and copying
+            // its bytes. The inode cannot be recycled during the split.
+            accountAlias(old, adding: false)
+            let fresh = acquire()
+            RAM.copy(from: pa, to: fresh, count: page)
+            pa = fresh
+            old = 0
+        } else if pa == zeroPage {
             unsafe frames.releaseZero()
             pa = acquire()
             RAM.zero(pa, page)
@@ -2573,7 +2656,7 @@ enum UserSpace {
             let pa = old & addressMask
             // MADV_FREE can discard anonymous memory only. Never discard an
             // ELF page, private file data, guard, trampoline or device page.
-            if old & (anonymous | UserPage.executable) == anonymous && pa != zeroPage &&
+            if old & (anonymous | external | UserPage.executable) == anonymous && pa != zeroPage &&
                RAM.get(leaf) & wired == 0 && (!onSwap(pa) || free > 0) {
                 let bits = RAM.get(leaf)
                 let prot: UInt64 = bits == UserPage.inaccessible ? 0 :
@@ -2657,7 +2740,7 @@ enum UserSpace {
                     return false
                 }
                 if prot == 3 && backing & (external | 1) == (external | 1) &&
-                   readProtected(backing) == backing {
+                   readProtected(backing) == backing && !privateFile(backing) {
                     failure(13)
                     return false
                 }
@@ -2749,6 +2832,8 @@ enum UserSpace {
                     if pa == zeroPage && (prot == 1 || prot == 3) {
                         RAM.set(slot(va) + tableBytes, backing & ~UserPage.executable)
                         RAM.set(slot(va), zeroEntry(prot, backing))
+                    } else if prot == 3 && privateFile(backing) {
+                        RAM.set(slot(va), entry(pa, 1) | copyOnWrite)
                     } else if prot == 3 && backing & external == 0 {
                         // A read-only mapping may have been shared at fork.
                         // Restore both writable views immediately if exclusive.

@@ -74,7 +74,8 @@ struct Scheduler {
         var retry = false
         var threadID: UInt64?
         var threadName: ProcessInfo.Command?
-        var tid: UInt64 { threadID ?? (100000 + process.pid) }
+        static func initialTID(_ pid: UInt64) -> UInt64 { 100000 + pid }
+        var tid: UInt64 { threadID ?? Self.initialTID(process.pid) }
         var cursor = 0
         var realtimeOrder: UInt64 = 0
         var processWait: Filesystem.ProcessHold?
@@ -164,6 +165,9 @@ struct Scheduler {
         // FreeBSD 15.2 keeps distinct zombie references for PID-based
         // waits and process descriptors. Neither can release the other.
         var waitByPID = true
+        var isReaper = false
+        var reaper: UInt64 = 0
+        var subtree: UInt64 = 0
         var hasDescriptor = false
         var execed = false
         var stopped = false
@@ -402,7 +406,9 @@ struct Scheduler {
             child.domainPolicy = parent.domainPolicy
             child.enforceOnExec = parent.enforceOnExec
             child.protection = parent.protection.child
-            child.process.ppid = detached ? UInt64(root + 1) : pid
+            child.reaper = parent.isReaper ? pid : parent.reaper
+            child.subtree = parent.isReaper ? UInt64(i + 1) : parent.subtree
+            child.process.ppid = detached ? child.reaper : pid
             child.process.pid = UInt64(i + 1)
             if let updated {
                 parent.process.fs = updated
@@ -480,8 +486,13 @@ struct Scheduler {
             if request.options & 8 == 0 {
                 if exited {
                     task.children.add(total)
-                    if child.hasDescriptor { slots[i]?.waitByPID = false }
-                    else { slots[i] = nil }
+                    task.process.signals.reap(child.process.pid)
+                    if child.hasDescriptor {
+                        // Descriptor readers retain exit data after waitpid,
+                        // but the process has left its reaper's list.
+                        slots[i]?.waitByPID = false
+                        slots[i]?.reaper = 0
+                    } else { slots[i] = nil }
                 } else { slots[i]?.jobEvent = nil }
             }
             return request.report(child.process, code: status, exited: exited,
@@ -897,6 +908,124 @@ struct Scheduler {
         }
     }
 
+    // Acquiring a reaper affects future forks only. Releasing it or
+    // exiting hands its whole reap list to the next reaper up the tree.
+    private mutating func abandonReaper(_ task: inout Task) {
+        task.isReaper = false
+        for i in 0..<slots.count where slots[i]?.reaper == task.process.pid {
+            slots[i]?.reaper = task.reaper
+            slots[i]?.subtree = task.subtree
+        }
+    }
+
+    private mutating func reapControl(_ r: UserFrame, _ task: inout Task) -> ResultCode {
+        let cmd = r.x2 & 0xffff_ffff, caller = task.process.pid
+        guard r.x0 & 0xffff_ffff == 0 else { return .error(22) }
+        let target = r.x1 == 0 ? caller : r.x1
+        let owner: UInt64
+        if target == caller {
+            owner = task.isReaper ? caller : task.reaper
+        } else {
+            guard target <= slots.count, let other = slots.span[Int(target) - 1],
+                  task.process.jid == 0 || task.process.jid == other.process.jid else { return .error(3) }
+            guard cmd == 4 else { return .error(1) }
+            owner = other.isReaper ? target : other.reaper
+        }
+        if cmd <= 3 {
+            guard r.x3 == 0 else { return .error(22) }
+            if cmd == 2 {
+                guard !task.isReaper else { return .error(16) }
+                task.isReaper = true
+            } else {
+                guard task.isReaper, caller != root + 1 else { return .error(22) }
+                abandonReaper(&task)
+            }
+            return .value(0)
+        }
+        if cmd == 4 {
+            var children: UInt64 = 0, descendants: UInt64 = 0, first: UInt64 = 0xffff_ffff
+            for i in 0..<slots.count {
+                let pid = UInt64(i + 1)
+                let parent: UInt64
+                if pid == caller {
+                    guard task.reaper == owner else { continue }
+                    parent = task.process.ppid
+                } else {
+                    guard let entry = slots.span[i], entry.reaper == owner,
+                          task.process.jid == 0 || task.process.jid == entry.process.jid else { continue }
+                    parent = entry.process.ppid
+                }
+                if descendants == 0 || (children == 0 && parent == owner) { first = pid }
+                if parent == owner { children += 1 }
+                descendants += 1
+            }
+            let flags: UInt64 = (owner == target ? 1 : 0) | (owner == root + 1 ? 2 : 0)
+            return UserSpace.write(r.x3, 80) { bytes in
+                bytes.update(repeating: 0)
+                bytes.put(0, flags, width: 4)
+                bytes.put(4, children, width: 4)
+                bytes.put(8, descendants, width: 4)
+                bytes.put(12, owner, width: 4)
+                bytes.put(16, first, width: 4)
+            } ? .value(0) : .error(14)
+        }
+        guard owner == caller else { return .error(45) }
+        guard let args = UserSpace.read(r.x3, cmd == 5 ? 72 : 80, { bytes in
+            func field(_ offset: Int, _ length: Int = 4) -> UInt64 {
+                var n: UInt64 = 0
+                for i in 0..<length { n |= UInt64(bytes[offset + i]) << (8 * i) }
+                return n
+            }
+            return (field(0), field(4), cmd == 5 ? field(64, 8) : field(8))
+        }) else { return .error(14) }
+        if cmd == 5 {
+            var count: UInt64 = 0
+            for i in 0..<slots.count {
+                guard count < args.0, let entry = slots.span[i], entry.reaper == owner,
+                      task.process.jid == 0 || task.process.jid == entry.process.jid else { continue }
+                var flags: UInt64 = 1
+                if entry.process.ppid == owner { flags |= 2 }
+                if entry.isReaper { flags |= 4 }
+                if case .zombie = entry.state { flags |= 8 }
+                if entry.stopped { flags |= 16 }
+                let (out, overflow) = args.2.addingReportingOverflow(count * 72)
+                guard !overflow, UserSpace.write(out, 72, { bytes in
+                    bytes.update(repeating: 0)
+                    bytes.put(0, UInt64(i + 1), width: 4)
+                    bytes.put(4, entry.subtree, width: 4)
+                    bytes.put(8, flags, width: 4)
+                }) else { return .error(14) }
+                count += 1
+            }
+            return .value(0)
+        }
+        guard (1...128).contains(args.0), args.1 <= 2 else { return .error(22) }
+        var killed: UInt64 = 0, failed: UInt64 = 0xffff_ffff
+        var result = ResultCode.error(3)
+        for i in 0..<slots.count where slots[i]?.reaper == owner {
+            if args.1 == 1 && slots[i]?.process.ppid != owner { continue }
+            if args.1 == 2 && slots[i]?.subtree != args.2 { continue }
+            if case .zombie = slots[i]?.state { continue }
+            var request = r
+            request.x8 = 37
+            request.x0 = UInt64(i + 1)
+            request.x1 = args.0
+            let delivered = kill(request, &task.process)
+            if case .value = delivered {
+                killed += 1
+                result = .value(0)
+            } else if failed == 0xffff_ffff {
+                failed = request.x0
+                if killed == 0 { result = delivered }
+            }
+        }
+        guard UserSpace.write(r.x3, 80, { bytes in
+            bytes.put(12, killed, width: 4)
+            bytes.put(16, failed, width: 4)
+        }) else { return .error(14) }
+        return result
+    }
+
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
         if task.process.jid != 0 { jails.leave(task.process.jid) }
         #if NETWORK
@@ -925,11 +1054,22 @@ struct Scheduler {
         task.traceMask = nil
         task.state = .zombie(status)
         Kqueue.exited(pid, status)
-        if task.waitByPID && task.process.ppid != 0 { post(20, to: Int(task.process.ppid) - 1) }
+        if task.isReaper && pid != root + 1 { abandonReaper(&task) }
+        if task.waitByPID && task.process.ppid != 0 {
+            post(20, to: Int(task.process.ppid) - 1,
+                 notice: SignalNotice(child: task.process, status: status, exitValue: task.exitValue))
+        }
         for i in 0..<slots.count {
             if slots[i]?.process.ppid == pid {
-                slots[i]?.process.ppid = UInt64(root + 1)
-                if case .zombie = slots[i]?.state { continue }
+                guard let adopter = slots[i]?.reaper, adopter != 0 else { continue }
+                slots[i]?.process.ppid = adopter
+                if case .zombie(let code) = slots[i]?.state {
+                    if let child = slots.span[i], child.waitByPID, adopter > 0 {
+                        let notice = SignalNotice(child: child.process, status: code, exitValue: child.exitValue)
+                        post(20, to: Int(adopter) - 1, notice: notice)
+                    }
+                    continue
+                }
                 slots[i]?.waitByPID = true
                 if slots[i]?.traced == true {
                     // FreeBSD defaults kern.kill_on_debugger_exit to one.
@@ -938,7 +1078,7 @@ struct Scheduler {
                     continue
                 }
                 if let signal = slots[i]?.deathSignal, signal != 0, sendToSlot(signal, i) == true {
-                    notifyJobParent(UInt64(root + 1))
+                    notifyJobParent(adopter)
                 }
             }
             if case .waiting = slots[i]?.state { slots[i]?.state = .ready }
@@ -1298,6 +1438,7 @@ struct Scheduler {
                 result = ThreadStart.store(task.tid, at: r.x0) ? .value(0) : .error(14)
             case 464: result = setThreadName(r, &task)
             case 166, 466: result = rtprio(r, &task)
+            case 328, 330: result = schedulingQuery(r, task)
             case 430, 455:
                 result = startThread(&task)
             case 454:
@@ -1454,6 +1595,7 @@ struct Scheduler {
                 continue
             case 75 where r.x2 & 0xffff_ffff == 10, 544 where r.x2 & 0xffff_ffff == 1:
                 result = protect(r, current: &task)
+            case 544 where (2...6).contains(r.x2 & 0xffff_ffff): result = reapControl(r, &task)
             case 544: result = task.procctl(r)
             case 232, 234, 247:
                 result = cpuClock(r, current: task) ?? task.process.dispatch(r)
@@ -1625,6 +1767,8 @@ struct Scheduler {
                     if r.x1 == 0x8004_667e { wakeIO() } // FIONBIO
                     if r.x1 == 0x8008_7467 { terminalEvents(&task) }
                     if (0x802c_7414...0x802c_7416).contains(r.x1) { wakeIO() }
+                case 105 where r.x1 & 0xffff_ffff == 0xffff && r.x2 & 0xffff_ffff == 0x1002:
+                    wakeIO() // SO_RCVBUF may unblock a waiting local sender.
                 case 4, 6, 56, 90, 92, 121, 575:
                     terminalEvents(&task)
                     wakeIO()
@@ -1851,6 +1995,7 @@ struct Scheduler {
         // Task so fork never copies file references or inherits completions.
         var queues = ProcessSlots<AsyncIO>(repeating: AsyncIO())
         slots[active] = Task(process: process, frame: Process.entry(pc: pc, stack: stack))
+        slots[active]?.isReaper = true
         while true {
             UserSpace.activate(slots[active]!.borrowedVM ?? active)
             var task = slots[active]!
@@ -2271,6 +2416,34 @@ extension Scheduler {
             return .value(0)
         }
         return .error(3)
+    }
+
+    // FreeBSD p1003_1b.c selects the calling thread for pid 0 and the
+    // first live thread for an explicit PID. Our monotonically allocated
+    // TIDs preserve creation order even when a peer occupies the main slot.
+    private func schedulingQuery(_ r: UserFrame, _ task: Task) -> ResultCode {
+        let pid = r.x0 & 0xffff_ffff
+        if pid == 0 { return task.process.resources.scheduling.query(r) }
+        var tid: UInt64
+        var priority: ProcessResources.Priority
+        if pid == task.process.pid {
+            tid = task.tid
+            priority = task.process.resources.scheduling
+        } else {
+            guard pid <= slots.count, let target = slots.span[Int(pid) - 1],
+                  task.process.jid == 0 || target.process.jid == task.process.jid else { return .error(3) }
+            if case .zombie = target.state { return .error(3) }
+            tid = target.tid
+            priority = target.process.resources.scheduling
+        }
+        if tid != Task.initialTID(pid) {
+            for i in 0..<peerBound {
+                guard let peer = threads.span[i], peer.pid == pid, peer.tid < tid else { continue }
+                tid = peer.tid
+                priority = peer.priority
+            }
+        }
+        return priority.query(r)
     }
 
     // rtprio(0 PID) and rtprio_thread(0 LWP) both address the caller alone.
@@ -2759,7 +2932,8 @@ extension Scheduler {
                 continue
             }
             if slots[i]?.waitByPID == false {
-                slots[i]?.process.ppid = UInt64(root + 1)
+                let adopter = slots[i]?.reaper ?? UInt64(root + 1)
+                slots[i]?.process.ppid = adopter
                 slots[i]?.waitByPID = true
             }
             if event.kill { _ = sendToSlot(9, i) }

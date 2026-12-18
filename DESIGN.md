@@ -368,8 +368,10 @@ to the page table root, clear of DMA and firmware.
 
 On the package desktop, temporary files that outgrow their 128 KiB slot
 borrow contiguous blocks from the package cache. They stay out of the disk
-directory, snapshot and quota accounting. Growth across the inline boundary
-returns EBUSY while the original pages are mapped. Unlinked files remain
+directory, snapshot and quota accounting. A live shared mapping blocks
+growth beyond the inline slot. Whole private pages can borrow the inline
+backing until first write. The VM reserves a frame for each borrowed page
+and detaches private views only after a successful growth reservation. Unlinked files remain
 pinned until their last descriptor and mapping disappear. Cache pressure
 can reclaim their blocks, or evict clean persistent files on expanded disks.
 
@@ -388,7 +390,7 @@ cost no frame credits.
 | Processes | 17 slots, including init and unreaped children |
 | User memory | 128 MiB address space per process, 65,536 physical 4 KiB frames shared across processes |
 | File descriptors | 19 per process and 128 shared open descriptions |
-| Pipes and Unix stream socket pairs | Four shared pairs with 16 KiB per direction, 16 pairs in the X11 profile |
+| Pipes and Unix stream socket pairs | Four pairs, 16 in the X11 profile. Pipes hold 16 KiB per direction. Stream sockets default to 16 KiB and allow up to 32 KiB. |
 | Temporary volume | 32 slots shared by files and directories, up to 64 KiB per file |
 | Event queues | 32 queues with 64 registrations each |
 | Inotify | 16 instances, each with 24 watches and 32 queued records plus overflow |

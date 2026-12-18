@@ -89,6 +89,19 @@ struct PipeTests {
         precondition(Pipes.count(x) == 0 && Pipes.count(y) == 0)
         for (i, j) in others + [(x, y)] { Pipes.release(i); Pipes.release(j) }
 
+        // A one-byte receive buffer still has a nonzero sendfile
+        // wake threshold. Growing a full ring restores writability.
+        let (writer, reader) = Pipes.allocate(socket: true)!
+        Pipes.receiveLimit(reader, 1)
+        precondition(Pipes.write(writer, 0, 2) == .value(1))
+        precondition(Pipes.sendFileWait(writer, need: 2) == 35)
+        precondition(Pipes.poll(writer, 4) == 0)
+        Pipes.receiveLimit(reader, 2)
+        precondition(Pipes.sendFileWait(writer, need: 2) == nil)
+        precondition(Pipes.poll(writer, 4) == 4)
+        Pipes.release(writer)
+        Pipes.release(reader)
+
         // Stream sockets make progress below PIPE_BUF, even when an iovec
         // crosses the remaining queue capacity. Peek must not advance head.
         let (sender, receiver) = Pipes.allocate(socket: true)!

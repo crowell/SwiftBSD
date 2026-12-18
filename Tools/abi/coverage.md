@@ -199,9 +199,9 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 325 | `munlockall` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 326 | `__getcwd` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 327 | `sched_setparam` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
-| 328 | `sched_getparam` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
+| 328 | `sched_getparam` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift), [Scheduler](../../Kernel/Scheduler.swift) |
 | 329 | `sched_setscheduler` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
-| 330 | `sched_getscheduler` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
+| 330 | `sched_getscheduler` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift), [Scheduler](../../Kernel/Scheduler.swift) |
 | 331 | `sched_yield` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 332 | `sched_get_priority_max` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
 | 333 | `sched_get_priority_min` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |

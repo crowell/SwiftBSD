@@ -19,6 +19,15 @@ extension MutableSpan where Element == UInt8 {
 extension UserSpace {
     static var pinned: Int?
     static var writer = false
+    // The host mock models a shared pin. Only private views can detach.
+    static var borrowed: Int?
+    static func canDetachPrivateViews(_ index: Int) -> Bool { borrowed == index && pinned == index }
+    static func detachPrivateViews(_ index: Int) -> Bool {
+        guard canDetachPrivateViews(index) else { return false }
+        borrowed = nil
+        pinned = nil
+        return true
+    }
     static func fileBusy(_ index: Int, writersOnly: Bool = false) -> Bool {
         index == pinned && (!writersOnly || writer)
     }

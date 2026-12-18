@@ -383,6 +383,22 @@ struct PackagePoolTests {
         let boundary = UInt64(DataVolume.temporaryBytes)
         let large = UInt64(13 * DataVolume.slotBytes + 1)
         let used = Filesystem.usedBlocks
+        // A failed promotion must keep the original private mapping live.
+        // Hold more than half the pool in another named temporary file.
+        precondition(call(5, path("/tmp/held"), 0x202, 0o600) == .value(3))
+        precondition(call(480, 3, UInt64(DataVolume.capacity / 2 + 1)) == .value(0))
+        precondition(call(5, path("/tmp/mapped"), 0x202, 0o600) == .value(4))
+        precondition(call(480, 4, 4096) == .value(0))
+        let inline = fs.packageFile(4)!.index
+        UserSpace.pinned = inline
+        UserSpace.borrowed = inline
+        precondition(call(480, 4, UInt64(DataVolume.capacity / 2)) == .error(28))
+        precondition(UserSpace.pinned == inline && UserSpace.borrowed == inline)
+        precondition(fs.packageFile(4)!.index == inline && fs.packageFile(4)!.size == 4096)
+        precondition(call(480, 4, large) == .value(0))
+        precondition(UserSpace.pinned == nil && UserSpace.borrowed == nil)
+        precondition(call(10, path("/tmp/mapped")) == .value(0) && call(6, 4) == .value(0))
+        precondition(call(10, path("/tmp/held")) == .value(0) && call(6, 3) == .value(0))
         for _ in 0..<4 {
             precondition(call(5, path("/tmp/large"), 0x202, 0o600) == .value(3))
             precondition(fs.packageFile(3)!.index == 0)

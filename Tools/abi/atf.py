@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import tarfile
 import tempfile
 
@@ -28,8 +29,8 @@ LIBC = {
     "errno": "errno_basic",
     "cpuset": "newset transient",
     "mlock": "mlock_clip mlock_limits munlock_unlocked",
-    "mmap": "mmap_err mmap_prot_2 mmap_prot_3 mmap_truncate mmap_va0",
-    "msync": "msync_err",
+    "mmap": "mmap_loan mmap_err mmap_prot_1 mmap_prot_2 mmap_prot_3 mmap_truncate mmap_va0",
+    "msync": "msync_err msync_async msync_sync msync_invalidate",
     "connect": "connect_foreign_family",
     "sendfile": "s_negative_not_descriptor s_negative_not_socket_file_descriptor",
     "chroot": "chroot_basic chroot_err",
@@ -50,7 +51,7 @@ LIBC = {
     "issetugid": "issetugid_egid issetugid_euid issetugid_rgid issetugid_ruid",
     "kill": "kill_basic kill_err kill_perm kill_pgrp_neg kill_pgrp_zero",
     "setuid": "setuid_real setuid_root",
-    "nanosleep": "nanosleep_basic nanosleep_err",
+    "nanosleep": "nanosleep_basic nanosleep_err nanosleep_eintr nanosleep_sig",
     "sigaction": "sigaction_basic sigaction_noflags sigaction_resethand",
     "sigqueue": "sigqueue_basic sigqueue_err sigqueue_rt",
     "sigtimedwait": "sigtimedwait_all0timeout sigtimedwait_small_timeout sigtimedwait_NULL_timeout",
@@ -114,6 +115,41 @@ C063 = {
     "utimensat": ("utimensat_fd utimensat_fdcwd utimensat_fdcwderr utimensat_fderr1 "
                   "utimensat_fderr2 utimensat_fderr3 utimensat_fdlink"),
 }
+LIBUTIL_CPU = {"util_cpuset": "invalid invalidchar all normalsyntax"}
+LIBC_SETJMP = {
+    "setjmp": "setjmp _setjmp sigsetjmp_save sigsetjmp_nosave longjmp_zero _longjmp_zero",
+    "threadjmp": "setjmp _setjmp sigsetjmp_save sigsetjmp_nosave",
+}
+LIBC_GEN = {
+    "alarm": "alarm_basic alarm_fork alarm_previous",
+    "nice": "nice_priority nice_root nice_thread",
+    "libc_cpuset": "cpuset_err cpuset_set cpuset_size",
+    "pause": "pause_basic pause_kill",
+    "raise": "raise_err raise_ret raise_sig raise_stress",
+    "assert": "assert_false assert_true",
+    "sig2str": ("sig2str_valid sig2str_invalid str2sig_rtmin_rtmax str2sig_invalid_rt "
+                "str2sig_fullname str2sig_lowercase str2sig_numeric str2sig_invalid"),
+    "sigsetops": "posix_sigsetop_test extended_sigsetop_test",
+    "posix_spawn": ("posix_spawn_simple_test posix_spawn_no_such_command_negative_test "
+                    "posix_spawnp_enoexec_fallback posix_spawnp_enoexec_fallback_null_argv0"),
+    "makecontext": ("makecontext_arg1 makecontext_arg2 makecontext_arg3 makecontext_arg4 "
+                    "makecontext_arg5 makecontext_arg6"),
+    "timespec_getres": ("timespec_getres_supported timespec_getres_clock timespec_getres_null "
+                        "timespec_getres_unsupported timespec_getres_timespec_get timespec_getres_stable"),
+}
+LIBC_SPAWN = {
+    "spawnattr": "t_spawnattr",
+    "fileactions": ("t_spawn_fileactions t_spawn_open_nonexistent t_spawn_reopen t_spawn_openmode "
+                    "t_spawn_empty_fileactions t_spawn_chdir t_spawn_fchdir"),
+    "spawn": "t_spawn_ls t_spawnp_ls t_spawn_zero t_spawn_missing t_spawn_nonexec t_spawn_child",
+}
+SPAWN_HELPERS = ("h_fileactions", "h_spawn", "h_spawnattr", "h_zero", "h_nonexec")
+LIBC_STDLIB = {
+    # cxx__thread_inf_dtors unconditionally skips in the no-libthr binary.
+    "cxa_thread_atexit_nothr": "cxx__nothr cxx__thread_local_main",
+    "cxa_thread_atexit": ("cxx__thr cxx__thread_local_before cxx__thread_local_after "
+                          "cxx__thread_local_add_while_calling_dtors cxx__thread_inf_dtors"),
+}
 LIBTHR = {
     "pthread_kill": "simple",
     "atfork": "preinit_atfork basic_atfork multi_atfork",
@@ -172,7 +208,23 @@ FILE = {
              "path_empty path_empty_root path_event path_fcntl path_fexecve path_fifo path_funlinkat "
              "path_io path_lock path_pipe_fstatat path_rights path_unix path_unlinked"),
 }
+POSIXSHM = {
+    "memfd": (
+        "truncate_seals get_seals mmap_write_seal basic write_seal dup_seals immutable_seals "
+        "cloexec disallowed_sealing"
+    ),
+    "posixshm": (
+        "rename_to_replace open_invalid_path rename_to_noreplace rename_to_anon rename_to_self "
+        "open_write_only open_nonexisting_object rename_from_nonexisting open_anon reopen_object "
+        "rename_bad_path_pointer rename_to_exchange rename_to_exchange_nonexisting open_after_link "
+        "rename_from_anon trunc_resets_object unlink_path_too_long rename_bad_flag "
+        "shm_functionality_across_fork readonly_mmap_write open_extra_flags "
+        "unlink_bad_path_pointer cloexec remap_object open_path_too_long open_anon_readonly "
+        "open_create_existing_object mode open_bad_path_pointer fallocate"
+    ),
+}
 KERN = {
+    "unix_seqpacket": "create_socketpair shutdown_recv",
     "resolve_beneath": ("faccessat_beneath fchmodat_beneath unlinkat_rmdir_beneath utimensat_beneath "
                         "linkat_beneath getfhat_beneath unlinkat_beneath funlinkat_beneath "
                         "funlinkat_rmdir_beneath chflagsat_beneath fchownat_beneath"),
@@ -187,6 +239,20 @@ KERN = {
 }
 # These sys/kern binaries ship under their bare names without a _test suffix.
 KERN_PROCESS = {
+    "reaper": ("reaper_wait_child_first reaper_wait_grandchild_first reaper_sigchld_child_first "
+               "reaper_sigchld_grandchild_first reaper_status reaper_getpids reaper_kill_badsig "
+               "reaper_kill_sigzero reaper_kill_empty reaper_kill_normal reaper_kill_subtree reaper_pdfork"),
+    "socket_msg_trunc": "recv_trunc_afunix_dgram",
+    "unix_dgram": "selfgetpeername",
+    "unix_stream": (
+        "getpeereid connected_writability unconnected_writability peershutdown_readability "
+        "peershutdown_writability peerclosed_writability_level peerclosed_writability_edge "
+        "ourshutdown_kevent send_0"
+    ),
+    "unix_passfd_stream": (
+        "simple_send_fd simple_send_fd_msg_cmsg_cloexec simple_send_fd_msg_cmsg_clofork two_files "
+        "send_and_close send_and_cancel control_creates_records"
+    ),
     "copy_file_range": "copy_file_range_invalid copy_file_range_offset copy_file_range_truncate",
     "tty_pts": "fionread",
     # sys/kern/timerfd is installed without a _test suffix. The performance
@@ -215,7 +281,7 @@ KERN_PROCESS = {
     "pdrfork": "einval rfspawn",
     "pdwait": ("basic ebadf twice efault1 efault2 efault3 einval "
                "pdwait_after_waitpid pdkill_after_pdwait"),
-    "procdesc": ("pdopenpid_basic pdopenpid_cloexec pdopenpid_einval pdopenpid_emfile "
+    "procdesc": ("pddupfd_basic pdopenpid_basic pdopenpid_cloexec pdopenpid_einval pdopenpid_emfile "
                  "pdopenpid_esrch pdopenpid_pdfork_then_open "
                  "pdopenpid_fork_then_open pdopenpid_close_one_of_two pdopenpid_open_twice "
                  "pdopenpid_pdwait_only_one pdopenpid_self pdopenpid_no_wakeup pdopenpid_exiting "
@@ -230,10 +296,13 @@ PIPE = {
                     "pipe_kqueue__closed_read_end_register_before_close pipe_kqueue__closed_write_end "
                     "pipe_kqueue__closed_write_end_register_before_close"),
 }
-GROUPS = (("lib/libc/sys", LIBC), ("lib/libc/c063", C063), ("lib/libthr", LIBTHR),
+GROUPS = (("lib/libc/sys", LIBC), ("lib/libc/c063", C063),
+          ("lib/libutil", LIBUTIL_CPU), ("lib/libc/setjmp", LIBC_SETJMP), ("lib/libc/gen", LIBC_GEN),
+          ("lib/libc/gen/posix_spawn", LIBC_SPAWN), ("lib/libc/stdlib", LIBC_STDLIB),
+          ("lib/libthr", LIBTHR),
           ("lib/libthr", LIBTHR_SHELL), ("lib/libthr/dlopen", LIBTHR_DSO),
           ("lib/librt", LIBRT), ("sys/kern", KERN), ("sys/kern", KERN_PROCESS),
-          ("sys/kern/pipe", PIPE), ("sys/file", FILE))
+          ("sys/kern/pipe", PIPE), ("sys/file", FILE), ("sys/posixshm", POSIXSHM))
 CASES = {name: cases for _, group in GROUPS for name, cases in group.items()}
 if len(CASES) != sum(len(group) for _, group in GROUPS):
     raise ValueError("Two upstream test binaries share a guest name")
@@ -243,6 +312,8 @@ if len(CASES) != sum(len(group) for _, group in GROUPS):
 # mkdir_perm and unlink_perm require a writable root. The native chroot
 # probe checks both in a disposable tree on the writable test volume.
 UNPRIVILEGED = {
+    "nice": "nice_err",
+    "posix_spawn": "posix_spawnp_eacces",
     "fcntlflags": "creat_directory_permissions",
     "path": "path_directory_not_root path_empty_not_root",
     "access": "access_access",
@@ -266,9 +337,13 @@ def programs(cpu, directory):
     for group, cases in GROUPS:
         suffix = "" if cases is KERN_PROCESS else "_test"
         for name in cases:
-            # Keep distinct guest names for the two kill_test and sem_test binaries.
-            program = {"pthread_kill": "kill", "rt_sem": "sem"}.get(name, name)
+            # Keep guest names distinct for programs sharing a basename.
+            program = {"pthread_kill": "kill", "rt_sem": "sem", "libc_cpuset": "cpuset",
+                       "util_cpuset": "cpuset"}.get(name, name)
             requested[f"./usr/tests/{group}/{program}{suffix}"] = name
+    requested["./usr/tests/lib/libc/gen/spawnp_enoexec.sh"] = "spawnp_enoexec.sh"
+    for name in SPAWN_HELPERS:
+        requested[f"./usr/tests/lib/libc/gen/posix_spawn/{name}"] = name
     for name in HELPERS:
         requested[f"./usr/tests/lib/libthr/{name}"] = name
     found = {}
@@ -283,6 +358,10 @@ def programs(cpu, directory):
             if name in LIBTHR_SHELL:
                 if not data.startswith(b"#! /usr/libexec/atf-sh\n"):
                     raise ValueError(f"Unexpected ATF interpreter for {member.name}")
+            elif name in ("h_zero", "h_nonexec", "spawnp_enoexec.sh"):
+                # Executable fixtures exercise ENOEXEC and missing interpreters.
+                if data.startswith(b"\x7fELF"):
+                    raise ValueError(f"Expected a non-ELF spawn fixture at {member.name}")
             elif name != "d_mach" and (data[:4] != b"\x7fELF" or
                                        int.from_bytes(data[18:20], "little") != reference.RELEASE[cpu][2]):
                 raise ValueError(f"Wrong architecture for {member.name}")
@@ -362,7 +441,9 @@ def compare():
 
 
 def filename(name):
-    return name if name in HELPERS or name == "pdeathsig_helper" else f"atf-{name}"
+    if name in HELPERS or name in SPAWN_HELPERS or name in ("pdeathsig_helper", "spawnp_enoexec.sh"):
+        return name
+    return f"atf-{name}"
 
 
 def driver(prefix, *, ufs=False):
@@ -386,12 +467,16 @@ def driver(prefix, *, ufs=False):
              '            if [ "$name" = truncate_err ]; then src="-s /tmp"; fi',
              '            chroot -u 65534 -g 65534 -G 65534 / /bin/sh -c '
              f"""'cd /tmp/work && exec "$@"' sh {prefix}/atf-"$prog" $src -r result "$name" """,
+             '        elif [ "$prog" = posixshm ]; then',
+             f'            TMPDIR=/tmp/work {prefix}/atf-"$prog" -r result "$name"',
              '        elif [ "$user" = shell ]; then',
              f'            "$ATFSH" {prefix}/atf-"$prog" -r result "$name"',
              '        else',
              f'            {prefix}/atf-"$prog" -r result "$name"',
              '        fi',
              '        rc=$?', '        result=$(cat result)',
+             # t_spawn_fileactions writes its payload without a trailing newline.
+             '        echo',
              '        echo "ATF $prog:$name $rc $result"',
              '        case "$prog:$name:$rc:$result" in',
              '            mutex:mutexattr2:0:expected_failure:*"PR # 211802"*) xfail=$((xfail + 1)) ;;',
@@ -402,6 +487,15 @@ def driver(prefix, *, ufs=False):
              '        case "$prog:$name" in',
              '            msgget:msgget_limit) ;;',
              f'            msg*) {prefix}/atf-"$prog" "${{name}}:cleanup" || exit 2 ;;',
+             # FreeBSD 15.2 posixshm_test has no cleanup hooks. It uses
+             # /$TMPDIR/tmp.XXXXXX%d in the shared memory namespace.
+             # Deleting the working directory leaves these names live.
+             '            posixshm:rename_to_replace|posixshm:rename_to_exchange_nonexisting)',
+             '                posixshmcontrol rm //tmp/work/tmp.XXXXXX1 || exit 2 ;;',
+             '            posixshm:rename_to_self|posixshm:cloexec)',
+             '                posixshmcontrol rm //tmp/work/tmp.XXXXXX0 || exit 2 ;;',
+             '            posixshm:rename_to_noreplace|posixshm:rename_to_exchange|posixshm:rename_bad_flag)',
+             '                posixshmcontrol rm //tmp/work/tmp.XXXXXX0 //tmp/work/tmp.XXXXXX1 || exit 2 ;;',
              '        esac',
              '        cd .. && rm -rf work || exit 2',
              '    done', '}']
@@ -451,7 +545,51 @@ def build(cpu, directory):
         temp.replace(image)
 
 
+def inventory_driver():
+    # Ask the release binaries for their complete listings. No test bodies
+    # run and the listing has its own log, independent of the pass matrix.
+    lines = ["#!/bin/sh", "cd /tmp || exit 2", "export ATF_PKGDATADIR=/tmp ATF_LIBEXECDIR=/tmp",
+             "export __RUNNING_INSIDE_ATF_RUN=internal-yes-value"]
+    for name in CASES:
+        interpreter = "/tmp/atf-sh " if name in LIBTHR_SHELL else ""
+        lines += [f"echo LIST {name}", f"{interpreter}/tmp/{filename(name)} -l || exit 2",
+                  "echo END-LIST"]
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def inventory(data):
+    seen, names = set(), set()
+    current = None
+    for line in data.decode(errors="replace").splitlines():
+        if line.startswith("LIST "):
+            name = line[5:]
+            if current is not None or name not in CASES or name in seen:
+                raise ValueError(f"Unexpected program listing {line!r}")
+            current = name
+            seen.add(name)
+            count = 0
+        elif line == "END-LIST":
+            if current is None or not count:
+                raise ValueError(f"Empty or unexpected listing for {current}")
+            current = None
+        elif current is not None and line.startswith("ident: "):
+            case = line[7:].strip()
+            full = f"{current}:{case}"
+            if not case or full in names:
+                raise ValueError(f"Empty or repeated test name {full}")
+            names.add(full)
+            count += 1
+    if current is not None or seen != CASES.keys():
+        raise ValueError("Incomplete ATF program listings")
+    selected = case_names()
+    if selected - names:
+        raise ValueError(f"Cases absent from this release {sorted(selected - names)}")
+    return {"programs": len(seen), "listed": len(names), "selected": len(selected),
+            "unselected": sorted(names - selected)}
+
+
 def stock(cpu, directory, args):
+    listing = args.mode == "inventory"
     binaries = programs(cpu, directory)
     qemu = shutil.which("qemu-system-" + ("aarch64" if cpu == "arm64" else "x86_64"))
     if not qemu:
@@ -497,13 +635,23 @@ def stock(cpu, directory, args):
                 digest = hashlib.sha256(data).hexdigest()
                 script.append(f'test "$(sha256 -q {name})" = {digest} || exit 2'.encode())
             script.extend([b"LD_LIBRARY_PATH=/tmp /bin/sh /tmp/cases.sh", b'echo "ATF-EXIT $?"', b"echo REFERENCE-DONE"])
-            add("cases.sh", driver("/tmp", ufs=True))
+            add("cases.sh", inventory_driver() if listing else driver("/tmp", ufs=True))
             add("run.sh", b"\n".join(script) + b"\n")
         argv = reference.command(cpu, qemu, firmware, disk, path, args.accel)
-        log = reference.CACHE / f"atf-{cpu}.log"
+        stem = f"atf-inventory-{cpu}" if listing else f"atf-{cpu}"
+        log = reference.CACHE / f"{stem}.log"
         # inotify_queue_overflow creates 16,385 files at the release
         # defaults. A 64 MiB UFS volume runs out of inodes first.
-        data = reference.run(cpu, argv, log, volume_mib=384, timeout=480)
+        data = reference.run(cpu, argv, log, volume_mib=384, timeout=720)
+        if listing:
+            if b"ATF-EXIT 0" not in data.splitlines():
+                raise SystemExit(f"Failed to list ATF programs, see {log}")
+            counts = inventory(data)
+            path = log.with_suffix(".json")
+            path.write_text(json.dumps(counts, indent=2) + "\n")
+            print(f"{cpu} selects {counts['selected']} of {counts['listed']} cases in "
+                  f"{counts['programs']} enrolled programs. Remaining names in {path}")
+            return
         for line in data.splitlines():
             if line.startswith(b"ATF "):
                 print(line.decode(errors="replace"))
@@ -514,7 +662,7 @@ def stock(cpu, directory, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("build", "fetch", "stock", "run", "compare"))
+    parser.add_argument("mode", choices=("build", "fetch", "stock", "run", "compare", "inventory"))
     parser.add_argument("cpu", choices=TESTS, nargs="?")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--accel", choices=("hvf", "tcg", "auto"), default="auto")
@@ -530,7 +678,7 @@ def main():
     directory = reference.BUILD if cpu == "arm64" else reference.BUILD / "x86_64"
     if args.mode == "run":
         guest = runpy.run_path(str(ROOT / "Tests/threads.py"))
-        data = guest["run"](rest, (("atf", None),), timeout=600)
+        data = guest["run"](rest, (("atf", None),), timeout=900)
         record(cpu, "swiftbsd", data)
         return
     if rest:

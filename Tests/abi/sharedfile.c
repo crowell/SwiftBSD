@@ -29,6 +29,19 @@ int main(void)
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     CHECK(mprotect(p+n, n, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
     CHECK(munmap(p, n + 1) == 0);
+    const char *path = "/tmp/private-write-map";
+    fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0 && write(fd, "abc", 3) == 3);
+    int reader = open(path, O_RDONLY);
+    CHECK(reader >= 0 && unlink(path) == 0);
+    CHECK(mmap(NULL, 3, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EACCES);
+    CHECK(mmap(NULL, 3, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EACCES);
+    p = mmap(NULL, 3, PROT_WRITE, MAP_PRIVATE, fd, 0);
+    CHECK(p != MAP_FAILED);
+    p[0] = 'z';
+    char original[3];
+    CHECK(read(reader, original, 3) == 3 && !memcmp(original, "abc", 3));
+    CHECK(munmap(p, 3) == 0 && close(reader) == 0 && close(fd) == 0);
     puts("sharedfile probe passed");
     return 0;
 }

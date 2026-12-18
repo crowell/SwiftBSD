@@ -1910,8 +1910,9 @@ struct Filesystem {
             // Inline pages must keep their physical address until unmapped.
             // Once promoted, pool.resize relocates any live views together.
             let old = volume[index].size
+            let borrowed = promote && volume[index].pinned(index)
             if promote {
-                if volume[index].pinned(index) { return 16 }
+                if borrowed && !UserSpace.canDetachPrivateViews(index) { return 16 }
                 volume[index].size = 0
             }
             var result = disk.pool.resize(index, length, &volume, bytes)
@@ -1922,6 +1923,9 @@ struct Filesystem {
             if promote {
                 volume[index].size = old
                 if result == nil {
+                    // A failed allocation must leave private views coherent.
+                    // No user task runs between the preflight and this copy.
+                    if borrowed { precondition(UserSpace.detachPrivateViews(index)) }
                     let source = payloadOffset(index)
                     volume[index].largeTemporary = true
                     let destination = payloadOffset(index)
@@ -2177,7 +2181,8 @@ struct Filesystem {
             return access { table in
                 #if PACKAGES
                 if length < table.volume[index].size && table.volume[index].pinned(index) {
-                    return .error(16)
+                    guard table.volume[index].backing(index) == index,
+                          UserSpace.detachPrivateViews(index) else { return .error(16) }
                 }
                 var changes = DataQuota.Changes(repeating: nil)
                 if let e = table.quotaResize(index, Int(length), uid: uid, &changes) { return .error(e) }
@@ -3947,6 +3952,18 @@ struct Filesystem {
         return entry.mount == 1 && entry.mode & 0o170000 == 0o100000
     }
 
+    #if PACKAGES
+    func privateFileSlot(_ number: UInt64) -> (index: Int, size: UInt64)? {
+        guard number < descriptors.count, let handle = descriptors[Int(number)],
+              let file = Table.file(handle.slot), file.readable, case .temporary(let i) = file.node,
+              !Table.onDisk(i), file.node.mode & 0o170000 == 0o100000 else { return nil }
+        return Table.withVolume { volume in
+            guard volume[i].backing(i) == i else { return nil }
+            return (i, UInt64(volume[i].size))
+        }
+    }
+    #endif
+
     private func executableMount(_ entry: Node) -> Bool {
         #if PACKAGES
         if entry.mount == 4 { return true }
@@ -3986,11 +4003,15 @@ struct Filesystem {
         return .value(UInt64(file.flags & 3))
     }
     #endif
-    func withContents<T>(_ fd: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
+    func withContents<T>(_ fd: UInt64, privateWriteOnly: Bool = false, readDenied: T? = nil,
+                         _ body: (Span<UInt8>) -> T) -> T? {
         let index = Int(Int32(truncatingIfNeeded: fd))
         guard index >= 0, index < descriptors.count, let descriptor = descriptors[index],
-              let file = Table.file(descriptor.slot), file.readable else { return nil }
-        guard file.fifo == nil else { return nil }
+              let file = Table.file(descriptor.slot), file.fifo == nil else { return nil }
+        // vn_mmap checks FREAD only for explicit PROT_READ. A private
+        // PROT_WRITE mapping does not modify the vnode.
+        guard file.readable || (privateWriteOnly && file.flags & 3 == 1 &&
+            file.node.mode & 0o170000 == 0o100000) else { return readDenied }
         #if PACKAGES && XFCE
         // A quarterly dependency often installs precisely the library
         // already bundled for Xfce. For private mappings only, let the VM
@@ -5805,6 +5826,14 @@ struct Filesystem {
         guard file.node.mode & 0o170000 == 0o100000 else { return .error(19) }
         // Advisory cache hints need no synchronous I/O.
         if !allocating { return .value(0) }
+        // Shared memory eagerly backs every page up to its current EOF.
+        // Extending through truncate preserves grow seals and zero filling.
+        if case .shm(let i) = file.node {
+            return PosixSHM.access { bank in
+                let end = offset + length
+                return end <= bank.length(i) ? .value(0) : bank.truncate(i, length: end)
+            }
+        }
         guard case .temporary(let index) = file.node else { return .error(30) }
         if offset + length <= file.node.size { return .value(0) }
         return Table.resize(index, offset + length, uid: uid)
@@ -6180,10 +6209,28 @@ struct Filesystem {
                 guard flags & ~allowed == 0, r.x4 == 0 else { return .error(45) }
                 if receiving { return Pipes.read(i, r.x1, r.x2, peek: flags & 2 != 0) }
                 return Pipes.write(i, r.x1, r.x2, eor: flags & 8 != 0)
+            case 105 where r.x1 & 0xffff_ffff == 0xffff:
+                // Stream socketpairs also exist in profiles without the
+                // local pathname socket service. Duplicates share a queue.
+                let option = r.x2 & 0xffff_ffff
+                guard !socket.datagram && !socket.seqpacket,
+                      option == 0x1001 || option == 0x1002 else { return .error(42) }
+                guard r.x4 & 0xffff_ffff == 4 else { return .error(22) }
+                guard let size = UserSpace.read(r.x3, 4, { bytes -> UInt64 in
+                    var n: UInt64 = 0
+                    for j in 0..<4 { n |= UInt64(bytes[j]) << (8 * j) }
+                    return n
+                }) else { return .error(14) }
+                guard size > 0 && size <= Int32.max else { return .error(22) }
+                guard size <= Pipes.maxStreamBuffer else { return .error(55) }
+                if option == 0x1001 { Pipes.sendLimit(i, size) }
+                else { Pipes.receiveLimit(i, size) }
+                return .value(0)
             case 118 where r.x1 & 0xffff_ffff == 0xffff:
                 let value: UInt64
                 switch r.x2 & 0xffff_ffff {
-                case 0x1001, 0x1002: value = socket.capacity // SO_SNDBUF, SO_RCVBUF
+                case 0x1001: value = socket.capacity // SO_SNDBUF
+                case 0x1002: value = socket.receive // SO_RCVBUF
                 case 0x1007: value = Pipes.takeError(i) // SO_ERROR
                 case 0x1008: value = socket.seqpacket ? 5 : socket.datagram ? 2 : 1 // SO_TYPE
                 case 0x1016: value = 0 // SO_PROTOCOL

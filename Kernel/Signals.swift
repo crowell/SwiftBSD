@@ -100,6 +100,11 @@ struct SignalState {
         return notice
     }
 
+    mutating func reap(_ pid: UInt64) {
+        pending.reap(pid)
+        shared.reap(pid)
+    }
+
     mutating func updateTimer(_ id: UInt32, extra: UInt64?) -> Bool {
         pending.updateTimer(id, extra: extra) || shared.updateTimer(id, extra: extra)
     }
@@ -250,7 +255,7 @@ struct SignalState {
         guard SignalFrame.deliver(&r, handler: action.handler, signal: signal,
                                   maskLo: old.lo, maskHi: old.hi, trampoline: UserSpace.trampoline,
                                   stack: stack, alternateTop: switchStack ? stack.base + stack.size : nil,
-                                  origin: notice.origin, uid: UInt64(notice.uid), value: notice.value,
+                                  origin: notice.origin, uid: notice.uidAndStatus, value: notice.payload,
                                   timer: notice.reason, faultAddress: faultAddress)
         else { return 11 }
         if action.flags & 4 != 0 { actions[index] = Action() }

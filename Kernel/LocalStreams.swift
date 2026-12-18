@@ -299,6 +299,8 @@ struct LocalStreams {
         var pending = InlineArray<8, Int>(repeating: 0)
         var waiting = 0
         var noSignal = false
+        var sendLimit = UInt32(Pipes.socketCapacity)
+        var receiveLimit = UInt32(Pipes.socketCapacity)
     }
     #if XFCE
     // The compiler materializes the initial control rings together.
@@ -421,6 +423,11 @@ struct LocalStreams {
             // enters the listen queue, before accept can change flags.
             let noSignal = streams[i].noSignal
             streams[child].noSignal = noSignal
+            let send = streams[i].sendLimit, receive = streams[i].receiveLimit
+            streams[child].sendLimit = send
+            streams[child].receiveLimit = receive
+            Pipes.receiveLimit(serverEnd, UInt64(receive))
+            Pipes.receiveLimit(clientEnd, UInt64(streams[index].receiveLimit))
             streams[child].endpoint = serverEnd
             streams[child].local = local
             streams[child].remote = remote
@@ -497,8 +504,18 @@ struct LocalStreams {
                 else { streams[index].reuse &= ~option }
             case 0x800: streams[index].noSignal = value != 0
             case 0x1001, 0x1002:
-                guard streams[index].datagram else { return .error(42) }
-                return LocalDatagrams.access { $0.setLimit(index, send: option == 0x1001, size: value) }
+                if streams[index].datagram {
+                    return LocalDatagrams.access { $0.setLimit(index, send: option == 0x1001, size: value) }
+                }
+                guard value > 0, value <= Int32.max else { return .error(22) }
+                guard value <= Pipes.maxStreamBuffer else { return .error(55) }
+                // FreeBSD local streams queue bytes on the receiver.
+                // SO_SNDBUF is independent of the peer's high-water mark.
+                if option == 0x1001 { streams[index].sendLimit = UInt32(value) }
+                else {
+                    streams[index].receiveLimit = UInt32(value)
+                    if let endpoint = streams[index].endpoint { Pipes.receiveLimit(endpoint, value) }
+                }
             default: return .error(42)
             }
             return .value(0)
@@ -511,11 +528,12 @@ struct LocalStreams {
         case (0xffff, 0x4), (0xffff, 0x200): value = streams[index].reuse & option
         case (0xffff, 0x1001), (0xffff, 0x1002):
             value = streams[index].datagram ? LocalDatagrams.access { $0.limit(index, send: option == 0x1001) }
-                                            : Pipes.socketCapacity
+                                            : UInt64(option == 0x1001 ? streams[index].sendLimit : streams[index].receiveLimit)
         case (0xffff, 0x1007): value = streams[index].datagram ? LocalDatagrams.access { $0.takeError(index) } : 0
         case (0xffff, 0x1008): value = streams[index].datagram ? 2 : 1
         case (0xffff, 0x1019): value = 1
         case (0xffff, 0x1016): value = 0
+        case (0, 2), (0, 3): value = 0 // Automatic credential delivery disabled
         case (0, 1): // SOL_LOCAL, LOCAL_PEERCRED
             guard let peer = streams[index].peer else { return .error(57) }
             credentials = peer

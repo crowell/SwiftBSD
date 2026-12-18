@@ -269,6 +269,21 @@ struct Process {
         }
         var memory = anon
         #if PACKAGES
+        // Borrow complete pages of temporary files until the first private
+        // write. Fixed overlays, executable images, partial tails and disk
+        // cache entries retain the loader's independent snapshot path.
+        if options == 2, prot == 1 || prot == 3, r.x1 & 4095 == 0, r.x5 & 4095 == 0,
+           let file = fs.privateFileSlot(fd),
+           r.x5 <= file.size, r.x1 <= file.size - r.x5 {
+            guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
+                                           flags: 0x1002, descriptor: .max, offset: 0)
+            else { return .error(memory.error) }
+            guard UserSpace.mapPrivateFile(file.index, address: va, offset: r.x5, length: r.x1,
+                                           size: file.size, protection: prot) else { return .error(12) }
+            self.memory.mapped(r.x1)
+            anon = memory
+            return .value(va)
+        }
         if options == 1 || options == 0x801, let file = fs.packageFile(fd) {
             // MAP_NOSYNC is a natural fit for volatile slots. Disk-backed
             // files still require the normal snapshot writeback policy.
@@ -359,7 +374,9 @@ struct Process {
             if sharedImage && prot & 2 != 0 { return .error(13) }
             if prot & 4 != 0 && !fs.permitsExecution(fd) { return .error(13) }
             let fixed = options == 0x12
-            let result = fs.withContents(fd) { bytes -> ResultCode in
+            // Use the requested permission, before the MMU adds implicit read access.
+            let writeOnly = !sharedImage && requested == 2
+            let result = fs.withContents(fd, privateWriteOnly: writeOnly, readDenied: ResultCode.error(13)) { bytes -> ResultCode in
                 guard r.x5 < UInt64(bytes.count), r.x5 & 4095 == 0 else { return .error(22) }
                 let address: UInt64
                 if fixed {

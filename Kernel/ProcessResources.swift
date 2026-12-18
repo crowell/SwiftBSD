@@ -69,6 +69,14 @@ struct ProcessResources {
         var realtime: Bool { kind != .normal }
         var posix: UInt8 { (realtime ? 31 : 167) - value }
         var rank: UInt8 { (realtime ? 8 : 56) + value }
+
+        func query(_ r: UserFrame) -> ResultCode {
+            if r.x8 == 330 { return .value(UInt64(kind.policy)) } // sched_getscheduler
+            return UserSpace.write(r.x1, 4) { bytes in // sched_getparam
+                bytes.update(repeating: 0)
+                bytes[0] = posix
+            } ? .value(0) : .error(14)
+        }
     }
     var scheduling = Priority()
     private(set) var nice: Int32 = 0
@@ -120,12 +128,7 @@ struct ProcessResources {
             let kind: Priority.Kind = policy == 2 ? .normal : (policy == 1 ? .fifo : .roundRobin)
             scheduling = Priority(kind: kind, value: maximum - UInt8(requested))
             return .value(0)
-        case 328: // sched_getparam
-            return UserSpace.write(r.x1, 4) { bytes in
-                bytes.update(repeating: 0)
-                bytes[0] = scheduling.posix
-            } ? .value(0) : .error(14)
-        case 330: return .value(UInt64(scheduling.kind.policy)) // sched_getscheduler
+        case 328, 330: return scheduling.query(r)
         default: // sched_rr_get_interval returns the system quantum for any policy.
             guard timerOnline else { return .error(45) }
             return UserSpace.write(r.x1, 16) { bytes in

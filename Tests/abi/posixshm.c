@@ -64,6 +64,16 @@ main(void)
     CHECK(st.st_size == 0 && st.st_uid == geteuid() && st.st_gid == getegid());
     ino_t ino = st.st_ino;
     CHECK(shm_open(a, O_CREAT | O_EXCL | O_RDWR, 0600) == -1 && errno == EEXIST);
+    // Allocate beyond EOF, then reserve a smaller prefix without
+    // changing the length or clobbering already initialized bytes.
+    CHECK(posix_fallocate(fd, page, page) == 0);
+    CHECK(fstat(fd, &st) == 0 && st.st_size == (off_t)(2 * page));
+    unsigned char marker = 0xff;
+    CHECK(pread(fd, &marker, 1, page - 1) == 1 && marker == 0);
+    CHECK(pwrite(fd, "x", 1, 0) == 1);
+    CHECK(posix_fallocate(fd, 0, page) == 0);
+    CHECK(fstat(fd, &st) == 0 && st.st_size == (off_t)(2 * page));
+    CHECK(pread(fd, &marker, 1, 0) == 1 && marker == 'x');
     CHECK(ftruncate(fd, 3 * page) == 0);
     CHECK(fstat(fd, &st) == 0 && st.st_size == 3 * page);
     CHECK(fchmod(fd, 0600) == 0);

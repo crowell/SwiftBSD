@@ -212,10 +212,12 @@ main(void)
     CHECK(child >= 0);
     if (child == 0)
         _exit(shell(master, slave));
-    CHECK(close(slave) == 0);
+    // FreeBSD discards pending output on last slave close. Keep our
+    // reference until we have read the reply even if the shell exits first.
     const char input[] = "guest input\n", reply[] = "reply guest input\r\n";
     CHECK(write(master, input, sizeof(input) - 1) == sizeof(input) - 1);
     CHECK(expect(master, reply, sizeof(reply) - 1));
+    CHECK(close(slave) == 0);
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     CHECK(close(master) == 0);

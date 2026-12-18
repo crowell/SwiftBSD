@@ -40,6 +40,9 @@ queue_order(int policy)
     CHECK(close(gate[0]) == 0 && close(done[1]) == 0);
     CHECK(sched_setscheduler(0, policy, &request) == 0);
     CHECK(rtprio(RTP_SET, child, &lower) == 0);
+    struct sched_param observed;
+    CHECK(sched_getscheduler(child) == SCHED_RR);
+    CHECK(sched_getparam(child, &observed) == 0 && observed.sched_priority == 11);
     CHECK(write(gate[1], "x", 1) == 1);
     for (int i = 0; i < 4; ++i)
         CHECK(sched_yield() == 0);

@@ -145,6 +145,8 @@ explicit_fifo(void *unused)
     CHECK(priority.type == RTP_PRIO_FIFO && priority.prio == 20);
     CHECK(sched_getscheduler(0) == SCHED_FIFO);
     CHECK(sched_getparam(0, &sched) == 0 && sched.sched_priority == 11);
+    // An explicit process ID selects the first live thread, here the parent.
+    CHECK(sched_getscheduler(getpid()) == SCHED_OTHER);
     return unused;
 }
 

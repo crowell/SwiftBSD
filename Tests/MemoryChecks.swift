@@ -157,6 +157,53 @@ enum MemoryChecks {
         data.clear(base..<(base + 8192))
     }
 
+    private static func privateViews(initial: Int) {
+        let page: UInt64 = 4096, va = AnonymousMemory.highStart
+        var data = PackagePayload()
+        data.clear(0..<12288)
+        guard UserSpace.mapPrivateFile(0, address: va, offset: page, length: 2 * page,
+                                       size: 3 * page, protection: 3),
+              UserSpace.availableFrames == initial - 2, UserSpace.fileBusy(0),
+              UserSpace.temporaryWord(va) == nil, UserSpace.clone(into: 1),
+              UserSpace.availableFrames == initial - 4
+        else { Console.failure("VM private file setup") }
+        data[4096] = 7
+        guard UserSpace.read(va, 1, { $0[0] }) == 7,
+              UserSpace.write(va, 1, { $0[0] = 8 }), data[4096] == 7,
+              UserSpace.change(va + page, page, 0), UserSpace.change(va + page, page, 1),
+              !UserSpace.write(va + page, 1, { $0[0] = 10 }),
+              UserSpace.change(va + page, page, 3)
+        else { Console.failure("VM private file promotion") }
+        data[4096] = 9
+        UserSpace.activate(1)
+        guard UserSpace.read(va, 1, { $0[0] }) == 9,
+              UserSpace.write(va + page, 1, { $0[0] = 11 }), data[8192] == 0
+        else { Console.failure("VM private file child") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        data[8192] = 12
+        guard UserSpace.availableFrames == initial - 2, UserSpace.read(va, 1, { $0[0] }) == 8,
+              UserSpace.read(va + page, 1, { $0[0] }) == 12,
+              UserSpace.write(va + page, 1, { $0[0] = 13 }), data[8192] == 12,
+              !UserSpace.fileBusy(0), UserSpace.change(va, 2 * page, nil),
+              UserSpace.availableFrames == initial
+        else { Console.failure("VM private file cleanup") }
+        guard UserSpace.mapPrivateFile(0, address: va, offset: page, length: page,
+                                       size: 3 * page, protection: 3),
+              UserSpace.clone(into: 1), UserSpace.detachPrivateViews(0), !UserSpace.fileBusy(0)
+        else { Console.failure("VM private detach") }
+        data[4096] = 88
+        UserSpace.activate(1)
+        guard UserSpace.read(va, 1, { $0[0] }) == 9, UserSpace.write(va, 1, { $0[0] = 55 })
+        else { Console.failure("VM detached child") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.read(va, 1, { $0[0] }) == 9, UserSpace.change(va, page, nil),
+              UserSpace.availableFrames == initial
+        else { Console.failure("VM detached cleanup") }
+        data.clear(0..<12288)
+    }
+
     // A mapped WAL index may move to an overlapping run while its
     // second block also has a read-only alias in a forked process.
     private static func mappedGrowth(initial: Int) {
@@ -461,6 +508,7 @@ enum MemoryChecks {
         sharedObject(initial: initial)
         library(initial: initial)
         temporaryTail(initial: initial)
+        privateViews(initial: initial)
         mappedGrowth(initial: initial)
         sparse(initial: initial)
         codeCache(initial: initial)

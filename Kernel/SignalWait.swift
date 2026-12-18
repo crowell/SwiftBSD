@@ -17,6 +17,16 @@ struct SignalNotice {
         self.value = value
     }
 
+    init(child: borrowing Process, status: UInt16, exitValue: UInt32) {
+        let signal = status & 0x7f
+        self.init(signal == 0 ? 1 : 2, from: child, value: signal == 0 ? UInt64(exitValue) : UInt64(signal))
+    }
+
+    // CLD_EXITED and CLD_KILLED store si_status alongside si_uid.
+    fileprivate var child: UInt64? { code == 1 || code == 2 ? UInt64(source) : nil }
+    var uidAndStatus: UInt64 { UInt64(uid) | (child == nil ? 0 : value << 32) }
+    var payload: UInt64 { child == nil ? value : 0 }
+
     init(mqd: UInt32, value: UInt64) {
         code = Self.message
         source = mqd
@@ -45,8 +55,8 @@ struct SignalNotice {
             bytes.update(repeating: 0)
             bytes.storeWord(signo, at: 0)
             bytes.storeWord(origin, at: 8)
-            bytes.storeWord(UInt64(uid), at: 16)
-            bytes.storeWord(value, at: 32)
+            bytes.storeWord(uidAndStatus, at: 16)
+            bytes.storeWord(payload, at: 32)
             bytes.storeWord(reason, at: 40)
         }
     }
@@ -98,6 +108,21 @@ struct PendingSignals {
         }
         count = write
         return item ?? SignalNotice()
+    }
+
+    mutating func reap(_ pid: UInt64) {
+        guard mask.contains(20) else { return }
+        if !coalesced.contains(20) { mask.remove(20) }
+        var n = 0
+        for i in 0..<count {
+            if entries[i].number == 20 {
+                if entries[i].child == pid { continue }
+                mask.insert(20)
+            }
+            if i != n { entries[n] = entries[i] }
+            n += 1
+        }
+        count = n
     }
 
     mutating func remove(_ signal: UInt64) {

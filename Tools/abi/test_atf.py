@@ -54,6 +54,18 @@ class AtfTests(unittest.TestCase):
                 self.lines["o_search:o_search_nord"] = f"ATF o_search:o_search_nord {result}"
                 atf.results(self.output())
 
+    def test_inventory(self):
+        with (patch.object(atf, "CASES", {"one": "a", "two": "b"}),
+              patch.object(atf, "UNPRIVILEGED", {"two": "c"})):
+            listing = (b"boot\r\nLIST one\r\nident: a\nident: other\nEND-LIST\n"
+                       b"LIST two\nident: b\nident: c\nEND-LIST\n")
+            self.assertEqual(atf.inventory(listing),
+                             {"programs": 2, "listed": 4, "selected": 3, "unselected": ["one:other"]})
+            for bad in (listing[:-10], listing + listing, listing.replace(b"ident: c", b"ident: b"),
+                        listing.replace(b"ident: c", b"ident: d")):
+                with self.assertRaises(ValueError):
+                    atf.inventory(bad)
+
     def test_driver(self):
         for ufs in (True, False):
             script = atf.driver("/tmp" if ufs else "/usr/bin", ufs=ufs).decode()
