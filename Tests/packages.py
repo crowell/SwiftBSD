@@ -28,6 +28,7 @@ INSTALL = [
     "test ! -w /etc && test ! -w /etc/passwd",
     "if rm /etc/shells 2>/dev/null; then false; else true; fi",
     "/packages/pkgmap",
+    "/packages/pkgmap --quota /data",
     "pkg -v",
     "cp /packages/tree.pkg /packages/unzip.pkg /data/repo/",
     "pkg add /data/repo/tree.pkg /data/repo/unzip.pkg",

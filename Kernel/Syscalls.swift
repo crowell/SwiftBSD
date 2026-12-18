@@ -409,6 +409,16 @@ struct Process {
         if let result = fs.localCall(r, uid: uid, pid: pid, realUID: credentials.realUID, realGID: credentials.realGID) { return result }
         #endif
         if r.x8 == 92 && (11...13).contains(r.x1) { return fs.recordLock(r, owner: pid) }
+        if r.x8 == 148 {
+            // FreeBSD checks allow.quotas before namei. No SwiftBSD jail
+            // currently grants this privilege on its host's filesystem.
+            guard jid == 0 else { return .error(1) }
+            if UInt32(truncatingIfNeeded: r.x2) == .max {
+                var request = r
+                request.x2 = r.x1 & 255 == 1 ? credentials.realGID : credentials.realUID
+                return fs.call(request, uid: uid) ?? .error(78)
+            }
+        }
         if let result = fs.call(r, uid: uid, mayYield: true) { return result }
         if let result = Mounts.call(r, fs: fs, uid: uid) { return result }
         if let result = SystemInfo.call(r, uid: uid) { return result }

@@ -1,5 +1,9 @@
 // Package profile only. Run unchanged on FreeBSD 15.2 and SwiftBSD.
 #include <sys/types.h>
+#include <stdint.h>
+#include <sys/endian.h>
+#include <sys/mount.h>
+#include <ufs/ufs/quota.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -18,9 +22,116 @@
     }                                                                  \
 } while (0)
 
-int
-main(void)
+#define ERROR(call, e) CHECK((call) == -1 && errno == (e))
+#define Q(c, t, i, p) quotactl(".", QCMD(c, t), i, p)
+
+static int
+quota_user(void)
 {
+    struct dqblk row;
+    int bits;
+
+    CHECK(setgid(43) == 0 && setuid(42) == 0);
+    ERROR(Q(Q_QUOTAON, USRQUOTA, 0, NULL), EPERM);
+    ERROR(Q(Q_QUOTAOFF, USRQUOTA, 0, NULL), EPERM);
+    ERROR(Q(Q_GETQUOTA, USRQUOTA, 0, &row), EPERM);
+    ERROR(Q(Q_GETQUOTA, GRPQUOTA, 44, &row), EPERM);
+    ERROR(Q(Q_SETQUOTA, USRQUOTA, 42, NULL), EFAULT);
+    ERROR(Q(Q_SETQUOTA, USRQUOTA, 42, &row), EPERM);
+    ERROR(Q(Q_SETUSE, USRQUOTA, 42, &row), EPERM);
+    CHECK(Q(Q_GETQUOTASIZE, GRPQUOTA, 0, &bits) == 0 && bits == 64);
+    CHECK(Q(Q_GETQUOTA, USRQUOTA, -1, &row) == 0 && row.dqb_ihardlimit == 2);
+    CHECK(Q(Q_GETQUOTA, GRPQUOTA, -1, &row) == 0 && row.dqb_bhardlimit == 1);
+    int fd = open("item", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    ERROR(open("over", O_CREAT | O_EXCL | O_RDWR, 0600), EDQUOT);
+    ERROR(write(fd, "x", 1), EDQUOT);
+    CHECK(Q(Q_GETQUOTA, USRQUOTA, -1, &row) == 0);
+    CHECK(row.dqb_curinodes == 1 && row.dqb_curblocks == 0);
+    CHECK(Q(Q_GETQUOTA, GRPQUOTA, -1, &row) == 0);
+    CHECK(row.dqb_curinodes == 1 && row.dqb_curblocks == 0);
+    CHECK(unlink("item") == 0);
+    CHECK(Q(Q_GETQUOTA, USRQUOTA, -1, &row) == 0 && row.dqb_curinodes == 1);
+    CHECK(close(fd) == 0);
+    CHECK(Q(Q_GETQUOTA, USRQUOTA, -1, &row) == 0 && row.dqb_curinodes == 0);
+    CHECK(Q(Q_SYNC, USRQUOTA, 0, NULL) == 0);
+    return 0;
+}
+
+// Only run on disposable package volumes. Refuse to replace any existing
+// quota configuration, and use new files in a private test directory.
+static int
+quota(const char *path)
+{
+    struct dqblk row;
+    struct dqblk32 small;
+    struct statfs fs;
+    int status, bits;
+
+    CHECK(chdir(path) == 0 && statfs(".", &fs) == 0 && !(fs.f_flags & MNT_QUOTA));
+    CHECK(mkdir("pkgquota", 0700) == 0 && chdir("pkgquota") == 0);
+    CHECK(chown(".", 0, 43) == 0 && chmod(".", 0777) == 0);
+    ERROR(Q(Q_GETQUOTASIZE, USRQUOTA, 0, NULL), EINVAL);
+    ERROR(Q(Q_GETQUOTA, USRQUOTA, -1, NULL), EINVAL);
+    ERROR(Q(Q_SETQUOTA, USRQUOTA, 0, NULL), EFAULT);
+    ERROR(Q(Q_SETUSE, GRPQUOTA, 0, &row), EINVAL);
+    ERROR(Q(Q_SYNC, 2, 0, NULL), EINVAL);
+    ERROR(Q(Q_QUOTAON, USRQUOTA, 0, "absent"), ENOENT);
+    ERROR(Q(Q_QUOTAON, USRQUOTA, 0, "."), EISDIR);
+    CHECK(Q(Q_QUOTAOFF, USRQUOTA, 0, NULL) == 0);
+    CHECK(Q(Q_SYNC, USRQUOTA, 0, NULL) == 0);
+    int fd = open("user", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && close(fd) == 0);
+    fd = open("group", O_CREAT | O_EXCL | O_RDWR, 0600);
+    struct dqhdr64 hdr = {
+        .dqh_magic = Q_DQHDR64_MAGIC,
+        .dqh_version = htobe32(Q_DQHDR64_VERSION),
+        .dqh_hdrlen = htobe32(sizeof(hdr)),
+        .dqh_reclen = htobe32(sizeof(row)),
+    };
+    CHECK(fd >= 0 && write(fd, &hdr, sizeof(hdr)) == sizeof(hdr) && close(fd) == 0);
+    CHECK(Q(Q_QUOTAON, USRQUOTA, 0, "user") == 0);
+    CHECK(Q(Q_QUOTAON, GRPQUOTA, 0, "group") == 0);
+    CHECK(statfs(".", &fs) == 0 && (fs.f_flags & MNT_QUOTA));
+    CHECK(Q(Q_GETQUOTASIZE, USRQUOTA, -1, &bits) == 0 && bits == 32);
+    CHECK(Q(Q_GETQUOTASIZE, GRPQUOTA, -1, &bits) == 0 && bits == 64);
+    ERROR(Q(Q_GETQUOTA, USRQUOTA, -2, &row), EINVAL);
+    ERROR(Q(Q_GETQUOTA, USRQUOTA, -1, NULL), EFAULT);
+    small = (struct dqblk32){ .dqb_ihardlimit = 2, .dqb_curinodes = 9 };
+    CHECK(Q(Q_SETQUOTA32, USRQUOTA, 42, &small) == 0);
+    CHECK(Q(Q_GETQUOTA, USRQUOTA, 42, &row) == 0);
+    CHECK(row.dqb_ihardlimit == 2 && row.dqb_curinodes == 0 && row.dqb_itime > 0);
+    CHECK(Q(Q_SETUSE32, USRQUOTA, 42, &small) == 0);
+    CHECK(Q(Q_GETQUOTA32, USRQUOTA, 42, &small) == 0 && small.dqb_curinodes == 9);
+    row = (struct dqblk){0};
+    CHECK(Q(Q_SETUSE, USRQUOTA, 42, &row) == 0);
+    row.dqb_bhardlimit = 1;
+    row.dqb_ihardlimit = 1ULL << 40;
+    CHECK(Q(Q_SETQUOTA, GRPQUOTA, 43, &row) == 0);
+    CHECK(Q(Q_GETQUOTA32, GRPQUOTA, 43, &small) == 0 && small.dqb_ihardlimit == UINT32_MAX);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0)
+        _exit(quota_user());
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(Q(Q_SYNC, GRPQUOTA, 0, NULL) == 0);
+    CHECK(Q(Q_QUOTAOFF, GRPQUOTA, 0, NULL) == 0);
+    CHECK(Q(Q_QUOTAOFF, USRQUOTA, 0, NULL) == 0);
+    CHECK(Q(Q_QUOTAON, GRPQUOTA, 0, "group") == 0);
+    CHECK(Q(Q_GETQUOTA, GRPQUOTA, 43, &row) == 0 && row.dqb_ihardlimit == 1ULL << 40);
+    CHECK(row.dqb_bhardlimit == 1 && row.dqb_curinodes == 0 && row.dqb_curblocks == 0);
+    CHECK(Q(Q_QUOTAOFF, GRPQUOTA, 0, NULL) == 0);
+    CHECK(unlink("user") == 0 && unlink("group") == 0);
+    CHECK(chdir("..") == 0 && rmdir("pkgquota") == 0);
+    puts("quota probe passed");
+    return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+    if (argc == 3 && strcmp(argv[1], "--quota") == 0)
+        return quota(argv[2]);
     const size_t page = 4096;
     const int rw = PROT_READ | PROT_WRITE;
     const char tail[] = "short tail";

@@ -231,7 +231,7 @@ def payload(path, cpu, *, editors=False, firefox=False):
         # The same executable runs from the SwiftBSD package image.
         if not online:
             add("pkgmap", (packages.cache(abi) / "pkgmap").read_bytes())
-            script.extend(["chmod 755 pkgmap", "./pkgmap"])
+            script.extend(["chmod 755 pkgmap", "./pkgmap", "./pkgmap --quota /tmp"])
         # Include the complete authenticated closure, including jq's dependency.
         for name, source in sources.items():
             data = source.read_bytes()

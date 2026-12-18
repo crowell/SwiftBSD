@@ -403,7 +403,7 @@ check-notes: .build/desktop.elf .build/site.img $(QEMU_DEP)
 	    DATA_DISK=@DISK@ QEMU_X86="$(QEMU_X86)"
 
 .build/test-Storage-XFCE: SAFE += -DXFCE
-STORAGE_TEST_SOURCES = Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/AsyncIO.swift Kernel/Inotify.swift Kernel/Ksem.swift Kernel/ExtendedAttributes.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift Kernel/DataVolume.swift
+STORAGE_TEST_SOURCES = Kernel/Quota.swift Tests/FilesystemTests.swift Kernel/Filesystem.swift Kernel/AsyncIO.swift Kernel/Inotify.swift Kernel/Ksem.swift Kernel/ExtendedAttributes.swift Kernel/Kqueue.swift Kernel/Pseudoterminal.swift Kernel/World.swift Kernel/Pipe.swift Kernel/BaseImage.swift Kernel/Credentials.swift Kernel/DataVolume.swift
 .build/test-Storage .build/test-Storage-XFCE: Tests/StorageTests.swift $(STORAGE_TEST_SOURCES) | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DSTORAGE -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-storage

@@ -71,7 +71,7 @@ enum Mounts {
             #if STORAGE
             if id == 4 {
                 #if PACKAGES
-                let flags: UInt64 = 0x1008
+                let flags: UInt64 = Filesystem.quotasEnabled ? 0x3008 : 0x1008 // MNT_QUOTA
                 #else
                 let flags: UInt64 = 0x100c
                 #endif

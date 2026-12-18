@@ -11,8 +11,8 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 
 | Class | Architecture | Total | Partial | Rejected | Absent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| native | amd64 | 414 | 406 | 4 | 4 |
-| native | arm64 | 414 | 403 | 4 | 7 |
+| native | amd64 | 414 | 407 | 3 | 4 |
+| native | arm64 | 414 | 404 | 3 | 7 |
 | legacy | amd64 | 85 | 7 | 0 | 78 |
 | legacy | arm64 | 85 | 4 | 0 | 81 |
 
@@ -115,7 +115,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 138 | `utimes` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 140 | `adjtime` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [SystemInfo](../../Kernel/SystemInfo.swift) |
 | 147 | `setsid` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 148 | `quotactl` | rejected | rejected | [Filesystem](../../Kernel/Filesystem.swift) |
+| 148 | `quotactl` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 154 | `nlm_syscall` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 155 | `nfssvc` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 160 | `lgetfh` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |

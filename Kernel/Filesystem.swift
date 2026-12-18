@@ -280,6 +280,9 @@ struct TemporaryFile {
     var run: Range<Int> { extent < 0 ? 0..<0 : extent..<(extent + PackagePool.count(size)) }
     #endif
     #if PACKAGES
+    // Unlinked quotas can outlive the last description through mmap.
+    var quotaNext: Int32 = -1
+
     func pinned(_ index: Int) -> Bool {
         #if XFCE
         if DataVolume.slots.contains(index) {
@@ -493,7 +496,12 @@ struct Filesystem {
         }
 
         func pin(_ delta: Int) {
-            if case .scratch(let i) = self { Table.withVolume { $0[i].opens += delta } }
+            if case .scratch(let i) = self {
+                Table.access { table in
+                    if delta < 0 { table.unpin(i) }
+                    else { table.volume[i].opens += delta }
+                }
+            }
         }
 
         // Replace only the mount points. Every other name, including
@@ -1473,6 +1481,7 @@ struct Filesystem {
         func commitPending() -> Bool { true }
 
         mutating func flush() -> Bool {
+            releaseMappedQuotas()
             // Include a mapping removed since the previous barrier, and
             // every live mapping that could still acquire write access.
             #if XFCE
@@ -1535,6 +1544,12 @@ struct Filesystem {
         static func edit<T>(_ index: Int, changingName: Bool = false, replacing: Int? = nil,
                             _ body: (inout Volume) -> T) -> T {
             access { table in
+                #if PACKAGES
+                if let old = replacing, table.disk.accounting && onDisk(index),
+                   table.volume[old].linked == nil && table.volume[old].links == 1 && table.volume[old].opens == 0 {
+                    table.retire(old)
+                }
+                #endif
                 table.changed(index)
                 if !onDisk(index), let now = FileTime.now {
                     table.volume[index].times.changed = now
@@ -1787,6 +1802,171 @@ struct Filesystem {
         }
         #endif
 
+        #if PACKAGES
+        // Keep active quota files resident. Compaction can move them, so
+        // recompute each payload address at the point of access. Offsets
+        // refer to file contents and never outlive the table borrow.
+        private static var quotaCapacity: Int {
+            #if XFCE
+            DataVolume.streamThreshold
+            #else
+            DataVolume.slotBytes
+            #endif
+        }
+
+        func quotaRecord(_ file: DataQuota, id: UInt64) -> DataQuota.Change {
+            let offset = file.offset(id)
+            var record = DataQuota.Record()
+            if offset + file.size <= volume[file.index].size {
+                let start = payloadOffset(file.index) + offset
+                record = bytes.withBytes(start..<(start + file.size)) {
+                    DataQuota.Record($0, network: file.size == 64)
+                }
+            }
+            if id != 0 {
+                for n in 0..<2 where record.fields[n + 6] == 0 {
+                    record.fields[n + 6] = file.deadline(n)
+                }
+            }
+            return DataQuota.Change(offset: offset, record: record)
+        }
+
+        mutating func activateQuota(_ index: Int, type: Int) -> ResultCode {
+            guard !failed else { return .error(30) }
+            guard volume[index].attributes.uid == 0, volume[index].attributes.mode & 0o022 == 0
+                else { return .error(13) }
+            guard disk.quotas[1 - type]?.index != index, !volume[index].pinned(index) else { return .error(16) }
+            let length = volume[index].size
+            guard length <= Self.quotaCapacity else { return .error(27) }
+            #if XFCE
+            if DataVolume.accountParent(volume[index].parent) { return .error(30) }
+            if !ensureResident(index) { return .error(5) }
+            #endif
+            let start = payloadOffset(index)
+            let wide = length >= 64 && bytes.withBytes(start..<(start + 64)) { DataQuota.wide($0) }
+            var file = DataQuota(index: index, size: wide ? 64 : 32)
+            guard length % file.size == 0 else { return .error(22) }
+            let zero = quotaRecord(file, id: 0).record
+            if Int64(bitPattern: zero.fields[6]) > 0 { file.blockGrace = zero.fields[6] }
+            if Int64(bitPattern: zero.fields[7]) > 0 { file.inodeGrace = zero.fields[7] }
+            disk.quotas[type] = file
+            return .value(0)
+        }
+
+        mutating func quotaSpace(_ file: DataQuota, _ change: DataQuota.Change) -> UInt64? {
+            let end = change.offset + file.size
+            if end <= volume[file.index].size { return nil }
+            guard end <= Self.quotaCapacity else { return 27 }
+            #if XFCE
+            if let error = reserve(file.index, end) { return error }
+            #endif
+            setSize(file.index, end)
+            return nil
+        }
+
+        mutating func publish(_ file: DataQuota, _ change: DataQuota.Change) {
+            let i = file.index
+            let start = payloadOffset(i) + change.offset
+            var raw = InlineArray<64, UInt8>(repeating: 0)
+            var slice = raw.mutableSpan
+            change.record.encode(&slice, network: file.size == 64, size: file.size)
+            changed(i, payload: true)
+            #if XFCE
+            invalidate(i, change.offset..<(change.offset + file.size))
+            bytes.store(slice.span.extracting(0..<file.size), at: start)
+            #else
+            for j in 0..<file.size { bytes[start + j] = slice[j] }
+            #endif
+            modified(i)
+        }
+
+        mutating func prepare(_ changes: inout DataQuota.Changes, owner: FilePermissions,
+                              blocks: Int, inodes: Int, uid: UInt64, excluding: FilePermissions? = nil) -> UInt64? {
+            guard disk.accounting && (blocks != 0 || inodes != 0) else { return nil }
+            if blocks > 0 || inodes > 0 { releaseMappedQuotas() }
+            for type in 0..<2 {
+                guard let file = disk.quotas[type] else { continue }
+                let id = type == 0 ? owner.uid : owner.gid
+                if id == (type == 0 ? excluding?.uid : excluding?.gid) { continue }
+                var change = quotaRecord(file, id: id)
+                if (blocks <= 0 && inodes <= 0) && change.offset >= volume[file.index].size { continue }
+                guard change.record.adjust(blocks: blocks, inodes: inodes, privileged: uid == 0, file: file)
+                    else { return 69 } // EDQUOT
+                changes[type] = change
+            }
+            for type in 0..<2 {
+                if let file = disk.quotas[type], let change = changes[type],
+                   let error = quotaSpace(file, change) { return error }
+            }
+            return nil
+        }
+
+        mutating func publish(_ changes: DataQuota.Changes) {
+            for type in 0..<2 {
+                if let file = disk.quotas[type], let change = changes[type] { publish(file, change) }
+            }
+        }
+
+        mutating func quotaResize(_ index: Int, _ size: Int, uid: UInt64,
+                                  _ changes: inout DataQuota.Changes) -> UInt64? {
+            guard disk.accounting && Self.onDisk(index) else { return nil }
+            if disk.quotaFile(index) { return 16 }
+            let delta = DataQuota.blocks(size) - DataQuota.blocks(volume[index].size)
+            return prepare(&changes, owner: volume[index].attributes, blocks: delta, inodes: 0, uid: uid)
+        }
+
+        // Last-close can precede final munmap. Pin the orphan so allocation
+        // cannot recycle its slot before settling its quota. Reap this list
+        // on demand without scanning the directory or calling VFS from VM.
+        private var mappedQuota: Int32 = -1
+
+        mutating func retire(_ index: Int) {
+            guard disk.accounting && Self.onDisk(index) else { return }
+            if volume[index].pinned(index) {
+                volume[index].opens += 1
+                volume[index].quotaNext = mappedQuota
+                mappedQuota = Int32(index)
+            } else { refund(index) }
+        }
+
+        var retainedQuota: Bool { mappedQuota >= 0 }
+
+        mutating func releaseMappedQuotas() {
+            var cursor = mappedQuota
+            mappedQuota = -1
+            while cursor >= 0 {
+                let i = Int(cursor)
+                cursor = volume[i].quotaNext
+                if !volume[i].pinned(i) {
+                    volume[i].opens -= 1
+                    volume[i].quotaNext = -1
+                    refund(i)
+                } else {
+                    volume[i].quotaNext = mappedQuota
+                    mappedQuota = Int32(i)
+                }
+            }
+        }
+
+        // A secondary name never consumes a second inode. Return the
+        // original charge only when the last name and description are gone.
+        mutating func refund(_ index: Int, excluding: FilePermissions? = nil) {
+            guard disk.accounting && Self.onDisk(index) else { return }
+            var changes = DataQuota.Changes(repeating: nil)
+            // Refunds can only decrease existing records and cannot allocate.
+            _ = prepare(&changes, owner: volume[index].attributes,
+                        blocks: -DataQuota.blocks(volume[index].size), inodes: -1, uid: 0, excluding: excluding)
+            publish(changes)
+        }
+        #endif
+
+        mutating func unpin(_ index: Int) {
+            volume[index].opens -= 1
+            #if PACKAGES
+            if volume[index].opens == 0 && volume[index].links == 0 { retire(index) }
+            #endif
+        }
+
         private mutating func setSize(_ index: Int, _ length: Int) {
             // Zero holes, including stale bytes after truncate or slot reuse.
             let start = payloadOffset(index)
@@ -1804,7 +1984,7 @@ struct Filesystem {
             modified(index)
         }
 
-        static func resize(_ index: Int, _ length: UInt64) -> ResultCode {
+        static func resize(_ index: Int, _ length: UInt64, uid: UInt64 = 0) -> ResultCode {
             if withVolume({ $0[index].isFIFO }) { return .error(22) }
             guard length <= Int.max else { return .error(22) }
             guard length <= capacity(index) else { return .error(27) }
@@ -1816,31 +1996,40 @@ struct Filesystem {
                 if length < table.volume[index].size && table.volume[index].pinned(index) {
                     return .error(16)
                 }
+                var changes = DataQuota.Changes(repeating: nil)
+                if let e = table.quotaResize(index, Int(length), uid: uid, &changes) { return .error(e) }
                 #endif
                 #if PACKAGES && XFCE
                 if length > 0 && table.direct(index, Int(length)) {
                     if let e = table.stream(index, size: Int(length), at: Int(length), Span()) { return .error(e) }
+                    if table.disk.accounting { table.publish(changes) }
                     return .value(0)
                 }
                 if let e = table.reserve(index, Int(length)) { return .error(e) }
                 #endif
                 table.setSize(index, Int(length))
+                #if PACKAGES
+                if table.disk.accounting { table.publish(changes) }
+                #endif
                 return .value(0)
             }
         }
 
-        static func write(_ index: Int, _ input: Span<UInt8>, at offset: Int) -> ResultCode {
+        static func write(_ index: Int, _ input: Span<UInt8>, at offset: Int, uid: UInt64 = 0) -> ResultCode {
             // The caller already capped the copyin at the slot boundary.
             let limit = capacity(index)
             guard offset <= limit, input.count <= limit - offset else { return .error(27) }
             return access { table in
                 #if PACKAGES
                 if onDisk(index) && table.failed { return .error(5) }
+                let length = max(table.volume[index].size, offset + input.count)
+                var changes = DataQuota.Changes(repeating: nil)
+                if let e = table.quotaResize(index, length, uid: uid, &changes) { return .error(e) }
                 #endif
                 #if PACKAGES && XFCE
-                let length = max(table.volume[index].size, offset + input.count)
                 if table.direct(index, length) {
                     if let e = table.stream(index, size: length, at: offset, input) { return .error(e) }
+                    if table.disk.accounting { table.publish(changes) }
                     return .value(UInt64(input.count))
                 }
                 if let e = table.reserve(index, length) { return .error(e) }
@@ -1856,6 +2045,9 @@ struct Filesystem {
                 #endif
                 table.volume[index].size = max(table.volume[index].size, offset + input.count)
                 if !input.isEmpty { table.modified(index) }
+                #if PACKAGES
+                if table.disk.accounting { table.publish(changes) }
+                #endif
                 return .value(UInt64(input.count))
             }
         }
@@ -2054,7 +2246,7 @@ struct Filesystem {
                         if fifo.close() { table.volume[i].fifoQueue = nil }
                         table.notify.wake = true
                     }
-                    table.volume[i].opens -= 1
+                    table.unpin(i)
                 default: break
                 }
                 table.files[slot] = nil
@@ -2910,7 +3102,7 @@ struct Filesystem {
             guard let i = index else { return }
             Table.access { table in
                 table.report(i, Inotify.closeWrite)
-                table.volume[i].opens -= 1
+                table.unpin(i)
             }
             index = nil
         }
@@ -3053,7 +3245,7 @@ struct Filesystem {
 
     private func create(in dir: Directory, name: TemporaryFile.Name, mode: UInt64,
                         uid: UInt64, directory: Bool, replacing whiteout: Int? = nil,
-                        regular: Bool = false) -> Lookup {
+                        regular: Bool = false, alias: Bool = false, linkSize: Int = 0) -> Lookup {
         let parent: Int
         if let writable = dir.writableParent { parent = writable }
         else {
@@ -3076,17 +3268,41 @@ struct Filesystem {
         if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
         return Table.access { table in
             let disk = Table.onDisk(parent)
+            #if PACKAGES
+            if disk && table.disk.accounting { table.releaseMappedQuotas() }
+            #endif
             // All fallible permission checks are complete. A whiteout
             // cannot be open, mapped or linked, so it guarantees space.
             if let whiteout { table.volume[whiteout] = TemporaryFile() }
             var entries = table.inodes(disk: disk, creating: true)
             while let i = entries.next() {
                 guard table.volume[i].reusable(i) else { continue }
-                table.changed(i)
-                #if PACKAGES && XFCE
-                if disk { table.disk.discard(i, &table.volume) }
+                #if PACKAGES
+                var changes = DataQuota.Changes(repeating: nil)
+                if disk && table.disk.accounting && !alias {
+                    let owner = FilePermissions(uid: uid, gid: groups.effective)
+                    if let e = table.prepare(&changes, owner: owner, blocks: DataQuota.blocks(linkSize),
+                                             inodes: 1, uid: uid) { return .error(e) }
+                }
+                #if XFCE
+                if disk {
+                    table.disk.discard(i, &table.volume)
+                }
                 #endif
+                #endif
+                table.changed(i)
                 table.volume[i] = TemporaryFile()
+                #if PACKAGES && XFCE
+                if disk && linkSize > 0 {
+                    // reserve() can publish a snapshot. Neither the name nor
+                    // a quota charge may precede a successful reservation.
+                    if let e = table.reserve(i, linkSize) { return .error(e) }
+                    table.changed(i, payload: true)
+                }
+                #endif
+                #if PACKAGES
+                if disk && table.disk.accounting && !alias { table.publish(changes) }
+                #endif
                 if !disk { table.attributes.clear(i) }
                 table.volume[i].name = name
                 table.volume[i].parent = parent
@@ -3194,7 +3410,7 @@ struct Filesystem {
                 #endif
                 return uid == 0 || uid == volume[i].attributes.uid ? nil : 1
             }) { return .error(error) }
-            switch create(in: dir, name: name, mode: 0, uid: uid, directory: false, replacing: whiteout) {
+            switch create(in: dir, name: name, mode: 0, uid: uid, directory: false, replacing: whiteout, alias: true) {
             case .error(let e): return .error(e)
             case .found(.temporary(let new)):
                 Table.access { table in
@@ -3214,8 +3430,8 @@ struct Filesystem {
 
     private func symlink(_ address: UInt64, path: UInt64, at fd: Int, uid: UInt64) -> ResultCode {
         // Copy the target verbatim, including relative or dangling names.
-        // No user pointer survives this call. The regular slot has at least
-        // 64 KiB of backing, so no fallible operation follows creation.
+        // Creation reserves space and quota for the entire target before
+        // publishing the name. No user pointer survives this call.
         UserSpace.string(address, limit: 1024, tooLong: ResultCode.error(63)) { target in
             switch lookup(path, at: fd, uid: uid, follow: false) {
             case .found: return .error(17)
@@ -3228,25 +3444,10 @@ struct Filesystem {
                     return .error(45) // Data v1 stores only regular files and directories.
                 }
                 #endif
-                switch create(in: dir, name: name, mode: 0o777, uid: uid, directory: false, replacing: whiteout) {
+                switch create(in: dir, name: name, mode: 0o777, uid: uid, directory: false, replacing: whiteout, linkSize: target.count) {
                 case .error(let error): return .error(error)
                 case .found(.temporary(let i)):
                     return Table.access { table in
-                        #if PACKAGES && XFCE
-                        // A cache miss can force a snapshot inside reserve().
-                        // Leave this new inode unnamed until its target exists.
-                        if Table.onDisk(i) {
-                            table.removeName(i)
-                            table.volume[i].name = TemporaryFile.Name()
-                            if let e = table.reserve(i, target.count) {
-                                table.volume[i] = TemporaryFile()
-                                return .error(e)
-                            }
-                            table.volume[i].name = name
-                            table.insertName(i)
-                            table.changed(i, payload: true)
-                        }
-                        #endif
                         let start = table.payloadOffset(i)
                         for j in 0..<target.count { table.bytes[start + j] = target[j] }
                         table.volume[i].size = target.count
@@ -3264,6 +3465,9 @@ struct Filesystem {
     // may remove it. The file's own write bit does not control unlink.
     private func removalError(_ index: Int, uid: UInt64, replacing: Bool = false) -> UInt64? {
         if Self.protectsMount(index) { return 16 }
+        #if PACKAGES
+        if Table.access({ $0.disk.quotaFile(index) }) { return 16 }
+        #endif
         #if PACKAGES && XFCE
         if !replacing && Table.withVolume({ files in
             let file = files[index]
@@ -3324,7 +3528,13 @@ struct Filesystem {
         if directory && !Self.empty(index) { return .error(66) } // ENOTEMPTY
         // An open fd or a cwd still pins the slot. Once unlinked it
         // cannot be used to create children or reach a recycled parent.
-        Table.access { $0.removing(index) }
+        Table.access { table in
+            #if PACKAGES
+            if table.disk.accounting && table.volume[index].linked == nil && table.volume[index].links == 1 &&
+                table.volume[index].opens == 0 { table.retire(index) }
+            #endif
+            table.removing(index)
+        }
         Table.edit(index, changingName: true) { volume in
             let parent = volume[index].parent
             if !Table.onDisk(index), let now = FileTime.now {
@@ -3504,6 +3714,7 @@ struct Filesystem {
         guard number < descriptors.count, let handle = descriptors[Int(number)],
               let file = Table.file(handle.slot), case .temporary(let i) = file.node,
               file.node.mode & 0o170000 == 0o100000 else { return nil }
+        guard !Table.access({ $0.disk.quotaFile(i) }) else { return nil }
         let writable = file.flags & 3 == 2 && !(Table.onDisk(i) && Self.dataFailed)
         #if XFCE
         guard Table.access({ $0.ensureResident(i) }) else { return nil }
@@ -3844,29 +4055,29 @@ struct Filesystem {
         if case .pty(let i, false) = entry {
             guard Pseudoterminal.withPair(i, { $0.openSlave() }) else { return .error(6) }
         }
-        install(entry, flags: flags, at: target, slot: slot, lock: lock)
+        install(entry, flags: flags, at: target, slot: slot, lock: lock, chargeUID: uid)
         if let i = entry.watchIndex { Table.access { $0.report(i, Inotify.open) } }
         return .value(UInt64(target))
     }
 
     private static func writeBytes(_ node: Node, _ address: UInt64, _ count: UInt64,
-                                   _ position: Int) -> ResultCode {
+                                   _ position: Int, uid: UInt64) -> ResultCode {
         if case .shm(let i) = node {
             return PosixSHM.access { $0.transfer(i, at: position, address: address, count: count, writing: true) }
         }
         guard case .temporary(let index) = node else { return .error(9) }
-        return writeBytes(index, address, count, position)
+        return writeBytes(index, address, count, position, uid: uid)
     }
 
     private static func writeBytes(_ index: Int, _ address: UInt64,
-                                   _ count: UInt64, _ position: Int) -> ResultCode {
+                                   _ count: UInt64, _ position: Int, uid: UInt64) -> ResultCode {
         if count == 0 { return .value(0) }
         guard count <= Int.max else { return .error(22) }
         let capacity = Table.capacity(index)
         guard position < capacity else { return .error(27) }
         let length = min(count, UInt64(capacity - position))
         return UserSpace.read(address, length) { data in
-            Table.write(index, data, at: position)
+            Table.write(index, data, at: position, uid: uid)
         } ?? .error(14)
     }
 
@@ -3906,7 +4117,7 @@ struct Filesystem {
             let v = job.vectors[i]
             let result: ResultCode
             if writing {
-                result = writeBytes(file.node, v.address, v.length, file.offset)
+                result = writeBytes(file.node, v.address, v.length, file.offset, uid: UInt64(file.chargeUID))
             } else {
                 result = read(file, into: v.address, count: v.length)
             }
@@ -3930,7 +4141,7 @@ struct Filesystem {
         // positioned write still leaves the open description offset alone.
         let start = file.flags & 8 != 0 ? Int(file.node.size) : file.offset
         func transfer(_ address: UInt64, _ count: UInt64, _ position: Int) -> ResultCode {
-            writeBytes(file.node, address, count, position)
+            writeBytes(file.node, address, count, position, uid: UInt64(file.chargeUID))
         }
         let result = r.x8 == 121 || r.x8 == 290
             ? vectors(r, start: start, transfer) : transfer(r.x1, r.x2, start)
@@ -4261,11 +4472,68 @@ struct Filesystem {
         }
     }
 
-    // FreeBSD kern_quotactl and kern_extattrctl. The filesystem, not
-    // the syscall layer, interprets the command, namespace and quota
-    // payload. No SwiftBSD mount currently provides a quota backend or
-    // a configurable external attribute store. Match vfs_stdquotactl
-    // and vfs_stdextattrctl only after the VFS lookups have succeeded.
+    #if PACKAGES
+    static var quotasEnabled: Bool { Table.access { $0.disk.accounting } }
+
+    private func quotactl(_ r: UserFrame, uid: UInt64) -> ResultCode {
+        let type = Int(r.x1 & 255)
+        let command = (r.x1 & 0xffff_ffff) >> 8
+        let id = r.x2 & 0xffff_ffff
+        guard type <= 1 else { return .error(22) }
+        Table.access { $0.releaseMappedQuotas() }
+        switch command {
+        case 0x100: // Q_QUOTAON
+            guard uid == 0 else { return .error(1) }
+            switch lookup(r.x3, uid: uid) {
+            case .missing: return .error(2)
+            case .error(let e): return .error(e)
+            case .found(let node):
+                if node.directory != nil { return .error(21) }
+                guard node.mount == 4, case .temporary(let i) = node else { return .error(18) }
+                guard node.mode & 0o170000 == 0o100000 else { return .error(13) }
+                if Self.quotasEnabled {
+                    if Table.access({ $0.retainedQuota }) { return .error(16) }
+                    if !Self.sync() { return .error(5) }
+                }
+                return Table.access { $0.activateQuota(i, type: type) }
+            }
+        case 0x200, 0x600: // Q_QUOTAOFF and Q_SYNC
+            guard command == 0x600 || uid == 0 else { return .error(1) }
+            if command == 0x200 && Table.access({ $0.retainedQuota && $0.disk.quotas[type] != nil }) {
+                return .error(16)
+            }
+            guard !Self.quotasEnabled || Self.sync() else { return .error(5) }
+            if command == 0x200 { Table.access { $0.disk.quotas[type] = nil } }
+            return .value(0)
+        case 0xa00: // Q_GETQUOTASIZE
+            guard let file = Table.access({ $0.disk.quotas[type] }) else { return .error(22) }
+            return UserSpace.write(r.x3, 4) { $0.put(0, UInt64(file.size), width: 4) } ? .value(0) : .error(14)
+        case 0x300, 0x700: // Q_GETQUOTA32 and Q_GETQUOTA
+            guard uid == 0 || (type == 0 ? id == uid : groups.contains(id)) else { return .error(1) }
+            guard id <= Int32.max, let file = Table.access({ $0.disk.quotas[type] }) else { return .error(22) }
+            let entry = Table.access { $0.quotaRecord(file, id: id) }
+            return UserSpace.write(r.x3, command == 0x300 ? 32 : 64) { entry.record.encode(&$0) }
+                ? .value(0) : .error(14)
+        case 0x400, 0x500, 0x800, 0x900: // Q_SETQUOTA and Q_SETUSE, both field widths
+            guard let input = UserSpace.read(r.x3, command < 0x800 ? 32 : 64, { DataQuota.Record($0) })
+                else { return .error(14) }
+            guard uid == 0 else { return .error(1) }
+            return Table.access { table in
+                guard id <= Int32.max, let file = table.disk.quotas[type] else { return .error(22) }
+                guard !table.failed else { return .error(30) }
+                var change = table.quotaRecord(file, id: id)
+                change.record.set(input, usage: command == 0x500 || command == 0x900, id: id, file: file)
+                if let e = table.quotaSpace(file, change) { return .error(e) }
+                table.publish(file, change)
+                return .value(0)
+            }
+        default: return .error(22)
+        }
+    }
+    #endif
+
+    // Resolve the mount first. Mounts without a quota backend or
+    // configurable extended attribute store use the VFS default.
     private func filesystemControl(_ r: UserFrame, uid: UInt64) -> ResultCode {
         if r.x8 == 355 {
             // copyinstr(attrname), LOOKUP(filename), LOOKUP(path), in
@@ -4277,7 +4545,11 @@ struct Filesystem {
             }
             if r.x2 != 0, case .error(let e) = mountID(path: r.x2, uid: uid) { return .error(e) }
         }
-        if case .error(let e) = mountID(path: r.x0, uid: uid) { return .error(e) }
+        let mount = mountID(path: r.x0, uid: uid)
+        if case .error = mount { return mount }
+        #if PACKAGES
+        if case .value(4) = mount, r.x8 == 148 { return quotactl(r, uid: uid) }
+        #endif
         return .error(45)
     }
 
@@ -5029,6 +5301,20 @@ struct Filesystem {
                         DataVolume.Account(leaf, temporary: true))?.accepts(attributes) == false
             }) { return .error(1) }
             #endif
+            #if PACKAGES
+            if Table.onDisk(i), let e = Table.access({ table -> UInt64? in
+                guard table.disk.accounting else { return nil }
+                if table.disk.quotaFile(i) { return 16 }
+                let old = table.volume[i].attributes
+                guard old.uid != attributes.uid || old.gid != attributes.gid else { return nil }
+                var changes = DataQuota.Changes(repeating: nil)
+                if let e = table.prepare(&changes, owner: attributes, blocks: DataQuota.blocks(table.volume[i].size),
+                                         inodes: 1, uid: uid, excluding: old) { return e }
+                table.refund(i, excluding: attributes)
+                table.publish(changes)
+                return nil
+            }) { return .error(e) }
+            #endif
             Table.edit(i) { $0[i].attributes = attributes }
             Table.access { $0.report(i, Inotify.attrib) }
         } else if let i = entry.watchIndex, i < 0 {
@@ -5050,7 +5336,7 @@ struct Filesystem {
 
     // FreeBSD copy_file_range(2). A non-NULL off_t pointer replaces
     // only that side's shared open-file offset for this operation.
-    private func copyRange(_ r: UserFrame, input: Int) -> ResultCode {
+    private func copyRange(_ r: UserFrame, input: Int, uid: UInt64) -> ResultCode {
         func offset(_ address: UInt64) -> UInt64? {
             address == 0 ? 0 : UserSpace.read(address, 8) { Self.fileWord($0, 0) }
         }
@@ -5086,7 +5372,7 @@ struct Filesystem {
                 guard to < capacity else { return .error(27) }
                 copied = min(limit, min(size - from, capacity - to))
                 if let e = Self.copyBytes(reader.node, at: Int(from), to: index,
-                                          offset: Int(to), length: Int(copied)) { return .error(e) }
+                                          offset: Int(to), length: Int(copied), uid: uid) { return .error(e) }
                 #if STORAGE
                 guard Table.access({ $0.commitPending() }) else { return .error(5) }
                 #endif
@@ -5106,7 +5392,7 @@ struct Filesystem {
     // End each source borrow before writing. Both operands can occupy the
     // same filesystem table, even different portions of the same file.
     private static func copyBytes(_ source: Node, at start: Int, to index: Int,
-                                  offset: Int, length: Int) -> UInt64? {
+                                  offset: Int, length: Int, uid: UInt64) -> UInt64? {
         #if PACKAGES && XFCE
         var buffer = InlineArray<65536, UInt8>(repeating: 0)
         #else
@@ -5120,7 +5406,7 @@ struct Filesystem {
                 return .value(UInt64(bytes.count))
             }
             guard case .value(let n) = read, n > 0 else { return 5 }
-            if case .error(let e) = Table.write(index, buffer.span.extracting(0..<Int(n)), at: offset + done) {
+            if case .error(let e) = Table.write(index, buffer.span.extracting(0..<Int(n)), at: offset + done, uid: uid) {
                 return e
             }
             done += Int(n)
@@ -5128,7 +5414,7 @@ struct Filesystem {
         return nil
     }
 
-    private func fileAdvice(_ fd: Int, _ r: UserFrame) -> ResultCode {
+    private func fileAdvice(_ fd: Int, _ r: UserFrame, uid: UInt64) -> ResultCode {
         let allocating = r.x8 == 530
         let offset = r.x1, length = r.x2
         guard offset <= Int.max, length <= Int.max else { return .error(22) }
@@ -5147,7 +5433,7 @@ struct Filesystem {
         if !allocating { return .value(0) }
         guard case .temporary(let index) = file.node else { return .error(30) }
         if offset + length <= file.node.size { return .value(0) }
-        return Table.resize(index, offset + length)
+        return Table.resize(index, offset + length, uid: uid)
     }
 
     private func spaceControl(_ fd: Int, _ r: UserFrame) -> ResultCode {
@@ -5637,7 +5923,7 @@ struct Filesystem {
                 if Table.withVolume({ $0[index].socket }) { return .error(22) }
                 #endif
                 if let e = entry.access(2, uid: uid, groups: groups) { return .error(e) }
-                return Table.resize(index, r.x1)
+                return Table.resize(index, r.x1, uid: uid)
             }
         case 56: return revoke(r.x0, uid: uid)
         case 551:
@@ -5689,7 +5975,7 @@ struct Filesystem {
             }
         case 326: return copyPath(cwd, address: r.x0, capacity: r.x1, short: 34)
         case 574: return realpath(r, fd: fd, uid: uid)
-        case 569: return copyRange(r, input: fd)
+        case 569: return copyRange(r, input: fd, uid: uid)
         case 575: // close_range
             let first = Int(UInt32(truncatingIfNeeded: r.x0))
             let last = Int(UInt32(truncatingIfNeeded: r.x1))
@@ -5700,7 +5986,7 @@ struct Filesystem {
             return .value(0)
         case 530, 531: // posix_fallocate, posix_fadvise
             // kern_posix_error returns the errno as a successful result.
-            switch fileAdvice(fd, r) {
+            switch fileAdvice(fd, r, uid: uid) {
             case .error(let code): return .value(code)
             case .value(let value): return .value(value)
             }
@@ -5804,7 +6090,7 @@ struct Filesystem {
                     return PosixSHM.access { $0.truncate(i, length: r.x1) }
                 }
                 guard let i = file.node.temporaryIndex, file.flags & 3 != 0 else { return .error(22) }
-                return Table.resize(i, r.x1)
+                return Table.resize(i, r.x1, uid: uid)
             case 120, 289, 475: // readv, preadv, pread
                 guard file.flags & 3 != 1 else { return .error(9) }
                 if r.x8 == 120, case .channel(let i, _, _) = file.node, Pipes.socketInfo(i)?.seqpacket == true {

@@ -113,6 +113,58 @@ struct PackagePoolTests {
             print("Expanded v7 pinned WAL index growth and cold restore passed")
             return
         }
+        if CommandLine.arguments.last == "--quota" {
+            let mount = path("/data")
+            let name = path("/data/quota", 128)
+            func query(_ uid: UInt64, _ blocks: UInt64, _ inodes: UInt64) {
+                precondition(call(148, mount, 0x70000, uid, 512) == .value(0))
+                let memory = UserSpace.memory
+                precondition(memory.span.littleWord(at: 528) == blocks)
+                precondition(memory.span.littleWord(at: 552) == inodes)
+            }
+            precondition(call(5, name, 0x202, 0o600) == .value(3))
+            precondition(call(148, mount, 0x10000, 0, name) == .value(0))
+            precondition(call(4, 3, 256, 1) == .error(16))
+            precondition(call(480, 3, 0) == .error(16) && fs.packageFile(3) == nil)
+            precondition(call(10, name) == .error(16))
+            precondition(call(148, mount, 0x80000, 0x7fff_ffff, 512) == .error(27))
+            precondition(call(5, path("/data/owned", 256), 0x202, 0o600) == .value(4))
+            precondition(call(480, 4, 1025) == .value(0))
+            query(0, 3, 1)
+            precondition(call(123, 4, 42, 0) == .value(0))
+            query(0, 0, 0)
+            query(42, 3, 1)
+            precondition(call(9, path("/data/owned", 256), path("/data/alias", 384)) == .value(0))
+            precondition(call(10, path("/data/owned", 256)) == .value(0))
+            query(42, 3, 1)
+            UserSpace.pinned = fs.packageFile(4)!.index
+            precondition(call(10, path("/data/alias", 256)) == .value(0))
+            precondition(call(6, 4) == .value(0))
+            query(42, 3, 1)
+            UserSpace.pinned = nil
+            query(42, 0, 0)
+
+            // Displace multiple caches' worth of ordinary files. The quota
+            // file must remain addressable after every flush and eviction.
+            for i in 0..<5 {
+                precondition(call(5, path("/data/f\(i)", 256), 0x202, 0o600) == .value(4))
+                precondition(call(480, 4, 1 << 20) == .value(0))
+                precondition(call(6, 4) == .value(0))
+                query(0, UInt64(i + 1) * 2048, UInt64(i + 1))
+            }
+            precondition(call(148, mount, 0x60000) == .value(0))
+            checkVolume { disk, files, bytes in
+                precondition(disk.resize(35, files[35].size, &files, bytes) == nil)
+                let offset = PackagePayload.offset(files[35].backing(35))
+                precondition(bytes[offset + 8] == 0 && bytes[offset + 9] == 40 && bytes[offset + 20] == 5)
+            }
+            precondition(call(5, path("/data/more", 256), 0x202, 0o600) == .value(4))
+            VirtioBlock.failFlush = true
+            precondition(call(148, mount, 0x20000) == .error(5))
+            precondition(Filesystem.quotasEnabled && Filesystem.dataFailed)
+            print("Quota accounting, chown, mapped unlink, eviction and failed sync passed")
+            return
+        }
         if CommandLine.arguments.last == "--link" {
             // Reserving a single block for a symlink can itself flush.
             // Neither the previous bank nor the new one may publish the

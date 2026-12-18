@@ -141,8 +141,8 @@ with an error in one invocation and returned a value in another.
 
 | CPU | Partial routes across profiles | Explicitly rejected | No route | Entered in ABI guest | Returned a value at least once |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| amd64 | 406 | 4 | 4 | 367 | 324 |
-| arm64 | 403 | 4 | 7 | 368 | 322 |
+| amd64 | 407 | 3 | 4 | 367 | 324 |
+| arm64 | 404 | 3 | 7 | 368 | 322 |
 
 Both diagnostic guests saw unsupported operations on `read`, `mount`,
 `socket`, `flock`, `sched_setscheduler`, `rtprio_thread`, `mmap`
@@ -211,16 +211,23 @@ comparison. That test does not run Xfce.
 
 The [generated inventory](Tools/abi/coverage.md) has four missing native
 routes on both CPUs and three more on ARM64. The stock probes returned
-`ENOSYS` for those inputs. Four other calls implement only validation
-and error paths. The successful cases for filesystem quotas, UFS1
-attribute configuration, policy-specific MAC calls and kernel RPC TLS
-upcalls require backends outside these profiles.
+`ENOSYS` for those inputs. Three other calls implement only validation
+and error paths. UFS1 attribute configuration, policy-specific MAC calls
+and kernel RPC TLS upcalls require backends outside these profiles.
+
+Package volumes support user and group quotas via `quotactl` on `/data`.
+The package probe exercises 32-bit and 64-bit records against FreeBSD
+GENERIC on UFS and SwiftBSD on both CPUs. Accounting uses 512-byte units
+of logical file size. Initialize existing usage before enforcing limits.
+Quota files persist, and require activation each boot. Active quota files
+stay resident and are limited to 1 MiB on serial volumes and 128 MiB
+on desktop volumes.
 
 | Status | Native slots |
 | --- | --- |
 | No route on either CPU | `shmsys`, `__setugid`, `nnpfs_syscall`, `afs3_syscall` |
 | No route on ARM64 only | `break`, `semsys`, `msgsys` |
-| Validation and errors only | `quotactl`, `extattrctl`, `mac_syscall`, `rpctls_syscall` |
+| Validation and errors only | `extattrctl`, `mac_syscall`, `rpctls_syscall` |
 
 Whiteouts and `undelete` work on volatile tmpfs. Union mounts and
 persistent whiteouts are missing. Dynamic tmpfs supports extended

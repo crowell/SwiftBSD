@@ -149,6 +149,7 @@ def test_large(root, pool):
             if pool is not None:
                 subprocess.run([pool, path], check=True)
                 subprocess.run([pool, path, "--link"], check=True)
+                subprocess.run([pool, path, "--quota"], check=True)
                 subprocess.run([pool, path, "--mapped-growth"], check=True)
                 subprocess.run([pool, path, "--stream"], check=True)
                 subprocess.run([pool, path, "--tail"], check=True)

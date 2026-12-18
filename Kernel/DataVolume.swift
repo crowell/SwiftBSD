@@ -99,6 +99,9 @@ struct DataVolume {
     private var generation: UInt64 = 0
     var mounted: Bool { generation != 0 }
     #if PACKAGES
+    var quotas = InlineArray<2, DataQuota?>(repeating: nil)
+    var accounting: Bool { quotas[0] != nil || quotas[1] != nil }
+    func quotaFile(_ i: Int) -> Bool { quotas[0]?.index == i || quotas[1]?.index == i }
     private(set) var dirty = false
     #if XFCE
     // Each v7 directory chunk covers 128 records. A bank bit means that
@@ -1014,7 +1017,7 @@ struct DataVolume {
         // open files or frames still mapped in a process.
         for i in active where i != keep && files[i].size != 0 && files[i].extent >= 0 {
             if files[i].reusable(i) { discard(i, &files); continue }
-            if files[i].name.count == 0 || files[i].pinned(i) { continue }
+            if files[i].name.count == 0 || files[i].pinned(i) || quotaFile(i) { continue }
             pool.release(i, files[i].run)
             files[i].extent = -1
         }

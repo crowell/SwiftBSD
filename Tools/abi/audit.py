@@ -25,9 +25,8 @@ DISPATCH = {
 DENIALS = {
     # No RPC TLS upcall producer.
     576: "rpctls_syscall",
-    # SwiftBSD has no quota backend or configurable
-    # attribute backing store. These routes perform VFS validation only.
-    148: "quotactl", 355: "extattrctl",
+    # No configurable UFS1 attribute backing store.
+    355: "extattrctl",
     # Neither the default nor Biba profile owns a policy-specific hook.
     394: "mac_syscall",
 }
