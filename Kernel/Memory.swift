@@ -424,8 +424,8 @@ enum UserSpace {
     private static let poolEnd = pool + UInt64(FrameAllocator.capacity - upperCount) * page
     #if XFCE && PACKAGES
     // Leave slots 4 and 5 for upper RAM and the amd64 low frame alias.
-    // Slot 6 is a supervisor-only view of the active process.
-    private static let alias: UInt64 = 6 << 30
+    // Place both supervisor views beyond all guest reservations.
+    private static let alias: UInt64 = 128 << 30
     #if arch(x86_64)
     private static let tables: UInt64 = 0x8800_0000
     private static let aliasDirectory = scratch + 3 * page
@@ -617,7 +617,8 @@ enum UserSpace {
     // physical frames and COW accounting stay in the normal VM paths.
     private static let sparseDirectory = root + 0x10000
     private static let sparseSlots = (AnonymousMemory.highStart - stackTop) / block
-    private static let sparseLists = sparseDirectory + 8 * page
+    private static let sparseDirectories = (AnonymousMemory.sparseEnd - AnonymousMemory.sparseStart) >> 30
+    private static let sparseLists = sparseDirectory + 2 * sparseDirectories * page
 
     private static func sparseList(_ table: UInt64) -> UInt64 {
         sparseLists + (table - tables) / (2 * tableBytes) * sparseSlots * 8
@@ -625,13 +626,15 @@ enum UserSpace {
 
     private static func setupSparse() {
         precondition(sparseLists + pidMax * sparseSlots * 8 <= current)
-        RAM.zero(sparseDirectory, 8 * page + pidMax * sparseSlots * 8)
-        for i in 0..<UInt64(8) {
+        precondition(AnonymousMemory.sparseEnd <= alias && alias + AnonymousMemory.sparseEnd <= 1 << 39)
+        RAM.zero(sparseDirectory, sparseLists - sparseDirectory + pidMax * sparseSlots * 8)
+        for i in 0..<(2 * sparseDirectories) {
             let entry = sparseDirectory + i * page
-            let address = AnonymousMemory.sparseStart + (i < 4 ? 0 : alias) + ((i % 4) << 30)
+            let user = i < sparseDirectories
+            let address = AnonymousMemory.sparseStart + (user ? 0 : alias) + ((i % sparseDirectories) << 30)
             let offset = (address >> 30) * 8
             #if arch(x86_64)
-            RAM.set(low + offset, entry | (i < 4 ? 7 : 3 | nx))
+            RAM.set(low + offset, entry | (user ? 7 : 3 | nx))
             #else
             RAM.set(root + offset, entry | 3)
             #endif
@@ -651,7 +654,7 @@ enum UserSpace {
         let access: UInt64 = 3
         #endif
         RAM.set(entry, table == 0 ? 0 : table | access)
-        RAM.set(entry + 4 * page, table == 0 ? 0 : (table + tableBytes) | 3)
+        RAM.set(entry + sparseDirectories * page, table == 0 ? 0 : (table + tableBytes) | 3)
     }
 
     private static func switchSparse(_ table: UInt64, active: Bool) {

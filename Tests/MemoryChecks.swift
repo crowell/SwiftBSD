@@ -3,12 +3,58 @@
 // These checks use the guest's real leaf tables, physical frames and MMU.
 enum MemoryChecks {
     #if XFCE && PACKAGES
-    // Exercise a two-gigabyte reservation without backing the unused part.
+    // A mapped WAL index may move to an overlapping run while its
+    // second block also has a read-only alias in a forked process.
+    private static func mappedGrowth(initial: Int) {
+        let block = UInt64(DataVolume.slotBytes)
+        let va = AnonymousMemory.highStart, readOnly = va + 2 * block
+        let first = 8, index = DataVolume.fileCount + first
+        var data = PackagePayload()
+        let base = DataVolume.offset(index)
+        data.clear(base..<(base + Int(3 * block)))
+        guard UserSpace.mapFile(index, address: va, offset: 0, length: 2 * block,
+                                size: 2 * block, protection: 3, writable: true),
+              UserSpace.mapFile(index, address: readOnly, offset: block, length: 4096,
+                                size: 2 * block, protection: 1, writable: false),
+              UserSpace.write(va, 1, { $0[0] = 0x31 }),
+              UserSpace.write(va + block, 1, { $0[0] = 0x32 }),
+              UserSpace.read(readOnly, 1, { $0[0] }) == 0x32,
+              UserSpace.clone(into: 1), UserSpace.change(va + block, 4096, 0)
+        else { Console.failure("VM mapped growth setup") }
+        data.move(first, to: first + 1, size: Int(2 * block))
+        UserSpace.moveFileViews(from: first, to: first + 1, blocks: 2)
+        data[base] = 0xff
+        guard !UserSpace.fileBusy(index), UserSpace.fileBusy(index + 1), UserSpace.fileBusy(index + 2),
+              !UserSpace.accessible(va + block, 1), UserSpace.change(va + block, 4096, 3),
+              UserSpace.read(va, 1, { $0[0] }) == 0x31,
+              UserSpace.read(va + block, 1, { $0[0] }) == 0x32,
+              !UserSpace.write(readOnly, 1, { $0[0] = 0 }),
+              UserSpace.write(va + block, 1, { $0[0] = 0x33 })
+        else { Console.failure("VM mapped growth active aliases") }
+        UserSpace.activate(1)
+        guard UserSpace.read(readOnly, 1, { $0[0] }) == 0x33,
+              !UserSpace.change(readOnly, 4096, 3),
+              UserSpace.write(va, 1, { $0[0] = 0x34 }),
+              data[base + Int(block)] == 0x34 && data[base] == 0xff
+        else { Console.failure("VM mapped growth inactive aliases") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.read(va, 1, { $0[0] }) == 0x34,
+              UserSpace.change(va, 2 * block + 4096, nil), UserSpace.availableFrames == initial
+        else { Console.failure("VM mapped growth cleanup") }
+        for i in index...(index + 2) {
+            _ = UserSpace.needsFileSync(i)
+            guard !UserSpace.fileBusy(i), !UserSpace.needsFileSync(i)
+            else { Console.failure("VM mapped growth leaked alias") }
+        }
+    }
+
+    // Exercise a 16 GiB reservation without backing the unused part.
     // The low hole must remain unreachable after its leaf tables are reused.
     private static func sparse(initial: Int) {
         var arena = AnonymousMemory()
         let page: UInt64 = 4096
-        let size: UInt64 = 2 << 30
+        let size: UInt64 = 16 << 30
         let gap: UInt64 = 0x0800_0000
         guard let base = arena.reserveSparse(size, flags: 0x1002),
               let whole = arena.sparseRange(base, size),
@@ -92,6 +138,7 @@ enum MemoryChecks {
         swap(base: AnonymousMemory.highStart, initial: initial)
         text(base: AnonymousMemory.highStart, initial: initial)
         #if PACKAGES
+        mappedGrowth(initial: initial)
         sparse(initial: initial)
         let first = AnonymousMemory.highStart
         let length: UInt64 = 192 << 20

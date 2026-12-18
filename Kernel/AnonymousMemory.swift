@@ -31,10 +31,11 @@ struct AnonymousMemory {
     static let highStart: UInt64 = 0x1800_0000
     static let upperBound: UInt64 = 0x4000_0000
 
-    // Sparse reservations sit above all kernel, device and alias mappings.
+    // Sparse reservations sit above the physical banks and below the
+    // supervisor aliases. Multiple runtimes can reserve multi-GiB ranges.
     // Keep virtual ownership independent of the backing page table pool.
     static let sparseStart: UInt64 = 8 << 30
-    static let sparseEnd: UInt64 = 12 << 30
+    static let sparseEnd: UInt64 = 72 << 30
     private var reservations = InlineArray<16, Range<UInt64>?>(repeating: nil)
 
     mutating func reserveSparse(_ length: UInt64, flags: UInt64) -> UInt64? {
