@@ -178,7 +178,7 @@ def check_install(disk, fs, output):
             raise RuntimeError(f"Expected EFI and freebsd-{fs} partitions")
 
 
-def boot(arch, fs, qemu, firmware, disk, accel):
+def boot(arch, fs, qemu, firmware, disk, accel, login=False):
     # Only the installed disk enters this fresh VM. Test writes are impossible.
     arm = arch == "arm64"
     cmd = [qemu, "-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot",
@@ -194,7 +194,8 @@ def boot(arch, fs, qemu, firmware, disk, accel):
                 "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/edk2-x86_64-code.fd",
                 "-drive", f"if=pflash,format=raw,snapshot=on,file={firmware}/edk2-i386-vars.fd"]
     cmd += ["-drive", f"file={disk},format=raw,if=virtio,readonly=on"]
-    subprocess.run([sys.executable, "-B", ROOT / "Tests/boot.py", "--native-" + fs, *cmd], check=True)
+    flag = "--native-login-" if login else "--native-"
+    subprocess.run([sys.executable, "-B", ROOT / "Tests/boot.py", flag + fs, *cmd], check=True)
 
 
 def destination(path):
@@ -253,7 +254,7 @@ def install(args):
                 print(log.read_bytes()[-2048:].decode("utf-8", "replace"), file=sys.stderr)
             raise
         if args.test:
-            boot(arch, fs, qemu, firmware, disk, accel)
+            boot(arch, fs, qemu, firmware, disk, accel, args.login)
         os.link(disk, dest)
     print(dest)
 
@@ -267,6 +268,7 @@ def main():
     parser.add_argument("--fetch", action="store_true", help="download missing pinned FreeBSD releases")
     parser.add_argument("--test", action="store_true", help="require a successful read-only boot before publication")
     parser.add_argument("--accel", choices=("hvf", "tcg"))
+    parser.add_argument("--login", action="store_true", help="test the multi-user native login profile")
     parser.add_argument("--qemu")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
     install(parser.parse_args())

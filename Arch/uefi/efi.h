@@ -120,7 +120,40 @@ typedef struct {
     void *parent, *system, *device;
 } LoadedImage;
 
-#ifdef FULL_BASE
+// The native file reader runs before ExitBootServices. Its two MiB
+// executable segment must not land in firmware's non-executable data.
+// Reserve the remainder (including file slots and stack) as loader data.
+static inline int reserve_kernel(BootServices *bs, uint64_t base, size_t pages) {
+#ifdef NATIVE_ROOT
+#ifdef __aarch64__
+    const size_t code = 1024; // two MiB FDT followed by two MiB text
+#else
+    const size_t code = 512;
+#endif
+    uint64_t actual = base;
+    if (pages <= code || bs->allocate(2, 1, code, &actual)) return 0;
+    if (actual == base && reserve(bs, base + (code << 12), pages - code)) return 1;
+    bs->release(actual, code);
+    return 0;
+#else
+    return reserve(bs, base, pages);
+#endif
+}
+
+static inline void release_kernel(BootServices *bs, uint64_t base, size_t pages) {
+#ifdef NATIVE_ROOT
+#ifdef __aarch64__
+    const size_t code = 1024;
+#else
+    const size_t code = 512;
+#endif
+    bs->release(base + (code << 12), pages - code);
+    pages = code;
+#endif
+    bs->release(base, pages);
+}
+
+#if defined(FULL_BASE) && !defined(NATIVE_ROOT)
 _Static_assert(BASE_BYTES >= 24 && BASE_BYTES < (1 << 30), "invalid base image size");
 
 typedef struct File {

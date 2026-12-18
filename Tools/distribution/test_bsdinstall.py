@@ -98,7 +98,7 @@ class InstallTests(unittest.TestCase):
 
     def trial(self, after):
         args = Namespace(arch="amd64", fs="ufs", app=self.app, output=self.output, qemu="qemu",
-                         fetch=False, accel="tcg", firmware=self.root, test=True)
+                         fetch=False, accel="tcg", firmware=self.root, test=True, login=False)
         for name in ("edk2-x86_64-code.fd", "edk2-i386-vars.fd"):
             (self.root / name).touch()
 

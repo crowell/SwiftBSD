@@ -2,14 +2,16 @@
 .balign 16
 .global guest_begin, guest_end
 guest_begin:
-#ifdef NATIVE_ROOT
+#if defined(NATIVE_ROOT) && !defined(FULL_BASE)
 .skip RESCUE_BYTES
 #elif !defined(FULL_BASE) && !defined(WORLD_ONLY)
 .incbin ".build/rescue"
 #endif
 guest_end:
 .section .world,"a",@progbits
-#ifdef NATIVE_ROOT
+#if defined(NATIVE_ROOT) && defined(FULL_BASE)
+.incbin ".build/native-login.bin"
+#elif defined(NATIVE_ROOT)
 .incbin ".build/native-world.bin"
 #elif !defined(FULL_BASE)
 .incbin ".build/world.bin"

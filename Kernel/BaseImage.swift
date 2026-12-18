@@ -149,3 +149,36 @@ enum BaseImage {
         }
     }
 }
+
+#if NATIVE_ROOT && FULL_BASE
+extension BaseImage {
+    // The linked manifest contains only the prefix (site configuration
+    // and symlinks) and suffix (inodes and path strings) of the image.
+    // The middle consists of page-aligned slots for the installed files.
+    static func populate(_ manifest: Span<UInt8>, _ image: inout MutableSpan<UInt8>,
+                         _ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -> UInt64 {
+        guard manifest.count >= 28 else { return 2 }
+        let cut = manifest.baseWord(0), table = manifest.baseWord(20)
+        guard cut >= 24, cut & 4095 == 0, cut <= table, table < image.count,
+              manifest.count == 4 + cut + image.count - table else { return 2 }
+        image.update(repeating: 0)
+        for i in 0..<cut { image[i] = manifest[i + 4] }
+        for i in table..<image.count { image[i] = manifest[4 + cut + i - table] }
+        guard let header = Header(image.span) else { return 2 }
+        var path = InlineArray<1024, UInt8>(repeating: 0)
+        for index in 0..<header.count {
+            guard let item = Entry(image.span, header, index) else { return 2 }
+            if item.metadata.mode & 0o170000 != 0o100000 || item.payload.isEmpty ||
+                item.payload.lowerBound < cut || item.metadata.inode != UInt64(index + 1024) { continue }
+            for i in 0..<item.path.count { path[i] = image[item.path.lowerBound + i] }
+            var slot = image._mutatingExtracting(item.payload)
+            if !load(path.span.extracting(0..<item.path.count), &slot) { return UInt64(100 + index) }
+        }
+        return 0
+    }
+
+    static func nativeSize(_ manifest: Span<UInt8>) -> Int {
+        manifest.count >= 28 ? manifest.baseWord(12) : 0
+    }
+}
+#endif

@@ -26,7 +26,7 @@ enum {
 
 static void release_ram(BootServices *bs) {
     bs->release(scratch, high_pages);
-    bs->release(start, low_pages);
+    release_kernel(bs, start, low_pages);
 }
 
 static int reclaimable(const uint8_t *map, size_t size, size_t stride) {
@@ -84,10 +84,10 @@ Status efi_main(void *image, SystemTable *system) {
     size_t length = big32(dtb + 4);
     if (length < 40 || length > entry - start)
         return unsupported(system, L"SwiftBSD: invalid EFI device tree size.\r\n");
-    if (!reserve(bs, start, low_pages))
+    if (!reserve_kernel(bs, start, low_pages))
         return unsupported(system, L"SwiftBSD: kernel RAM overlaps firmware.\r\n");
     if (!reserve(bs, scratch, high_pages)) {
-        bs->release(start, low_pages);
+        release_kernel(bs, start, low_pages);
         return unsupported(system, L"SwiftBSD: high RAM unavailable. Check guest RAM size.\r\n");
     }
 
@@ -107,6 +107,11 @@ Status efi_main(void *image, SystemTable *system) {
         return unsupported(system, L"SwiftBSD: cannot load installed userland.\r\n");
     }
 #endif
+#if defined(NATIVE_ROOT) && defined(FULL_BASE)
+    size_t volume_size = *(const uint32_t *)(volume + 8);
+#else
+    size_t volume_size = BASE_BYTES;
+#endif
     if (system->console) system->console->print(system->console, L"SwiftBSD: UEFI ARM64\r\n");
 
     // Use the reserved scratch region above the kernel. Only GetMemoryMap
@@ -122,7 +127,7 @@ Status efi_main(void *image, SystemTable *system) {
             return unsupported(system, L"SwiftBSD: page table RAM unavailable.\r\n");
         }
         status = bs->exit_boot_services(image, key);
-        if (!status) enter_arm64(entry + kernel.size, volume + BASE_BYTES);
+        if (!status) enter_arm64(entry + kernel.size, volume + volume_size);
         if (status != 0x8000000000000002ULL) break;
     }
     for (;;) __asm__ volatile("wfi");

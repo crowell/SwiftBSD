@@ -28,6 +28,23 @@ private func fillRegion(_ address: UInt64, _ count: Int, _ fill: (inout MutableS
 }
 
 private func populate(_ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -> UInt64 {
+    #if FULL_BASE
+    #if arch(x86_64)
+    let volume: UInt64 = 0x4000_0000
+    #else
+    let volume: UInt64 = 0x8000_0000
+    #endif
+    return Platform.withWorld { manifest in
+        let size = BaseImage.nativeSize(manifest)
+        guard size >= 24, size < 1 << 30 else { return 2 }
+        var result: UInt64 = 2
+        _ = fillRegion(volume, size) {
+            result = BaseImage.populate(manifest, &$0, load)
+            return result == 0
+        }
+        return result
+    }
+    #else
     guard guest_size() > 0, guest_size() < 32 << 20,
           fillRegion(guest_address(), Int(guest_size()), { load("/rescue/sh".utf8Span.span, &$0) })
     else { return 1 }
@@ -37,6 +54,7 @@ private func populate(_ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -
         return failure == 0
     }
     return failure
+    #endif
 }
 
 @_cdecl("swiftbsd_boot_files")
@@ -51,11 +69,9 @@ public func bootFiles(_ context: UInt64, _ sectors: UInt64, _ transfer: ReadBloc
         return result == 0 ? 10 : result
     }
     #if NATIVE_ZFS
-    if let pool = ZFS.open(sectors: sectors, read: { disk.read($0, into: &$1) }) {
+    if var pool = ZFS.open(sectors: sectors, read: { disk.read($0, into: &$1) }) {
         let result = populate { path, bytes in
-            let size = bytes.count
-            guard pool.fileSize(path, read: { disk.read($0, into: &$1) }) == UInt64(size) else { return false }
-            return pool.read(path, offset: 0, into: &bytes, read: { disk.read($0, into: &$1) }) == size
+            pool.readExact(path, into: &bytes, read: { disk.read($0, into: &$1) })
         }
         return result == 0 ? 11 : result
     }

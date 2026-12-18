@@ -776,3 +776,14 @@ test: test-ufs2
 test-zfs: .build/test-ZFS
 	$<
 test: test-zfs
+
+.build/native-login.bin: .build/site.img Arch/uefi/native-login.py
+	python3 -B Arch/uefi/native-login.py $< $@
+.build/native-login-guest.o: Arch/guest.S .build/native-login.bin
+	$(CLANG) -target aarch64-none-none-elf -DNATIVE_ROOT -DFULL_BASE -c $< -o $@
+.build/native-login.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DVIRTIO -DSINGLE_USER -DFULL_BASE -DMULTIUSER -DNATIVE_ROOT -DNATIVE_ZFS $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+.build/native-login.elf: .build/time.o
+.build/native-login-hvf.elf: .build/time-hvf.o
+.build/native-login.elf .build/native-login-hvf.elf: .build/native-login.o .build/native-login-guest.o .build/virtio.o $(filter-out .build/time.o .build/guest.o,$(OBJS)) Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld -u swiftbsd_boot_files --gc-sections -o $@ $(filter %.o,$^)

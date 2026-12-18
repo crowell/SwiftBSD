@@ -26,8 +26,24 @@ static uint64_t ELF_ABI transfer(uint64_t context, uint64_t sector, uint64_t dst
     Partition *p = (Partition *)context;
     if (!bytes || bytes > sizeof(bounce) || bytes % 512 ||
         sector >= p->sectors || bytes / 512 > p->sectors - sector) return 1;
+    // UFS inodes, indirect pointers and directory records are revisited
+    // during every path walk. Cache only individual sectors. Large file
+    // reads bypass this table. The EFI image handles one partition once.
+    enum { count = 4096 };
+    static uint64_t tags[count];
+    static uint8_t sectors[count][512];
+    unsigned index = (sector ^ (sector >> 12)) & (count - 1);
+    if (!p->io->media->present || p->io->media->id != p->id) return 1;
+    if (bytes == 512 && tags[index] == sector + 1) {
+        p->bs->copy((void *)dst, sectors[index], bytes);
+        return 0;
+    }
     Status status = p->io->read(p->io, p->id, sector, bytes, bounce);
     if (status) return 1;
+    if (bytes == 512) {
+        p->bs->copy(sectors[index], bounce, bytes);
+        tags[index] = sector + 1;
+    }
     p->bs->copy((void *)dst, bounce, bytes);
     return 0;
 }
@@ -62,8 +78,8 @@ static int native_load(SystemTable *system, void *image, uintptr_t entry, uintpt
 #endif
     uint64_t result = on_boot_stack(top, populate, &p);
     if (result != 10 && result != 11) {
-        uint16_t text[] = L"SwiftBSD: filesystem error 000\r\n";
-        for (int i = 29; i >= 27; --i, result /= 10) text[i] = '0' + result % 10;
+        uint16_t text[] = L"SwiftBSD: filesystem error 000000\r\n";
+        for (int i = 32; i >= 27; --i, result /= 10) text[i] = '0' + result % 10;
         if (out) out->print(out, text);
         return 0;
     }

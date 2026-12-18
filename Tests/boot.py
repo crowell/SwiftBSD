@@ -15,9 +15,10 @@ if sys.argv[1] == "--vm":
         sys.exit("Guest memory checks or subsequent user-mode execution failed")
     sys.exit(0)
 
-native = {"--native-ufs": b"UFS2", "--native-zfs": b"ZFS"}.get(sys.argv[1])
+native_login = sys.argv[1] in ("--native-login-ufs", "--native-login-zfs")
+native = {"--native-ufs": b"UFS2", "--native-zfs": b"ZFS"}.get(sys.argv[1].replace("-login-", "-"))
 system = sys.argv[1] == "--system"
-login = system or sys.argv[1] == "--login"
+login = system or native_login or sys.argv[1] == "--login"
 world = login or sys.argv[1] in ("--world", "--vm-full")
 init = world or sys.argv[1] == "--init"
 argv = sys.argv[2:] if init or native else sys.argv[1:]
@@ -149,7 +150,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         block = output.find(b">> FreeBSD EFI boot block")
         loader = output.find(b"Loader path: /boot/loader.efi")
         loaded = output.find(b"SwiftBSD: loaded FreeBSD files from " + native)
-        if not 0 <= block < loader < loaded < output.find(b"FreeBSD user /rescue/echo"):
+        if not 0 <= block < loader < loaded < output.find(b"FreeBSD user /sbin/init" if native_login else b"FreeBSD user /rescue/echo"):
             sys.exit("Missing FreeBSD boot1.efi or native filesystem handoff")
         required += [b"swiftbsd-native"]
     if world:

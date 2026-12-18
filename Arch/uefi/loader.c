@@ -157,7 +157,7 @@ Status efi_main(void *image, SystemTable *system) {
         return unsupported(system, L"SwiftBSD: enable CPU RDRAND support for FreeBSD user programs.\r\n");
     }
 
-    if (!reserve(bs, base, pages)) {
+    if (!reserve_kernel(bs, base, pages)) {
 #ifdef XFCE_PACKAGES
         return unsupported(system, L"SwiftBSD: need free RAM from 256 to 2304 MiB.\r\n");
 #else
@@ -166,26 +166,31 @@ Status efi_main(void *image, SystemTable *system) {
     }
 #ifdef FULL_BASE
     if (!reserve(bs, extra_address, extra_pages)) {
-        bs->release(base, pages);
+        release_kernel(bs, base, pages);
 #ifdef XFCE_PACKAGES
         return unsupported(system, L"SwiftBSD: need free RAM from 4096 to 6896 MiB.\r\n");
 #else
         return unsupported(system, L"SwiftBSD: need free RAM from 1 to 2 GiB for BASE.IMG.\r\n");
 #endif
     }
+#ifndef NATIVE_ROOT
     if (out) out->print(out, L"SwiftBSD: loading BASE.IMG\r\n");
     const uint16_t *error = load_base(image, bs, (uint8_t *)volume, 62);
     if (error) {
         bs->release(extra_address, extra_pages);
-        bs->release(base, pages);
+        release_kernel(bs, base, pages);
         return unsupported(system, error);
     }
+#endif
 #endif
     for (size_t i = 0; i < kernel.size; ++i)
         ((uint8_t *)base)[i] = kernel.bytes[i];
 #ifdef NATIVE_ROOT
     if (!native_load(system, image, base, 0x14000000)) {
-        bs->release(base, pages);
+#ifdef FULL_BASE
+        bs->release(extra_address, extra_pages);
+#endif
+        release_kernel(bs, base, pages);
         return unsupported(system, L"SwiftBSD: cannot load installed userland.\r\n");
     }
 #endif
@@ -209,7 +214,7 @@ Status efi_main(void *image, SystemTable *system) {
 #ifdef FULL_BASE
                 bs->release(extra_address, extra_pages);
 #endif
-                bs->release(base, pages);
+                release_kernel(bs, base, pages);
                 return status;
             }
             break;
