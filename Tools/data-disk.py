@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import struct
+import sys
 import tempfile
 import zlib
 from pathlib import Path
@@ -276,6 +277,22 @@ def verify(path, layout=DATA, *, boot=False):
         print(f"{path} verified, newest usable generation {max(banks)} ({actual.size >> 20} MiB)")
 
 
+def snapshot_headers(disk, layout):
+    # Retain the identity and both headers, including their directory CRCs.
+    result = []
+    for sector in (0, *layout.starts):
+        disk.seek(sector * 512)
+        result.append(disk.read(512))
+    return result
+
+
+def same_source(before, after):
+    return os.path.samestat(before, after) and all(
+        getattr(before, field, None) == getattr(after, field, None)
+        for field in ("st_size", "st_mtime_ns", "st_nlink", "st_mode", "st_uid", "st_gid",
+                      "st_flags", "st_gen", "st_blocks", "st_birthtime"))
+
+
 def expand(path, target, layout):
     """Copy every intact snapshot to a new sparse v7 image. Stop QEMU first."""
     if os.path.lexists(target):
@@ -284,23 +301,35 @@ def expand(path, target, layout):
         if layout.size < old.size:
             raise SystemExit("Cannot shrink a desktop disk with --expand-to")
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".swiftbsd-") as disk:
-            disk.truncate(layout.size)
-            disk.write(layout.identity)
-            for start, new, expected in zip(old.starts, layout.starts, banks):
-                if expected:
-                    copied = generation(source, start, old, copy_to=(disk, new, layout))
-                    if copied != expected:
-                        raise SystemExit("Source changed during expansion")
-            disk.flush()
-            os.fsync(disk.fileno())
-            if [generation(disk, sector, layout) for sector in layout.starts] != banks:
-                raise SystemExit("Expanded snapshots failed verification")
-            now = path.lstat()
-            if (not os.path.samestat(now, original) or now.st_size != original.st_size
-                    or now.st_mtime_ns != original.st_mtime_ns or now.st_ctime_ns != original.st_ctime_ns):
-                raise SystemExit("Source changed during expansion")
-            os.link(disk.name, target)
+        headers = snapshot_headers(source, old)
+        for attempt in range(2):
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".swiftbsd-") as disk:
+                disk.truncate(layout.size)
+                disk.write(layout.identity)
+                for start, new, expected in zip(old.starts, layout.starts, banks):
+                    if expected:
+                        copied = generation(source, start, old, copy_to=(disk, new, layout))
+                        if copied != expected:
+                            raise SystemExit("Source changed during expansion")
+                disk.flush()
+                os.fsync(disk.fileno())
+                if [generation(disk, sector, layout) for sector in layout.starts] != banks:
+                    raise SystemExit("Expanded snapshots failed verification")
+                current = snapshot_headers(source, old)
+                now = path.lstat()
+                if current != headers or not same_source(original, now):
+                    raise SystemExit("Source changed during expansion")
+                if now.st_ctime_ns == original.st_ctime_ns:
+                    os.link(disk.name, target)
+                    break
+                # FreeBSD 15.2 UFS soft updates can advance ctime again after
+                # rename/unlink (upstream bc0fb63de102). Discard this copy.
+                # Retry once under the same lock, including the full CRC scan.
+                if attempt or not sys.platform.startswith("freebsd"):
+                    raise SystemExit("Source changed during expansion")
+                original = now
+                if [generation(source, start, old) for start in old.starts] != banks:
+                    raise SystemExit("Source changed during expansion")
     print(f"Created {target} ({layout.size >> 30} GiB), newest usable generation {max(banks)}")
 
 

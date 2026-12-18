@@ -16,6 +16,12 @@ and UTM on macOS. Supply `--code PATH` for a different EDK2 firmware and
 `--variables PATH` for the matching amd64 OVMF variable template. The
 template is used in snapshot mode.
 
+On a FreeBSD host, install the prerequisites with `pkg install python3 qemu`
+as an administrator. The `python3` package supplies the command used by
+the launcher. The graphical `qemu` package includes both system emulators
+and the EDK2 files. Choose a `-uefi-tcg-` installer for firmware boot.
+Run the installer and launcher as your regular desktop user.
+
 ## Install
 
 Obtain a trusted installer for your architecture and verify its SHA-256

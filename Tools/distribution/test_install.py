@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 import zipfile
 import zlib
 
@@ -88,9 +90,15 @@ class InstallerTests(unittest.TestCase):
         layout = tool["desktop_format"](4)
         # Store different file contents in both snapshots. The second
         # snapshot changes its absolute sector if we grow the disk.
-        with old.open("r+b") as stream:
-            stream.seek(1024)
+        # Write this fixture on a new inode so even FreeBSD UFS has no
+        # pending unlink from installation when we assert unchanged ctime.
+        empty = old.rename(self.base / "empty.raw")
+        with empty.open("rb") as stream:
+            prefix = stream.read(1024)
             directory = bytearray(stream.read(1536) + bytes(512))
+        with old.open("x+b") as stream:
+            stream.truncate(layout.size)
+            stream.write(prefix)
             for start, generation in zip(layout.starts, (5, 4)):
                 content = f"kept-{generation}".encode()
                 digest = zlib.crc32(struct.pack("<I", zlib.crc32(content)))
@@ -117,6 +125,50 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(old.stat().st_mtime_ns, before.st_mtime_ns)
         self.assertEqual(old.stat().st_ctime_ns, before.st_ctime_ns)
         self.assertEqual(set(self.root.iterdir()), files)
+
+    def test_migration_delayed_ctime(self):
+        tool = runpy.run_path(str(build.TOOLS / "data-disk.py"))
+        source = self.base / "source.raw"
+        layout = tool["desktop_format"](4)
+        tool["prepare"](source, layout)
+        info = source.lstat()
+        baseline = {k: getattr(info, k) for k in dir(info) if k.startswith("st_")}
+        lstat = Path.lstat
+        fsync = os.fsync
+
+        def stat(path):
+            if path != source:
+                return lstat(path)
+            view = SimpleNamespace(**baseline)
+            if copies:
+                view.st_ctime_ns += copies if change == "repeat" else 1
+                if change == "write":
+                    view.st_mtime_ns += 1
+                if change == "chmod":
+                    view.st_mode ^= 0o100
+            return view
+
+        def flush(fd):
+            nonlocal copies
+            fsync(fd)
+            copies += 1
+
+        for system, change, attempts, success in (
+                ("freebsd15", "once", 2, True), ("freebsd15", "repeat", 2, False),
+                ("freebsd15", "write", 1, False), ("freebsd15", "chmod", 1, False),
+                ("linux", "once", 1, False)):
+            target = self.base / (system + "-" + change)
+            copies = 0
+            with self.subTest(system=system, change=change), patch.object(sys, "platform", system), \
+                    patch.object(Path, "lstat", stat), patch.object(os, "fsync", flush):
+                if success:
+                    tool["expand"](source, target, layout)
+                    tool["verify"](target, layout)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "Source changed"):
+                        tool["expand"](source, target, layout)
+                    self.assertFalse(target.exists())
+                self.assertEqual(copies, attempts)
 
     def test_migration_lock(self):
         self.run_app(self.bundle, self.root, "--disk-gib", "4")
