@@ -145,6 +145,48 @@ struct PipeTests {
         precondition(Pipes.write(fresh, 1, 1024) == .value(1024) && Pipes.recordEnd(reused) == nil)
         Pipes.release(fresh)
         Pipes.release(reused)
-        print("PASS pipe, stream and sequenced socket queues, short IO, shutdown, bounds, lifetime and reuse")
+        // Datagram metadata can wrap independently of payload bytes.
+        // Zero-length messages count against the same record capacity.
+        let (tx, rx) = Pipes.allocate(socket: true, datagram: true)!
+        for n in 0..<256 {
+            let length = UInt64(n & 1)
+            precondition(Pipes.write(tx, UInt64(n), length) == .value(length))
+        }
+        precondition(Pipes.write(tx, .max, 0) == .error(55))
+        precondition(Pipes.count(rx) == 128 && Pipes.recordEnd(rx) == 0)
+        for n in 0..<256 {
+            let length = UInt64(n & 1)
+            precondition(Pipes.read(rx, 24000, 2) == .value(length))
+            if length != 0 { precondition(UserSpace.memory[24000] == UserSpace.memory[n]) }
+            precondition(Pipes.write(tx, UInt64(n), 1) == .value(1))
+        }
+        for n in 0..<256 {
+            precondition(Pipes.read(rx, 24000, 2) == .value(1))
+            precondition(UserSpace.memory[24000] == UserSpace.memory[n])
+        }
+        precondition(Pipes.write(tx, 100, 8192) == .value(8192))
+        precondition(Pipes.read(rx, 24000, 3, truncate: true) == .value(8192))
+        precondition(Pipes.count(rx) == 0)
+        precondition(Pipes.write(tx, 100, 8192) == .value(8192))
+        precondition(Pipes.read(rx, 16384, 8192) == .value(8192))
+        precondition(UserSpace.memory[100..<8292].elementsEqual(UserSpace.memory[16384..<24576]))
+
+        // A fault in the last vector must not publish the first vector.
+        iovec(20000, 100, 4)
+        iovec(20016, .max, 4)
+        precondition(Pipes.writev(tx, 20000, 2) == .error(14))
+        precondition(Pipes.recordEnd(rx) == nil)
+        precondition(Pipes.shutdown(tx, 1) == .value(0))
+        precondition(Pipes.read(rx, 1, 1) == .error(35))
+        precondition(Pipes.write(tx, 1, 1) == .error(32))
+        precondition(Pipes.write(rx, 1, 1) == .value(1))
+        precondition(Pipes.read(tx, 2, 1) == .value(1))
+        Pipes.release(tx)
+        precondition(Pipes.read(rx, 1, 1, peek: true) == .error(54))
+        precondition(Pipes.takeError(rx) == 54 && Pipes.takeError(rx) == 0)
+        precondition(Pipes.write(rx, 1, 1) == .error(39))
+        Pipes.release(rx)
+
+        print("PASS pipe, stream, datagram and sequenced socket queues, short IO, shutdown, bounds, lifetime and reuse")
     }
 }
