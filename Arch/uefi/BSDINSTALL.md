@@ -101,6 +101,8 @@ python3 -B Tools/distribution/native_bundle.py --arm64-ufs SwiftBSD-arm64-ufs.ra
 The bundle supports any subset of the four architecture and filesystem
 combinations. Supply HVF images for ARM64. The tool compresses fresh raw
 disks, checks and compares the qcow2 copies and writes SHA256SUMS.
+For local use, pass `--uncompressed` to keep sparse qcow2 images with
+faster random reads. They use more space on the host.
 Verify those hashes before the first writable boot.
 
 ## Try an installed text login
@@ -266,7 +268,9 @@ python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-ar
   and scratch space limit transactions. Interrupted writes may require
   a foreground FreeBSD fsck. Keep backups.
 * The experimental ZFS writer requires an exported, single-disk pool
-  and verified free regions for an OpenZFS intent log. It reads these
+  and verified free regions for an OpenZFS intent log. Use the default
+  case-sensitive dataset without name normalization. New names must be
+  valid UTF-8 of at most 255 bytes. The kernel reads pending log
   changes on every cold boot. Capacity depends on pool layout, available
   space, the boot index and runtime memory. One record holds at most
   7,816 data bytes. Larger writes use multiple records. Metadata also

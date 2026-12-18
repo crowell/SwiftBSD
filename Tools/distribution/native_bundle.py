@@ -30,13 +30,14 @@ def digest(path):
     return h.hexdigest()
 
 
-def convert(key, source, destination):
+def convert(key, source, destination, *, compress=True):
     if disk_format(source) != "raw":
         raise ValueError(f"Expected a raw bsdinstall disk for {key}")
     disk = destination / f"SwiftBSD-{key}.qcow2"
     if disk.exists() or disk.is_symlink():
         raise ValueError(f"Destination already exists at {disk}")
-    subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2", "-c", source, disk], check=True)
+    options = ["-c"] if compress else []
+    subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2", *options, source, disk], check=True)
     subprocess.run(["qemu-img", "check", "-q", "-f", "qcow2", disk], check=True)
     subprocess.run(["qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", source, disk], check=True)
     return disk
@@ -56,7 +57,7 @@ exec python3 -B Tools/distribution/desktop_boot.py --arch {arch} --accel {accel}
     launcher.chmod(0o755)
 
 
-def build(profiles, destination):
+def build(profiles, destination, *, compress=True):
     if not profiles:
         raise ValueError("Select at least one installed desktop image")
     destination.mkdir(mode=0o700)
@@ -66,7 +67,8 @@ def build(profiles, destination):
         shutil.copyfile(ROOT / relative, target)
     for key, source in profiles.items():
         print(f"Converting and comparing {key}", flush=True)
-        launch(key, destination, convert(key, source.resolve(strict=True), destination))
+        disk = convert(key, source.resolve(strict=True), destination, compress=compress)
+        launch(key, destination, disk)
     (destination / "START HERE.txt").write_text("""SwiftBSD experimental Xfce desktop
 
 Use Python 3 and QEMU with EDK2 firmware. On an Apple silicon Mac open
@@ -109,10 +111,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in PROFILES:
         parser.add_argument("--" + key, dest=key, type=Path)
+    parser.add_argument("--uncompressed", action="store_true",
+                        help="trade more host disk space for faster random reads during boot and pkg checks")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     sources = {key: vars(args)[key] for key in PROFILES if vars(args)[key] is not None}
-    build(sources, args.output)
+    build(sources, args.output, compress=not args.uncompressed)
     print(args.output)
 
 

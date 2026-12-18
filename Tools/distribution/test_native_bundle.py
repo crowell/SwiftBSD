@@ -10,7 +10,8 @@ import native_bundle as bundle
 
 class NativeBundleTests(unittest.TestCase):
     def test_standalone_launchers(self):
-        def convert(key, source, output):
+        def convert(key, source, output, *, compress):
+            self.assertTrue(compress)
             target = output / f"SwiftBSD-{key}.qcow2"
             target.write_bytes(b"test")
             return target
@@ -30,6 +31,20 @@ class NativeBundleTests(unittest.TestCase):
                 subprocess.run([path, "--help"], stdout=subprocess.DEVNULL, check=True)
             with self.assertRaises(FileExistsError):
                 bundle.build(profiles, root)
+
+    def test_compression_choice_preserves_comparison(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(bundle.subprocess, "run") as command:
+            root = Path(work)
+            source = root / "root.raw"
+            source.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
+            for compress in (True, False):
+                command.reset_mock()
+                output = bundle.convert("arm64-ufs", source, root, compress=compress)
+                create, check, compare = [call.args[0] for call in command.call_args_list]
+                self.assertEqual("-c" in create, compress)
+                self.assertEqual(check[1], "check")
+                self.assertEqual(compare[1], "compare")
+                self.assertEqual(compare[-2:], [source, output])
 
     def test_regular_gpt_inputs_only(self):
         with tempfile.TemporaryDirectory() as work, patch.object(bundle.subprocess, "run") as command:
