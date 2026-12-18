@@ -52,38 +52,43 @@ fi
 /usr/bin/fetch -q -T 10 -o /tmp/file http://10.0.2.2:{tcp}/example
 echo fetch_status=$?
 /usr/bin/cksum </tmp/file
+/usr/bin/fetch -q -T 30 -o - http://10.0.2.2:{tcp}/stream | /usr/bin/cksum
+echo stream_status=$?
 /sbin/reboot -pq
 """.encode("ascii")
 
 
-def serve_tcp(listener, http):
+def serve_tcp(listener, request):
     with listener.accept()[0] as client:
-        client.settimeout(10)
+        client.settimeout(30)
         with client.makefile("rb") as stream:
-            if not http:
+            if request == 0:
                 expected = b"0" * 5000 + b"\n"  # spans several MSS-sized writes
                 if stream.read(len(expected)) != expected:
                     sys.exit("Incorrect TCP stream received by the host")
                 client.sendall(b"TCP_REPLY\n")
                 return
-            if stream.readline(256) != b"GET /example HTTP/1.1\r\n":
+            path = b"/stream" if request == 2 else b"/example"
+            if stream.readline(256) != b"GET " + path + b" HTTP/1.1\r\n":
                 sys.exit("Incorrect HTTP request line")
             for _ in range(32):
                 if stream.readline(4096) == b"\r\n":
                     break
             else:
                 sys.exit("Invalid HTTP headers")
-            # Twice the socket receive buffer. Verify the exact POSIX cksum
-            # and length in the guest to catch dropped or duplicated bytes.
-            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 32768\r\n"
-                           b"Connection: close\r\n\r\n" + bytes(range(256)) * 128)
+            # The small transfer goes to tmpfs. Stream 4 MiB directly to
+            # cksum to exercise many window updates without a file-size cap.
+            body = bytes(range(256)) * (16384 if request == 2 else 128)
+            client.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                           "Connection: close\r\n\r\n".encode("ascii") + body)
 
 
 def test(udp, tcp):
     for endpoint in (udp, tcp):
         endpoint.bind(("127.0.0.1", 0))
     tcp.listen(1)
-    http = False
+    request = 0
+    started = None
     script = commands(udp.getsockname()[1], tcp.getsockname()[1])
     output = bytearray()
     with subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -100,10 +105,11 @@ def test(udp, tcp):
                     udp.sendto(b"UDP_REPLY\n", source)
                     inputs.remove(udp)
                 if tcp in ready:
-                    serve_tcp(tcp, http)
-                    if http:
+                    if request == 2:
+                        started = time.monotonic()
                         inputs.remove(tcp)
-                    http = True
+                    serve_tcp(tcp, request)
+                    request += 1
                 if guest.stdout not in ready:
                     continue
                 chunk = os.read(guest.stdout.fileno(), 4096)
@@ -112,6 +118,10 @@ def test(udp, tcp):
                 sys.stdout.buffer.write(chunk)
                 sys.stdout.buffer.flush()
                 output.extend(chunk)
+                if started is not None and b"2852454 4194304" in output:
+                    elapsed = time.monotonic() - started
+                    print(f"HTTP to guest cksum: {4 / elapsed:.2f} MiB/s", flush=True)
+                    started = None
                 if len(output) > 1024 * 1024 or b"FAIL " in output:
                     sys.exit("Guest fault or excessive output")
                 if script and b"RETURN for /bin/sh:" in output:
@@ -130,7 +140,7 @@ def test(udp, tcp):
                  b"ifoff_loaded", b"ifoff_allowed", b"ifoff_unloaded", b"IPv4 online", b"SERVER_REPLY", b"connect_status=0", b"CLIENT_REQUEST",
                  b"accept_status=0", b"ping_status=0", b"UDP_REPLY", b"udp_status=0",
                  b"TCP_REPLY", b"tcp_status=0", b"dns_status=0", b"fetch_status=0",
-                 b"3080895703 32768", b"System halted"):
+                 b"3080895703 32768", b"2852454 4194304", b"stream_status=0", b"System halted"):
         if line not in lines:
             sys.exit(f"Missing guest output {line!r}")
     if b"64 bytes from 10.0.2.2: icmp_seq=0" not in output:

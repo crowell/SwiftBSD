@@ -243,6 +243,14 @@ the interface and routes with `ifconfig`, `route` and `netstat`. The
 configuration is fixed. The application-facing API supports a subset of
 IPv4, ICMP, UDP and TCP. There is no inbound port forwarding.
 
+A TCP receiver keeps out-of-order bytes in unused positions of the receive
+ring. A bitmap marks bytes beyond a gap, and reads and polls see only the
+contiguous prefix. An early FIN waits for all preceding bytes. The normal
+in-order path skips the bitmap. Each pass processes up to 16 frames and
+returns their receive buffers to virtio with one notification. On a gap,
+up to four ACKs per socket per pass allow a sender to retransmit before
+its timer expires. The stack does not negotiate SACK or window scaling.
+
 The X11 profile exposes the active scanout to privileged clients through
 `/dev/ttyv0` and `/dev/fb0`. Mappings enforce descriptor access and NX.
 The kernel leaves their supervisor aliases invalid and rejects copyin

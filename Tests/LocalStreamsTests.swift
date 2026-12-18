@@ -1,6 +1,7 @@
 // No network device is available in these AF_LOCAL tests. The real
 // socket, descriptor, path, permission and stream queue code is linked.
 struct NetworkDriver {
+    func replenish() {}
     let mac: UInt64 = 0
     let online = false
     func start() -> Bool { false }

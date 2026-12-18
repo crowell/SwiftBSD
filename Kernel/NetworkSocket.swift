@@ -25,8 +25,10 @@ struct NetworkSocket {
     #if XFCE && PACKAGES
     // Hold an entire 16 KiB TLS record plus framing and authentication tag.
     var bytes = InlineArray<32768, UInt8>(repeating: 0)
+    private var ahead = InlineArray<512, UInt64>(repeating: 0)
     #else
     var bytes = InlineArray<16384, UInt8>(repeating: 0)
+    private var ahead = InlineArray<256, UInt64>(repeating: 0)
     #endif
     var head = 0
     var used = 0
@@ -61,6 +63,9 @@ struct NetworkSocket {
     var window = 0
     var maximumPayload = 536 // default IPv4 MSS without an advertised option
     var ackNeeded = false
+    var duplicateACKs = 0
+    private var aheadCount = 0
+    private var pendingFIN: UInt32?
     var finSent = false
     var finReceived = false
 
@@ -210,20 +215,78 @@ struct NetworkSocket {
             return
         }
         guard tcp == .connected else { return }
-        guard seq == receiveNext else { ackNeeded = true; return }
-        if flags & 4 != 0 { fail(54); return }
-        guard flags & 0x12 == 0x10 else { return }
-        guard acknowledge(ack, window: advertised) else { return }
-        if size > 0 || flags & 1 != 0 {
+        let delta = Int(Int32(bitPattern: seq &- receiveNext))
+        let finish = flags & 1 != 0
+        if delta == 0 {
+            if flags & 4 != 0 { fail(54); return }
+            guard flags & 0x12 == 0x10, acknowledge(ack, window: advertised) else { return }
+        } else {
+            // Out-of-order traffic cannot reset the connection, advance
+            // the send window or acknowledge bytes not yet transmitted.
             ackNeeded = true
-            guard !finReceived, size <= bytes.count - used else { return }
-            if size != 0 { enqueue(packet, from: start, source: peer, now: 0) }
-            receiveNext &+= UInt32(size)
-            if flags & 1 != 0 {
-                receiveNext &+= 1
-                finReceived = true
+            guard flags & 0x16 == 0x10, Int32(bitPattern: ack &- sendNext) <= 0,
+                  delta < bytes.count - used, delta + size + (finish ? 1 : 0) > 0 else { return }
+        }
+        guard size > 0 || finish else { return }
+        ackNeeded = true
+        guard !finReceived else { return }
+        receiveData(packet, start: start, delta: delta, finish: finish)
+    }
+
+    // The ring tail is RCV.NXT. Reading moves head and reduces used by
+    // the same amount, so uncommitted positions stay fixed. One presence
+    // bit per ring byte handles arbitrary gaps, overlaps and sequence wrap
+    // without allocating packet objects or exposing a hole to read/poll.
+    private mutating func receiveData(_ packet: NetworkFrame, start: Int, delta: Int, finish: Bool) {
+        let free = bytes.count - used
+        let end = delta + packet.count - start
+        if finish && pendingFIN == nil && end >= 0 && end <= free {
+            pendingFIN = receiveNext &+ UInt32(end)
+        }
+        let limit = pendingFIN.map { Int($0 &- receiveNext) } ?? free
+        let lower = max(0, delta)
+        let upper = min(end, min(free, limit))
+        var committed = 0
+        if lower == 0 && aheadCount == 0 {
+            // Normal arrival, or a retransmission overlapping the prefix.
+            // No per-byte bitmap work on this path.
+            committed = upper
+            if !readClosed && committed > 0 {
+                let begin = start - delta
+                appendBytes(packet.bytes.span.extracting(begin..<(begin + committed)), offset: 0)
+            }
+        } else if lower < upper {
+            let tail = head + used
+            for i in lower..<upper {
+                let slot = (tail + i) % bytes.count
+                let bit: UInt64 = 1 << (slot & 63)
+                if ahead[slot >> 6] & bit == 0 {
+                    bytes[slot] = packet.bytes[start + i - delta]
+                    ahead[slot >> 6] |= bit
+                    aheadCount += 1
+                }
+            }
+            // Keep the first copy of overlapping bytes. A FIN is not
+            // visible until the last preceding byte is contiguous.
+            while aheadCount > 0 && committed < limit {
+                let slot = (tail + committed) % bytes.count
+                let bit: UInt64 = 1 << (slot & 63)
+                guard ahead[slot >> 6] & bit != 0 else { break }
+                ahead[slot >> 6] &= ~bit
+                aheadCount -= 1
+                committed += 1
             }
         }
+        if readClosed { head = (head + committed) % bytes.count }
+        else { used += committed }
+        receiveNext &+= UInt32(committed)
+        if pendingFIN == receiveNext {
+            receiveNext &+= 1
+            finReceived = true
+        }
+        // Preserve duplicate ACKs across a batched receive. The first
+        // ACK may also cover earlier data received in this batch.
+        duplicateACKs = delta > 0 ? min(4, duplicateACKs + 1) : 0
     }
 
     mutating func finishWrite() {

@@ -41,12 +41,19 @@ struct NetworkDriver {
     let mac: UInt64 = 0x5254_0012_3456
     var online = false
     var input: NetworkFrame?
+    var queued: [NetworkFrame] = []
+    var replenishments = 0
+    mutating func replenish() { replenishments += 1 }
     var output: [NetworkFrame] = []
     mutating func start() -> Bool { online = true; return true }
     mutating func receive(_ packet: inout NetworkFrame) -> Bool {
-        guard let next = input else { return false }
-        packet = next
-        input = nil
+        if let next = input {
+            packet = next
+            input = nil
+        } else {
+            guard !queued.isEmpty else { return false }
+            packet = queued.removeFirst()
+        }
         return true
     }
     mutating func transmit(_ packet: NetworkFrame) -> Bool {
@@ -67,6 +74,8 @@ struct NetworkTests {
         datagrams()
         tcp()
         tcpOptions()
+        reassembly()
+        batchLoss()
         stalledTCP()
         sctp()
         timeout()
@@ -452,6 +461,111 @@ struct NetworkTests {
         precondition(net.service(now: 8 * tick) && net.sockets[0].error == 60)
     }
 
+    static func reassembly() {
+        var incoming = NetworkSocket()
+        incoming.proto = 6
+        incoming.tcp = .connected
+        incoming.head = incoming.bytes.count - 4
+        incoming.receiveNext = .max - 5
+        let initial = incoming.receiveNext
+        var peer = NetworkSocket()
+        func deliver(_ range: Range<Int>, fill: UInt8? = nil, fin: Bool = false, ack: UInt32 = 0) {
+            var frame = NetworkFrame()
+            peer.sendNext = initial &+ UInt32(range.lowerBound)
+            peer.receiveNext = ack
+            for i in range {
+                frame.bytes[54 + i - range.lowerBound] = fill ?? UInt8(truncatingIfNeeded: i)
+            }
+            peer.segment(&frame, flags: fin ? 0x11 : 0x10, length: range.count)
+            incoming.receiveTCP(frame, at: 34)
+        }
+        // Reject data beyond the advertised window and ACKs past SND.NXT.
+        let size = incoming.bytes.count
+        deliver(size..<(size + 1), fin: true)
+        deliver(4..<8, fill: 99, ack: 1)
+        deliver(8..<15)
+        deliver(10..<14, fill: 99)
+        deliver(20..<20, fin: true)
+        precondition(incoming.poll(0x4001) == 0 && incoming.receiveNext == initial)
+        deliver(0..<3)
+        incoming.consume(2)
+        deliver(15..<20)
+        precondition(incoming.available == 1 && !incoming.eof)
+        // Retransmitted prefix straddles RCV.NXT and two different wraps.
+        deliver(2..<10)
+        precondition(incoming.finReceived && incoming.receiveNext == initial &+ 21)
+        precondition(incoming.available == 18 && incoming.poll(0x4001) == 0x4001)
+        for i in 2..<20 { precondition(incoming.bytes[(incoming.head + i - 2) % size] == i) }
+        incoming.consume(18)
+        deliver(20..<25)
+        precondition(incoming.available == 0 && incoming.receiveNext == initial &+ 21)
+
+        // Clip a partially acceptable segment. After a window update only
+        // the newly accepted suffix of a retransmission may be appended.
+        incoming = NetworkSocket()
+        incoming.proto = 6
+        incoming.tcp = .connected
+        incoming.receiveNext = initial
+        incoming.used = size - 4
+        deliver(2..<10, fin: true)
+        deliver(0..<3)
+        precondition(incoming.used == size && incoming.receiveNext == initial &+ 4 && !incoming.eof)
+        incoming.consume(size - 4)
+        deliver(2..<10, fin: true)
+        precondition(incoming.available == 10 && incoming.receiveNext == initial &+ 11 && incoming.eof)
+        for i in 0..<10 { precondition(incoming.bytes[(incoming.head + i) % size] == i) }
+    }
+
+    static func batchLoss() {
+        var net = NetworkStack()
+        connect(&net, nonblocking: true)
+        var arp = NetworkFrame()
+        arp.arp(routerMAC, to: guest, replyTo: net.driver.mac)
+        arp.put(28, router, 4)
+        net.driver.input = arp
+        precondition(net.service(now: 2))
+        var peer = NetworkSocket()
+        peer.local = NetworkAddress(ip: router, port: 80)
+        peer.peer = NetworkAddress(ip: guest, port: net.driver.output[1].get(34))
+        peer.receiveNext = .max
+        func queue(_ n: Int) {
+            var frame = NetworkFrame()
+            frame.ethernet(from: routerMAC, to: net.driver.mac)
+            peer.sendNext = n < 0 ? 10 : 11 + UInt32(n * 501)
+            if n >= 0 {
+                for i in 0..<501 { frame.bytes[54 + i] = UInt8(n) }
+            }
+            peer.segment(&frame, flags: n < 0 ? 0x12 : 0x10, length: n < 0 ? 0 : 501)
+            net.driver.queued.append(frame)
+        }
+        queue(-1)
+        precondition(net.service(now: 3))
+        let count = net.driver.output.count
+        let notifications = net.driver.replenishments
+        // One lost segment, a full RX pass, then its retransmission.
+        for i in (1...16).reversed() { queue(i) }
+        queue(0)
+        precondition(net.service(now: 4))
+        precondition(net.driver.queued.count == 1 && net.driver.replenishments == notifications + 1)
+        precondition(net.sockets[0].available == 0 && net.driver.output.count == count + 4)
+        for var ack in net.driver.output.suffix(4) {
+            precondition(ack.validateIPv4() == 34 && ack.get(42, 4) == 11 && ack.bytes[47] == 0x10)
+        }
+        precondition(net.service(now: 5))
+        precondition(net.driver.replenishments == notifications + 2 && net.driver.output.count == count + 5)
+        precondition(net.sockets[0].available == 17 * 501 && net.driver.output.last?.get(42, 4) == 11 + 17 * 501)
+        for i in 0..<(17 * 501) { precondition(net.sockets[0].bytes[i] == i / 501) }
+
+        // Discarding readable input must leave the next ring position
+        // intact so shutdown(SHUT_RD) can still acknowledge future data.
+        queue(18)
+        precondition(net.service(now: 6))
+        precondition(net.call(UserFrame(x1: 0, x8: 134), index: 0, nonblocking: true) == .value(0))
+        queue(17)
+        precondition(net.service(now: 7))
+        precondition(net.sockets[0].available == 0 && net.sockets[0].receiveNext == 11 + 19 * 501)
+    }
+
     static func stalledTCP() {
         var net = NetworkStack()
         precondition(net.driver.start())
@@ -504,6 +618,7 @@ struct NetworkTests {
         net.driver.input = packet
         _ = net.service(now: 2)
         precondition(net.driver.input == nil && net.sockets[0].available == 0)
+        precondition(net.driver.replenishments == 1)
         MACInterface.active?.other = 1
         net.driver.input = packet
         precondition(net.service(now: 3) && net.sockets[0].available == 1)

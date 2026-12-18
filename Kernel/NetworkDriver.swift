@@ -51,9 +51,12 @@ struct NetworkDriver {
         }
         guard rx.enqueue(completion.id, address: address, length: 2048, writable: true)
         else { online = false; return false }
-        rx.notify(device)
         return true
     }
+
+    // Each descriptor is already published. Notify the device once for
+    // all buffers returned during this bounded receive pass.
+    func replenish() { if online { rx.notify(device) } }
 
     mutating func transmit(_ packet: NetworkFrame) -> Bool {
         guard online, packet.count >= 14, packet.count <= packet.bytes.count else { return false }

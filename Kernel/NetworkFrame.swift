@@ -37,9 +37,18 @@ struct NetworkFrame {
             // IPv4 source, destination, protocol and transport length.
             sum = get(26) + get(28) + get(30) + get(32) + UInt64(bytes[23]) + UInt64(end - start)
         }
+        // Accumulate high and low octets independently. No unaligned
+        // word loads, and only one shift per transport checksum.
+        var high: UInt64 = 0
+        var low: UInt64 = 0
         var i = start
-        while i + 1 < end { sum += get(i); i += 2 }
-        if i < end { sum += UInt64(bytes[i]) << 8 }
+        while i + 1 < end {
+            high += UInt64(bytes[i])
+            low += UInt64(bytes[i + 1])
+            i += 2
+        }
+        if i < end { high += UInt64(bytes[i]) }
+        sum += (high << 8) + low
         while sum > 65535 { sum = (sum & 65535) + (sum >> 16) }
         return ~sum & 65535
     }

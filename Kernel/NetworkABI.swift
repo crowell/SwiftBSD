@@ -125,6 +125,9 @@ extension NetworkStack {
             guard sockets[index].peer.ip != 0 else { return .error(57) }
             if how != 1 {
                 sockets[index].readClosed = true
+                // Preserve the ring tail for bytes awaiting a gap.
+                let tail = sockets[index].head + sockets[index].used
+                sockets[index].head = tail % sockets[index].bytes.count
                 sockets[index].used = 0
                 sockets[index].withheld = 0
                 sockets[index].queued = 0

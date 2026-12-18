@@ -252,8 +252,10 @@ struct NetworkStack {
         let loop = MACInterface.allows(loop: true)
         var changed = false
         var packet = NetworkFrame()
+        var received = false
         for _ in 0..<16 {
             guard driver.receive(&packet) else { break }
+            received = true
             // Drain the device even when dropping input. This gate also
             // suppresses automatic ARP and ICMP replies.
             if !wire { continue }
@@ -262,6 +264,7 @@ struct NetworkStack {
             else if packet.get(12) == 0x0800 { deliver(&packet, now: now) }
             changed = true
         }
+        if received { driver.replenish() }
         var pending = active
         while pending != 0 {
             let i = pending.trailingZeroBitCount
@@ -292,7 +295,12 @@ struct NetworkStack {
             if sockets[i].ackNeeded, let mac = resolve(sockets[i].peer.hop, now: now) {
                 sockets[i].segment(&packet, flags: 0x10)
                 packet.ethernet(from: driver.mac, to: mac)
-                if driver.transmit(packet) { sockets[i].ackNeeded = false }
+                let copies = max(1, sockets[i].duplicateACKs)
+                for _ in 0..<copies {
+                    guard driver.transmit(packet) else { break }
+                    sockets[i].ackNeeded = false
+                    sockets[i].duplicateACKs = 0
+                }
             }
             if sockets[i].outgoing.count > 0 && sockets[i].retryAt <= now {
                 let target = NetworkAddress(ip: sockets[i].outgoing.get(30, 4))
