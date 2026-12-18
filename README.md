@@ -20,7 +20,11 @@ To build the installer from a configured development checkout, run
 python3 Tools/distribution/build.py --arch arm64 --fetch
 ```
 
-Use `--arch amd64` for an Intel guest. The builder prints the installer
+Use `--arch amd64` for an Intel guest. To package a self-starting UEFI
+disk instead, add `--uefi hvf` for Apple silicon or `--uefi tcg` for
+emulation on either architecture. These variants need EDK2 firmware.
+
+The builder prints the installer
 path and SHA-256. Copy that file to the destination host. For example,
 after naming the installer `SwiftBSD.pyz`, run
 

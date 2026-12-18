@@ -46,6 +46,25 @@ class InstallerTests(unittest.TestCase):
         kernel.write_bytes(b"changed")
         self.assertIn("file changed", self.run_app(executable, "--verify", ok=False))
 
+    def test_uefi_install(self):
+        disk = self.base / "efi"
+        disk.write_bytes(b"stand-in firmware disk")
+        bundle = self.base / "EFI.pyz"
+        files = build.payload("arm64", disk)
+        build.package("arm64", "test", files, bundle, "hvf")
+        self.run_app(bundle, self.root)
+        boot = self.root / "boot.raw"
+        self.assertEqual(boot.read_bytes(), disk.read_bytes())
+        self.assertFalse((self.root / ".build").exists())
+        executable = self.root / "swiftbsd"
+        self.assertIn("Verified installed", self.run_app(executable, "--verify"))
+        help_text = self.run_app(executable, "--help")
+        self.assertIn("--code", help_text)
+        self.assertNotIn("--firefox", help_text)
+        boot.chmod(0o600)
+        boot.write_bytes(b"changed")
+        self.assertIn("file changed", self.run_app(executable, "--verify", ok=False))
+
     def test_no_replace(self):
         self.root.symlink_to(self.base / "missing")
         self.run_app(self.bundle, self.root, ok=False)

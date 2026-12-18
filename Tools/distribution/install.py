@@ -69,6 +69,10 @@ def install(source, target, gib):
     print(f"Installed a {gib} GiB sparse package disk at {target / 'data.raw'}")
     print(f"Launch Xfce with {executable}")
     print(f"Check two cold boots with {executable} --test")
+    if manifest.get("uefi"):
+        print("Requires QEMU with EDK2 firmware. Shut down from Xfce Terminal with sync && /sbin/reboot -pq.")
+    else:
+        print("Press Return in the host terminal to sync and shut down.")
     print("The guest logs in as root and has outbound IPv4. Use a trusted test environment.")
 
 

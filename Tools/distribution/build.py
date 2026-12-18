@@ -32,12 +32,17 @@ def targets(arch):
     return [".build/x86_64/XfcePackages.img"]
 
 
-def payload(arch):
+def payload(arch, firmware=None):
     names = [*RUNTIME, *targets(arch),
              f".build/xfce/{run.stage.repository.ABI[arch]}/xfce-pkg.img"]
-    return {**{name: ROOT / name for name in names},
-            "swiftbsd": TOOLS / "distribution/launch.py",
-            "README.md": TOOLS / "distribution/README.md"}
+    if firmware:
+        names = [*RUNTIME, "Arch/uefi/smoke-packages.py"]
+    files = {name: ROOT / name for name in names}
+    if firmware:
+        files["boot.raw"] = firmware
+    files["swiftbsd"] = TOOLS / "distribution/launch.py"
+    files["README.md"] = TOOLS / "distribution/README.md"
+    return files
 
 
 def digest(path):
@@ -48,9 +53,11 @@ def digest(path):
     return sha.hexdigest()
 
 
-def package(arch, revision, files, output):
+def package(arch, revision, files, output, firmware=None):
     # Stable order, permissions, and ZIP timestamps for identical inputs.
     manifest = {"format": 1, "arch": arch, "revision": revision, "sha256": {}}
+    if firmware:
+        manifest["uefi"] = firmware
     with output.open("xb") as raw:
         raw.write(b"#!/usr/bin/env python3\n")
         with zipfile.ZipFile(raw, "w") as archive:
@@ -75,16 +82,35 @@ def main():
     parser.add_argument("--arch", required=True, choices=("arm64", "x86_64", "amd64"))
     parser.add_argument("--fetch", action="store_true", help="allow signed guest package downloads")
     parser.add_argument("--output", type=Path, default=ROOT / ".build/dist")
+    parser.add_argument("--uefi", choices=("hvf", "tcg"),
+                        help="self-starting GPT guest with this accelerator (requires EDK2 at runtime)")
     options = parser.parse_args()
     arch = "x86_64" if options.arch == "amd64" else options.arch
+    if options.uefi == "hvf" and arch != "arm64":
+        parser.error("HVF firmware media require ARM64")
     args = run.parse(["--packages", "--arch", arch, "--smoke"] + (["--fetch"] if options.fetch else []))
-    for command in run.volume(args):
-        subprocess.run(command, cwd=ROOT, check=True)
+    staging = run.volume(args)
+    # UEFI's own stage target generates an independent, self-starting
+    # desktop. Only the verified base archive is shared with direct boot.
+    for command in staging:
+        if not options.uefi or command[0] == "Tools/fetch-rescue.sh":
+            subprocess.run(command, cwd=ROOT, check=True)
     make = shutil.which("gmake") or shutil.which("make")
     if not make:
         raise ValueError("Install GNU Make")
-    mk = [] if arch == "arm64" else ["-f", "Arch/x86_64/Makefile"]
-    subprocess.run([make, *mk, *targets(arch)], cwd=ROOT, check=True)
+    media = None
+    if options.uefi:
+        target = "packages-arm64-image" if arch == "arm64" else "packages-image"
+        flag = "STAGE_FLAGS=" + ("" if options.fetch else "--offline")
+        subprocess.run([make, "-f", "Arch/uefi/Makefile", target, "AUTOSTART=1",
+                        f"ACCEL={options.uefi}", flag], cwd=ROOT, check=True)
+        suffix = "ARM64" if arch == "arm64" else ""
+        if options.uefi == "hvf":
+            suffix += "-hvf"
+        media = ROOT / f".build/uefi/standalone/XfcePackages{suffix}.img"
+    else:
+        mk = [] if arch == "arm64" else ["-f", "Arch/x86_64/Makefile"]
+        subprocess.run([make, *mk, *targets(arch)], cwd=ROOT, check=True)
     revision = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"],
                                        cwd=ROOT, text=True).strip()
     if subprocess.check_output(["git", "status", "--porcelain", "--", "Arch", "Config", "Kernel",
@@ -92,12 +118,13 @@ def main():
         revision += "-dirty"
     directory = options.output.expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    filename = f"SwiftBSD-{run.stage.repository.ABI[arch]}-{revision}.pyz"
+    variant = f"-uefi-{options.uefi}" if options.uefi else ""
+    filename = f"SwiftBSD-{run.stage.repository.ABI[arch]}{variant}-{revision}.pyz"
     dest = directory / filename
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         path = Path(tmp) / filename
         print(f"Packaging {arch} desktop in {filename}", flush=True)
-        package(arch, revision, payload(arch), path)
+        package(arch, revision, payload(arch, media), path, options.uefi)
         checksum = digest(path)
         record = path.with_suffix(".pyz.sha256")
         record.write_text(f"{checksum}  {filename}\n", encoding="ascii")

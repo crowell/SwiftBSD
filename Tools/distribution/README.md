@@ -4,9 +4,17 @@ This installer runs a FreeBSD 15.2 userland and Xfce on the SwiftBSD
 kernel in a QEMU virtual machine. It needs Python 3.9 or newer on a Unix
 host, a graphical QEMU system emulator with user networking, 6 GiB of
 guest RAM plus host overhead, and a filesystem supporting sparse files.
-The ARM64 installer includes accelerated and emulated kernels. The amd64
-installer uses emulation. Neither needs a Swift toolchain on the user's
-machine.
+The direct ARM64 installer includes accelerated and emulated kernels.
+The amd64 installer uses emulation. No Swift toolchain is needed to run
+the guest.
+
+The optional `-uefi-` installers boot a read-only GPT disk through EDK2.
+On ARM64 they use 7 GiB of RAM and require the accelerator in the file
+name. Choose `hvf` for Apple silicon virtualization or `tcg` for emulation.
+On amd64 use `tcg` with 6 GiB. The launcher searches QEMU's share directory
+and UTM on macOS. Supply `--code PATH` for a different EDK2 firmware and
+`--variables PATH` for the matching amd64 OVMF variable template. The
+template is used in snapshot mode.
 
 ## Install
 
@@ -46,8 +54,10 @@ pkg install -y firefox
 firefox
 ```
 
-Press Return in the **host** terminal to sync and shut down. Wait for
-QEMU to exit before copying or moving the installation. The read-only
+For direct boot, press Return in the **host** terminal to sync and shut
+down. With UEFI, run `sync && /sbin/reboot -pq` in **Xfce Terminal**.
+Wait for the guest to halt, then close QEMU before copying or moving
+the installation. The read-only
 system image stays separate from `data.raw`, which stores the home
 directory, package database, downloads, and files added by packages.
 Keep a backup of the stopped VM before an upgrade.
@@ -60,6 +70,10 @@ Keep a backup of the stopped VM before an upgrade.
 | `./swiftbsd --verify` | Check installed hashes and disk snapshots |
 | `./swiftbsd --accel tcg` | Use CPU emulation on an ARM64 installation |
 | `./swiftbsd --qemu /path/to/qemu-system-aarch64` | Select an emulator explicitly |
+
+The `--console`, `--firefox` and `--accel` options apply to direct boot.
+UEFI starts both clients through FreeBSD's rc.local. Use the terminal
+inside the guest to start additional applications.
 
 The installer refuses existing destinations. To try a new release, install
 in a fresh directory. Keep the existing installation until you have verified
