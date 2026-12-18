@@ -4,6 +4,10 @@ Run these targets from the repository root using GNU Make. Each image
 includes the kernel and unmodified FreeBSD binaries. Building the EFI
 application also requires Clang, `llvm-objcopy`, `lld-link` and Python 3.
 
+For a bootable installer CD and blank UTM machine, see
+[Install SwiftBSD from an ISO](INSTALL.md). Use the `iso` and `iso-arm64`
+targets for the installer. The `.img` files below are disk images.
+
 ## x86_64 with OVMF
 
 | Command | Result |

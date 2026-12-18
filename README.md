@@ -11,6 +11,26 @@ FreeBSD 15.2 syscall slots on both CPUs and compares the same probe
 executables against stock FreeBSD. The [compatibility report](COMPATIBILITY.md)
 distinguishes entry coverage, successful returns and known limitations.
 
+## Install from a bootable ISO
+
+The [ISO installation guide](Arch/uefi/INSTALL.md) covers UTM on macOS
+and the QEMU tests for both architectures. Each ISO installs offline to
+one blank virtual disk. Eject the CD and start the VM again to open
+Xfce, Dillo and Xfce Terminal. The guest runs as root. Use a disposable VM.
+Physical PC installation is unsupported.
+
+With the desktop build prerequisites in place, build the Apple silicon
+ISO and a new 32 GiB UTM machine from the repository root.
+
+```sh
+make -f Arch/uefi/Makefile iso-arm64 ACCEL=hvf
+python3 Tools/distribution/utm.py arm64 SwiftBSD-arm64.utm
+```
+
+Open the VM in UTM, select
+`.build/uefi/standalone/SwiftBSD-arm64-hvf.iso` in its CD drive and start it.
+For x86_64 use the `iso` target, `amd64` bundle and `SwiftBSD-amd64.iso`.
+
 ## Install the QEMU desktop preview
 
 A [standalone installer](Tools/distribution/README.md) sets up the kernel,

@@ -1,4 +1,4 @@
-"""Boot a read-only EFI system disk and start FreeBSD Xorg and Xfce."""
+"""Boot a UEFI disk or install from a CD, then start FreeBSD Xorg and Xfce."""
 from contextlib import ExitStack
 import argparse
 import re
@@ -16,12 +16,29 @@ from smoke import Console, Session, start_xorg
 from session import prepare, launch, open_desktop_apps, visible, wait_for_focus, windows
 
 
-def command(args, work, disk=None, *, interactive=False, online=False):
+def command(args, work, disk=None, *, interactive=False, online=False, insert=False):
     disk = disk or work / "data.raw"
     if any("," in str(path) for path in (args.image, args.code, args.variables, work, disk)):
         raise ValueError("QEMU drive paths cannot contain commas")
-    profile = [] if args.system else ["--desktop", "--size-gib", "4"]
-    subprocess.run([sys.executable, ROOT / "Tools/data-disk.py", *profile, disk], check=True)
+    single = getattr(args, "iso", False)
+    if not single:
+        profile = [] if args.system else ["--desktop", "--size-gib", "4"]
+        subprocess.run([sys.executable, ROOT / "Tools/data-disk.py", *profile, disk], check=True)
+        boot = ["-drive", f"if=none,id=boot,format=raw,readonly=on,file={args.image}",
+                "-device", "virtio-blk-pci,drive=boot,bootindex=1" + ("" if args.arm64 else ",addr=0x07")]
+    elif insert:
+        boot = ["-drive", f"if=none,id=cd,media=cdrom,format=raw,readonly=on,file={args.image}"]
+        if args.arm64:
+            boot += ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0",
+                     "-device", "virtio-scsi-pci,id=scsi", "-device", "scsi-cd,bus=scsi.0,drive=cd,bootindex=0"]
+        else:
+            boot += ["-device", "ide-cd,bus=ide.0,drive=cd,bootindex=0"]
+    else:
+        boot = []
+    storage = ["-drive", f"if=none,id=storage,format=raw,file={disk}"]
+    device = "virtio-blk-device" if args.arm64 else "virtio-blk-pci,disable-modern=on,addr=0x05"
+    serial = "SwiftBSD-data" if args.system else "SwiftBSD-pkg3"
+    storage += ["-device", device + ",drive=storage," + ("bootindex=1" if single else "serial=" + serial)]
     display_mode = [] if interactive else ["-display", "none"]
     control = (["-serial", "stdio"] if args.system or interactive else
                ["-qmp", "stdio", "-serial", "pipe:" + str(work / "uart")])
@@ -29,17 +46,13 @@ def command(args, work, disk=None, *, interactive=False, online=False):
     if args.arm64:
         hvf = args.accel == "hvf"
         machine = "virt,gic-version=3,acpi=off" if hvf else "virt,gic-version=2,acpi=off"
-        serial = "SwiftBSD-data" if args.system else "SwiftBSD-pkg3"
         display = [] if args.system else ["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
                                           "-device", "ramfb"]
         return [args.qemu, "-machine", machine, "-nodefaults", "-cpu", "host" if hvf else "max",
                 "-accel", args.accel, "-m", "3G" if args.system else "7G", "-smp", "1",
                 *display_mode, "-monitor", "none", *control, "-no-reboot",
                 "-bios", args.code, "-global", "virtio-mmio.force-legacy=true",
-                "-drive", f"if=none,id=boot,format=raw,readonly=on,file={args.image}",
-                "-device", "virtio-blk-pci,drive=boot,bootindex=1",
-                "-drive", f"if=none,id=storage,format=raw,file={disk}",
-                "-device", f"virtio-blk-device,drive=storage,serial={serial}",
+                *boot, *storage,
                 "-netdev", net, "-device", "virtio-net-device,netdev=net0",
                 "-device", "virtio-rng-device", *display]
     return [args.qemu, "-machine", "pc,max-ram-below-4g=3G", "-nodefaults", "-cpu", "max,-avx,-fsgsbase",
@@ -47,12 +60,100 @@ def command(args, work, disk=None, *, interactive=False, online=False):
             *control, "-no-reboot",
             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={args.code}",
             "-drive", f"if=pflash,unit=1,format={args.format},snapshot=on,file={args.variables}",
-            "-drive", f"if=none,id=boot,format=raw,readonly=on,file={args.image}",
-            "-device", "virtio-blk-pci,drive=boot,bootindex=1,addr=0x07",
-            "-drive", f"if=none,id=storage,format=raw,file={disk}",
-            "-device", "virtio-blk-pci,disable-modern=on,addr=0x05,drive=storage,serial=SwiftBSD-pkg3",
+            *boot, *storage,
             "-netdev", net,
             "-device", "virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0", "-device", "ramfb"]
+
+
+def optical(args, disk, *, expect=b"Installation complete.", reply="install"):
+    """Exercise the same firmware keyboard and removable media used in the VM."""
+    work = disk.parent
+    argv = command(args, work, disk, insert=True)
+    log = work / "installer.log"
+    argv[argv.index("-serial") + 1] = "file:" + str(log)
+    start = time.monotonic()
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
+        try:
+            session = Session(guest, work, log)
+            session.deadline = start + 50
+            session.wait(b"Type INSTALL and press Enter")
+            session.send("screendump", filename=str(args.image.with_suffix(".installer.ppm")))
+            session.type(reply + "\r")
+            session.deadline = start + 480
+            session.wait(b"Press Enter to power off.")
+            if expect not in session.output():
+                raise RuntimeError(f"missing installer result {expect!r}")
+            session.key("ret")
+            if guest.wait(timeout=15):
+                raise RuntimeError("installer did not shut down cleanly")
+            print(f"PASS {expect.decode()} ({time.monotonic() - start:.2f} s)")
+        except Exception:
+            if log.exists():
+                print(log.read_text(errors="replace")[-1500:], file=sys.stderr)
+            raise
+        finally:
+            guest.kill()
+
+
+def test_refusals(args, work):
+    """Require a byte-for-byte unchanged target on three independent failure paths."""
+    import hashlib
+    import shutil
+    from iso import PAYLOAD_OFFSET
+
+    def digest(path):
+        sha = hashlib.sha256()
+        with path.open("rb") as src:
+            for part in iter(lambda: src.read(1 << 20), b""):
+                sha.update(part)
+        return sha.digest()
+
+    disk = work / "protected.raw"
+    with disk.open("xb") as dest:
+        dest.truncate(5 << 30)
+        dest.seek(3 << 30)
+        dest.write(b"keep me")
+    original = digest(disk)
+    optical(args, disk, expect=b"Cancelled. No changes made.", reply="")
+    optical(args, disk, expect=b"Disk is not blank. No changes made.")
+    if digest(disk) != original:
+        raise RuntimeError("installer changed a protected disk")
+    damaged = argparse.Namespace(**vars(args))
+    damaged.image = work / "damaged.iso"
+    shutil.copyfile(args.image, damaged.image)
+    with damaged.image.open("r+b") as iso:
+        iso.seek(PAYLOAD_OFFSET)
+        iso.write(b"bad")
+    disk = work / "unused.raw"
+    with disk.open("xb") as dest:
+        dest.truncate(5 << 30)
+    original = digest(disk)
+    optical(damaged, disk, expect=b"Disc read or checksum failed. No changes made.")
+    if digest(disk) != original:
+        raise RuntimeError("installer wrote to the disk using damaged media")
+
+
+def verify_system(args, disk):
+    """Compare both GPTs and every boot partition byte with the expected build."""
+    import struct
+    from iso import PAYLOAD_OFFSET
+    from manifest import geometry
+    size = args.image.stat().st_size - PAYLOAD_OFFSET
+    with args.image.open("rb") as source, disk.open("rb") as dest:
+        source.seek(PAYLOAD_OFFSET + (1 << 20) + 67)
+        serial, = struct.unpack("<I", source.read(4))
+        first, last = geometry(size, serial, disk.stat().st_size >> 30)
+        if dest.read(len(first)) != first:
+            raise RuntimeError("installed primary GPT mismatch")
+        dest.seek(-len(last), 2)
+        if dest.read() != last:
+            raise RuntimeError("installed backup GPT mismatch")
+        dest.seek(1 << 20)
+        source.seek(PAYLOAD_OFFSET + (1 << 20))
+        for i in range(1, (size >> 20) - 1):
+            if dest.read(1 << 20) != source.read(1 << 20):
+                raise RuntimeError(f"installed ESP mismatch at {i} MiB")
+    print("PASS both GPTs and the unmodified boot partition")
 
 
 def focus_terminal(console, work):
@@ -203,6 +304,7 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm64", action="store_true")
+    parser.add_argument("--iso", action="store_true", help="install the ISO onto a single blank VM disk")
     parser.add_argument("--autostart", action="store_true")
     parser.add_argument("--cron", action="store_true", help="verify rc cron startup and the private user spool")
     parser.add_argument("--system", action="store_true", help="ARM64 headless system media")
@@ -219,7 +321,21 @@ if __name__ == "__main__":
         parser.error("x86_64 requires TCG and firmware variables")
     if args.cron and (not args.autostart or args.online_firefox or args.system):
         parser.error("--cron requires an offline autostart desktop")
-    if args.online_firefox:
+    if args.iso:
+        if args.system or args.online_firefox or not args.autostart:
+            parser.error("--iso requires an offline autostart desktop")
+        with tempfile.TemporaryDirectory(dir=args.image.parent) as directory:
+            disk = Path(directory) / "system.raw"
+            with disk.open("xb") as f:
+                f.truncate(5 << 30)
+            test_refusals(args, disk.parent)
+            optical(args, disk)
+            verify_system(args, disk)
+            token = secrets.token_hex(12)
+            smoke(args, disk, token=token)
+            smoke(args, disk, token=token, reopen=True)
+            verify_system(args, disk)
+    elif args.online_firefox:
         if args.system or not args.autostart:
             parser.error("--online-firefox requires an autostart desktop")
         with tempfile.TemporaryDirectory(dir=args.image.parent) as directory:

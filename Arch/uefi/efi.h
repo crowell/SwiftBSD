@@ -12,23 +12,53 @@ typedef struct {
 typedef struct Console {
     void *reset;
     Status (*print)(struct Console *, const uint16_t *);
+    void *mode_ops[3];
+    Status (*color)(struct Console *, size_t);
+    Status (*clear)(struct Console *);
 } Console;
+_Static_assert(offsetof(Console, clear) == 48, "EFI_CLEAR_SCREEN");
+typedef struct {
+    uint16_t scan, character;
+} Key;
+typedef struct Keyboard {
+    Status (*reset)(struct Keyboard *, uint8_t);
+    Status (*read)(struct Keyboard *, Key *);
+    void *event;
+} Keyboard;
 typedef struct {
     uint64_t header_and_tpl[5];
     Status (*allocate)(unsigned, unsigned, size_t, uint64_t *);
     Status (*release)(uint64_t, size_t);
     Status (*memory_map)(size_t *, void *, size_t *, size_t *, uint32_t *);
-    void *unused[11];
+    void *allocate_pool;
+    Status (*free_pool)(void *);
+    void *event_ops[2];
+    Status (*wait)(size_t, void **, size_t *);
+    void *unused[6];
     Status (*handle_protocol)(void *, const Guid *, void **);
     void *unused2[9];
     Status (*exit_boot_services)(void *, size_t);
     void *get_next_monotonic_count;
     Status (*stall)(size_t);
+    Status (*watchdog)(size_t, uint64_t, size_t, const uint16_t *);
+    void *protocol_ops[6];
+    Status (*locate_handles)(unsigned, const Guid *, void *, size_t *, void ***);
+    void *protocol_ops2[3];
+    Status (*crc32)(const void *, size_t, uint32_t *);
+    void (*copy)(void *, const void *, size_t);
+    void (*fill)(void *, size_t, uint8_t);
 } BootServices;
 typedef struct {
-    uint64_t unused[8];
+    uint64_t unused[13];
+    void (*reset)(unsigned, Status, size_t, void *);
+} Runtime;
+typedef struct {
+    uint64_t unused[6];
+    Keyboard *input;
+    void *output_handle;
     Console *console;
-    void *error_handle, *error_output, *runtime;
+    void *error_handle, *error_output;
+    Runtime *runtime;
     BootServices *boot;
     size_t count;
     struct Config { Guid guid; void *data; } *tables;
@@ -40,13 +70,19 @@ _Static_assert(offsetof(BootServices, handle_protocol) == 152, "EFI_HANDLE_PROTO
 _Static_assert(offsetof(BootServices, exit_boot_services) == 232, "EFI_BOOT_SERVICES");
 _Static_assert(offsetof(BootServices, stall) == 248, "EFI_STALL");
 
+_Static_assert(offsetof(SystemTable, input) == 48, "EFI_CON_IN");
+_Static_assert(offsetof(BootServices, wait) == 96, "EFI_WAIT_FOR_EVENT");
+_Static_assert(offsetof(BootServices, locate_handles) == 312, "EFI_LOCATE_HANDLE_BUFFER");
+_Static_assert(offsetof(BootServices, crc32) == 344, "EFI_CALCULATE_CRC32");
+_Static_assert(offsetof(Runtime, reset) == 104, "EFI_RESET_SYSTEM");
+
 extern const struct {
     const uint8_t *bytes;
     size_t size;
 } kernel;
 
 // A firmware boot manager may clear the display immediately on return.
-static Status unsupported(SystemTable *system, const uint16_t *message) {
+static inline Status unsupported(SystemTable *system, const uint16_t *message) {
     if (system->console) {
         system->console->print(system->console, message);
         system->boot->stall(3000000);
@@ -55,7 +91,7 @@ static Status unsupported(SystemTable *system, const uint16_t *message) {
 }
 
 // AllocateAddress, EfiLoaderData. Validate the address before any writes.
-static int reserve(BootServices *bs, uint64_t address, size_t count) {
+static inline int reserve(BootServices *bs, uint64_t address, size_t count) {
     uint64_t actual = address;
     if (bs->allocate(2, 2, count, &actual) != 0) return 0;
     if (actual == address) return 1;

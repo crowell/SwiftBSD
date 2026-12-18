@@ -200,3 +200,34 @@ smoke-system-arm64: TEST_PROFILE = --system
 smoke-packages-arm64 smoke-system-arm64: $(filter .build/utm-qemu,$(QEMU_ARM))
 	python3 -Bu Arch/uefi/smoke-packages.py $(SMOKE_FLAGS) --arm64 --accel "$(ACCEL)" --qemu "$(QEMU_ARM)" \
 	    --image "$(filter %.img,$^)" --code "$(ARM_CODE)" $(TEST_PROFILE)
+
+# A self-starting desktop installed from optical media onto one blank disk.
+.PHONY: iso iso-arm64 smoke-iso smoke-iso-arm64
+ifneq ($(AUTOSTART),1)
+iso iso-arm64 smoke-iso smoke-iso-arm64:
+	$(MAKE) -f Arch/uefi/Makefile $@ AUTOSTART=1
+else
+ARM_ISO := $(OUT)/SwiftBSD-arm64$(ARM_SUFFIX)
+X64_ISO := $(OUT)/SwiftBSD-amd64
+iso: $(X64_ISO).iso
+iso-arm64: $(ARM_ISO).iso
+$(ARM_ISO).iso: ISO_ARCH = arm64
+$(X64_ISO).iso: ISO_ARCH = x86_64
+$(ARM_ISO).iso: ISO_TARGET = $(ARM_TARGET)
+$(X64_ISO).iso: ISO_TARGET = $(TARGET) -mno-red-zone
+$(ARM_ISO).iso: $(ARM_XFCE).img
+$(X64_ISO).iso: $(OUT)/XfcePackages.img
+$(ARM_ISO).iso $(X64_ISO).iso: Arch/uefi/iso.py Arch/uefi/manifest.py Arch/uefi/install.c Arch/uefi/efi.h Arch/uefi/Makefile Tools/data-disk.py
+	python3 -B Arch/uefi/manifest.py $(filter %.img,$^) $(@:.iso=.h)
+	$(CLANG) $(ISO_TARGET) -O2 -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
+	    -include $(@:.iso=.h) -c Arch/uefi/install.c -o $(@:.iso=.obj)
+	$(LLD_LINK) /nodefaultlib /subsystem:efi_application /entry:efi_main /dynamicbase \
+	    /timestamp:0 /out:$(@:.iso=.efi) $(@:.iso=.obj)
+	python3 -B Arch/uefi/iso.py --arch $(ISO_ARCH) $(@:.iso=.efi) $(filter %.img,$^) $@
+smoke-iso: $(X64_ISO).iso $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+	python3 -Bu Arch/uefi/smoke-packages.py $(SMOKE_FLAGS) --iso --qemu "$(QEMU_X86)" --image "$<" \
+	    --code "$(OVMF_CODE)" --variables "$(OVMF_VARS)" --format "$(OVMF_VARS_FORMAT)"
+smoke-iso-arm64: $(ARM_ISO).iso $(filter .build/utm-qemu,$(QEMU_ARM))
+	python3 -Bu Arch/uefi/smoke-packages.py $(SMOKE_FLAGS) --iso --arm64 --accel "$(ACCEL)" --qemu "$(QEMU_ARM)" \
+	    --image "$(filter %.iso,$^)" --code "$(ARM_CODE)"
+endif
