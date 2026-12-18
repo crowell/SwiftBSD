@@ -2,6 +2,8 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -15,6 +17,53 @@
 
 static volatile sig_atomic_t seen;
 static void tick(int sig) { if (sig == SIGALRM) ++seen; }
+
+static int
+arm(void)
+{
+    struct itimerval alarm = { .it_value = { 0, 40000 } };
+    return setitimer(ITIMER_REAL, &alarm, NULL);
+}
+
+static int
+interrupted(void)
+{
+    struct timespec request = { 2, 0 }, remaining = { -1, -1 };
+    struct timespec *bad = (struct timespec *)(uintptr_t)1;
+
+    CHECK(arm() == 0);
+    CHECK(nanosleep(&request, &remaining) == -1 && errno == EINTR);
+    CHECK(remaining.tv_sec == 1 && remaining.tv_nsec > 0 && remaining.tv_nsec < 1000000000);
+    CHECK(arm() == 0);
+    CHECK(nanosleep(&request, bad) == -1 && errno == EFAULT);
+    CHECK(arm() == 0);
+    remaining = request;
+    CHECK(clock_nanosleep(CLOCK_MONOTONIC, 0, &remaining, &remaining) == EINTR);
+    CHECK(remaining.tv_sec == 1 && remaining.tv_nsec > 0 && remaining.tv_nsec < 1000000000);
+    CHECK(arm() == 0);
+    CHECK(clock_nanosleep(CLOCK_MONOTONIC, 0, &request, bad) == EFAULT);
+    struct timespec target;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &target) == 0);
+    target.tv_sec += 2;
+    CHECK(arm() == 0);
+    CHECK(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, bad) == EINTR);
+
+    /* The sender's mapping at the same virtual address must stay intact. */
+    pid_t parent = getpid();
+    remaining = (struct timespec){ -1, -1 };
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        if (usleep(50000) || kill(parent, SIGALRM))
+            _exit(1);
+        _exit(remaining.tv_sec == -1 && remaining.tv_nsec == -1 ? 0 : 2);
+    }
+    CHECK(nanosleep(&request, &remaining) == -1 && errno == EINTR);
+    CHECK(remaining.tv_sec == 1 && remaining.tv_nsec > 0 && remaining.tv_nsec < 1000000000);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    return 0;
+}
 
 int main(void)
 {
@@ -42,6 +91,7 @@ int main(void)
     CHECK(getitimer(ITIMER_REAL, &now) == 0 && !timerisset(&now.it_interval));
     CHECK(alarm(5) == 0);
     CHECK(alarm(0) > 0);
+    CHECK(interrupted() == 0);
     puts("alarm probe passed");
     return 0;
 }

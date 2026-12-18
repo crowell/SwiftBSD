@@ -38,6 +38,7 @@ struct Scheduler {
         var messageWait: SysVMessages.Wait?
         var waitingSignals: SignalState.Mask?
         var extended = ExtendedError()
+        var interruptedSleep: UInt64 = 0
         var domainPolicy: UInt32 = 2 // first touch
         var threadUsage = ResourceUsage()
     }
@@ -81,6 +82,7 @@ struct Scheduler {
         var messageWait: SysVMessages.Wait?
         var waitingSignals: SignalState.Mask?
         var extended = ExtendedError()
+        var interruptedSleep: UInt64 = 0
         var domainPolicy: UInt32 = 2 // first touch
         var threadUsage = ResourceUsage()
         var thread: Thread {
@@ -93,7 +95,7 @@ struct Scheduler {
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
                        name: threadName, priority: process.resources.normalPriority,
                        messageWait: messageWait,
-                       waitingSignals: waitingSignals, extended: extended,
+                       waitingSignals: waitingSignals, extended: extended, interruptedSleep: interruptedSleep,
                        domainPolicy: domainPolicy, threadUsage: threadUsage)
             }
             set {
@@ -119,6 +121,7 @@ struct Scheduler {
                 messageWait = newValue.messageWait
                 waitingSignals = newValue.waitingSignals
                 extended = newValue.extended
+                interruptedSleep = newValue.interruptedSleep
                 domainPolicy = newValue.domainPolicy
                 threadUsage = newValue.threadUsage
             }
@@ -951,6 +954,12 @@ struct Scheduler {
                 Filesystem.releaseSendFile(job, report: task.frame.x5)
                 task.sending = nil
                 wakeIO()
+            }
+            if task.interruptedSleep != 0 {
+                let r = task.frame
+                let result = SystemInfo.interruptedSleep(r, deadline: task.interruptedSleep)
+                task.interruptedSleep = 0
+                task.complete(result, r)
             }
             if task.extended.deferredClear && !task.extended.clear() { task.process.signals.post(11) }
             if !task.retry, let signal = task.process.signals.deliver(&task.frame, traced: task.traced) {
@@ -2200,6 +2209,13 @@ extension Scheduler {
     // A signal that races a wakeup must still interrupt a pending retry.
     // UMTX waiter accounting must finish in the owner's address space.
     private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4) {
+        // Delivery may run in the sender's VM. Preserve the original syscall
+        // arguments and deadline until the sleeper can write its own rmtp.
+        if errno == 4, case .timer(let deadline) = thread.state {
+            thread.interruptedSleep = deadline
+            thread.state = .ready
+            return
+        }
         switch thread.state {
         case .ready where thread.retry, .io, .waiting, .timer, .suspended, .umtx, .parked, .semaphore, .signalWait, .message, .sysv, .mq:
             #if NETWORK

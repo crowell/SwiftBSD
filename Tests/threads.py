@@ -58,7 +58,7 @@ def build(clang, archive, image, probes=THREADS):
             base["add_site"](nodes, output, site)
             if probes is IPC:
                 # Keep scheduled maintenance and atrun out of this disposable
-                # fixture. Only the local @reboot test may run. The release
+                # fixture. Only the local test jobs may run. The release
                 # archive and all installed desktop images remain untouched.
                 for path in list(nodes):
                     if path == b"/etc/crontab" or path.startswith((b"/etc/cron.d/", b"/usr/local/etc/cron.d/")):
@@ -113,17 +113,23 @@ def run(argv, probes=THREADS, *, workers=0):
                          "for i in 1 2 3 4 5; do grep -q 'swift-ipc.*local-datagram-check' /var/log/messages && break; sleep 1; done",
                          "grep -q 'swift-ipc.*local-datagram-check' /var/log/messages", "echo log-read-status=$?",
                          "if test ! -e /etc/crontab && /sbin/mount -t tmpfs -o mode=0700 tmpfs /var/cron/tabs; then",
-                         "echo '@reboot /bin/echo ipc-run >/tmp/cron.result' | /usr/bin/crontab -",
+                         "printf '%s\\n' '@reboot /bin/echo ipc-run >/tmp/cron.result' "
+                         "'@1 /bin/echo ipc-tick >/tmp/cron.tick' | /usr/bin/crontab -",
                          "echo crontab-status=$?",
                          "/etc/rc.d/cron onestart", "echo cron-status=$?",
-                         "for i in 1 2 3 4 5; do test -s /tmp/cron.result && break; sleep 1; done",
-                         "grep -qx ipc-run /tmp/cron.result && grep -q 'CMD.*ipc-run' /var/log/cron",
+                         # SIGCHLD interrupts the daemon's initial nanosleep.
+                         # Verify it resumes and executes the interval entry.
+                         "for i in 1 2 3 4 5; do test -s /tmp/cron.tick && "
+                         "grep -q 'CMD.*ipc-tick' /var/log/cron && break; sleep 1; done",
+                         "grep -qx ipc-tick /tmp/cron.tick && grep 'CMD.*ipc-tick' /var/log/cron",
+                         "echo cron-periodic=$?",
+                         "grep -qx ipc-run /tmp/cron.result && grep 'CMD.*ipc-run' /var/log/cron",
                          "echo cron-job=$?", "/etc/rc.d/cron onestop", "echo cron-stop=$?",
                          "/usr/bin/crontab -fr && /sbin/umount /var/cron/tabs", "echo cron-cleanup=$?", "fi",
                          "/etc/rc.d/syslogd onestop", "echo syslogd-stop=$?"])
         expected.extend([b"newsyslog-status=0", b"syslogd-status=0", b"dev-log-status=0",
                          b"log-read-status=0", b"syslogd-stop=0", b"crontab-status=0", b"cron-status=0",
-                         b"cron-job=0", b"cron-stop=0", b"cron-cleanup=0"])
+                         b"cron-job=0", b"cron-periodic=0", b"cron-stop=0", b"cron-cleanup=0"])
     # Exercise real PT_INTERP placement for the six largest release ELF
     # layouts. Trace library resolution without starting any RPC services.
     if probes is ABI:

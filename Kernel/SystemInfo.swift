@@ -422,6 +422,30 @@ struct SystemInfo {
         return .value(0)
     }
 
+    // FreeBSD kern_time.c: only interrupted relative sleeps copy out a
+    // remainder. A signal delivered after expiry does not turn success into
+    // EINTR. The clock_nanosleep ABI returns its errno as a normal value.
+    static func interruptedSleep(_ r: UserFrame, deadline: UInt64) -> ResultCode {
+        let now = clock_ticks()
+        guard deadline > now else { return .value(0) }
+        let posix = r.x8 == 244
+        let out = posix ? r.x3 : r.x1
+        var error: UInt64 = 4
+        if out != 0 && (!posix || r.x1 & 0xffff_ffff == 0) {
+            // sleepError checked the counter frequency before arming.
+            let ticks = deadline - now
+            let seconds = ticks / frequency
+            let nanos = (ticks % frequency) * 1_000_000_000 / frequency
+            if !UserSpace.write(out, 16, { bytes in
+                for i in 0..<8 {
+                    bytes[i] = UInt8(truncatingIfNeeded: seconds >> (8 * i))
+                    bytes[i + 8] = UInt8(truncatingIfNeeded: nanos >> (8 * i))
+                }
+            }) { error = 14 }
+        }
+        return posix ? .value(error) : .error(error)
+    }
+
     // Convert relative durations or absolute times to a hardware deadline.
     // Round up to a whole tick so a short interval cannot end prematurely.
     static func wallSleep(_ r: UserFrame) -> Bool {

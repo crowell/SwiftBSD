@@ -341,6 +341,18 @@ struct SystemInfoTests {
         precondition(SystemInfo.call(r) == .error(22))
         UserSpace.put(264, 1)
         precondition(SystemInfo.call(r) == .value(0) && clock_ticks() == 2_175_001)
+        let deadline = clock_ticks() + 1_234_567
+        r.x1 = 304
+        precondition(SystemInfo.interruptedSleep(r, deadline: deadline) == .error(4))
+        precondition(UserSpace.word(304) == 1 && UserSpace.word(312) == 234_567_000)
+        r.x1 = .max
+        precondition(SystemInfo.interruptedSleep(r, deadline: deadline) == .error(14))
+        precondition(SystemInfo.interruptedSleep(r, deadline: clock_ticks()) == .value(0))
+        let relative = UserFrame(x0: 4, x2: 256, x3: .max, x8: 244)
+        precondition(SystemInfo.interruptedSleep(relative, deadline: deadline) == .value(14))
+        var absolute = relative
+        absolute.x1 = 1
+        precondition(SystemInfo.interruptedSleep(absolute, deadline: deadline) == .value(4))
         canWait.withLock { $0 = false }
         precondition(SystemInfo.call(r) == .error(45)) // timer unavailable
         canWait.withLock { $0 = true }
