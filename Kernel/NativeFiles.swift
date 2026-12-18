@@ -541,7 +541,8 @@ extension NativeFiles {
             guard path(i, { source in
                 component(parent, name) { target in
                     unsafe pool?.link(source, to: target, read: VirtioBlock.readRoot,
-                                      write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot) == true
+                                      write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot,
+                                      aliasesVerified: info.links > 1) == true
                 } == true
             }) == true else { return nil }
         }
@@ -578,7 +579,8 @@ extension NativeFiles {
         if zfs {
             guard path(i, { path in
                 unsafe pool?.setattr(path, mode: mode, uid: attrs.uid, gid: attrs.gid, read: VirtioBlock.readRoot,
-                                     write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot) != nil
+                                     write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot,
+                                     aliasesVerified: info.links > 1) != nil
             }) == true else { return false }
         } else {
             guard let fs = unsafe ufs, let file = inode(i, on: fs),
@@ -601,7 +603,8 @@ extension NativeFiles {
             guard let file = path(i, { name in unsafe pool?.info(name, read: VirtioBlock.readRoot) }) ?? nil,
                   let n = unsafe pool?.writeSome(file, offset: offset, from: bytes,
                                                read: VirtioBlock.readRoot, write: VirtioBlock.writeRoot,
-                                               flush: VirtioBlock.flushRoot) else { return nil }
+                                               flush: VirtioBlock.flushRoot,
+                                               aliasesVerified: file.links > 1 && stat(i)?.links == file.links) else { return nil }
             count = n
         }
         return refreshPayload(i) ? count : nil
@@ -615,7 +618,8 @@ extension NativeFiles {
         } else {
             guard let file = path(i, { name in unsafe pool?.info(name, read: VirtioBlock.readRoot) }) ?? nil,
                   unsafe pool?.truncate(file, size: size, read: VirtioBlock.readRoot, write: VirtioBlock.writeRoot,
-                                       flush: VirtioBlock.flushRoot) == true else { return false }
+                                       flush: VirtioBlock.flushRoot,
+                                       aliasesVerified: file.links > 1 && stat(i)?.links == file.links) == true else { return false }
         }
         return refreshPayload(i)
     }
