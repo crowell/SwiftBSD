@@ -347,7 +347,10 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                     console.run("echo '[21,21]' | jq -M add", b"\n42\n")
                     if getattr(args, "check_links", False):
                         home = f"/data/home/test-{token}"
+                        page = "/usr/local/share/swiftbsd/index.html"
                         if not reopen:
+                            console.run(f"cat {page} >{page}.new && echo '<!-- {token} -->' >>{page}.new && "
+                                        f"mv -f {page}.new {page} && sync")
                             console.run(f"mkdir {home} && echo old >{home}/value && sync")
                             console.run(f"echo {token} >{home}/new && mv -f {home}/new {home}/value && sync")
                             console.run(f"ln {home}/value {home}/second && ln -s value {home}/link && sync")
@@ -356,6 +359,7 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                                         "echo first >a && echo next >b && sync)")
                             console.run(f"(cd {home} && mv old/file moved && rmdir old && "
                                         "mv b c && mv a b && sync)")
+                        console.run(f"grep -q {token} {page}")
                         console.run(f'(cd {home} && test ! -e old && test "$(cat moved)" = old && '
                                     'test "$(cat b)" = first && test "$(cat c)" = next)')
                         console.run(f'test "$(stat -f %i {home}/second)" = "$(stat -f %i {home}/value)" && '
@@ -375,12 +379,13 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                 else:
                     install_firefox(console, keyboard=True)
             console.run("sync")
-            console.send("/sbin/reboot -pq")
-            console.until(b"System halted")
-            if guest.wait(timeout=10):
-                raise RuntimeError("QEMU exited with an error")
             if b"root cache sync failed" in console.log or b"root write failed" in console.log:
                 raise RuntimeError("Kernel rejected a desktop write during sync")
+            console.send("/sbin/reboot -pq")
+            if not console.until(b"System halted", timeout=120):
+                raise TimeoutError("Desktop did not shut down after reboot -pq")
+            if guest.wait(timeout=10):
+                raise RuntimeError("QEMU exited with an error")
             print("PASS UEFI package disk, FreeBSD login and Xfce")
         except Exception:
             print(console.log[-3000:].decode("utf-8", "replace"), file=sys.stderr)

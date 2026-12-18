@@ -45,6 +45,9 @@ echo VERIFIED-FIREFOX
     if args.links:
         script += f"""
 d=/mnt/data/home/test-{token}
+grep -q {token} /mnt/usr/local/share/swiftbsd/index.html
+test -s /mnt/boot/swiftbsd-local/share/swiftbsd/index.html
+! grep -q {token} /mnt/boot/swiftbsd-local/share/swiftbsd/index.html || exit 1
 test "$(stat -f %i "$d/second")" = "$(stat -f %i "$d/value")"
 test "$(stat -f %l "$d/value")" = 2
 test "$(stat -f %Lp "$d/value")" = 640

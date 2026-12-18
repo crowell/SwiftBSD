@@ -89,6 +89,14 @@ volume. The boot files remain pinned. The experimental ZFS intent log
 has a disk-dependent capacity and requires offline renewal.
 For longer sessions use UFS. See Arch/uefi/BSDINSTALL.md
 for the supported operations and recovery limits. Use disposable data.
+To exercise SATA or NVMe with an amd64 desktop from the host terminal,
+open this directory and run one of the following commands.
+
+    ./"Start amd64 UFS.command" --controller ahci
+    ./"Start amd64 ZFS.command" --controller nvme
+
+These options select a QEMU controller. They never pass through a host
+disk. See Arch/uefi/INTEL.md for the experimental PC installer.
 Verify SHA256SUMS before first boot. The disk checksum changes with use.
 """, encoding="utf-8")
     files = [p for p in sorted(destination.rglob("*")) if p.is_file()]
