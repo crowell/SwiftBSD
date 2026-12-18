@@ -54,7 +54,7 @@ private func fillRegion(_ address: UInt64, _ count: Int, _ fill: (inout MutableS
     return fill(&bytes)
 }
 
-private func populate(_ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -> UInt64 {
+private func populate(alternate: Bool, _ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -> UInt64 {
     #if FULL_BASE
     #if arch(x86_64) && XFCE && PACKAGES
     let volume: UInt64 = 0x4800_0000
@@ -68,7 +68,28 @@ private func populate(_ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -
         guard size >= 24, size < 1 << 30 else { return 2 }
         var result: UInt64 = 2
         _ = fillRegion(volume, size) {
+            #if XFCE && PACKAGES && NATIVE_DISK
+            // The installed package tree can change size or disappear.
+            // Select the immutable tree once. Never retry an individual
+            // failed load against the mutable copy.
+            result = BaseImage.populate(manifest, &$0) { path, bytes in
+                let prefix = "/usr/local/".utf8Span.span
+                guard alternate, path.count >= prefix.count,
+                      path.extracting(0..<prefix.count).equals("/usr/local/") else {
+                    return load(path, &bytes)
+                }
+                let root = "/boot/swiftbsd-local/".utf8Span.span
+                let suffix = path.extracting(prefix.count...)
+                var redirected = InlineArray<1024, UInt8>(repeating: 0)
+                guard !suffix.isEmpty, suffix.count < redirected.count - root.count else { return false }
+                for i in 0..<root.count { redirected[i] = root[i] }
+                for i in 0..<suffix.count { redirected[root.count + i] = suffix[i] }
+                return load(redirected.span.extracting(0..<(root.count + suffix.count)), &bytes)
+            }
+            if result == 0 { unsafe BootIdentity.separateLocal = alternate ? 1 : 0 }
+            #else
             result = BaseImage.populate(manifest, &$0, load)
+            #endif
             return result == 0
         }
         return result
@@ -89,9 +110,19 @@ private func populate(_ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -
 @_cdecl("swiftbsd_boot_files")
 public func bootFiles(_ context: UInt64, _ sectors: UInt64, _ transfer: ReadBlocks) -> UInt64 {
     let disk = BootPartition(sectors: sectors, context: context, transfer: transfer)
+    #if XFCE && PACKAGES && NATIVE_DISK
+    let local = "/boot/swiftbsd-local".utf8Span.span
+    #else
+    let alternate = false
+    #endif
     if let ufs = UFS2(disk) {
+        #if XFCE && PACKAGES && NATIVE_DISK
+        let directory = ufs.lookup(local, follow: false)
+        if let directory, !directory.directory { return 2 }
+        let alternate = directory != nil
+        #endif
         var reader = UFS2.BootReader(ufs)
-        let result = populate { path, bytes in reader.readExact(path, into: &bytes) }
+        let result = populate(alternate: alternate) { path, bytes in reader.readExact(path, into: &bytes) }
         #if NATIVE_DISK
         if result == 0 {
             unsafe BootIdentity.sectors = sectors
@@ -102,7 +133,12 @@ public func bootFiles(_ context: UInt64, _ sectors: UInt64, _ transfer: ReadBloc
     }
     #if NATIVE_ZFS
     if var pool = ZFS.open(sectors: sectors, read: { disk.read($0, into: &$1) }) {
-        let result = populate { path, bytes in
+        #if XFCE && PACKAGES && NATIVE_DISK
+        let directory = pool.info(local, read: { disk.read($0, into: &$1) })
+        if let directory, !directory.directory { return 2 }
+        let alternate = directory != nil
+        #endif
+        let result = populate(alternate: alternate) { path, bytes in
             pool.readExact(path, into: &bytes, read: { disk.read($0, into: &$1) })
         }
         #if NATIVE_DISK
