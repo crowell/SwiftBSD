@@ -45,6 +45,8 @@ struct ZFSIntent {
     private var records = InlineArray<1024, Record>(repeating: Record())
     private var count = 0
     var writable: Bool { enabled && count < records.count }
+    var remaining: Int { enabled ? records.count - count : 0 }
+    var reservedBytes: UInt64 { headed ? UInt64(count + 1) * 8192 : 0 }
 
     // In the log spacemap each double-word extent uses 512-byte units
     // relative to its vdev. Reject any touch of our candidate metaslab,

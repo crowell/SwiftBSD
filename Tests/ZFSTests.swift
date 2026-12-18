@@ -134,8 +134,38 @@ struct ZFSTests {
         }
     }
 
+    private static func directories(_ disk: Disk) {
+        var pool = disk.open()!
+        precondition(pool.totalBytes > pool.usedBytes && pool.usedBytes > 0)
+        precondition(pool.info("/".utf8Span.span, read: disk.read)?.directory == true)
+        precondition(pool.info("/boot".utf8Span.span, read: disk.read)?.directory == true)
+        precondition(pool.info("/boot/raw".utf8Span.span, read: disk.read)?.regular == true)
+        var names = Set<String>()
+        precondition(pool.visit(in: "/boot".utf8Span.span, read: disk.read) { name, file in
+            var bytes = [UInt8]()
+            for i in 0..<name.count { bytes.append(name[i]) }
+            precondition(file.links > 0 && names.insert(String(decoding: bytes, as: UTF8.self)).inserted)
+            return true
+        })
+        precondition(names == ["marker", "data", "link", "sparse", "raw", "empty",
+                              "a-name-long-enough-to-force-a-fat-zap-directory-on-disk"])
+        var visits = 0
+        precondition(pool.visit(in: "/boot".utf8Span.span, read: disk.read) { _, _ in
+            visits += 1
+            return false
+        })
+        precondition(visits == 1)
+        let link = pool.info("/boot/link".utf8Span.span, read: disk.read)!
+        precondition(link.symlink && link.size == 4)
+        var target = [UInt8](repeating: 0, count: 4)
+        var output = target.mutableSpan
+        precondition(pool.readLink(link, into: &output, read: disk.read) == 4)
+        precondition(target == Array("data".utf8))
+    }
+
     private static func fixture(_ disk: Disk, sample: [UInt8]) {
         bootReads(disk, sample: sample)
+        directories(disk)
         guard let pool = disk.open() else { fatalError("FreeBSD pool not readable") }
         precondition(pool.poolGUID != 0 && pool.txg > 0)
         for name in ["/boot/data", "/boot/raw", "/boot/a-name-long-enough-to-force-a-fat-zap-directory-on-disk"] {

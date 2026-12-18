@@ -161,6 +161,87 @@ extension ZFSNode {
         return Self.leaf(buf.span.extracting(0..<blockSize), key: key, hash: hash)
     }
 
+    // Enumerate each hash prefix exactly once. Pointer-table aliases
+    // cover contiguous runs of 2^(table bits - leaf bits) slots.
+    func entries(on disk: ZFSVdev, read: ZFSRead, _ visit: (Span<UInt8>, UInt64) -> Bool) -> Bool {
+        var table = ZFSBuffer(repeating: 0)
+        var cache = ZFSCache()
+        guard type == 20, load(0, on: disk, into: &table, cache: &cache, read: read) else { return false }
+        if table.span.zfs64(0) == 0x8000_0000_0000_0003 {
+            guard lastBlock == 0 else { return false }
+            for start in stride(from: 64, to: blockSize, by: 64) where table[start + 14] != 0 {
+                var end = start + 14
+                while end < start + 64 && table[end] != 0 { end += 1 }
+                guard end < start + 64 else { return false }
+                if !visit(table.span.extracting((start + 14)..<end), table.span.zfs64(start)) { return true }
+            }
+            return true
+        }
+        guard table.span.zfs64(0) == 0x8000_0000_0000_0001,
+              table.span.zfs64(8) == 0x2f52ab2ab, table.span.zfs64(96) == 0,
+              blockSize.nonzeroBitCount == 1 else { return false }
+        let first = table.span.zfs64(16), count = table.span.zfs64(24), shift = table.span.zfs64(32)
+        let leaves = table.span.zfs64(64), entries = table.span.zfs64(72), salt = table.span.zfs64(80)
+        guard shift <= 28, leaves <= 65536 else { return false }
+        var leaf = ZFSBuffer(repeating: 0)
+        var name = InlineArray<512, UInt8>(repeating: 0)
+        var value = InlineArray<512, UInt8>(repeating: 0)
+        var index = 0, previous = -1, items: UInt64 = 0, pages: UInt64 = 0
+        while index < (1 << shift) {
+            let id: UInt64
+            if count == 0 {
+                guard index < blockSize / 16 else { return false }
+                id = table.span.zfs64(blockSize / 2 + index * 8)
+            } else {
+                let page = index * 8 / blockSize
+                if previous != page {
+                    guard first <= lastBlock, UInt64(page) < count, UInt64(page) <= lastBlock - first,
+                          load(first + UInt64(page), on: disk, into: &table, cache: &cache, read: read)
+                        else { return false }
+                    previous = page
+                }
+                id = table.span.zfs64((index * 8) % blockSize)
+            }
+            guard pages < leaves, id > 0, load(id, on: disk, into: &leaf, cache: &cache, read: read),
+                  leaf.span.zfs64(0) == (1 << 63), leaf.span.zfs32(24) == 0x2ab1eaf else { return false }
+            pages += 1
+            let prefix = leaf.span.zfs16(32)
+            guard prefix <= shift, leaf.span.zfs64(16) == (UInt64(index) >> (Int(shift) - prefix))
+                else { return false }
+            index += 1 << (Int(shift) - prefix)
+            let buckets = blockSize / 32
+            let chunks = leaf.span.extracting((48 + buckets * 2)..<blockSize)
+            let expected = leaf.span.zfs16(30)
+            guard expected <= chunks.count / 24 else { return false }
+            var seen = 0
+            for bucket in 0..<buckets {
+                var entry = leaf.span.zfs16(48 + 2 * bucket)
+                while entry != 0xffff {
+                    let start = entry * 24
+                    guard start <= chunks.count - 24, seen < expected, chunks[start] == 252,
+                          chunks[start + 1] == 8, chunks.zfs16(start + 10) == 1 else { return false }
+                    let n = chunks.zfs16(start + 6)
+                    guard n >= 2, n <= 256,
+                          Self.array(chunks, first: chunks.zfs16(start + 4), count: n, into: &name),
+                          name[n - 1] == 0,
+                          Self.array(chunks, first: chunks.zfs16(start + 8), count: 8, into: &value)
+                        else { return false }
+                    let key = name.span.extracting(0..<(n - 1))
+                    let hash = Self.hash(key, salt: salt)
+                    let bits = 64 - buckets.trailingZeroBitCount - prefix
+                    guard hash == chunks.zfs64(start + 16), hash >> (64 - prefix) == leaf.span.zfs64(16),
+                          Int(hash >> bits) & (buckets - 1) == bucket else { return false }
+                    seen += 1
+                    if !visit(key, value.span.zfs64(0).byteSwapped) { return true }
+                    entry = chunks.zfs16(start + 2)
+                }
+            }
+            guard seen == expected else { return false }
+            items += UInt64(seen)
+        }
+        return pages == leaves && items == entries
+    }
+
     func value(_ key: String, on disk: ZFSVdev, cache: inout ZFSCache, read: ZFSRead) -> UInt64? {
         zap(key.utf8Span.span, on: disk, cache: &cache, read: read)?.scalar
     }

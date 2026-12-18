@@ -16,7 +16,11 @@ struct ZFSIdentity: Equatable {
 }
 
 struct ZFSFile {
-    let object, size, mode, uid, gid, mtime: UInt64
+    let object, size, mode, uid, gid, links, mtime: UInt64
+    var regular: Bool { mode & 0o170000 == 0o100000 }
+    var directory: Bool { mode & 0o170000 == 0o040000 }
+    var symlink: Bool { mode & 0o170000 == 0o120000 }
+    fileprivate var linkOffset = 0
     fileprivate let generation: UInt64
     fileprivate let identity: ZFSIdentity
 }
@@ -26,6 +30,17 @@ struct ZFS {
     private var intent: ZFSIntent
     var writable: Bool { intent.writable }
     private let rootID: UInt64
+    private let committedBytes: UInt64
+    var totalBytes: UInt64 {
+        // OpenZFS allocates only whole metaslabs of this device.
+        guard (24...34).contains(disk.msShift) else { return disk.allocationSectors * 512 }
+        return ((disk.allocationSectors * 512) >> disk.msShift) << disk.msShift
+    }
+    var usedBytes: UInt64 {
+        let used = min(totalBytes, committedBytes)
+        return used + min(totalBytes - used, intent.reservedBytes)
+    }
+    var remainingTransactions: Int { intent.remaining }
     private var cache: ZFSCache
     private let disk: ZFSVdev
     private let meta: ZFSNode
@@ -80,22 +95,26 @@ struct ZFS {
                                    bootDataset: id, txg: disk.txg,
                                    rootChecksum0: pointer.raw.span.zfs64(96), rootChecksum1: pointer.raw.span.zfs64(104),
                                    rootChecksum2: pointer.raw.span.zfs64(112), rootChecksum3: pointer.raw.span.zfs64(120))
+        guard let poolRoot = mos.object(1, on: disk, cache: &cache, read: read),
+              let rootDS = poolRoot.value("root_dataset", on: disk, cache: &cache, read: read),
+              let dsl = mos.object(rootDS, on: disk, cache: &cache, read: read),
+              dsl.raw[4] == 12, dsl.bonusSize >= 48 else { return nil }
+        let used = dsl.raw.span.zfs64(dsl.bonus + 40)
         var intent = ZFSIntent()
         guard intent.open(ds, dataset: id, mos: mos, on: disk, cache: &cache, read: read) else { return nil }
-        return Self(identity: identity, intent: intent, rootID: rootID,
+        return Self(identity: identity, intent: intent, rootID: rootID, committedBytes: used,
                     cache: cache, disk: disk, meta: meta, root: root, layouts: layouts,
                     modeID: UInt16(truncatingIfNeeded: mode), sizeID: UInt16(truncatingIfNeeded: size))
     }
 
-    // FreeBSD creates regular files with the first two eight-byte system
-    // attributes MODE and SIZE. Validate this against the actual layout.
-    private mutating func regularInfo(_ node: ZFSNode, object: UInt64, read: ZFSRead) -> ZFSFile? {
+    // Validate the FreeBSD SA layout before using fixed field offsets.
+    private mutating func attributes(_ node: ZFSNode, object: UInt64, read: ZFSRead) -> ZFSFile? {
         let base = node.bonus
-        guard node.type == 19, node.raw[4] == 44, node.bonusSize >= 24,
+        guard node.type == 19 || node.type == 20, node.raw[4] == 44, node.bonusSize >= 24,
               node.raw.span.zfs32(base) == 0x2f505a else { return nil }
         let info = node.raw.span.zfs16(base + 4)
         let header = (info >> 10) * 8
-        guard header >= 8, header + 88 <= node.bonusSize else { return nil }
+        guard header >= 8, header + 128 <= node.bonusSize else { return nil }
         var number = max(1, info & 1023)
         var digits = InlineArray<4, UInt8>(repeating: 0)
         var start = 4
@@ -105,16 +124,29 @@ struct ZFS {
             number /= 10
         } while number != 0
         guard let layout = layouts.zap(digits.span.extracting(start..<4), on: disk, cache: &cache, read: read),
-              layout.count >= 9, layout.attributes[0] == modeID, layout.attributes[1] == sizeID,
+              layout.count >= 12, layout.attributes[0] == modeID, layout.attributes[1] == sizeID,
               layout.attributes[2] == 4, layout.attributes[3] == 12, layout.attributes[4] == 13,
               layout.attributes[5] == 7, layout.attributes[6] == 11,
               layout.attributes[7] == 0, layout.attributes[8] == 1,
-              node.raw.span.zfs64(base + header) & 0xf000 == 0x8000 else { return nil }
+              layout.attributes[9] == 2, layout.attributes[10] == 3, layout.attributes[11] == 8
+            else { return nil }
         let fields = base + header
-        return ZFSFile(object: object, size: node.raw.span.zfs64(fields + 8), mode: node.raw.span.zfs64(fields),
-                       uid: node.raw.span.zfs64(fields + 24), gid: node.raw.span.zfs64(fields + 32),
-                       mtime: node.raw.span.zfs64(fields + 72), generation: node.raw.span.zfs64(fields + 16),
-                       identity: identity)
+        var file = ZFSFile(object: object, size: node.raw.span.zfs64(fields + 8), mode: node.raw.span.zfs64(fields),
+                           uid: node.raw.span.zfs64(fields + 24), gid: node.raw.span.zfs64(fields + 32),
+                           links: node.raw.span.zfs64(fields + 120), mtime: node.raw.span.zfs64(fields + 72),
+                           generation: node.raw.span.zfs64(fields + 16), identity: identity)
+        guard file.directory ? node.type == 20 : node.type == 19 else { return nil }
+        // Inline symlink targets after an optional project ID and ACL.
+        // Keep unsupported/spilled links visible but do not follow them.
+        if file.symlink, header >= 16 {
+            let i = layout.attributes[12] == 21 ? 13 : 12
+            let acl = node.raw.span.zfs16(base + 6)
+            let offset = fields + 136 + (i == 13 ? 8 : 0) + ((acl + 7) & ~7)
+            if layout.count == i + 3, layout.attributes[i] == 16, layout.attributes[i + 1] == 19,
+               layout.attributes[i + 2] == 17, file.size == UInt64(node.raw.span.zfs16(base + 8)),
+               offset + Int(file.size) <= base + node.bonusSize { file.linkOffset = offset }
+        }
+        return file
     }
 
     private func validName(_ name: Span<UInt8>) -> Bool {
@@ -156,7 +188,7 @@ struct ZFS {
 
     private func created(_ object: UInt64, _ attrs: ZFSIntent.Creation) -> ZFSFile {
         ZFSFile(object: object, size: intent.size(object, base: 0), mode: attrs.mode,
-                uid: attrs.uid, gid: attrs.gid, mtime: attrs.time, generation: txg + 1, identity: identity)
+                uid: attrs.uid, gid: attrs.gid, links: 1, mtime: attrs.time, generation: txg + 1, identity: identity)
     }
 
     mutating func visitCreated(in path: Span<UInt8>, read: ZFSRead,
@@ -167,16 +199,37 @@ struct ZFS {
         }
     }
 
-    mutating func info(_ path: Span<UInt8>, read: ZFSRead) -> ZFSFile? {
-        guard let (parent, index, value) = entry(path, read: read) else { return nil }
-        if let id = value.scalar {
-            let object = id & 0xffff_ffff_ffff
-            guard let node = meta.object(object, on: disk, cache: &cache, read: read),
-                  let file = regularInfo(node, object: object, read: read) else { return nil }
-            return ZFSFile(object: object, size: intent.size(object, base: file.size), mode: file.mode,
-                           uid: file.uid, gid: file.gid, mtime: file.mtime,
-                           generation: file.generation, identity: identity)
+    private mutating func committed(_ object: UInt64, read: ZFSRead) -> ZFSFile? {
+        guard let node = meta.object(object, on: disk, cache: &cache, read: read),
+              let file = attributes(node, object: object, read: read) else { return nil }
+        if !file.regular { return file }
+        return ZFSFile(object: object, size: intent.size(object, base: file.size), mode: file.mode,
+                       uid: file.uid, gid: file.gid, links: file.links, mtime: file.mtime,
+                       generation: file.generation, identity: identity)
+    }
+
+    mutating func visit(in path: Span<UInt8>, read: ZFSRead,
+                        _ visit: (Span<UInt8>, ZFSFile) -> Bool) -> Bool {
+        guard let (directory, parent) = directory(path, read: read) else { return false }
+        var more = true, valid = true
+        guard directory.entries(on: disk, read: read, { name, value in
+            guard validName(name), let file = committed(value & 0xffff_ffff_ffff, read: read) else {
+                valid = false
+                return false
+            }
+            more = visit(name, file)
+            return more
+        }), valid else { return false }
+        if !more { return true }
+        return intent.visit(parent, read: read) { name, object, attrs in
+            visit(name, created(object, attrs))
         }
+    }
+
+    mutating func info(_ path: Span<UInt8>, read: ZFSRead) -> ZFSFile? {
+        if path.count == 1 && path[0] == 47 { return committed(rootID, read: read) }
+        guard let (parent, index, value) = entry(path, read: read) else { return nil }
+        if let id = value.scalar { return committed(id & 0xffff_ffff_ffff, read: read) }
         var result: ZFSFile?
         guard intent.visit(parent, read: read, { name, object, attrs in
             if !name.zfsEquals(path.extracting(index..<path.count)) { return true }
@@ -214,12 +267,22 @@ struct ZFS {
         return created(object, attrs)
     }
 
+    mutating func readLink(_ file: ZFSFile, into bytes: inout MutableSpan<UInt8>, read: ZFSRead) -> Int? {
+        guard file.identity == identity, file.symlink,
+              let node = meta.object(file.object, on: disk, cache: &cache, read: read),
+              let current = attributes(node, object: file.object, read: read), current.linkOffset != 0,
+              current.generation == file.generation else { return nil }
+        let n = min(bytes.count, Int(current.size))
+        for i in 0..<n { bytes[i] = node.raw[current.linkOffset + i] }
+        return n
+    }
+
     mutating func read(_ file: ZFSFile, offset: UInt64, into bytes: inout MutableSpan<UInt8>, read: ZFSRead) -> Int? {
-        guard file.identity == identity else { return nil }
+        guard file.identity == identity, file.regular else { return nil }
         var copied = 0, base: UInt64 = 0
         if !intent.created(file.object) {
             guard let node = meta.object(file.object, on: disk, cache: &cache, read: read),
-                  let current = regularInfo(node, object: file.object, read: read),
+                  let current = attributes(node, object: file.object, read: read),
                   current.generation == file.generation else { return nil }
             base = current.size
             let length = intent.size(file.object, base: base)
@@ -237,10 +300,10 @@ struct ZFS {
     }
 
     private mutating func current(_ file: ZFSFile, read: ZFSRead) -> Bool {
-        guard file.identity == identity, writable else { return false }
+        guard file.identity == identity, file.regular, file.links == 1, writable else { return false }
         if intent.created(file.object) { return file.generation == txg + 1 }
         guard let node = meta.object(file.object, on: disk, cache: &cache, read: read),
-              let attrs = regularInfo(node, object: file.object, read: read) else { return false }
+              let attrs = attributes(node, object: file.object, read: read) else { return false }
         return file.generation == attrs.generation
     }
 
@@ -259,7 +322,8 @@ struct ZFS {
 
     func fileSize(_ path: Span<UInt8>, read: ZFSRead) -> UInt64? {
         var view = self
-        return view.info(path, read: read)?.size
+        guard let file = view.info(path, read: read), file.regular else { return nil }
+        return file.size
     }
 
     // Returns the byte count, including zero at EOF. Discard the complete
