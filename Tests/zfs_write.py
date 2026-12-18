@@ -28,6 +28,9 @@ mkdir /tmp/test/root/empty
 echo first > /tmp/test/root/first
 echo second > /tmp/test/root/second
 echo obsolete > /tmp/test/root/obsolete
+echo original > /tmp/test/root/protected
+mkdir /tmp/test/root/locked
+chflags schg /tmp/test/root/protected /tmp/test/root/locked
 echo sample > /tmp/test/root/swiftbsd.txt
 fsync /tmp/test/root/swiftbsd.txt
 zpool export swiftwrite
@@ -38,6 +41,8 @@ CHECK = b"""set -eu
 kldload -n zfs
 zpool import -N swiftwrite
 zfs mount swiftwrite/ROOT/default
+test "$(cat /tmp/test/root/protected)" = "original"
+test ! -e /tmp/test/root/locked/child
 test "$(cat /tmp/test/root/created.txt)" = "SwiftBSD created twice"
 test "$(cat /tmp/test/root/swiftbsd.txt)" = "SwiftBSD ZFS"
 test "$(stat -f '%z %Lp' /tmp/test/root/created.txt)" = "23 644"

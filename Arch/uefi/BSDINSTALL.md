@@ -132,7 +132,10 @@ system emulator for the guest. Run the commands from the repository
 root. Use a new output filename each time. The scripts check the pinned
 FreeBSD release hashes. `--fetch` downloads missing installer media.
 Each run creates a new 4 GiB sparse disk file in a private directory.
-`--test` publishes the result only after a successful cold boot.
+`--test --login` requires a writable root in an offline QEMU snapshot
+before publishing the disk. A read-only fallback fails this check. Keep
+the disk disposable and rebuild from a fresh output path if the pool
+does not have a usable log head.
 
 ```sh
 make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1
@@ -233,8 +236,9 @@ optical media and the memstick image for a USB drive.
 The text-login regression uses a disposable copy of an installer-created
 raw disk. It writes and reads files as a guest, pings the QEMU gateway,
 shuts down, boots again, then checks the disk under stock FreeBSD on the
-same CPU. Use `--directories` with UFS to exercise directory operations.
-The test requires the FreeBSD reference media and QEMU.
+same CPU. Use `--directories` to exercise directory operations. Add
+`--indirect` to write and verify a 1 MiB file. On ZFS this workload uses
+more than 256 intent records. The test requires FreeBSD media and QEMU.
 
 ```sh
 python3 -B Tests/installed_root.py --arch amd64 --fs ufs --directories SwiftBSD-amd64-ufs.raw
@@ -246,9 +250,11 @@ python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-ar
   handles additional directory entries and regular file I/O. The kernel
   currently holds up to 8,192 native entries outside the boot cache.
 * UFS writes require a clean installer-labelled `SwiftBSD_RW` volume.
-  Growth and truncation use direct blocks. In-place writes can also
-  access existing indirect blocks. Same-directory regular file rename,
-  unlink, mkdir and rmdir are supported within the writer's constraints.
+  Growth and truncation support dense direct and single-indirect files.
+  With 32 KiB blocks this covers up to 128.375 MiB. Each allocation must
+  fit its cylinder group. In-place writes can also access existing
+  indirect blocks. UFS and ZFS support same-directory regular file rename,
+  unlink, mkdir and rmdir within the writers' constraints.
   Interrupted updates can require foreground FreeBSD fsck.
 * ZFS is experimental. The writer checks for an exported single-disk pool
   and space for an append-only OpenZFS intent log. SwiftBSD reads back

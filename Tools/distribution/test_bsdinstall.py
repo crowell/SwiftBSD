@@ -101,6 +101,16 @@ class InstallTests(unittest.TestCase):
                 if arch == "arm64":
                     self.assertIn("virtio-rng-device", argv)
 
+    def test_native_login_demands_writable_root_in_snapshot(self):
+        self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
+        with patch.object(installer.subprocess, "run") as run:
+            installer.boot("arm64", "zfs", "qemu", self.root, self.output, "hvf", login=True)
+            argv = run.call_args.args[0]
+            self.assertIn("--native-rw-login-zfs", argv)
+            self.assertIn("-snapshot", argv)
+            self.assertIn("virtio-blk-device,drive=root,serial=SwiftBSD-root,bootindex=1", argv)
+            self.assertIn("none", argv)
+
     def test_explicit_network_and_native_disk(self):
         self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
         for arch, accel in (("amd64", "tcg"), ("arm64", "hvf")):

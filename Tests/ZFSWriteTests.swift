@@ -6,6 +6,7 @@ private final class Disk {
     let sectors: UInt64 = 4 << 21
     var written: [UInt64] = []
     var corrupt: UInt64?
+    var blank: UInt64?
     var flushes = 0
 
     init() throws {
@@ -24,6 +25,7 @@ private final class Disk {
         let data = [UInt8](try! file.read(upToCount: bytes.count)!)
         precondition(data.count == bytes.count)
         for i in 0..<bytes.count { bytes[i] = data[i] }
+        if blank == sector { bytes.update(repeating: 0) }
         if corrupt == sector { bytes[480] ^= 1 }
         return true
     }
@@ -70,6 +72,14 @@ struct ZFSWriteTests {
         var pool = disk.open()!
         precondition(pool.writable && disk.contents(path, pool) == Array("sample\n".utf8))
         let original = pool.info(path.utf8Span.span, read: disk.read)!
+        let protected = "/root/protected".utf8Span.span
+        let locked = pool.info(protected, read: disk.read)!
+        precondition(!pool.truncate(locked, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.unlink(protected, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.rename(path.utf8Span.span, to: protected, read: disk.read,
+                                  write: disk.write, flush: disk.flush))
+        precondition(pool.create("/root/locked/child".utf8Span.span, mode: 0o644, uid: 0, gid: 0,
+                                 read: disk.read, write: disk.write, flush: disk.flush) == nil)
         let pattern = [UInt8](repeating: 0x61, count: 4096)
         precondition(!pool.write(original, offset: .max, from: pattern.span,
                                  read: disk.read, write: disk.write, flush: disk.flush))
@@ -111,6 +121,12 @@ struct ZFSWriteTests {
             disk.corrupt = sector
             precondition(disk.open() == nil)
         }
+        disk.corrupt = nil
+        for sector in disk.written.dropLast() {
+            disk.blank = sector
+            precondition(disk.open() == nil)
+        }
+        disk.blank = nil
         disk.corrupt = disk.written.last
         precondition(disk.contents(newPath, pool) == nil)
         disk.corrupt = disk.written.last! + 16

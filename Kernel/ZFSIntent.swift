@@ -94,10 +94,46 @@ struct ZFSIntent {
         return true
     }
 
+    // A populated metaslab can still contain completely untouched 16 MiB
+    // regions. Decode only one-word space map entries, in ashift units
+    // relative to that metaslab. Exclude both allocations and frees, even
+    // when their net contribution is zero. Reject an inconsistent total.
+    static func unusedRegion(_ words: Span<UInt8>, msShift: UInt64, ashift: Int,
+                             allocated: UInt64) -> UInt64? {
+        guard (24...34).contains(msShift), (9...12).contains(ashift), !words.isEmpty,
+              words.count <= 131072, words.count % 8 == 0 else { return nil }
+        var touched = InlineArray<1024, Bool>(repeating: false)
+        let capacity: UInt64 = 1 << (Int(msShift) - ashift)
+        var used: UInt64 = 0
+        for i in stride(from: 0, to: words.count, by: 8) {
+            let entry = words.zfs64(i)
+            if entry >> 62 == 2 { continue }
+            guard entry >> 63 == 0 else { return nil }
+            let start = entry >> 16, run = (entry & 0x7fff) + 1
+            guard start < capacity, run <= capacity - start else { return nil }
+            if entry & 0x8000 == 0 {
+                guard run <= capacity - used else { return nil }
+                used += run
+            } else {
+                guard run <= used else { return nil }
+                used -= run
+            }
+            let first = Int(start >> (24 - ashift))
+            let last = Int((start + run - 1) >> (24 - ashift))
+            for j in first...last { touched[j] = true }
+        }
+        guard used << ashift == allocated else { return nil }
+        let regions = 1 << (msShift - 24)
+        for i in stride(from: regions - 1, through: 0, by: -1) where !touched[i] {
+            return UInt64(i) << (24 - 9)
+        }
+        return nil
+    }
+
     // A zero entry in the metaslab array means no persistent space map.
     // Check the log spacemap ZAP as well, or there could still be
     // outstanding allocation records. After replay OpenZFS may own the
-    // previous log's metaslab. Select a wholly unused one deterministically.
+    // previous log's metaslab. Prefer a completely unused metaslab.
     private static func pristine(_ mos: ZFSNode, head: UInt64, on disk: ZFSVdev, cache: inout ZFSCache,
                                  read: ZFSRead) -> UInt64? {
         var buf = ZFSBuffer(repeating: 0)
@@ -117,15 +153,33 @@ struct ZFSIntent {
         var candidates = InlineArray<16384, Bool>(repeating: false)
         guard slabs >= 2, slabs <= UInt64(maps.blockSize / 8), slabs <= candidates.count else { return nil }
         for i in 1..<Int(slabs) {
-            candidates[i] = buf.span.zfs64(i * 8) == 0 && UInt64(i) != head >> shift
+            candidates[i] = UInt64(i) != head >> shift
         }
         guard zap.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
         for i in stride(from: 64, to: zap.blockSize, by: 64) where buf[i + 14] != 0 {
             guard let log = mos.object(buf.span.zfs64(i), on: disk, cache: &cache, read: read),
                   exclude(&candidates, log: log, on: disk, cache: &cache, read: read) else { return nil }
         }
-        for i in stride(from: Int(slabs) - 1, through: 1, by: -1) where candidates[i] {
+        guard maps.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
+        let order = stride(from: Int(slabs) - 1, through: 1, by: -1)
+        for i in order where candidates[i] && buf.span.zfs64(i * 8) == 0 {
             return UInt64(i) << shift
+        }
+        // Bound fallback I/O on a long-lived pool with no empty metaslabs.
+        var words = ZFSBuffer(repeating: 0)
+        var checked = 0
+        for i in order where candidates[i] {
+            checked += 1
+            guard checked <= 32,
+                  let map = mos.object(buf.span.zfs64(i * 8), on: disk, cache: &cache, read: read),
+                  map.type == 8, map.raw[4] == 7, map.bonusSize >= 24 else { return nil }
+            let length = map.raw.span.zfs64(map.bonus + 8)
+            if map.lastBlock != 0 || length == 0 || length > map.blockSize { continue }
+            guard map.load(0, on: disk, into: &words, cache: &cache, read: read) else { return nil }
+            if let relative = unusedRegion(words.span.extracting(0..<Int(length)), msShift: disk.msShift,
+                                           ashift: disk.ashift, allocated: map.raw.span.zfs64(map.bonus + 16)) {
+                return (UInt64(i) << shift) + relative
+            }
         }
         return nil
     }
@@ -176,7 +230,17 @@ struct ZFSIntent {
         headed = true
         while count <= records.count {
             guard load(count, into: &buf, read: read) else { return false }
-            if buf.span.zfsZero { return true }
+            if buf.span.zfsZero {
+                if count == records.count { return true }
+                // A blank inside a longer chain must not silently discard
+                // its successors, even with a torn or zeroed sector.
+                guard load(count + 1, into: &buf, read: read) else { return false }
+                if !buf.span.zfsZero {
+                    enabled = false
+                    if buf.span.zfs64(104) == guid0 || buf.span.zfs64(112) == guid1 { return false }
+                }
+                return true
+            }
             guard count < records.count, valid(count, block: &buf),
                   var event = decode(count, buf.span) else { return false }
             // Removal and rename records store names only. Resolve

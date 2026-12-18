@@ -85,7 +85,8 @@ forwards. You are root in the guest. Try these in Xfce Terminal.
 Open the same launcher again and run cat /root/my-file and jq --version.
 Installed packages and desktop home live on a separate partition on the
 same disk. Use /root for native writes. The boot files remain pinned.
-ZFS writes use a limited OpenZFS intent log. See Arch/uefi/BSDINSTALL.md
+ZFS writes use a limited OpenZFS intent log, up to 1,024 records.
+For longer sessions use UFS. See Arch/uefi/BSDINSTALL.md
 for the supported operations and recovery limits. Use disposable data.
 Verify SHA256SUMS before first boot. The disk checksum changes with use.
 """, encoding="utf-8")

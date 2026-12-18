@@ -15,8 +15,10 @@ if sys.argv[1] == "--vm":
         sys.exit("Guest memory checks or subsequent user-mode execution failed")
     sys.exit(0)
 
-native_login = sys.argv[1] in ("--native-login-ufs", "--native-login-zfs")
-native = {"--native-ufs": b"UFS2", "--native-zfs": b"ZFS"}.get(sys.argv[1].replace("-login-", "-"))
+native_rw = sys.argv[1] in ("--native-rw-login-ufs", "--native-rw-login-zfs")
+native_login = native_rw or sys.argv[1] in ("--native-login-ufs", "--native-login-zfs")
+profile = sys.argv[1].replace("-rw-login-", "-").replace("-login-", "-")
+native = {"--native-ufs": b"UFS2", "--native-zfs": b"ZFS"}.get(profile)
 system = sys.argv[1] == "--system"
 login = system or native_login or sys.argv[1] == "--login"
 world = login or sys.argv[1] in ("--world", "--vm-full")
@@ -158,10 +160,15 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             required += [b"VM immutable text passed", b"VM checks passed"]
         if b"5001" not in [line.strip() for line in lines]:
             sys.exit("Long execve argument did not survive page boundaries")
-        required += [b"affinity=0", b"pid -1 mask: 0", b"FreeBSD base mounted read-only", b"hw.pagesize: 4096", b"full-tree",
+        required += [b"affinity=0", b"pid -1 mask: 0", b"hw.pagesize: 4096", b"full-tree",
                      b"base-ok", b"SerrOFQ", b"applecherrywalnut", b"root /bin/sh",
-                     b"hw.availpages: 65536", b"AT_EXECPATH:\t/bin/ps", b"AT_CANARYLEN:\t64",
-                     b"base on / (swiftbsd, local, nosuid, read-only)"]
+                     b"hw.availpages: 65536", b"AT_EXECPATH:\t/bin/ps", b"AT_CANARYLEN:\t64"]
+        if native_rw:
+            source, fs = (b"zroot/ROOT/default", b"zfs") if native == b"ZFS" else (b"/dev/vtbd0p2", b"ufs")
+            required += [b"Mounted " + source + b" on / (" + fs + b", read/write)",
+                         source + b" on / (" + fs + b", local, nosuid)"]
+        else:
+            required += [b"FreeBSD base mounted read-only", b"base on / (swiftbsd, local, nosuid, read-only)"]
     else:
         required += [b"Welcome to SwiftBSD.", b"Jrypbzr gb FjvsgOFQ."]
     required += [b"shell=91", b"external", b"etc", b"rescue", b"/tmp/a/b", b"cleaned=0",

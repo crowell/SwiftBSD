@@ -69,6 +69,24 @@ struct ZFSTests {
         precondition(!ZFSBlock.checksum(7, data.span, fletcher.span))
     }
 
+    private static func spaceMaps() {
+        func region(_ bytes: [UInt8], allocated: UInt64) -> UInt64? {
+            ZFSIntent.unusedRegion(bytes.span, msShift: 25, ashift: 12, allocated: allocated)
+        }
+        // Two 16 MiB regions, with single-word entries in 4 KiB units.
+        let second: UInt64 = 4096 << 16
+        precondition(region(words(2 << 62, 0), allocated: 4096) == 32768)
+        precondition(region(words(second), allocated: 4096) == 0)
+        precondition(region(words(second, second | 0x8000), allocated: 0) == 0)
+        precondition(region(words(second, second | 0x8000, 0), allocated: 4096) == nil)
+        precondition(region(words((4095 << 16) | 1), allocated: 8192) == nil)
+        precondition(region(words(8192 << 16), allocated: 4096) == nil)
+        precondition(region(words(0x8000), allocated: 0) == nil)
+        precondition(region(words(0), allocated: 0) == nil)
+        precondition(region(words(3 << 62), allocated: 0) == nil)
+        precondition(region([0, 0, 0], allocated: 0) == nil)
+    }
+
     private static func compression() {
         func decode(_ block: [UInt8], _ count: Int = 14) -> [UInt8]? {
             var result = [UInt8](repeating: 0, count: count)
@@ -219,6 +237,7 @@ struct ZFSTests {
     static func main() throws {
         checksums()
         compression()
+        spaceMaps()
         bounds()
         print("ZFS checksum, LZ4 and bounds checks passed")
         if CommandLine.arguments.count == 1 { return }

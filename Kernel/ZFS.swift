@@ -21,6 +21,10 @@ struct ZFSFile {
     var directory: Bool { mode & 0o170000 == 0o040000 }
     var symlink: Bool { mode & 0o170000 == 0o120000 }
     fileprivate var linkOffset = 0
+    // FreeBSD OpenZFS ZFS_READONLY, IMMUTABLE, NOUNLINK and APPENDONLY.
+    // The bounded writer conservatively refuses mutations of flagged nodes.
+    fileprivate var flags: UInt64 = 0
+    fileprivate var editable: Bool { flags & 0x71_0000_0000 == 0 }
     fileprivate let generation: UInt64
     fileprivate let identity: ZFSIdentity
 }
@@ -142,6 +146,7 @@ struct ZFS {
                            uid: node.raw.span.zfs64(fields + 24), gid: node.raw.span.zfs64(fields + 32),
                            links: node.raw.span.zfs64(fields + 120), mtime: node.raw.span.zfs64(fields + 72),
                            generation: node.raw.span.zfs64(fields + 16), identity: identity)
+        file.flags = node.raw.span.zfs64(fields + 48)
         guard file.directory ? node.type == 20 : node.type == 19 else { return nil }
         // Inline symlink targets after an optional project ID and ACL.
         // Keep unsupported/spilled links visible but do not follow them.
@@ -250,7 +255,7 @@ struct ZFS {
             : (intent.size(object, base: file.size), file.links)
         return ZFSFile(object: object, size: size, mode: file.mode,
                        uid: file.uid, gid: file.gid, links: links, mtime: file.mtime,
-                       generation: file.generation, identity: identity)
+                       flags: file.flags, generation: file.generation, identity: identity)
     }
 
     mutating func visit(in path: Span<UInt8>, read: ZFSRead,
@@ -306,11 +311,17 @@ struct ZFS {
         add(path, type: 0o040000, mode: mode, uid: uid, gid: gid, read: read, write: write, flush: flush)
     }
 
+    private mutating func editableDirectory(_ id: UInt64, read: ZFSRead) -> Bool {
+        if intent.created(id) { return !intent.removed(id) }
+        guard let parent = committed(id, read: read) else { return false }
+        return parent.directory && parent.editable
+    }
+
     private mutating func add(_ path: Span<UInt8>, type: UInt64, mode: UInt64, uid: UInt64, gid: UInt64,
                               read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> ZFSFile? {
         guard writable, mode & ~(type | 0o777) == 0, uid < UInt32.max, gid < UInt32.max,
               let (parent, index, value) = entry(path, read: read), value == nil,
-              let object = unusedObject() else { return nil }
+              editableDirectory(parent, read: read), let object = unusedObject() else { return nil }
         let name = path.extracting(index..<path.count)
         for i in 0..<name.count where name[i] >= 128 { return nil }
         let attrs = ZFSIntent.Creation(mode: mode | type, uid: uid, gid: gid, time: disk.timestamp)
@@ -322,7 +333,8 @@ struct ZFS {
     mutating func unlink(_ path: Span<UInt8>, read: ZFSRead,
                          write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
         guard writable, let (parent, index, file) = entry(path, read: read),
-              let file, file.regular, file.links == 1 else { return false }
+              let file, file.regular, file.links == 1, file.editable,
+              editableDirectory(parent, read: read) else { return false }
         return intent.append(file.object, on: disk, at: parent, bytes: path.extracting(index..<path.count),
                              operation: .remove(directory: false), read: read, write: write, flush: flush)
     }
@@ -330,7 +342,8 @@ struct ZFS {
     mutating func rmdir(_ path: Span<UInt8>, read: ZFSRead,
                         write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
         guard writable, let (parent, index, file) = entry(path, read: read),
-              let file, file.directory, file.object != rootID else { return false }
+              let file, file.directory, file.object != rootID, file.editable,
+              editableDirectory(parent, read: read) else { return false }
         var empty = true
         guard visit(in: path, read: read, { _, _ in empty = false; return false }), empty else { return false }
         return intent.append(file.object, on: disk, at: parent, bytes: path.extracting(index..<path.count),
@@ -342,10 +355,10 @@ struct ZFS {
     mutating func rename(_ source: Span<UInt8>, to destination: Span<UInt8>, read: ZFSRead,
                          write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
         guard writable, let (parent, index, from) = entry(source, read: read),
-              let from, from.regular, from.links == 1,
+              let from, from.regular, from.links == 1, from.editable, editableDirectory(parent, read: read),
               let (other, start, to) = entry(destination, read: read), parent == other else { return false }
         if let to {
-            guard to.regular, to.links == 1 else { return false }
+            guard to.regular, to.links == 1, to.editable else { return false }
             if to.object == from.object { return true }
         }
         let target = destination.extracting(start..<destination.count)
@@ -393,7 +406,7 @@ struct ZFS {
         if intent.created(file.object) { return file.generation == txg + 1 }
         guard let node = meta.object(file.object, on: disk, cache: &cache, read: read),
               let attrs = attributes(node, object: file.object, read: read) else { return false }
-        return file.generation == attrs.generation
+        return attrs.editable && file.generation == attrs.generation
     }
 
     mutating func write(_ file: ZFSFile, offset: UInt64, from bytes: Span<UInt8>, read: ZFSRead,

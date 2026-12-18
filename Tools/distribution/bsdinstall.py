@@ -236,8 +236,12 @@ def check_install(disk, fs, output):
 
 
 def boot(arch, fs, qemu, firmware, disk, accel, login=False):
-    cmd = boot_command(arch, qemu, firmware, disk, accel)
-    flag = "--native-login-" if login else "--native-"
+    cmd = boot_command(arch, qemu, firmware, disk, accel, writable=login)
+    # Exercise post-EFI attachment before publishing login disks. A stale
+    # ZIL head, damaged GPT or wrong root identity must fail the test.
+    if login:
+        cmd += ["-snapshot"]
+    flag = "--native-rw-login-" if login else "--native-"
     subprocess.run([sys.executable, "-B", ROOT / "Tests/boot.py", flag + fs, *cmd], check=True)
 
 
@@ -303,7 +307,7 @@ def main():
     parser.add_argument("--arch", required=True, choices=MACHINE)
     parser.add_argument("--fs", required=True, choices=PLAN)
     parser.add_argument("--app", required=True, type=Path, help="native-root SwiftBSD EFI application")
-    parser.add_argument("--output", required=True, type=Path, help="new 4 GiB raw image file")
+    parser.add_argument("--output", required=True, type=Path, help="new raw image file (4 GiB base plus optional desktop storage)")
     parser.add_argument("--fetch", action="store_true", help="download missing pinned FreeBSD releases")
     parser.add_argument("--test", action="store_true", help="verify the installed system before publication")
     parser.add_argument("--accel", choices=("hvf", "tcg"))
