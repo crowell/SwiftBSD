@@ -24,6 +24,8 @@ volume() {
     newfs -O 2 $journal -b "$2" -f "$(($2 / 8))" "/dev/$1"
     mount "/dev/$1" /mnt
     mkdir /mnt/dir
+    echo retained >/mnt/dir/retained
+    ln /mnt/dir/retained /mnt/dir/extra
     cp /tmp/sample /mnt/dir/data
     ln /mnt/dir/data /mnt/hard
     ln -s dir/data /mnt/link
@@ -54,6 +56,11 @@ for dev in vtbd2 vtbd3 vtbd4; do
     test "$(cat /mnt/dir/persist)" = 'written by SwiftBSD'
     test "$(stat -f '%u %g %Lp %m' /mnt/dir/persist)" = '41 42 640 1700000000'
     test -f /mnt/dir/item-63
+    test "$(cat /mnt/dir/final)" = replacement
+    test "$(cat /mnt/dir/sub/nested)" = child
+    test "$(cat /mnt/dir/retained)" = retained
+    test ! -e /mnt/dir/sub/gone
+    test ! -e /mnt/dir/extra
     cmp /tmp/expected /mnt/dir/data
     cmp /tmp/expected /mnt/hard
     cmp /tmp/expected /mnt/link

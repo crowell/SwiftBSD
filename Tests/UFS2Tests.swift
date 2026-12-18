@@ -333,12 +333,16 @@ struct UFS2Tests {
         // case also exercises the partial-sector read/modify/write path.
         let offset: UInt64 = 524 * 4096 - 3
         precondition(fs.write(big, offset: offset, from: marker.utf8Span.span, now: now) == marker.utf8.count)
+        let before = fs.usage()!
         let file = create("persist")!
         precondition(create("persist") == nil)
         precondition(fs.write(file, offset: 1, from: "abc".utf8Span.span, now: now) == 3)
         precondition(fs.write(file, offset: fs.blockSize * 2 + 9,
                               from: "tail".utf8Span.span, now: now) == 4)
         let expanded = fs.stat(file.inode)!
+        let after = fs.usage()!
+        precondition(before.blocks == after.blocks && before.files == after.files && before.available == after.available + 1)
+        precondition(before.free == after.free + expanded.blocks / (fs.fragmentSize / 512))
         let contents = read(fs, expanded, 0, Int(expanded.size))!
         precondition(contents.prefix(4).elementsEqual([0, 97, 98, 99]))
         precondition(contents.dropFirst(4).dropLast(4).allSatisfy { $0 == 0 })
@@ -352,6 +356,43 @@ struct UFS2Tests {
         // Force additional directory sectors, crossing fragments with the
         // smallest block geometry.
         for i in 0..<64 { precondition(create("item-\(i)") != nil) }
+        // Same-sector rename, expanding a name, and replacing a file
+        // across sectors must preserve the source inode and release the
+        // last destination link. A reused number invalidates the old handle.
+        func rename(_ from: String, _ to: String) -> Bool {
+            fs.rename(home, from.utf8Span.span, to: to.utf8Span.span, now: now + 1)
+        }
+        let victim = fs.lookup("/dir/item-0".utf8Span.span)!
+        let final = fs.lookup("/dir/item-62".utf8Span.span)!
+        precondition(fs.truncate(victim, size: fs.blockSize + 3, now: now))
+        precondition(fs.replace(final, from: "replacement".utf8Span.span, now: now))
+        precondition(!rename("missing", "item-0") && !rename("item-62", ".."))
+        precondition(rename("item-62", "item-62") && rename("item-62", "item-0"))
+        precondition(fs.lookup("/dir/item-62".utf8Span.span) == nil)
+        precondition(fs.lookup("/dir/item-0".utf8Span.span)?.inode == final.inode)
+        precondition(fs.stat(victim.inode) == nil)
+        let reused = create("reuse")!
+        precondition(reused.inode == victim.inode && reused.generation != victim.generation)
+        precondition(!fs.truncate(victim, size: 1, now: now))
+        precondition(fs.truncate(reused, size: fs.blockSize * 2, now: now))
+        precondition(fs.remove(home, "reuse".utf8Span.span, now: now))
+        precondition(!fs.remove(home, "reuse".utf8Span.span, now: now))
+        let long = String(repeating: "x", count: 255)
+        precondition(rename("item-0", long) && rename(long, "final"))
+        precondition(fs.lookup("/dir/final".utf8Span.span)?.mtime == now)
+        precondition(fs.remove(home, "extra".utf8Span.span, now: now))
+        precondition(fs.lookup("/dir/retained".utf8Span.span)?.links == 1)
+        let folder = fs.mkdir(home, "sub".utf8Span.span, mode: 0o750, uid: 0, gid: 0, now: now)!
+        precondition(fs.lookup("/dir/sub/..".utf8Span.span)?.inode == home.inode)
+        precondition(fs.lookup("/dir/sub/.".utf8Span.span)?.inode == folder.inode)
+        precondition(!fs.remove(home, "sub".utf8Span.span, now: now))
+        precondition(!rename("final", "sub") && !rename("sub", "final"))
+        let nested = fs.create(folder, "nested".utf8Span.span, mode: 0o600, uid: 0, gid: 0, now: now)!
+        precondition(fs.replace(nested, from: "child".utf8Span.span, now: now))
+        precondition(!fs.rmdir(home, "sub".utf8Span.span, now: now))
+        precondition(fs.mkdir(folder, "gone".utf8Span.span, mode: 0o755, uid: 0, gid: 0, now: now) != nil)
+        precondition(fs.rmdir(folder, "gone".utf8Span.span, now: now))
+        precondition(fs.stat(folder.inode)?.links == 2)
         let next = UFS2(disk)!
         precondition(next.writable() && fs.fsid == next.fsid)
         let persisted = next.lookup("/dir/persist".utf8Span.span)!

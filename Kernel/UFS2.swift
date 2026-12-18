@@ -137,6 +137,31 @@ struct UFS2<Device: UFSBlockDevice> {
         guard stat(2)?.directory == true else { return nil }
     }
 
+    // ffs_statfs uses fragment units. Read current summary totals after
+    // each commit, checking the primary superblock before trusting counts.
+    func usage() -> (blocks: UInt64, free: UInt64, files: UInt64, available: UInt64)? {
+        var storage = InlineArray<8192, UInt8>(repeating: 0)
+        var target = storage.mutableSpan
+        guard device.read(start + 128, into: &target) else { return nil }
+        let p = storage.span
+        let size = Int(p.ufs32(104))
+        guard p.ufs64(144) == fsid, p.ufs32(1372) == 0x19540119,
+              p.ufs32(48) == blockSize, p.ufs32(52) == fragmentSize,
+              p.ufs64(1080) == fragments, size >= 1536, size <= 8192, size % 512 == 0 else { return nil }
+        if p.ufs32(1312) & 0x200 != 0, p.ufs32(1308) & 1 != 0 {
+            guard UInt64(p.extracting(0..<size).ufsCRC(zero: 1304)) == p.ufs32(1304) else { return nil }
+        }
+        let blocks = p.ufs64(1088), files = groups * inodesPerGroup - 2
+        let frag = blockSize / fragmentSize
+        let freeBlocks = p.ufs64(1016), freeFragments = p.ufs64(1032)
+        let pending = p.ufs64(1104) / (fragmentSize / 512)
+        let inodes = p.ufs64(1024), pendingInodes = p.ufs32(1112)
+        guard blocks <= fragments, freeBlocks <= blocks / frag, freeFragments <= blocks - freeBlocks * frag,
+              pending <= blocks - freeBlocks * frag - freeFragments,
+              inodes <= files, pendingInodes <= files - inodes else { return nil }
+        return (blocks, freeBlocks * frag + freeFragments + pending, files, inodes + pendingInodes)
+    }
+
     func stat(_ number: UInt64) -> UFSInode? {
         guard number >= 2, number < groups * inodesPerGroup else { return nil }
         let base = number / inodesPerGroup * fragmentsPerGroup + inodes
@@ -664,19 +689,23 @@ extension UFS2 where Device: UFSWritableDevice {
 
     // Read the sector again so updating one inode cannot revert a
     // neighboring inode just created in the same operation.
-    private func saveInode(_ number: UInt64, _ image: Span<UInt8>, now: UInt64) -> Bool {
+    private func saveInode(_ number: UInt64, _ image: Span<UInt8>, now: UInt64, touch: Bool = true) -> Bool {
         var block = UFSSector(repeating: 0)
         var dst = block.mutableSpan
         guard device.read(inodeSector(number), into: &dst) else { return false }
         let slot = Int(number % 2) * 256
         var data = block.mutableSpan._consumingExtracting(slot..<(slot + 256))
         for i in 0..<256 { data[i] = image[i] }
-        data.putUFS(now, 40, 8)
-        data.putUFS(now, 48, 8)
-        data.putUFS(0, 64)
-        data.putUFS(0, 72)
-        data.putUFS(data.span.ufs64(232) &+ 1, 232, 8)
-        data.putUFS(UInt64(data.span.ufsCRC(zero: 244)), 244)
+        if data.span.ufs16(0) != 0 {
+            if touch {
+                data.putUFS(now, 40, 8)
+                data.putUFS(0, 64)
+                data.putUFS(data.span.ufs64(232) &+ 1, 232, 8)
+            }
+            data.putUFS(now, 48, 8)
+            data.putUFS(0, 72)
+            data.putUFS(UInt64(data.span.ufsCRC(zero: 244)), 244)
+        }
         return device.write(inodeSector(number), from: block.span)
     }
 
@@ -727,29 +756,35 @@ extension UFS2 where Device: UFSWritableDevice {
         return Int((min(blockSize, size - begin) + fragmentSize - 1) / fragmentSize)
     }
 
-    // Resize files representable by direct pointers. Preserve unaffected
-    // blocks. Relocate a growing partial tail before publishing its new
-    // pointer, zero the gap, and release retired fragments only after the
-    // updated inode has reached stable storage.
-    private func resize(_ file: UFSInode, _ size: UInt64, _ image: inout MutableSpan<UInt8>,
-                        _ edit: inout UFSChange) -> Bool {
-        guard file.size <= 12 * blockSize, size <= 12 * blockSize else { return false }
+    // Before freeing any fragment verify the entire map and sector count.
+    private func checkDirect(_ file: UFSInode, _ size: UInt64, _ edit: inout UFSChange) -> Int? {
+        guard file.size <= 12 * blockSize, size <= 12 * blockSize else { return nil }
         var needed = 0, held = 0
         for i in 0..<12 {
             let old = extent(file.size, i), new = extent(size, i)
             let ptr = file.addresses[i]
             if ptr != 0 {
-                guard old > 0, allocated(ptr, UInt64(old) * fragmentSize, &edit) else { return false }
+                guard old > 0, allocated(ptr, UInt64(old) * fragmentSize, &edit) else { return nil }
                 for k in 0..<i where file.addresses[k] != 0 {
                     let previous = file.addresses[k]
-                    guard previous + UInt64(extent(file.size, k)) <= ptr || ptr + UInt64(old) <= previous else { return false }
+                    guard previous + UInt64(extent(file.size, k)) <= ptr || ptr + UInt64(old) <= previous else { return nil }
                 }
                 held += old
             }
             if new > 0 && (old < new || ptr == 0) { needed += 1 }
         }
         guard UInt64(held) == file.blocks / (fragmentSize / 512), file.blocks % (fragmentSize / 512) == 0,
-              file.addresses[12] == 0, file.addresses[13] == 0, file.addresses[14] == 0 else { return false }
+              file.addresses[12] == 0, file.addresses[13] == 0, file.addresses[14] == 0 else { return nil }
+        return needed
+    }
+
+    // Resize files representable by direct pointers. Preserve unaffected
+    // blocks. Relocate a growing partial tail before publishing its new
+    // pointer, zero the gap, and release retired fragments only after the
+    // updated inode has reached stable storage.
+    private func resize(_ file: UFSInode, _ size: UInt64, _ image: inout MutableSpan<UInt8>,
+                        _ edit: inout UFSChange) -> Bool {
+        guard let needed = checkDirect(file, size, &edit) else { return false }
         if needed > 0 {
             var found = false
             for delta in 0..<groups {
@@ -882,6 +917,7 @@ extension UFS2 where Device: UFSWritableDevice {
 
 extension UFS2 where Device: UFSWritableDevice {
     private struct Slot {
+        var number: UInt64 = 0
         var sector: UInt64 = 0
         var link = 0
         var start = 0
@@ -896,8 +932,9 @@ extension UFS2 where Device: UFSWritableDevice {
     }
 
     // Validate all records and reject duplicates before changing the
-    // directory. A zero sector means none of its records have enough slack.
-    private func insertion(_ parent: UFSInode, _ name: Span<UInt8>) -> Slot? {
+    // directory. If absent, return a free slot (number == 0) or a zero
+    // sector when none of its records have enough slack.
+    private func record(_ parent: UFSInode, _ name: Span<UInt8>) -> Slot? {
         var slot = Slot()
         let need = (name.count + 12) & ~3
         var block = UFSSector(repeating: 0)
@@ -926,7 +963,10 @@ extension UFS2 where Device: UFSWritableDevice {
                         guard byte != 0 && byte != 47 else { return nil }
                         if same && byte != name[j] { same = false }
                     }
-                    guard !same else { return nil }
+                    if same {
+                        guard slot.number == 0 else { return nil }
+                        slot = Slot(number: inode, sector: addr, link: off, start: off, end: end)
+                    }
                     available += (length + 12) & ~3
                 }
                 if slot.sector == 0 && end - available >= need {
@@ -977,12 +1017,34 @@ extension UFS2 where Device: UFSWritableDevice {
 
     func create(_ directory: UFSInode, _ name: Span<UInt8>, mode: UInt64,
                 uid: UInt64, gid: UInt64, now: UInt64) -> UFSInode? {
+        make(directory, name, mode: mode, uid: uid, gid: gid, now: now, folder: false)
+    }
+
+    func mkdir(_ directory: UFSInode, _ name: Span<UInt8>, mode: UInt64,
+               uid: UInt64, gid: UInt64, now: UInt64) -> UFSInode? {
+        make(directory, name, mode: mode, uid: uid, gid: gid, now: now, folder: true)
+    }
+
+    private func stage(_ slot: Slot, _ number: UInt64, _ name: Span<UInt8>, type: UInt8,
+                       _ dir: inout MutableSpan<UInt8>) {
+        if slot.link != slot.start { dir.putUFS(UInt64(slot.start - slot.link), slot.link + 4, 2) }
+        dir.putUFS(number, slot.start)
+        dir.putUFS(UInt64(slot.end - slot.start), slot.start + 4, 2)
+        dir[slot.start + 6] = type
+        dir[slot.start + 7] = UInt8(name.count)
+        for i in 0..<name.count { dir[slot.start + 8 + i] = name[i] }
+        for i in (slot.start + 8 + name.count)..<slot.end { dir[i] = 0 }
+    }
+
+    private func make(_ directory: UFSInode, _ name: Span<UInt8>, mode: UInt64, uid: UInt64,
+                      gid: UInt64, now: UInt64, folder: Bool) -> UFSInode? {
+        let kind: UInt64 = folder ? 0o040000 : 0o100000
         guard valid(name), directory.directory, uid <= UInt32.max, gid <= UInt32.max,
-              mode & ~0o777 == 0 || mode & ~0o777 == 0o100000 else { return nil }
+              mode & ~0o777 == 0 || mode & ~0o777 == kind else { return nil }
         var edit = UFSChange()
         var inode = UFSSector(repeating: 0)
         guard loadSuper(&edit), let parent = loadInode(directory, &inode, &edit),
-              var slot = insertion(parent, name) else { return nil }
+              !folder || parent.links < 32767, var slot = record(parent, name), slot.number == 0 else { return nil }
         let index = Int(parent.inode % 2) * 256
         var image = inode.mutableSpan._consumingExtracting(index..<(index + 256))
         if slot.sector == 0 {
@@ -999,25 +1061,157 @@ extension UFS2 where Device: UFSWritableDevice {
         let generation = max(1, (block.span.ufs32(pos + 80) + 1) & 0xffff_ffff)
         var fresh = InlineArray<256, UInt8>(repeating: 0)
         var child = fresh.mutableSpan
-        child.putUFS(0o100000 | mode, 0, 2)
-        child.putUFS(1, 2, 2)
+        child.putUFS(kind | mode, 0, 2)
+        child.putUFS(folder ? 2 : 1, 2, 2)
         child.putUFS(uid, 4)
         child.putUFS(gid, 8)
         child.putUFS(now, 32, 8)
         child.putUFS(now, 56, 8)
         child.putUFS(generation, 80)
+        if folder {
+            var hint = 0
+            let depth = image.span.ufs32(240)
+            guard depth < UInt32.max, edit.adjust(0, 1),
+                  let ptr = reserve(1, in: number / inodesPerGroup, hint: &hint, &edit),
+                  let addr = sector(ptr, length: fragmentSize), begin(&edit),
+                  initializeDirectory(addr, number, parent.inode) else { return nil }
+            child.putUFS(512, 16, 8)
+            child.putUFS(fragmentSize / 512, 24, 8)
+            child.putUFS(ptr, 112, 8)
+            child.putUFS(depth + 1, 240)
+            image.putUFS(parent.links + 1, 2, 2)
+        }
         var dir = block.mutableSpan
         guard device.read(slot.sector, into: &dir) else { return nil }
-        if slot.link != slot.start { dir.putUFS(UInt64(slot.start - slot.link), slot.link + 4, 2) }
-        dir.putUFS(number, slot.start)
-        dir.putUFS(UInt64(slot.end - slot.start), slot.start + 4, 2)
-        dir[slot.start + 6] = 8 // DT_REG
-        dir[slot.start + 7] = UInt8(name.count)
-        for i in 0..<name.count { dir[slot.start + 8 + i] = name[i] }
-        for i in (slot.start + 8 + name.count)..<slot.end { dir[i] = 0 }
+        stage(slot, number, name, type: folder ? 4 : 8, &dir)
         guard saveGroup(&edit), saveInode(number, fresh.span, now: now), device.flush(),
               device.write(slot.sector, from: dir.span), saveInode(parent.inode, image.span, now: now),
               finish(&edit, now: now) else { return nil }
         return stat(number)
+    }
+
+    private func initializeDirectory(_ addr: UInt64, _ number: UInt64, _ parent: UInt64) -> Bool {
+        var buffer = InlineArray<65536, UInt8>(repeating: 0)
+        var dir = buffer.mutableSpan._consumingExtracting(0..<Int(fragmentSize))
+        stage(Slot(end: 12), number, ".".utf8Span.span, type: 4, &dir)
+        stage(Slot(link: 12, start: 12, end: 512), parent, "..".utf8Span.span, type: 4, &dir)
+        return device.write(addr, from: dir.span)
+    }
+
+    private func empty(_ child: UFSInode, parent: UFSInode) -> Bool {
+        var dot = false, dotdot = false, other = false
+        guard child.links == 2, parent.links > 2, child.inode != parent.inode,
+              visit(child, { name, number in
+                  if name.count == 1 && name[0] == 46 && number == child.inode && !dot {
+                      dot = true
+                  } else if name.count == 2 && name[0] == 46 && name[1] == 46 && number == parent.inode && !dotdot {
+                      dotdot = true
+                  } else { other = true }
+                  return !other
+              }) else { return false }
+        return dot && dotdot && !other
+    }
+
+    // Unlink the name first, then retire storage. The caller must keep
+    // open-file references alive separately or defer last-link deletion.
+    private func drop(_ file: UFSInode, _ image: inout MutableSpan<UInt8>,
+                      _ edit: inout UFSChange, now: UInt64) -> Bool {
+        if !file.directory && file.links > 1 {
+            image.putUFS(file.links - 1, 2, 2)
+            return saveInode(file.inode, image.span, now: now, touch: false)
+        }
+        image.update(repeating: 0)
+        image.putUFS(file.generation, 80)
+        guard saveInode(file.inode, image.span, now: now),
+              retire(file, image.span, &edit), loadGroup(file.inode / inodesPerGroup, &edit),
+              edit.adjust(2, 1), !file.directory || edit.adjust(0, -1) else { return false }
+        var cg = edit.group.mutableSpan
+        cg.setUFSBit(Int(cg.span.ufs32(92)), Int(file.inode % inodesPerGroup), false)
+        return true
+    }
+
+    func remove(_ directory: UFSInode, _ name: Span<UInt8>, now: UInt64) -> Bool {
+        unlink(directory, name, folder: false, now: now)
+    }
+
+    func rmdir(_ directory: UFSInode, _ name: Span<UInt8>, now: UInt64) -> Bool {
+        unlink(directory, name, folder: true, now: now)
+    }
+
+    private func unlink(_ directory: UFSInode, _ name: Span<UInt8>, folder: Bool, now: UInt64) -> Bool {
+        var edit = UFSChange()
+        var inode = UFSSector(repeating: 0), target = UFSSector(repeating: 0)
+        guard valid(name), directory.directory, loadSuper(&edit), let parent = loadInode(directory, &inode, &edit),
+              let slot = record(parent, name), slot.number > 2,
+              allocated((slot.sector - start) / (fragmentSize / 512), 512, &edit),
+              let handle = stat(slot.number), let file = loadInode(handle, &target, &edit),
+              folder ? file.directory && empty(file, parent: parent) : file.regular,
+              (!folder && file.links > 1) || checkDirect(file, 0, &edit) != nil else { return false }
+        let pos = Int(parent.inode % 2) * 256, start = Int(file.inode % 2) * 256
+        var image = inode.mutableSpan._consumingExtracting(pos..<(pos + 256))
+        var child = target.mutableSpan._consumingExtracting(start..<(start + 256))
+        if folder { image.putUFS(parent.links - 1, 2, 2) }
+        var block = UFSSector(repeating: 0)
+        var dir = block.mutableSpan
+        guard device.read(slot.sector, into: &dir) else { return false }
+        stage(slot, 0, Span(), type: 0, &dir)
+        return begin(&edit) && device.write(slot.sector, from: dir.span)
+            && saveInode(parent.inode, image.span, now: now) && device.flush()
+            && drop(file, &child, &edit, now: now) && finish(&edit, now: now)
+    }
+
+    // Regular files within one directory. Publish the replacement before
+    // retiring its predecessor. A power loss between different sectors
+    // requires fsck, with the source always reachable by at least one name.
+    func rename(_ directory: UFSInode, _ old: Span<UInt8>, to new: Span<UInt8>, now: UInt64) -> Bool {
+        var edit = UFSChange()
+        var inode = UFSSector(repeating: 0), source = UFSSector(repeating: 0), target = UFSSector(repeating: 0)
+        guard valid(old), valid(new), directory.directory, loadSuper(&edit),
+              let parent = loadInode(directory, &inode, &edit),
+              var from = record(parent, old), from.number > 2, var to = record(parent, new),
+              let handle = stat(from.number), handle.regular,
+              let file = loadInode(handle, &source, &edit) else { return false }
+        if to.number == file.inode { return true }
+        let pos = Int(parent.inode % 2) * 256
+        var image = inode.mutableSpan._consumingExtracting(pos..<(pos + 256))
+        var prior: UFSInode?
+        if to.number != 0 {
+            guard let existing = stat(to.number), existing.regular,
+                  let victim = loadInode(existing, &target, &edit),
+                  victim.links > 1 || checkDirect(victim, 0, &edit) != nil else { return false }
+            prior = victim
+        } else if from.end - from.start >= new.count + 9 {
+            to = from
+        } else if to.sector == 0 {
+            // Growing a directory can relocate the sector containing old.
+            guard let extra = appendSlot(parent, &image, &edit, now: now),
+                  let grown = stat(parent.inode), let moved = record(grown, old),
+                  moved.number == from.number else { return false }
+            from = moved
+            to = extra
+        }
+        guard allocated((from.sector - start) / (fragmentSize / 512), 512, &edit),
+              allocated((to.sector - start) / (fragmentSize / 512), 512, &edit) else { return false }
+        var block = UFSSector(repeating: 0)
+        var dir = block.mutableSpan
+        guard device.read(to.sector, into: &dir) else { return false }
+        stage(to, file.inode, new, type: 8, &dir)
+        if from.sector != to.sector {
+            guard begin(&edit), device.write(to.sector, from: dir.span), device.flush(),
+                  device.read(from.sector, into: &dir) else { return false }
+        }
+        if from.sector != to.sector || from.start != to.start {
+            stage(from, 0, Span(), type: 0, &dir)
+        }
+        let index = Int(file.inode % 2) * 256
+        guard begin(&edit), device.write(from.sector, from: dir.span),
+              saveInode(file.inode, source.span.extracting(index..<(index + 256)), now: now, touch: false),
+              saveInode(parent.inode, image.span, now: now) else { return false }
+        if let victim = prior {
+            let pos = Int(victim.inode % 2) * 256
+            var child = target.mutableSpan._consumingExtracting(pos..<(pos + 256))
+            guard device.flush(), drop(victim, &child, &edit, now: now) else { return false }
+        }
+        return finish(&edit, now: now)
     }
 }
