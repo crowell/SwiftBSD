@@ -276,7 +276,13 @@ struct TemporaryFile {
     var links: Int { aliases + (name.count == 0 ? 0 : 1) }
     #if PACKAGES && XFCE
     var extent = 0
-    var subdirectories = 0
+    // Two Int32s fit in the previous single link counter. Even 131040
+    // maximum-length names occupy less than 36 MiB of dirent records.
+    struct Children {
+        var directories: Int32 = 0
+        var bytes: Int32 = 0
+    }
+    var children = Children()
     var run: Range<Int> { extent < 0 ? 0..<0 : extent..<(extent + PackagePool.count(size)) }
     #endif
     #if PACKAGES
@@ -439,8 +445,7 @@ struct Filesystem {
                     let persistent = Table.onDisk(parent)
                     #if PACKAGES && XFCE
                     if persistent {
-                        let children = parent == -4 ? table.dataDirectories : table.volume[parent].subdirectories
-                        return UInt64(2 + children)
+                        return UInt64(2 + table.childCounts(parent).directories)
                     }
                     #endif
                     var n: UInt64 = 2
@@ -1013,6 +1018,12 @@ struct Filesystem {
             if case .shm(let i) = self { return PosixSHM.access { $0.length(i) } }
             if let info = metadata { return info.size }
             if case .dir(let dir) = self {
+                #if PACKAGES && XFCE
+                if let parent = dir.temporaryParent, Table.onDisk(parent) {
+                    let bytes = Table.access { $0.childCounts(parent).bytes }
+                    return UInt64(Filesystem.recordSize(1) + Filesystem.recordSize(2) + Int(bytes))
+                }
+                #endif
                 var total: UInt64 = 0
                 dir.visit { name, _ in
                     total += UInt64(Filesystem.recordSize(name.count))
@@ -1715,14 +1726,24 @@ struct Filesystem {
             }
         }
 
-        // Keep directory link counts with the live index. Mount rebuilds
-        // both from the validated names, including children before parents.
-        private(set) var dataDirectories = 0
-        private mutating func countDirectory(_ i: Int, _ delta: Int) {
-            guard volume[i].isDirectory else { return }
+        // Count each live name, including aliases, when it enters the
+        // index. This keeps stat, end-of-directory and rmdir independent
+        // of the number of packages. The index is rebuilt on mount.
+        private var dataChildren = TemporaryFile.Children()
+
+        func childCounts(_ parent: Int) -> TemporaryFile.Children {
+            parent == -4 ? dataChildren : volume[parent].children
+        }
+
+        private mutating func countDirectory(_ i: Int, _ delta: Int32) {
             let parent = volume[i].parent
-            if parent == -4 { dataDirectories += delta }
-            else if parent >= 0 { volume[parent].subdirectories += delta }
+            // Merged base directories take their metadata from the image.
+            guard parent == -4 || parent >= 0 else { return }
+            var counts = childCounts(parent)
+            if volume[i].isDirectory { counts.directories += delta }
+            counts.bytes += Int32(Filesystem.recordSize(volume[i].name.count)) * delta
+            if parent == -4 { dataChildren = counts }
+            else { volume[parent].children = counts }
         }
 
         mutating func insertName(_ i: Int) {
@@ -3492,6 +3513,9 @@ struct Filesystem {
 
     private static func empty(_ index: Int) -> Bool {
         Table.access { table in
+            #if PACKAGES && XFCE
+            if Table.onDisk(index) { return table.childCounts(index).bytes == 0 }
+            #endif
             var entries = table.inodes(disk: Table.onDisk(index))
             while let i = entries.next() {
                 if table.volume[i].parent == index && table.volume[i].name.count > 0 { return false }

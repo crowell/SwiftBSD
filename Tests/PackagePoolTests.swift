@@ -64,13 +64,19 @@ struct PackagePoolTests {
             return bytes.span.littleWord(at: 528)
         }
         func directory(_ name: String, _ expected: [String]) {
+            precondition(call(552, UInt64(bitPattern: -100), path(name), 512) == .value(0))
+            let bytes = UserSpace.memory
+            let size = bytes.span.littleWord(at: 624)
             precondition(call(5, path(name)) == .value(3))
+            var total: UInt64 = 0
             for item in [".", ".."] + expected {
                 // Read one entry per call to exercise offset resumption.
-                precondition(call(554, 3, 512, 32) == .value(32))
+                let length = UInt64((32 + item.utf8.count) & ~7)
+                total += length
+                precondition(call(554, 3, 512, length) == .value(length))
                 precondition(UserSpace.memory[536..<(537 + item.utf8.count)].elementsEqual(Array(item.utf8) + [0]))
             }
-            precondition(call(554, 3, 512, 32) == .value(0))
+            precondition(total == size && call(554, 3, 512, 32) == .value(0))
             precondition(call(6, 3) == .value(0))
         }
         if CommandLine.arguments.last == "--mapped-growth" {
@@ -230,6 +236,23 @@ struct PackagePoolTests {
         // Volatile slots resume after the persistent range, even when
         // all 128 are in use.
         precondition(links("/data") == 5)
+        directory("/data", ["pkgdb", "cache", "repo"])
+        // Count the bytes for each name, including an alias. Changing the
+        // canonical name's parent and length must update both directories.
+        let wide = String(repeating: "x", count: 255)
+        precondition(call(5, path("/data/repo/f"), 0x202, 0o600) == .value(3))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(9, path("/data/repo/f"), path("/data/repo/link", 128)) == .value(0))
+        directory("/data/repo", ["f", "link"])
+        precondition(call(128, path("/data/repo/f"), path("/data/cache/" + wide, 128)) == .value(0))
+        directory("/data/cache", [wide])
+        directory("/data/repo", ["link"])
+        precondition(call(137, path("/data/repo")) == .error(66))
+        precondition(call(10, path("/data/cache/" + wide)) == .value(0))
+        directory("/data/cache", [])
+        directory("/data/repo", ["link"])
+        precondition(call(10, path("/data/repo/link")) == .value(0))
+        directory("/data/repo", [])
         precondition(call(136, path("/data/a"), 0o755) == .value(0))
         precondition(call(136, path("/data/repo/b"), 0o755) == .value(0))
         precondition(links("/data") == 6 && links("/data/repo") == 3)
