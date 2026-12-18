@@ -18,9 +18,10 @@ then extracts the matching `base.txz` and the SwiftBSD EFI program.
 The installed system runs the Swift kernel. Its FreeBSD userland runs
 `/sbin/init`, `/etc/rc`, getty, PAM, login and a shell.
 
-After UEFI exits, SwiftBSD can attach the same disk through virtio-blk.
-It checks the root disk serial, both GPT copies and the identity captured
-from the firmware boot partition. A mismatch disables writes. Use the
+After UEFI exits, SwiftBSD can attach the same disk through virtio-blk
+or the EFI-selected AHCI or NVMe controller on amd64. It checks the
+virtio serial or hardware device path, both GPT copies and the root
+identity recorded during firmware boot. A mismatch disables writes. Use the
 launchers below to supply the expected disk and network configuration.
 A read-only boot uses the cached base and cannot verify persistence.
 
@@ -70,10 +71,15 @@ sync
 ```
 
 Open the same launcher again. Check `cat /root/my-file` and `pkg info jq`.
-The desktop home, installed packages, database and cache use a separate
-16 GiB SwiftBSD data partition on the same disk. The kernel merges package
-files under `/usr/local`. New regular files in `/root` go directly to
-UFS2 or ZFS. Temporary mounts such as `/tmp` are volatile.
+New desktop images have two partitions, an ESP and a UFS2 or ZFS root.
+The home directory `/data/home`, pkg database `/data/pkgdb`, package
+cache `/data/cache`, and newly installed files under `/usr/local` live on
+the same filesystem as `/root`. The writeback cache flushes at sync and
+shutdown. The kernel keeps shell and account overrides in a protected
+`/data/.swiftbsd` directory. Temporary mounts such as `/tmp` are volatile.
+Older p3 images retain their original layout. Back up files before any
+reinstall. Pass `--disk-gib 32` to bsdinstall.py for a 32 GiB sparse disk.
+Use the matching desktop kernel from the same checkout as the installer.
 
 To verify the desktop with a private overlay, append `--test --fs ufs`
 or `--test --fs zfs` to the matching desktop launch command. Use
@@ -238,34 +244,50 @@ raw disk. It writes and reads files as a guest, pings the QEMU gateway,
 shuts down, boots again, then checks the disk under stock FreeBSD on the
 same CPU. Use `--directories` to exercise directory operations. Add
 `--indirect` to write and verify a 1 MiB file. On ZFS this workload uses
-more than 256 intent records. The test requires FreeBSD media and QEMU.
+multiple intent records. The test requires FreeBSD media and QEMU.
 
 ```sh
 python3 -B Tests/installed_root.py --arch amd64 --fs ufs --directories SwiftBSD-amd64-ufs.raw
 python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-arm64-hvf-zfs.raw
 ```
 
-* A pinned in-memory cache supplies boot files and configuration. Those
-  names remain immutable through the root VFS. The runtime filesystem
-  handles additional directory entries and regular file I/O. The kernel
-  currently holds up to 8,192 native entries outside the boot cache.
-* UFS writes require a clean installer-labelled `SwiftBSD_RW` volume.
-  Growth and truncation support dense direct and single-indirect files.
-  With 32 KiB blocks this covers up to 128.375 MiB. Each allocation must
-  fit its cylinder group. In-place writes can also access existing
-  indirect blocks. UFS and ZFS support same-directory regular file rename,
-  unlink, mkdir and rmdir within the writers' constraints.
-  Interrupted updates can require foreground FreeBSD fsck.
-* ZFS is experimental. The writer checks for an exported single-disk pool
-  and space for an append-only OpenZFS intent log. SwiftBSD reads back
-  its changes on boot. Up to 1,024 operations fit before a stock OpenZFS
-  import and replay are needed. A write records at most 4 KiB at once.
-  Do not assume the pool remains writable after an external import.
-  Keep a backup and use a disposable disk. SwiftBSD does not implement
-  the general OpenZFS allocator, transaction groups or log recycling.
-* Post-boot native access currently requires the validated QEMU virtio
-  layout. SATA and NVMe boot disks on physical PCs lack runtime drivers.
-  The physical Intel installer remains an experimental console path.
+* The kernel pins boot binaries and selected configuration in memory.
+  Additional native vnode entries grow on demand from the frame allocator.
+  The desktop cache still has 131,040 file slots and a 640 MiB window
+  for resident payloads on expanded media. It streams large files and
+  evicts clean unpinned data. A single mapping must fit the window.
+* UFS2 writes require a clean installer-labelled `SwiftBSD_RW` volume.
+  The writer supports direct through triple-indirect maps, sparse files,
+  growth across cylinder groups, truncation, hard links, symlinks,
+  directory edits, and owner and mode changes. Free space, block geometry
+  and scratch space limit transactions. Interrupted writes may require
+  a foreground FreeBSD fsck. Keep backups.
+* The experimental ZFS writer requires an exported, single-disk pool
+  and verified free regions for an OpenZFS intent log. It reads these
+  changes on every cold boot. Capacity depends on pool layout, available
+  space, the boot index and runtime memory. One record holds at most
+  7,816 data bytes. Larger writes use multiple records. Metadata also
+  consumes records. Check available records with `--status` below.
+  SwiftBSD does not yet implement general OpenZFS transaction groups or
+  in-kernel log recycling. Renew the log offline before it fills.
+* The tested devices are QEMU virtio-blk on both CPUs and Q35 AHCI SATA
+  and PCIe NVMe on amd64. See the [Intel test guide](INTEL.md) for the
+  controller requirements, firmware handoff and fail-closed checks.
+  Physical PC validation is pending.
+
+### Verify a desktop from stock FreeBSD
+
+The following regression installs jq from Xfce Terminal on a private
+copy, cold boots it, runs the program and checks package integrity.
+A matching stock FreeBSD VM then mounts the root and verifies the
+home and root markers, the SQLite header and the installed ELF.
+Use `--online` for quarterly or omit it for the offline fixture.
+Add `--links` to exercise replacement, symlinks, hard links and modes.
+
+```sh
+python3 -B Tests/installed_desktop.py --arch arm64 --accel hvf --fs ufs SwiftBSD-arm64-ufs.raw
+python3 -B Tests/installed_desktop.py --arch amd64 --fs zfs SwiftBSD-amd64-zfs.raw
+```
 
 ## Renew a SwiftBSD ZFS log
 
@@ -296,7 +318,7 @@ and output may each be a raw image or a standalone qcow2 file. Only use
 trusted SwiftBSD images. The tool gives FreeBSD the ZFS partition of a
 private copy, imports and replays the pool, scrubs it, primes a new log,
 exports and checks allocation accounting. It verifies the same pool and
-boot dataset and 1,024 free records before publishing the new file.
+boot dataset and a fully available new log before publishing the new file.
 Keep using the new path for subsequent boots. An old launcher still
 opens its original disk. This is an offline maintenance step.
 

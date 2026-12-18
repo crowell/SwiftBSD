@@ -16,13 +16,15 @@ distinguishes entry coverage, successful returns and known limitations.
 The [native installer](Arch/uefi/BSDINSTALL.md) creates a FreeBSD GPT disk
 with a UFS2 or single-disk ZFS root for amd64 or ARM64. In QEMU, SwiftBSD
 can remount the boot filesystem read/write after UEFI exits. Boot files
-remain pinned. Use disposable disks. The ZFS writer has a bounded intent
-log, and physical Intel storage after boot remains unverified.
+remain pinned. Use disposable disks. [Intel AHCI and NVMe](Arch/uefi/INTEL.md)
+have passed Q35 emulation tests. Validation on physical PCs is pending.
+The ZFS writer still needs periodic offline log renewal.
 
 The [installed Xfce profile](Arch/uefi/BSDINSTALL.md#install-the-native-xfce-desktop)
 adds Dillo, Xfce Terminal, outbound IPv4 and FreeBSD quarterly packages.
-Desktop home and package changes persist on a separate partition on the
-same disk. With a freshly built ARM64 desktop disk on Apple silicon, run
+New native desktop installs keep home, the package database and installed
+programs on the root filesystem. Older three-partition images keep their
+own storage format. With a fresh ARM64 desktop disk on Apple silicon, run
 
 ```sh
 python3 -B Tools/distribution/desktop_boot.py --arch arm64 --accel hvf SwiftBSD-arm64-ufs.raw
@@ -549,9 +551,9 @@ temporary services to host loopback and resolve a test name inside the guest.
 * The custom data filesystem has 96 file or directory slots, 64 KiB per
   file and 6 MiB of payload in ordinary boots. Package profiles use larger
   disks with separate limits. All three formats use two checksummed
-  snapshots. The separate UFS2 and ZFS boot readers provide read-only
-  access before the firmware handoff. A writable standard root, unrestricted
-  package installation and persistent user accounts still need work.
+  snapshots. The native bsdinstall desktop uses ordinary UFS2 or ZFS files
+  after the firmware handoff. See [storage limits](Arch/uefi/BSDINSTALL.md#persistence-tests-and-limits)
+  before testing. Unrestricted package compatibility is still experimental.
 * IPv4 is static at `10.0.2.15/24` with gateway `10.0.2.2` and QEMU DNS
   at `10.0.2.3`. The Xfce packages profile has 32 IPv4 sockets with 32 KiB
   receive buffers. Other profiles have eight sockets with 16 KiB buffers.

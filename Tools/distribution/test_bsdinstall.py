@@ -177,16 +177,24 @@ class InstallTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "TCG"):
                 launcher.runtime("amd64", firmware=self.root, accel="hvf")
 
-    def trial(self, after):
+    def trial(self, after, *, desktop=False, gib=None):
+        expected = (gib if gib is not None else (20 if desktop else 4)) << 30
         args = Namespace(arch="amd64", fs="ufs", app=self.app, output=self.output, qemu="qemu",
-                         fetch=False, accel="tcg", firmware=self.root, test=True, login=False)
+                         fetch=False, accel="tcg", firmware=self.root, test=not desktop, login=False,
+                         desktop=desktop, disk_gib=gib)
         for name in ("edk2-x86_64-code.fd", "edk2-i386-vars.fd"):
             (self.root / name).touch()
 
         def guest(arch, command, log, **kwargs):
             disk = log.parent / "disk.raw"
             self.assertTrue(disk.is_file())
-            self.assertEqual(disk.stat().st_size, installer.SIZE)
+            self.assertEqual(disk.stat().st_size, expected)
+            with tarfile.open(log.parent / "payload.tar") as archive:
+                script = archive.extractfile("run.sh").read().decode("ascii")
+            self.assertIn(str(expected), script)
+            self.assertEqual("install -d -m 700 /data/home /data/.swiftbsd /data/pkgdb /data/cache" in script,
+                             desktop)
+            self.assertNotIn("vtbd2p3", script)
             self.assertFalse(os.path.lexists(self.output))
             self.assertEqual(command[-1], f"file={disk},format=raw,if=virtio")
             self.assertNotIn(str(self.output), " ".join(map(str, command)))
@@ -207,6 +215,26 @@ class InstallTests(unittest.TestCase):
                 patch.object(installer.reference, "run", side_effect=guest), \
                 patch.object(installer, "boot", side_effect=after), redirect_stdout(io.StringIO()):
             installer.install(args)
+
+    def test_desktop_root_geometry(self):
+        self.trial(None, desktop=True)
+        self.assertEqual(self.output.stat().st_size, 20 << 30)
+        # A gap in the GPT is not proof that there are only two partitions.
+        with self.output.open("r+b") as disk:
+            disk.seek(1024 + 3 * 128)
+            disk.write(installer.PARTITION["ufs"].bytes_le)
+        with self.assertRaisesRegex(RuntimeError, "only an ESP"):
+            installer.check_install(self.output, "ufs", b"SWIFTBSD-PAYLOAD-OK\nSWIFTBSD-INSTALL-OK\n", 20 << 30)
+
+    def test_custom_desktop_geometry(self):
+        self.trial(None, desktop=True, gib=72)
+        self.assertEqual(self.output.stat().st_size, 72 << 30)
+
+    def test_invalid_disk_geometries(self):
+        for gib in (-1, 0, 3, 1 << 27):
+            with self.assertRaisesRegex(ValueError, "at least 4 GiB"):
+                self.trial(None, desktop=True, gib=gib)
+            self.assertFalse(self.output.exists())
 
     def test_publish_after_checks(self):
         self.trial(lambda *args: self.assertFalse(self.output.exists()))

@@ -188,11 +188,11 @@ def check_install(disk, fs, output, size=SIZE):
         src.seek(512)
         header = src.read(512)
         lba, count, stride = struct.unpack_from("<QII", header, 72)
-        if header[:8] != b"EFI PART" or not 2 <= lba <= 2048 or count < 2 or stride != 128:
+        if header[:8] != b"EFI PART" or not 2 <= lba <= 2048 or not 2 <= count <= 4096 or stride != 128:
             raise RuntimeError("Missing primary GPT")
         src.seek(lba * 512)
-        table = src.read(384)
-        if len(table) != 384 or any(table[256:]):
+        table = src.read(count * stride)
+        if len(table) != count * stride or any(table[2 * stride:]):
             raise RuntimeError("Expected only an ESP and the root partition")
         if table[:16] != PARTITION["efi"].bytes_le or table[128:144] != PARTITION[fs].bytes_le:
             raise RuntimeError(f"Expected EFI and freebsd-{fs} partitions")
