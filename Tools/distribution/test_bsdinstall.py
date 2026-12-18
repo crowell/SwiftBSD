@@ -70,6 +70,8 @@ class InstallTests(unittest.TestCase):
             self.assertIn("/usr/freebsd-dist/MANIFEST", script)
             self.assertIn("/boot/efi/efi/boot/" + installer.BOOT[arch], script)
             self.assertIn("swiftbsd-native > /etc/hostname", script)
+            self.assertLess(script.index("mv /boot/loader.efi /boot/loader.freebsd.efi"),
+                            script.index("cp /boot/SwiftBSD.efi /boot/loader.efi"))
             self.assertNotIn(str(self.root), script)
             for sha in (digest, hashlib.sha256(swift).hexdigest(), hashlib.sha256(pe(arch)).hexdigest()):
                 self.assertIn(sha, script)

@@ -94,8 +94,11 @@ DISTRIBUTIONS="base.txz swift.tar"
 #!/bin/sh
 set -e
 test -s /boot/boot1.efi
-cp /boot/loader.efi /boot/loader.freebsd.efi
+# loader.efi can be a hard link to loader_lua.efi. Move the original
+# name out of the way before installing the new executable.
+mv /boot/loader.efi /boot/loader.freebsd.efi
 cp /boot/SwiftBSD.efi /boot/loader.efi
+test ! /boot/loader.efi -ef /boot/loader.freebsd.efi
 test "$(sha256 -q /boot/loader.efi)" = "{app_sha}"
 cp /boot/boot1.efi /boot/efi/efi/boot/{BOOT[arch]}
 cp /boot/boot1.efi /boot/efi/efi/freebsd/loader.efi
