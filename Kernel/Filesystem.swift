@@ -6006,13 +6006,22 @@ struct Filesystem {
     }
 }
 
-#if NETWORK && LOCAL_SOCKETS
+#if NETWORK
 extension Filesystem {
     func suppressesSignal(_ descriptor: UInt64) -> Bool {
-        guard case .local(let index, _, _) = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return false }
-        return Table.access { $0.local.suppressesSignal(index) }
+        switch node(Int(Int32(truncatingIfNeeded: descriptor))) {
+        case .inet(let index, _, _): return Network.suppressesSignal(index)
+        #if LOCAL_SOCKETS
+        case .local(let index, _, _): return Table.access { $0.local.suppressesSignal(index) }
+        #endif
+        default: return false
+        }
     }
+}
+#endif
 
+#if NETWORK && LOCAL_SOCKETS
+extension Filesystem {
     // bindat/connectat prepend a signed directory descriptor. Preserve the
     // caller's sockaddr for getsockname even after a rename of the directory.
     private func localPath(_ r: UserFrame, uid: UInt64, pid: UInt64) -> ResultCode? {

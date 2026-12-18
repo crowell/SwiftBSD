@@ -267,7 +267,7 @@ extension NetworkStack {
             if sockets[peer].sctpPeeled { sockets[peer].finReceived = true }
             sctp.associations[i] = nil
         }
-        sockets[index] = NetworkSocket()
+        reclaim(index)
     }
 
     private mutating func peel(_ index: Int, id: UInt32) -> ResultCode {

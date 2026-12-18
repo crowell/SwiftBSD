@@ -63,6 +63,7 @@ struct NetworkTests {
 
     static func main() {
         frames()
+        capacity()
         datagrams()
         tcp()
         sctp()
@@ -73,6 +74,43 @@ struct NetworkTests {
         InterfacesTests.run()
         #endif
         print("IPv4, ICMP, UDP, TCP, local SCTP and FreeBSD socket tests passed")
+    }
+
+    static func capacity() {
+        var net = NetworkStack()
+        precondition(net.driver.start())
+        let count = net.sockets.count
+        #if XFCE && PACKAGES
+        precondition(count >= 32 && net.sockets[0].bytes.count >= 32768)
+        #endif
+        for i in 0..<count {
+            precondition(net.open(type: 2, protocolNumber: 0, uid: 0) == .value(UInt64(i)))
+        }
+        precondition(net.open(type: 1, protocolNumber: 0, uid: 0) == .error(55))
+        // Exercise service and receive at the highest slot, with all other
+        // endpoints closed. Reopen the slot after a close with pending I/O.
+        let last = count - 1
+        for i in 0..<last { net.release(i) }
+        UserSpace.put(16, 0x0100_007f_394a_0210)
+        let bind = UserFrame(x1: 16, x2: 16, x8: 104)
+        precondition(net.call(bind, index: last, nonblocking: true) == .value(0))
+        let send = UserFrame(x1: 64, x2: 8, x4: 16, x5: 16, x8: 133)
+        UserSpace.put(64, 0x1234_5678_9abc_def0)
+        net.sockets[last].head = net.sockets[last].bytes.count - 3
+        precondition(net.call(send, index: last, nonblocking: true) == .value(8))
+        precondition(net.service(now: 1) && net.sockets[last].available == 8)
+        let read = UserFrame(x1: 96, x2: 8, x8: 3)
+        precondition(net.call(read, index: last, nonblocking: true) == .value(8))
+        precondition(UserSpace.get(96) == UserSpace.get(64))
+        precondition(net.call(send, index: last, nonblocking: true) == .value(8))
+        net.release(last)
+        for i in 0..<last {
+            precondition(net.open(type: 1, protocolNumber: 0, uid: 0) == .value(UInt64(i)))
+        }
+        precondition(net.open(type: 1, protocolNumber: 0, uid: 0) == .error(55))
+        precondition(net.service(now: 2))
+        precondition(net.open(type: 1, protocolNumber: 0, uid: 0) == .value(UInt64(last)))
+        precondition(net.sockets[last].available == 0)
     }
 
     static func frames() {
@@ -383,6 +421,9 @@ struct NetworkTests {
         UserSpace.put(16, 0x0100_007f_394a_0210) // 127.0.0.1:19001
         precondition(call(listener, bind) == .value(0))
         precondition(call(listener, accept) == .error(22))
+        UserSpace.put(128, 1)
+        let set = UserFrame(x1: 0xffff, x2: 0x800, x3: 128, x4: 4, x8: 105)
+        precondition(call(listener, set) == .value(0))
         precondition(call(listener, listen) == .value(0))
         precondition(call(listener, accept) == .error(35))
         MACInterface.active = MACInterface(loopback: 0)
@@ -404,6 +445,11 @@ struct NetworkTests {
         let accept4 = UserFrame(x1: 64, x2: 32, x3: 0x3000_0000, x8: 541)
         guard case .value(let accepted) = call(listener, accept4) else { fatalError("accept4") }
         let child = Int(accepted)
+        UserSpace.put(136, 4)
+        let get = UserFrame(x1: 0xffff, x2: 0x800, x3: 128, x4: 136, x8: 118)
+        precondition(call(child, get) == .value(0) && UserSpace.get(128, 4) == 0x800)
+        precondition(call(first, get) == .value(0) && UserSpace.get(128, 4) == 0)
+        precondition(call(child, set) == .value(0) && !net.sockets[child].noSignal)
         precondition(UserSpace.get(32, 4) == 16 && UserSpace.get(64, 2) == 0x0210)
         precondition(UserSpace.get(66, 2) == UInt16(net.sockets[first].local.port).byteSwapped)
         precondition(UserSpace.get(68, 4) == 0xffff_ffff && net.sockets[listener].poll(5) == 0)
@@ -419,13 +465,14 @@ struct NetworkTests {
         UserSpace.put(124, 8)
         precondition(call(first, UserFrame(x1: 100, x2: 2, x8: 121)) == .error(14))
         precondition(call(child, read) == .error(35))
-        for _ in 0..<8 { precondition(call(first, write) == .value(2048)) }
+        let blocks = net.sockets[child].bytes.count / 2048
+        for _ in 0..<blocks { precondition(call(first, write) == .value(2048)) }
         precondition(net.sockets[first].poll(4) == 0 && call(first, write) == .error(35))
         precondition(call(child, read) == .value(2048) && net.sockets[first].poll(4) == 4)
         precondition(call(first, write) == .value(2048)) // wrap into freed space
         precondition(call(first, UserFrame(x1: 1, x8: 134)) == .value(0))
         precondition(call(first, write) == .error(32))
-        for _ in 0..<8 { precondition(call(child, read) == .value(2048)) }
+        for _ in 0..<blocks { precondition(call(child, read) == .value(2048)) }
         precondition(call(child, read) == .value(0))
         precondition(call(child, write) == .value(2048))
         net.release(child)

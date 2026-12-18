@@ -24,23 +24,19 @@ extension NetworkStack {
         let source = NetworkAddress(ip: NetworkAddress.loopback, port: sockets[client].local.port)
         guard source != address else { return .error(48) }
         var ready: Int?
-        var free: Int?
-        for i in 0..<sockets.count {
-            if sockets[i].proto == 0 { free = i; continue }
-            if sockets[i].proto != 6 { continue }
+        for i in 0..<sockets.count where sockets[i].proto == 6 {
             if sockets[i].local == source && sockets[i].peer == address { return .error(48) }
             if sockets[i].tcp == .listening && sockets[i].local == address &&
                sockets[i].pendingCount < sockets[i].backlog { ready = i }
         }
         guard let listener = ready else { return .error(61) }
-        guard let child = free else { return .error(55) }
         let owner = sockets[listener].owner
+        guard let child = allocate(6, uid: owner) else { return .error(55) }
+        let noSignal = sockets[listener].noSignal
         let reuse = sockets[listener].reusePort
         let position = sockets[listener].pendingCount
 
-        sockets[child] = NetworkSocket()
-        sockets[child].proto = 6
-        sockets[child].owner = owner
+        sockets[child].noSignal = noSignal
         sockets[child].reusePort = reuse
         sockets[child].attach(local: address, peer: source, index: client)
         sockets[client].attach(local: source, peer: address, index: child)
@@ -76,14 +72,14 @@ extension NetworkStack {
                     sockets[client].loopPeer = nil
                     sockets[client].fail(54) // ECONNRESET
                 }
-                sockets[child].proto = 0
+                reclaim(child)
             }
         } else if let peer = sockets[index].loopPeer {
             sockets[peer].loopPeer = nil
             sockets[peer].finReceived = true
             sockets[peer].writeClosed = true
         }
-        sockets[index].proto = 0
+        reclaim(index)
     }
 
     mutating func updateLocalWindow(_ index: Int) {
@@ -124,7 +120,7 @@ private extension NetworkSocket {
             let length = min(Int(vector.size), n - copied)
             if length == 0 { continue }
             guard UserSpace.read(vector.address, UInt64(length), { source -> Void in
-                for j in 0..<length { bytes[(head + used + copied + j) % bytes.count] = source[j] }
+                appendBytes(source, offset: copied)
             }) != nil else { return .error(14) }
             copied += length
         }

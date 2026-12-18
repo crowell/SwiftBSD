@@ -1399,7 +1399,7 @@ struct Scheduler {
                 if case .error(32) = result {
                     let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
                                    (r.x8 == 28 && r.x2 & 0x20000 != 0) // MSG_NOSIGNAL
-                    #if NETWORK && LOCAL_SOCKETS
+                    #if NETWORK
                     if !noSignal && !task.process.fs.suppressesSignal(r.x0) { task.process.signals.post(13) }
                     #else
                     if !noSignal { task.process.signals.post(13) }

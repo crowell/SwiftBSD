@@ -118,7 +118,7 @@ struct NetworkIO {
             let n = min(vectors[i].size, UInt64(length - offset))
             if n == 0 { continue }
             guard UserSpace.write(vectors[i].address, n, { bytes in
-                for j in 0..<bytes.count { bytes[j] = socket.bytes[(socket.head + offset + j) % socket.bytes.count] }
+                socket.readBytes(&bytes, offset: offset)
             }) else { return false }
             offset += Int(n)
         }
@@ -164,6 +164,7 @@ extension NetworkSocket {
                 ttl = UInt8(value)
             case (0xffff, 0x200) where proto != 1: reusePort = value != 0
             case (0xffff, 0x400) where proto != 6: timestamp = value != 0
+            case (0xffff, 0x800): noSignal = value != 0 // SO_NOSIGPIPE
             case (0xffff, 0x1017) where proto != 6:
                 guard value == 3 || value == 0 else { return .error(22) }
                 monotonic = value == 3
@@ -180,6 +181,7 @@ extension NetworkSocket {
         case (0xffff, 0x1012) where tcp == .listening: value = UInt64(pendingCount)
         case (0xffff, 0x1013) where tcp == .listening: value = 0
         case (0xffff, 0x400): value = timestamp ? 1 : 0
+        case (0xffff, 0x800): value = noSignal ? 0x800 : 0
         case (0xffff, 0x1001) where tcp == .loopback: value = UInt64(bytes.count)
         case (0xffff, 0x1001): value = proto == 6 ? 1460 : proto == 17 ? 1472 : 1480
         case (0xffff, 0x1002): value = UInt64(bytes.count)

@@ -12,6 +12,7 @@ struct NetworkSocket {
     var proto: UInt8 = 0
     var owner: UInt64 = 0
     var reusePort = false
+    var noSignal = false
     var local = NetworkAddress()
     var peer = NetworkAddress()
     var ttl: UInt8 = 64
@@ -21,7 +22,12 @@ struct NetworkSocket {
     var writeClosed = false
     var detached = false
     var error: UInt64 = 0
+    #if XFCE && PACKAGES
+    // Hold an entire 16 KiB TLS record plus framing and authentication tag.
+    var bytes = InlineArray<32768, UInt8>(repeating: 0)
+    #else
     var bytes = InlineArray<16384, UInt8>(repeating: 0)
+    #endif
     var head = 0
     var used = 0
     var messages = InlineArray<8, Datagram>(repeating: Datagram())
@@ -79,8 +85,24 @@ struct NetworkSocket {
                 source: source, size: n, timestamp: now, arrived: SystemInfo.realtime)
             queued += 1
         }
-        for i in 0..<n { bytes[(head + used + i) % bytes.count] = packet.bytes[start + i] }
+        appendBytes(packet.bytes.span.extracting(start..<packet.count), offset: 0)
         used += n
+    }
+
+    // Split only at the ring boundary, avoiding a modulo for every byte.
+    // The caller publishes the new length after all vectors succeed.
+    mutating func appendBytes(_ source: Span<UInt8>, offset: Int) {
+        let tail = (head + used + offset) % bytes.count
+        let first = min(source.count, bytes.count - tail)
+        for i in 0..<first { bytes[tail + i] = source[i] }
+        for i in first..<source.count { bytes[i - first] = source[i] }
+    }
+
+    func readBytes(_ target: inout MutableSpan<UInt8>, offset: Int) {
+        let start = (head + offset) % bytes.count
+        let first = min(target.count, bytes.count - start)
+        for i in 0..<first { target[i] = bytes[start + i] }
+        for i in first..<target.count { target[i] = bytes[i - first] }
     }
 
     mutating func consume(_ length: Int) {

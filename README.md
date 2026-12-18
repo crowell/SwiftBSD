@@ -462,9 +462,11 @@ temporary services to host loopback and resolve a test name inside the guest.
   snapshots. UFS, ZFS, a writable root, unrestricted package installation
   and persistent user accounts still need work.
 * IPv4 is static at `10.0.2.15/24` with gateway `10.0.2.2` and QEMU DNS
-  at `10.0.2.3`. The stack has eight sockets, TCP clients, guest-loopback
-  listeners, UDP and ICMP. Interface reporting is read-only. IPv6, IP
-  fragmentation and general network services are unsupported.
+  at `10.0.2.3`. The Xfce packages profile has 32 IPv4 sockets with 32 KiB
+  receive buffers. Other profiles have eight sockets with 16 KiB buffers.
+  TCP clients, guest-loopback listeners, UDP and ICMP are available.
+  Interface reporting is read-only. IPv6, IP fragmentation and general
+  network services are unsupported.
 * FreeBSD compatibility remains partial. Threads, SMP, kqueue, Capsicum,
   jails, descriptor passing, job control and device support have gaps.
   Some programs, including Casper-dependent tools, still fail. Physical

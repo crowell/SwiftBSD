@@ -61,7 +61,7 @@ clean:
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
 .build/test-Filesystem .build/test-PackageDisk .build/test-PackagePool .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/TimerFD.swift Kernel/SysVSemaphores.swift Kernel/PosixMQ.swift Kernel/PosixSHM.swift Kernel/FrameAllocator.swift Kernel/ProcessSlots.swift Kernel/AccessControl.swift Kernel/Capsicum.swift Kernel/MountRequest.swift
 .build/test-Credentials .build/test-Filesystem .build/test-PackageDisk .build/test-PackagePool .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/MACLabel.swift
-.build/test-Network .build/test-LocalStreams .build/test-LocalStreams-XFCE .build/test-KernelModules .build/test-SystemInfo .build/test-UserMutex: Kernel/MACInterface.swift
+.build/test-Network .build/test-Network-Packages .build/test-LocalStreams .build/test-LocalStreams-XFCE .build/test-KernelModules .build/test-SystemInfo .build/test-UserMutex: Kernel/MACInterface.swift
 .build/test-UserMutex: Kernel/SystemInfo.swift Kernel/FrameAllocator.swift
 test: .build/test-KernelModules .build/test-ProcessInfo-XFCE
 .build/test-ProcessInfo-XFCE: Tests/ProcessInfoTests.swift Kernel/ProcessInfo.swift Kernel/ProcessSlots.swift | .build
@@ -362,11 +362,13 @@ test-local: .build/test-LocalStreams .build/test-LocalStreams-XFCE
 	.build/test-LocalStreams-XFCE
 test: test-local
 
-.build/test-Network: Tests/NetworkTests.swift Tests/InterfacesTests.swift Kernel/Interfaces.swift $(wildcard Kernel/Network*.swift) | .build
+.build/test-Network-Packages: SAFE += -O -DXFCE -DPACKAGES
+.build/test-Network .build/test-Network-Packages: Tests/NetworkTests.swift Tests/InterfacesTests.swift Kernel/Interfaces.swift $(wildcard Kernel/Network*.swift) | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -DNETWORK -DINTERFACES -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-network check-network check-system check-desktop
-test-network: .build/test-Network
-	$<
+test-network: .build/test-Network .build/test-Network-Packages
+	.build/test-Network
+	.build/test-Network-Packages
 test: test-network
 check-network: test-network
 	$(MAKE) smoke-network
@@ -564,6 +566,18 @@ smoke-nlm-x86_64:
 check-nlm: smoke-nlm smoke-nlm-x86_64
 	python3 -B Tools/abi/reference.py arm64 --image .build/nlm.img $(REFERENCE_FLAGS)
 	python3 -B Tools/abi/reference.py amd64 --image .build/x86_64/nlm.img $(REFERENCE_FLAGS)
+
+.PHONY: check-nosignal smoke-nosignal smoke-nosignal-x86_64
+.build/nosignal.img: Tests/threads.py Tests/nosignal.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+	python3 Tests/threads.py build-nosignal $(CLANG) .build/base.txz $@
+smoke-nosignal: override NET = -netdev user,id=net0,restrict=on
+smoke-nosignal: .build/net.elf .build/nosignal.img $(QEMU_DEP)
+	python3 Tests/threads.py run-nosignal $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET)
+smoke-nosignal-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-nosignal
+check-nosignal: smoke-nosignal smoke-nosignal-x86_64
+	python3 -B Tools/abi/reference.py arm64 --image .build/nosignal.img $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 --image .build/x86_64/nosignal.img $(REFERENCE_FLAGS)
 
 .PHONY: check-sctp smoke-sctp smoke-sctp-x86_64
 .build/sctp.img: Tests/threads.py Tests/sctp.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue

@@ -252,6 +252,13 @@ smoke-nlm: override NET = -netdev user,id=net0,restrict=on
 smoke-nlm: $(OUT)/Net.img $(OUT)/nlm.img $(MACHINE)
 	python3 Tests/threads.py run-nlm $(X86_DEVICES) $(X86_VOLUME) $(X86_NET)
 
+.PHONY: smoke-nosignal
+$(OUT)/nosignal.img: Tests/threads.py Tests/nosignal.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build-nosignal $(CLANG) $(OUT)/base.txz $@
+smoke-nosignal: override NET = -netdev user,id=net0,restrict=on
+smoke-nosignal: $(OUT)/Net.img $(OUT)/nosignal.img $(MACHINE)
+	python3 Tests/threads.py run-nosignal $(X86_DEVICES) $(X86_VOLUME) $(X86_NET)
+
 .PHONY: smoke-sctp
 $(OUT)/sctp.img: Tests/threads.py Tests/sctp.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
 	python3 Tests/threads.py build-sctp $(CLANG) $(OUT)/base.txz $@

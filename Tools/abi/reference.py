@@ -99,7 +99,7 @@ def select_probes(cpu, volumes, only):
     # testing a subset. Renamed volumes must still contain one complete suite.
     producer = runpy.run_path(str(ROOT / "Tests/threads.py"))
     suites = {key.lower() + ".img": {name for name, _ in producer[key]}
-              for key in ("ABI", "THREADS", "IPC", "RCTL", "SCTP", "BIBA", "NLM")}
+              for key in ("ABI", "THREADS", "IPC", "RCTL", "SCTP", "BIBA", "NLM", "NOSIGNAL")}
     probes = {}
     for volume in volumes:
         extra = programs(volume, cpu)

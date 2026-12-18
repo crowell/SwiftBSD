@@ -47,6 +47,7 @@ enum Network {
     static func stopLockService(_ tid: UInt64) -> Bool { access { $0.stopNLM(tid) } }
 
     static func release(_ index: Int) { access { $0.release(index) } }
+    static func suppressesSignal(_ index: Int) -> Bool { access { $0.sockets[index].noSignal } }
     static func poll(_ index: Int, _ events: UInt16) -> UInt16 {
         access { stack in
             if stack.sockets[index].proto == 132 {
@@ -72,7 +73,15 @@ struct NetworkStack {
     var driver = NetworkDriver()
     var sctp = LocalSCTP()
     var manager: LocalNLM?
+    #if XFCE && PACKAGES
+    // Browsers use concurrent streams, DNS sockets and speculative connections.
+    var sockets = InlineArray<32, NetworkSocket>(repeating: NetworkSocket())
+    #else
     var sockets = InlineArray<8, NetworkSocket>(repeating: NetworkSocket())
+    #endif
+    // A detached TCP stream remains active through its final ACK. The hot
+    // service path visits only occupied slots, independent of pool capacity.
+    private var active: UInt32 = 0
     private var neighbors = InlineArray<8, Neighbor>(repeating: Neighbor())
     private var cursor = 0
 
@@ -106,13 +115,23 @@ struct NetworkStack {
             protocolID = 1
         default: return .error(43)
         }
-        for i in 0..<sockets.count where sockets[i].proto == 0 {
-            sockets[i] = NetworkSocket()
-            sockets[i].proto = protocolID
-            sockets[i].owner = uid
-            return .value(UInt64(i))
-        }
-        return .error(55)
+        guard let i = allocate(protocolID, uid: uid) else { return .error(55) }
+        return .value(UInt64(i))
+    }
+
+    mutating func allocate(_ proto: UInt8, uid: UInt64) -> Int? {
+        let i = (~active).trailingZeroBitCount
+        guard i < sockets.count else { return nil }
+        sockets[i] = NetworkSocket()
+        sockets[i].proto = proto
+        sockets[i].owner = uid
+        active |= 1 << i
+        return i
+    }
+
+    mutating func reclaim(_ index: Int) {
+        sockets[index].proto = 0
+        active &= ~(1 << index)
     }
 
     mutating func release(_ index: Int) {
@@ -124,10 +143,10 @@ struct NetworkStack {
             closeLocal(index)
             return
         }
-        if sockets[index].tcp == .connecting { sockets[index].proto = 0; return }
+        if sockets[index].tcp == .connecting { reclaim(index); return }
         sockets[index].detached = true
         sockets[index].finishWrite()
-        if sockets[index].outgoing.count == 0 && !sockets[index].ackNeeded { sockets[index].proto = 0 }
+        if sockets[index].outgoing.count == 0 && !sockets[index].ackNeeded { reclaim(index) }
     }
 
     private mutating func arp(_ packet: NetworkFrame, now: UInt64) {
@@ -201,7 +220,11 @@ struct NetworkStack {
         // specifically bound sockets take priority over wildcards.
         var udp: Int?
         var rank = -1
-        for i in 0..<sockets.count where sockets[i].proto == proto {
+        var candidates = active
+        while candidates != 0 {
+            let i = candidates.trailingZeroBitCount
+            candidates &= candidates &- 1
+            guard sockets[i].proto == proto else { continue }
             let local = sockets[i].local
             let peer = sockets[i].peer
             if local.ip != 0 && local.ip != destination { continue }
@@ -237,7 +260,10 @@ struct NetworkStack {
             else if packet.get(12) == 0x0800 { deliver(&packet, now: now) }
             changed = true
         }
-        for i in 0..<sockets.count where sockets[i].proto != 0 {
+        var pending = active
+        while pending != 0 {
+            let i = pending.trailingZeroBitCount
+            pending &= pending &- 1
             if sockets[i].proto == 132 { continue }
             if sockets[i].tcp == .listening || sockets[i].tcp == .loopback { continue }
             if sockets[i].writeClosed { sockets[i].finishWrite() }
@@ -248,7 +274,7 @@ struct NetworkStack {
                 let local = pending && NetworkAddress(ip: sockets[i].outgoing.get(30, 4)).local
                 if (!wire && sockets[i].ackNeeded) || (pending && !(local ? loop : wire)) {
                     sockets[i].fail(1)
-                    if sockets[i].detached { sockets[i].proto = 0 }
+                    if sockets[i].detached { reclaim(i) }
                     changed = true
                     continue
                 }
@@ -288,7 +314,7 @@ struct NetworkStack {
                 }
             }
             if sockets[i].detached && sockets[i].outgoing.count == 0 && !sockets[i].ackNeeded {
-                sockets[i].proto = 0
+                reclaim(i)
             }
         }
         return changed || !driver.online
