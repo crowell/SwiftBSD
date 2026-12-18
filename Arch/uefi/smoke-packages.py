@@ -83,6 +83,30 @@ EOF""", quiet=True)
     print("PASS keyboard command, Xfce home and quarterly pkg configuration", flush=True)
 
 
+def check_cron(console, reopen):
+    console.run("/etc/rc.d/cron status", b"cron is running as pid ")
+    console.run("mount | grep -q '^tmpfs on /var/cron/tabs (tmpfs' && "
+                "stat -f '%u %Lp' /var/cron/tabs", b"\n0 700\n")
+    console.run("test ! -e /etc/crontab && test ! -e /var/cron/tabs/root && test ! -e /tmp/cron.result")
+    if reopen:
+        return
+    # Edit in place with the release ed(1). Let cron wake on its normal
+    # minute boundary. Only the guest test shell polls once per second.
+    console.run(r"printf 'a\n* * * * * /bin/echo swiftbsd-rc >/tmp/cron.result\n.\nw\nq\n' | "
+                "VISUAL=/bin/ed crontab -e", b"installing new crontab")
+    console.run("crontab -l", b"\n* * * * * /bin/echo swiftbsd-rc >/tmp/cron.result\n")
+    console.run("i=0; while ! test -s /tmp/cron.result && test $i -lt 85; do "
+                "i=$((i+1)); sleep 1; done; grep -qx swiftbsd-rc /tmp/cron.result")
+    logged = console.run("grep 'CMD.*echo swiftbsd-rc' /var/log/cron", quiet=True)
+    # Never accept an echoed command as evidence of daemon execution.
+    record = re.search(rb"(?m)^.* swiftbsd /usr/sbin/cron\[[0-9]+\]: \(root\) "
+                       rb"CMD \(/bin/echo swiftbsd-rc >/tmp/cron\.result\)$", logged)
+    if not record:
+        raise RuntimeError("missing user cron log record")
+    print("PASS", record.group().decode("ascii"))
+    console.run("crontab -fr && test ! -e /var/cron/tabs/root")
+
+
 def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=args.image.parent)))
@@ -121,6 +145,8 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                         b"SwiftBSD desktop ready", timeout=180):
                     raise TimeoutError("rc.local did not start the desktop")
                 print(f"Guest started Xfce before serial login in {time.monotonic() - start:.2f} s")
+            if args.cron and b"Starting cron." not in console.log.splitlines():
+                raise RuntimeError("rc did not start cron before login")
             console.send("root")
             console.until(b"root@swiftbsd:~ # ")
             console.run("test -s /var/run/os-release && test -s /etc/motd && test -s /var/msgs/bounds")
@@ -133,6 +159,8 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                 console.run("test -S /dev/log && logger -p user.notice -t swiftbsd-test rc-logging")
                 console.run("for i in 1 2 3; do grep -q 'swiftbsd-test.*rc-logging' /var/log/messages "
                             "&& break; sleep 1; done; grep -q 'swiftbsd-test.*rc-logging' /var/log/messages")
+            if args.cron:
+                check_cron(console, reopen)
             # Test a normal login before adding launcher environment variables.
             console.run("pkg -vv", b"/usr/share/keys/pkg")
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
@@ -176,6 +204,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm64", action="store_true")
     parser.add_argument("--autostart", action="store_true")
+    parser.add_argument("--cron", action="store_true", help="verify rc cron startup and the private user spool")
     parser.add_argument("--system", action="store_true", help="ARM64 headless system media")
     parser.add_argument("--online-firefox", action="store_true",
                         help="install Firefox from FreeBSD quarterly on a disposable disk and test it after reboot")
@@ -188,6 +217,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not args.arm64 and (args.system or not args.variables or not args.format or args.accel != "tcg"):
         parser.error("x86_64 requires TCG and firmware variables")
+    if args.cron and (not args.autostart or args.online_firefox or args.system):
+        parser.error("--cron requires an offline autostart desktop")
     if args.online_firefox:
         if args.system or not args.autostart:
             parser.error("--online-firefox requires an autostart desktop")

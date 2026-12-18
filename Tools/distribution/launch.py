@@ -104,6 +104,9 @@ def main():
             return
         args = run.parse(["--arch", arch, "--accel", options.accel, "--packages", "--online",
                           "--data-disk", str(disk), "--firefox" if options.firefox else "--apps"])
+        args.cron = manifest.get("cron", False)
+        if args.cron:
+            print("FreeBSD cron enabled. User crontabs are cleared on reboot.", flush=True)
         args.smoke = options.test or options.console
         args.qemu = options.qemu
         args.qemu = run.emulator(args)

@@ -54,11 +54,15 @@ def digest(path):
     return sha.hexdigest()
 
 
-def package(arch, revision, files, output, firmware=None):
+def package(arch, revision, files, output, firmware=None, *, cron=False):
     # Stable order, permissions, and ZIP timestamps for identical inputs.
     manifest = {"format": 1, "arch": arch, "revision": revision, "sha256": {}}
     if firmware:
         manifest["uefi"] = firmware
+    if cron:
+        if not firmware:
+            raise ValueError("cron requires firmware boot")
+        manifest["cron"] = True
     with output.open("xb") as raw:
         raw.write(b"#!/usr/bin/env python3\n")
         with zipfile.ZipFile(raw, "w") as archive:
@@ -87,11 +91,14 @@ def main():
                         help="require two offline boots of a clean installation before saving the bundle")
     parser.add_argument("--uefi", choices=("hvf", "tcg"),
                         help="self-starting GPT guest with this accelerator (requires EDK2 at runtime)")
+    parser.add_argument("--cron", action="store_true", help="UEFI only, enable cron with private volatile tabs")
     parser.add_argument("--qemu", metavar="PATH", help="QEMU system emulator for --test")
     parser.add_argument("--code", metavar="PATH", help="EDK2 firmware image for --uefi with --test")
     parser.add_argument("--variables", metavar="PATH", help="amd64 OVMF variable template for --uefi with --test")
     options = parser.parse_args()
     arch = "x86_64" if options.arch == "amd64" else options.arch
+    if options.cron and not options.uefi:
+        parser.error("--cron requires --uefi")
     if options.uefi == "hvf" and arch != "arm64":
         parser.error("HVF firmware media require ARM64")
     # Host paths belong only to the temporary installation's test launch.
@@ -122,14 +129,16 @@ def main():
         raise ValueError("Install GNU Make")
     media = None
     if options.uefi:
-        target = "packages-arm64-image" if arch == "arm64" else "packages-image"
+        profile = "cron" if options.cron else "packages"
+        target = profile + ("-arm64-image" if arch == "arm64" else "-image")
         flag = "STAGE_FLAGS=" + ("" if options.fetch else "--offline")
         subprocess.run([make, "-f", "Arch/uefi/Makefile", target, "AUTOSTART=1",
                         f"ACCEL={options.uefi}", flag], cwd=ROOT, check=True)
         suffix = "ARM64" if arch == "arm64" else ""
         if options.uefi == "hvf":
             suffix += "-hvf"
-        media = ROOT / f".build/uefi/standalone/XfcePackages{suffix}.img"
+        directory = "cron" if options.cron else "standalone"
+        media = ROOT / f".build/uefi/{directory}/XfcePackages{suffix}.img"
     else:
         mk = [] if arch == "arm64" else ["-f", "Arch/x86_64/Makefile"]
         subprocess.run([make, *mk, *targets(arch)], cwd=ROOT, check=True)
@@ -141,12 +150,14 @@ def main():
     directory = options.output.expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
     variant = f"-uefi-{options.uefi}" if options.uefi else ""
+    if options.cron:
+        variant += "-cron"
     filename = f"SwiftBSD-{run.stage.repository.ABI[arch]}{variant}-{revision}.pyz"
     dest = directory / filename
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         path = Path(tmp) / filename
         print(f"Packaging {arch} desktop in {filename}", flush=True)
-        package(arch, revision, payload(arch, media), path, options.uefi)
+        package(arch, revision, payload(arch, media), path, options.uefi, cron=options.cron)
         checksum = digest(path)
         if options.test:
             trial = Path(tmp) / "desktop"

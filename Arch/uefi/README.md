@@ -138,6 +138,29 @@ guest with external networking disabled. It opens Firefox from the desktop
 terminal, checks a rendered page and opens and closes another tab. Allow
 time for the full dependency download, extraction, verification and reboot.
 
+## Optional cron desktop
+
+The `cron-image` and `cron-arm64-image` targets build a separate standalone
+desktop in `.build/uefi/cron/`. FreeBSD rc mounts a root-only tmpfs at
+`/var/cron/tabs` and starts the stock cron daemon. These images start with
+no scheduled jobs. The release maintenance schedules and atrun entries
+are omitted from this profile. User crontabs disappear at reboot.
+
+With the verified desktop package caches populated, run the tests offline.
+
+```sh
+make -f Arch/uefi/Makefile smoke-cron STAGE_FLAGS=--offline
+make -f Arch/uefi/Makefile smoke-cron-arm64 ACCEL=hvf STAGE_FLAGS=--offline
+```
+
+The smoke test checks daemon status, mount permissions and an empty root
+spool. It uses FreeBSD ed through `crontab -e`, checks `crontab -l`, waits
+for the next minute boundary, verifies job output and the corresponding
+`/var/log/cron` record, then removes the test job. The guest has no public
+network access during this test. To build a matching installer, use
+`python3 Tools/distribution/build.py --arch arm64 --uefi hvf --cron --test`
+or `--arch amd64 --uefi tcg --cron --test`.
+
 ## Physical Intel machines
 
 Only QEMU with OVMF has been tested. The unsigned application needs

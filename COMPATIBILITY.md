@@ -18,8 +18,11 @@ No row implies full conformance.
   and reaches getty, login and a real shell. Several services are disabled.
 * The standalone UEFI desktop also starts FreeBSD newsyslog and
   syslogd with network sockets disabled. Its log files last for one
-  boot. A separate IPC test runs cron with a private tmpfs spool and
-  one local job. The desktop keeps cron disabled.
+  boot. The default desktop keeps cron disabled. The `--cron`
+  installer variant enables stock cron with an empty, private tmpfs
+  spool. Its test installs a regular minute job through `crontab -e`,
+  checks its output and syslog entry and removes it. User crontabs
+  do not survive a reboot. No release maintenance jobs are scheduled.
 * The direct Xfce profile logs in as root via the guest serial console.
   A host launcher starts Xorg, D-Bus and Xfce. The standalone UEFI
   installer starts them from FreeBSD's rc.local as root before serial

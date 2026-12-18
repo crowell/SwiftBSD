@@ -83,6 +83,17 @@ records local messages in `/var/log/messages` for the current boot.
 The UEFI `--test` command also exercises the keyboard and verifies that
 the graphical shell can use the quarterly package configuration offline.
 
+## Optional cron profile
+
+UEFI installers with `-cron-` in their filename start FreeBSD cron at boot.
+Run `crontab -e` in Xfce Terminal to edit root's jobs, `crontab -l` to list
+them and `tail /var/log/cron` to check execution. The initial profile omits
+the release maintenance schedules. The private user spool is in memory
+and **crontabs disappear on reboot**. To keep a copy, run
+`crontab -l > "$HOME/crontab.saved"` before shutting down. Review the saved
+file before restoring it with `crontab "$HOME/crontab.saved"`. Jobs run
+with root privileges in the guest.
+
 ## Identify the desktop components
 
 In the guest, `/usr/local/share/swiftbsd/packages.json` lists the source

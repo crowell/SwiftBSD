@@ -1,6 +1,14 @@
 # From the repository root: make -f Arch/uefi/Makefile run
 # Distinct directories keep the embedded BASE_BYTES tied to its image.
-ifeq ($(AUTOSTART),1)
+ifeq ($(CRON),1)
+ifeq ($(ONLINE_FIREFOX),1)
+$(error CRON cannot use online package installation)
+endif
+OUT := .build/uefi/cron
+PACKAGE_VOLUME := xfce-cron.img
+SESSION := --autostart --cron
+SMOKE_FLAGS := $(SESSION)
+else ifeq ($(AUTOSTART),1)
 OUT := .build/uefi/standalone
 PACKAGE_VOLUME := xfce-boot.img
 SESSION := --autostart
@@ -32,6 +40,10 @@ CPU := max,-avx,-fsgsbase
 all: $(OUT)/esp/$(APP)
 image: $(OUT)/SwiftBSD.img
 world-image: $(OUT)/Full.img
+.PHONY: cron-image cron-arm64-image smoke-cron smoke-cron-arm64
+cron-image cron-arm64-image smoke-cron smoke-cron-arm64:
+	$(MAKE) -f Arch/uefi/Makefile CRON=1 $(subst cron,packages,$@)
+
 .PHONY: packages-image
 packages-image: $(OUT)/XfcePackages.img
 

@@ -140,11 +140,44 @@ class Probe(unittest.TestCase):
         self.assertIn(b'newsyslog_enable="YES"', services)
         self.assertIn(b'syslogd_enable="YES"', services)
         self.assertIn(b'syslogd_flags="-ss"', services)
+        self.assertNotIn(b'cron_enable="YES"', services)
         self.assertIn(b"xfce4-session", contents(script))
         self.assertIn(b"/data/home", contents(script))
         self.assertIn(b"pkg install", contents(b"/usr/local/share/swiftbsd/index.html"))
         self.assertEqual(XORG_CONFIG.encode(), contents(b"/usr/local/etc/X11/swiftbsd.conf"))
 
+
+    def test_cron_profile(self):
+        def fixture():
+            nodes = {}
+            for path in (b"/usr", b"/etc", b"/etc/cron.d", b"/usr/local/etc/cron.d", b"/var/cron/tabs"):
+                item = tarfile.TarInfo("." + path.decode())
+                item.type = tarfile.DIRTYPE
+                nodes[path] = stage.BASE["Node"](item)
+            for path in (b"/etc/crontab", b"/etc/cron.d/at", b"/usr/local/etc/cron.d/other",
+                         b"/var/cron/tabs/root", b"/usr/sbin/cron", b"/etc/rc.d/cron"):
+                nodes[path] = stage.BASE["Node"](tarfile.TarInfo("." + path.decode()))
+            return nodes
+
+        original = fixture()
+        ordinary = original.copy()
+        stage.desktop_config(ordinary, io.BytesIO(), autostart=True)
+        self.assertTrue(original.keys() <= ordinary.keys())
+        nodes = original.copy()
+        output = io.BytesIO()
+        stage.desktop_config(nodes, output, autostart=True, cron=True)
+        self.assertEqual(original.keys() - nodes.keys(), {
+            b"/etc/crontab", b"/etc/cron.d/at", b"/usr/local/etc/cron.d/other", b"/var/cron/tabs/root"})
+        services = nodes[b"/etc/rc.conf.local"]
+        self.assertIn(b'cron_enable="YES"', output.getvalue()[services.start:services.start + services.size])
+        self.assertIs(nodes[b"/usr/sbin/cron"], original[b"/usr/sbin/cron"])
+        self.assertIs(nodes[b"/etc/rc.d/cron"], original[b"/etc/rc.d/cron"])
+        with self.assertRaisesRegex(ValueError, "requires a standalone desktop"):
+            stage.desktop_config(fixture(), io.BytesIO(), cron=True)
+        unsafe = fixture()
+        unsafe[b"/var/cron/tabs"].member.type = tarfile.SYMTYPE
+        with self.assertRaisesRegex(ValueError, "unexpected cron directory"):
+            stage.desktop_config(unsafe, io.BytesIO(), autostart=True, cron=True)
 
     def test_cached_images(self):
         tested = 0

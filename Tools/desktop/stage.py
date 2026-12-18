@@ -114,7 +114,9 @@ def append_member(nodes, output, archive, item, machine, desktop=False):
     output.write(payload)
 
 
-def desktop_config(nodes, output, autostart=False, *, provenance=None):
+def desktop_config(nodes, output, autostart=False, *, provenance=None, cron=False):
+    if cron and not autostart:
+        raise ValueError("cron requires a standalone desktop")
     # Guest-only settings for an ephemeral, single-user workstation.
     # FreeBSD pkg normally populates its MIME database with an install-time
     # trigger. Keep only the essential image formats used by GTK here.
@@ -191,6 +193,17 @@ def desktop_config(nodes, output, autostart=False, *, provenance=None):
                                        b'syslogd_flags="-ss"\n')
         files["/etc/rc.local"] = (b"/bin/sh /usr/local/etc/swiftbsd-session.sh "
                                   b"</dev/null >/tmp/swiftbsd-session.log 2>&1 &\n")
+    if cron:
+        # Only user crontabs should run in this profile. Disable stock
+        # maintenance and atrun without changing the release archive.
+        for root in (b"/etc/cron.d", b"/usr/local/etc/cron.d", b"/var/cron/tabs"):
+            if root in nodes and not nodes[root].member.isdir():
+                raise ValueError(f"unexpected cron directory: {root}")
+            for path in list(nodes):
+                if path.startswith(root + b"/"):
+                    del nodes[path]
+        nodes.pop(b"/etc/crontab", None)
+        files["/etc/rc.conf.local"] += b'cron_enable="YES"\n'
     for filename, data in files.items():
         path = filename.encode("ascii")
         if path in nodes or len(data) > 65536:
@@ -205,7 +218,7 @@ def desktop_config(nodes, output, autostart=False, *, provenance=None):
         output.write(data)
 
 
-def image(abi, directory, rows, output, desktop=False, packages=None, autostart=False):
+def image(abi, directory, rows, output, desktop=False, packages=None, autostart=False, *, cron=False):
     machine, release = MACHINES[abi]
     with release.open("rb") as source:
         digest = hashlib.sha256()
@@ -227,13 +240,15 @@ def image(abi, directory, rows, output, desktop=False, packages=None, autostart=
         # The same volume supports single-user and multiuser kernels. Site
         # files are additions to the pinned release, never replacements.
         config = BASE["site_files"](PROJECT / "Config", release, directory / "xfce.img")
+        if cron:
+            config["fstab"] += b"\ntmpfs /var/cron/tabs tmpfs rw,mode=0700 0 0\n"
         BASE["add_site"](nodes, output, config)
         # Record the exact inputs whose bytes were checked above. Do not
         # infer installed packages from the base image or populate pkg's DB.
         provenance = {"abi": abi, "base_sha256": digest.hexdigest(),
                       "packages": [{k: row[k] for k in ("name", "origin", "version", "sum")}
                                    for row in rows.values()]}
-        desktop_config(nodes, output, autostart, provenance=provenance)
+        desktop_config(nodes, output, autostart, provenance=provenance, cron=cron)
         for name in ("xfdesktop", "xfsettingsd", "xfce4-appfinder", "Thunar", "thunar",
                      "iceauth", "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "gdbus",
                      "xwininfo", "xprop", "mousepad", "xfce4-terminal", "dillo", "dpid", "dpidc", "xfce4-settings-manager", "fc-match", "gsettings"):
@@ -264,7 +279,10 @@ def main():
     parser.add_argument("--packages", action="store_true", help="add a pkg-static repository to Xfce")
     parser.add_argument("--include", action="append", default=[], help="include another verified FreeBSD package")
     parser.add_argument("--autostart", action="store_true", help="launch Xfce from guest rc.local in a separate image")
+    parser.add_argument("--cron", action="store_true", help="enable cron with a private volatile user spool")
     args = parser.parse_args()
+    if args.cron and not args.autostart:
+        parser.error("--cron requires --autostart")
     if args.autostart and not args.packages:
         parser.error("--autostart requires --packages --xfce --image")
     if (args.packages and not (args.xfce and args.image)) or (args.include and not args.packages):
@@ -277,12 +295,15 @@ def main():
     chosen = repository.stage(directory, abi, plan=not args.image, offline=args.offline,
                               expected=args.catalog_sha256, desktop=args.xfce)
     if args.image:
-        destination = directory / ("xfce-boot.img" if args.autostart else "xfce-pkg.img" if args.packages else "xfce.img" if args.xfce else "probe.img")
+        destination = directory / ("xfce-cron.img" if args.cron else
+                                   "xfce-boot.img" if args.autostart else "xfce-pkg.img" if args.packages else
+                                   "xfce.img" if args.xfce else "probe.img")
         with tempfile.TemporaryDirectory(dir=directory) as work:
             pending = Path(work) / "probe.img"
             with pending.open("wb") as output:
                 count, size = image(abi, directory, chosen, output, args.xfce,
-                                    (args.include, not args.offline) if args.packages else None, args.autostart)
+                                    (args.include, not args.offline) if args.packages else None,
+                                    args.autostart, cron=args.cron)
             pending.replace(destination)
         print(f"{destination} contains {count} entries, {size} bytes")
 
