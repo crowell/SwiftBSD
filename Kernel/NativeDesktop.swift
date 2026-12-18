@@ -16,6 +16,36 @@ enum NativeDesktop {
     nonisolated(unsafe) private static var data = 0
     nonisolated(unsafe) private static var shadow = 0
 
+    // Only descend into boot-image directories observed while walking
+    // their physical parent. The rest are provided solely by the EFI
+    // payload until the first package installs a child into one.
+    nonisolated(unsafe) private static var present = UserSpace.SharedPages()
+    private static func seen(_ base: Int) -> Bool {
+        unsafe present.withChunk(at: base, count: 1) { $0[0] == 1 } == true
+    }
+    private static func mark(_ base: Int) {
+        let one = InlineArray<1, UInt8>(repeating: 1)
+        precondition(unsafe present.writeChunk(at: base, bytes: one.span))
+    }
+    private static func ensure(_ base: Int) -> Bool {
+        var ancestors = InlineArray<64, Int>(repeating: 0)
+        var index = base
+        var count = 0
+        while !seen(index) {
+            guard count < ancestors.count, let info = BaseImage.stat(index),
+                  info.parent < index, DataVolume.localParent(index) != nil else { return false }
+            ancestors[count] = index
+            count += 1
+            index = info.parent
+        }
+        while count > 0 {
+            count -= 1
+            guard NativeFiles.materialize(ancestors[count]) else { return false }
+            mark(ancestors[count])
+        }
+        return true
+    }
+
     static func changed(_ i: Int) { unsafe slots[i].dirty = true }
     static func reuse(_ i: Int) {
         if node(i) != 0 { unsafe slots[i].recycled = true }
@@ -39,7 +69,7 @@ enum NativeDesktop {
     private static func scan(_ source: Int, parent: Int, end: inout Int,
                              files: inout Files) -> Bool {
         var success = true
-        let complete = NativeFiles.visit(source) { name, id in
+        let complete = NativeFiles.visit(source, pinned: mark) { name, id in
             if parent == -4 && name.equals(".swiftbsd") { return true }
             guard let info = NativeFiles.stat(id), info.size <= DataVolume.maxFileSize,
                   end < DataVolume.slots.upperBound else { success = false; return false }
@@ -86,6 +116,10 @@ enum NativeDesktop {
               let overrides = NativeFiles.lookup(root, ".swiftbsd".utf8Span.span), directory(overrides),
               let protection = NativeFiles.stat(overrides), protection.uid == 0,
               protection.mode & 0o077 == 0 else { return nil }
+        guard let usr = BaseImage.lookup(BaseImage.root, "usr".utf8Span.span),
+              let local = BaseImage.lookup(usr, "local".utf8Span.span),
+              unsafe present.resize((BaseImage.count + 4095) / 4096) else { return nil }
+        mark(local)
         unsafe data = root
         unsafe shadow = overrides
         var end = DataVolume.firstSlot
@@ -94,7 +128,7 @@ enum NativeDesktop {
         // Scan newly installed leaves in directories supplied by the
         // boot image, then walk newly created subtrees breadth first.
         for base in 0..<BaseImage.count {
-            guard let info = BaseImage.stat(base), info.mode & 0o170000 == 0o040000,
+            guard seen(base), let info = BaseImage.stat(base), info.mode & 0o170000 == 0o040000,
                   let parent = DataVolume.localParent(base) else { continue }
             if !scan(base, parent: parent, end: &end, files: &files) { return nil }
         }
@@ -147,7 +181,10 @@ enum NativeDesktop {
         if slot == -4 { return unsafe data }
         if slot <= -7 {
             if DataVolume.accountParent(slot) { return unsafe shadow }
-            return -7 - slot
+            let base = -7 - slot
+            // Service state in /var has physical parents from base.txz.
+            if DataVolume.localParent(base) == nil { return base }
+            return ensure(base) ? base : 0
         }
         return slot >= DataVolume.firstSlot ? bound(slot) : 0
     }

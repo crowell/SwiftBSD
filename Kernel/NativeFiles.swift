@@ -312,13 +312,15 @@ extension NativeFiles {
     }
 
     @discardableResult
-    static func visit(_ parent: Int, _ body: (Span<UInt8>, Int) -> Bool) -> Bool {
+    static func visit(_ parent: Int, pinned: (Int) -> Void = { _ in },
+                      _ body: (Span<UInt8>, Int) -> Bool) -> Bool {
         guard active else { return false }
         var valid = true
         if let fs = unsafe ufs {
             guard let dir = directory(parent, on: fs) else { return false }
             let complete = fs.visit(dir) { name, number in
-                if name.equals(".") || name.equals("..") || BaseImage.lookup(parent, name) != nil { return true }
+                if name.equals(".") || name.equals("..") { return true }
+                if let base = BaseImage.lookup(parent, name) { pinned(base); return true }
                 if let i = find(parent, name) { return body(name, i) }
                 guard let file = fs.stat(number), file.regular || file.directory || file.symlink,
                       let i = register(name, metadata(file, parent), generation: file.generation) else {
@@ -332,7 +334,8 @@ extension NativeFiles {
         // Finish walking the pool before the caller can re-enter it.
         guard BaseImage.path(parent, { path in
             unsafe pool?.visit(in: path, read: VirtioBlock.readRoot) { name, file in
-                if BaseImage.lookup(parent, name) != nil || find(parent, name) != nil { return true }
+                if let base = BaseImage.lookup(parent, name) { pinned(base); return true }
+                if find(parent, name) != nil { return true }
                 valid = register(name, metadata(file, parent)) != nil
                 return valid
             } == true
@@ -502,6 +505,23 @@ extension NativeFiles {
     }
 
     #if XFCE && PACKAGES
+    // Use the same directory key as the boot cache. The physical directory
+    // must not also appear as a second, independently editable vnode.
+    static func materialize(_ index: Int) -> Bool {
+        guard let info = BaseImage.stat(index), DataVolume.localParent(index) != nil,
+              info.mode & 0o170000 == 0o040000, !owns(index) else { return false }
+        return BaseImage.path(index) { path in
+            var start = path.count
+            while start > 0 && path[start - 1] != 47 { start -= 1 }
+            let name = path.extracting(start...)
+            guard BaseImage.lookup(info.parent, name) == index,
+                  let entry = create(info.parent, name, mode: info.mode & 0o777,
+                                     uid: info.uid, gid: info.gid, folder: true) else { return false }
+            unlink(entry, release: true)
+            return true
+        } == true
+    }
+
     static func link(_ i: Int, in parent: Int, _ name: Span<UInt8>) -> Int? {
         guard editable(i, directory: false), let info = stat(i), editable(parent, directory: true),
               space, find(parent, name) == nil else { return nil }
