@@ -2,7 +2,7 @@
 .balign 16
 .global guest_begin, guest_end
 guest_begin:
-#ifndef FULL_BASE
+#if !defined(FULL_BASE) && !defined(WORLD_ONLY)
 .incbin ".build/rescue"
 #endif
 guest_end:

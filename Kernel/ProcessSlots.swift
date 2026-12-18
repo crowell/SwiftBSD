@@ -3,9 +3,14 @@
 #if XFCE
 typealias DescriptorSlots<Element> = InlineArray<256, Element>
 typealias OpenFileSlots<Element> = InlineArray<768, Element>
-typealias ProcessSlots<Element> = InlineArray<32, Element>
 typealias PeerSlots<Element> = InlineArray<384, Element>
+#if PACKAGES
+typealias ProcessSlots<Element> = InlineArray<64, Element>
+typealias ThreadWaitSlots<Element> = InlineArray<448, Element>
+#else
+typealias ProcessSlots<Element> = InlineArray<32, Element>
 typealias ThreadWaitSlots<Element> = InlineArray<416, Element>
+#endif
 #else
 typealias DescriptorSlots<Element> = InlineArray<19, Element>
 typealias OpenFileSlots<Element> = InlineArray<128, Element>

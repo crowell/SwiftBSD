@@ -256,7 +256,7 @@ struct Scheduler {
     private var nfs = NFSControl()
     private var trail = AuditTrail()
     private var accounting = Filesystem.KernelLog()
-    // At most 32 process slots. No scan of inactive timers on the hot path.
+    // At most 64 process slots. No scan of inactive timers on the hot path.
     private var armed: UInt64 = 0
     private var root = 0
     private var uuids = SystemInfo.UUIDGenerator()
@@ -331,7 +331,8 @@ struct Scheduler {
         guard count < parent.process.resources.processLimit else { return .error(35) }
         let pid = parent.process.pid
         for i in (root + 1)..<slots.count where slots[i] == nil && i + 1 != pid {
-            guard spawning || UserSpace.clone(into: i) else { return .error(12) }
+            let prepared = spawning ? UserSpace.reserveProcess(i) : UserSpace.clone(into: i)
+            guard prepared else { return .error(12) }
             // Copy out after cloning the address space, before acquiring
             // any inherited references. Install in the parent only.
             var updated: Filesystem?
@@ -1374,7 +1375,7 @@ struct Scheduler {
                     // VM intact. libc writes the exec error there before exit.
                     if let owner = task.borrowedVM, let slot {
                         UserSpace.activate(owner)
-                        UserSpace.destroy(slot)
+                        UserSpace.resetProcess(slot)
                     }
                     task.complete(failure, r)
                 } else {
@@ -1694,6 +1695,8 @@ struct Scheduler {
     mutating func run(_ process: Process, pc: UInt64, stack: UInt64,
                       environment: inout KernelEnvironment) -> UInt64 {
         defer { trail.close(); accounting.close(); jails.shutdown() }
+        // Timers, procctl and process descriptors each use a bit per PID.
+        precondition(slots.count <= UInt64.bitWidth && UInt64(slots.count) + 100000 < nextID)
         root = Int(process.pid) - 1
         var active = root
         // One queue per process, shared by its threads. Keep these outside

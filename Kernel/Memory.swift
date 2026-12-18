@@ -299,7 +299,8 @@ enum UserSpace {
         RAM.zero(aliasDirectory, page)
         #if PACKAGES && XFCE
         precondition(pool == AnonymousMemory.highStart && poolEnd == Platform.imageStart)
-        precondition(tables + tableBytes * 2 * pidMax <= 0x9000_0000)
+        precondition(tables + tableBytes * 2 * fixedSlots <= 0x9000_0000)
+        precondition(end + tableBytes * 2 * (pidMax - fixedSlots) <= poolEnd)
         let storage = scratch + 4 * page
         let lowFrames = scratch + 5 * page
         let upperFrames = scratch + 6 * page
@@ -474,6 +475,7 @@ enum UserSpace {
     // Leave slots 4 through 7 for upper RAM and the amd64 low frame alias.
     // Place both supervisor views beyond all guest reservations.
     private static let alias: UInt64 = 128 << 30
+    private static let fixedSlots: UInt64 = 32
     #if arch(x86_64)
     private static let tables: UInt64 = 0x8800_0000
     private static let aliasDirectory = scratch + 3 * page
@@ -595,7 +597,7 @@ enum UserSpace {
         precondition(root + (48 << 20) <= pool)
         precondition(poolEnd <= Platform.imageStart)
         precondition(alias + end <= Platform.imageStart || alias >= Platform.imageStart + (1 << 30))
-        for i in 0..<Int(pidMax) { RAM.zero(base(i), 2 * tableBytes) }
+        for i in 0..<Int(pidMax) where hasTables(base(i)) { RAM.zero(base(i), 2 * tableBytes) }
         RAM.zero(zeroPage, page)
         #if arch(arm64)
         precondition(guardMaps + pidMax * guardBytes <= min(tables, root + (4 << 20)))
@@ -610,12 +612,60 @@ enum UserSpace {
         let i = UInt64(index)
         #if !XFCE || !PACKAGES
         if i >= firstSlots { return extraTables + (i - firstSlots) * 2 * tableBytes }
+        #elseif arch(x86_64)
+        // The lower 32 table pairs fit between the base and package cache.
+        // Grow downwards through the identity-mapped tail of the frame
+        // pool on demand, opposite to the allocator's normal scan order.
+        if i >= fixedSlots { return poolEnd - (i - fixedSlots + 1) * 2 * tableBytes }
         #endif
         return tables + i * 2 * tableBytes
     }
 
+    #if XFCE && PACKAGES
+    private static func tableIndex(_ table: UInt64) -> UInt64 {
+        #if arch(x86_64)
+        if table < tables {
+            precondition(table >= end && table < poolEnd)
+            return fixedSlots + (poolEnd - table) / (2 * tableBytes) - 1
+        }
+        #endif
+        return (table - tables) / (2 * tableBytes)
+    }
+    #endif
+
+    // Never read a dormant upper slot during a VM walk. On amd64 its
+    // prospective storage may still belong to an ordinary user mapping.
+    private static func hasTables(_ table: UInt64) -> Bool {
+        #if XFCE && PACKAGES
+        let index = tableIndex(table)
+        return index < fixedSlots || RAM.get(current + 16) & (1 << index) != 0
+        #else
+        return true
+        #endif
+    }
+
+    static func reserveProcess(_ index: Int, preserving: Int = 0) -> Bool {
+        guard free >= preserving else { return false }
+        #if XFCE && PACKAGES
+        if index >= fixedSlots {
+            let table = base(index)
+            precondition(!hasTables(table))
+            #if arch(x86_64)
+            let count = Int(2 * tableBytes / page)
+            guard free - preserving >= count,
+                  unsafe frames.reserveTables(first: frameIndex(table), count: count)
+            else { return false }
+            #endif
+            RAM.zero(table, 2 * tableBytes)
+            RAM.set(current + 16, RAM.get(current + 16) | (1 << index))
+        }
+        #endif
+        return true
+    }
+
     static func activate(_ index: Int) {
         let next = base(index)
+        precondition(hasTables(next))
         if leaves == next { return }
         #if arch(x86_64)
         let userDirectory = high
@@ -675,7 +725,7 @@ enum UserSpace {
     private static let pairCount = (pairPool - pairStart) / (2 * page)
 
     private static func pairHead(_ table: UInt64) -> UInt64 {
-        current + 512 + (table - tables) / (2 * tableBytes) * 8
+        current + 1024 + tableIndex(table) * 8
     }
 
     // Each node holds next, address of the incoming link, VA, and a
@@ -688,6 +738,7 @@ enum UserSpace {
     private static func setupPairs() {
         precondition(tableBytes == block && pairCount < 2048)
         precondition(node(pairPool - page) + 128 <= root + (47 << 20))
+        precondition(boundWord(base(Int(pidMax) - 1)) + 8 <= pairHead(base(0)))
         precondition(pairHead(base(Int(pidMax) - 1)) + 8 <= zeroPage)
         RAM.set(pairPool, pairCount)
         for i in 0..<pairCount {
@@ -804,7 +855,7 @@ enum UserSpace {
     private static let sparseLists = sparseDirectory + 2 * sparseDirectories * page
 
     private static func sparseList(_ table: UInt64) -> UInt64 {
-        sparseLists + (table - tables) / (2 * tableBytes) * sparseSlots * 8
+        sparseLists + tableIndex(table) * sparseSlots * 8
     }
 
     private static func setupSparse() {
@@ -1446,6 +1497,7 @@ enum UserSpace {
         #endif
         for index in 0..<Int(pidMax) {
             let table = base(index)
+            guard hasTables(table) else { continue }
             for i in (AnonymousMemory.lowerBound / page)..<pageCount(table) {
                 if table == leaves && replaced.contains(i * page) { continue }
                 pageOut(table + i * 8)
@@ -1508,12 +1560,13 @@ enum UserSpace {
     // Track its furthest page per process so fork/exec of a small command
     // need only visit the original low pages. Unmap may overestimate.
     private static func boundWord(_ table: UInt64) -> UInt64 {
-        current + 64 + ((table - tables) / (2 * tableBytes)) * 8
+        current + 64 + tableIndex(table) * 8
     }
     #endif
 
     private static func pageCount(_ table: UInt64) -> UInt64 {
         #if PACKAGES && XFCE
+        guard hasTables(table) else { return 0 }
         return max(stackTop / page, RAM.get(boundWord(table)))
         #else
         return end / page
@@ -1572,6 +1625,25 @@ enum UserSpace {
     }
 
     static func destroy(_ index: Int) {
+        let table = base(index)
+        guard hasTables(table) else { return }
+        resetProcess(index)
+        #if XFCE && PACKAGES
+        if index >= fixedSlots {
+            // Unlink all hardware references before returning these frames.
+            if leaves == table { activate(0) }
+            RAM.set(current + 16, RAM.get(current + 16) & ~(1 << index))
+            #if arch(x86_64)
+            unsafe frames.releaseTables(first: frameIndex(table), count: Int(2 * tableBytes / page))
+            #endif
+        }
+        #endif
+    }
+
+    // A failed RFSPAWN exec may be retried while still borrowing the
+    // parent's address space. Keep the reserved slot until child exit.
+    static func resetProcess(_ index: Int) {
+        precondition(hasTables(base(index)))
         discard(base(index))
         #if arch(arm64)
         RAM.zero(guardBase(index), guardBytes)
@@ -1631,7 +1703,7 @@ enum UserSpace {
         eachPair(source) { _, _ in pairs += 1 }
         guard pairs <= RAM.get(pairPool) else { return false }
         #endif
-        guard committedPages(forFork: true) <= free else { return false }
+        guard reserveProcess(index, preserving: committedPages(forFork: true)) else { return false }
         #if arch(arm64)
         RAM.copy(from: guardMap, to: guardBase(index), count: guardBytes)
         #endif

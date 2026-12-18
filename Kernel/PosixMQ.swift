@@ -1,11 +1,15 @@
 // FreeBSD 15.2 uipc_mqueue.c. Reserve capacity at creation, so a writer
 // with room in its queue never blocks on unrelated queues. The pool has
-// 128 queued messages plus one pending send per thread. Each message
-// can hold the full FreeBSD 16 KiB maximum.
+// 128 queued messages plus pending sends. The package desktop reserves
+// one pending message per thread. Each message can hold the full FreeBSD
+// 16 KiB maximum.
 struct PosixMQ {
     private static let size = 16384
     private static let reservations = 128
-    #if XFCE
+    #if XFCE && PACKAGES
+    private typealias Messages = InlineArray<576, Message?>
+    private typealias Payload = InlineArray<9437184, UInt8>
+    #elseif XFCE
     private typealias Messages = InlineArray<352, Message?>
     private typealias Payload = InlineArray<5767168, UInt8>
     #else

@@ -83,7 +83,8 @@ FreeBSD base and packages are read-only. Files saved in `/tmp` are lost
 on shutdown. The menu includes a small set of applications. File monitoring
 via inotify covers temporary files and directories only. Thumbnail services,
 power management, session saving and some settings are unavailable. The
-Xfce kernel has a 32-process limit and partial libthr support.
+Xfce kernel has partial libthr support. It allows up to 32 processes
+without packages and 64 with packages, subject to available memory.
 D-Bus and GTK may report missing services or file monitors on the guest serial
 console.
 

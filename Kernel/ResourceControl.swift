@@ -66,9 +66,9 @@ struct ResourceFilter {
 }
 
 struct ResourceReply {
-    // At most one deny rule per process, <= 32 processes. Refuse any
+    // At most one deny rule per process, <= 64 processes. Refuse any
     // overflow instead of returning a truncated result.
-    private var bytes = InlineArray<2048, UInt8>(repeating: 0)
+    private var bytes = InlineArray<4096, UInt8>(repeating: 0)
     private var count = 0
 
     private mutating func put(_ byte: UInt8) {

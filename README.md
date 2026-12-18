@@ -470,7 +470,8 @@ temporary services to host loopback and resolve a test name inside the guest.
 | `make check-reference REFERENCE_FLAGS=--fetch` | Run the same ABI, pthread and IPC binaries on both SwiftBSD guests and stock FreeBSD 15.2 GENERIC on both CPUs. Omit the fetch flag after caching the images. |
 | `make observe-abi` | Record native calls reached by the ABI workload and distinguish successful returns, errors and unsupported operations |
 | `make check-stack` | Check fixed Swift stack frames in both desktop kernel objects |
-| `make check-vm-xfce` | All 32 desktop process slots with copy-on-write isolation on both CPUs |
+| `make check-vm-xfce`, `make check-vm-packages` | Copy-on-write isolation across 32 regular and 64 package desktop process slots on both CPUs |
+| `make check-processes` | Simultaneous forks, PID reporting, per-process alarms, exit and reuse on both package desktops and FreeBSD GENERIC |
 | `make gaps-xfce ACCEL=hvf`, `make gaps-xfce-x86_64` | Trace unsupported operations in real desktop applications |
 | `make check-xfce` | Stock Xfce windows, pixels, pointer and keyboard on both CPUs |
 | `make check-desktop` | QMP keyboard, pointer, pixels, window dragging, shell and poweroff on both CPUs |
@@ -488,10 +489,12 @@ temporary services to host loopback and resolve a test name inside the guest.
   DMA, page tables and serialized shared state remain trusted. See
   [the design notes](DESIGN.md).
 * One CPU runs up to 17 processes with 19 descriptors each in ordinary
-  profiles and 32 processes with 256 descriptors each in Xfce. The desktop
-  shares 768 open file descriptions across processes. The frame
-  pools are 256 MiB for ordinary boots, 640 MiB for Xfce and 3,840 MiB
-  for Xfce with packages at the launcher's default RAM size. Ordinary profiles have 64 extra thread contexts
+  profiles, 32 processes in Xfce and 64 in Xfce with packages. Both
+  desktops allow 256 descriptors per process and share 768 open file
+  descriptions. The frame pools are 256 MiB for ordinary boots, 640 MiB
+  for Xfce and 3,840 MiB for Xfce with packages at the launcher's default
+  RAM size. On amd64, PIDs above 32 need a free 4 MiB table region each
+  from the latter pool. Ordinary profiles have 64 extra thread contexts
   and Xfce has 384.
   Fork reserves capacity and shares pages until a write.
 * The custom data filesystem has 96 file or directory slots, 64 KiB per

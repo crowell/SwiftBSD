@@ -253,7 +253,7 @@ check-all:
 .build/vm-full.o: VM_FLAGS = -DFULL_BASE -DSINGLE_USER
 .build/vm.o .build/vm-full.o .build/vm-xfce.o .build/vm-packages.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h Makefile | .build
 	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS $(VM_FLAGS) -emit-object $(filter %.swift,$^) -o $@
-.build/vm.elf .build/vm-xfce.elf: .build/%.elf: .build/%.o Arch/kernel.ld $(OBJS)
+.build/vm.elf: .build/vm.o Arch/kernel.ld $(OBJS)
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(OBJS) $<
 check-vm: .build/vm.elf $(QEMU_DEP)
 	python3 Tests/boot.py --vm $(QEMU) $(QFLAGS) -kernel $<
@@ -263,7 +263,10 @@ check-vm-xfce: .build/vm-xfce.elf $(QEMU_DEP)
 	python3 Tests/boot.py --vm $(QEMU) $(subst 512M,2G,$(QFLAGS)) -kernel $<
 	$(MAKE) -f Arch/x86_64/Makefile check-vm-xfce
 
-.build/vm-packages.elf: .build/vm-packages.o Arch/kernel.ld $(OBJS) .build/virtio.o
+.build/vm-guest.o: Arch/guest.S .build/world.bin | .build
+	$(CLANG) -target aarch64-none-none-elf -DWORLD_ONLY -c $< -o $@
+.build/vm-packages.elf: .build/virtio.o
+.build/vm-xfce.elf .build/vm-packages.elf: .build/%.elf: .build/%.o Arch/kernel.ld $(filter-out .build/guest.o,$(OBJS)) .build/vm-guest.o
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
 check-vm-packages: .build/vm-packages.elf $(QEMU_DEP)
 	python3 Tests/boot.py --vm $(QEMU) $(subst 512M,4G,$(QFLAGS)) -kernel $<
@@ -441,12 +444,23 @@ smoke-threads-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-threads
 check-threads: test-umtx smoke-threads smoke-threads-x86_64
 
+.PHONY: check-processes smoke-processes smoke-processes-x86_64
+.build/processes.img: Tests/threads.py Tests/processes.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+	python3 Tests/threads.py build-processes $(CLANG) .build/base.txz $@
+smoke-processes: .build/xfce-packages$(ARM_ACCEL_SUFFIX).elf .build/processes.img $(QEMU_DEP)
+	python3 Tests/threads.py run-processes $(subst 2G,4G,$(ARM_DEVICES)) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device
+smoke-processes-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-processes
+check-processes: smoke-processes smoke-processes-x86_64
+	python3 -B Tools/abi/reference.py arm64 --image .build/processes.img $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 --image .build/x86_64/processes.img $(REFERENCE_FLAGS)
+
 # Reuse the check-threads ELF and volume on the desktop package kernel.
 # No additional disk, graphical session or network device is needed.
 .PHONY: check-threads80 smoke-threads80 smoke-threads80-x86_64
 .PHONY: check-threads256 smoke-threads256 smoke-threads256-x86_64
 ifeq ($(ACCEL),hvf)
-smoke-threads80 smoke-threads256: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf
+smoke-threads80 smoke-threads256 smoke-processes: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf
 endif
 smoke-threads80 smoke-threads256: .build/xfce-packages$(ARM_ACCEL_SUFFIX).elf .build/threads.img $(QEMU_DEP)
 	python3 Tests/threads.py $(@:smoke-%=run-%) $(subst 2G,4G,$(ARM_DEVICES)) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device

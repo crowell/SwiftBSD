@@ -344,11 +344,20 @@ shared counter and semaphore modes. Interval timers currently support
 ITIMER_REAL. Alternate signal stacks and CPU contexts are per thread.
 Both libthr and the signal machinery run on one CPU.
 
-The resource limits below describe the ordinary profiles. Xfce has 32
-process slots. Its extra leaf tables occupy MiB 33 through 47 relative
-to the page table root, clear of DMA and firmware. Xfce has 256
+The resource limits below describe the ordinary profiles. Xfce has 256
 descriptors per process, 768 shared open descriptions, 192 pipe pairs and
-128 temporary entries of up to 128 KiB each.
+128 temporary entries of up to 128 KiB each. Xfce without packages has
+32 process slots. Its extra leaf tables occupy MiB 33 through 47 relative
+to the page table root, clear of DMA and firmware.
+
+The package desktop has 64 process slots, including init and zombies.
+The scheduler tracks timers and process descriptors with one bit per slot.
+Slots above 32 initialize their 4 MiB leaf table pairs on demand. ARM64
+uses dedicated RAM up to the 4 GiB boundary. On amd64 each upper slot
+borrows a specific 4 MiB run at the identity-mapped end of the frame pool.
+Fork returns ENOMEM if the run is occupied or outstanding COW and zero-page
+commitments leave too few free frames. Exit unlinks both table views before
+returning the frames. Unused slots cost no frame credits.
 
 | Resource | Current ceiling |
 | --- | --- |

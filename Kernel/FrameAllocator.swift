@@ -39,7 +39,7 @@ struct FrameAllocator {
     // A split releases one share immediately before taking a frame.
     // Read-only file snapshots cost one frame across all owners. Write
     // access first requires a separate frame or exclusive ownership.
-    // ProcessCapacity bounds the count to 32.
+    // ProcessCapacity bounds the count to 64.
     private static let readOnly: UInt8 = 0x80
     private(set) var free = capacity
 
@@ -69,6 +69,31 @@ struct FrameAllocator {
         free -= 1
         return index
     }
+
+    #if XFCE && PACKAGES && arch(x86_64)
+    // The upper process slots can borrow whole, aligned runs of low RAM.
+    // Check both residency and uncommitted credits before touching a bit.
+    mutating func reserveTables(first: Int, count: Int) -> Bool {
+        precondition(first >= 0 && first % 64 == 0 && count > 0 &&
+                     count % 64 == 0 && first + count <= Self.capacity)
+        guard free >= count else { return false }
+        let words = (first / 64)..<((first + count) / 64)
+        for i in words where available[i] != .max { return false }
+        for i in words { available[i] = 0 }
+        free -= count
+        return true
+    }
+
+    mutating func releaseTables(first: Int, count: Int) {
+        precondition(first >= 0 && first % 64 == 0 && count > 0 &&
+                     count % 64 == 0 && first + count <= Self.capacity)
+        for i in (first / 64)..<((first + count) / 64) {
+            precondition(available[i] == 0)
+            available[i] = .max
+        }
+        free += count
+    }
+    #endif
 
     // Clone preflights the complete child's budget before retaining pages.
     // Each physical page has at most one owner per process.

@@ -252,9 +252,9 @@ enum MemoryChecks {
               case .value = vmCall(&process, 74, start + block, page, 5),
               UserSpace.executable(start + block), !UserSpace.write(edge, 2, { _ in }),
               case .value = UserSpace.lock(start, page, limit: page),
-              UserSpace.lockedBytes == page, UserSpace.clone(into: 31)
+              UserSpace.lockedBytes == page, UserSpace.clone(into: 63)
         else { Console.failure("VM extended mmap") }
-        UserSpace.activate(31)
+        UserSpace.activate(63)
         guard UserSpace.lockedBytes == 0, !UserSpace.accessible(stack, 1),
               UserSpace.executable(start + block), UserSpace.read(end - 1, 1, { $0[0] }) == 0,
               UserSpace.change(start + block, page, 3),
@@ -267,7 +267,7 @@ enum MemoryChecks {
               !UserSpace.accessible(start + 2 * block, 1)
         else { Console.failure("VM extended fork") }
         UserSpace.activate(0)
-        UserSpace.destroy(31)
+        UserSpace.destroy(63)
         guard UserSpace.lockedBytes == page, UserSpace.read(end - 1, 1, { $0[0] }) == 7,
               UserSpace.read(edge, 2, { $0[0] == 1 && $0[1] == 2 }) == true,
               UserSpace.executable(start + block),
@@ -312,8 +312,12 @@ enum MemoryChecks {
         // pressure. Its next alias may be active or owned by a sleeper.
         let budget = UInt64(initial) * page
         guard UserSpace.installExtended(start, budget, 3),
-              UserSpace.write(start, 1, { $0[0] = 0x7d }), UserSpace.availableFrames == 0,
-              case .value = UserSpace.swap(enabling: true),
+              UserSpace.write(start, 1, { $0[0] = 0x7d }), UserSpace.availableFrames == 0
+        else { Console.failure("VM extended pressure") }
+        #if arch(x86_64)
+        guard !UserSpace.reserveProcess(63) else { Console.failure("VM exhausted tables") }
+        #endif
+        guard case .value = UserSpace.swap(enabling: true),
               UserSpace.installExtended(start + budget, page, 3),
               SwapDevice.used == 1, UserSpace.read(start, 1, { $0[0] }) == 0x7d,
               UserSpace.change(start + budget, page, nil),
@@ -446,28 +450,43 @@ enum MemoryChecks {
         let page = UserSpace.end - 4096
         // The final leaf exercises the end of each table, including both
         // sides of the reserved DMA region and the last PID.
-        guard UserSpace.pidMax == 32, ProcessResources().processLimit == 32,
+        #if PACKAGES
+        let count = 64
+        #else
+        let count = 32
+        #endif
+        #if PACKAGES && arch(x86_64)
+        let tableFrames = (count - 32) * 1024
+        #else
+        let tableFrames = 0
+        #endif
+        guard UserSpace.pidMax == count, ProcessResources().processLimit == count,
               UserSpace.populate(page, 4096, 3),
               UserSpace.write(page, 1, { $0[0] = 0xaa }) else { Console.failure("VM slot setup") }
-        for i in 1..<32 {
+        for i in 1..<count {
             guard UserSpace.clone(into: i) else { Console.failure("VM slot clone") }
         }
-        for i in 0..<32 {
+        for i in 0..<count {
             UserSpace.activate(i)
-            guard UserSpace.availableFrames == initial - 32,
+            guard UserSpace.availableFrames == initial - count - tableFrames,
                   UserSpace.read(page, 1, { $0[0] }) == 0xaa,
                   UserSpace.write(page, 1, { $0[0] = UInt8(i) })
             else { Console.failure("VM slot split") }
         }
-        for i in 0..<32 {
+        for i in 0..<count {
             UserSpace.activate(i)
             guard UserSpace.read(page, 1, { $0[0] }) == UInt8(i)
             else { Console.failure("VM slot isolation") }
         }
         UserSpace.activate(0)
-        for i in 0..<32 { UserSpace.destroy(i) }
+        for i in 0..<count { UserSpace.destroy(i) }
         guard UserSpace.availableFrames == initial else { Console.failure("VM slot cleanup") }
-        Console.write("VM checked 32 process slots\nVM checks passed\n")
+        #if PACKAGES
+        Console.write("VM checked 64 process slots\n")
+        #else
+        Console.write("VM checked 32 process slots\n")
+        #endif
+        Console.write("VM checks passed\n")
     }
     #else
     static func run() {

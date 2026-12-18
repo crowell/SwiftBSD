@@ -123,10 +123,13 @@ $(OUT)/vm.o $(OUT)/vm-full.o $(OUT)/vm-xfce.o $(OUT)/vm-packages.o: $(KERNEL) Te
 $(OUT)/VM.elf: $(PLATFORM) $(OUT)/vm.o
 check-vm: $(OUT)/VM.img $(MACHINE)
 	python3 Tests/boot.py --vm $(BOOT)
-$(OUT)/VMXfce.elf: $(PLATFORM) $(OUT)/vm-xfce.o
+$(OUT)/vm-guest.o: $(ARCH)/guest.S $(OUT)/world.bin | $(OUT)
+	$(CLANG) -target x86_64-none-none-elf -DWORLD_ONLY -c $< -o $@
+$(OUT)/VMXfce.elf $(OUT)/VMPackages.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/vm-guest.o
+$(OUT)/VMXfce.elf: $(OUT)/vm-xfce.o
 check-vm-xfce: $(OUT)/VMXfce.img $(MACHINE)
 	python3 Tests/boot.py --vm $(subst 768M,2G,$(BOOT))
-$(OUT)/VMPackages.elf: $(PLATFORM) $(OUT)/virtio.o $(OUT)/vm-packages.o
+$(OUT)/VMPackages.elf: $(OUT)/virtio.o $(OUT)/vm-packages.o
 PACKAGE_MACHINE = -machine pc,max-ram-below-4g=3G
 check-vm-packages: $(OUT)/VMPackages.img $(MACHINE)
 	python3 Tests/boot.py --vm $(subst -machine pc,$(PACKAGE_MACHINE),$(subst 768M,4G,$(BOOT)))
@@ -201,6 +204,13 @@ $(OUT)/threads.img: Tests/threads.py Tests/threads.c Tools/pack-base.py Config/r
 	python3 Tests/threads.py build $(CLANG) $(OUT)/base.txz $@
 smoke-threads: $(OUT)/Full.img $(OUT)/threads.img $(MACHINE)
 	python3 Tests/threads.py run $(X86_DEVICES) $(X86_VOLUME) -nic none
+
+.PHONY: smoke-processes
+$(OUT)/processes.img: Tests/threads.py Tests/processes.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build-processes $(CLANG) $(OUT)/base.txz $@
+smoke-processes: $(OUT)/XfcePackages.img $(OUT)/processes.img $(MACHINE)
+	python3 Tests/threads.py run-processes $(subst -machine pc,$(PACKAGE_MACHINE),$(subst 768M,4G,$(BOOT))) \
+	    -device loader,file=$(word 2,$^),addr=0x48000000,force-raw=on
 
 .PHONY: smoke-threads80 smoke-threads256
 smoke-threads80 smoke-threads256: $(OUT)/XfcePackages.img $(OUT)/threads.img $(MACHINE)

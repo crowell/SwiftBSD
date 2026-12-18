@@ -1,5 +1,5 @@
 .section .guest,"a",@progbits
-#ifndef FULL_BASE
+#if !defined(FULL_BASE) && !defined(WORLD_ONLY)
 .incbin ".build/x86_64/rescue"
 #endif
 .section .world,"a",@progbits

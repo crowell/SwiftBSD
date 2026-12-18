@@ -1,5 +1,6 @@
-#if XFCE && SINGLE_USER
-// The desktop has one scheduler for the entire lifetime of /sbin/init.
+#if XFCE && (SINGLE_USER || VM_CHECKS)
+// The desktop runs one scheduler for /sbin/init. The VM fixture runs
+// /bin/echo and a non-forking shell command in sequence.
 // Keep its thread and process tables off the boot stack.
 private nonisolated(unsafe) var desktopScheduler = Scheduler()
 #endif
@@ -17,7 +18,7 @@ private func launch(_ path: StaticString, _ arg: StaticString?, _ second: Static
     var process = Process(path: path, asInit: asInit)
     process.memory = executable.memory
     process.resources.timerOnline = timerOnline
-    #if XFCE && SINGLE_USER
+    #if XFCE && (SINGLE_USER || VM_CHECKS)
     let status = unsafe desktopScheduler.run(process, pc: executable.start, stack: sp, environment: &environment)
     #else
     var scheduler = Scheduler()
@@ -84,7 +85,16 @@ func kernelMain() {
         return true
     }) == true else { Console.failure("missing init") }
     #else
+    #if XFCE && VM_CHECKS
+    // Both programs already live in world.bin. Keep the desktop fixture
+    // within the normal kernel region without embedding a second userland.
+    guard World.withFile("/bin/echo", { bytes in
+        launch("/bin/echo", "hello", "SwiftBSD", bytes, environment: &environment, timerOnline: timerOnline)
+        return true
+    }) == true else { Console.failure("missing /bin/echo") }
+    #else
     Platform.withRescue { launch("/rescue/echo", "hello", "SwiftBSD", $0, environment: &environment, timerOnline: timerOnline) }
+    #endif
     guard World.withFile("/bin/sh", { bytes in
         launch("/bin/sh", "-c", "echo FreeBSD shell; echo $((6 * 7)); pwd", bytes, environment: &environment, timerOnline: timerOnline)
         #if INTERACTIVE
