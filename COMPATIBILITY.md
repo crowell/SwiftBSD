@@ -16,8 +16,10 @@ No row implies full conformance.
 * FreeBSD's runtime linker and libc run the packaged binaries. The system
   profile starts `/sbin/init`, runs `/etc/rc` under [site settings](Config/rc.conf)
   and reaches getty, login and a real shell. Several services are disabled.
-* The Xfce profile logs in as root via the guest serial console. A host
-  launcher starts Xorg, D-Bus and Xfce. The package desktop uses
+* The direct Xfce profile logs in as root via the guest serial console.
+  A host launcher starts Xorg, D-Bus and Xfce. The standalone UEFI
+  installer starts them from FreeBSD's rc.local as root before serial
+  login. Both installers support an offline two-boot test. The package desktop uses
   `/data/home`. Other profiles start with a temporary home.
   The applications come from FreeBSD packages. The panel layout, start
   page, Xorg configuration and package selection are SwiftBSD-specific.
@@ -199,7 +201,7 @@ comparison. That test does not run Xfce.
 | Area | Exercised behavior and limits |
 | --- | --- |
 | Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Volatile mounts support extended attributes, POSIX.1e ACLs, hard links, FIFOs and handle-based links. Handles require root. Hard links require owner or root. Descriptor execution is limited to ELF files. Chroot confines pathname and interpreter lookup. |
-| Event queues | `EVFILT_PROC` supports `NOTE_EXIT` with wait status, including children already in the zombie state. Fork tracking, exec and reap notifications remain unsupported. |
+| Event queues | `EVFILT_SIGNAL` counts posted signals including ignored and blocked signals. `EVFILT_PROC` supports `NOTE_EXIT` with wait status, including children already in the zombie state. Fork tracking, exec and reap notifications remain unsupported. |
 | SCTP | Four system calls support IPv4 loopback one-to-many sockets, association discovery, record delivery and peeloff in network profiles. Limits include 12 associations, 10 streams and 16 shared 4 KiB records. No external SCTP packets, multihoming or partial reliability. The stock comparison loads `sctp.ko`. |
 | Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover legacy thread creation, atomic credential changes and timer profiling. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
 | IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. System V supports eight segments and eight attachments per process. The package desktop supports 128 POSIX shared memory objects. Both kinds grow within the physical frame budget there. Other profiles limit each object to 8 MiB and support 16 POSIX objects. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
