@@ -54,7 +54,7 @@ enum NativeFiles {
             return false
         }
         if layout.zfs {
-            unsafe pool = ZFS.open(sectors: disk.sectors, read: VirtioBlock.readRoot)
+            unsafe pool = ZFS.open(sectors: disk.sectors, runtime: true, read: VirtioBlock.readRoot)
             guard unsafe pool?.identity == BootIdentity.zfs else {
                 unsafe pool = nil
                 VirtioBlock.disconnect()
@@ -70,7 +70,11 @@ enum NativeFiles {
             unsafe ufs = fs
             unsafe readWrite = fs.writable()
             Console.write("Mounted ")
-            Console.writePath(VirtioBlock.ufsSource)
+            switch VirtioBlock.transport {
+            case .virtio: Console.write("/dev/vtbd0p2")
+            case .ahci: Console.write("/dev/ada0p2")
+            case .nvme: Console.write("/dev/nda0p2")
+            }
             Console.write(" on / (ufs")
         }
         unsafe mounted = true
@@ -389,7 +393,7 @@ extension NativeFiles {
     }
 
     static func remove(_ i: Int, folder: Bool) -> Bool {
-        guard editable(i, directory: folder), let info = stat(i),
+        guard let info = stat(i), editable(info.parent, directory: true),
               let leaf = name(i), !pinned(i) else { return false }
         let name = leaf.bytes.span.extracting(0..<leaf.count)
         unsafe misses.remove(info.parent, name)
@@ -412,29 +416,33 @@ extension NativeFiles {
         return true
     }
 
-    static func rename(_ i: Int, to leaf: TemporaryFile.Name, replacing target: Int?) -> Bool {
-        guard editable(i, directory: false), let info = stat(i), let old = name(i) else { return false }
+    static func rename(_ i: Int, to leaf: TemporaryFile.Name, replacing target: Int?, into parent: Int? = nil) -> Bool {
+        guard let info = stat(i), let old = name(i), editable(info.parent, directory: true),
+              info.mode & 0o170000 != 0o040000 else { return false }
+        let destination = parent ?? info.parent
+        guard editable(destination, directory: true) else { return false }
         let from = old.bytes.span.extracting(0..<old.count)
         let to = leaf.bytes.span.extracting(0..<leaf.count)
-        guard component(info.parent, to, { _ in true }) == true,
-              find(info.parent, to) == target else { return false }
+        guard component(destination, to, { _ in true }) == true,
+              find(destination, to) == target else { return false }
         if let target {
             if target == i { return true }
-            guard !pinned(target), editable(target, directory: false) else { return false }
+            guard !pinned(target), let meta = stat(target), meta.mode & 0o170000 != 0o040000 else { return false }
         }
-        unsafe misses.remove(info.parent, to)
+        unsafe misses.remove(destination, to)
         unsafe misses.remove(info.parent, from)
         if let fs = unsafe ufs {
             guard let dir = directory(info.parent, on: fs), let file = inode(i, on: fs),
                   fs.lookup(dir, from)?.inode == file.inode else { return false }
+            guard let dest = directory(destination, on: fs) else { return false }
             if let target {
                 guard let victim = inode(target, on: fs),
-                      fs.lookup(dir, to)?.inode == victim.inode else { return false }
-            } else if fs.lookup(dir, to) != nil { return false }
-            guard fs.rename(dir, from, to: to, now: now) else { return false }
+                      fs.lookup(dest, to)?.inode == victim.inode else { return false }
+            } else if fs.lookup(dest, to) != nil { return false }
+            guard fs.rename(dir, from, into: dest, to: to, now: now) else { return false }
         } else {
-            guard path(i, { source in
-                component(info.parent, to) { destination in
+            guard destination == info.parent, path(i, { source in
+                component(destination, to) { destination in
                     unsafe pool?.rename(source, to: destination, read: VirtioBlock.readRoot,
                                         write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot) == true
                 } == true
@@ -442,14 +450,49 @@ extension NativeFiles {
         }
         if let target { unlink(target, release: true) }
         unlink(i, release: false)
-        let slot = bucket(info.parent, to)
+        let slot = bucket(destination, to)
         let next = unsafe buckets[slot]
+        unsafe entries[i - first].file = .init(mode: info.mode, uid: info.uid, gid: info.gid, size: info.size,
+            inode: info.inode, links: info.links, mtime: info.mtime, parent: destination)
         unsafe entries[i - first].leaf = leaf
         unsafe entries[i - first].next = next
         unsafe buckets[slot] = i
         if owns(info.parent) { _ = refresh(info.parent) }
+        if destination != info.parent && owns(destination) { _ = refresh(destination) }
         return refresh(i)
     }
+
+    #if XFCE && PACKAGES
+    static func link(_ i: Int, in parent: Int, _ name: Span<UInt8>) -> Int? {
+        guard let fs = unsafe ufs, let file = inode(i, on: fs), file.regular,
+              editable(parent, directory: true), let dir = directory(parent, on: fs),
+              space, find(parent, name) == nil, fs.link(file, in: dir, name, now: now),
+              refresh(i) else { return nil }
+        unsafe misses.remove(parent, name)
+        if owns(parent) { _ = refresh(parent) }
+        return lookup(parent, name)
+    }
+
+    static func symlink(_ parent: Int, _ name: Span<UInt8>, _ target: Span<UInt8>,
+                        uid: UInt64, gid: UInt64) -> Int? {
+        guard let fs = unsafe ufs, editable(parent, directory: true), space,
+              let dir = directory(parent, on: fs), find(parent, name) == nil,
+              let file = fs.symlink(dir, name, target: target, uid: uid, gid: gid, now: now) else { return nil }
+        unsafe misses.remove(parent, name)
+        if owns(parent) { _ = refresh(parent) }
+        return register(name, metadata(file, parent), generation: file.generation)
+    }
+
+    static func attributes(_ i: Int, _ attrs: FilePermissions) -> Bool {
+        guard let info = stat(i) else { return false }
+        if info.mode & 0o170000 == 0o120000 { return true }
+        let mode = attrs.mode & 0o1777
+        if info.mode & 0o1777 == mode && info.uid == attrs.uid && info.gid == attrs.gid { return true }
+        guard let fs = unsafe ufs, let file = inode(i, on: fs),
+              fs.setattr(file, mode: mode, uid: attrs.uid, gid: attrs.gid, now: now) else { return false }
+        return refresh(i)
+    }
+    #endif
 
     private static var now: UInt64 { FileTime.now?.seconds ?? 0 }
 
@@ -461,11 +504,11 @@ extension NativeFiles {
                   let n = fs.write(file, offset: offset, from: bytes, now: now) else { return nil }
             count = n
         } else {
-            count = min(bytes.count, 4096)
             guard let file = path(i, { name in unsafe pool?.info(name, read: VirtioBlock.readRoot) }) ?? nil,
-                  unsafe pool?.write(file, offset: offset, from: bytes.extracting(0..<count),
-                                    read: VirtioBlock.readRoot, write: VirtioBlock.writeRoot,
-                                    flush: VirtioBlock.flushRoot) == true else { return nil }
+                  let n = unsafe pool?.writeSome(file, offset: offset, from: bytes,
+                                               read: VirtioBlock.readRoot, write: VirtioBlock.writeRoot,
+                                               flush: VirtioBlock.flushRoot) else { return nil }
+            count = n
         }
         return refresh(i) ? count : nil
     }

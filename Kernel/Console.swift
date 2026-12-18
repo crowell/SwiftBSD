@@ -15,9 +15,9 @@ enum Console {
         }
     }
 
-    static func writePath(_ path: String) {
-        let bytes = path.utf8Span.span
-        for i in 0..<bytes.count { put(bytes[i]) }
+    static func writeName(_ name: Span<UInt8>) {
+        for i in 0..<name.count { put((32...126).contains(name[i]) ? name[i] : 63) }
+        put(32)
     }
 
     static func hex(_ value: UInt64) {
