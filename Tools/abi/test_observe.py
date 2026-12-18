@@ -19,6 +19,16 @@ class ObservationTests(unittest.TestCase):
         self.assertTrue(read["value"] and read["errno"] and read["unsupported"])
         self.assertEqual(read["name"], "read")
 
+    def test_profile_union_requires_independent_complete_logs(self):
+        a = mask("entered", 3) + mask("value", 3) + mask("errno") + mask("unsupported")
+        b = mask("entered", 4) + mask("value") + mask("errno", 4) + mask("unsupported", 4)
+        rows = observe.survey("amd64", a, b)
+        self.assertEqual([row["number"] for row in rows if row["entered"]], [3, 4])
+        self.assertEqual([row["number"] for row in rows if row["value"]], [3])
+        self.assertEqual([row["number"] for row in rows if row["unsupported"]], [4])
+        with self.assertRaises(ValueError):
+            observe.survey("amd64", a, b.replace(mask("entered", 4), mask("entered", 3)))
+
     def test_incomplete_or_contradictory_trace(self):
         prefix = mask("entered", 1) + mask("value", 1) + mask("errno")
         for suffix in (b"", mask("unsupported", 1), mask("unsupported") * 2):

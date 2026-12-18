@@ -894,6 +894,9 @@ struct Scheduler {
                 task.threadUsage.user &+= since &- before
                 switch trap {
                 case .syscall: break
+                #if ABI_OBSERVE
+                case .indirect(let number): trace.indirect(number)
+                #endif
                 case .preempt:
                     task.process.resources.sample(task.frame.pc)
                     if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }

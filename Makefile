@@ -653,6 +653,24 @@ observe-abi-amd64:
 	$(MAKE) -f Arch/x86_64/Makefile observe-abi
 observe-abi: observe-abi-arm64 observe-abi-amd64
 
+# Boot separate, isolated IPC and SCTP workloads on the same diagnostic
+# kernel. The ordinary ABI guest keeps its network-free configuration.
+.PHONY: observe-all observe-all-arm64 observe-all-amd64 observe-ipc observe-sctp
+.build/observe-net.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
+	$(SWIFTC) $(SWIFTFLAGS) $(X11_FLAGS) -DXFCE -DABI_OBSERVE -emit-object $(KERNEL) -o $@
+.build/observe-net.elf: .build/observe-net.o $(ARM_OBJS) .build/display.o Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+observe-ipc: .build/observe-net.elf .build/ipc.img $(QEMU_DEP)
+	python3 Tests/threads.py run-ipc $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device >.build/observe-ipc.log || { tail -40 .build/observe-ipc.log; exit 1; }
+observe-sctp: override NET = -netdev user,id=net0,restrict=on
+observe-sctp: .build/observe-net.elf .build/sctp.img $(QEMU_DEP)
+	python3 Tests/threads.py run-sctp $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET) -device virtio-rng-device >.build/observe-sctp.log || { tail -40 .build/observe-sctp.log; exit 1; }
+observe-all-arm64: observe-abi-arm64 observe-ipc observe-sctp
+	python3 -B Tools/abi/observe.py arm64 .build/observe.log --also .build/observe-ipc.log --also .build/observe-sctp.log --require-all --json .build/observe-all.json
+observe-all-amd64:
+	$(MAKE) -f Arch/x86_64/Makefile observe-all
+observe-all: observe-all-arm64 observe-all-amd64
+
 # A separate package disk per ABI. Tests only use private temporary disks.
 .PHONY: packages packages-x86_64 smoke-packages smoke-packages-x86_64 check-packages check-packages-reference
 .build/packages-hvf.elf: .build/packages.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) Arch/kernel.ld

@@ -62,7 +62,7 @@ $(OUT)/%.bin: $(OUT)/%.elf
 	$(OBJCOPY) -O binary $< $@
 
 $(OUT)/XfcePackages.img $(OUT)/VMPackages.img: LOADER_FLAGS = -DXFCE -DPACKAGES
-$(OUT)/Xfce.img $(OUT)/XfceSystem.img $(OUT)/XfceGaps.img $(OUT)/VMXfce.img: LOADER_FLAGS = -DXFCE
+$(OUT)/ObserveNet.img $(OUT)/Xfce.img $(OUT)/XfceSystem.img $(OUT)/XfceGaps.img $(OUT)/VMXfce.img: LOADER_FLAGS = -DXFCE
 $(OUT)/%.img: $(OUT)/%.bin $(ARCH)/loader.S $(ARCH)/preflight.inc $(ARCH)/Makefile
 	chunks=$$(( ($$(wc -c < $<) + 32767) / 32768 )); \
 	    $(CLANG) -target x86_64-none-none-elf -DKERNEL_CHUNKS=$$chunks $(LOADER_FLAGS) -c $(ARCH)/loader.S -o $(OUT)/$*.loader.o
@@ -292,6 +292,18 @@ $(OUT)/rctl.img: Tests/threads.py Tests/rctl.c Tools/pack-base.py Config/rc.conf
 	python3 Tests/threads.py build-rctl $(CLANG) $(OUT)/base.txz $@
 smoke-rctl: $(OUT)/Control.img $(OUT)/rctl.img $(MACHINE)
 	python3 Tests/threads.py run-rctl $(X86_DEVICES) $(X86_VOLUME) -nic none
+
+.PHONY: observe-all observe-ipc observe-sctp
+$(OUT)/observe-net.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) $(X11_FLAGS) -DXFCE -DABI_OBSERVE -emit-object $(KERNEL) -o $@
+$(OUT)/ObserveNet.elf: $(DEVICE_OBJS) $(OUT)/observe-net.o $(OUT)/display.o
+observe-ipc: $(OUT)/ObserveNet.img $(OUT)/ipc.img $(MACHINE)
+	python3 Tests/threads.py run-ipc $(X86_DEVICES) $(X86_VOLUME) -nic none >$(OUT)/observe-ipc.log || { tail -40 $(OUT)/observe-ipc.log; exit 1; }
+observe-sctp: override NET = -netdev user,id=net0,restrict=on
+observe-sctp: $(OUT)/ObserveNet.img $(OUT)/sctp.img $(MACHINE)
+	python3 Tests/threads.py run-sctp $(X86_DEVICES) $(X86_VOLUME) $(X86_NET) >$(OUT)/observe-sctp.log || { tail -40 $(OUT)/observe-sctp.log; exit 1; }
+observe-all: observe-abi observe-ipc observe-sctp
+	python3 -B Tools/abi/observe.py amd64 $(OUT)/observe.log --also $(OUT)/observe-ipc.log --also $(OUT)/observe-sctp.log --require-all --json $(OUT)/observe-all.json
 
 .PHONY: observe-abi
 $(OUT)/observe.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)

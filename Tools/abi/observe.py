@@ -27,8 +27,13 @@ def masks(log):
     return result
 
 
-def survey(arch, log):
+def survey(arch, log, *additional):
+    # Validate every boot in isolation. A successful completion in a
+    # different profile must never mask a missing entry in this one.
     bits = masks(log)
+    for extra in additional:
+        for key, mask in masks(extra).items():
+            bits[key] |= mask
     baseline, _ = unpin((HERE / "baseline.json").read_text(encoding="utf-8"))
     slots, _, alerts = audit.inventory(baseline, baseline, audit.dispatch(HERE.parents[1] / "Kernel"))
     if alerts:
@@ -46,15 +51,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=audit.ARCHES)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--also", type=Path, action="append", default=[],
+                        help="include one more complete trace from the same CPU")
+    parser.add_argument("--require-all", action="store_true",
+                        help="fail if any native slot was never entered")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
-    rows = survey(args.arch, args.log.read_bytes())
+    rows = survey(args.arch, args.log.read_bytes(), *(path.read_bytes() for path in args.also))
     if args.json:
         args.json.write_text(json.dumps(dict(arch=args.arch, slots=rows), indent=2) + "\n")
     print(f"{args.arch} entered {sum(r['entered'] for r in rows)}/{len(rows)} native calls, "
           f"{sum(r['value'] for r in rows)} returned a value at least once")
+    missing = [r["name"] for r in rows if not r["entered"]]
+    if missing:
+        print(f"{args.arch} never entered {', '.join(missing)}")
     unsupported = [r["name"] for r in rows if r["unsupported"]]
     print(f"{args.arch} saw ENOSYS or EOPNOTSUPP for {', '.join(unsupported) or 'no native calls'}")
+    if args.require_all and missing:
+        raise SystemExit("Incomplete native syscall coverage")
 
 
 if __name__ == "__main__":

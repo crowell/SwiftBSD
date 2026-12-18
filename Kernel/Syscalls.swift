@@ -549,6 +549,9 @@ struct Process {
 
     enum TrapResult {
         case syscall, preempt, retry, signal(UInt16, UInt32, UInt64)
+        #if ABI_OBSERVE
+        case indirect(UInt64)
+        #endif
     }
 
     static func trap(_ r: inout UserFrame, isChild: Bool) -> TrapResult {
@@ -612,6 +615,9 @@ struct Process {
             Console.fault(esr, r.pc, r.far)
         }
         // libc and libthr also use syscall(2) and __syscall(2).
+        #if ABI_OBSERVE
+        let entry = r.x8
+        #endif
         if r.x8 == 0 || r.x8 == 198 {
             r.x8 = r.x0
             r.x0 = r.x1
@@ -650,6 +656,9 @@ struct Process {
         Console.write(" "); Console.hex(r.x4)
         Console.write(" "); Console.hex(r.x5)
         Console.write("\n")
+        #endif
+        #if ABI_OBSERVE
+        if entry == 0 || entry == 198 { return .indirect(entry) }
         #endif
         return .syscall
     }

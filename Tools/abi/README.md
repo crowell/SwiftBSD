@@ -302,15 +302,26 @@ output, triggers, warnings and the package versions.
 
 ## Measure the calls the ABI workload reaches
 
-Run `make -j2 observe-abi` to boot diagnostic kernels with the same ABI
+Run `make observe-abi` to boot diagnostic kernels with the same ABI
 images used by `make check-abi`. The separate pthread and local IPC suites
 are excluded from this survey. Every guest program must still pass.
 The ARM64 report is `.build/observe.json` and the amd64 report is
 `.build/x86_64/observe.json`. Each has one row per native release slot.
 
+Run `make observe-all` to boot the ABI, local IPC and SCTP workloads on
+each CPU. The IPC image also runs the stock logging service. The SCTP
+workload uses isolated QEMU networking. Every guest workload must pass.
+Each shutdown report is independently validated before taking the union.
+The combined per-CPU reports are `.build/observe-all.json` and
+`.build/x86_64/observe-all.json`. This target fails if any native slot
+was never entered. Use `make check-reference check-sctp` separately to
+compare outcomes against stock FreeBSD with the same binaries.
+
 * `dispatch` is the static inventory across all kernel profiles.
 * `entered` counts a decoded request from the guest, including the shell,
   runtime linker, setup and shutdown. Retrying a blocked call adds no hits.
+  An indirect trap records both the actual `syscall` or `__syscall` slot
+  and the target operation. Only the target can record a return.
 * `value` and `errno` record whether at least one request took the ordinary
   return path with a value or error. Both can be true. Calls such as successful
   exec, signal return and exit can bypass that path.

@@ -64,7 +64,7 @@ make check-vm-full check-vm-xfce check-vm-packages
 make check-threads80 REFERENCE_FLAGS=--fetch
 make check-threads256 REFERENCE_FLAGS=--fetch
 make check-reference REFERENCE_FLAGS=--fetch
-make observe-abi
+make observe-all
 make check-packages check-packages-reference
 make check-rctl
 make check-biba check-nlm
@@ -123,7 +123,7 @@ complete Kyua suite is outside this selection.
 
 ## What the syscall tests cover
 
-`make check-reference` runs the ABI probes, the pthread workload and three
+`make check-reference` runs the ABI probes, the pthread workload and four
 local IPC tests on each SwiftBSD architecture. It boots each stock
 15.2-RELEASE GENERIC kernel from verified media in a disposable QEMU
 snapshot, checks the SHA-256 of each test binary inside FreeBSD and requires
@@ -145,23 +145,23 @@ The reference probes assert specific results, errors and side effects. A
 single probe can use many calls, and a successful return can still hide an
 untested error path.
 
-The December 17 survey used the 414 native slots in FreeBSD 15.2.
-The recorded ABI volume contained 78 tests. Four more tests exercise
-threads and local IPC. The suite now also checks a caught segmentation
-fault, alternate signal stack and resumed write on SwiftBSD and GENERIC.
-Only the diagnostic ABI volume contributes
-to the two runtime columns. These counts include calls that completed
-with an error in one invocation and returned a value in another.
+On December 17, `make observe-all` exercised all 414 native FreeBSD 15.2
+slots on both architectures. It combines the 81-program ABI image with
+local IPC and SCTP boots, including the stock logging service. All programs
+must pass before a report is accepted. The gate measures entry coverage.
+It records the two indirect traps separately from their decoded operations
+and attributes results only to the operations. Successful exec and exit
+bypass the ordinary result path. Some tests deliberately request a rejected
+operation or verify a specific error.
 
-| CPU | Partial routes across profiles | Explicitly rejected | No route | Entered in ABI guest | Returned a value at least once |
+| CPU | Partial routes across profiles | Explicitly rejected | No route | Entered across the three boots | Returned a value at least once |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| amd64 | 407 | 3 | 4 | 367 | 324 |
-| arm64 | 404 | 3 | 7 | 368 | 322 |
+| amd64 | 407 | 3 | 4 | 414 | 368 |
+| arm64 | 404 | 3 | 7 | 414 | 365 |
 
-Both diagnostic guests saw unsupported operations on `read`, `mount`,
-`socket`, `flock`, `sched_setscheduler`, `rtprio_thread`, `mmap`
-and `procctl`. A single unsupported option can set that flag even when
-other uses of the call work.
+For individual error and success flags, see the [runtime measurement guide](Tools/abi/README.md#measure-the-calls-the-abi-workload-reaches).
+A call may have both flags. For example, some uses of `mmap` work while
+other flags return an error.
 
 Both stock kernels returned `ENOSYS` for the tested inputs to
 `shmsys`, `__setugid`, `nnpfs_syscall` and `afs3_syscall`. The three
