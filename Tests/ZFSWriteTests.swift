@@ -197,7 +197,7 @@ struct ZFSWriteTests {
         let replaced = pool.info(second.utf8Span.span, read: disk.read)!
         let count = disk.written.count
         precondition(!pool.rmdir("/root/dir".utf8Span.span, read: disk.read, write: disk.write, flush: disk.flush))
-        precondition(!pool.rename(first.utf8Span.span, to: "/root/dir/file".utf8Span.span,
+        precondition(!pool.rename(first.utf8Span.span, to: "/root/locked/file".utf8Span.span,
                                   read: disk.read, write: disk.write, flush: disk.flush))
         precondition(!pool.rename(first.utf8Span.span, to: dir.utf8Span.span,
                                   read: disk.read, write: disk.write, flush: disk.flush))
@@ -373,6 +373,53 @@ struct ZFSWriteTests {
         precondition(count == 2)
     }
 
+    private static func moveTree(_ disk: Disk) {
+        var pool = disk.open()!
+        let old = "/root/static".utf8Span.span
+        let next = "/root/envelope/static".utf8Span.span
+        let child = "/root/tree".utf8Span.span
+        let target = "/root/envelope/child".utf8Span.span
+        for name in ["/root/envelope", "/root/envelope/child", "/root/tree"] {
+            precondition(pool.mkdir(name.utf8Span.span, mode: 0o755, uid: 0, gid: 0,
+                                    read: disk.read, write: disk.write, flush: disk.flush) != nil)
+        }
+        let from = "/root/cross".utf8Span.span
+        let file = pool.create(from, mode: 0o600, uid: 0, gid: 0,
+                               read: disk.read, write: disk.write, flush: disk.flush)!
+        precondition(pool.write(file, offset: 0, from: "moved".utf8Span.span,
+                                read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.rename(from, to: "/root/tree/leaf".utf8Span.span, read: disk.read,
+                                 write: disk.write, flush: disk.flush))
+        let count = disk.written.count
+        precondition(!pool.rename(old, to: child, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.rename(child, to: "/root/tree/loop".utf8Span.span,
+                                  read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.rename(child, to: "/root/dir/file".utf8Span.span,
+                                  read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(disk.written.count == count)
+        precondition(pool.rename(old, to: next, read: disk.read, write: disk.write, flush: disk.flush))
+        pool = disk.open()!
+        precondition(pool.rename(child, to: target, read: disk.read, write: disk.write, flush: disk.flush))
+    }
+
+    private static func verifyTree(_ disk: Disk, _ original: ZFS) {
+        var pool = original
+        precondition(pool.info("/root/static".utf8Span.span, read: disk.read) == nil)
+        precondition(pool.info("/root/tree".utf8Span.span, read: disk.read) == nil)
+        precondition(pool.info("/root/cross".utf8Span.span, read: disk.read) == nil)
+        let dir = pool.info("/root/envelope".utf8Span.span, read: disk.read)!
+        precondition(dir.directory && dir.size == 4 && dir.links == 4)
+        precondition(disk.contents("/root/envelope/static/inner", pool) == Array("static\n".utf8))
+        precondition(disk.contents("/root/envelope/child/leaf", pool) == Array("moved".utf8))
+        var visits = 0
+        precondition(pool.visit(in: "/root/envelope".utf8Span.span, read: disk.read) { _, file in
+            precondition(file.directory && file.links == 2 && file.size == 3)
+            visits += 1
+            return true
+        })
+        precondition(visits == 2)
+    }
+
     static func main() throws {
         let disk = try Disk()
         switch CommandLine.arguments[1] {
@@ -381,6 +428,7 @@ struct ZFSWriteTests {
             move(disk)
             links(disk)
             hardLinks(disk)
+            moveTree(disk)
             large(disk)
         case "retire":
             // OpenZFS replay advanced the TXG, retired the original chain
@@ -413,6 +461,7 @@ struct ZFSWriteTests {
         }
         verifyLinks(disk, pool)
         verifyHardLinks(disk, pool)
+        verifyTree(disk, pool)
         verifyLarge(disk, pool)
         print("Swift ZFS contents verified, txg", pool.txg)
     }

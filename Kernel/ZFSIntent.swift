@@ -30,7 +30,7 @@ struct ZFSIntent {
     }
 
     enum Operation {
-        case data, create(Creation), remove(directory: Bool), link, rename(replacing: UInt64)
+        case data, create(Creation), remove(directory: Bool), link, rename(replacing: UInt64, into: UInt64, directory: Bool)
         case setattr(mode: UInt64, uid: UInt64, gid: UInt64)
     }
 
@@ -55,6 +55,10 @@ struct ZFSIntent {
         var bySource: UInt32 = 0
         var byTarget: UInt32 = 0
         var byRange: UInt32 = 0
+        var destination: UInt64 = 0
+        var byDeparture: UInt32 = 0
+        var directory = false
+        var parent: UInt64 { kind == 8 ? destination : offset }
         var creation: Bool { kind == 1 || kind == 2 || kind == 4 }
         var removal: Bool { kind == 5 || kind == 6 }
         var nameStart: Int { creation ? 288 : removal ? 224 : 232 }
@@ -95,7 +99,7 @@ struct ZFSIntent {
 
         mutating func append(_ record: Record, at index: Int) {
             let offset = index * Self.stride
-            var data = InlineArray<96, UInt8>(repeating: 0)
+            var data = InlineArray<112, UInt8>(repeating: 0)
             data.put(0, record.kind)
             data.put(8, record.object)
             data.put(16, record.offset)
@@ -108,6 +112,8 @@ struct ZFSIntent {
             data.put(72, UInt64(record.byObject) | (UInt64(record.byReplacement) << 32))
             data.put(80, UInt64(record.byParent) | (UInt64(record.bySource) << 32))
             data.put(88, UInt64(record.byTarget) | (UInt64(record.byRange) << 32))
+            data.put(96, record.destination)
+            data.put(104, UInt64(record.byDeparture) | (record.directory ? 1 << 32 : 0))
             let bytes = data.span
             #if NATIVE_DISK
             if runtime {
@@ -124,11 +130,12 @@ struct ZFSIntent {
                    targetHash: bytes.zfs64(48), replaced: bytes.zfs64(56), end: bytes.zfs64(64),
                    byObject: bytes.zfs32(72), byReplacement: bytes.zfs32(76),
                    byParent: bytes.zfs32(80), bySource: bytes.zfs32(84),
-                   byTarget: bytes.zfs32(88), byRange: bytes.zfs32(92))
+                   byTarget: bytes.zfs32(88), byRange: bytes.zfs32(92),
+                   destination: bytes.zfs64(96), byDeparture: bytes.zfs32(104), directory: bytes[108] != 0)
         }
 
         subscript(_ link: UInt32) -> Record {
-            let offset = (Int(link) - 1) * Self.stride, length = 96
+            let offset = (Int(link) - 1) * Self.stride, length = 112
             #if NATIVE_DISK
             if runtime {
                 return pages.withChunk(at: offset, count: length, Self.unpack)!
@@ -169,6 +176,7 @@ struct ZFSIntent {
     private var objects = Heads(repeating: 0)
     private var replacements = Heads(repeating: 0)
     private var parents = Heads(repeating: 0)
+    private var departures = Heads(repeating: 0)
     private var sources = Heads(repeating: 0)
     private var targets = Heads(repeating: 0)
     private var sizes = Heads(repeating: 0)
@@ -217,14 +225,17 @@ struct ZFSIntent {
                 count += 1
                 return
             }
-            let parent = Self.bucket(op.offset)
+            let parent = Self.bucket(op.parent)
             op.byParent = parents[parent]
             parents[parent] = link
             let key = Self.bucket(op.nameHash ^ op.offset)
             op.bySource = sources[key]
             sources[key] = link
             if op.kind == 8 {
-                let target = Self.bucket(op.targetHash ^ op.offset)
+                let from = Self.bucket(op.offset)
+                op.byDeparture = departures[from]
+                departures[from] = link
+                let target = Self.bucket(op.targetHash ^ op.destination)
                 op.byTarget = targets[target]
                 targets[target] = link
                 if op.replaced != 0 {
@@ -464,8 +475,16 @@ struct ZFSIntent {
                 if event.kind == 8 {
                     let end = event.targetStart + event.targetLength
                     let target = buf.span.extracting(event.targetStart..<end)
-                    guard let id = resolve(event.offset, name: target, meta: meta, on: disk,
+                    guard let id = resolve(event.destination, name: target, meta: meta, on: disk,
                                            cache: &cache, read: read), id != original else { return false }
+                    let created = creation(original)
+                    if created != 0 {
+                        event.directory = records[created].kind == 2
+                    } else {
+                        guard let old = meta.object(original, on: disk, cache: &cache, read: read),
+                              old.type == 19 || old.type == 20 else { return false }
+                        event.directory = old.type == 20
+                    }
                     event.replaced = id
                 }
             }
@@ -589,8 +608,9 @@ struct ZFSIntent {
                 last = tail
             }
             if kind == 8 {
-                guard a == b, let tail = Self.nameEnd(data, start: end + 1, limit: Int(used))
+                guard b > 0, b < 1 << 48, let tail = Self.nameEnd(data, start: end + 1, limit: Int(used))
                     else { return nil }
+                event.destination = b
                 event.targetLength = tail - (end + 1)
                 event.targetHash = Self.key(data.extracting((end + 1)..<tail))
                 last = tail
@@ -642,12 +662,12 @@ struct ZFSIntent {
             block.put(216, offset)
             block.put(224, object)
             for i in 0..<bytes.count { block[232 + i] = bytes[i] }
-        case .rename:
+        case let .rename(_, destination, _):
             guard n > 0 && n <= 255 && !target.isEmpty && target.count <= 255 else { return false }
             block.put(136, 232 + ((n + UInt64(target.count) + 9) & ~7))
             block.put(184, 8)
             block.put(216, offset)
-            block.put(224, offset)
+            block.put(224, destination)
             for i in 0..<bytes.count { block[232 + i] = bytes[i] }
             for i in 0..<target.count { block[233 + bytes.count + i] = target[i] }
         case let .remove(directory):
@@ -691,7 +711,10 @@ struct ZFSIntent {
         block.put(208, UInt64(count + 1))
         guard var event = decode(count, block.span), records.reserve(count) else { return false }
         event.object = object
-        if case let .rename(replacing) = operation { event.replaced = replacing }
+        if case let .rename(replacing, _, directory) = operation {
+            event.replaced = replacing
+            event.directory = directory
+        }
         enabled = false
         guard disk.stillExported(read: read) else { return false }
         if headed {
@@ -833,15 +856,27 @@ struct ZFSIntent {
         while i != 0 {
             let op = records[i]
             i = op.byParent
-            if op.offset != object { continue }
+            if op.parent != object { continue }
             switch op.kind {
             case 1, 4, 7: entries += 1
             case 2: entries += 1; directories += 1
             case 5: entries -= 1
             case 6: entries -= 1; directories -= 1
-            case 8: if op.replaced != 0 { entries -= 1 }
+            case 8:
+                if op.replaced == 0 {
+                    entries += 1
+                    if op.directory { directories += 1 }
+                }
             default: break
             }
+        }
+        i = departures[Self.bucket(object)]
+        while i != 0 {
+            let op = records[i]
+            i = op.byDeparture
+            if op.offset != object { continue }
+            entries -= 1
+            if op.directory { directories -= 1 }
         }
         func applying(_ delta: Int, to n: UInt64) -> UInt64 {
             if delta > 0 { return n + min(.max - n, UInt64(delta)) }
@@ -872,7 +907,7 @@ struct ZFSIntent {
     }
 
     func find(_ parent: UInt64, name: Span<UInt8>, after: UInt32 = 0, read: ZFSRead) -> Entry? {
-        if parents[Self.bucket(parent)] == 0 { return .base }
+        if parents[Self.bucket(parent)] == 0 && departures[Self.bucket(parent)] == 0 { return .base }
         let hash = Self.key(name)
         let key = Self.bucket(hash ^ parent)
         var a = sources[key], b = targets[key]
@@ -882,9 +917,9 @@ struct ZFSIntent {
             let op = records[link]
             if link == a { a = op.bySource }
             if link == b { b = op.byTarget }
-            if op.offset != parent { continue }
-            let source = op.length == name.count && op.nameHash == hash
-            let target = op.kind == 8 && op.targetLength == name.count && op.targetHash == hash
+            let source = op.offset == parent && op.length == name.count && op.nameHash == hash
+            let target = op.kind == 8 && op.destination == parent &&
+                         op.targetLength == name.count && op.targetHash == hash
             if !source && !target { continue }
             let index = Int(link) - 1
             guard load(index, into: &block, read: read), valid(index, block: &block) else { return nil }
@@ -906,7 +941,7 @@ struct ZFSIntent {
             let link = i
             let op = records[link]
             i = op.byParent
-            if op.offset != parent || (!op.creation && op.kind != 7 && op.kind != 8) { continue }
+            if op.parent != parent || (!op.creation && op.kind != 7 && op.kind != 8) { continue }
             let index = Int(link) - 1
             guard load(index, into: &block, read: read), valid(index, block: &block) else { return false }
             let start = op.kind == 8 ? op.targetStart : op.nameStart

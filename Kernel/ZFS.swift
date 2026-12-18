@@ -194,8 +194,14 @@ struct ZFS {
             guard validName(name) else { return nil }
             switch intent.find(object, name: name, read: read) {
             case let .added(id, attrs):
-                guard let attrs, attrs.mode & 0o170000 == 0o040000 else { return nil }
-                node = nil
+                if let attrs {
+                    guard attrs.mode & 0o170000 == 0o040000 else { return nil }
+                    node = nil
+                } else {
+                    guard let moved = meta.object(id, on: disk, cache: &cache, read: read),
+                          moved.type == 20 else { return nil }
+                    node = moved
+                }
                 object = id
             case .base:
                 guard let value = node?.zap(name, on: disk, cache: &cache, read: read)?.scalar,
@@ -407,20 +413,32 @@ struct ZFS {
     }
 
     // A single TX_RENAME makes both names visible atomically on replay.
-    // Directory moves require additional parent and cycle tracking.
+    // Components are canonical and we never follow symlinks or create
+    // directory hard links. A component-aligned prefix would form a cycle.
     mutating func rename(_ source: Span<UInt8>, to destination: Span<UInt8>, read: ZFSRead,
                          write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
         guard writable, let (parent, index, from) = entry(source, read: read),
-              let from, from.regular || from.symlink, from.links > 0, from.editable, editableDirectory(parent, read: read),
-              let (other, start, to) = entry(destination, read: read), parent == other else { return false }
+              let from, from.regular || from.symlink || from.directory, from.links > 0,
+              from.object != rootID, from.editable, editableDirectory(parent, read: read),
+              let (other, start, to) = entry(destination, read: read),
+              parent == other || editableDirectory(other, read: read) else { return false }
+        if from.directory, destination.count > source.count, destination[source.count] == 47,
+           source.zfsEquals(destination.extracting(0..<source.count)) { return false }
         if let to {
-            guard to.regular || to.symlink, to.links > 0, to.editable else { return false }
+            guard to.directory == from.directory, to.directory || to.regular || to.symlink,
+                  to.links > 0, to.editable else { return false }
             if to.object == from.object { return true }
+            if to.directory {
+                var empty = true
+                guard visit(in: destination, read: read, { _, _ in empty = false; return false }), empty
+                    else { return false }
+            }
         }
         let target = destination.extracting(start..<destination.count)
         for i in 0..<target.count where target[i] >= 128 { return false }
         return intent.append(from.object, on: disk, at: parent, bytes: source.extracting(index..<source.count),
-                             operation: .rename(replacing: to?.object ?? 0), target: target, read: read,
+                             operation: .rename(replacing: to?.object ?? 0, into: other, directory: from.directory),
+                             target: target, read: read,
                              write: write, flush: flush)
     }
 

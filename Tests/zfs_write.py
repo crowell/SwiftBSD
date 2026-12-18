@@ -25,7 +25,8 @@ zfs create swiftwrite/ROOT
 zfs create -o mountpoint=/tmp/test swiftwrite/ROOT/default
 zpool set bootfs=swiftwrite/ROOT/default swiftwrite
 mkdir /tmp/test/root
-mkdir /tmp/test/root/empty
+mkdir /tmp/test/root/empty /tmp/test/root/static
+echo static > /tmp/test/root/static/inner
 echo first > /tmp/test/root/first
 echo second > /tmp/test/root/second
 echo obsolete > /tmp/test/root/obsolete
@@ -63,6 +64,12 @@ test "$(cat /tmp/test/root/hard)" = linked
 test "$(stat -f '%i %l' /tmp/test/root/hard)" = "$(stat -f '%i' /tmp/test/root/linked) 2"
 test ! -e /tmp/test/root/scratch
 test ! -e /tmp/test/root/another
+test ! -e /tmp/test/root/static
+test ! -e /tmp/test/root/tree
+test ! -e /tmp/test/root/cross
+test "$(cat /tmp/test/root/envelope/static/inner)" = static
+test "$(cat /tmp/test/root/envelope/child/leaf)" = moved
+test "$(stat -f '%l' /tmp/test/root/envelope)" = 4
 test "$(readlink /tmp/test/root/dir/alias)" = "../created.txt"
 test "$(cat /tmp/test/root/dir/alias)" = "SwiftBSD created twice"
 test ! -L /tmp/test/root/dir/intermediate
