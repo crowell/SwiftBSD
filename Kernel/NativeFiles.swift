@@ -36,6 +36,11 @@ enum NativeFiles {
         return unsafe pool?.writable ?? true
     }
 
+    static var zfsUsage: (blocks: UInt64, free: UInt64)? {
+        guard let total = unsafe pool?.totalBytes, let used = unsafe pool?.usedBytes else { return nil }
+        return (total / 512, (total - min(used, total)) / 512)
+    }
+
     static var ufsUsage: (block: UInt64, blocks: UInt64, free: UInt64, files: UInt64, available: UInt64)? {
         guard let fs = unsafe ufs, let usage = fs.usage() else { return nil }
         return (fs.fragmentSize, usage.blocks, usage.free, usage.files, usage.available)
@@ -78,130 +83,229 @@ enum NativeFiles {
 // them distinct from SBF1 indices (the image is < 1 GiB, 48 B/entry).
 extension NativeFiles {
     private static let first = 1 << 26
+    // Save only a component and its parent. A full path is reconstructed
+    // into bounded scratch space only on demand. Zero is the chain terminator.
     private struct Entry {
-        var path = InlineArray<1024, UInt8>(repeating: 0)
-        var count = 0
-        var parent = 0
+        var leaf = TemporaryFile.Name()
         var file: BaseImage.Metadata?
+        var generation: UInt64 = 0
+        var next = 0
+        var pins = 0
     }
-    nonisolated(unsafe) private static var entries = InlineArray<1024, Entry>(repeating: Entry())
+
+    nonisolated(unsafe) private static var entries = InlineArray<8192, Entry>(repeating: Entry())
+    nonisolated(unsafe) private static var buckets = InlineArray<4096, Int>(repeating: 0)
     nonisolated(unsafe) private static var used = 0
+    nonisolated(unsafe) private static var free = 0
     nonisolated(unsafe) private static var misses = NativeMissCache()
 
     static func owns(_ i: Int) -> Bool { unsafe i >= first && i - first < used }
-
-    static func path<T>(_ i: Int, _ body: (Span<UInt8>) -> T) -> T? {
-        guard owns(i) else { return nil }
-        let entry = unsafe entries[i - first]
-        guard entry.count > 0 else { return nil }
-        return body(entry.path.span.extracting(0..<entry.count))
-    }
+    private static var space: Bool { unsafe free != 0 || used < entries.count }
 
     static func stat(_ i: Int) -> BaseImage.Metadata? {
         guard owns(i) else { return nil }
         return unsafe entries[i - first].file
     }
 
-    private static func metadata(_ path: Span<UInt8>, parent: Int) -> BaseImage.Metadata? {
-        if let fs = unsafe ufs {
-            guard let file = fs.lookup(path, follow: false), file.regular || file.directory || file.symlink,
-                  file.size <= Int.max else { return nil }
-            return .init(mode: file.mode, uid: file.uid, gid: file.gid, size: file.size,
-                         inode: (1 << 32) + file.inode, links: file.links, mtime: file.mtime, parent: parent)
+    static func name(_ i: Int) -> TemporaryFile.Name? {
+        guard stat(i) != nil else { return nil }
+        return unsafe entries[i - first].leaf
+    }
+
+    static func pin(_ i: Int, _ delta: Int) {
+        if owns(i) { unsafe entries[i - first].pins += delta }
+    }
+
+    static func pinned(_ i: Int) -> Bool { unsafe owns(i) && entries[i - first].pins != 0 }
+
+    static func path<T>(_ i: Int, _ body: (Span<UInt8>) -> T) -> T? {
+        var pending = InlineArray<1024, UInt8>(repeating: 0)
+        var start = 1024
+        var index = i
+        while owns(index) {
+            let item = unsafe entries[index - first]
+            guard let info = item.file, item.leaf.count > 0, item.leaf.count < start else { return nil }
+            start -= item.leaf.count
+            for j in 0..<item.leaf.count { pending[start + j] = item.leaf.bytes[j] }
+            start -= 1
+            pending[start] = 47
+            index = info.parent
         }
-        guard let file = unsafe pool?.info(path, read: VirtioBlock.readRoot), file.size <= Int.max else { return nil }
-        return .init(mode: file.mode, uid: file.uid, gid: file.gid, size: file.size,
-                     inode: (1 << 48) + file.object, links: 1, mtime: file.mtime, parent: parent)
+        if index != BaseImage.root {
+            guard BaseImage.path(index, { base in
+                guard base.count < start else { return false }
+                start -= base.count
+                for j in 0..<base.count { pending[start + j] = base[j] }
+                return true
+            }) == true else { return nil }
+        }
+        guard start > 0, start < 1024 else { return nil }
+        return body(pending.span.extracting(start..<1024))
+    }
+
+    private static func component<T>(_ parent: Int, _ name: Span<UInt8>, _ body: (Span<UInt8>) -> T) -> T? {
+        guard active, !name.isEmpty, name.count <= 255, !name.equals("."), !name.equals("..") else { return nil }
+        for i in 0..<name.count where name[i] == 0 || name[i] == 47 { return nil }
+        var bytes = InlineArray<1024, UInt8>(repeating: 0)
+        var count = 0
+        guard BaseImage.path(parent, { path in
+            guard path.count > 0, path[0] == 47, path.count + name.count + 1 < 1024 else { return false }
+            for i in 0..<path.count { bytes[i] = path[i] }
+            count = path.count
+            if count > 1 { bytes[count] = 47; count += 1 }
+            return true
+        }) == true else { return nil }
+        for i in 0..<name.count { bytes[count + i] = name[i] }
+        return body(bytes.span.extracting(0..<(count + name.count)))
+    }
+
+    private static func bucket(_ parent: Int, _ name: Span<UInt8>) -> Int {
+        var hash = UInt32(truncatingIfNeeded: parent)
+        for i in 0..<name.count { hash = (hash ^ UInt32(name[i])) &* 16777619 }
+        return Int(hash & 4095)
+    }
+
+    private static func find(_ parent: Int, _ name: Span<UInt8>) -> Int? {
+        var id = unsafe buckets[bucket(parent, name)]
+        while id != 0 {
+            let previous = id
+            let item = unsafe entries[id - first]
+            id = item.next
+            if item.file?.parent != parent || item.leaf.count != name.count { continue }
+            var equal = true
+            for j in 0..<name.count where item.leaf.bytes[j] != name[j] { equal = false; break }
+            if equal { return previous }
+        }
+        return nil
+    }
+
+    private static func register(_ name: Span<UInt8>, _ info: BaseImage.Metadata, generation: UInt64 = 0) -> Int? {
+        guard space, !name.isEmpty, name.count <= 255, info.size <= Int.max else { return nil }
+        let slot = bucket(info.parent, name)
+        let i: Int
+        if unsafe free != 0 {
+            i = unsafe free
+            unsafe free = entries[i - first].next
+        } else {
+            i = unsafe first + used
+            unsafe used += 1
+        }
+        let next = unsafe buckets[slot]
+        unsafe entries[i - first] = Entry(leaf: TemporaryFile.Name(name), file: info, generation: generation, next: next)
+        unsafe buckets[slot] = i
+        return i
+    }
+
+    private static func unlink(_ i: Int, release: Bool) {
+        let item = unsafe entries[i - first]
+        guard let info = item.file else { return }
+        let slot = bucket(info.parent, item.leaf.bytes.span.extracting(0..<item.leaf.count))
+        var current = unsafe buckets[slot], last = 0
+        while current != 0 && current != i {
+            last = current
+            current = unsafe entries[current - first].next
+        }
+        guard current == i else { return }
+        if last == 0 { unsafe buckets[slot] = item.next }
+        else { unsafe entries[last - first].next = item.next }
+        if release {
+            let next = unsafe free
+            unsafe entries[i - first] = Entry(next: next)
+            unsafe free = i
+        }
+    }
+
+    private static func metadata(_ file: UFSInode, _ parent: Int) -> BaseImage.Metadata {
+        .init(mode: file.mode, uid: file.uid, gid: file.gid, size: file.size,
+              inode: (1 << 32) + file.inode, links: file.links, mtime: file.mtime, parent: parent)
+    }
+
+    private static func metadata(_ file: ZFSFile, _ parent: Int) -> BaseImage.Metadata {
+        .init(mode: file.mode, uid: file.uid, gid: file.gid, size: file.size,
+              inode: (1 << 48) + file.object, links: file.links, mtime: file.mtime, parent: parent)
+    }
+
+    private static func inode(_ i: Int, on fs: UFS2<RootPartition>) -> UFSInode? {
+        guard let info = stat(i), let file = fs.stat(info.inode - (1 << 32)),
+              unsafe file.generation == entries[i - first].generation else { return nil }
+        return file
+    }
+
+    private static func directory(_ parent: Int, on fs: UFS2<RootPartition>) -> UFSInode? {
+        if owns(parent) { return inode(parent, on: fs) }
+        return BaseImage.path(parent, { fs.lookup($0, follow: false) }) ?? nil
     }
 
     private static func refresh(_ i: Int) -> Bool {
-        guard let parent = stat(i)?.parent,
-              let info = path(i, { metadata($0, parent: parent) }) ?? nil else { return false }
+        guard let old = stat(i) else { return false }
+        let info: BaseImage.Metadata
+        if let fs = unsafe ufs {
+            guard let file = inode(i, on: fs) else { return false }
+            info = metadata(file, old.parent)
+        } else {
+            guard let file = path(i, { name in unsafe pool?.info(name, read: VirtioBlock.readRoot) }) ?? nil
+            else { return false }
+            info = metadata(file, old.parent)
+        }
+        guard info.inode == old.inode, info.size <= Int.max else { return false }
         unsafe entries[i - first].file = info
         return true
     }
 
-    private static func component(_ parent: Int, _ name: Span<UInt8>) -> Entry? {
-        guard active, !name.isEmpty, name.count <= 255, !name.equals("."), !name.equals("..") else { return nil }
-        for i in 0..<name.count where name[i] == 0 || name[i] == 47 { return nil }
-        var entry = Entry()
-        guard BaseImage.path(parent, { path in
-            guard path.count > 0, path[0] == 47, path.count + name.count + 1 < 1024 else { return false }
-            for i in 0..<path.count { entry.path[i] = path[i] }
-            entry.count = path.count
-            if path.count > 1 { entry.path[entry.count] = 47; entry.count += 1 }
-            return true
-        }) == true else { return nil }
-        for i in 0..<name.count { entry.path[entry.count + i] = name[i] }
-        entry.count += name.count
-        entry.parent = parent
-        return entry
-    }
-
-    private static func register(_ candidate: Entry, known: BaseImage.Metadata? = nil) -> Int? {
-        var entry = candidate
-        let name = candidate.path.span.extracting(0..<candidate.count)
-        let count = unsafe used
-        for n in 0..<count {
-            guard unsafe entries[n].parent == entry.parent && entries[n].count == entry.count else { continue }
-            var match = true
-            for j in 0..<name.count where unsafe entries[n].path[j] != name[j] { match = false; break }
-            if match { return first + n }
-        }
-        guard count < 1024, let info = known ?? metadata(name, parent: entry.parent) else { return nil }
-        entry.file = info
-        unsafe entries[count] = entry
-        unsafe used += 1
-        return first + count
-    }
-
     static func lookup(_ parent: Int, _ name: Span<UInt8>) -> Int? {
-        guard unsafe !misses.contains(parent, name), let entry = component(parent, name) else { return nil }
-        guard let i = register(entry) else {
-            if unsafe used < 1024 && VirtioBlock.attachRoot() != nil { unsafe misses.insert(parent, name) }
-            return nil
+        guard active, unsafe !misses.contains(parent, name) else { return nil }
+        if let i = find(parent, name) { return i }
+        if let fs = unsafe ufs {
+            if let dir = directory(parent, on: fs), let file = fs.lookup(dir, name),
+               file.regular || file.directory || file.symlink {
+                return register(name, metadata(file, parent), generation: file.generation)
+            }
+        } else if let file = component(parent, name, { path in unsafe pool?.info(path, read: VirtioBlock.readRoot) }) ?? nil {
+            return register(name, metadata(file, parent))
         }
-        return i
+        if VirtioBlock.attachRoot() != nil { unsafe misses.insert(parent, name) }
+        return nil
     }
 
     static func visit(_ parent: Int, _ body: (Span<UInt8>, Int) -> Bool) {
         guard active else { return }
-        func send(_ name: Span<UInt8>) -> Bool {
-            if name.equals(".") || name.equals("..") || BaseImage.lookup(parent, name) != nil { return true }
-            guard let i = lookup(parent, name) else { return true }
-            return body(name, i)
-        }
-        _ = BaseImage.path(parent) { path in
-            if let fs = unsafe ufs, let dir = fs.lookup(path, follow: false) {
-                _ = fs.visit(dir) { name, _ in send(name) }
-            } else if zfs {
-                // Finish walking the pool before the caller can re-enter it.
-                _ = unsafe pool?.visitCreated(in: path, read: VirtioBlock.readRoot) { name, file in
-                    if BaseImage.lookup(parent, name) != nil { return true }
-                    guard let entry = component(parent, name), file.size <= Int.max else { return true }
-                    let info = BaseImage.Metadata(mode: file.mode, uid: file.uid, gid: file.gid,
-                        size: file.size, inode: (1 << 48) + file.object, links: 1, mtime: file.mtime, parent: parent)
-                    return register(entry, known: info) != nil
+        if let fs = unsafe ufs, let dir = directory(parent, on: fs) {
+            _ = fs.visit(dir) { name, number in
+                if name.equals(".") || name.equals("..") || BaseImage.lookup(parent, name) != nil { return true }
+                if let i = find(parent, name) { return body(name, i) }
+                guard let file = fs.stat(number), file.regular || file.directory || file.symlink,
+                      let i = register(name, metadata(file, parent), generation: file.generation) else { return true }
+                return body(name, i)
+            }
+        } else if zfs {
+            // Finish walking the pool before the caller can re-enter it.
+            _ = BaseImage.path(parent) { path in
+                _ = unsafe pool?.visit(in: path, read: VirtioBlock.readRoot) { name, file in
+                    if BaseImage.lookup(parent, name) != nil || find(parent, name) != nil { return true }
+                    return register(name, metadata(file, parent)) != nil
                 }
-                let count = unsafe used
-                for n in 0..<count {
-                    let entry = unsafe entries[n]
-                    if entry.count == 0 || entry.parent != parent { continue }
-                    let offset = path.count == 1 ? 1 : path.count + 1
-                    if !body(entry.path.span.extracting(offset..<entry.count), first + n) { return }
-                }
+            }
+            let count = unsafe used
+            for n in 0..<count {
+                let item = unsafe entries[n]
+                if item.file?.parent != parent { continue }
+                if !body(item.leaf.bytes.span.extracting(0..<item.leaf.count), first + n) { return }
             }
         }
     }
 
     static func read(_ i: Int, offset: UInt64, into bytes: inout MutableSpan<UInt8>) -> Int? {
-        guard let info = stat(i) else { return nil }
+        guard stat(i) != nil else { return nil }
         if let fs = unsafe ufs {
-            guard let file = fs.stat(info.inode - (1 << 32)) else { return nil }
+            guard let file = inode(i, on: fs) else { return nil }
             return fs.read(file, offset: offset, into: &bytes)
         }
         return path(i) { name -> Int? in
             guard let file = unsafe pool?.info(name, read: VirtioBlock.readRoot) else { return nil }
+            if file.symlink {
+                guard offset == 0 else { return nil }
+                return unsafe pool?.readLink(file, into: &bytes, read: VirtioBlock.readRoot)
+            }
             return unsafe pool?.read(file, offset: offset, into: &bytes, read: VirtioBlock.readRoot)
         } ?? nil
     }
@@ -226,28 +330,72 @@ extension NativeFiles {
         } == true
     }
 
-    static func create(_ parent: Int, _ name: Span<UInt8>, mode: UInt64, uid: UInt64, gid: UInt64) -> Int? {
-        guard editable(parent, directory: true), unsafe used < 1024, let entry = component(parent, name) else { return nil }
+    static func create(_ parent: Int, _ name: Span<UInt8>, mode: UInt64, uid: UInt64, gid: UInt64,
+                       folder: Bool) -> Int? {
+        guard editable(parent, directory: true), space, find(parent, name) == nil,
+              component(parent, name, { _ in true }) == true else { return nil }
         unsafe misses.remove(parent, name)
         if let fs = unsafe ufs {
-            guard let dir = BaseImage.path(parent, { fs.lookup($0, follow: false) }) ?? nil,
-                  fs.create(dir, name, mode: mode, uid: uid, gid: gid, now: now) != nil else { return nil }
-        } else {
-            let path = entry.path.span.extracting(0..<entry.count)
-            guard unsafe pool?.create(path, mode: mode, uid: uid, gid: gid, read: VirtioBlock.readRoot,
-                                      write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot) != nil
-            else { return nil }
+            guard let dir = directory(parent, on: fs) else { return nil }
+            let created = folder ? fs.mkdir(dir, name, mode: mode, uid: uid, gid: gid, now: now)
+                                 : fs.create(dir, name, mode: mode, uid: uid, gid: gid, now: now)
+            guard let file = created else { return nil }
+            if owns(parent) { _ = refresh(parent) }
+            return register(name, metadata(file, parent), generation: file.generation)
         }
-        return register(entry)
+        guard !folder, let file = component(parent, name, { path in
+            unsafe pool?.create(path, mode: mode, uid: uid, gid: gid, read: VirtioBlock.readRoot,
+                                write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot)
+        }) ?? nil else { return nil }
+        return register(name, metadata(file, parent))
+    }
+
+    static func remove(_ i: Int, folder: Bool) -> Bool {
+        guard editable(i, directory: folder), let fs = unsafe ufs, let info = stat(i),
+              let dir = directory(info.parent, on: fs), let leaf = name(i), !pinned(i),
+              let file = inode(i, on: fs) else { return false }
+        let name = leaf.bytes.span.extracting(0..<leaf.count)
+        guard fs.lookup(dir, name)?.inode == file.inode else { return false }
+        unsafe misses.remove(info.parent, name)
+        guard folder ? fs.rmdir(dir, name, now: now) : fs.remove(dir, name, now: now) else { return false }
+        unlink(i, release: true)
+        if owns(info.parent) { _ = refresh(info.parent) }
+        return true
+    }
+
+    static func rename(_ i: Int, to leaf: TemporaryFile.Name, replacing target: Int?) -> Bool {
+        guard editable(i, directory: false), let fs = unsafe ufs, let info = stat(i),
+              let dir = directory(info.parent, on: fs), let old = name(i), let file = inode(i, on: fs) else { return false }
+        let from = old.bytes.span.extracting(0..<old.count)
+        let to = leaf.bytes.span.extracting(0..<leaf.count)
+        guard component(info.parent, to, { _ in true }) == true, fs.lookup(dir, from)?.inode == file.inode,
+              find(info.parent, to) == target else { return false }
+        if let target {
+            if target == i { return true }
+            guard !pinned(target), editable(target, directory: false), let victim = inode(target, on: fs),
+                  fs.lookup(dir, to)?.inode == victim.inode else { return false }
+        } else if fs.lookup(dir, to) != nil { return false }
+        unsafe misses.remove(info.parent, to)
+        unsafe misses.remove(info.parent, from)
+        guard fs.rename(dir, from, to: to, now: now) else { return false }
+        if let target { unlink(target, release: true) }
+        unlink(i, release: false)
+        let slot = bucket(info.parent, to)
+        let next = unsafe buckets[slot]
+        unsafe entries[i - first].leaf = leaf
+        unsafe entries[i - first].next = next
+        unsafe buckets[slot] = i
+        if owns(info.parent) { _ = refresh(info.parent) }
+        return refresh(i)
     }
 
     private static var now: UInt64 { FileTime.now?.seconds ?? 0 }
 
     static func write(_ i: Int, offset: UInt64, from bytes: Span<UInt8>) -> Int? {
-        guard editable(i, directory: false), let info = stat(i) else { return nil }
+        guard editable(i, directory: false) else { return nil }
         let count: Int
         if let fs = unsafe ufs {
-            guard let file = fs.stat(info.inode - (1 << 32)),
+            guard let file = inode(i, on: fs),
                   let n = fs.write(file, offset: offset, from: bytes, now: now) else { return nil }
             count = n
         } else {
@@ -261,9 +409,9 @@ extension NativeFiles {
     }
 
     static func truncate(_ i: Int, size: UInt64) -> Bool {
-        guard editable(i, directory: false), let info = stat(i), size <= Int.max else { return false }
+        guard editable(i, directory: false), size <= Int.max else { return false }
         if let fs = unsafe ufs {
-            guard let file = fs.stat(info.inode - (1 << 32)),
+            guard let file = inode(i, on: fs),
                   fs.truncate(file, size: size, now: now) else { return false }
         } else {
             guard let file = path(i, { name in unsafe pool?.info(name, read: VirtioBlock.readRoot) }) ?? nil,

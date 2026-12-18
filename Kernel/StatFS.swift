@@ -56,8 +56,10 @@ enum Mounts {
             if NativeFiles.active, let layout = VirtioBlock.attachRoot() {
                 let flags: UInt64 = NativeFiles.writable ? 0x5008 : 0x5009
                 if layout.zfs {
+                    let usage = NativeFiles.zfsUsage
                     volume(Filesystem.rootType, "zfs", "zroot/ROOT/default", "/",
-                           flags: flags, block: 512, blocks: layout.sectors, free: 0, files: rootFiles, available: 0)
+                           flags: flags, block: 512, blocks: usage?.blocks ?? layout.sectors,
+                           free: usage?.free ?? 0, files: rootFiles, available: 0)
                 } else if let usage = NativeFiles.ufsUsage {
                     volume(Filesystem.rootType, "ufs", "/dev/vtbd0p2", "/",
                            flags: flags, block: usage.block, blocks: usage.blocks, free: usage.free,

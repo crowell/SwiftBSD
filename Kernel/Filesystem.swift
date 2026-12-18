@@ -569,6 +569,9 @@ struct Filesystem {
         }
 
         func pin(_ delta: Int) {
+            #if NATIVE_DISK
+            if case .base(let i) = self { NativeFiles.pin(i, delta) }
+            #endif
             if case .scratch(let i) = self {
                 Table.access { table in
                     if delta < 0 { table.unpin(i) }
@@ -3735,11 +3738,14 @@ struct Filesystem {
         if let writable = dir.writableParent { parent = writable }
         else {
             #if NATIVE_DISK
-            if regular, whiteout == nil, let base = dir.baseIndex, NativeFiles.writable {
+            if regular || (directory && !NativeFiles.zfs), whiteout == nil,
+               let base = dir.baseIndex, NativeFiles.writable {
                 let leaf = name.bytes.span.extracting(0..<name.count)
                 #if PACKAGES && XFCE
-                let packageState = dir.mergedParent.map { DataVolume.accountParent($0) } == true &&
-                    DataVolume.Account(leaf, temporary: true) != nil
+                let packageState = dir.mergedParent.map {
+                    (DataVolume.accountParent($0) && DataVolume.Account(leaf, temporary: true) != nil) ||
+                    (directory && DataVolume.stateDirectory($0, child: leaf))
+                } == true
                 #else
                 let packageState = false
                 #endif
@@ -3747,8 +3753,9 @@ struct Filesystem {
                     if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
                     guard uid < UInt32.max && groups.effective < UInt32.max else { return .error(22) }
                     guard let index = NativeFiles.create(base, leaf, mode: mode & ~mask & 0o777,
-                                                         uid: uid, gid: groups.effective) else { return .error(5) }
-                    return .found(.base(index))
+                                                         uid: uid, gid: groups.effective, folder: directory)
+                    else { return .error(5) }
+                    return directory ? .found(.dir(.base(index))) : .found(.base(index))
                 }
             }
             #endif
@@ -4007,6 +4014,24 @@ struct Filesystem {
         }
     }
 
+    #if NATIVE_DISK
+    private func nativeRemoval(_ entry: Node, uid: UInt64, moving: Bool = false) -> UInt64? {
+        guard let i = entry.baseIndex, let info = NativeFiles.stat(i), !NativeFiles.zfs,
+              NativeFiles.editable(i, directory: entry.directory != nil) else { return 30 }
+        let parent = Node.dir(info.parent == BaseImage.root ? .root : .base(info.parent))
+        if let e = parent.access(3, uid: uid, groups: groups) { return e }
+        if uid != 0 && uid != info.uid && parent.mode & 0o1000 != 0 && parent.metadata?.uid != uid { return 1 }
+        if moving { return nil }
+        // UFS removes the final link immediately. Never recycle a live inode.
+        if NativeFiles.pinned(i) { return 16 }
+        return Table.access { table in
+            if let file = entry.executableFile, table.running(file) { return 26 }
+            for index in 0..<table.files.count where table.files[index]?.node == entry { return 16 }
+            return nil
+        }
+    }
+    #endif
+
     private func remove(_ entry: Node, directory: Bool, pinned: Node?, uid: UInt64) -> ResultCode {
         if directory && entry.directory == nil { return .error(20) }
         if !directory && entry.directory != nil { return .error(1) }
@@ -4014,6 +4039,21 @@ struct Filesystem {
         if let pinned, pinned.mount != entry.mount || pinned.inode != entry.inode {
             return .error(11) // EDEADLK
         }
+        #if NATIVE_DISK
+        if let i = entry.baseIndex, NativeFiles.owns(i) {
+            if let error = nativeRemoval(entry, uid: uid) { return .error(error) }
+            if let dir = entry.directory {
+                var empty = true
+                dir.visit { name, _ in
+                    if name.equals(".") || name.equals("..") { return true }
+                    empty = false
+                    return false
+                }
+                if !empty { return .error(66) }
+            }
+            return NativeFiles.remove(i, folder: directory) ? .value(0) : .error(5)
+        }
+        #endif
         #if PACKAGES && XFCE
         // pkg tries to prune ancestors while uninstalling a port. Check
         // both halves of the merged directory before deciding whether
@@ -4079,6 +4119,31 @@ struct Filesystem {
         case .error(let e): return .error(e)
         case .found(let entry): from = entry
         }
+        #if NATIVE_DISK
+        if case .base(let i) = from, let info = NativeFiles.stat(i) {
+            if let error = nativeRemoval(from, uid: uid, moving: true) { return .error(error) }
+            let name: TemporaryFile.Name
+            var replace: Int?
+            switch target {
+            case .error(let error): return .error(error)
+            case .missing(let dir, let leaf, let whiteout):
+                if exchange { return .error(2) }
+                guard dir.baseIndex == info.parent, whiteout == nil, dir.writableParent == nil else { return .error(18) }
+                name = leaf
+            case .found(let node):
+                if flags == 1 { return .error(17) }
+                if node == from { return .value(0) }
+                if exchange { return .error(45) }
+                if node.directory != nil { return .error(21) }
+                guard case .base(let id) = node, NativeFiles.stat(id)?.parent == info.parent,
+                      let leaf = NativeFiles.name(id) else { return .error(18) }
+                if let error = nativeRemoval(node, uid: uid) { return .error(error) }
+                name = leaf
+                replace = id
+            }
+            return NativeFiles.rename(i, to: name, replacing: replace) ? .value(0) : .error(5)
+        }
+        #endif
         guard let index = from.temporaryIndex else { return .error(30) }
         if let e = removalError(index, uid: uid) { return .error(e) }
         let parent: Int
