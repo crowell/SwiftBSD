@@ -24,6 +24,9 @@ zfs create swiftwrite/ROOT
 zfs create -o mountpoint=/tmp/test swiftwrite/ROOT/default
 zpool set bootfs=swiftwrite/ROOT/default swiftwrite
 mkdir /tmp/test/root
+mkdir /tmp/test/root/empty
+echo first > /tmp/test/root/first
+echo second > /tmp/test/root/second
 echo obsolete > /tmp/test/root/obsolete
 echo sample > /tmp/test/root/swiftbsd.txt
 fsync /tmp/test/root/swiftbsd.txt
@@ -40,6 +43,10 @@ test "$(cat /tmp/test/root/swiftbsd.txt)" = "SwiftBSD ZFS"
 test "$(stat -f '%z %Lp' /tmp/test/root/created.txt)" = "23 644"
 test "$(stat -f '%z' /tmp/test/root/swiftbsd.txt)" = "13"
 test ! -e /tmp/test/root/obsolete
+test ! -e /tmp/test/root/first
+test ! -e /tmp/test/root/empty
+test "$(cat /tmp/test/root/second)" = staged
+test "$(cat /tmp/test/root/third)" = first
 test "$(cat /tmp/test/root/dir/file)" = replacement
 for i in $(jot 40 0); do
     test "$(cat /tmp/test/root/name-$i)" = "/root/name-$i"

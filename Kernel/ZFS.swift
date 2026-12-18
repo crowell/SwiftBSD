@@ -167,7 +167,7 @@ struct ZFS {
             guard validName(name) else { return nil }
             switch intent.find(object, name: name, read: read) {
             case let .added(id, attrs):
-                guard attrs.mode & 0o170000 == 0o040000 else { return nil }
+                guard let attrs, attrs.mode & 0o170000 == 0o040000 else { return nil }
                 node = nil
                 object = id
             case .base:
@@ -192,7 +192,10 @@ struct ZFS {
               let (dir, parent) = directory(path.extracting(0..<max(1, slash)), read: read) else { return nil }
         switch intent.find(parent, name: name, read: read) {
         case .missing: return (parent, slash + 1, nil)
-        case let .added(id, attrs): return (parent, slash + 1, created(id, attrs))
+        case let .added(id, attrs):
+            if let attrs { return (parent, slash + 1, created(id, attrs)) }
+            guard let file = committed(id, read: read) else { return nil }
+            return (parent, slash + 1, file)
         case .base:
             guard let dir else { return (parent, slash + 1, nil) }
             guard let value = dir.zap(name, on: disk, cache: &cache, read: read), value.count == 0
@@ -216,7 +219,8 @@ struct ZFS {
                                _ visit: (Span<UInt8>, ZFSFile) -> Bool) -> Bool {
         guard let (_, parent) = directory(path, read: read) else { return false }
         return intent.visit(parent, read: read) { name, object, attrs in
-            visit(name, created(object, attrs))
+            guard let attrs else { return true }
+            return visit(name, created(object, attrs))
         }
     }
 
@@ -237,7 +241,8 @@ struct ZFS {
         guard let (directory, parent) = directory(path, read: read) else { return false }
         var more = true, valid = true
         guard directory?.entries(on: disk, read: read, { name, value in
-            if intent.removed(value & 0xffff_ffff_ffff) { return true }
+            let id = value & 0xffff_ffff_ffff
+            if intent.removed(id) || intent.moved(id) { return true }
             guard validName(name), let file = committed(value & 0xffff_ffff_ffff, read: read) else {
                 valid = false
                 return false
@@ -246,9 +251,16 @@ struct ZFS {
             return more
         }) != false, valid else { return false }
         if !more { return true }
-        return intent.visit(parent, read: read) { name, object, attrs in
-            visit(name, created(object, attrs))
+        let log = intent
+        let success = log.visit(parent, read: read) { name, object, attrs in
+            if let attrs { return visit(name, created(object, attrs)) }
+            guard let file = committed(object, read: read) else {
+                valid = false
+                return false
+            }
+            return visit(name, file)
         }
+        return success && valid
     }
 
     mutating func info(_ path: Span<UInt8>, read: ZFSRead) -> ZFSFile? {
@@ -262,8 +274,8 @@ struct ZFS {
     // dnodes in earlier blocks cannot cause collisions.
     private func unusedObject() -> UInt64? {
         guard meta.blockSize > 0, meta.blockSize <= 131072, meta.lastBlock < 1 << 40 else { return nil }
-        var object = (meta.lastBlock + 1) * UInt64(meta.blockSize / 512)
-        while intent.created(object) { object += 1 }
+        let first = (meta.lastBlock + 1) * UInt64(meta.blockSize / 512)
+        let object = max(first, intent.highestCreated + 1)
         return object > 1 && object < 1 << 48 ? object : nil
     }
 
@@ -285,7 +297,7 @@ struct ZFS {
         let name = path.extracting(index..<path.count)
         for i in 0..<name.count where name[i] >= 128 { return nil }
         let attrs = ZFSIntent.Creation(mode: mode | type, uid: uid, gid: gid, time: disk.timestamp)
-        guard intent.append(object, on: disk, at: parent, bytes: name, create: attrs, read: read,
+        guard intent.append(object, on: disk, at: parent, bytes: name, operation: .create(attrs), read: read,
                             write: write, flush: flush) else { return nil }
         return created(object, attrs)
     }
@@ -295,7 +307,35 @@ struct ZFS {
         guard writable, let (parent, index, file) = entry(path, read: read),
               let file, file.regular, file.links == 1 else { return false }
         return intent.append(file.object, on: disk, at: parent, bytes: path.extracting(index..<path.count),
-                             remove: true, read: read, write: write, flush: flush)
+                             operation: .remove(directory: false), read: read, write: write, flush: flush)
+    }
+
+    mutating func rmdir(_ path: Span<UInt8>, read: ZFSRead,
+                        write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+        guard writable, let (parent, index, file) = entry(path, read: read),
+              let file, file.directory, file.object != rootID else { return false }
+        var empty = true
+        guard visit(in: path, read: read, { _, _ in empty = false; return false }), empty else { return false }
+        return intent.append(file.object, on: disk, at: parent, bytes: path.extracting(index..<path.count),
+                             operation: .remove(directory: true), read: read, write: write, flush: flush)
+    }
+
+    // A single TX_RENAME makes both names visible atomically on replay.
+    // Directory moves and multiply linked files need additional tracking.
+    mutating func rename(_ source: Span<UInt8>, to destination: Span<UInt8>, read: ZFSRead,
+                         write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+        guard writable, let (parent, index, from) = entry(source, read: read),
+              let from, from.regular, from.links == 1,
+              let (other, start, to) = entry(destination, read: read), parent == other else { return false }
+        if let to {
+            guard to.regular, to.links == 1 else { return false }
+            if to.object == from.object { return true }
+        }
+        let target = destination.extracting(start..<destination.count)
+        for i in 0..<target.count where target[i] >= 128 { return false }
+        return intent.append(from.object, on: disk, at: parent, bytes: source.extracting(index..<source.count),
+                             operation: .rename(replacing: to?.object ?? 0), target: target, read: read,
+                             write: write, flush: flush)
     }
 
     mutating func readLink(_ file: ZFSFile, into bytes: inout MutableSpan<UInt8>, read: ZFSRead) -> Int? {

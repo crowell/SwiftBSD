@@ -26,7 +26,11 @@ struct ZFSIntent {
     }
 
     enum Entry {
-        case base, missing, added(UInt64, Creation)
+        case base, missing, added(UInt64, Creation?)
+    }
+
+    enum Operation {
+        case data, create(Creation), remove(directory: Bool), rename(replacing: UInt64)
     }
 
     private struct Record {
@@ -36,7 +40,13 @@ struct ZFSIntent {
         var offset: UInt64 = 0
         var length: UInt64 = 0
         var nameHash: UInt64 = 0
+        var targetLength = 0
+        var targetHash: UInt64 = 0
+        var replaced: UInt64 = 0
         var creation: Bool { kind == 1 || kind == 2 }
+        var removal: Bool { kind == 5 || kind == 6 }
+        var nameStart: Int { creation ? 288 : removal ? 224 : 232 }
+        var targetStart: Int { nameStart + Int(length) + 1 }
     }
 
     private var enabled = false
@@ -50,6 +60,7 @@ struct ZFSIntent {
     private var txg: UInt64 = 0
     private var records = InlineArray<1024, Record>(repeating: Record())
     private var count = 0
+    private(set) var highestCreated: UInt64 = 0
     var writable: Bool { enabled && count < records.count }
     var remaining: Int { enabled ? records.count - count : 0 }
     var reservedBytes: UInt64 { headed ? UInt64(count + 1) * 8192 : 0 }
@@ -159,24 +170,41 @@ struct ZFSIntent {
             if buf.span.zfsZero { return true }
             guard count < records.count, valid(count, block: &buf),
                   var event = decode(count, buf.span) else { return false }
-            // TX_REMOVE stores only directory and name. Recover the
-            // deleted object from earlier log entries or the base ZAP.
-            if event.kind == 5 {
-                let name = buf.span.extracting(224..<(224 + Int(event.length)))
-                switch find(event.offset, name: name, read: read) {
-                case .base:
-                    guard let dir = meta.object(event.offset, on: disk, cache: &cache, read: read),
-                          dir.type == 20, let id = dir.zap(name, on: disk, cache: &cache, read: read)?.scalar
-                        else { return false }
-                    event.object = id & 0xffff_ffff_ffff
-                case let .added(object, _): event.object = object
-                default: return false
+            // Removal and rename records store names only. Resolve
+            // them against prior log entries and the committed ZAP.
+            if event.removal || event.kind == 8 {
+                let name = buf.span.extracting(event.nameStart..<(event.nameStart + Int(event.length)))
+                guard let original = resolve(event.offset, name: name, meta: meta, on: disk,
+                                             cache: &cache, read: read), original != 0 else { return false }
+                event.object = original
+                if event.kind == 8 {
+                    let end = event.targetStart + event.targetLength
+                    let target = buf.span.extracting(event.targetStart..<end)
+                    guard let id = resolve(event.offset, name: target, meta: meta, on: disk,
+                                           cache: &cache, read: read), id != original else { return false }
+                    event.replaced = id
                 }
             }
+            if event.creation { highestCreated = max(highestCreated, event.object) }
             records[count] = event
             count += 1
         }
         return false
+    }
+
+    private func resolve(_ parent: UInt64, name: Span<UInt8>, meta: ZFSNode, on disk: ZFSVdev,
+                         cache: inout ZFSCache, read: ZFSRead) -> UInt64? {
+        switch find(parent, name: name, read: read) {
+        case .base:
+            if created(parent) { return 0 }
+            guard let dir = meta.object(parent, on: disk, cache: &cache, read: read), dir.type == 20,
+                  let match = dir.zap(name, on: disk, cache: &cache, read: read), match.count == 0
+                else { return nil }
+            return (match.scalar ?? 0) & 0xffff_ffff_ffff
+        case .missing: return 0
+        case let .added(object, _): return object
+        case nil: return nil
+        }
     }
 
     // Index -1 is the existing head. Every other offset is derived from
@@ -230,26 +258,42 @@ struct ZFSIntent {
         return block.span.extracting(0..<184).zfsEquals(expected.span.extracting(0..<184))
     }
 
+    private static func nameEnd(_ data: Span<UInt8>, start: Int, limit: Int) -> Int? {
+        var i = start
+        while i < limit && data[i] != 0 && data[i] != 47 { i += 1 }
+        guard i > start, i - start <= 255, i < limit, data[i] == 0 else { return nil }
+        let name = data.extracting(start..<i)
+        if name.zfsEquals(".".utf8Span.span) || name.zfsEquals("..".utf8Span.span) { return nil }
+        return i
+    }
+
     private func decode(_ index: Int, _ data: Span<UInt8>) -> Record? {
         let used = data.zfs64(136), kind = data.zfs64(184)
         guard used >= 232, data.zfs64(192) == used - 184, data.zfs64(200) == txg,
               data.zfs64(208) == UInt64(index + 1), data.zfs64(216) > 0 else { return nil }
         let a = data.zfs64(216), b = data.zfs64(224), n = data.zfs64(232)
-        if kind == 1 || kind == 2 || kind == 5 {
-            let start = kind == 5 ? 224 : 288
-            if kind != 5 {
+        if kind == 1 || kind == 2 || kind == 5 || kind == 6 || kind == 8 {
+            var event = Record(kind: kind, offset: a)
+            if event.creation {
                 guard b > 1, b < 1 << 48, n & ~0o777 == (kind == 1 ? 0o100000 : 0o040000),
                       data.zfs64(256) == txg, data.zfs64(272) == 0, data.zfs64(280) == 0 else { return nil }
+                event.object = b
             }
-            guard used > start, used <= start + 256 else { return nil }
-            var end = start
-            while end < Int(used) && data[end] != 0 && data[end] != 47 { end += 1 }
-            guard end > start, end < Int(used), data.extracting(end..<Int(used)).zfsZero,
-                  ((end + 8) & ~7) == Int(used) else { return nil }
-            let name = data.extracting(start..<end)
-            guard !name.zfsEquals(".".utf8Span.span), !name.zfsEquals("..".utf8Span.span) else { return nil }
-            return Record(kind: kind, object: kind == 5 ? 0 : b, offset: a,
-                          length: UInt64(name.count), nameHash: Self.key(name))
+            let start = event.nameStart
+            guard let end = Self.nameEnd(data, start: start, limit: Int(used)) else { return nil }
+            event.length = UInt64(end - start)
+            event.nameHash = Self.key(data.extracting(start..<end))
+            var last = end
+            if kind == 8 {
+                guard a == b, let tail = Self.nameEnd(data, start: end + 1, limit: Int(used))
+                    else { return nil }
+                event.targetLength = tail - (end + 1)
+                event.targetHash = Self.key(data.extracting((end + 1)..<tail))
+                last = tail
+            }
+            guard last < used, ((last + 8) & ~7) == Int(used),
+                  data.extracting(last..<Int(used)).zfsZero else { return nil }
+            return event
         }
         guard b <= UInt64(Int64.max) else { return nil }
         if kind == 9 {
@@ -273,17 +317,27 @@ struct ZFSIntent {
     }
 
     mutating func append(_ object: UInt64, on disk: ZFSVdev, at offset: UInt64, bytes: Span<UInt8>,
-                         create: Creation? = nil, remove: Bool = false, read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+                         operation: Operation = .data, target: Span<UInt8> = Span(),
+                         read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
         guard writable, object > 0, bytes.count <= 4096 else { return false }
         let n = UInt64(bytes.count)
         var block = ZILBlock(repeating: 0)
-        if remove {
+        switch operation {
+        case .rename:
+            guard n > 0 && n <= 255 && !target.isEmpty && target.count <= 255 else { return false }
+            block.put(136, 232 + ((n + UInt64(target.count) + 9) & ~7))
+            block.put(184, 8)
+            block.put(216, offset)
+            block.put(224, offset)
+            for i in 0..<bytes.count { block[232 + i] = bytes[i] }
+            for i in 0..<target.count { block[233 + bytes.count + i] = target[i] }
+        case let .remove(directory):
             guard n > 0 && n <= 255 else { return false }
             block.put(136, 224 + ((n + 8) & ~7))
-            block.put(184, 5)
+            block.put(184, directory ? 6 : 5)
             block.put(216, offset)
             for i in 0..<bytes.count { block[224 + i] = bytes[i] }
-        } else if let create {
+        case let .create(create):
             guard n > 0 && n <= 255 else { return false }
             block.put(136, 288 + ((n + 8) & ~7))
             block.put(184, create.mode & 0o040000 != 0 ? 2 : 1)
@@ -295,7 +349,7 @@ struct ZFSIntent {
             block.put(256, txg)
             block.put(264, create.time)
             for i in 0..<bytes.count { block[288 + i] = bytes[i] }
-        } else {
+        case .data:
             block.put(136, n == 0 ? 240 : 376 + ((n + 7) & ~7))
             block.put(184, n == 0 ? 10 : 9)
             block.put(216, object)
@@ -307,7 +361,8 @@ struct ZFSIntent {
         block.put(200, txg)
         block.put(208, UInt64(count + 1))
         guard var event = decode(count, block.span) else { return false }
-        if remove { event.object = object }
+        event.object = object
+        if case let .rename(replacing) = operation { event.replaced = replacing }
         enabled = false
         guard disk.stillExported(read: read) else { return false }
         if headed {
@@ -321,6 +376,7 @@ struct ZFSIntent {
             headed = true
         }
         guard commit(count, block: &block, read: read, write: write, flush: flush) else { return false }
+        if event.creation { highestCreated = max(highestCreated, event.object) }
         records[count] = event
         count += 1
         enabled = true
@@ -365,7 +421,17 @@ struct ZFSIntent {
     }
 
     func removed(_ object: UInt64) -> Bool {
-        for i in 0..<count where records[i].kind == 5 && records[i].object == object { return true }
+        for i in 0..<count {
+            let op = records[i]
+            if (op.removal && op.object == object) || (op.kind == 8 && op.replaced == object) { return true }
+        }
+        return false
+    }
+
+    func moved(_ object: UInt64, after index: Int = -1) -> Bool {
+        for i in (index + 1)..<count where records[i].kind == 8 && records[i].object == object {
+            return true
+        }
         return false
     }
 
@@ -378,6 +444,10 @@ struct ZFSIntent {
                 if n < .max { n += 1 }
                 if l < .max { l += 1 }
             case 5: if n > 2 { n -= 1 }
+            case 6:
+                if n > 2 { n -= 1 }
+                if l > 2 { l -= 1 }
+            case 8: if records[i].replaced != 0 && n > 2 { n -= 1 }
             default: break
             }
         }
@@ -392,6 +462,19 @@ struct ZFSIntent {
         return hash
     }
 
+    private static func attrs(_ block: Span<UInt8>) -> Creation {
+        Creation(mode: block.zfs64(232), uid: block.zfs64(240), gid: block.zfs64(248), time: block.zfs64(264))
+    }
+
+    private func original(_ object: UInt64, read: ZFSRead) -> Entry? {
+        for i in 0..<count where records[i].creation && records[i].object == object {
+            var block = ZILBlock(repeating: 0)
+            guard load(i, into: &block, read: read), valid(i, block: &block) else { return nil }
+            return .added(object, Self.attrs(block.span))
+        }
+        return .added(object, nil)
+    }
+
     func find(_ parent: UInt64, name: Span<UInt8>, read: ZFSRead) -> Entry? {
         if count == 0 { return .base }
         let hash = Self.key(name)
@@ -400,27 +483,35 @@ struct ZFSIntent {
         while index > 0 {
             index -= 1
             let op = records[index]
-            if op.offset != parent || op.length != name.count || op.nameHash != hash { continue }
-            if !op.creation && op.kind != 5 { continue }
+            if op.offset != parent || !(op.creation || op.removal || op.kind == 8) { continue }
+            let source = op.length == name.count && op.nameHash == hash
+            let target = op.kind == 8 && op.targetLength == name.count && op.targetHash == hash
+            if !source && !target { continue }
             guard load(index, into: &block, read: read), valid(index, block: &block) else { return nil }
-            let start = op.kind == 5 ? 224 : 288
-            if !name.zfsEquals(block.span.extracting(start..<(start + name.count))) { continue }
-            if op.kind == 5 { return .missing }
-            return .added(op.object, Creation(mode: block.span.zfs64(232), uid: block.span.zfs64(240),
-                                              gid: block.span.zfs64(248), time: block.span.zfs64(264)))
+            if source && name.zfsEquals(block.span.extracting(op.nameStart..<(op.nameStart + name.count))) {
+                return op.creation ? .added(op.object, Self.attrs(block.span)) : .missing
+            }
+            if target && name.zfsEquals(block.span.extracting(op.targetStart..<(op.targetStart + name.count))) {
+                return original(op.object, read: read)
+            }
         }
         return .base
     }
 
-    func visit(_ parent: UInt64, read: ZFSRead, _ body: (Span<UInt8>, UInt64, Creation) -> Bool) -> Bool {
+    func visit(_ parent: UInt64, read: ZFSRead, _ body: (Span<UInt8>, UInt64, Creation?) -> Bool) -> Bool {
         var block = ZILBlock(repeating: 0)
-        for i in 0..<count where records[i].creation && records[i].offset == parent {
-            if removed(records[i].object) { continue }
+        for i in 0..<count where records[i].offset == parent {
+            let op = records[i]
+            if !op.creation && op.kind != 8 { continue }
+            if removed(op.object) || moved(op.object, after: i) { continue }
             guard load(i, into: &block, read: read), valid(i, block: &block) else { return false }
-            let info = Creation(mode: block.span.zfs64(232), uid: block.span.zfs64(240),
-                                gid: block.span.zfs64(248), time: block.span.zfs64(264))
-            if !body(block.span.extracting(288..<(288 + Int(records[i].length))), records[i].object, info) {
-                break
+            if op.creation {
+                let name = block.span.extracting(288..<(288 + Int(op.length)))
+                if !body(name, op.object, Self.attrs(block.span)) { break }
+            } else {
+                guard case let .added(_, attrs) = original(op.object, read: read) else { return false }
+                let name = block.span.extracting(op.targetStart..<(op.targetStart + op.targetLength))
+                if !body(name, op.object, attrs) { break }
             }
         }
         return true

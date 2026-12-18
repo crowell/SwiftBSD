@@ -168,14 +168,67 @@ struct ZFSWriteTests {
         }
     }
 
+    private static func move(_ disk: Disk) {
+        var pool = disk.open()!
+        let parent = "/root"
+        let dir = "/root/empty"
+        let first = "/root/first"
+        let second = "/root/second"
+        let third = "/root/third"
+        let old = pool.info(first.utf8Span.span, read: disk.read)!
+        let replaced = pool.info(second.utf8Span.span, read: disk.read)!
+        let count = disk.written.count
+        precondition(!pool.rmdir("/root/dir".utf8Span.span, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.rename(first.utf8Span.span, to: "/root/dir/file".utf8Span.span,
+                                  read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.rename(first.utf8Span.span, to: dir.utf8Span.span,
+                                  read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.rename(first.utf8Span.span, to: first.utf8Span.span,
+                                 read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(disk.written.count == count)
+        precondition(pool.rmdir(dir.utf8Span.span, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.mkdir(dir.utf8Span.span, mode: 0o755, uid: 0, gid: 0, read: disk.read,
+                                write: disk.write, flush: disk.flush) != nil)
+        precondition(pool.rmdir(dir.utf8Span.span, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.rename(first.utf8Span.span, to: second.utf8Span.span,
+                                 read: disk.read, write: disk.write, flush: disk.flush))
+        pool = disk.open()!
+        precondition(!pool.truncate(replaced, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.info(first.utf8Span.span, read: disk.read) == nil)
+        precondition(pool.info(second.utf8Span.span, read: disk.read)?.object == old.object)
+        precondition(pool.rename(second.utf8Span.span, to: third.utf8Span.span,
+                                 read: disk.read, write: disk.write, flush: disk.flush))
+        let staged = pool.create(first.utf8Span.span, mode: 0o644, uid: 0, gid: 0, read: disk.read,
+                                 write: disk.write, flush: disk.flush)!
+        precondition(pool.write(staged, offset: 0, from: "staged".utf8Span.span,
+                                read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.rename(first.utf8Span.span, to: second.utf8Span.span,
+                                 read: disk.read, write: disk.write, flush: disk.flush))
+        pool = disk.open()!
+        var seen = 0
+        precondition(pool.visit(in: parent.utf8Span.span, read: disk.read) { name, file in
+            if name.zfsEquals("third".utf8Span.span) { precondition(file.object == old.object); seen += 1 }
+            if name.zfsEquals("second".utf8Span.span) { precondition(file.object == staged.object); seen += 1 }
+            precondition(!name.zfsEquals("first".utf8Span.span) && !name.zfsEquals("empty".utf8Span.span))
+            return true
+        })
+        precondition(seen == 2)
+        precondition(disk.written.count == count + 8)
+    }
+
     static func main() throws {
         let disk = try Disk()
         switch CommandLine.arguments[1] {
-        case "write": change(disk)
+        case "write":
+            change(disk)
+            move(disk)
         case "verify": break
         default: preconditionFailure()
         }
         let pool = disk.open()!
+        precondition(disk.contents("/root/first", pool) == nil)
+        precondition(disk.contents("/root/second", pool) == Array("staged".utf8))
+        precondition(disk.contents("/root/third", pool) == Array("first\n".utf8))
         precondition(disk.contents("/root/dir/file", pool) == Array("replacement".utf8))
         precondition(disk.contents("/root/obsolete", pool) == nil)
         precondition(disk.contents(newPath, pool) == Array("SwiftBSD created twice\n".utf8))
