@@ -969,6 +969,12 @@ enum UserSpace {
         return address < end && length <= end - address
     }
 
+    // Distinguish an unmapped address from an existing mapping that
+    // denies this access (including PROT_NONE) in siginfo_t.
+    static func faultCode(_ address: UInt64) -> UInt32 {
+        inTables(address, 1) && RAM.get(slot(address & ~mask)) != 0 ? 2 : 1
+    }
+
     // AnonymousMemory only queries page-aligned addresses within the arena.
     static func occupied(_ va: UInt64) -> Bool {
         precondition(va >= AnonymousMemory.lowerBound && va < AnonymousMemory.upperBound)

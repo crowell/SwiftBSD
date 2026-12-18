@@ -5905,7 +5905,13 @@ struct Filesystem {
             guard flags <= 2 else { return .error(22) } // NOREPLACE and EXCHANGE are exclusive
             let toFD = Int(Int32(truncatingIfNeeded: r.x2))
             let source = lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid, changingName: true)
-            let target = lookup(at ? r.x3 : r.x1, at: at ? toFD : -100, uid: uid, changingName: true)
+            // The destination can be an absent name ending in slashes
+            // when the object being moved supplies the directory.
+            let directory: Bool
+            if case .found(let node) = source { directory = node.directory != nil }
+            else { directory = false }
+            let target = lookup(at ? r.x3 : r.x1, at: at ? toFD : -100, uid: uid,
+                                mkdir: directory, changingName: true)
             if at, hasLimits, case .found = target, let rights = capability(r.x2),
                !rights.allows(1 << 28), UserSpace.read(r.x3, 1, { $0[0] != 47 }) == true {
                 return .error(93) // CAP_UNLINKAT when replacing a directory entry

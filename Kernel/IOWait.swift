@@ -8,7 +8,8 @@ enum IOWait {
             let seconds, fraction, units: UInt64
             if r.x8 == 209 {
                 let ms = Int32(truncatingIfNeeded: r.x2)
-                if ms < 0 { return scanPoll(r, fs: &fs, expired: false) }
+                guard ms >= -1 else { return .error(22) }
+                if ms == -1 { return scanPoll(r, fs: &fs, expired: false) }
                 seconds = UInt64(ms) / 1000
                 fraction = UInt64(ms) % 1000
                 units = 1000

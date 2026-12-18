@@ -198,25 +198,41 @@ struct SignalState {
             // PT_CONTINUE and PT_DETACH requests both suppress the signal.
             if traced && signal != 9 { return UInt16(signal) }
             if ignored(signal) { continue }
-            let index = Int(signal - 1)
-            let action = actions[index]
-            if action.handler == 0 { return UInt16(signal) }
-            let old = saved ?? block
-            saved = nil
-            let stack = alternate.snapshot(r.sp)
-            let switchStack = action.flags & 1 != 0 && stack.flags == 0 // SA_ONSTACK
-            guard SignalFrame.deliver(&r, handler: action.handler, signal: signal,
-                                      maskLo: old.lo, maskHi: old.hi, trampoline: UserSpace.trampoline,
-                                      stack: stack, alternateTop: switchStack ? stack.base + stack.size : nil,
-                                      origin: notice.origin, uid: UInt64(notice.uid), value: notice.value,
-                                      timer: notice.reason)
-            else { return 11 }
-            if action.flags & 4 != 0 { actions[index] = Action() }
-            block.lo |= action.mask.lo
-            block.hi |= action.mask.hi
-            if action.flags & 16 == 0 { block.insert(signal) }
-            return nil
+            return install(&r, signal, notice)
         }
+        return nil
+    }
+
+    // A synchronous trap belongs to the faulting thread. It cannot be
+    // deferred by sigfastblock or coalesced with a queued notification.
+    mutating func fault(_ r: inout UserFrame, _ signal: UInt16, code: UInt32,
+                        address: UInt64) -> UInt16? {
+        let number = UInt64(signal)
+        guard !block.contains(number), !ignored(number) else { return signal }
+        var notice = SignalNotice()
+        notice.code = code
+        return install(&r, number, notice, faultAddress: address)
+    }
+
+    private mutating func install(_ r: inout UserFrame, _ signal: UInt64, _ notice: SignalNotice,
+                                 faultAddress: UInt64 = 0) -> UInt16? {
+        let index = Int(signal - 1)
+        let action = actions[index]
+        if action.handler == 0 { return UInt16(signal) }
+        let old = saved ?? block
+        saved = nil
+        let stack = alternate.snapshot(r.sp)
+        let switchStack = action.flags & 1 != 0 && stack.flags == 0 // SA_ONSTACK
+        guard SignalFrame.deliver(&r, handler: action.handler, signal: signal,
+                                  maskLo: old.lo, maskHi: old.hi, trampoline: UserSpace.trampoline,
+                                  stack: stack, alternateTop: switchStack ? stack.base + stack.size : nil,
+                                  origin: notice.origin, uid: UInt64(notice.uid), value: notice.value,
+                                  timer: notice.reason, faultAddress: faultAddress)
+        else { return 11 }
+        if action.flags & 4 != 0 { actions[index] = Action() }
+        block.lo |= action.mask.lo
+        block.hi |= action.mask.hi
+        if action.flags & 16 == 0 { block.insert(signal) }
         return nil
     }
 

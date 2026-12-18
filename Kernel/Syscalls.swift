@@ -242,7 +242,10 @@ struct Process {
     private mutating func installMap(_ r: UserFrame) -> ResultCode {
         // The FreeBSD ABI passes flags and the file descriptor as int.
         let flags = r.x3 & 0xffff_ffff
-        let prot = r.x2 & 0xffff_ffff
+        // Both supported MMUs grant read access to writable pages.
+        // Check PROT_MAX first, then select the hardware protection.
+        let requested = r.x2 & 0xffff_ffff
+        let prot: UInt64 = requested == 2 ? 3 : requested
         let fd = r.x4 & 0xffff_ffff
         if !guardAllocated, r.x0 == 0x07df_f000, r.x1 == 4096, prot == 0,
            flags == 0x1000, fd == 0xffff_ffff, r.x5 == 0 {
@@ -476,6 +479,7 @@ struct Process {
         case 75: return UserSpace.advise(r.x0, r.x1, behavior: r.x2 & 0xffff_ffff)
         case 78: return UserSpace.queryMapping(r.x0, r.x1, flags: 0, vector: r.x2)
         case 73, 74:
+            let protection: UInt64 = r.x2 == 2 ? 3 : r.x2
             #if PACKAGES && XFCE
             if r.x0 >= AnonymousMemory.sparseStart && r.x0 < AnonymousMemory.sparseEnd {
                 guard let range = anon.sparseRange(r.x0, r.x1) else { return .error(22) }
@@ -489,13 +493,13 @@ struct Process {
                     UserSpace.hideSparse(range)
                     return .value(0)
                 }
-                guard r.x2 == 1 || r.x2 == 3 || r.x2 == 5 else { return .error(22) }
-                guard UserSpace.prepareSparse(range, pageInSwap: r.x2 == 5) else { return .error(12) }
+                guard protection == 1 || protection == 3 || protection == 5 else { return .error(22) }
+                guard UserSpace.prepareSparse(range, pageInSwap: protection == 5) else { return .error(12) }
             }
             #endif
             var error: UInt64 = 22
             var added: UInt64 = 0
-            let ok = UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : r.x2,
+            let ok = UserSpace.change(r.x0, r.x1, r.x8 == 73 ? nil : protection,
                                       failure: { error = $0 }, committed: { added = $0 }) { backed in
                 memory.unmapped(resident: backed)
             }
@@ -544,7 +548,7 @@ struct Process {
     }
 
     enum TrapResult {
-        case syscall, preempt, retry, signal(UInt16)
+        case syscall, preempt, retry, signal(UInt16, UInt32, UInt64)
     }
 
     static func trap(_ r: inout UserFrame, isChild: Bool) -> TrapResult {
@@ -578,17 +582,21 @@ struct Process {
             if isChild {
                 #if arch(x86_64)
                 switch esr & 255 {
-                case 0, 16, 19: return .signal(8)  // SIGFPE
-                case 6: return .signal(4)          // SIGILL
-                case 1, 3: return .signal(5)       // SIGTRAP
-                default: return .signal(11)        // SIGSEGV
+                case 0: return .signal(8, 2, r.pc) // FPE_INTDIV
+                case 16, 19: return .signal(8, 7, r.pc)
+                case 6: return .signal(4, 1, r.pc) // ILL_ILLOPC
+                case 1: return .signal(5, 2, r.pc) // TRAP_TRACE
+                case 3: return .signal(5, 1, r.pc) // TRAP_BRKPT
+                default: return .signal(11, UserSpace.faultCode(r.far), r.far)
                 }
                 #else
                 switch esr >> 26 {
-                case 0, 0x0d: return .signal(4) // undefined instruction or BTI exception
-                case 0x3c: return .signal(5)
-                case 0x22, 0x26: return .signal(10) // SIGBUS
-                default: return .signal(11)
+                case 0: return .signal(4, 1, r.pc)
+                case 0x0d: return .signal(4, 2, r.pc) // BTI exception
+                case 0x3c: return .signal(5, 1, r.pc)
+                case 0x22: return .signal(10, 1, r.pc) // BUS_ADRALN
+                case 0x26: return .signal(10, 1, r.sp)
+                default: return .signal(11, UserSpace.faultCode(r.far), r.far)
                 }
                 #endif
             }

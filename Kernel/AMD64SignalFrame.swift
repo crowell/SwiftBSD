@@ -98,7 +98,8 @@ enum SignalFrame {
                         maskLo: UInt64, maskHi: UInt64, trampoline: UInt64,
                         stack: (base: UInt64, size: UInt64, flags: UInt64) = (0, 0, 4),
                         alternateTop: UInt64? = nil, origin: UInt64 = 0,
-                        uid: UInt64 = 0, value: UInt64 = 0, timer: UInt64 = 0) -> Bool {
+                        uid: UInt64 = 0, value: UInt64 = 0, timer: UInt64 = 0,
+                        faultAddress: UInt64 = 0) -> Bool {
         // Keep the interrupted function's red zone intact and leave room
         // below the aligned frame for the trampoline's CALL return address.
         let top = alternateTop ?? r.sp
@@ -113,6 +114,7 @@ enum SignalFrame {
             bytes.storeWord(handler, at: 0)
             bytes.storeWord(signal, at: info)
             bytes.storeWord(origin, at: info + 8) // si_code and si_pid
+            bytes.storeWord(faultAddress, at: info + 24) // si_addr
             bytes.storeWord(uid, at: info + 16)
             bytes.storeWord(value, at: info + 32)
             bytes.storeWord(timer, at: info + 40)

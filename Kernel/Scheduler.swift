@@ -891,9 +891,12 @@ struct Scheduler {
                     // A resolved page fault consumes one step of this slice.
                     // Retry the store without rotating the entire run queue.
                     continue
-                case .signal(let signal):
-                    finish(&task, signal)
-                    return
+                case .signal(let signal, let code, let address):
+                    if let fatal = task.process.signals.fault(&task.frame, signal, code: code, address: address) {
+                        finish(&task, fatal)
+                        return
+                    }
+                    continue
                 }
             }
             let retrying = task.retry
