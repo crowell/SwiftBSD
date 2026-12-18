@@ -1370,7 +1370,7 @@ enum UserSpace {
     }
 
     static func mapFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64, size: UInt64,
-                        protection: UInt64, writable: Bool) -> Bool {
+                        protection: UInt64, writable: Bool, volatile: Bool) -> Bool {
         let capacity: Int
         if index >= 0 && index < DataVolume.fileCount {
             capacity = DataVolume.slots.contains(index) ? DataVolume.slotBytes : DataVolume.temporaryBytes
@@ -1393,7 +1393,6 @@ enum UserSpace {
         // Keep writable partial pages out of persistent snapshots.
         let rounded = limit - address
         let partial = rounded > size - offset
-        let volatile = index < DataVolume.fileCount && !DataVolume.slots.contains(index)
         guard !partial || volatile || protection <= 1 else { return false }
         let base = PackagePayload.base + UInt64(PackagePayload.offset(index)) + offset
         if partial { RAM.zero(base + size - offset, rounded - (size - offset)) }

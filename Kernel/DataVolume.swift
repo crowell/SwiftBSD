@@ -150,10 +150,9 @@ struct DataVolume {
 
     mutating func collectMappings() {
         for i in 0..<pool.blocks.count where UserSpace.needsFileSync(Self.fileCount + i) {
+            guard let owner = pool.blocks[i].owner, Self.slots.contains(owner) else { continue }
             pool.blocks[i].banks = 0
-            if Self.expanded && pool.blocks[i].owner != 0 {
-                invalidateDirectory(Int(pool.blocks[i].owner))
-            }
+            if Self.expanded { invalidateDirectory(owner) }
             dirty = true
         }
     }

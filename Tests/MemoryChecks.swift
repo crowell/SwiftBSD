@@ -137,13 +137,13 @@ enum MemoryChecks {
         data[base + 4095] = 44
         data[base + 4096] = 45
         guard !UserSpace.mapFile(DataVolume.fileCount, address: va, offset: 0, length: 16,
-                                 size: 16, protection: 3, writable: true),
+                                 size: 16, protection: 3, writable: true, volatile: false),
               UserSpace.mapFile(index, address: va, offset: 0, length: 16,
-                                size: 16, protection: 3, writable: true),
+                                size: 16, protection: 3, writable: true, volatile: true),
               data[base + 15] == 42, data[base + 16] == 0, data[base + 4095] == 0,
               data[base + 4096] == 45, UserSpace.fileBusy(index),
               UserSpace.mapFile(index, address: alias, offset: 0, length: 16,
-                                size: 16, protection: 1, writable: false),
+                                size: 16, protection: 1, writable: false, volatile: true),
               !UserSpace.change(alias, page, 3), !UserSpace.write(alias, 1, { $0[0] = 1 }),
               UserSpace.write(va + 4, 1, { $0[0] = 0x33 }),
               UserSpace.read(alias + 4, 1, { $0[0] }) == 0x33,
@@ -167,9 +167,9 @@ enum MemoryChecks {
         let base = DataVolume.offset(index)
         data.clear(base..<(base + Int(3 * block)))
         guard UserSpace.mapFile(index, address: va, offset: 0, length: 2 * block,
-                                size: 2 * block, protection: 3, writable: true),
+                                size: 2 * block, protection: 3, writable: true, volatile: false),
               UserSpace.mapFile(index, address: readOnly, offset: block, length: 4096,
-                                size: 2 * block, protection: 1, writable: false),
+                                size: 2 * block, protection: 1, writable: false, volatile: false),
               UserSpace.write(va, 1, { $0[0] = 0x31 }),
               UserSpace.write(va + block, 1, { $0[0] = 0x32 }),
               UserSpace.read(readOnly, 1, { $0[0] }) == 0x32,

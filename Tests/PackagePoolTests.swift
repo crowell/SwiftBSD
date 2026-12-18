@@ -377,6 +377,35 @@ struct PackagePoolTests {
         precondition(call(137, path("/data/repo/b")) == .value(0))
         directory("/data/repo", [])
         precondition(links("/data/repo") == 2)
+        // Grow across the inline temporary slot using the same cache as
+        // /data. Slot 0 must be a valid owner. Neither accounting nor
+        // directory snapshots may include these borrowed blocks.
+        let boundary = UInt64(DataVolume.temporaryBytes)
+        let large = UInt64(13 * DataVolume.slotBytes + 1)
+        let used = Filesystem.usedBlocks
+        for _ in 0..<4 {
+            precondition(call(5, path("/tmp/large"), 0x202, 0o600) == .value(3))
+            precondition(fs.packageFile(3)!.index == 0)
+            UserSpace.memory[256] = 0x42
+            precondition(call(476, 3, 256, 1, boundary - 1) == .value(1))
+            UserSpace.pinned = fs.packageFile(3)!.index
+            precondition(call(480, 3, large) == .error(16))
+            UserSpace.pinned = nil
+            precondition(call(476, 3, 256, 1, large - 1) == .value(1))
+            precondition(call(475, 3, 257, 2, boundary - 1) == .value(2))
+            precondition(UserSpace.memory[257] == 0x42 && UserSpace.memory[258] == 0)
+            let file = fs.packageFile(3)!
+            precondition(file.volatile && file.size == large && DataVolume.extents.contains(file.index))
+            UserSpace.pinned = file.index
+            UserSpace.modified = file.index
+            precondition(call(480, 3, 0) == .error(16))
+            precondition(call(95, 3) == .value(0))
+            precondition(call(10, path("/tmp/large")) == .value(0))
+            precondition(call(475, 3, 257, 1, large - 1) == .value(1) && UserSpace.memory[257] == 0x42)
+            precondition(call(6, 3) == .value(0) && fs.temporaryUsage.used == 1)
+            UserSpace.pinned = nil
+            precondition(fs.temporaryUsage.used == 0 && Filesystem.usedBlocks == used)
+        }
         for i in 0..<128 {
             precondition(call(136, path("/tmp/d\(i)"), 0o755) == .value(0))
         }

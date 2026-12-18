@@ -271,6 +271,11 @@ struct TemporaryFile {
     // The parent of such a mount is not a volatile inode.
     var baseMount: UInt8 = 0
     var readOnly = false
+    #if PACKAGES && XFCE
+    // Small temporary files keep their own inline slot. Large files
+    // borrow cache blocks without entering the persistent directory.
+    var largeTemporary = false
+    #endif
     // A secondary directory entry pins the original slot, even after
     // its initial name is removed. Link chains are never created.
     var linked: Int?
@@ -293,7 +298,7 @@ struct TemporaryFile {
 
     func pinned(_ index: Int, writersOnly: Bool = false) -> Bool {
         #if XFCE
-        if DataVolume.slots.contains(index) {
+        if largeTemporary || DataVolume.slots.contains(index) {
             for block in run where UserSpace.fileBusy(DataVolume.fileCount + block, writersOnly: writersOnly) {
                 return true
             }
@@ -305,7 +310,7 @@ struct TemporaryFile {
     #endif
     func backing(_ index: Int) -> Int {
         #if PACKAGES && XFCE
-        if DataVolume.slots.contains(index) { return DataVolume.fileCount + max(0, extent) }
+        if largeTemporary || DataVolume.slots.contains(index) { return DataVolume.fileCount + max(0, extent) }
         #endif
         return index
     }
@@ -1497,7 +1502,7 @@ struct Filesystem {
         #endif
         static func capacity(_ index: Int) -> Int {
             #if PACKAGES && XFCE
-            return onDisk(index) ? DataVolume.maxFileSize : volatileCapacity
+            return onDisk(index) ? DataVolume.maxFileSize : DataVolume.capacity
             #else
             return onDisk(index) ? diskCapacity : volatileCapacity
             #endif
@@ -1895,8 +1900,41 @@ struct Filesystem {
             preconditionFailure()
         }
 
+        private mutating func reserveTemporary(_ index: Int, _ length: Int) -> UInt64? {
+            let promote = !volume[index].largeTemporary
+            if promote && length <= Self.volatileCapacity { return nil }
+            if length == 0 {
+                disk.pool.discardTemporary(index, &volume)
+                return nil
+            }
+            // Inline pages must keep their physical address until unmapped.
+            // Once promoted, pool.resize relocates any live views together.
+            let old = volume[index].size
+            if promote {
+                if volume[index].pinned(index) { return 16 }
+                volume[index].size = 0
+            }
+            var result = disk.pool.resize(index, length, &volume, bytes)
+            if result == 28 && DataVolume.expanded && disk.mounted && flush() {
+                disk.evict(index, &volume)
+                result = disk.pool.resize(index, length, &volume, bytes)
+            }
+            if promote {
+                volume[index].size = old
+                if result == nil {
+                    let source = payloadOffset(index)
+                    volume[index].largeTemporary = true
+                    let destination = payloadOffset(index)
+                    if old > 0 {
+                        bytes.withBytes(source..<(source + old)) { bytes.store($0, at: destination) }
+                    }
+                }
+            }
+            return result
+        }
+
         mutating func reserve(_ index: Int, _ length: Int) -> UInt64? {
-            if !Self.onDisk(index) { return nil }
+            if !Self.onDisk(index) { return reserveTemporary(index, length) }
             let result = disk.resize(index, length, &volume, bytes)
             if result == 28 && DataVolume.expanded {
                 guard flush() else { return 5 }
@@ -2095,6 +2133,12 @@ struct Filesystem {
         }
         #endif
 
+        mutating func discardTemporary(_ index: Int) {
+            #if PACKAGES && XFCE
+            disk.pool.discardTemporary(index, &volume)
+            #endif
+        }
+
         mutating func unpin(_ index: Int) {
             volume[index].opens -= 1
             #if PACKAGES
@@ -2234,6 +2278,7 @@ struct Filesystem {
                     var entries = table.inodes()
                     while let i = entries.next() {
                         guard table.volume[i].reusable(i) else { continue }
+                        table.discardTemporary(i)
                         table.volume[i] = TemporaryFile()
                         table.attributes.clear(i)
                         table.volume[i].name = TemporaryFile.Name(name)
@@ -3489,7 +3534,7 @@ struct Filesystem {
                 #if XFCE
                 if disk {
                     table.disk.discard(i, &table.volume)
-                }
+                } else { table.discardTemporary(i) }
                 #endif
                 #endif
                 table.changed(i)
@@ -3916,7 +3961,7 @@ struct Filesystem {
     }
 
     #if PACKAGES
-    func packageFile(_ number: UInt64) -> (index: Int, size: UInt64, readable: Bool, writable: Bool)? {
+    func packageFile(_ number: UInt64) -> (index: Int, size: UInt64, readable: Bool, writable: Bool, volatile: Bool)? {
         guard number < descriptors.count, let handle = descriptors[Int(number)],
               let file = Table.file(handle.slot), case .temporary(let i) = file.node,
               file.node.mode & 0o170000 == 0o100000 else { return nil }
@@ -3925,7 +3970,7 @@ struct Filesystem {
         #if XFCE
         guard Table.access({ $0.ensureResident(i) }) else { return nil }
         #endif
-        return (Table.withVolume { $0[i].backing(i) }, UInt64(file.node.size), file.readable, writable)
+        return (Table.withVolume { $0[i].backing(i) }, UInt64(file.node.size), file.readable, writable, !Table.onDisk(i))
     }
     #endif
 
@@ -7184,13 +7229,14 @@ extension Filesystem {
                         guard table.volume[i].device == id else { continue }
                         if table.volume[i].opens != 0 || table.notify.pins(i) { return .error(16) }
                         #if PACKAGES
-                        if UserSpace.fileBusy(i) { return .error(16) }
+                        if table.volume[i].pinned(i) { return .error(16) }
                         #endif
                     }
                     entries = table.inodes()
                     while let i = entries.next() {
                         guard table.volume[i].device == id else { continue }
                         table.attributes.clear(i)
+                        table.discardTemporary(i)
                         table.volume[i] = TemporaryFile()
                     }
                     table.mounts[k] = nil
@@ -7270,6 +7316,7 @@ extension Filesystem {
                     table.nextMount += 1
                     table.live += 1
                     table.attributes.clear(i)
+                    table.discardTemporary(i)
                     table.volume[i] = file
                     return .value(0)
                 }

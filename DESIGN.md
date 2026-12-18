@@ -366,6 +366,13 @@ descriptors per process, 768 shared open descriptions, 192 pipe pairs and
 32 process slots. Its extra leaf tables occupy MiB 33 through 47 relative
 to the page table root, clear of DMA and firmware.
 
+On the package desktop, temporary files that outgrow their 128 KiB slot
+borrow contiguous blocks from the package cache. They stay out of the disk
+directory, snapshot and quota accounting. Growth across the inline boundary
+returns EBUSY while the original pages are mapped. Unlinked files remain
+pinned until their last descriptor and mapping disappear. Cache pressure
+can reclaim their blocks, or evict clean persistent files on expanded disks.
+
 The package desktop has 64 process slots, including init and zombies.
 The scheduler tracks timers and process descriptors with one bit per slot.
 Slots above 32 initialize their 4 MiB leaf table pairs on demand. ARM64

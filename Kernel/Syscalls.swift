@@ -272,15 +272,14 @@ struct Process {
         if options == 1 || options == 0x801, let file = fs.packageFile(fd) {
             // MAP_NOSYNC is a natural fit for volatile slots. Disk-backed
             // files still require the normal snapshot writeback policy.
-            if options & 0x800 != 0 &&
-                (file.index >= DataVolume.fileCount || DataVolume.slots.contains(file.index)) { return .error(22) }
+            if options & 0x800 != 0 && !file.volatile { return .error(22) }
             guard file.readable && (prot <= 1 || (prot == 3 && file.writable)) else { return .error(13) }
             guard r.x5 <= file.size, r.x1 <= file.size - r.x5 else { return .error(22) }
             guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
                                            flags: 0x1002, descriptor: .max, offset: 0)
             else { return .error(memory.error) }
             guard UserSpace.mapFile(file.index, address: va, offset: r.x5, length: r.x1, size: file.size,
-                                    protection: prot, writable: file.writable) else { return .error(22) }
+                                    protection: prot, writable: file.writable, volatile: file.volatile) else { return .error(22) }
             self.memory.mapped(r.x1)
             anon = memory
             return .value(va)

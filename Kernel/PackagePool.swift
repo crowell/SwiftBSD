@@ -4,7 +4,10 @@
 // stable when a run moves. No guest address is stored on disk.
 struct PackagePool {
     struct Block {
-        var owner: UInt32 = 0   // zero means free, disk indices start at 32
+        // Slot zero is a valid temporary inode. Keep four bytes of
+        // bookkeeping per owner and reserve zero for an unused block.
+        var slot: UInt32 = 0
+        var owner: Int? { slot == 0 ? nil : Int(slot) - 1 }
         var banks: UInt8 = 0
         var length: UInt32 = 0
         var checksum: UInt32 = 0
@@ -17,8 +20,8 @@ struct PackagePool {
 
     mutating func claim(_ index: Int, _ range: Range<Int>) {
         for i in range {
-            precondition(blocks[i].owner == 0)
-            blocks[i] = Block(owner: UInt32(index))
+            precondition(blocks[i].owner == nil)
+            blocks[i] = Block(slot: UInt32(index + 1))
         }
     }
 
@@ -62,8 +65,7 @@ struct PackagePool {
         let left = Self.count(files[index].size) == 0 ? DataVolume.cacheBlocks : files[index].extent
         var cursor = 0, next = 0
         while cursor < left {
-            let i = Int(blocks[cursor].owner)
-            if i == 0 { cursor += 1; continue }
+            guard let i = blocks[cursor].owner else { cursor += 1; continue }
             let n = Self.count(files[i].size)
             precondition(n > 0 && cursor == files[i].extent)
             if files[i].pinned(i) { next = cursor }
@@ -75,8 +77,7 @@ struct PackagePool {
         cursor = DataVolume.cacheBlocks
         next = cursor
         while cursor > right {
-            let i = Int(blocks[cursor - 1].owner)
-            if i == 0 { cursor -= 1; continue }
+            guard let i = blocks[cursor - 1].owner else { cursor -= 1; continue }
             let n = Self.count(files[i].size)
             precondition(n > 0 && cursor - n == files[i].extent)
             if files[i].pinned(i) { next = cursor }
@@ -91,7 +92,7 @@ struct PackagePool {
         var largest = 0, start = 0
         let entries = blocks.span
         for i in 0..<DataVolume.cacheBlocks {
-            if entries[i].owner != 0 && entries[i].owner != index {
+            if entries[i].owner != nil && entries[i].owner != index {
                 run = 0
                 continue
             }
@@ -102,6 +103,15 @@ struct PackagePool {
         // When two files grow alternately (database and journal) leave
         // space on both sides. Do not reserve or charge the unused gap.
         return largest < count ? nil : start + (largest - count) / 2
+    }
+
+    mutating func discardTemporary(_ index: Int, _ files: inout DataVolume.Files) {
+        guard files[index].largeTemporary else { return }
+        precondition(!DataVolume.slots.contains(index))
+        release(index, files[index].run)
+        files[index].extent = 0
+        files[index].size = 0
+        files[index].largeTemporary = false
     }
 
     mutating func resize(_ index: Int, _ size: Int, _ files: inout DataVolume.Files,
@@ -119,7 +129,7 @@ struct PackagePool {
         if first + count <= DataVolume.cacheBlocks {
             let tail = (first + old)..<(first + count)
             var available = true
-            for i in tail where blocks[i].owner != 0 { available = false; break }
+            for i in tail where blocks[i].owner != nil { available = false; break }
             if available {
                 claim(index, tail)
                 return nil
@@ -136,8 +146,16 @@ struct PackagePool {
                 files[i].extent = 0
                 files[i].size = 0
             }
+            // A temporary file may outlive its last name and descriptor
+            // through a mapping. Reap only after the final unmap.
+            for n in 0..<(DataVolume.fileCount - DataVolume.slots.count) {
+                let i = n < DataVolume.firstSlot ? n : n + DataVolume.slots.count
+                if i != index && files[i].largeTemporary && files[i].reusable(i) {
+                    discardTemporary(i, &files)
+                }
+            }
             var available = old
-            for i in 0..<DataVolume.cacheBlocks where blocks[i].owner == 0 { available += 1 }
+            for i in 0..<DataVolume.cacheBlocks where blocks[i].owner == nil { available += 1 }
             guard available >= count else { return 28 }
             compact(around: index, &files, bytes)
             destination = find(count, for: index, growing: old != 0)

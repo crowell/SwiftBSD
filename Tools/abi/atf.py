@@ -187,6 +187,8 @@ KERN = {
 }
 # These sys/kern binaries ship under their bare names without a _test suffix.
 KERN_PROCESS = {
+    "copy_file_range": "copy_file_range_invalid copy_file_range_offset copy_file_range_truncate",
+    "tty_pts": "fionread",
     # sys/kern/timerfd is installed without a _test suffix. The performance
     # case requires SMP. argument_checks uses uninitialized times at line 499
     # after a failed gettime. Tests/abi/timerfd.c checks initialized inputs.

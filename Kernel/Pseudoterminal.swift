@@ -171,7 +171,12 @@ struct Pseudoterminal {
         } else {
             precondition(slaveOpens > 0)
             slaveOpens -= 1
-            if slaveOpens == 0 { output.revision &+= 1 }
+            if slaveOpens == 0 {
+                // FreeBSD flushes unread slave output before the master
+                // sees EOF. Other live slave opens still own the queue.
+                output.truncate(0)
+                output.revision &+= 1
+            }
         }
     }
     private func hungUp(_ master: Bool) -> Bool { master ? hadSlave && slaveOpens == 0 : !masterOpen }
