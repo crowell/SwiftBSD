@@ -441,16 +441,19 @@ check-threads: test-umtx smoke-threads smoke-threads-x86_64
 # Reuse the check-threads ELF and volume on the desktop package kernel.
 # No additional disk, graphical session or network device is needed.
 .PHONY: check-threads80 smoke-threads80 smoke-threads80-x86_64
+.PHONY: check-threads256 smoke-threads256 smoke-threads256-x86_64
 ifeq ($(ACCEL),hvf)
-smoke-threads80: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf
+smoke-threads80 smoke-threads256: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf
 endif
-smoke-threads80: .build/xfce-packages$(ARM_ACCEL_SUFFIX).elf .build/threads.img $(QEMU_DEP)
-	python3 Tests/threads.py run-threads80 $(subst 2G,4G,$(ARM_DEVICES)) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device
-smoke-threads80-x86_64:
-	$(MAKE) -f Arch/x86_64/Makefile smoke-threads80
+smoke-threads80 smoke-threads256: .build/xfce-packages$(ARM_ACCEL_SUFFIX).elf .build/threads.img $(QEMU_DEP)
+	python3 Tests/threads.py $(@:smoke-%=run-%) $(subst 2G,4G,$(ARM_DEVICES)) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device
+smoke-threads80-x86_64 smoke-threads256-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile $(@:-x86_64=)
 check-threads80: smoke-threads80 smoke-threads80-x86_64
-	python3 -B Tools/abi/reference.py arm64 --threads80 $(REFERENCE_FLAGS)
-	python3 -B Tools/abi/reference.py amd64 --threads80 $(REFERENCE_FLAGS)
+check-threads256: smoke-threads256 smoke-threads256-x86_64
+check-threads80 check-threads256:
+	python3 -B Tools/abi/reference.py arm64 --$(@:check-%=%) $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 --$(@:check-%=%) $(REFERENCE_FLAGS)
 
 .PHONY: smoke-abi smoke-abi-x86_64 check-abi
 .build/abi.img: Tests/threads.py $(wildcard Tests/abi/*.c Tests/abi/*.h) Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue

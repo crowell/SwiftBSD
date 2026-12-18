@@ -200,9 +200,9 @@ $(OUT)/threads.img: Tests/threads.py Tests/threads.c Tools/pack-base.py Config/r
 smoke-threads: $(OUT)/Full.img $(OUT)/threads.img $(MACHINE)
 	python3 Tests/threads.py run $(X86_DEVICES) $(X86_VOLUME) -nic none
 
-.PHONY: smoke-threads80
-smoke-threads80: $(OUT)/XfcePackages.img $(OUT)/threads.img $(MACHINE)
-	python3 Tests/threads.py run-threads80 $(subst -machine pc,$(PACKAGE_MACHINE),$(subst 768M,4G,$(BOOT))) \
+.PHONY: smoke-threads80 smoke-threads256
+smoke-threads80 smoke-threads256: $(OUT)/XfcePackages.img $(OUT)/threads.img $(MACHINE)
+	python3 Tests/threads.py $(@:smoke-%=run-%) $(subst -machine pc,$(PACKAGE_MACHINE),$(subst 768M,4G,$(BOOT))) \
 	    -device loader,file=$(word 2,$^),addr=0x48000000,force-raw=on
 
 .PHONY: smoke-abi

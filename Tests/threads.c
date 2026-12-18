@@ -286,9 +286,9 @@ queue_events(void)
 }
 
 // Exercise the desktop's larger peer table separately from the ordinary
-// profile. Keep all 80 workers alive until the parent has observed their
+// profile. Keep the workers alive until the parent has observed their
 // distinct kernel TIDs, then broadcast once and join every worker.
-enum { WORKERS = 80 };
+enum { MAX_WORKERS = 256 };
 
 static void *
 hold_worker(void *arg)
@@ -309,22 +309,22 @@ hold_worker(void *arg)
 }
 
 static void
-many_threads(void)
+many_threads(int workers)
 {
-    pthread_t threads[WORKERS];
+    pthread_t threads[MAX_WORKERS];
     pthread_attr_t attr;
-    long tids[WORKERS + 1];
+    long tids[MAX_WORKERS + 1];
     int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, getpid() };
     struct kinfo_proc *rows;
-    size_t length = sizeof(*rows) * (WORKERS + 1);
+    size_t length = sizeof(*rows) * (workers + 1);
     void *result;
 
-    CHECK((rows = calloc(WORKERS + 1, sizeof(*rows))) != NULL);
-    CHECK(thr_self(&tids[WORKERS]) == 0);
+    CHECK((rows = calloc(workers + 1, sizeof(*rows))) != NULL);
+    CHECK(thr_self(&tids[workers]) == 0);
     CHECK(sem_init(&ready, 0, 0) == 0);
     CHECK(pthread_attr_init(&attr) == 0);
     CHECK(pthread_attr_setstacksize(&attr, 128 * 1024) == 0);
-    for (int i = 0; i < WORKERS; ++i) {
+    for (int i = 0; i < workers; ++i) {
         int error = pthread_create(&threads[i], &attr, hold_worker, &tids[i]);
         if (error != 0) {
             fprintf(stderr, "pthread_create worker %d: %s\n", i + 1, strerror(error));
@@ -332,31 +332,31 @@ many_threads(void)
         }
     }
     CHECK(pthread_attr_destroy(&attr) == 0);
-    for (int i = 0; i < WORKERS; ++i)
+    for (int i = 0; i < workers; ++i)
         CHECK(sem_wait(&ready) == 0);
     // Each worker posts under lock. Acquiring it here means the last one
     // has also reached pthread_cond_wait, regardless of scheduling order.
     CHECK(pthread_mutex_lock(&lock) == 0 && count == 0 && local == 47);
     CHECK(sysctl(mib, 4, rows, &length, NULL, 0) == 0);
-    CHECK(length == sizeof(*rows) * (WORKERS + 1));
-    for (int i = 0; i <= WORKERS; ++i) {
+    CHECK(length == sizeof(*rows) * (workers + 1));
+    for (int i = 0; i <= workers; ++i) {
         int matches = 0;
-        CHECK(rows[i].ki_pid == getpid() && rows[i].ki_numthreads == WORKERS + 1);
+        CHECK(rows[i].ki_pid == getpid() && rows[i].ki_numthreads == workers + 1);
         for (int j = 0; j < i; ++j)
             CHECK(tids[i] != tids[j]);
-        for (int j = 0; j <= WORKERS; ++j)
+        for (int j = 0; j <= workers; ++j)
             matches += rows[j].ki_tid == tids[i];
         CHECK(matches == 1);
     }
     go = 1;
     CHECK(pthread_cond_broadcast(&gate) == 0);
     CHECK(pthread_mutex_unlock(&lock) == 0);
-    for (int i = 0; i < WORKERS; ++i)
+    for (int i = 0; i < workers; ++i)
         CHECK(pthread_join(threads[i], &result) == 0 && result == &tids[i]);
-    CHECK(count == WORKERS && local == 47);
+    CHECK(count == workers && local == 47);
     CHECK(sem_destroy(&ready) == 0);
     free(rows);
-    puts("pthread80 probe passed");
+    printf("pthread%d probe passed\n", workers);
 }
 
 int
@@ -370,7 +370,11 @@ main(int argc, char **argv)
     void *result;
 
     if (argc == 2 && strcmp(argv[1], "--threads80") == 0) {
-        many_threads();
+        many_threads(80);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--threads256") == 0) {
+        many_threads(256);
         return 0;
     }
     puts("pthread probe started");

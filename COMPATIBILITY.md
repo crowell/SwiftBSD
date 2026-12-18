@@ -43,11 +43,11 @@ No row implies full conformance.
   format, ordinary reads and writes can exceed the resident payload cache.
   Firefox and its dependencies installed from quarterly on both CPUs.
   The Xfce test checks libdeflate hard links, service accounts and package
-  integrity after a cold boot. Both `firefox --version` and `firefox --help`
-  pass. Opening `about:blank` still fails. The ARM64 launch log reports
-  a failed tab subprocess and out-of-memory errors in WebRender and
-  JavaScript garbage collection. Other applications can also exceed the
-  available address space or thread contexts.
+  integrity after a cold boot. On both architectures, the stock browser
+  displayed a local page and opened and closed a second tab in the same
+  window. The separate `--firefox-gui` check verifies titles and rendered
+  pixels with a fresh profile. ARM64 also displayed www.freebsd.org over
+  HTTPS. Larger workloads can still run out of frames or thread contexts.
 
 ## Reproduce failures and measure changes
 
@@ -59,6 +59,7 @@ make check-all
 make audit-base
 make check-vm-full check-vm-xfce check-vm-packages
 make check-threads80 REFERENCE_FLAGS=--fetch
+make check-threads256 REFERENCE_FLAGS=--fetch
 make check-reference REFERENCE_FLAGS=--fetch
 make observe-abi
 make check-packages check-packages-reference
@@ -74,6 +75,7 @@ python3 -B Tools/abi/pkg_reference.py arm64 --online-firefox
 python3 -B Tools/abi/pkg_reference.py amd64 --online-firefox
 python3 Tools/run.py --packages --online-firefox --apps --fetch --smoke
 python3 Tools/run.py --packages --online-firefox --apps --fetch --smoke --arch x86_64
+python3 Tools/run.py --packages --online-firefox --firefox-gui --fetch --smoke
 make check-stack
 make check-network check-storage check-system
 make gaps-xfce ACCEL=hvf
@@ -117,8 +119,9 @@ the same probe success markers and zero exit statuses. Omit
 [reference guide](Tools/abi/README.md#compare-real-kernels) for intentional
 differences and instructions for rerunning one failing program.
 
-`make check-threads80` runs a separate libthr probe against the package
-desktop kernel and stock GENERIC on each CPU. It starts 80 workers,
+`make check-threads80` and `make check-threads256` run a separate libthr
+probe against the package desktop kernel and stock GENERIC on each CPU.
+It starts 80 or 256 workers,
 checks their thread IDs and thread-local state, wakes them together and
 joins each one.
 
@@ -187,8 +190,8 @@ comparison. That test does not run Xfce.
 | Event queues | `EVFILT_PROC` supports `NOTE_EXIT` with wait status, including children already in the zombie state. Fork tracking, exec and reap notifications remain unsupported. |
 | SCTP | Four system calls support IPv4 loopback one-to-many sockets, association discovery, record delivery and peeloff in network profiles. Limits include 12 associations, 10 streams and 16 shared 4 KiB records. No external SCTP packets, multihoming or partial reliability. The stock comparison loads `sctp.ko`. |
 | Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover legacy thread creation, atomic credential changes and timer profiling. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
-| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. System V supports eight segments of up to 8 MiB each and eight attachments per process. POSIX shared memory supports 16 objects of up to 8 MiB each. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
-| Machine-specific operations | amd64 reads and sets the FS base. ARM64 `sysarch(ARM64_GUARD_PAGE)` enforces branch targets on BTI-capable CPUs across fork and protection changes. SwiftBSD leaves the BTI auxiliary-vector bit clear. SVE state is unsupported and `ARM64_GET_SVE_VL` returns `EINVAL`. |
+| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. System V supports eight segments and eight attachments per process. The package desktop supports 128 POSIX shared memory objects. Both kinds grow within the physical frame budget there. Other profiles limit each object to 8 MiB and support 16 POSIX objects. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
+| Machine-specific operations | amd64 reads and sets per-thread FS and GS bases, including signal return and fork. ARM64 `sysarch(ARM64_GUARD_PAGE)` enforces branch targets on BTI-capable CPUs across fork and protection changes. SwiftBSD leaves the BTI auxiliary-vector bit clear. SVE state is unsupported and `ARM64_GET_SVE_VL` returns `EINVAL`. |
 | Cooperative tracing | Single-threaded children may opt in with `PT_TRACE_ME`. A parent can observe stops with waitpid and pdwait, query thread IDs and exec masks, continue or detach. Descriptor tracing requires `PD_PTRACE_CAP` and `CAP_PTRACE`. Attaching to running processes, memory or register access, stepping and signal injection remain unsupported. |
 | User tracing | A process can use `ktrace` to enable and clear its own `KTRFAC_USER` records. The `utrace` probe checks FreeBSD version 1 headers, thread IDs, exact payloads and error handling. Other facilities, inherited traces, tracing another process and clearing all users of a trace file remain unsupported. |
 | Kernel discovery | FreeBSD `kldstat` enumerates the image and built-in components. Root can look up the four read-only kernel identity symbols. The built-in Swift `mac_ifoff` policy supports load and unload. External FreeBSD kernel modules cannot load. |
