@@ -31,10 +31,16 @@ enum Interfaces {
         }
 
         init?(_ index: UInt64) {
-            guard let address = Network.interfaceIPv4, index == 1 || index == 2 else { return nil }
             self.index = index
-            ip = index == 1 ? UInt32(NetworkAddress.loopback) : address
-            mac = index == 1 ? 0 : Network.interfaceMAC
+            // Loopback belongs to the stack and survives an absent virtio NIC.
+            if index == 1 {
+                ip = UInt32(NetworkAddress.loopback)
+                mac = 0
+            } else {
+                guard index == 2, let address = Network.interfaceIPv4 else { return nil }
+                ip = address
+                mac = Network.interfaceMAC
+            }
         }
 
         static func index(_ bytes: Span<UInt8>) -> UInt64? {
@@ -276,10 +282,10 @@ enum Interfaces {
             let exact = adding || request.native(24) & 0x800 != 0 || request[17] != 32
             let address = NetworkAddress(ip: UInt64(ip))
             let sequence = request.native(8)
-            if let nic = Link(2) {
+            if let nic = Link(2) ?? Link(1) {
                 // Longest prefixes first. Policy rejects non-unicast
                 // addresses even when a default route exists.
-                for number in 0..<4 {
+                for number in 0..<(nic.loop ? 1 : 4) {
                     let item = Route(number, nic)
                     if !dump {
                         if exact {

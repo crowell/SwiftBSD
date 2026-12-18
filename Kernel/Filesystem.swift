@@ -3738,7 +3738,7 @@ struct Filesystem {
         if let writable = dir.writableParent { parent = writable }
         else {
             #if NATIVE_DISK
-            if regular || (directory && !NativeFiles.zfs), whiteout == nil,
+            if regular || directory, whiteout == nil,
                let base = dir.baseIndex, NativeFiles.writable {
                 let leaf = name.bytes.span.extracting(0..<name.count)
                 #if PACKAGES && XFCE
@@ -4016,7 +4016,7 @@ struct Filesystem {
 
     #if NATIVE_DISK
     private func nativeRemoval(_ entry: Node, uid: UInt64, moving: Bool = false) -> UInt64? {
-        guard let i = entry.baseIndex, let info = NativeFiles.stat(i), !NativeFiles.zfs,
+        guard let i = entry.baseIndex, let info = NativeFiles.stat(i),
               NativeFiles.editable(i, directory: entry.directory != nil) else { return 30 }
         let parent = Node.dir(info.parent == BaseImage.root ? .root : .base(info.parent))
         if let e = parent.access(3, uid: uid, groups: groups) { return e }

@@ -42,6 +42,13 @@ struct ZFS {
     }
     var remainingTransactions: Int { intent.remaining }
     private var cache: ZFSCache
+    private struct DirectoryCache {
+        var path = InlineArray<1024, UInt8>(repeating: 0)
+        var length = 0
+        var generation = -1
+        var value: (ZFSNode?, UInt64)?
+    }
+    private var parentCache = DirectoryCache()
     private let disk: ZFSVdev
     private let meta: ZFSNode
     private let root: ZFSNode
@@ -159,6 +166,12 @@ struct ZFS {
     private mutating func directory(_ path: Span<UInt8>, read: ZFSRead) -> (ZFSNode?, UInt64)? {
         guard path.count > 0, path.count < 1024, path[0] == 47 else { return nil }
         if path.count == 1 { return (root, rootID) }
+        // The EFI manifest groups siblings. A cached parent is valid only
+        // within this imported pool and until the next intent-log append.
+        if parentCache.generation == intent.remaining, parentCache.length == path.count,
+           path.zfsEquals(parentCache.path.span.extracting(0..<path.count)) {
+            return parentCache.value
+        }
         var node: ZFSNode? = root
         var start = 1, object = rootID
         for i in 1...path.count {
@@ -180,6 +193,10 @@ struct ZFS {
             }
             start = i + 1
         }
+        for i in 0..<path.count { parentCache.path[i] = path[i] }
+        parentCache.length = path.count
+        parentCache.generation = intent.remaining
+        parentCache.value = (node, object)
         return (node, object)
     }
 

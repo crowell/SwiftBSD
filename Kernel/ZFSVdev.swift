@@ -223,16 +223,37 @@ struct ZFSVdev {
             return ZFSBlock.decode(compression, data.span.extracting(0..<n), into: &output)
         }
         let physical = bp.zfs16(50) + 1
-        guard physical * 512 <= logical else { return false }
-        var data = ZFSBuffer(repeating: 0)
+        guard physical * 512 <= logical, compression != 2 || physical * 512 == logical else { return false }
+        // The caller supplies private block scratch and discards it on
+        // failure. Uncompressed reads can verify in place without allocating
+        // and then copying another 128 KiB block for each record.
+        return fetchCopies(bp, physical: physical, compression: compression, into: &output, read: read)
+    }
+
+    private func fetchCopies(_ bp: Span<UInt8>, physical: Int, compression: UInt8,
+                             into output: inout MutableSpan<UInt8>, read: ZFSRead) -> Bool {
         for index in 0..<3 {
             let allocated = bp.zfs64(index * 16)
             let sector = bp.zfs64(index * 16 + 8)
             // A nonzero vdev ID, gang bit or grid number fails these bounds.
             guard allocated <= 0xff_ffff, allocated >= UInt64(physical),
                   sector <= allocationSectors, allocated <= allocationSectors - sector,
-                  sector % (1 << (ashift - 9)) == 0,
-                  Self.load(8192 + sector, physical * 512, into: &data, read: read) else { continue }
+                  sector % (1 << (ashift - 9)) == 0 else { continue }
+            if compression == 2 {
+                var start = 0
+                while start < output.count {
+                    let end = min(start + 65536, output.count)
+                    var part = output._mutatingExtracting(start..<end)
+                    guard read(8192 + sector + UInt64(start / 512), &part) else { break }
+                    start = end
+                }
+                if start == output.count, ZFSBlock.checksum(bp[53], output.span, bp.extracting(96..<128)) {
+                    return true
+                }
+                continue
+            }
+            var data = ZFSBuffer(repeating: 0)
+            guard Self.load(8192 + sector, physical * 512, into: &data, read: read) else { continue }
             let bytes = data.span.extracting(0..<(physical * 512))
             if ZFSBlock.checksum(bp[53], bytes, bp.extracting(96..<128)) {
                 return ZFSBlock.decode(compression, bytes, into: &output)

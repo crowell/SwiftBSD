@@ -11,10 +11,15 @@ extension Span where Element == UInt8 {
 
 enum InterfacesTests {
     static func run() {
-        precondition(Network.initialize())
         UserSpace.page = [UInt8](repeating: 0, count: 4096)
         let put = UserSpace.put
         let get = UserSpace.get
+        precondition(!Network.interfaceRunning)
+        put(64, 0x306f6c)
+        precondition(Interfaces.ioctl(0xc020_6920, 64) == .value(0) && get(80, 4) == 1)
+        put(64, 0x3074_656e_7476)
+        precondition(Interfaces.ioctl(0xc020_6920, 64) == .error(6))
+        precondition(Network.initialize())
         func open(_ family: UInt64, _ type: UInt64) -> ResultCode {
             Interfaces.open(family: family, type: type, protocolNumber: 0, uid: 1000)
         }

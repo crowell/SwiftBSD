@@ -343,41 +343,70 @@ extension NativeFiles {
             if owns(parent) { _ = refresh(parent) }
             return register(name, metadata(file, parent), generation: file.generation)
         }
-        guard !folder, let file = component(parent, name, { path in
-            unsafe pool?.create(path, mode: mode, uid: uid, gid: gid, read: VirtioBlock.readRoot,
-                                write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot)
+        guard let file = component(parent, name, { path in
+            if folder {
+                return unsafe pool?.mkdir(path, mode: mode, uid: uid, gid: gid, read: VirtioBlock.readRoot,
+                                          write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot)
+            }
+            return unsafe pool?.create(path, mode: mode, uid: uid, gid: gid, read: VirtioBlock.readRoot,
+                                       write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot)
         }) ?? nil else { return nil }
+        if owns(parent) { _ = refresh(parent) }
         return register(name, metadata(file, parent))
     }
 
     static func remove(_ i: Int, folder: Bool) -> Bool {
-        guard editable(i, directory: folder), let fs = unsafe ufs, let info = stat(i),
-              let dir = directory(info.parent, on: fs), let leaf = name(i), !pinned(i),
-              let file = inode(i, on: fs) else { return false }
+        guard editable(i, directory: folder), let info = stat(i),
+              let leaf = name(i), !pinned(i) else { return false }
         let name = leaf.bytes.span.extracting(0..<leaf.count)
-        guard fs.lookup(dir, name)?.inode == file.inode else { return false }
         unsafe misses.remove(info.parent, name)
-        guard folder ? fs.rmdir(dir, name, now: now) : fs.remove(dir, name, now: now) else { return false }
+        if let fs = unsafe ufs {
+            guard let dir = directory(info.parent, on: fs), let file = inode(i, on: fs),
+                  fs.lookup(dir, name)?.inode == file.inode else { return false }
+            guard folder ? fs.rmdir(dir, name, now: now) : fs.remove(dir, name, now: now) else { return false }
+        } else {
+            guard path(i, { path in
+                if folder {
+                    return unsafe pool?.rmdir(path, read: VirtioBlock.readRoot, write: VirtioBlock.writeRoot,
+                                              flush: VirtioBlock.flushRoot) == true
+                }
+                return unsafe pool?.unlink(path, read: VirtioBlock.readRoot, write: VirtioBlock.writeRoot,
+                                           flush: VirtioBlock.flushRoot) == true
+            }) == true else { return false }
+        }
         unlink(i, release: true)
         if owns(info.parent) { _ = refresh(info.parent) }
         return true
     }
 
     static func rename(_ i: Int, to leaf: TemporaryFile.Name, replacing target: Int?) -> Bool {
-        guard editable(i, directory: false), let fs = unsafe ufs, let info = stat(i),
-              let dir = directory(info.parent, on: fs), let old = name(i), let file = inode(i, on: fs) else { return false }
+        guard editable(i, directory: false), let info = stat(i), let old = name(i) else { return false }
         let from = old.bytes.span.extracting(0..<old.count)
         let to = leaf.bytes.span.extracting(0..<leaf.count)
-        guard component(info.parent, to, { _ in true }) == true, fs.lookup(dir, from)?.inode == file.inode,
+        guard component(info.parent, to, { _ in true }) == true,
               find(info.parent, to) == target else { return false }
         if let target {
             if target == i { return true }
-            guard !pinned(target), editable(target, directory: false), let victim = inode(target, on: fs),
-                  fs.lookup(dir, to)?.inode == victim.inode else { return false }
-        } else if fs.lookup(dir, to) != nil { return false }
+            guard !pinned(target), editable(target, directory: false) else { return false }
+        }
         unsafe misses.remove(info.parent, to)
         unsafe misses.remove(info.parent, from)
-        guard fs.rename(dir, from, to: to, now: now) else { return false }
+        if let fs = unsafe ufs {
+            guard let dir = directory(info.parent, on: fs), let file = inode(i, on: fs),
+                  fs.lookup(dir, from)?.inode == file.inode else { return false }
+            if let target {
+                guard let victim = inode(target, on: fs),
+                      fs.lookup(dir, to)?.inode == victim.inode else { return false }
+            } else if fs.lookup(dir, to) != nil { return false }
+            guard fs.rename(dir, from, to: to, now: now) else { return false }
+        } else {
+            guard path(i, { source in
+                component(info.parent, to) { destination in
+                    unsafe pool?.rename(source, to: destination, read: VirtioBlock.readRoot,
+                                        write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot) == true
+                } == true
+            }) == true else { return false }
+        }
         if let target { unlink(target, release: true) }
         unlink(i, release: false)
         let slot = bucket(info.parent, to)
