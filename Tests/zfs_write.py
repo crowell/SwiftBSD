@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Check Swift ZIL writes and recovery with two stock FreeBSD 15.2 boots."""
+
+import argparse
+import io
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+REFERENCE = runpy.run_path(str(ROOT / "Tools/abi/reference.py"))
+WORK = ROOT / ".build/zfsrw"
+
+# Both boots use installer snapshots and read-only tar payloads. vtbd2
+# is a new sparse *file* in a temporary directory owned by this test.
+CREATE = b"""set -eu
+kldload -n zfs
+zpool create -o cachefile=none -o ashift=12 -O compression=lz4 -m none swiftwrite /dev/vtbd2
+zfs create swiftwrite/ROOT
+zfs create -o mountpoint=/tmp/test swiftwrite/ROOT/default
+zpool set bootfs=swiftwrite/ROOT/default swiftwrite
+mkdir /tmp/test/root
+echo sample > /tmp/test/root/swiftbsd.txt
+fsync /tmp/test/root/swiftbsd.txt
+zpool export swiftwrite
+echo REFERENCE-DONE
+"""
+
+CHECK = b"""set -eu
+kldload -n zfs
+zpool import -N swiftwrite
+zfs mount swiftwrite/ROOT/default
+test "$(cat /tmp/test/root/created.txt)" = "SwiftBSD created twice"
+test "$(cat /tmp/test/root/swiftbsd.txt)" = "SwiftBSD ZFS"
+test "$(stat -f '%z %Lp' /tmp/test/root/created.txt)" = "23 644"
+test "$(stat -f '%z' /tmp/test/root/swiftbsd.txt)" = "13"
+zpool scrub -w swiftwrite
+zpool status swiftwrite
+zpool export swiftwrite
+zdb -e -bc swiftwrite
+echo REFERENCE-DONE
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cpu", choices=REFERENCE["RELEASE"])
+    parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--accel", choices=("tcg", "hvf", "auto"), default="auto")
+    args = parser.parse_args()
+    qemu = shutil.which("qemu-system-aarch64" if args.cpu == "arm64" else "qemu-system-x86_64")
+    if not qemu:
+        raise ValueError("Install the matching QEMU emulator")
+    firmware = Path(os.getenv("QEMU_FIRMWARE", Path(qemu).resolve().parents[1] / "share/qemu"))
+    REFERENCE["CACHE"].mkdir(parents=True, exist_ok=True)
+    WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=WORK) as temp:
+        directory = Path(temp)
+        media = REFERENCE["media"](args.cpu, args.fetch, directory)
+        disk = directory / "swiftwrite.img"
+        with disk.open("xb") as output:
+            output.truncate(4 << 30)
+        tool = directory / "test"
+        subprocess.run([os.getenv("HOST_SWIFTC", "swiftc"), "-swift-version", "6", "-O",
+                        "-strict-memory-safety", "-warnings-as-errors", "-parse-as-library",
+                        "-module-cache-path", directory / "cache",
+                        *sorted((ROOT / "Kernel").glob("ZFS*.swift")),
+                        ROOT / "Tests/ZFSWriteTests.swift", "-o", tool], check=True)
+
+        def boot(action, data):
+            payload = directory / "payload.tar"
+            with tarfile.open(payload, "w") as tar:
+                entry = tarfile.TarInfo("run.sh")
+                entry.size = len(data)
+                tar.addfile(entry, io.BytesIO(data))
+            argv = REFERENCE["command"](args.cpu, qemu, firmware, media, payload,
+                                        args.accel, memory_mib=2048)
+            argv += ["-drive", f"file={disk},if=virtio,format=raw"]
+            return REFERENCE["run"](args.cpu, argv, WORK / f"{args.cpu}-{action}.log")
+
+        boot("create", CREATE)
+        subprocess.run([tool, "write"], cwd=directory, check=True)
+        log = boot("check", CHECK)
+        for marker in (b"scrub repaired 0B", b"with 0 errors", b"errors: No known data errors",
+                       b"No leaks (block sum matches space maps exactly)"):
+            if marker not in log:
+                raise RuntimeError(f"FreeBSD check missing {marker!r}")
+        subprocess.run([tool, "verify"], cwd=directory, check=True)
+        print(f"FreeBSD {args.cpu} replay, scrub, space maps and Swift re-open passed")
+
+
+if __name__ == "__main__":
+    main()

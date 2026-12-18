@@ -1,0 +1,135 @@
+import Foundation
+
+// Run only on the disposable, unpartitioned pool created by zfs_write.py.
+private final class Disk {
+    private let file: FileHandle
+    let sectors: UInt64 = 4 << 21
+    var written: [UInt64] = []
+    var corrupt: UInt64?
+    var flushes = 0
+
+    init() throws {
+        let url = URL(fileURLWithPath: "swiftwrite.img")
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        precondition(attrs[.type] as? FileAttributeType == .typeRegular)
+        file = try FileHandle(forUpdating: url)
+        let length = try file.seekToEnd()
+        precondition(length == sectors * 512)
+    }
+
+    func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        precondition(!bytes.isEmpty && bytes.count <= 65536 && bytes.count % 512 == 0)
+        precondition(sector < sectors && UInt64(bytes.count / 512) <= sectors - sector)
+        try! file.seek(toOffset: sector * 512)
+        let data = [UInt8](try! file.read(upToCount: bytes.count)!)
+        precondition(data.count == bytes.count)
+        for i in 0..<bytes.count { bytes[i] = data[i] }
+        if corrupt == sector { bytes[400] ^= 1 }
+        return true
+    }
+
+    func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
+        precondition(bytes.count == (written.isEmpty ? 4096 : 8192))
+        precondition(sector >= 8192 && sector < sectors - 1024 - 16 && sector % 8 == 0)
+        precondition(!written.contains(sector))
+        try! file.seek(toOffset: sector * 512)
+        let original = try! file.read(upToCount: bytes.count)!
+        precondition(original.count == bytes.count && original.allSatisfy { $0 == 0 })
+        try! file.seek(toOffset: sector * 512)
+        var data = Data()
+        for i in 0..<bytes.count { data.append(bytes[i]) }
+        try! file.write(contentsOf: data)
+        written.append(sector)
+        return true
+    }
+
+    func flush() -> Bool {
+        try! file.synchronize()
+        flushes += 1
+        return true
+    }
+
+    func open() -> ZFS? { ZFS.open(sectors: sectors, read: read) }
+
+    func contents(_ path: String, _ pool: ZFS, offset: UInt64 = 0) -> [UInt8]? {
+        var bytes = [UInt8](repeating: 0xfe, count: 8192)
+        var output = bytes.mutableSpan
+        guard let n = pool.read(path.utf8Span.span, offset: offset, into: &output, read: read)
+            else { return nil }
+        precondition(n <= bytes.count && bytes[n...].allSatisfy { $0 == 0xfe })
+        return Array(bytes.prefix(n))
+    }
+}
+
+@main
+struct ZFSWriteTests {
+    static let path = "/root/swiftbsd.txt"
+    static let newPath = "/root/created.txt"
+
+    private static func change(_ disk: Disk) {
+        var pool = disk.open()!
+        precondition(pool.writable && disk.contents(path, pool) == Array("sample\n".utf8))
+        let original = pool.info(path.utf8Span.span, read: disk.read)!
+        let pattern = [UInt8](repeating: 0x61, count: 4096)
+        precondition(!pool.write(original, offset: .max, from: pattern.span,
+                                 read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.truncate(original, size: .max, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.create(path.utf8Span.span, mode: 0o644, uid: 0, gid: 0,
+                                 read: disk.read, write: disk.write, flush: disk.flush) == nil)
+        precondition(disk.written.isEmpty)
+        precondition(pool.write(original, offset: 0, from: pattern.span, read: disk.read,
+                                write: disk.write, flush: disk.flush))
+        precondition(disk.contents(path, pool) == pattern)
+        precondition(pool.truncate(original, size: 1, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.truncate(original, size: 5, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(disk.contents(path, pool) == [97, 0, 0, 0, 0])
+        precondition(pool.truncate(original, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.write(original, offset: 0, from: "SwiftBSD ZFS\n".utf8Span.span, read: disk.read,
+                                write: disk.write, flush: disk.flush))
+        let added = pool.create(newPath.utf8Span.span, mode: 0o644, uid: 0, gid: 0,
+                                read: disk.read, write: disk.write, flush: disk.flush)!
+        precondition(added.mode == 0o100644 && added.size == 0 && added.object != original.object)
+        precondition(pool.write(added, offset: 0, from: "SwiftBSD created".utf8Span.span,
+                                read: disk.read, write: disk.write, flush: disk.flush))
+        pool = disk.open()!
+        precondition(pool.writable)
+        precondition(pool.create(newPath.utf8Span.span, mode: 0o644, uid: 0, gid: 0,
+                                 read: disk.read, write: disk.write, flush: disk.flush) == nil)
+        precondition(pool.write(added, offset: 16, from: " twice\n".utf8Span.span,
+                                read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(disk.written.count == 9 && disk.flushes == 9)
+        pool = disk.open()!
+        var names = 0
+        precondition(pool.visitCreated(in: "/root".utf8Span.span, read: disk.read) { name, attrs in
+            precondition(attrs.object == added.object && attrs.size == 23)
+            precondition(name.zfsEquals("created.txt".utf8Span.span))
+            names += 1
+            return true
+        })
+        precondition(names == 1)
+        for sector in disk.written {
+            disk.corrupt = sector
+            precondition(disk.open() == nil)
+        }
+        disk.corrupt = disk.written.last
+        precondition(disk.contents(newPath, pool) == nil)
+        disk.corrupt = disk.written.last! + 16
+        precondition(!pool.truncate(added, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(!pool.writable && disk.written.count == 9)
+        disk.corrupt = nil
+    }
+
+    static func main() throws {
+        let disk = try Disk()
+        switch CommandLine.arguments[1] {
+        case "write": change(disk)
+        case "verify": break
+        default: preconditionFailure()
+        }
+        let pool = disk.open()!
+        precondition(disk.contents(newPath, pool) == Array("SwiftBSD created twice\n".utf8))
+        precondition(disk.contents(newPath, pool, offset: 15) == Array("d twice\n".utf8))
+        precondition(disk.contents(path, pool) == Array("SwiftBSD ZFS\n".utf8))
+        print("Swift ZFS contents verified, txg", pool.txg)
+    }
+}
