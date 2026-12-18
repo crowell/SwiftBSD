@@ -33,7 +33,7 @@ func kernelMain() {
     Console.write("SwiftBSD | x86_64 | ring 0\n")
     #else
     Console.write("SwiftBSD | ARM64 | EL1\n")
-    guard let hardware = Platform.hardware,
+    guard let hardware = Platform.discover(),
           hardware.ramBase == 0x4000_0000, hardware.ramSize >= 384 << 20,
           hardware.uartBase == 0x0900_0000 else { Console.failure("device tree") }
     Console.write("FDT RAM="); Console.hex(hardware.ramSize)

@@ -197,8 +197,16 @@ enum Platform {
     static let firmwareMemory = firmware_memory()
     #else
     static let machine: UInt16 = 183
-    static let hardware = RAM.read(0x4000_0000, 2 << 20) { DeviceTree.parse($0) }
-    static var firmwareMemory: UInt64 { hardware?.ramSize ?? 0 }
+    // A lazy static initializer emits exclusive loads. HVF cannot execute
+    // them before the MMU maps kernel data as normal memory. Parse once
+    // on the boot CPU and retain only the checked device tree RAM size.
+    nonisolated(unsafe) private static var detectedRAM: UInt64 = 0
+    static var firmwareMemory: UInt64 { unsafe detectedRAM }
+    static func discover() -> DeviceTree? {
+        let hardware = RAM.read(0x4000_0000, 2 << 20) { DeviceTree.parse($0) }
+        if let hardware { unsafe detectedRAM = hardware.ramSize }
+        return hardware
+    }
 
     #endif
 
