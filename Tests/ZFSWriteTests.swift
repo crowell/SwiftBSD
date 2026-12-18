@@ -117,6 +117,17 @@ struct ZFSWriteTests {
         precondition(!pool.truncate(added, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
         precondition(!pool.writable && disk.written.count == 9)
         disk.corrupt = nil
+        pool = disk.open()!
+        // Cross a 32-slot dnode block boundary, reopening with an
+        // uncommitted creation in the directory before the next append.
+        for i in 0..<40 {
+            let path = "/root/name-\(i)"
+            let file = pool.create(path.utf8Span.span, mode: 0o600, uid: 0, gid: 0,
+                                   read: disk.read, write: disk.write, flush: disk.flush)!
+            precondition(pool.write(file, offset: 0, from: path.utf8Span.span, read: disk.read,
+                                    write: disk.write, flush: disk.flush))
+            if i == 0 { pool = disk.open()! }
+        }
     }
 
     static func main() throws {
@@ -130,6 +141,10 @@ struct ZFSWriteTests {
         precondition(disk.contents(newPath, pool) == Array("SwiftBSD created twice\n".utf8))
         precondition(disk.contents(newPath, pool, offset: 15) == Array("d twice\n".utf8))
         precondition(disk.contents(path, pool) == Array("SwiftBSD ZFS\n".utf8))
+        for i in 0..<40 {
+            let path = "/root/name-\(i)"
+            precondition(disk.contents(path, pool) == Array(path.utf8))
+        }
         print("Swift ZFS contents verified, txg", pool.txg)
     }
 }

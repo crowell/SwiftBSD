@@ -38,6 +38,9 @@ test "$(cat /tmp/test/root/created.txt)" = "SwiftBSD created twice"
 test "$(cat /tmp/test/root/swiftbsd.txt)" = "SwiftBSD ZFS"
 test "$(stat -f '%z %Lp' /tmp/test/root/created.txt)" = "23 644"
 test "$(stat -f '%z' /tmp/test/root/swiftbsd.txt)" = "13"
+for i in $(jot 40 0); do
+    test "$(cat /tmp/test/root/name-$i)" = "/root/name-$i"
+done
 zpool scrub -w swiftwrite
 zpool status swiftwrite
 zpool export swiftwrite

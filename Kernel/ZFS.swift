@@ -186,26 +186,15 @@ struct ZFS {
         return result
     }
 
-    // Reserve one unallocated fixed-size slot in an existing dnode block.
-    // Skip blocks with multi-slot dnodes. TX_CREATE claims this exact slot
-    // at import. Never extend or edit a committed dnode block here.
-    private mutating func unusedObject(read: ZFSRead) -> UInt64? {
+    // Allocate object numbers above the last committed dnode block.
+    // The log records the object number only. OpenZFS extends the dnode
+    // tree via dmu_object_claim on replay. A full last block and multi-slot
+    // dnodes in earlier blocks cannot cause collisions.
+    private func unusedObject() -> UInt64? {
         guard meta.blockSize > 0, meta.blockSize <= 131072, meta.lastBlock < 1 << 40 else { return nil }
-        let slots = meta.blockSize / 512
-        var block = ZFSBuffer(repeating: 0)
-        for i in 0...min(127, meta.lastBlock) {
-            let id = meta.lastBlock - i
-            guard meta.load(id, on: disk, into: &block, cache: &cache, read: read) else { continue }
-            var single = true
-            for slot in 0..<slots where block[slot * 512 + 12] != 0 { single = false }
-            if !single { continue }
-            for slot in 0..<slots where block[slot * 512] == 0 {
-                let object = id * UInt64(slots) + UInt64(slot)
-                if object > 1 && !intent.created(object) &&
-                   block.span.extracting((slot * 512)..<(slot * 512 + 512)).zfsZero { return object }
-            }
-        }
-        return nil
+        var object = (meta.lastBlock + 1) * UInt64(meta.blockSize / 512)
+        while intent.created(object) { object += 1 }
+        return object > 1 && object < 1 << 48 ? object : nil
     }
 
     mutating func create(_ path: Span<UInt8>, mode: UInt64, uid: UInt64, gid: UInt64, read: ZFSRead,
@@ -218,7 +207,7 @@ struct ZFS {
         guard intent.visit(parent, read: read, { other, _, _ in
             exists = name.zfsEquals(other)
             return !exists
-        }), !exists, let object = unusedObject(read: read) else { return nil }
+        }), !exists, let object = unusedObject() else { return nil }
         let attrs = ZFSIntent.Creation(mode: mode | 0o100000, uid: uid, gid: gid, time: disk.timestamp)
         guard intent.append(object, at: parent, bytes: name, create: attrs, read: read, write: write,
                             flush: flush) else { return nil }
