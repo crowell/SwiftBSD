@@ -41,6 +41,7 @@ def payload(arch, firmware=None):
     if firmware:
         files["boot.raw"] = firmware
     files["swiftbsd"] = TOOLS / "distribution/launch.py"
+    files["SwiftBSD.command"] = TOOLS / "distribution/SwiftBSD.command"
     files["README.md"] = TOOLS / "distribution/README.md"
     return files
 

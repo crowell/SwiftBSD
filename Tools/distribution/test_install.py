@@ -51,6 +51,13 @@ class InstallerTests(unittest.TestCase):
         kernel.write_bytes(b"changed")
         self.assertIn("file changed", self.run_app(executable, "--verify", ok=False))
 
+    def test_double_click_launcher(self):
+        self.run_app(self.bundle, self.root, "--disk-gib", "4")
+        command = self.root / "SwiftBSD.command"
+        result = subprocess.run([command, "--verify"], cwd=self.base,
+                                capture_output=True, text=True, check=True)
+        self.assertIn("Verified installed", result.stdout)
+
     def test_uefi_install(self):
         disk = self.base / "efi"
         disk.write_bytes(b"stand-in firmware disk")

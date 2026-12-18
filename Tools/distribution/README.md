@@ -38,6 +38,9 @@ on the host as the disk grows.
 
 ## Use
 
+On macOS you can also double-click `SwiftBSD.command` in the installation
+folder. Keep the Terminal window open while QEMU is running.
+
 Xfce Terminal and Dillo open automatically. The guest logs in as root.
 The network allows outbound IPv4 including access to host loopback.
 Use trusted inputs and a disposable environment. Avoid personal credentials

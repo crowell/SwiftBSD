@@ -34,7 +34,7 @@ def unpack(archive, root, manifest):
                 dst.write(block)
         if checksum.hexdigest() != digest:
             raise ValueError(f"Checksum mismatch for {name}")
-        target.chmod(0o500 if name == "swiftbsd" else 0o400)
+        target.chmod(0o500 if name in ("swiftbsd", "SwiftBSD.command") else 0o400)
 
 
 def regular(path):
@@ -175,6 +175,8 @@ def install(source, target, gib=None, previous=None):
         print(f"Copied the intact package snapshots from {previous}. The previous installation is unchanged.")
     print(f"Installed a {gib} GiB sparse package disk at {target / 'data.raw'}")
     print(f"Launch Xfce with {executable}")
+    if sys.platform == "darwin" and "SwiftBSD.command" in manifest["sha256"]:
+        print(f"Or open {target / 'SwiftBSD.command'} in Finder.")
     print(f"Check two cold boots with {executable} --test")
     if manifest.get("uefi"):
         print("Requires QEMU with EDK2 firmware. Shut down from Xfce Terminal with sync && /sbin/reboot -pq.")
