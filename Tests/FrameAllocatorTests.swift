@@ -11,13 +11,16 @@ struct FrameAllocatorTests {
         precondition(pool.free == 0 && pool.take() == nil)
         // The first mapping paid for the frame. Even at exhaustion,
         // read-only aliases can be inherited without taking COW credits.
-        for _ in 1..<Int(ProcessCapacity.count) { pool.retainText(0) }
+        for _ in 1..<Int(ProcessCapacity.count) { pool.retainReadOnly(0) }
         for _ in 1..<Int(ProcessCapacity.count) {
             precondition(pool.shared(0))
             pool.release(0)
             precondition(pool.free == 0 && pool.take() == nil)
         }
-        precondition(!pool.shared(0))
+        precondition(pool.sealed(0) && !pool.shared(0))
+        pool.unseal(0)
+        precondition(!pool.sealed(0))
+        pool.seal(0)
         for i in stride(from: 0, to: FrameAllocator.capacity, by: 3) {
             pool.release(i)
             allocated.remove(i)

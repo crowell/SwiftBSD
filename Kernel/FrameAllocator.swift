@@ -2,6 +2,12 @@
 // all ownership metadata outside user memory and modify it on one CPU.
 struct FrameAllocator {
     #if XFCE && PACKAGES
+    static let sharedLimit = UInt64(capacity) * 4096
+    #else
+    static let sharedLimit: UInt64 = 8 << 20
+    #endif
+
+    #if XFCE && PACKAGES
     // 1 GiB above the PCI hole plus the original 768 MiB below 4 GiB.
     static let highCount = 262144
     static let capacity = highCount + 196608
@@ -22,9 +28,10 @@ struct FrameAllocator {
 
     // Each potentially writable owner reserves a future private frame.
     // A split releases one share immediately before taking a frame.
-    // Immutable text can only be read or executed and costs one frame
-    // across all owners. ProcessCapacity bounds the count to 32.
-    private static let text: UInt8 = 0x80
+    // Read-only file snapshots cost one frame across all owners. Write
+    // access first requires a separate frame or exclusive ownership.
+    // ProcessCapacity bounds the count to 32.
+    private static let readOnly: UInt8 = 0x80
     private(set) var free = capacity
 
     // Untouched anonymous pages read from one permanent zero page outside
@@ -62,22 +69,35 @@ struct FrameAllocator {
         free -= 1
     }
 
-    mutating func retainText(_ index: Int) {
-        let count = owners[index] & ~Self.text
-        precondition(count > 0 && count < ProcessCapacity.count)
-        precondition(count == 1 || owners[index] & Self.text != 0)
-        owners[index] = Self.text | (count + 1)
+    mutating func seal(_ index: Int) {
+        precondition(owners[index] == 1)
+        owners[index] |= Self.readOnly
     }
 
-    func shared(_ index: Int) -> Bool { owners[index] > 1 }
+    func sealed(_ index: Int) -> Bool { owners[index] & Self.readOnly != 0 }
+
+    mutating func unseal(_ index: Int) {
+        precondition(owners[index] == Self.readOnly | 1)
+        owners[index] = 1
+    }
+
+    mutating func retainReadOnly(_ index: Int) {
+        let count = owners[index] & ~Self.readOnly
+        precondition(count > 0 && count < ProcessCapacity.count)
+        precondition(count == 1 || owners[index] & Self.readOnly != 0)
+        owners[index] = Self.readOnly | (count + 1)
+    }
+
+    func shared(_ index: Int) -> Bool { owners[index] & ~Self.readOnly > 1 }
 
     mutating func release(_ index: Int) {
         precondition(owners[index] > 0)
-        if owners[index] & Self.text != 0 {
-            let count = owners[index] & ~Self.text
-            precondition(count >= 2)
-            owners[index] = count == 2 ? 1 : owners[index] - 1
-            return
+        if sealed(index) {
+            if shared(index) {
+                owners[index] -= 1
+                return
+            }
+            unseal(index)
         }
         owners[index] -= 1
         free += 1

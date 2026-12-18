@@ -69,7 +69,7 @@ struct SysVSharedMemory {
             }
             guard r.x2 & 0o1000 != 0 else { return .error(2) }
         }
-        guard r.x1 > 0, r.x1 <= 8 << 20 else { return .error(22) }
+        guard r.x1 > 0, r.x1 <= FrameAllocator.sharedLimit else { return .error(22) }
         let size = (r.x1 + 4095) & ~4095
         for i in 0..<segments.count where segments[i].size == 0 {
             guard pages[i].allocate(size) else { return .error(12) }

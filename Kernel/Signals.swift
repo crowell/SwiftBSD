@@ -46,7 +46,7 @@ struct SignalState {
                     #endif
                     guard length >= minimum else { return .error(12) } // ENOMEM
                     // Pages may be mapped later. Check the actual frame at delivery.
-                    guard address < UserSpace.end, length <= UserSpace.end - address else { return .error(22) }
+                    guard UserSpace.addressRange(address, length) else { return .error(22) }
                     base = address
                     size = length
                 }

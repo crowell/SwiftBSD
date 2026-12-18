@@ -293,15 +293,6 @@ struct Process {
             return .value(va)
         }
         #endif
-        if options & 0x2000 != 0 { // MAP_GUARD
-            guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
-                                           flags: flags, descriptor: fd, offset: r.x5)
-            else { return .error(memory.error) }
-            guard UserSpace.reserveGuard(va, r.x1) else { return .error(12) }
-            self.memory.mapped(r.x1, reservation: true)
-            anon = memory
-            return .value(va)
-        }
         #if PACKAGES && XFCE
         if prot == 0, r.x1 >= 512 << 20, fd == 0xffff_ffff, r.x5 == 0,
            options == 0x1002 || options == 0x1000 {
@@ -309,7 +300,7 @@ struct Process {
             self.memory.mapped(r.x1, reservation: true)
             return .value(start)
         }
-        if options == 0x1012 && r.x0 >= AnonymousMemory.sparseStart {
+        if options == 0x1012 && r.x0 >= AnonymousMemory.sparseStart && r.x0 < AnonymousMemory.sparseEnd {
             guard fd == 0xffff_ffff, r.x5 == 0, !wireFuture,
                   let range = anon.sparseRange(r.x0, r.x1) else { return .error(22) }
             if prot == 0 {
@@ -357,10 +348,32 @@ struct Process {
             }
             return result
         }
-        guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
-                                     flags: options, descriptor: fd, offset: r.x5)
-        else { return .error(memory.error) }
-        guard UserSpace.populate(va, r.x1, prot) else { return .error(12) }
+        let guardOnly = options & 0x2000 != 0
+        func place(_ memory: inout AnonymousMemory, _ extended: Bool) -> UInt64? {
+            guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
+                                           flags: guardOnly ? flags : options, descriptor: fd,
+                                           offset: r.x5, extended: extended) else { return nil }
+            #if XFCE && PACKAGES
+            if extended {
+                return UserSpace.installExtended(va, r.x1, prot, guardOnly: guardOnly) ? va : nil
+            }
+            #endif
+            let ok = guardOnly ? UserSpace.reserveGuard(va, r.x1) : UserSpace.populate(va, r.x1, prot)
+            return ok ? va : nil
+        }
+        #if XFCE && PACKAGES
+        // Large private heaps and libthr stacks should not crowd out rtld
+        // and shared file mappings. Honor explicit placement and alignment.
+        let fixed = options & 0x10 != 0
+        let high = r.x0 >= AnonymousMemory.extendedStart && r.x0 < AnonymousMemory.extendedEnd
+        let preferHigh = high || (!fixed && ((mode & 0x400) != 0 || (options >> 24) > 26 ||
+            (r.x0 == 0 && prot != 0 && r.x1 >= 1 << 20)))
+        var start = place(&memory, preferHigh)
+        if start == nil && !fixed && (options >> 24) <= 26 { start = place(&memory, !preferHigh) }
+        #else
+        let start = place(&memory, false)
+        #endif
+        guard let va = start else { return .error(memory.error == 0 ? 12 : memory.error) }
         self.memory.mapped(r.x1, reservation: prot == 0)
         anon = memory
         return .value(va)
@@ -438,7 +451,7 @@ struct Process {
         case 78: return UserSpace.queryMapping(r.x0, r.x1, flags: 0, vector: r.x2)
         case 73, 74:
             #if PACKAGES && XFCE
-            if r.x0 >= AnonymousMemory.sparseStart {
+            if r.x0 >= AnonymousMemory.sparseStart && r.x0 < AnonymousMemory.sparseEnd {
                 guard let range = anon.sparseRange(r.x0, r.x1) else { return .error(22) }
                 if r.x8 == 73 {
                     guard anon.releaseSparse(range) else { return .error(12) }
@@ -613,7 +626,7 @@ extension Process {
             guard let base = UserSpace.read(r.x1, 8, { $0.littleWord(at: 0) }) else {
                 return .error(14)
             }
-            guard base < UserSpace.end else { return .error(22) }
+            guard UserSpace.addressRange(base, 1) else { return .error(22) }
             r.tls = base
             return .value(0)
         case 128, 135:

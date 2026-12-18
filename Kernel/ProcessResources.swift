@@ -161,7 +161,8 @@ struct ProcessResources {
         #if PACKAGES
         case 1: return UInt64(DataVolume.maxFileSize)
         case 5, 6: return UInt64(FrameAllocator.capacity) << 12
-        case 10: return 5 << 30
+        case 10:
+            return AnonymousMemory.upperBound + (AnonymousMemory.extendedEnd - AnonymousMemory.sparseStart)
         #else
         case 1: return 131072
         case 5, 6, 10: return 256 << 20

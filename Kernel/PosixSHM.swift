@@ -195,7 +195,7 @@ struct PosixSHM {
         if length == old { return .value(0) }
         let shrink = length < old
         guard objects[i]!.seals & (shrink ? 2 : 4) == 0 else { return .error(1) }
-        guard length <= 8 << 20 else { return .error(27) }
+        guard length <= FrameAllocator.sharedLimit else { return .error(27) }
         // Without a SIGBUS pager, never recycle a page under a live mapping.
         if shrink && objects[i]!.mapped != 0 { return .error(16) }
         let bytes = Int(length)

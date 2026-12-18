@@ -36,6 +36,11 @@ struct AnonymousMemory {
     // Keep virtual ownership independent of the backing page table pool.
     static let sparseStart: UInt64 = 8 << 30
     static let sparseEnd: UInt64 = 72 << 30
+    // The following 4 GiB are for ordinary anonymous allocations. The
+    // backing tables are independent of the sparse reservation budget.
+    static let extendedStart = sparseEnd
+    static let extendedEnd = extendedStart + (4 << 30)
+    private var nextExtended = extendedStart
     private var reservations = InlineArray<16, Range<UInt64>?>(repeating: nil)
 
     mutating func reserveSparse(_ length: UInt64, flags: UInt64) -> UInt64? {
@@ -102,7 +107,8 @@ struct AnonymousMemory {
     private(set) var error: UInt64 = 0
 
     mutating func allocate(hint: UInt64, length: UInt64, protection: UInt64,
-                           flags: UInt64, descriptor: UInt64, offset: UInt64) -> UInt64? {
+                           flags: UInt64, descriptor: UInt64, offset: UInt64,
+                           extended: Bool = false) -> UInt64? {
         error = 22 // EINVAL
         guard UserPage.allows(protection, alias: 0),
               descriptor == 0xffff_ffff || descriptor == .max, offset == 0,
@@ -119,14 +125,23 @@ struct AnonymousMemory {
         // MAP_ALIGNED(n) specifies log2(bytes). MAP_ALIGNED_SUPER (1) is
         // advisory. This machine uses 4 KiB pages throughout the arena.
         let shift = flags >> 24
-        guard shift <= 1 || (12...26).contains(shift) else { return nil }
+        #if XFCE && PACKAGES
+        let lower = extended ? Self.extendedStart : Self.lowerBound
+        let upper = extended ? Self.extendedEnd : Self.upperBound
+        let cursor = extended ? nextExtended : next
+        let maximum: UInt64 = extended ? 32 : 26
+        #else
+        let lower = Self.lowerBound, upper = Self.upperBound, cursor = next
+        let maximum: UInt64 = 26
+        #endif
+        guard shift <= 1 || (12...maximum).contains(shift) else { return nil }
         let pageMask: UInt64 = 4095
         let mask = shift <= 1 ? pageMask : (UInt64(1) << shift) - 1
         if exclusive && hint & mask != 0 { return nil }
         error = 12 // ENOMEM
-        guard length <= Self.upperBound - Self.lowerBound else { return nil }
+        guard length <= upper - lower else { return nil }
         let size = (length + pageMask) & ~pageMask
-        let last = Self.upperBound - size
+        let last = upper - size
         func find(from first: UInt64, through limit: UInt64) -> UInt64? {
             var start = (first + mask) & ~mask
             while start <= limit {
@@ -137,7 +152,15 @@ struct AnonymousMemory {
                 }
                 #endif
                 var page = start
+                #if XFCE && PACKAGES
+                if extended {
+                    page = UserSpace.firstExtendedMapping(start, start + size)
+                } else {
+                    while page < start + size && !UserSpace.occupied(page) { page += 4096 }
+                }
+                #else
                 while page < start + size && !UserSpace.occupied(page) { page += 4096 }
+                #endif
                 if page == start + size { return start }
                 // Every start up to and including the occupied page fails.
                 start = (page + 4096 + mask) & ~mask
@@ -146,16 +169,19 @@ struct AnonymousMemory {
         }
         let start: UInt64
         if exclusive {
-            guard hint >= Self.lowerBound, hint <= last else { return nil }
+            guard hint >= lower, hint <= last else { return nil }
             guard find(from: hint, through: hint) != nil else { error = 22; return nil }
             start = hint
         } else {
-            let first = hint >= Self.lowerBound && hint <= last ? hint : next
+            let first = hint >= lower && hint <= last ? hint : cursor
             guard let found = find(from: first, through: last) ??
-                    find(from: Self.lowerBound, through: min(first - 1, last)) else { return nil }
+                    find(from: lower, through: min(first - 1, last)) else { return nil }
             start = found
         }
         error = 0
+        #if XFCE && PACKAGES
+        if extended { nextExtended = start + size; return start }
+        #endif
         next = start + size
         return start
     }

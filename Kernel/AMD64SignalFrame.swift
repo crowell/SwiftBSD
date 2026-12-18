@@ -145,7 +145,7 @@ enum SignalFrame {
                   bytes.littleWord(at: 184) == 0x23, bytes.littleWord(at: 208) == 0x1b,
                   state & ~userFlags == 2, UserSpace.executable(pc),
                   sp >= 8, UserSpace.accessible(sp - 8, 8, writing: true),
-                  tls < UserSpace.end, bytes.littleWord(at: 760) == 0,
+                  UserSpace.addressRange(tls, 1), bytes.littleWord(at: 760) == 0,
                   bytes.littleWord(at: 768) == 0, bytes.littleWord(at: 776) == 0,
                   bytes.littleWord(at: 784) == 0,
                   bytes.littleWord(at: 224) == 0x10002, (0x20000...0x20002).contains(owned)

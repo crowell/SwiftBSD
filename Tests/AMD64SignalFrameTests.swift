@@ -16,6 +16,9 @@ extension MutableSpan where Element == UInt8 {
 
 // The first mapped page is read-only. Stack pages start filled with 0xa5.
 enum UserSpace {
+    static func addressRange(_ address: UInt64, _ length: UInt64) -> Bool {
+        address < end && length <= end - address
+    }
     static func executable(_ va: UInt64) -> Bool { va >= 4096 && va < 8192 }
     static let end: UInt64 = 0x1000_0000 // XFCE includes a high mmap arena
     private static let memory = Mutex([UInt8](repeating: 0xa5, count: 0x5000))

@@ -3,6 +3,85 @@
 // These checks use the guest's real leaf tables, physical frames and MMU.
 enum MemoryChecks {
     #if XFCE && PACKAGES
+    private static func sharedObject(initial: Int) {
+        var pages = UserSpace.SharedPages()
+        let base = AnonymousMemory.highStart
+        guard pages.resize(4097), UserSpace.availableFrames == initial - 4097 - 9,
+              !pages.resize(initial), pages.count == 4097,
+              pages.map(base, start: 4095, count: 2, prot: 3, writable: true, shared: true),
+              UserSpace.write(base + 4095, 2, { $0[0] = 1; $0[1] = 2 }),
+              UserSpace.read(base + 4095, 2, { $0[0] == 1 && $0[1] == 2 }) == true,
+              !UserSpace.change(base, 8192, nil)
+        else { Console.failure("VM shared object mapping") }
+        UserSpace.detachShared(base, length: 8192)
+        guard pages.resize(512), UserSpace.availableFrames == initial - 513,
+              pages.resize(513), UserSpace.availableFrames == initial - 515,
+              pages.map(base, start: 512, count: 1, prot: 1, writable: false, shared: true),
+              UserSpace.read(base, 1, { $0[0] }) == 0
+        else { Console.failure("VM shared object resize") }
+        UserSpace.detachShared(base, length: 4096)
+        pages.destroy()
+        guard UserSpace.availableFrames == initial else { Console.failure("VM shared index leak") }
+    }
+
+    // Independently started processes share exact R/RX file pages, but
+    // a writable promotion, partial page or changed byte needs its own frame.
+    private static func library(initial: Int) {
+        let va = AnonymousMemory.highStart, page: UInt64 = 4096
+        let offset = DataVolume.offset(DataVolume.fileCount + 8)
+        var data = PackagePayload()
+        data.clear(offset..<(offset + 8192))
+        data[offset] = 0x21
+        data[offset + 8191] = 0x22
+        func install(_ prot: UInt64) -> Bool {
+            let length: UInt64 = prot == 5 ? page + 1 : 2 * page
+            let base = prot == 5 ? va + 2 * page : va
+            return data.withBytes(offset..<(offset + Int(length))) {
+                UserSpace.installMapping(base, length, prot, $0, replacing: false)
+            }
+        }
+        guard install(1), install(5), UserSpace.availableFrames == initial - 4
+        else { Console.failure("VM library setup") }
+        UserSpace.activate(1)
+        guard install(1), install(5), UserSpace.availableFrames == initial - 5,
+              !UserSpace.write(va, 1, { $0[0] = 0 }),
+              UserSpace.executable(va + 2 * page),
+              !UserSpace.change(va + 2 * page, page, 3),
+              UserSpace.inheritZero(va + page, page), UserSpace.clone(into: 2),
+              UserSpace.availableFrames == initial - 6
+        else { Console.failure("VM library sharing") }
+        UserSpace.activate(2)
+        guard UserSpace.read(va + 8191, 1, { $0[0] }) == 0
+        else { Console.failure("VM library zero") }
+        UserSpace.activate(1)
+        UserSpace.destroy(2)
+        guard UserSpace.change(va, page, 0), UserSpace.change(va, page, 3),
+              UserSpace.availableFrames == initial - 6,
+              UserSpace.read(va, 1, { $0[0] }) == 0x21,
+              UserSpace.write(va, 1, { $0[0] = 0xee })
+        else { Console.failure("VM library promotion") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.availableFrames == initial - 4,
+              UserSpace.read(va, 1, { $0[0] }) == 0x21
+        else { Console.failure("VM library isolation") }
+        data[offset + 8191] = 0x23
+        UserSpace.activate(1)
+        guard install(1), UserSpace.read(va + 8191, 1, { $0[0] }) == 0x23
+        else { Console.failure("VM library mismatch") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.read(va + 8191, 1, { $0[0] }) == 0x22,
+              UserSpace.change(va, page, 3), UserSpace.availableFrames == initial - 4,
+              UserSpace.write(va, 1, { $0[0] = 0xaa }), UserSpace.clone(into: 1),
+              UserSpace.availableFrames == initial - 5
+        else { Console.failure("VM library exclusive") }
+        UserSpace.destroy(1)
+        UserSpace.destroy(0)
+        guard UserSpace.availableFrames == initial else { Console.failure("VM library cleanup") }
+        data.clear(offset..<(offset + 8192))
+    }
+
     // A mapped WAL index may move to an overlapping run while its
     // second block also has a read-only alias in a forked process.
     private static func mappedGrowth(initial: Int) {
@@ -47,6 +126,100 @@ enum MemoryChecks {
             guard !UserSpace.fileBusy(i), !UserSpace.needsFileSync(i)
             else { Console.failure("VM mapped growth leaked alias") }
         }
+    }
+
+    private static func vmCall(_ process: inout Process, _ number: UInt64, _ address: UInt64,
+                               _ size: UInt64, _ prot: UInt64 = 0, _ flags: UInt64 = 0) -> ResultCode {
+        var r = UserFrame()
+        r.x8 = number
+        r.x0 = address
+        r.x1 = size
+        r.x2 = prot
+        r.x3 = flags
+        r.x4 = .max
+        return process.dispatch(r)
+    }
+
+    // Drive the actual mmap path. A large private heap, libthr stack,
+    // guards and sparse reservations must be independently addressable.
+    private static func extended(initial: Int) {
+        var process = Process(path: "/vm")
+        let start = AnonymousMemory.extendedStart
+        let end = AnonymousMemory.extendedEnd
+        let page: UInt64 = 4096, block: UInt64 = 2 << 20, size: UInt64 = 648 << 20
+        let edge = start + block - 1
+        guard case .value(let heap) = vmCall(&process, 477, 0, size, 3, 0x1e00_1002),
+              heap == start, UserSpace.availableFrames == initial - Int(size / page),
+              UserSpace.write(edge, 2, { $0[0] = 1; $0[1] = 2 }),
+              UserSpace.write(start + size - 1, 1, { $0[0] = 3 }),
+              case .error(22) = vmCall(&process, 477, start, page, 3, 0x5012),
+              case .error(22) = vmCall(&process, 477, start + size + 1, page, 3, 0x5012),
+              case .error(22) = vmCall(&process, 477, 0, page, 3, 0x2100_1002),
+              case .error = vmCall(&process, 477, end - page, page * 2, 3, 0x5012),
+              !UserSpace.accessible(end - 1, 2), !UserSpace.accessible(start - 1, 2),
+              !UserSpace.addressRange(start, .max), !UserSpace.addressRange(end, 1),
+              case .value(let stack) = vmCall(&process, 477, 0, block + page, 3, 0x1402),
+              stack == start + size, case .value = vmCall(&process, 74, stack, page, 0),
+              !UserSpace.accessible(stack, 1), UserSpace.accessible(stack + page, block, writing: true),
+              case .value = vmCall(&process, 477, end - page, page, 0, 0x6010),
+              case .value = vmCall(&process, 74, end - page, page, 3),
+              !UserSpace.accessible(end - page, 1),
+              case .value = vmCall(&process, 477, end - page, page, 3, 0x1012),
+              UserSpace.write(end - 1, 1, { $0[0] = 7 }), UserSpace.inheritZero(end - page, page),
+              case .value = vmCall(&process, 74, start + block, page, 5),
+              UserSpace.executable(start + block), !UserSpace.write(edge, 2, { _ in }),
+              case .value = UserSpace.lock(start, page, limit: page),
+              UserSpace.lockedBytes == page, UserSpace.clone(into: 31)
+        else { Console.failure("VM extended mmap") }
+        UserSpace.activate(31)
+        guard UserSpace.lockedBytes == 0, !UserSpace.accessible(stack, 1),
+              UserSpace.executable(start + block), UserSpace.read(end - 1, 1, { $0[0] }) == 0,
+              UserSpace.change(start + block, page, 3),
+              UserSpace.write(edge, 2, { $0[0] = 9; $0[1] = 8 }),
+              UserSpace.read(start + size - 1, 1, { $0[0] }) == 3,
+              UserSpace.change(start + block, block, nil),
+              !UserSpace.accessible(start + block, 1), UserSpace.accessible(start + 2 * block, 1)
+        else { Console.failure("VM extended fork") }
+        UserSpace.activate(0)
+        UserSpace.destroy(31)
+        guard UserSpace.lockedBytes == page, UserSpace.read(end - 1, 1, { $0[0] }) == 7,
+              UserSpace.read(edge, 2, { $0[0] == 1 && $0[1] == 2 }) == true,
+              UserSpace.executable(start + block),
+              case .value = vmCall(&process, 73, heap, size),
+              case .value = vmCall(&process, 73, stack, block + page),
+              case .value = vmCall(&process, 73, end - page, page),
+              process.memory.resident == 0, process.memory.virtual == 0,
+              UserSpace.lockedBytes == 0, UserSpace.availableFrames == initial
+        else { Console.failure("VM extended release") }
+
+        // Exhaust only the shared pair pool. A failed fork must leave the
+        // target empty, the low arena and sparse table quota still usable.
+        let span: UInt64 = 384 << 20
+        guard !UserSpace.installExtended(start, 2 << 30, 3),
+              UserSpace.installExtended(start, span, 0)
+        else { Console.failure("VM extended rollback") }
+        for i in 1...7 {
+            guard UserSpace.clone(into: i) else { Console.failure("VM extended pair leak") }
+        }
+        guard !UserSpace.clone(into: 8), !UserSpace.installExtended(end - page, page, 3),
+              case .value(let low) = vmCall(&process, 477, 0, block, 3, 0x1002), low < UserSpace.end,
+              case .value = vmCall(&process, 73, low, block),
+              case .value(let sparse) = vmCall(&process, 477, 0, 1 << 30, 0, 0x1002),
+              sparse == AnonymousMemory.sparseStart,
+              case .value = vmCall(&process, 74, sparse, page, 3),
+              UserSpace.write(sparse, 1, { $0[0] = 42 }),
+              case .value = vmCall(&process, 73, sparse, 1 << 30),
+              UserSpace.change(start, span, nil)
+        else { Console.failure("VM extended fallback") }
+        UserSpace.activate(8)
+        guard UserSpace.firstExtendedMapping(start, end) == end else { Console.failure("VM partial fork") }
+        UserSpace.activate(0)
+        for i in 1...7 { UserSpace.destroy(i) }
+        guard UserSpace.installExtended(start, block, 3),
+              UserSpace.read(start, 1, { $0[0] }) == 0, UserSpace.change(start, block, nil),
+              process.memory.resident == 0, process.memory.virtual == 0,
+              UserSpace.availableFrames == initial else { Console.failure("VM extended reuse") }
+        Console.write("VM checked extended mmap\n")
     }
 
     // Exercise a 16 GiB reservation without backing the unused part.
@@ -138,8 +311,11 @@ enum MemoryChecks {
         swap(base: AnonymousMemory.highStart, initial: initial)
         text(base: AnonymousMemory.highStart, initial: initial)
         #if PACKAGES
+        sharedObject(initial: initial)
+        library(initial: initial)
         mappedGrowth(initial: initial)
         sparse(initial: initial)
+        extended(initial: initial)
         let first = AnonymousMemory.highStart
         let length: UInt64 = 192 << 20
         let last = first + length - 1
