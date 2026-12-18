@@ -487,6 +487,37 @@ struct UFS2Tests {
         precondition(fs.mkdir(folder, "gone".utf8Span.span, mode: 0o755, uid: 0, gid: 0, now: now) != nil)
         precondition(fs.rmdir(folder, "gone".utf8Span.span, now: now))
         precondition(fs.stat(folder.inode)?.links == 2)
+        // Exercise desktop package staging and publication. Hard links
+        // must share one inode, symlinks both inline and external payloads.
+        precondition(!fs.link(folder, in: home, "alias".utf8Span.span, now: now))
+        precondition(fs.link(nested, in: home, "alias".utf8Span.span, now: now))
+        precondition(!fs.link(nested, in: home, "alias".utf8Span.span, now: now))
+        precondition(fs.stat(nested.inode)?.links == 2)
+        precondition(fs.setattr(nested, mode: 0o751, uid: 51, gid: 52, now: now))
+        precondition(fs.lookup("/dir/alias".utf8Span.span)?.mode == 0o100751)
+        precondition(fs.rename(home, "alias".utf8Span.span, into: folder, to: "hard".utf8Span.span, now: now))
+        precondition(fs.lookup("/dir/alias".utf8Span.span) == nil)
+        precondition(fs.lookup("/dir/sub/hard".utf8Span.span)?.inode == nested.inode)
+        for length in [1, 119, 120, 512, 1023] {
+            let bytes = Array(repeating: UInt8(97), count: length)
+            let node = fs.symlink(home, "temp".utf8Span.span, target: bytes.span, uid: 0, gid: 0, now: now)!
+            precondition(node.symlink && read(fs, node, 0, 1024) == bytes)
+            precondition(fs.remove(home, "temp".utf8Span.span, now: now))
+            precondition(fs.stat(node.inode) == nil)
+        }
+        let path = String(repeating: "/", count: 600) + "dir/sub/nested"
+        for (name, target) in [("short", "sub/hard"), ("long", path)] {
+            precondition(fs.symlink(home, "temp".utf8Span.span, target: target.utf8Span.span,
+                                    uid: 0, gid: 0, now: now) != nil)
+            precondition(rename("temp", name))
+            precondition(fs.lookup("/dir/\(name)".utf8Span.span)?.inode == nested.inode)
+        }
+        for name in ["", "a\0b", String(repeating: "x", count: 1024)] {
+            precondition(fs.symlink(home, "temp".utf8Span.span, target: name.utf8Span.span,
+                                    uid: 0, gid: 0, now: now) == nil)
+        }
+        // Exhaust the initial inode table prefix in the first group.
+        for i in 64..<550 { precondition(create("item-\(i)") != nil) }
         let next = UFS2(disk)!
         precondition(next.writable() && fs.fsid == next.fsid)
         let persisted = next.lookup("/dir/persist".utf8Span.span)!

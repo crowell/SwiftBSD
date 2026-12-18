@@ -60,6 +60,12 @@ for dev in vtbd2 vtbd3 vtbd4; do
     test "$(stat -f '%z %b' /mnt/dir/indirect)" = "$((12*b+10)) $((14*b/512))"
     test "$(dd if=/mnt/dir/indirect bs=$b skip=12 2>/dev/null)" = persisted
     test -f /mnt/dir/item-63
+    test -f /mnt/dir/item-549
+    test "$(stat -f '%u %g %Lp %l' /mnt/dir/sub/nested)" = '51 52 751 2'
+    test "$(stat -f %i /mnt/dir/sub/hard)" = "$(stat -f %i /mnt/dir/sub/nested)"
+    test "$(readlink /mnt/dir/short)" = sub/hard
+    test "$(readlink /mnt/dir/long)" = "$(printf '%0600d' 0 | tr 0 /)dir/sub/nested"
+    test "$(cat /mnt/dir/short)" = child
     test "$(cat /mnt/dir/final)" = replacement
     test "$(cat /mnt/dir/sub/nested)" = child
     test "$(cat /mnt/dir/retained)" = retained
