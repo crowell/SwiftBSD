@@ -240,11 +240,11 @@ struct DataVolume {
     }()
 
     #if PACKAGES && XFCE
-    // Slicing-by-four for the IEEE CRC32 used by every v7 payload.
+    // Slicing-by-eight for the IEEE CRC32 used by every v7 payload.
     // Each table applies one further zero byte to the previous remainder.
-    private static let slices: InlineArray<768, UInt32> = {
-        var result = InlineArray<768, UInt32>(repeating: 0)
-        for i in 0..<768 {
+    private static let slices: InlineArray<1792, UInt32> = {
+        var result = InlineArray<1792, UInt32>(repeating: 0)
+        for i in 0..<1792 {
             let r = i < 256 ? table[i] : result[i - 256]
             result[i] = (r >> 8) ^ table[Int(r & 255)]
         }
@@ -256,11 +256,15 @@ struct DataVolume {
         var n = ~UInt32(checksum)
         var offset = 0
         #if PACKAGES && XFCE
-        while data.count - offset >= 4 {
-            let word = n ^ UInt32(littleEndian: data.bytes.load(fromByteOffset: offset, as: UInt32.self))
-            n = slices[512 + Int(word & 255)] ^ slices[256 + Int((word >> 8) & 255)] ^
-                slices[Int((word >> 16) & 255)] ^ table[Int(word >> 24)]
-            offset += 4
+        let end = data.count & ~7
+        while offset < end {
+            let word = UInt64(n) ^ UInt64(littleEndian: data.bytes.load(fromByteOffset: offset, as: UInt64.self))
+            let a = slices[1536 + Int(word & 255)] ^ slices[1280 + Int((word >> 8) & 255)]
+            let b = slices[1024 + Int((word >> 16) & 255)] ^ slices[768 + Int((word >> 24) & 255)]
+            let c = slices[512 + Int((word >> 32) & 255)] ^ slices[256 + Int((word >> 40) & 255)]
+            let d = slices[Int((word >> 48) & 255)] ^ table[Int(word >> 56)]
+            n = a ^ b ^ c ^ d
+            offset += 8
         }
         #endif
         for i in offset..<data.count { n = (n >> 8) ^ table[Int((n ^ UInt32(data[i])) & 255)] }
@@ -412,10 +416,11 @@ struct DataVolume {
     static func same(_ a: Span<UInt8>, _ b: Span<UInt8>) -> Bool {
         guard a.count == b.count else { return false }
         var offset = 0
-        while a.count - offset >= 8 {
-            if a.bytes.load(fromByteOffset: offset, as: UInt64.self) !=
-                b.bytes.load(fromByteOffset: offset, as: UInt64.self) { return false }
-            offset += 8
+        let end = a.count & ~15
+        while offset < end {
+            if a.bytes.load(fromByteOffset: offset, as: UInt128.self) !=
+                b.bytes.load(fromByteOffset: offset, as: UInt128.self) { return false }
+            offset += 16
         }
         for i in offset..<a.count where a[i] != b[i] { return false }
         return true

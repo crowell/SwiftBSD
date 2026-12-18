@@ -114,10 +114,24 @@ enum VirtioBlock {
         sector < sectors && UInt64(size / 512) <= sectors - sector
     }
 
+    // valid() accepts complete sectors only. Copy their contents in
+    // bounded words to avoid a byte-at-a-time loop over the DMA buffer.
+    private static func copy(_ source: Span<UInt8>, into target: inout MutableSpan<UInt8>) {
+        precondition(source.count == target.count && source.count % 512 == 0)
+        let input = source.bytes
+        var output = target.mutableBytes
+        var i = 0
+        while i < source.count {
+            let word = input.load(fromByteOffset: i, as: UInt128.self)
+            output.storeBytes(of: word, toByteOffset: i, as: UInt128.self)
+            i += 16
+        }
+    }
+
     static func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
         guard valid(sector, bytes.count), unsafe disk.issue(.read, sector, bytes.count) else { return false }
         VirtioDMA.withBytes(payload, bytes.count) { data in
-            for i in 0..<bytes.count { bytes[i] = data[i] }
+            copy(data.span, into: &bytes)
         }
         return true
     }
@@ -125,7 +139,7 @@ enum VirtioBlock {
     static func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
         guard valid(sector, bytes.count) else { return false }
         VirtioDMA.withBytes(payload, bytes.count) { data in
-            for i in 0..<bytes.count { data[i] = bytes[i] }
+            copy(bytes, into: &data)
         }
         return unsafe disk.issue(.write, sector, bytes.count)
     }
