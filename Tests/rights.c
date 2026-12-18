@@ -15,6 +15,68 @@
 #include <unistd.h>
 
 #define CHECK(test) do { if (!(test)) { perror(#test); return 1; } } while (0)
+// A broker can transfer a socket, then send the child setup descriptors
+// through its peer before the broker has even dequeued the first message.
+static int
+broker(void)
+{
+    int outer[2], inner[2], ipc[2], input[2];
+    unsigned char data = 42;
+    struct iovec iov = { &data, 1 };
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(4 * sizeof(int))];
+    } buf = {0};
+    struct msghdr msg = {
+        .msg_iov = &iov, .msg_iovlen = 1, .msg_control = buf.bytes,
+        .msg_controllen = CMSG_SPACE(sizeof(int))
+    };
+    CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, outer) == 0);
+    CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, inner) == 0);
+    CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, ipc) == 0);
+    CHECK(pipe(input) == 0);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &inner[1], sizeof(int));
+    CHECK(sendmsg(outer[0], &msg, 0) == 1 && close(inner[1]) == 0);
+
+    int sent[4] = { input[0], input[0], input[1], ipc[1] }, got[4], client;
+    c->cmsg_len = CMSG_LEN(sizeof(sent));
+    msg.msg_controllen = CMSG_SPACE(sizeof(sent));
+    memcpy(CMSG_DATA(c), sent, sizeof(sent));
+    CHECK(sendmsg(inner[0], &msg, 0) == 1 && close(inner[0]) == 0);
+    CHECK(close(input[0]) == 0 && close(input[1]) == 0 && close(ipc[1]) == 0);
+
+    CHECK(recvmsg(outer[1], &msg, 0) == 1 && !(msg.msg_flags & MSG_CTRUNC));
+    CHECK(c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int)));
+    memcpy(&client, CMSG_DATA(c), sizeof(client));
+    msg.msg_controllen = sizeof(buf.bytes);
+    CHECK(recvmsg(client, &msg, MSG_CMSG_CLOEXEC) == 1 && !(msg.msg_flags & MSG_CTRUNC));
+    CHECK(c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(got)));
+    memcpy(got, CMSG_DATA(c), sizeof(got));
+    for (int i = 0; i < 4; i++)
+        CHECK(fcntl(got[i], F_GETFD) == FD_CLOEXEC);
+    CHECK(write(got[2], "ab", 2) == 2);
+    CHECK(read(got[0], &data, 1) == 1 && data == 'a');
+    CHECK(read(got[1], &data, 1) == 1 && data == 'b');
+    CHECK(write(ipc[0], "c", 1) == 1 && read(got[3], &data, 1) == 1 && data == 'c');
+    for (int i = 0; i < 4; i++)
+        CHECK(close(got[i]) == 0);
+    CHECK(close(ipc[0]) == 0 && close(client) == 0);
+
+    // The broker's reply carries an empty descriptor array.
+    msg.msg_controllen = CMSG_SPACE(0);
+    c->cmsg_len = CMSG_LEN(0);
+    CHECK(sendmsg(outer[1], &msg, 0) == 1);
+    data = 0;
+    CHECK(recvmsg(outer[0], &msg, 0) == 1 && data == 'c');
+    CHECK(msg.msg_controllen == 0 && !(msg.msg_flags & MSG_CTRUNC));
+    CHECK(close(outer[0]) == 0 && close(outer[1]) == 0);
+    return 0;
+}
+
 int
 main(void)
 {
@@ -133,6 +195,7 @@ main(void)
     // FreeBSD tail uses cap_fileargs for named inputs, including empty files.
     CHECK(system(": >/tmp/right-empty && /usr/bin/tail /tmp/right-empty") == 0);
     CHECK(unlink("/tmp/right-empty") == 0);
+    CHECK(broker() == 0);
     puts("rights probe passed");
     return 0;
 }

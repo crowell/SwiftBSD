@@ -189,6 +189,35 @@ struct LocalStreamsTests {
             }
             precondition(call(3, 6, 448, 1) == .value(0) && call(6, 6) == .value(0))
         }
+        precondition(call(6, 3) == .value(0) && call(6, 4) == .value(0))
+
+        // Drop a whole chain without receiving any sockets. Repeating it
+        // would exhaust the stream/pipe tables if even one chain leaked.
+        for _ in 0..<8 {
+            precondition(call(135, 1, 1, 0, 64) == .value(0))
+            let root = UserSpace.word(68, 4)
+            var writer = UserSpace.word(64, 4)
+            func forward(_ fd: UInt64) -> ResultCode? {
+                put(288, 512); put(296, 24); put(512, 24, 4)
+                put(528, fd, 4); put(532, fd, 4)
+                return call(28, writer, 256)
+            }
+            for _ in 0..<10 {
+                precondition(call(135, 1, 1, 0, 64) == .value(0))
+                let child = UserSpace.word(68, 4)
+                precondition(forward(child) == .value(1))
+                precondition(call(6, child) == .value(0) && call(6, writer) == .value(0))
+                writer = UserSpace.word(64, 4)
+                precondition(forward(root) == .error(45)) // back edge
+            }
+            precondition(call(542, 64) == .value(0))
+            let read = UserSpace.word(64, 4), write = UserSpace.word(68, 4)
+            precondition(forward(write) == .value(1))
+            precondition(call(6, write) == .value(0) && call(6, writer) == .value(0))
+            precondition(call(3, read, 448, 1) == .error(35))
+            precondition(call(6, root) == .value(0))
+            precondition(call(3, read, 448, 1) == .value(0) && call(6, read) == .value(0))
+        }
         fs.onExit()
     }
 

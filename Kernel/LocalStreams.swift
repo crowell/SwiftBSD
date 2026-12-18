@@ -121,6 +121,7 @@ struct LocalMessage {
     var rights = LocalDescriptors()
     private var credentials: LocalPeer?
     private var rightsFirst = false
+    var empty: Bool { rights.count == 0 && credentials == nil }
 
     // LP64 cmsghdr is 12 bytes with data aligned to 8. FreeBSD libnv
     // sends one adjacent SCM_RIGHTS record per descriptor. Coalesce
@@ -139,8 +140,11 @@ struct LocalMessage {
                 guard record.extracting(4..<8).localWord == 0xffff else { return 22 }
                 switch record.extracting(8..<12).localWord {
                 case 1: // SCM_RIGHTS
-                    guard length > 16, length % 4 == 0 else { return 22 }
-                    if rights.count == 0 { rightsFirst = start == 0 }
+                    guard length % 4 == 0 else { return 22 }
+                    // unp_internalize ignores an empty rights array. Its data
+                    // still crosses the stream without a control record.
+                    if length == 16 { break }
+                    if rights.count == 0 { rightsFirst = credentials == nil }
                     else if rightsFirst && credentials != nil { return 22 }
                     guard rights.count + (length - 16) / 4 <= 8 else { return 40 }
                     var offset = 16
@@ -263,7 +267,6 @@ struct LocalStreams {
         var local = LocalAddress()
         var remote = LocalAddress()
         var controls = LocalControls()
-        var inTransit = 0
         var peer: LocalPeer?
         var listener: LocalPeer?
         var endpoint: Int?
@@ -273,10 +276,11 @@ struct LocalStreams {
         var noSignal = false
     }
     #if XFCE
-    private var streams = InlineArray<80, Stream>(repeating: Stream())
+    typealias Slots<Element> = InlineArray<80, Element>
     #else
-    private var streams = InlineArray<32, Stream>(repeating: Stream())
+    typealias Slots<Element> = InlineArray<32, Element>
     #endif
+    private var streams = Slots<Stream>(repeating: Stream())
 
     mutating func open() -> Int? {
         for i in 0..<streams.count where !streams[i].used {
@@ -296,17 +300,12 @@ struct LocalStreams {
         return (a, b)
     }
 
-    // A queued socket can be a leaf only. It must be connected, have
-    // no queued rights, and not be the destination itself. Block additional
-    // controls to that socket until delivery or discard. This excludes
-    // cycles without relying on a UNIX socket garbage collector.
+    // Each new edge goes to a connected socket with no outgoing edges.
+    // This excludes cycles, including a self-reference, while allowing
+    // the peer to send further rights before this socket is received.
     mutating func mayPass(_ socket: Int, over transport: Int) -> Bool {
         guard let source = streams[transport].endpoint, let target = streams[socket].endpoint else { return false }
         return socket != transport && target != (source ^ 1) && streams[socket].controls.empty
-    }
-
-    mutating func transit(_ socket: Int, adding: Bool) {
-        streams[socket].inTransit += adding ? 1 : -1
     }
 
     // Closing a listener also disposes of all unaccepted connections.
@@ -464,11 +463,10 @@ struct LocalStreams {
         if !receiving {
             guard io.name == 0 else { return .error(56) }
             guard io.flags & ~0x20080 == 0 else { return .error(45) }
-            if io.controlLength == 0 { return Pipes.send(endpoint, io) }
+            if operation.message.empty { return Pipes.send(endpoint, io) }
             guard io.size != 0 else { return .error(22) }
             let target = endpoint ^ 1
             for i in 0..<streams.count where streams[i].used && streams[i].endpoint == target {
-                guard streams[i].inTransit == 0 else { return .error(45) }
                 guard !streams[i].controls.full else { return .error(55) }
                 let offset = Int(Pipes.count(target))
                 let sent = Pipes.send(endpoint, io)

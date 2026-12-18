@@ -1908,24 +1908,45 @@ struct Filesystem {
         #if NETWORK && LOCAL_SOCKETS
         // A queued right owns both its file slot and its Capsicum ioctl
         // list. Delivery moves these references to the new descriptor.
-        static func transit(_ rights: borrowing LocalDescriptors, _ i: Int, adding: Bool, discard: Bool = false) {
-            let slot = rights[i], grant = rights.grant(i)
+        static func retainRight(_ slot: Int, _ grant: Capability) {
             access { table in
-                if case .local(let stream, _, _) = table.files[slot]?.node {
-                    table.local.transit(stream, adding: adding)
-                }
-                if adding { table.commandLists.retain(grant) }
-                else if discard { table.commandLists.release(grant) }
+                table.commandLists.retain(grant)
+                table.files[slot]?.references += 1
             }
-            if adding { retain(slot) }
-            else if discard { release(slot) }
         }
 
-        // Drain before closing an endpoint. In-flight sockets have no
-        // queued controls themselves, bounding the release recursion.
+        static func discardRight(_ slot: Int, _ grant: Capability) {
+            access { $0.commandLists.release(grant) }
+            release(slot)
+        }
+
+        // A stream waiting in another socket's receive queue can own
+        // queued rights of its own. Close the chain iteratively. Each
+        // socket can lose its last file reference only once, so one
+        // work slot per stream suffices even for duplicate rights.
         static func discardControls(_ index: Int) {
-            while let rights = access({ $0.local.discard(index) }) {
-                for i in 0..<rights.count { transit(rights, i, adding: false, discard: true) }
+            var pending = LocalStreams.Slots<(Int, Int)>(repeating: (0, 0))
+            var count = 0
+            var stream = index
+            var closing: Int?
+            while true {
+                while let rights = access({ $0.local.discard(stream) }) {
+                    for i in 0..<rights.count {
+                        let slot = rights[i], grant = rights.grant(i)
+                        access { $0.commandLists.release(grant) }
+                        if let file = file(slot), file.references == 1,
+                           case .local(let child, _, _) = file.node {
+                            pending[count] = (slot, child)
+                            count += 1
+                        } else {
+                            releaseDrained(slot)
+                        }
+                    }
+                }
+                if let closing { releaseDrained(closing) }
+                guard count > 0 else { return }
+                count -= 1
+                (closing, stream) = pending[count]
             }
         }
         #endif
@@ -1936,6 +1957,10 @@ struct Filesystem {
                 discardControls(i)
             }
             #endif
+            releaseDrained(slot)
+        }
+
+        private static func releaseDrained(_ slot: Int) {
             access { table in
                 guard let file = table.files[slot] else { return }
                 if file.references > 1 {
@@ -6043,11 +6068,10 @@ extension Filesystem {
         for i in 0..<rights.count {
             switch operation.effect {
             case .none: break
-            case .retain: Table.transit(rights, i, adding: true)
-            case .discard: Table.transit(rights, i, adding: false, discard: true)
+            case .retain: Table.retainRight(rights[i], rights.grant(i))
+            case .discard: Table.discardRight(rights[i], rights.grant(i))
             case .deliver:
                 // Move the queue's reference only after all copyouts succeed.
-                Table.transit(rights, i, adding: false)
                 let grant = rights.grant(i)
                 if grant.restricted { hasLimits = true }
                 descriptors[operation.targets[i]] = Descriptor(slot: rights[i], capability: grant,

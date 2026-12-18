@@ -294,7 +294,9 @@ per SCM_RIGHTS transfer, including regular files, pipes, process descriptors
 and selected device descriptors. Each transfer preserves Capsicum rights
 and ioctl allowlists. To avoid ownership cycles, a transferred UNIX stream
 socket must be connected, separate from the transport and free of queued
-controls. It cannot receive new controls in transit.
+controls when sent. Its peer can send more descriptors while the socket is
+in transit. Closing the outer socket drains nested rights iteratively. An
+empty SCM_RIGHTS array passes the payload without queuing a control.
 
 Volatile mounts support hard
 links, symbolic links, FIFOs, POSIX.1e ACLs, advisory locks, byte-range
