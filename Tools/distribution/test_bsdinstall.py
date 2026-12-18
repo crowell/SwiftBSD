@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import bsdinstall as installer
+import boot_installed as launcher
 
 
 def pe(arch):
@@ -86,15 +87,55 @@ class InstallTests(unittest.TestCase):
             installer.destination(self.root / "dir,format=raw" / "image")
 
     def test_boot_is_read_only(self):
+        self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
         for arch, fs, accel in (("amd64", "ufs", "tcg"), ("arm64", "zfs", "hvf")):
             with patch.object(installer.subprocess, "run") as run:
-                installer.boot(arch, fs, "qemu", self.root, self.base, accel)
+                installer.boot(arch, fs, "qemu", self.root, self.output, accel)
                 argv = run.call_args.args[0]
                 self.assertIn("--native-" + fs, argv)
-                self.assertIn(f"file={self.base},format=raw,if=virtio,readonly=on", argv)
+                self.assertIn(f"file={self.output},format=raw,if=virtio,readonly=on", argv)
+                self.assertEqual(argv[argv.index("-serial") + 1], "stdio")
                 self.assertEqual(argv[argv.index("-nic") + 1], "none")
                 if arch == "arm64":
                     self.assertIn("virtio-rng-device", argv)
+
+    def test_standalone_qcow2(self):
+        for version in (2, 3):
+            header = bytearray(1024)
+            struct.pack_into(">4sI", header, 0, b"QFI\xfb", version)
+            self.output.write_bytes(header)
+            argv = launcher.boot_command("arm64", "qemu", self.root, self.output, "tcg", interactive=True)
+            self.assertEqual(argv[argv.index("-serial") + 1], "mon:stdio")
+            self.assertEqual(argv[argv.index("-nic") + 1], "none")
+            self.assertIn(f"file={self.output},format=qcow2,if=virtio,readonly=on", argv)
+            self.assertIn("virt,gic-version=2,acpi=off", argv)
+        for offset, fmt, value in ((4, ">I", 1), (8, ">Q", 1024), (16, ">I", 8), (72, ">Q", 4)):
+            damaged = bytearray(header)
+            struct.pack_into(fmt, damaged, offset, value)
+            self.output.write_bytes(damaged)
+            with self.assertRaises(ValueError):
+                launcher.disk_format(self.output)
+
+    def test_reject_non_images_and_devices(self):
+        self.output.symlink_to(os.devnull)
+        for path in (self.output, self.root, self.base):
+            with self.assertRaises(ValueError):
+                launcher.boot_command("amd64", "qemu", self.root, path, "tcg")
+        self.base.write_bytes(b"QFI\xfb")
+        with self.assertRaisesRegex(ValueError, "Truncated"):
+            launcher.disk_format(self.base)
+        with self.assertRaisesRegex(ValueError, "commas"):
+            launcher.boot_command("amd64", "qemu", self.root / "bad,option", self.base, "tcg")
+
+    def test_arm64_acceleration(self):
+        (self.root / "edk2-aarch64-code.fd").touch()
+        with patch.object(launcher.platform, "system", return_value="Darwin"), \
+                patch.object(launcher.platform, "machine", return_value="arm64"), \
+                patch.object(launcher.shutil, "which", return_value="qemu"):
+            self.assertEqual(launcher.runtime("arm64", firmware=self.root)[2], "hvf")
+            self.assertEqual(launcher.runtime("arm64", firmware=self.root, accel="tcg")[2], "tcg")
+            with self.assertRaisesRegex(ValueError, "TCG"):
+                launcher.runtime("amd64", firmware=self.root, accel="hvf")
 
     def trial(self, after):
         args = Namespace(arch="amd64", fs="ufs", app=self.app, output=self.output, qemu="qemu",
@@ -119,7 +160,7 @@ class InstallTests(unittest.TestCase):
                     target.write(installer.PARTITION[name].bytes_le)
             return b"SWIFTBSD-PAYLOAD-OK\nSWIFTBSD-INSTALL-OK\n"
 
-        with patch.object(installer.shutil, "which", return_value="qemu"), \
+        with patch.object(launcher.shutil, "which", return_value="qemu"), \
                 patch.object(installer, "base_archive", return_value=(self.base, "0" * 64)), \
                 patch.object(installer.reference, "CACHE", self.root), \
                 patch.object(installer.reference, "media", return_value=self.base), \

@@ -5,15 +5,18 @@ import hashlib
 import io
 import os
 from pathlib import Path
-import platform
 import runpy
-import shutil
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 from uuid import UUID
+
+if __package__:
+    from .boot_installed import boot_command, runtime
+else:
+    from boot_installed import boot_command, runtime
 
 TOOLS = Path(__file__).resolve().parents[1]
 ROOT = TOOLS.parent
@@ -179,21 +182,7 @@ def check_install(disk, fs, output):
 
 
 def boot(arch, fs, qemu, firmware, disk, accel, login=False):
-    # Only the installed disk enters this fresh VM. Test writes are impossible.
-    arm = arch == "arm64"
-    cmd = [qemu, "-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot",
-           "-serial", "stdio", "-m", "3G" if arm else "2560M", "-smp", "1",
-           "-nic", "none", "-accel", accel]
-    if arm:
-        gic = 3 if accel == "hvf" else 2
-        cmd += ["-machine", f"virt,gic-version={gic},acpi=off", "-cpu", "host" if accel == "hvf" else "max",
-                "-bios", firmware / "edk2-aarch64-code.fd",
-                "-global", "virtio-mmio.force-legacy=true", "-device", "virtio-rng-device"]
-    else:
-        cmd += ["-machine", "q35", "-cpu", "max,-avx,-fsgsbase",
-                "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/edk2-x86_64-code.fd",
-                "-drive", f"if=pflash,format=raw,snapshot=on,file={firmware}/edk2-i386-vars.fd"]
-    cmd += ["-drive", f"file={disk},format=raw,if=virtio,readonly=on"]
+    cmd = boot_command(arch, qemu, firmware, disk, accel)
     flag = "--native-login-" if login else "--native-"
     subprocess.run([sys.executable, "-B", ROOT / "Tests/boot.py", flag + fs, *cmd], check=True)
 
@@ -214,21 +203,8 @@ def destination(path):
 def install(args):
     dest = destination(args.output)
     arch, fs = args.arch, args.fs
-    arm = arch == "arm64"
-    accel = args.accel or ("hvf" if arm and platform.system() == "Darwin" and
-                           platform.machine() == "arm64" else "tcg")
-    if not arm and accel == "hvf":
-        raise ValueError("Use TCG for amd64")
     app = application(args.app, arch)
-    qemu = shutil.which(args.qemu or ("qemu-system-aarch64" if arm else "qemu-system-x86_64"))
-    if not qemu:
-        raise ValueError("Install the matching QEMU system emulator")
-    firmware = (args.firmware or Path(qemu).resolve().parents[1] / "share/qemu").resolve()
-    required = ["aarch64-code"] if arm else ["x86_64-code", "i386-vars"]
-    for name in required:
-        path = firmware / f"edk2-{name}.fd"
-        if not path.is_file():
-            raise ValueError(f"Missing regular QEMU firmware file: {path}")
+    qemu, firmware, accel = runtime(arch, args.qemu, args.firmware, args.accel)
     base, digest = base_archive(arch, args.fetch)
     reference.CACHE.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=reference.CACHE) as cache:
