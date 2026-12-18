@@ -17,6 +17,16 @@ struct Capability {
     // pdfork and pdopenpid require explicit PD_PTRACE_CAP opt-in.
     mutating func removeTraceRight() { second &= ~(1 << 24) }
 
+    // A write-only serial description can carry log output, but passing
+    // it to a separate process cannot delegate terminal control. Intersect
+    // with the original rights, including when the sender already limited it.
+    mutating func limitConsoleOutput() {
+        first &= 0x80102 // CAP_WRITE, CAP_FSYNC, CAP_FSTAT
+        second = 0
+        fcntls = 0
+        ioctls = 1
+    }
+
     var restricted: Bool {
         first != Self.primary || second != Self.secondary || ioctls != 0 || fcntls != 0x78
     }
@@ -198,7 +208,7 @@ extension Filesystem {
                 if key & 0xffff_ffff == 6 { return true }
                 guard key & 0xffff_ffff == 1 else { return false }
                 switch key >> 32 {
-                case 1...4, 8, 14, 24, 65: return true
+                case 1...4, 8, 10, 14, 24, 65: return true // KERN_HOSTNAME (10) is CTLFLAG_CAPRD
                 default: return false
                 }
             }) == true

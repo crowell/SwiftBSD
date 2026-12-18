@@ -116,6 +116,39 @@ struct LocalStreamsTests {
         precondition(send(0) == .error(45) && send(3) == .error(45)) // console and socket cycles
         precondition(send(4) == .error(45) && send(.max) == .error(9))
 
+        // SCM_RIGHTS may carry output-only console descriptions, with
+        // neither input nor terminal-control rights. Other descriptor
+        // transfer paths and the original grant are unchanged.
+        precondition(fs.transferable(1) == .error(45))
+        precondition(send(1) == .value(1) && receive() == .value(1))
+        precondition(UserSpace.word(1040, 4) == 5 && fs.capability(1)?.restricted == false)
+        func denial(_ fd: UInt64, _ number: UInt64, _ arg: UInt64 = 0) -> ResultCode? {
+            fs.capabilityDenial(UserFrame(x0: fd, x1: arg, x2: 0, x3: 0, x4: 0, x5: 0, x8: number), pid: 41)
+        }
+        precondition(denial(5, 4) == nil && denial(5, 551) == nil)
+        precondition(denial(5, 3) == .error(93))
+        precondition(denial(5, 54, 0x802c7414) == .error(93))
+        precondition(denial(5, 92, 4) == .error(93))
+        precondition(call(41, 5) == .value(6) && denial(6, 54, 0x802c7414) == .error(93))
+        // An already-limited descriptor cannot regain writes on re-send.
+        put(1600, (1 << 57) | 0x80000); put(1608, 1 << 58)
+        precondition(fs.capabilityCall(UserFrame(x0: 6, x1: 1600, x2: 0, x3: 0, x4: 0, x5: 0, x8: 533)) == .value(0))
+        precondition(send(6) == .value(1) && receive() == .value(1))
+        precondition(denial(7, 4) == .error(93) && denial(7, 551) == nil)
+        for i in 5...7 { precondition(call(6, UInt64(i)) == .value(0)) }
+
+        // Both limits are checked before bytes or references are queued.
+        let null = Array("/dev/null".utf8) + [0]
+        UserSpace.memory.replaceSubrange(1792..<(1792 + null.count), with: null)
+        precondition(call(5, 1792, 2) == .value(5))
+        for (count, descriptor) in [(33, 5), (9, 1)] {
+            put(288, 512); put(296, UInt64((16 + 4 * count + 7) & ~7))
+            put(512, UInt64(16 + 4 * count), 4)
+            for i in 0..<count { put(528 + i * 4, UInt64(descriptor), 4) }
+            precondition(call(28, 3, 256) == .error(40) && fs.readiness(4, 1) == 0)
+        }
+        precondition(call(6, 5) == .value(0))
+
         // Transfer a connected socket, retaining its ioctl grant even
         // after the original descriptor is closed and its slot reused.
         precondition(call(135, 1, 1, 0, 64) == .value(0))
@@ -385,10 +418,10 @@ struct LocalStreamsTests {
         precondition(call(6, 255) == .value(0))
         // One LP64 SCM_CREDS. Neither the bytes supplied by the user nor
         // the connect-time identity should be trusted by the receiver.
-        put(984, 1); put(992, 1088); put(1000, 104)
-        put(1088, 100, 4); put(1092, 0xffff, 4); put(1096, 1, 4)
+        put(984, 1); put(992, 1088); put(1000, 152)
+        put(1088, 148, 4); put(1092, 0xffff, 4); put(1096, 1, 4)
         precondition(call(28, 4, 960) == .error(40)) // oversized SCM_RIGHTS
-        put(1096, 3, 4); put(1104, 0xffff_ffff)
+        put(1000, 104); put(1088, 100, 4); put(1096, 3, 4); put(1104, 0xffff_ffff)
         put(992, 8191)
         precondition(call(28, 4, 960) == .error(14))
         put(992, 1088)

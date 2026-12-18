@@ -116,7 +116,13 @@ main(void)
     DENY(openat(dir, "passwd", O_WRONLY), ENOTCAPABLE);
     DENY(openat(dir, "new", O_RDWR|O_CREAT, 0600), ENOTCAPABLE);
 
+    // KERN_HOSTNAME carries CTLFLAG_CAPRD. syslogd refreshes it on HUP
+    // after entering capability mode, without gaining a write grant.
+    char host[256], current[256];
+    CHECK(gethostname(host, sizeof(host)) == 0);
     CHECK(cap_enter() == 0 && cap_enter() == 0);
+    CHECK(gethostname(current, sizeof(current)) == 0 && strcmp(host, current) == 0);
+    DENY(sethostname(current, strlen(current)), ECAPMODE);
     CHECK(cap_getmode(&mode) == 0 && mode == 1);
     DENY(open("/etc/passwd", O_RDONLY), ECAPMODE);
     DENY(chdir("/"), ECAPMODE);

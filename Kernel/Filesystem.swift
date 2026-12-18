@@ -6517,14 +6517,21 @@ extension Filesystem {
             let sender = LocalPeer(uid: uid, pid: pid, groups: groups,
                                    realUID: realUID ?? uid, realGID: realGID ?? groups.effective)
             if let error = operation.message.load(io, sender: sender, resolve: { fd in
-                (transferable(fd, over: index), capability(UInt64(fd)) ?? Capability())
+                var grant = capability(UInt64(fd)) ?? Capability()
+                // A descriptor received via SCM_RIGHTS keeps its grant,
+                // independent of later dup, close, or sender slot reuse.
+                if fd < descriptors.count, let handle = descriptors[fd],
+                   let file = Table.file(handle.slot), file.node == .console, file.flags & 3 == 1 {
+                    grant.limitConsoleOutput()
+                    return (.value(UInt64(handle.slot)), grant)
+                }
+                return (transferable(fd, over: index), grant)
             }) {
                 return .error(error)
             }
         } else if r.x8 == 27 && io.controlLength != 0 && io.flags & 2 == 0 {
             for i in 0..<descriptorLimit where descriptors[i] == nil {
-                operation.targets.append(i)
-                if operation.targets.full { break }
+                if !operation.targets.append(i) || operation.targets.full { break }
             }
         }
         let result = Table.access { $0.local.transfer(index, io: io, receiving: receiving, operation: &operation) }

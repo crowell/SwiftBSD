@@ -105,16 +105,35 @@ struct LocalPeer {
 // Each queued right owns one reference to an open file description.
 // Numbers in the receiving process are chosen only during recvmsg.
 struct LocalDescriptors {
-    private var values = InlineArray<8, Int>(repeating: 0)
+    // File slots and descriptor numbers both fit UInt16. Keep grants
+    // only for restricted descriptors, preserving the old limit of eight
+    // explicit grants while allowing larger batches of ordinary files
+    // without multiplying every stream's control-ring storage.
+    static let capacity = 32
+    private var values = InlineArray<32, UInt16>(repeating: 0)
     private var grants = InlineArray<8, Capability>(repeating: Capability())
+    private var restricted: UInt32 = 0
     private(set) var count = 0
     var full: Bool { count == values.count }
-    subscript(_ i: Int) -> Int { values[i] }
-    func grant(_ i: Int) -> Capability { grants[i] }
-    mutating func append(_ value: Int, _ grant: Capability = Capability()) {
-        grants[count] = grant
-        values[count] = value
+    subscript(_ i: Int) -> Int { Int(values[i]) }
+
+    func grant(_ i: Int) -> Capability {
+        let bit = UInt32(1) << i
+        guard restricted & bit != 0 else { return Capability() }
+        return grants[(restricted & (bit - 1)).nonzeroBitCount]
+    }
+
+    mutating func append(_ value: Int, _ grant: Capability = Capability()) -> Bool {
+        guard !full, let slot = UInt16(exactly: value) else { return false }
+        if grant.restricted {
+            let next = restricted.nonzeroBitCount
+            guard next < grants.count else { return false }
+            grants[next] = grant
+            restricted |= UInt32(1) << count
+        }
+        values[count] = slot
         count += 1
+        return true
     }
 }
 
@@ -129,7 +148,8 @@ struct LocalMessage {
     // those records in order, with at most one SCM_CREDS before or after.
     mutating func load(_ io: NetworkIO, sender: LocalPeer,
                        resolve: (Int) -> (ResultCode, Capability)) -> UInt64? {
-        guard io.controlLength <= 152 else { return 40 } // EMSGSIZE
+        // One CMSG_SPACE(sizeof(int)) per fd and an optional SCM_CREDS.
+        guard io.controlLength <= 24 * LocalDescriptors.capacity + 104 else { return 40 } // EMSGSIZE
         guard io.controlLength >= 16 else { return 22 }
         let error = UserSpace.read(io.control, io.controlLength) { bytes -> UInt64 in
             var start = 0
@@ -147,14 +167,15 @@ struct LocalMessage {
                     if length == 16 { break }
                     if rights.count == 0 { rightsFirst = credentials == nil }
                     else if rightsFirst && credentials != nil { return 22 }
-                    guard rights.count + (length - 16) / 4 <= 8 else { return 40 }
+                    guard rights.count + (length - 16) / 4 <= LocalDescriptors.capacity else { return 40 }
                     var offset = 16
                     while offset < length {
                         let fd = Int(record.extracting(offset..<(offset + 4)).localWord)
                         let (result, grant) = resolve(fd)
                         switch result {
                         case .error(let e): return e
-                        case .value(let slot): rights.append(Int(slot), grant)
+                        case .value(let slot):
+                            guard rights.append(Int(slot), grant) else { return 40 }
                         }
                         offset += 4
                     }

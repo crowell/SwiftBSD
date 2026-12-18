@@ -77,6 +77,64 @@ broker(void)
     return 0;
 }
 
+// Like libnv's fd_package_send, use one SCM_RIGHTS header per file.
+// Check that sparse Capsicum grants survive coalescing and close/reuse.
+static int
+batch(void)
+{
+    enum { count = 32 };
+    int s[2], ordinary, limited;
+    cap_rights_t rights, got;
+    CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, s) == 0);
+    CHECK((ordinary = open("/dev/null", O_RDWR)) >= 0);
+    CHECK((limited = dup(ordinary)) >= 0);
+    CHECK(cap_rights_limit(limited, cap_rights_init(&rights, CAP_WRITE)) == 0);
+    char byte = 'x';
+    struct iovec io = { &byte, 1 };
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[count * CMSG_SPACE(sizeof(int))];
+    } buf = {0};
+    struct msghdr msg = {
+        .msg_iov = &io, .msg_iovlen = 1, .msg_control = buf.bytes,
+        .msg_controllen = sizeof(buf.bytes)
+    };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    for (int i = 0; i < count; i++) {
+        CHECK(c != NULL);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        int fd = (i % 4 == 3) ? limited : ordinary;
+        memcpy(CMSG_DATA(c), &fd, sizeof(fd));
+        c = CMSG_NXTHDR(&msg, c);
+    }
+    CHECK(sendmsg(s[0], &msg, 0) == 1);
+    CHECK(close(s[0]) == 0 && close(ordinary) == 0 && close(limited) == 0);
+    CHECK(recvmsg(s[1], &msg, MSG_CMSG_CLOEXEC) == 1 && !(msg.msg_flags & MSG_CTRUNC));
+    int n = 0;
+    for (c = CMSG_FIRSTHDR(&msg); c != NULL; c = CMSG_NXTHDR(&msg, c)) {
+        CHECK(c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int)));
+        size_t size = c->cmsg_len - CMSG_LEN(0);
+        for (size_t j = 0; j < size; j += sizeof(int)) {
+            int fd;
+            memcpy(&fd, (unsigned char *)CMSG_DATA(c) + j, sizeof(fd));
+            CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+            CHECK(write(fd, &byte, 1) == 1);
+            if (n % 4 == 3) {
+                CHECK(cap_rights_get(fd, &got) == 0 && !memcmp(&got, &rights, sizeof(got)));
+                CHECK(read(fd, &byte, 1) == -1 && errno == ENOTCAPABLE);
+            } else {
+                CHECK(read(fd, &byte, 1) == 0);
+            }
+            CHECK(close(fd) == 0);
+            n++;
+        }
+    }
+    CHECK(n == count && close(s[1]) == 0);
+    return 0;
+}
+
 int
 main(void)
 {
@@ -196,6 +254,7 @@ main(void)
     CHECK(system(": >/tmp/right-empty && /usr/bin/tail /tmp/right-empty") == 0);
     CHECK(unlink("/tmp/right-empty") == 0);
     CHECK(broker() == 0);
+    CHECK(batch() == 0);
     puts("rights probe passed");
     return 0;
 }
