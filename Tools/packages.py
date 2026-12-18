@@ -79,7 +79,9 @@ def desktop_client(put):
     put("/usr/local/sbin", mode=0o755, kind=tarfile.DIRTYPE)
     for path in ("/usr/local/sbin/pkg-static", "/usr/local/sbin/pkg", "/usr/local/bin/pkg"):
         put(path, b"/packages/pkg-static", 0o777, tarfile.SYMTYPE)
-    put("/usr/local/etc/pkg.conf", b"/packages/pkg.conf", 0o777, tarfile.SYMTYPE)
+    # A fresh serial login has no launcher environment. Make the signed
+    # quarterly source the default even for commands outside Xfce.
+    put("/usr/local/etc/pkg.conf", b"/packages/online.conf", 0o777, tarfile.SYMTYPE)
     # Let the installed FreeBSD client select mirrors and authenticate
     # quarterly with the release's own configuration and trusted keys.
     # It sizes downloads against free space on the temporary filesystem.

@@ -58,6 +58,7 @@ class Repository(unittest.TestCase):
                                 nodes.update({path: (data, kind)}))
         for path in ("bin/pkg", "sbin/pkg", "sbin/pkg-static"):
             self.assertEqual(nodes["/usr/local/" + path], (b"/packages/pkg-static", tarfile.SYMTYPE))
+        self.assertEqual(nodes["/usr/local/etc/pkg.conf"], (b"/packages/online.conf", tarfile.SYMTYPE))
         config = nodes["/packages/online.conf"][0]
         self.assertIn(b'REPOS_DIR: ["/etc/pkg", "/packages/ports"]', config)
         self.assertIn(b'TMPDIR: "/data/cache"', config)

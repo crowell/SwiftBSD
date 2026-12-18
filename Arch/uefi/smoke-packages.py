@@ -133,7 +133,8 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                 console.run("test -S /dev/log && logger -p user.notice -t swiftbsd-test rc-logging")
                 console.run("for i in 1 2 3; do grep -q 'swiftbsd-test.*rc-logging' /var/log/messages "
                             "&& break; sleep 1; done; grep -q 'swiftbsd-test.*rc-logging' /var/log/messages")
-            console.run("/usr/local/bin/pkg -v")
+            # Test a normal login before adding launcher environment variables.
+            console.run("pkg -vv", b"/usr/share/keys/pkg")
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
             console.send("export PATH=/usr/local/bin:/usr/local/libexec:/bin:/usr/bin:/sbin:/usr/sbin")
             if args.autostart:

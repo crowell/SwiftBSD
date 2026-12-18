@@ -47,7 +47,9 @@ Use trusted inputs and a disposable environment. Avoid personal credentials
 and sensitive files. This preview has limited isolation and hardware support.
 See [compatibility details](COMPATIBILITY.md).
 
-In **Xfce Terminal**, use FreeBSD pkg to install software.
+In **Xfce Terminal** or at a serial root login, use FreeBSD pkg to
+install software. Both use the signed FreeBSD quarterly catalogue.
+Check `pkg -vv` for the enabled repository and trusted fingerprints.
 
 ```sh
 pkg update

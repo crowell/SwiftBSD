@@ -547,6 +547,11 @@ def smoke(args, directory, work):
                 console.send("export MALLOC_CONF=retain:false,narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0")
                 console.send("export PKG_CONFIG_FILE=/packages/online.conf")
                 console.run("/usr/local/bin/pkg -vv", b"/usr/share/keys/pkg")
+            elif args.packages:
+                # Keep --local and offline regression runs on the signed
+                # subset even though bare desktop logins use quarterly.
+                console.send("export PKG_CONFIG_FILE=/packages/pkg.conf")
+                console.run("/usr/local/bin/pkg -vv", b"file:///packages")
             if args.reopen and args.online_firefox:
                 # Start a fresh Xfce session against the installed libraries.
                 # The running desktop on the first boot still had the originals mapped.
