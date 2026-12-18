@@ -205,6 +205,13 @@ smoke-threads80 smoke-threads256: $(OUT)/XfcePackages.img $(OUT)/threads.img $(M
 	python3 Tests/threads.py $(@:smoke-%=run-%) $(subst -machine pc,$(PACKAGE_MACHINE),$(subst 768M,4G,$(BOOT))) \
 	    -device loader,file=$(word 2,$^),addr=0x48000000,force-raw=on
 
+.PHONY: smoke-atf
+$(OUT)/atf.img: $(OUT)/tests.txz $(OUT)/rescue Tools/abi/atf.py Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf
+	python3 -B Tools/abi/atf.py build amd64
+smoke-atf: $(OUT)/XfcePackages.img $(OUT)/atf.img $(MACHINE)
+	python3 -B Tools/abi/atf.py run amd64 $(subst -machine pc,$(PACKAGE_MACHINE),$(subst 768M,4G,$(BOOT))) \
+	    -device loader,file=$(word 2,$^),addr=0x48000000,force-raw=on
+
 .PHONY: smoke-abi
 $(OUT)/abi.img: Tests/threads.py $(wildcard Tests/abi/*.c Tests/abi/*.h) Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
 	python3 Tests/threads.py build-abi $(CLANG) $(OUT)/base.txz $@

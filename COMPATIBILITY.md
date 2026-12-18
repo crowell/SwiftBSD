@@ -17,7 +17,8 @@ No row implies full conformance.
   profile starts `/sbin/init`, runs `/etc/rc` under [site settings](Config/rc.conf)
   and reaches getty, login and a real shell. Several services are disabled.
 * The Xfce profile logs in as root via the guest serial console. A host
-  launcher prepares a temporary home and starts Xorg, D-Bus and Xfce.
+  launcher starts Xorg, D-Bus and Xfce. The package desktop uses
+  `/data/home`. Other profiles start with a temporary home.
   The applications come from FreeBSD packages. The panel layout, start
   page, Xorg configuration and package selection are SwiftBSD-specific.
 * Graphical tests check X11 windows, processes, pixels and actual pointer
@@ -106,7 +107,17 @@ Check return values, errno, output memory and visible side effects. Print
 `example probe passed` and exit zero only after every assertion succeeds.
 For behavior that differs between environments, run the same input on a
 stock FreeBSD reference system and explicitly identify SwiftBSD-only
-expectations. An upstream ATF/Kyua run is still needed.
+expectations.
+
+Run `make fetch-atf` once to verify both releases of FreeBSD's `tests.txz`
+against pinned checksums. Run `make check-atf` to boot both SwiftBSD
+package kernels and both GENERIC kernels and run selected unmodified
+libc and libthr ATF executables. Append `ACCEL=hvf` for Apple silicon and
+`REFERENCE_FLAGS=--fetch` to allow the first reference media download.
+The harness invokes the programs directly and checks each ATF result
+file and exit status. It reports the known FreeBSD PR 211802 expected
+failure separately. Skips and unexpected failures fail the suite. The
+complete Kyua suite is outside this selection.
 
 ## What the syscall tests cover
 
@@ -133,9 +144,10 @@ single probe can use many calls, and a successful return can still hide an
 untested error path.
 
 The December 17 survey used the 414 native slots in FreeBSD 15.2.
-The ABI volume contained 78 tests. The pthread and IPC volumes added
-four more for the stock comparisons. All 82 passed on SwiftBSD and
-FreeBSD GENERIC on each architecture. Only the ABI volume contributes
+The recorded ABI volume contained 78 tests. Four more tests exercise
+threads and local IPC. The suite now also checks a caught segmentation
+fault, alternate signal stack and resumed write on SwiftBSD and GENERIC.
+Only the diagnostic ABI volume contributes
 to the two runtime columns. These counts include calls that completed
 with an error in one invocation and returned a value in another.
 
