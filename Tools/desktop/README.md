@@ -36,14 +36,14 @@ networking has no port forwards. The disk defaults to `.local/data.raw`
 and can be changed with `--data-disk PATH` or `DATA_DISK=path`. Only `/data`
 persists, with 96 entries and up to 64 KiB per file. Use one VM at a time per disk.
 
-For the 3 GiB [package desktop](../../README.md#install-from-xfce-terminal),
+For the 4 GiB [package desktop](../../README.md#install-from-xfce-terminal),
 use `python3 Tools/run.py --packages --apps --fetch`. It has a dedicated
 disk per architecture, writable additions to `/usr/local` and a persistent
 package database. In Xfce Terminal try `pkg update -f` and
 `pkg install -y neovim vim`. The guest connects directly to FreeBSD
 quarterly, selects its own mirrors and checks repository signatures.
 Select `--local` for the small offline repository. Headless tests use
-that repository unless explicitly started with `--online`.
+that repository unless explicitly started with `--online` or `--online-firefox`.
 
 In the Xfce package profile, FreeBSD's `pw` and `pwd_mkdb` can create and
 update service accounts. Their database files, `/var/lib`, and new service

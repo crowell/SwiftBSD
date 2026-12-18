@@ -29,17 +29,23 @@ No row implies full conformance.
   [Serial package boots](README.md#install-freebsd-packages-in-a-serial-guest)
   link `/usr/local` to `/data/local`. [Desktop package boots](README.md#install-from-xfce-terminal)
   merge new files into the existing `/usr/local` tree. The installation
-  database, cache and added files survive shutdown. The image's preinstalled
-  files cannot be upgraded in place.
+  database, cache, service accounts and added files survive shutdown.
+  Atomic replacements can cover bundled files. Unlinking a replacement
+  reveals the original read-only file.
 * Interactive package desktops run FreeBSD pkg-static directly against
   signed quarterly mirrors over HTTPS. QEMU provides IPv4 networking.
   The guest can update and search the full ports catalogue. The separate
   kernel-module repository and optional reverse file index are disabled.
   Installation remains limited by storage, address space and the services
-  and kernel features each package requires. The packaged desktop has
-  8,192 persistent entries and 736 MiB shared by the database, cache and
-  installed software. Go applications such as lazygit can install but fail
-  during startup when their virtual reservations exceed the 1 GiB window.
+  and kernel features each package requires. New online desktops have
+  131,040 entries and about 7.9 GiB of storage by default. The 4–64 GiB
+  disk range includes space for two complete snapshots. On the expanded
+  format, ordinary reads and writes can exceed the resident payload cache.
+  Firefox and its dependencies installed from quarterly on both CPUs.
+  The Xfce test checks libdeflate hard links, service accounts and package
+  integrity after a cold boot. An interactive Firefox session remains
+  unverified. Applications can still fail when they need more address
+  space or thread contexts than the kernel provides.
 
 ## Reproduce failures and measure changes
 
@@ -50,16 +56,22 @@ logs and shared build artifacts separate.
 make check-all
 make audit-base
 make check-vm-full check-vm-xfce check-vm-packages
+make check-threads80 REFERENCE_FLAGS=--fetch
 make check-reference REFERENCE_FLAGS=--fetch
 make observe-abi
 make check-packages check-packages-reference
 make check-rctl
+make check-biba check-nlm
 make check-sctp
 make check-ffclock
 python3 -B Tools/abi/pkg_reference.py arm64 --online-editors
 python3 -B Tools/abi/pkg_reference.py amd64 --online-editors
 python3 Tools/run.py --packages --online --apps --fetch --smoke
 python3 Tools/run.py --packages --online --apps --fetch --smoke --arch x86_64
+python3 -B Tools/abi/pkg_reference.py arm64 --online-firefox
+python3 -B Tools/abi/pkg_reference.py amd64 --online-firefox
+python3 Tools/run.py --packages --online-firefox --apps --fetch --smoke
+python3 Tools/run.py --packages --online-firefox --apps --fetch --smoke --arch x86_64
 make check-stack
 make check-network check-storage check-system
 make gaps-xfce ACCEL=hvf
@@ -103,6 +115,11 @@ the same probe success markers and zero exit statuses. Omit
 [reference guide](Tools/abi/README.md#compare-real-kernels) for intentional
 differences and instructions for rerunning one failing program.
 
+`make check-threads80` runs a separate libthr probe against the package
+desktop kernel and stock GENERIC on each CPU. It starts 80 workers,
+checks their thread IDs and thread-local state, wakes them together and
+joins each one.
+
 There are three different measurements. The [inventory](Tools/abi/coverage.md)
 counts source paths across build profiles. `make observe-abi` reports calls
 actually entered by a diagnostic ABI guest, including setup and shutdown.
@@ -111,16 +128,16 @@ single probe can use many calls, and a successful return can still hide an
 untested error path.
 
 The December 17 survey used the 414 native slots in FreeBSD 15.2.
-The ABI volume contained 76 tests. The pthread and IPC volumes added
-four more for the stock comparisons. All 80 passed on SwiftBSD and
+The ABI volume contained 78 tests. The pthread and IPC volumes added
+four more for the stock comparisons. All 82 passed on SwiftBSD and
 FreeBSD GENERIC on each architecture. Only the ABI volume contributes
 to the two runtime columns. These counts include calls that completed
 with an error in one invocation and returned a value in another.
 
 | CPU | Partial routes across profiles | Explicitly rejected | No route | Entered in ABI guest | Returned a value at least once |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| amd64 | 395 | 10 | 9 | 362 | 321 |
-| arm64 | 392 | 10 | 12 | 363 | 319 |
+| amd64 | 406 | 4 | 4 | 367 | 324 |
+| arm64 | 403 | 4 | 7 | 368 | 322 |
 
 Both diagnostic guests saw unsupported operations on `read`, `mount`,
 `socket`, `flock`, `sched_setscheduler`, `rtprio_thread`, `mmap`
@@ -175,7 +192,9 @@ comparison. That test does not run Xfce.
 | Kernel discovery | FreeBSD `kldstat` enumerates the image and built-in components. Root can look up the four read-only kernel identity symbols. The built-in Swift `mac_ifoff` policy supports load and unload. External FreeBSD kernel modules cannot load. |
 | Capability mode | The eight Capsicum entry points support mode entry, queries, monotonic descriptor rights and fcntl and ioctl limits. The probes cover inheritance, duplication, descriptor-relative lookup and denial paths. The syscall allowlist and handling of restricted descriptors are incomplete. |
 | Jails | Host root can create up to eight addressless jails. Tests run FreeBSD jail, jls, jexec and hostname, and check jail descriptors, membership, visibility and teardown. Attached guests have restricted read-only access and no network. Nested jails, VNET and general-purpose jailed services remain unsupported. |
-| MAC | Process and PID queries, optional absent labels, null-label execution and eight denial-only label paths match the tested GENERIC defaults. The optional interface policy controls traffic. This does not provide general MAC label enforcement. |
+| MAC | Default label query and rejection paths match the tested GENERIC settings. Optional Biba enforcement covers process and file labels, child inheritance and access checks. See `make check-biba`. |
+| Swap | Root can enable and drain a dedicated 14 MiB RAM disk. No physical disk paging. |
+| NFS and RPC | Service control, statistics, user mapping registration and a limited IPv4 loopback network lock manager. No mounted network filesystem or RPC TLS service. |
 | Mounts | Up to eight root-only tmpfs or fdescfs mounts at supported scratch directories or `/mnt`. Temporary files share a bounded pool. No nested mounts, forced unmounts, remounts or executable mounts. Descriptor views support numeric enumeration and open with shared offsets. |
 | Audit | Six BSM calls preserve process audit IDs, sessions, terminal IDs and masks. Privileged callers can open a trail, submit user BSM records, suspend, resume and disable logging. Writes are synchronous. Automatic kernel-event recording, audit pipes and most policy controls remain unsupported. |
 | Accounting | FreeBSD `lastcomm` reads per-process exit records. Integral RSS and block I/O counters remain zero. Records are skipped when the bounded log fills. An optional RACCT profile adds process usage and thread denial rules. See [the accounting test](Tools/abi/README.md#resource-accounting). |
@@ -185,22 +204,23 @@ comparison. That test does not run Xfce.
 
 ## Remaining interfaces
 
-The [generated inventory](Tools/abi/coverage.md) lists nine missing native
-routes common to both CPUs. ARM64 has three additional missing routes.
-Ten more calls have validation and error paths only. Eight are MAC
-label and policy calls. The remaining two match the tested tmpfs errors
-for `quotactl` and `extattrctl`. There is no quota backend or configurable
-external attribute store. Whiteouts and `undelete` work on volatile tmpfs.
-There are no union mounts or persistent whiteouts. Dynamic tmpfs mounts
-support attributes. SwiftBSD refuses SYSTEM writes on a read-only mount
-even for root, where GENERIC permits them in the tested case.
+The [generated inventory](Tools/abi/coverage.md) has four missing native
+routes on both CPUs and three more on ARM64. The stock probes returned
+`ENOSYS` for those inputs. Four other calls implement only validation
+and error paths. The successful cases for filesystem quotas, UFS1
+attribute configuration, policy-specific MAC calls and kernel RPC TLS
+upcalls require backends outside these profiles.
 
-| Subsystem | Common missing slots |
-| --- | ---: |
-| Swap activation and removal | 2 |
-| NFS, network locks and RPC TLS | 3 |
-| AFS and NNPFS service hooks | 2 |
-| Legacy shared memory multiplexer and `__setugid` | 2 |
+| Status | Native slots |
+| --- | --- |
+| No route on either CPU | `shmsys`, `__setugid`, `nnpfs_syscall`, `afs3_syscall` |
+| No route on ARM64 only | `break`, `semsys`, `msgsys` |
+| Validation and errors only | `quotactl`, `extattrctl`, `mac_syscall`, `rpctls_syscall` |
+
+Whiteouts and `undelete` work on volatile tmpfs. Union mounts and
+persistent whiteouts are missing. Dynamic tmpfs supports extended
+attributes. SwiftBSD refuses SYSTEM writes on a read-only mount
+even for root, where GENERIC permits them in the tested case.
 
 ## Remaining work, in priority order
 

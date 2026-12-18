@@ -37,7 +37,7 @@ python3 Tools/run.py --packages --apps --fetch
 ```
 
 Add `--bootstrap-swift` on first setup if needed. On Apple silicon this
-boots ARM64 with HVF. Add `--arch x86_64` for Intel emulation. The 3 GiB
+boots ARM64 with HVF. Add `--arch x86_64` for Intel emulation. The 4 GiB
 guest runs FreeBSD rc, starts Xfce and opens Terminal and Dillo.
 The launcher should print **FreeBSD quarterly via guest HTTPS**.
 In Xfce Terminal try
@@ -59,8 +59,10 @@ and run the command above. The new interactive package desktop uses
 `.local/xfce-repo-arm64.raw` or `.local/xfce-repo-x86_64.raw`.
 Use `--local` to reopen the older `.local/xfce-pkg-<arch>.raw` disk with
 just the staged subset. Adding `--include zip --fetch` also selects local
-mode. Back up older disks before opening them with this version. New
-snapshots use an expanded directory format.
+mode. Stop the old VM before launching the updated desktop. For an
+existing 1.5 GiB default online disk the launcher copies all intact
+snapshots to a sibling ending in `.v7.raw`, then uses the copy on later
+boots. The original stays untouched. Keep a backup and use one VM per disk.
 
 The guest runs the release's pkg-static binary directly. Its FreeBSD
 configuration selects quarterly mirrors over IPv4 HTTPS and authenticates
@@ -74,14 +76,44 @@ Press Return **in the host terminal** to sync and shut down. Launch
 again to reuse installed software. Use `--online --smoke` for the live
 test on a disposable disk. A plain `--smoke` uses staged packages only.
 
-**Capacity and compatibility.** The disk has 736 MiB shared by 8,192
-entries, including directories, the database and cached archives. There
-is no separate 16 MiB file ceiling. Allocation uses 64 KiB blocks and
-a file needs a contiguous run. Use `df -hi /data` to check both space
-and free entries. The base and bundled Xfce libraries are read-only.
-Some packages need more memory, write access outside the overlay,
-unsupported services or additional kernel features. Package scripts
-run as root. Only use software you trust.
+**Capacity and compatibility.** A new online desktop uses a 16 GiB
+sparse disk with two snapshots. Each holds about 7.9 GiB of data and
+131,040 entries including directories, the database and cached archives.
+Each nonempty file consumes at least one 64 KiB block. Check space and
+entries with `df -hi /data`. The host needs room for both snapshots.
+
+Use `--disk-gib 32` for a larger new disk (4–64 GiB). The flag leaves
+existing disks at their original size. To try a fresh installation
+without changing your current guest, choose a new path on the host.
+
+```sh
+python3 Tools/run.py --packages --apps --fetch --disk-gib 32 --data-disk .local/test-arm64.raw
+```
+
+Keep each disk with its CPU architecture. A custom path bypasses automatic
+migration. To enlarge a stopped desktop disk, create a new copy with
+`python3 Tools/data-disk.py --desktop --size-gib 32 --expand-to NEW.raw OLD.raw`
+and launch with `--data-disk NEW.raw`.
+
+To test a large install in Xfce Terminal on a clean guest, run
+
+```sh
+pkg update -f
+pkg install -y firefox
+pkg check -d -a -q && pkg check -s -a -q
+firefox --version
+```
+
+The Firefox install test covers dependencies, hard links, service accounts
+and checksums across a cold boot on both CPUs. It does not establish that
+a Firefox window can load pages. Use Dillo for the bundled browser.
+
+The base remains read-only. Package files can cover bundled files,
+and removing those copies reveals the originals. FreeBSD service
+accounts and selected state directories persist on the package disk.
+Some ports require more address space, other writable paths, services
+or kernel features. Package scripts run as root. Use trusted disks and
+software only.
 
 ## Install FreeBSD packages in a serial guest
 
@@ -400,8 +432,10 @@ temporary services to host loopback and resolve a test name inside the guest.
   [the design notes](DESIGN.md).
 * One CPU runs up to 17 processes with 19 descriptors each in ordinary
   profiles and 32 processes with 64 descriptors each in Xfce. The frame
-  pools are 256 and 640 MiB respectively. Both support 64 additional
-  thread contexts. Fork reserves capacity and shares pages until a write.
+  pools are 256 MiB for ordinary boots, 640 MiB for Xfce and 1,792 MiB
+  for Xfce with packages. Ordinary profiles have 64 extra thread contexts
+  and Xfce has 192.
+  Fork reserves capacity and shares pages until a write.
 * The custom data filesystem has 96 file or directory slots, 64 KiB per
   file and 6 MiB of payload in ordinary boots. Package profiles use larger
   disks with separate limits. All three formats use two checksummed

@@ -42,8 +42,8 @@ startup script can complete with individual rc.d services skipped or failed.
 
 All ranges below are half-open. The two linker scripts reserve separate
 code, read-only data and writable regions. The kernel stack reserves 8 MiB for nested Swift frames.
-`make check-stack` disassembles the two desktop objects and flags fixed
-frame reservations above 1 MiB. This catches large array copies generated
+`make check-stack` disassembles both desktop profiles on each CPU and
+flags fixed frame reservations above 1 MiB. This catches large array copies generated
 by the optimizer. It cannot establish a bound on nested call depth.
 
 | Physical region or supervisor address | ARM64 | amd64 |
@@ -177,23 +177,40 @@ followed by the writable file slots. ARM64 places the window at
 `0x68000000` and amd64 at `0x30000000`. The physical page allocator never
 owns these pages. Other profiles do not reserve this window.
 
-The Xfce package profile uses serial `SwiftBSD-pkg3` and a 1536 MiB
-sparse disk. The supervisor window holds 16 MiB of temporary data and
-736 MiB shared by 8,192 persistent entries. Each regular file or symlink
-occupies a contiguous run of 64 KiB blocks. Empty files and directories
-consume no payload. Appends normally claim adjacent blocks. If that fails,
-the allocator relocates the file or compacts its neighbours. Mappings pin
-the blocks they reference. A required move of a mapped file returns
-`EBUSY`. Insufficient contiguous space returns `ENOSPC` even if the
-total free space across pinned runs is larger.
+The Xfce package profile keeps serial `SwiftBSD-pkg3` and the immutable
+sector-zero signature. Geometry selects either the old 1.5 GiB disk
+or a v7 disk of 4–64 GiB in whole GiB increments. Each half contains
+a header, 131,040 directory records of 512 bytes each and a payload
+area allocated in 64 KiB blocks. Directory and empty-file records need
+no payload. A 16 GiB disk yields about 7.9 GiB of usable space. The host
+expansion tool copies every valid generation to a new image and verifies
+both banks before publishing the new path. Never expand a running VM.
 
-The v3 drive identity and bank offsets stay fixed. The kernel can read
-the original `SBSDBNK3` fixed slots, the six-extent variant and the
-2,048-record `SBSDBNK4` format. It publishes `SBSDBNK5` snapshots in the inactive bank. After the first write
-use the updated kernel and validator. Older versions may reject the new
-snapshots or fall back to a stale one.
+A 4 GiB Xfce package guest reserves 16 MiB for temporary files, 640 MiB
+for the v7 payload cache and 96 MiB for file metadata. The allocator
+never lends these pages to user processes. The kernel validates every
+live run at mount but fills the cache on demand. It checkpoints dirty data
+and evicts unpinned runs under pressure. Ordinary writes above 128 MiB
+can stream through the inactive bank. Switching staged files checkpoints
+the first writer. The commit planner reserves the staged prefix, reuses
+unchanged extents where possible and can compact into the inactive bank.
+CRC checks cover each block, even when a file exceeds the entire cache.
+Mappings and executable loads still require contiguous resident storage.
+If a mapped file outgrows its cache run, the VM moves the existing pages
+and updates every alias in the active process and forked children before
+running user code again. This allows SQLite to extend the WAL index while
+a database is open. Shrinking a mapped file still returns EBUSY.
 
-A bank 4 or 5 header records the directory prefix length in the high
+Legacy desktop media retain the old bank offsets. The reader accepts
+`SBSDBNK3`, its six-extent variant and the later v4–v6 records. The
+legacy writer publishes v6. The expanded writer publishes `SBSDBNK7`.
+A hard link names a shared inode by slot, with a 17-bit parent or
+target on v7. Removing the primary name promotes a surviving link.
+Lookup merges new entries and atomic file replacements with the base
+under `/usr/local`. The image stays immutable. Account updates and
+specific service directories use restricted overlay rules.
+
+A v4 or later bank header records the directory prefix length in the high
 32 bits of the directory checksum field. The low 32 bits hold its CRC32.
 Each 512-byte record stores the first payload block at byte 48, measured
 from the end of the reserved directory. The kernel streams at most 64 KiB
@@ -204,7 +221,11 @@ is the CRC32 of the ordered little-endian block CRC32 values. The final
 partial block covers exactly the file length. The kernel invalidates both
 bank copies of changed blocks and recomputes only their checksums.
 Recovery rejects out-of-range or overlapping runs before publishing the
-mounted directory.
+mounted directory. The v7 writer tracks which banks have each 64 KiB
+directory chunk. A change invalidates the affected chunk in both banks.
+An unchanged chunk contributes its saved CRC using the CRC32 concatenation
+rule. A successful header flush marks the new copy reusable. Both copies
+start untrusted after mount.
 
 A file mapping pins its slot through close, unlink and fork. The kernel
 checks the descriptor mode and file bounds, zeros the unused tail of a
@@ -238,19 +259,32 @@ keeping the stack, signal trampoline and privileged device mappings in
 place. The HVF link selects GICv3 and the virtual timer interrupt on PPI 27.
 A polled virtio entropy queue supplies randomness when RNDR is unavailable.
 
-The package desktop has 768 MiB of user frames. Large anonymous mappings
-fit in the 640 MiB virtual interval from `0x18000000` to `0x40000000`,
-separate from the supervisor and device gap. The active address space
-has a supervisor alias at 4 GiB. On amd64 the low 640 MiB of physical
+The package desktop has 768 MiB of user frames below 4 GiB and another
+1 GiB at physical addresses [4,5) GiB. ARM64 checks the device tree.
+The amd64 BIOS loader requires usable E820 records for both banks.
+The kernel maps the upper bank supervisor-only and non-executable.
+Large anonymous mappings fit in the 640 MiB virtual interval from
+`0x18000000` to `0x40000000`, separate from the supervisor and device
+gap. The active address space has a supervisor alias at 128 GiB.
+On amd64 the low 640 MiB of physical
 frames are also accessible at physical address plus 5 GiB. The read-only
 image starts at `0x48000000` on amd64 and `0x80000000` on ARM64.
-Each process tracks the highest installed leaf to bound fork and exit
+Large anonymous PROT_NONE reservations of at least 512 MiB use the
+[8,72) GiB interval. Each process can track 16 ranges. Up to 128 distinct
+2 MiB slices can have page tables at once. They reuse leaf table pairs
+from the unmappable gap in the low arena. Their supervisor aliases are
+at [136,200) GiB. Writes, fork, unmap and protection changes use the same
+frame accounting and W^X rules as the low arena.
+
+Each process tracks the highest installed low leaf to bound fork and exit
 scans. ARM64 exposes CTR_EL0 and cache maintenance by virtual address
 for userland runtimes such as LuaJIT.
 
 A thread gets its own trap frame, TLS pointer, signal mask and wait state.
 The scheduler rotates runnable threads inside each process while sharing
-its page tables, descriptors and credentials. It has 64 extra thread contexts.
+its page tables, descriptors and credentials. Ordinary profiles have 64
+extra thread contexts. Xfce has 192. The scheduler limits peer scans
+to the highest occupied slot and shrinks the range when threads exit.
 The implemented libthr subset includes private waits and wakes, mutex and
 reader/writer locks, condition variables, semaphores, TLS, directed signals,
 suspend and wake, creation, exit and join. Process-shared locks,
