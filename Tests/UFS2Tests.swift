@@ -297,6 +297,80 @@ struct UFS2Tests {
         print("FreeBSD newfs UFS2, block size \(size), hard links, symlinks and sparse read passed")
     }
 
+    private static func indirect(_ fs: UFS2<Disk>, _ disk: Disk, now: UInt64) {
+        // Start with a full map and data blocks written by FreeBSD.
+        let file = fs.lookup("/dir/indirect".utf8Span.span)!
+        let b = fs.blockSize, boundary = 12 * b, f = Int(fs.fragmentSize)
+        precondition(file.size == 14 * b && file.blocks == 15 * b / 512)
+        func value(_ offset: Int, width: Int = 4) -> Int {
+            (0..<width).reduce(0) { $0 | Int(disk.data[offset + $1]) << (8 * $1) }
+        }
+        let ipg = value(sb + 184), fpg = value(sb + 188)
+        let base = (Int(file.inode) / ipg * fpg + value(sb + 16)) * f
+        let inode = base + Int(file.inode) % ipg * 256
+        let root = value(inode + 208, width: 8)
+        let table = root * f
+        // Absent, overlapping, metadata and unaccounted indirect pointers
+        // must fail before marking the volume dirty or freeing any blocks.
+        let writes = disk.writes, second = value(table + 8, width: 8)
+        for bad in [0, 1, root, value(inode + 112, width: 8), value(table, width: 8)] {
+            disk.data.put(bad, at: table + 8, bytes: 8)
+            precondition(!fs.truncate(file, size: 0, now: now))
+        }
+        disk.data.put(second, at: table + 8, bytes: 8)
+        disk.data.put(second, at: table + Int(b) - 8, bytes: 8)
+        precondition(!fs.truncate(file, size: 0, now: now))
+        disk.data.put(0, at: table + Int(b) - 8, bytes: 8)
+        disk.failure = UInt64(table / 512)
+        precondition(!fs.truncate(file, size: 0, now: now))
+        disk.failure = nil
+        precondition(disk.writes == writes)
+        let before = fs.usage()!
+        precondition(fs.truncate(file, size: boundary - 1, now: now))
+        let direct = fs.stat(file.inode)!
+        precondition(direct.blocks == boundary / 512)
+        let last = Int(boundary) - 2
+        precondition(read(fs, direct, last, 2) == [UInt8(last % 251)])
+        precondition(fs.truncate(file, size: 0, now: now))
+        let empty = fs.usage()!
+        precondition(empty.free == before.free + 15 * (b / fs.fragmentSize))
+        let limit = (12 + b / 8) * b
+        let start = disk.writes
+        precondition(!fs.truncate(file, size: limit + 1, now: now))
+        precondition(fs.write(file, offset: limit, from: "X".utf8Span.span, now: now) == nil)
+        precondition(start == disk.writes && fs.writable())
+        // Cross the direct boundary, then a sector in the indirect map.
+        precondition(fs.write(file, offset: boundary - 1, from: "bridge".utf8Span.span, now: now) == 6)
+        precondition(fs.stat(file.inode)?.blocks == 14 * b / 512)
+        precondition(fs.write(file, offset: boundary + 20, from: "near".utf8Span.span, now: now) == 4)
+        precondition(fs.write(file, offset: 78 * b + 2, from: "far".utf8Span.span, now: now) == 3)
+        let grown = fs.stat(file.inode)!
+        precondition(grown.blocks == 80 * b / 512 && grown.size == 78 * b + 5)
+        precondition(read(fs, grown, Int(78 * b), 8) == [0, 0, 102, 97, 114])
+        precondition(read(fs, grown, Int(boundary + 20), 4) == Array("near".utf8))
+        if b == 4096 {
+            // Last slot of the single-indirect block. The other geometries
+            // have a single-indirect range larger than these 64 MiB disks.
+            precondition(fs.write(file, offset: limit - 1, from: "X".utf8Span.span, now: now) == 1)
+            let full = fs.stat(file.inode)!
+            precondition(full.size == limit && full.blocks == (limit + b) / 512)
+            precondition(read(fs, full, Int(limit - 2), 4) == [0, 88])
+        }
+        precondition(fs.truncate(file, size: boundary + 5, now: now))
+        precondition(fs.truncate(file, size: boundary + 25, now: now))
+        let shrunk = fs.stat(file.inode)!
+        precondition(shrunk.blocks == 14 * b / 512)
+        let tail = read(fs, shrunk, Int(boundary - 1), 26)!
+        precondition(tail.prefix(6).elementsEqual("bridge".utf8))
+        precondition(tail.dropFirst(6).allSatisfy { $0 == 0 })
+        precondition(fs.truncate(file, size: 0, now: now) && fs.usage()?.free == empty.free)
+        // Leave a single-indirect file for the subsequent FreeBSD mount.
+        let payload = [UInt8](repeating: 117, count: Int(boundary)) + Array("persisted\n".utf8)
+        precondition(fs.replace(file, from: payload.span, now: now))
+        precondition(read(fs, fs.stat(file.inode)!, 0, payload.count) == payload)
+        precondition(fs.usage()!.free + 14 * (b / fs.fragmentSize) == empty.free)
+    }
+
     // The VM test is the only caller that publishes edited images.
     // Always use fresh siblings of the original private newfs fixtures.
     private static func writes(_ path: String) throws {
@@ -316,7 +390,7 @@ struct UFS2Tests {
             precondition(create(name) == nil)
         }
         let marker = "changed across an indirect block"
-        precondition(!fs.truncate(big, size: 0, now: now))
+        if fs.blockSize == 4096 { precondition(!fs.truncate(big, size: 0, now: now)) }
         precondition(fs.write(sparse, offset: 0, from: marker.utf8Span.span, now: now) == nil)
         precondition(fs.write(big, offset: .max, from: marker.utf8Span.span, now: now) == nil)
         precondition(disk.writes == 0)
@@ -329,6 +403,7 @@ struct UFS2Tests {
         disk.data[bad] ^= 1
         precondition(create("fail") == nil && disk.writes == 0)
         disk.data[bad] ^= 1
+        indirect(fs, disk, now: now)
         // Crossing from the first to second indirect page on the 4 KiB
         // case also exercises the partial-sector read/modify/write path.
         let offset: UInt64 = 524 * 4096 - 3
@@ -364,7 +439,7 @@ struct UFS2Tests {
         }
         let victim = fs.lookup("/dir/item-0".utf8Span.span)!
         let final = fs.lookup("/dir/item-62".utf8Span.span)!
-        precondition(fs.truncate(victim, size: fs.blockSize + 3, now: now))
+        precondition(fs.truncate(victim, size: 13 * fs.blockSize + 3, now: now))
         precondition(fs.replace(final, from: "replacement".utf8Span.span, now: now))
         precondition(!rename("missing", "item-0") && !rename("item-62", ".."))
         precondition(rename("item-62", "item-62") && rename("item-62", "item-0"))
@@ -374,7 +449,7 @@ struct UFS2Tests {
         let reused = create("reuse")!
         precondition(reused.inode == victim.inode && reused.generation != victim.generation)
         precondition(!fs.truncate(victim, size: 1, now: now))
-        precondition(fs.truncate(reused, size: fs.blockSize * 2, now: now))
+        precondition(fs.truncate(reused, size: fs.blockSize * 14, now: now))
         precondition(fs.remove(home, "reuse".utf8Span.span, now: now))
         precondition(!fs.remove(home, "reuse".utf8Span.span, now: now))
         let long = String(repeating: "x", count: 255)
@@ -409,7 +484,7 @@ struct UFS2Tests {
         precondition(!fs.truncate(file, size: 0, now: now))
         let count = disk.writes
         precondition(!fs.writable() && !UFS2(disk)!.writable() && create("refuse") == nil && disk.writes == count)
-        print("UFS2 writes, block size \(fs.blockSize), cold reads and failure guards passed")
+        print("UFS2 direct and single-indirect writes, block size \(fs.blockSize), cold reads and failure guards passed")
     }
 
     static func main() throws {

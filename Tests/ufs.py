@@ -27,6 +27,7 @@ volume() {
     echo retained >/mnt/dir/retained
     ln /mnt/dir/retained /mnt/dir/extra
     cp /tmp/sample /mnt/dir/data
+    dd if=/tmp/sample of=/mnt/dir/indirect bs="$2" count=14
     ln /mnt/dir/data /mnt/hard
     ln -s dir/data /mnt/link
     ln -s /dir /mnt/abs
@@ -55,6 +56,9 @@ for dev in vtbd2 vtbd3 vtbd4; do
     mount -o ro "/dev/$dev" /mnt
     test "$(cat /mnt/dir/persist)" = 'written by SwiftBSD'
     test "$(stat -f '%u %g %Lp %m' /mnt/dir/persist)" = '41 42 640 1700000000'
+    case "$dev" in vtbd2) b=4096;; vtbd3) b=32768;; vtbd4) b=65536;; esac
+    test "$(stat -f '%z %b' /mnt/dir/indirect)" = "$((12*b+10)) $((14*b/512))"
+    test "$(dd if=/mnt/dir/indirect bs=$b skip=12 2>/dev/null)" = persisted
     test -f /mnt/dir/item-63
     test "$(cat /mnt/dir/final)" = replacement
     test "$(cat /mnt/dir/sub/nested)" = child
