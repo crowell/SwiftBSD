@@ -276,7 +276,9 @@ struct LocalStreams {
         var noSignal = false
     }
     #if XFCE
-    typealias Slots<Element> = InlineArray<256, Element>
+    // The compiler materializes the initial control rings together.
+    // Keep their initializer within the desktop stack-frame budget.
+    typealias Slots<Element> = InlineArray<224, Element>
     #else
     typealias Slots<Element> = InlineArray<32, Element>
     #endif

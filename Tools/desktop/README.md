@@ -50,7 +50,10 @@ To test Firefox on a disposable package desktop, run
 after building the package kernel and image. On amd64 use `x86_64 --accel tcg`.
 The GUI check replaces the panel exercise on the second boot. It verifies the
 unique local page title, a viewable Firefox client and rendered page colors
-and text inside that window. Look for `xfce-firefox.ppm` or
+and text inside that window. It then opens the guest desktop page in a new
+tab with the virtual keyboard, verifies the title and rendered colors, and
+closes that tab to return to the first page. Look for `xfce-firefox.ppm`,
+`xfce-firefox-tab.ppm` or
 `xfce-firefox-failed.ppm` in `.build/xfce/<ABI>/`. This optional test can
 fail even when package installation and the command-line checks pass.
 

@@ -265,11 +265,56 @@ def check_firefox(c, directory):
             shot = directory / "xfce-firefox.ppm"
             c.session.shot.replace(shot)
             print(f"PASS Firefox displayed {title} after {time.monotonic() - started:.2f} s", shot, flush=True)
+            check_firefox_tab(c, directory, window, title.encode("ascii"))
             return
     c.session.capture()
     c.session.shot.replace(directory / "xfce-firefox-failed.ppm")
     c.run("tail -c 2048 /data/firefox-run.log", diagnostic=True)
     raise RuntimeError(failure)
+
+
+def check_firefox_tab(c, directory, window, title):
+    session = c.session
+    wait_for_focus(c, window.encode("ascii"))
+
+    def chord(a, b):
+        session.send("send-key", **{"keys": [dict(type="qcode", data=k) for k in (a, b)],
+                                    "hold-time": 70})
+        c.until(None, timeout=0.4)
+
+    def painted(expected, local):
+        end = min(session.deadline - 10, time.monotonic() + 100)
+        while time.monotonic() < end:
+            c.until(None, timeout=1)
+            if b"\nfirefox-exited\n" in c.run('kill -0 "$browser" 2>/dev/null || echo firefox-exited', quiet=True):
+                break
+            frame = session.capture()
+            if local:
+                if frame.count(b"\x14\x47\x63") < 20000 or frame.count(b"\xf1\xf6\xfa") < 50000:
+                    continue
+            elif not firefox_painted(frame, (0, 0, 1024, 768)):
+                continue
+            client = firefox_window(c.run("xwininfo -root -tree || :", quiet=True), expected)
+            if client and client[0] == window:
+                return
+        session.capture()
+        session.shot.replace(directory / "xfce-firefox-failed.ppm")
+        c.run("tail -c 2048 /data/firefox-run.log", diagnostic=True)
+        raise RuntimeError(f"Firefox did not display {expected!r} in the original window")
+
+    # Use the guest keyboard to open a second tab. Closing it must reveal
+    # the original page and title, not a fresh process or replacement tab.
+    chord("ctrl", "t")
+    c.until(None, timeout=1.6)
+    chord("ctrl", "l")
+    session.type("file")
+    chord("shift", "semicolon")
+    session.type("///usr/local/share/swiftbsd/index.html\r")
+    painted(b"SwiftBSD Desktop", True)
+    session.shot.replace(directory / "xfce-firefox-tab.ppm")
+    chord("ctrl", "w")
+    painted(title, False)
+    print("PASS Firefox opened the guest desktop page in a new tab and returned to the first tab", flush=True)
 
 
 def check_http(c, directory, server):
