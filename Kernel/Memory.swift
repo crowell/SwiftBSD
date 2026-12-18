@@ -2399,6 +2399,20 @@ enum UserSpace {
         // FreeBSD vm_map_delete skips holes. A previous partial unmap may
         // have returned one or more whole slices to the pair pool.
         #if XFCE && PACKAGES
+        // PCRE2 checks an existing RWX reservation with mprotect before
+        // using it. Only a range already tagged as a private code cache
+        // has that logical permission. Retain each page's current RW/RX
+        // state and the fault-driven transitions between them.
+        if prot == 7 {
+            guard address >= page, address & mask == 0, count > 0,
+                  inTables(address, count) else { return false }
+            var cursor = address
+            while cursor < address + count {
+                guard codeTag(RAM.get(slot(cursor))) != 0 else { return false }
+                cursor += page
+            }
+            return true
+        }
         let highUnmap = prot == nil && address >= AnonymousMemory.extendedStart && addressRange(address, count)
         #else
         let highUnmap = false
