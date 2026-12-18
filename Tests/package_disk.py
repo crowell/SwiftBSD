@@ -2,9 +2,11 @@
 import fcntl
 import os
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zlib
 
@@ -133,6 +135,67 @@ def test_hardlinks(path, version, slots, pool=None):
         assert copy.read(512) == bytes(512)
 
 
+def test_directory_upgrade(root, pool):
+    """Two releases and the same v7 volume, with children before their parents."""
+    packer = runpy.run_path(str(TOOL.with_name("pack-base.py")))
+
+    def image(filename, *extra):
+        nodes = {}
+        for name in ("/", "/usr", "/usr/local", "/usr/local/share", *extra):
+            member = tarfile.TarInfo("." if name == "/" else "." + name)
+            member.type, member.mode = tarfile.DIRTYPE, 0o755
+            nodes[name.encode()] = packer["Node"](member)
+        path = Path(root, filename)
+        with path.open("wb") as out:
+            out.write(bytes(packer["HEADER"].size))
+            packer["finish"](183, nodes, out)
+        return path
+
+    before = image("before.img")
+    # Also move the index of the existing /usr/local/share.
+    after = image("after.img", "/bin", "/usr/local/share/licenses", "/usr/local/share/licenses/pkg")
+    path = Path(root, "upgrade.raw")
+    tool(path, "--desktop", "--size-gib", "4")
+    for case in ("merge", "mode", "uid", "gid", "flags", "file", "nested-file",
+                 "duplicate", "duplicate-dir"):
+        table = bytearray(5 * 512)
+
+        def entry(index, name, parent, directory=False, *, uid=0, gid=0, flags=0, data=b""):
+            offset = (index - 32) * 512
+            base = parent if isinstance(parent, bytes) else b""
+            mode = 0o755 if directory else 0o644
+            if case == "mode" and index == 35:
+                mode = 0o700
+            digest = zlib.crc32(struct.pack("<I", zlib.crc32(data))) if data else 0
+            struct.pack_into("<BBBB2xH6Q", table, offset, len(name), 0 if base else parent,
+                             directory, len(base), flags, mode, uid, gid, len(data), digest,
+                             index - 32 if data else 0)
+            table[offset + 64:offset + 64 + len(name)] = name
+            table[offset + 384:offset + 384 + len(base)] = base
+
+        top = 0 if case == "file" else 36
+        entry(32, b"README", top, data=b"A")
+        entry(33, b"COPYING", 36 if case == "nested-file" else 35, data=b"B")
+        if case == "duplicate":
+            entry(34, b"COPYING", b"/usr/local/share/licenses/pkg")
+        if case == "duplicate-dir":
+            # Slot 34 merges before slot 35 moves. Keep it indexed until all moves finish.
+            entry(34, b"pkg", b"/usr/local/share/licenses", True)
+        entry(35, b"pkg", top, case != "nested-file", flags=0x8000 if case == "flags" else 0)
+        entry(36, b"licenses", b"/usr/local/share", case != "file",
+              uid=42 if case == "uid" else 0, gid=42 if case == "gid" else 0)
+        header = struct.pack("<8sQQ", b"SBSDBNK7", 1, 5 << 32 | zlib.crc32(table))
+        with path.open("r+b") as disk:
+            disk.seek(512)
+            disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
+            disk.write(table)
+            for i, data in enumerate((b"A", b"B")):
+                disk.seek((2 + 131040) * 512 + i * 65536)
+                disk.write(data)
+        subprocess.run([pool, path, before, after, case, "--directory-upgrade"], check=True)
+    print("Expanded v7 base directory upgrades and collision checks passed")
+
+
 def test_large(root, pool):
     for invalid in ("-1", "0", "3", "4.5", "65", "18446744073709551615"):
         path = Path(root, "invalid.raw")
@@ -161,6 +224,7 @@ def test_large(root, pool):
                 subprocess.run([pool, path, "--stream"], check=True)
                 subprocess.run([pool, path, "--tail"], check=True)
                 subprocess.run([pool, path, "--mirror"], check=True)
+                test_directory_upgrade(root, pool)
             test_hardlinks(path, b"SBSDBNK7", 131040, pool)
         if gib == 64:
             test_pool(path, b"SBSDBNK7", 131040)

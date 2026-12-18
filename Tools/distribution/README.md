@@ -127,6 +127,13 @@ the copy. If only one snapshot is valid, that snapshot supplies the data.
 The new disk keeps the old size by default. Use `--disk-gib 64` to
 grow it during migration. Shrinking a disk is unsupported.
 
+A newer system image may include directories previously created by
+packages. When the owner, group and mode match and no file flags are set,
+the guest merges those directories under `/usr/local` on first mount.
+It preserves the package files. Conflicting names, file types or permissions
+can prevent a snapshot from mounting. Check the new installation with
+`--test` before relying on it.
+
 The original installation stays in place. Start the new installation
 with `"$HOME/SwiftBSD-next/swiftbsd"` and check your files and packages
 before removing the old directory. Removing either directory also

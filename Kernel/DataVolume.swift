@@ -591,7 +591,62 @@ struct DataVolume {
         #endif
     }
 
-    private static func restoreParent(_ path: Span<UInt8>, child: Span<UInt8>, kind: UInt8) -> Int? {
+    #if XFCE
+    // An updated desktop may ship directories that pkg created on an older
+    // disk. Fold identical directory nodes into the base after validating
+    // the complete snapshot. Keep every payload in its original slot.
+    // No block writes occur during mount, even on a failed reconciliation.
+    static func coalesceDirectories(_ files: inout Files, _ seen: inout NameIndex,
+                                    _ range: Range<Int>) -> Bool {
+        var repeatPass = true
+        while repeatPass {
+            repeatPass = false
+            for i in range where files[i].name.count > 0 {
+                let item = files[i]
+                // Directories have no payload. Their on-disk extents are
+                // nonnegative. Negative base IDs are transient redirects.
+                if item.isDirectory && item.extent <= -7 { continue }
+                let parent = item.parent
+                let leaf = item.name.bytes.span.extracting(0..<item.name.count)
+                if parent >= firstSlot {
+                    guard range.contains(parent), files[parent].isDirectory else { return false }
+                    let target = files[parent].extent
+                    if target > -7 { continue }
+                    guard localParent(-7 - target) == target,
+                          seen.lookup(target, leaf, files.span) == nil else { return false }
+                    seen.remove(i, files.span)
+                    files[i].parent = target
+                    seen.insert(i, files.span)
+                } else if !item.isDirectory { continue }
+                let target = files[i].parent
+                guard target <= -7, let base = BaseImage.lookup(-7 - target, leaf) else { continue }
+                guard let info = BaseImage.stat(base) else { return false }
+                if info.mode & 0o170000 != 0o040000 {
+                    if item.isDirectory { return false }
+                    continue
+                }
+                guard item.isDirectory, item.userFlags == 0,
+                      info.mode == 0o040000 | item.attributes.mode,
+                      info.uid == item.attributes.uid, info.gid == item.attributes.gid,
+                      let destination = localParent(base) else { return false }
+                // Keep the name indexed until all moves finish, so a
+                // duplicate cannot disappear by merging its directory first.
+                files[i].extent = destination
+                // Slot order need not follow the directory tree. Every
+                // extra pass consumes a directory on a bounded base path.
+                repeatPass = true
+            }
+        }
+        for i in range where files[i].isDirectory && files[i].extent <= -7 {
+            seen.remove(i, files.span)
+            files[i] = TemporaryFile()
+        }
+        return true
+    }
+    #endif
+
+    private static func restoreParent(_ path: Span<UInt8>, child: Span<UInt8>, kind: UInt8,
+                                      merging: inout Bool) -> Int? {
         var parent = BaseImage.root, start = 1
         while start < path.count {
             var end = start
@@ -603,8 +658,17 @@ struct DataVolume {
         }
         guard BaseImage.path(parent, { same($0, path) }) == true else { return nil }
         if !path.equals("/etc"), let base = BaseImage.lookup(parent, child) {
-            // Only leaves can be replaced. Never hide a built-in directory.
-            guard kind != 1, let info = BaseImage.stat(base), info.mode & 0o170000 != 0o040000 else { return nil }
+            // An existing directory must stay visible. Admit matching
+            // pairs provisionally until the full tree and metadata are known.
+            guard let info = BaseImage.stat(base) else { return nil }
+            if info.mode & 0o170000 == 0o040000 {
+                #if XFCE
+                guard kind == 1, localParent(base) != nil else { return nil }
+                merging = true
+                #else
+                return nil
+                #endif
+            } else if kind == 1 { return nil }
         }
         return overlayParent(parent, child: child, kind: kind)
     }
@@ -625,6 +689,9 @@ struct DataVolume {
         // Stream the directory in bounded chunks. Its size on disk
         // must not determine the kernel stack required by mount or sync.
         var directoryCRC: UInt64 = 0
+        #if PACKAGES
+        var merging = false
+        #endif
         var block = Block(repeating: 0)
         for i in Self.slots.lowerBound..<(Self.slots.lowerBound + count) {
             let pos = (i - Self.slots.lowerBound) * 512
@@ -688,7 +755,7 @@ struct DataVolume {
                 guard parent == 0, pathLength <= 128,
                       let ref = Self.restoreParent(record.extracting(384..<(384 + pathLength)),
                                               child: record.extracting(64..<(64 + length)),
-                                              kind: record[2]) else { return false }
+                                              kind: record[2], merging: &merging) else { return false }
                 #if XFCE
                 if Self.accountParent(ref) {
                     let leaf = name.bytes.span.extracting(0..<length)
@@ -810,6 +877,11 @@ struct DataVolume {
                 parent = files[parent].parent
             }
         }
+        #if PACKAGES && XFCE
+        if merging {
+            return Self.coalesceDirectories(&files, &seen, Self.firstSlot..<(Self.firstSlot + count))
+        }
+        #endif
         return true
     }
 

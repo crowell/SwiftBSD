@@ -46,6 +46,62 @@ struct PackagePoolTests {
         check(&disk, &files, bytes)
     }
 
+    private static func directoryUpgrade() throws {
+        let args = CommandLine.arguments
+        Platform.machine = 183
+        func load(_ path: String) throws -> Int {
+            Platform.base = try Data(contentsOf: URL(fileURLWithPath: path))
+            let usr = BaseImage.lookup(BaseImage.root, "usr".utf8Span.span)!
+            let local = BaseImage.lookup(usr, "local".utf8Span.span)!
+            return BaseImage.lookup(local, "share".utf8Span.span)!
+        }
+        let old = try load(args[2])
+        precondition(BaseImage.lookup(old, "licenses".utf8Span.span) == nil)
+        // Only duplicate cases reference both old and new directory paths.
+        if !args[4].hasPrefix("duplicate") {
+            checkVolume { _, files, _ in
+                precondition(files[36].parent == -7 - old)
+                precondition(files[33].parent == (args[4] == "nested-file" ? 36 : 35))
+            }
+        }
+        let updated = try load(args[3])
+        precondition(old != updated)
+        let licenses = BaseImage.lookup(updated, "licenses".utf8Span.span)!
+        let nested = BaseImage.lookup(licenses, "pkg".utf8Span.span)!
+        if args[4] != "merge" {
+            var disk = DataVolume()
+            var files = DataVolume.Files(repeating: TemporaryFile())
+            var bytes = PackagePayload()
+            precondition(!disk.mount(&files, &bytes))
+            precondition(VirtioBlock.transferred == 0)
+            return
+        }
+
+        func verify(_ disk: inout DataVolume, _ files: inout DataVolume.Files, _ bytes: PackagePayload) {
+            for i in 35...36 {
+                precondition(files[i].name.count == 0 && files[i].parent == -1 && !files[i].isDirectory)
+            }
+            precondition(files[32].name.bytes.span.extracting(0..<files[32].name.count).equals("README"))
+            precondition(files[33].name.bytes.span.extracting(0..<files[33].name.count).equals("COPYING"))
+            for (i, parent, byte) in [(32, licenses, UInt8(65)), (33, nested, UInt8(66))] {
+                precondition(files[i].parent == -7 - parent && files[i].size == 1)
+                precondition(disk.resize(i, 1, &files, bytes) == nil)
+                precondition(bytes[PackagePayload.offset(files[i].backing(i))] == byte)
+            }
+        }
+        checkVolume { disk, files, bytes in
+            verify(&disk, &files, bytes)
+            precondition(VirtioBlock.transferred == 0 && files[32].attributes.mode == 0o644)
+            files[32].attributes.mode = 0o600
+            disk.changed(32)
+            precondition(disk.commit(files, bytes))
+        }
+        checkVolume { disk, files, bytes in
+            verify(&disk, &files, bytes)
+            precondition(files[32].attributes.mode == 0o600)
+        }
+    }
+
     private static func expanded() {
         precondition(DataVolume.records == 131040 && DataVolume.cacheBlocks == 32)
         precondition(Filesystem.mountData())
@@ -702,7 +758,8 @@ struct PackagePoolTests {
     static func main() throws {
         let path = URL(fileURLWithPath: CommandLine.arguments[1])
         VirtioBlock.fixture = try Data(contentsOf: path, options: .alwaysMapped)
-        if CommandLine.arguments.last == "--mirror" { coldMirror() }
+        if CommandLine.arguments.last == "--directory-upgrade" { try directoryUpgrade() }
+        else if CommandLine.arguments.last == "--mirror" { coldMirror() }
         else if CommandLine.arguments.last == "--tail" { directoryTail() }
         else if CommandLine.arguments.last == "--stream" { streaming() }
         else if DataVolume.expanded { expanded() }
