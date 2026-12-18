@@ -15,6 +15,11 @@ enum Console {
         }
     }
 
+    static func writePath(_ path: String) {
+        let bytes = path.utf8Span.span
+        for i in 0..<bytes.count { put(bytes[i]) }
+    }
+
     static func hex(_ value: UInt64) {
         write("0x")
         var shift = 60

@@ -76,14 +76,16 @@ enum VirtioBlock {
             }
             guard let layout = primary, layout == backup else { return fail("invalid root disk GPT") }
             #if PACKAGES && XFCE
-            guard DataVolume.supported(layout.packageSectors),
-                  issue(.read, layout.packages, 512) else { return fail("missing package partition") }
-            VirtioDMA.withBytes(payload, 512) {
-                correct = DataVolume.validIdentity($0.span, sectors: layout.packageSectors)
+            if layout.packageSectors != 0 {
+                guard DataVolume.supported(layout.packageSectors),
+                      issue(.read, layout.packages, 512) else { return fail("missing package partition") }
+                VirtioDMA.withBytes(payload, 512) {
+                    correct = DataVolume.validIdentity($0.span, sectors: layout.packageSectors)
+                }
+                guard correct else { return fail("invalid package partition") }
+                firstSector = layout.packages
+                capacity = layout.packageSectors
             }
-            guard correct else { return fail("invalid package partition") }
-            firstSector = layout.packages
-            capacity = layout.packageSectors
             #endif
             root = layout
             return true
@@ -203,6 +205,7 @@ enum VirtioBlock {
     nonisolated(unsafe) private static var disk = Driver()
     static var sectors: UInt64 { unsafe disk.capacity }
     #if NATIVE_DISK
+    static var ufsSource: String { "/dev/vtbd0p2" }
     static func attachRoot() -> NativeGPT? { unsafe disk.attach() }
     static func start() -> Bool { attachRoot() != nil && sectors != 0 }
     static func disconnect() { _ = unsafe disk.fail("root identity mismatch") }
