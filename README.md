@@ -31,8 +31,13 @@ emulation on either architecture. These variants need EDK2 firmware.
 
 Add `--test` to install the new bundle in a temporary directory and
 require two offline boots and a disk integrity check before saving it.
-The builder prints the installer path and SHA-256. Copy that file to the destination host. For example,
-after naming the installer `SwiftBSD.pyz`, run
+If the test host keeps QEMU or EDK2 outside the default locations,
+pass `--qemu PATH`, `--code PATH` and, on amd64, `--variables PATH` to
+the builder. These paths apply to the test run only.
+
+The builder prints the installer path and SHA-256. Copy the archive
+and checksum to the destination host. For example, after checking
+the digest and naming the installer `SwiftBSD.pyz`, run
 
 ```sh
 python3 SwiftBSD.pyz "$HOME/SwiftBSD"

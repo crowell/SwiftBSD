@@ -87,10 +87,29 @@ def main():
                         help="require two offline boots of a clean installation before saving the bundle")
     parser.add_argument("--uefi", choices=("hvf", "tcg"),
                         help="self-starting GPT guest with this accelerator (requires EDK2 at runtime)")
+    parser.add_argument("--qemu", metavar="PATH", help="QEMU system emulator for --test")
+    parser.add_argument("--code", metavar="PATH", help="EDK2 firmware image for --uefi with --test")
+    parser.add_argument("--variables", metavar="PATH", help="amd64 OVMF variable template for --uefi with --test")
     options = parser.parse_args()
     arch = "x86_64" if options.arch == "amd64" else options.arch
     if options.uefi == "hvf" and arch != "arm64":
         parser.error("HVF firmware media require ARM64")
+    # Host paths belong only to the temporary installation's test launch.
+    # Keep the launcher in the caller's working directory for relative paths.
+    test_options = []
+    for flag in ("qemu", "code", "variables"):
+        value = getattr(options, flag)
+        if value is None:
+            continue
+        if not options.test:
+            parser.error(f"--{flag} requires --test")
+        if flag != "qemu" and not options.uefi:
+            parser.error(f"--{flag} requires --uefi")
+        if flag == "variables" and arch != "x86_64":
+            parser.error("--variables requires an amd64 guest")
+        if not value:
+            parser.error(f"--{flag} needs a nonempty path")
+        test_options.extend(["--" + flag, value])
     args = run.parse(["--packages", "--arch", arch, "--smoke"] + (["--fetch"] if options.fetch else []))
     staging = run.volume(args)
     # UEFI's own stage target generates an independent, self-starting
@@ -132,7 +151,7 @@ def main():
         if options.test:
             trial = Path(tmp) / "desktop"
             subprocess.run([sys.executable, "-I", path, trial], check=True)
-            subprocess.run([trial / "swiftbsd", "--test"], check=True)
+            subprocess.run([trial / "swiftbsd", "--test", *test_options], check=True)
             subprocess.run([trial / "swiftbsd", "--verify"], check=True)
             if digest(path) != checksum:
                 raise ValueError("Installer changed during the desktop check")
