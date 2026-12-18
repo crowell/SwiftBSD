@@ -39,8 +39,10 @@ struct FileACL {
             guard let tag = Tag(rawValue: Self.word(data, offset)) else { return nil }
             let id = Self.word(data, offset + 4)
             let bits = Self.word(data, offset + 8) & (old ? 0xffff : .max)
-            // Reject NFSv4 entry types and inheritance flags on POSIX.1e lists.
-            guard bits <= 7, old || Self.word(data, offset + 12) == 0 else { return nil }
+            // acl_posix1e_check checks tags, qualifiers and rwx bits.
+            // UFS stores struct oldacl, discarding ae_entry_type and
+            // ae_flags even when a caller supplies the modern layout.
+            guard bits <= 7 else { return nil }
             let named = tag == .user || tag == .group
             if named {
                 guard id != .max else { return nil }

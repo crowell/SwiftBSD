@@ -2,6 +2,7 @@
 #include <sys/param.h>
 #include <sys/uio.h>
 #include <sys/jail.h>
+#include <sys/extattr.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -90,6 +91,8 @@ inside(int mode, int id, int jd, const char *path, int parent)
     CHECK(getcwd(buf, sizeof(buf)) && !strcmp(buf, "/"));
     CHECK(access("/marker", F_OK) == 0 && access("../../marker", F_OK) == 0);
     CHECK(access("/bin/sh", F_OK) < 0 && errno == ENOENT);
+    CHECK(extattr_list_file("/marker", EXTATTR_NAMESPACE_SYSTEM, NULL, 0) == -1 && errno == EPERM);
+    CHECK(extattr_set_file("/marker", EXTATTR_NAMESPACE_SYSTEM, "test", "x", 1) == -1 && errno == EPERM);
     CHECK(kill(parent, 0) < 0 && errno == ESRCH);
     CHECK(kill(getpid(), 0) == 0);
     struct kinfo_proc kp;

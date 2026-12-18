@@ -245,8 +245,8 @@ on desktop volumes.
 
 Whiteouts and `undelete` work on volatile tmpfs. Union mounts and
 persistent whiteouts are missing. Dynamic tmpfs supports extended
-attributes. SwiftBSD refuses SYSTEM writes on a read-only mount
-even for root, where GENERIC permits them in the tested case.
+attributes. On read-only tmpfs, USER changes fail with `EROFS`.
+Unjailed root can change SYSTEM attributes, as on FreeBSD 15.2 GENERIC.
 
 ## Remaining work, in priority order
 

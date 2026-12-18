@@ -32,6 +32,41 @@ static struct acl perms = {
 };
 
 static int
+validate(int fd)
+{
+    const int access = ACL_TYPE_ACCESS;
+    struct acl test = perms;
+    struct stat before, after;
+    CHECK(fstat(fd, &before) == 0);
+    CHECK(__acl_aclcheck_fd(fd, access, &test) == 0);
+    test.acl_entry[1].ae_entry_type = ACL_ENTRY_TYPE_ALLOW;
+    test.acl_entry[1].ae_flags = ACL_ENTRY_FILE_INHERIT;
+    CHECK(__acl_aclcheck_fd(fd, access, &test) == 0);
+    CHECK(__acl_aclcheck_fd(fd, ACL_TYPE_NFS4, &test) == -1 && errno == EINVAL);
+    test.acl_entry[1].ae_id = ACL_UNDEFINED_ID;
+    CHECK(__acl_aclcheck_fd(fd, access, &test) == -1 && errno == EINVAL);
+    test = perms;
+    test.acl_entry[1].ae_perm = 8;
+    CHECK(__acl_aclcheck_fd(fd, access, &test) == -1 && errno == EINVAL);
+    test = perms;
+    test.acl_entry[4] = test.acl_entry[5];
+    test.acl_cnt--;
+    CHECK(__acl_aclcheck_fd(fd, access, &test) == -1 && errno == EINVAL);
+    test = perms;
+    test.acl_cnt = OLDACL_MAX_ENTRIES + 1;
+    CHECK(__acl_aclcheck_fd(fd, access, &test) == -1 && errno == EINVAL);
+    struct oldacl old = { .acl_cnt = 3, .acl_entry = {
+        {ACL_USER_OBJ, ACL_UNDEFINED_ID, 7}, {ACL_GROUP_OBJ, ACL_UNDEFINED_ID, 5},
+        {ACL_OTHER, ACL_UNDEFINED_ID, 1}
+    }};
+    CHECK(__acl_aclcheck_fd(fd, ACL_TYPE_ACCESS_OLD, (void *)&old) == 0);
+    old.acl_cnt = -1;
+    CHECK(__acl_aclcheck_fd(fd, ACL_TYPE_ACCESS_OLD, (void *)&old) == -1 && errno == EINVAL);
+    CHECK(fstat(fd, &after) == 0 && before.st_mode == after.st_mode);
+    return 0;
+}
+
+static int
 permissions(uid_t user, gid_t group, int readable, int writable)
 {
     int status, fd;
@@ -66,6 +101,7 @@ main(void)
     CHECK(parent >= 0 && fpathconf(parent, _PC_ACL_EXTENDED) == 1);
     CHECK(__acl_get_fd(parent, d, &value) == 0 && value.acl_cnt == 0);
     CHECK(__acl_aclcheck_file(dir, d, &perms) == 0);
+    CHECK(__acl_aclcheck_fd(parent, d, &perms) == 0);
     CHECK(__acl_set_fd(parent, d, &perms) == 0);
     CHECK(mkdir(sub, 0755) == 0);
     CHECK(__acl_get_file(sub, d, &value) == 0 && value.acl_cnt == 6);
@@ -73,6 +109,7 @@ main(void)
     CHECK(__acl_get_link(sub, d, &value) == 0 && value.acl_cnt == 0);
     int fd = open(file, O_CREAT | O_EXCL | O_RDWR, 0644);
     CHECK(fd >= 0 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0640);
+    CHECK(validate(fd) == 0);
     CHECK(__acl_get_fd(fd, a, &value) == 0 && value.acl_cnt == 6);
     CHECK(value.acl_entry[1].ae_id == 1234 && value.acl_entry[4].ae_perm == 4);
     CHECK(__acl_delete_fd(parent, d) == 0);
@@ -83,6 +120,12 @@ main(void)
     CHECK(__acl_aclcheck_fd(fd, a, &value) == -1 && errno == EINVAL);
     CHECK(__acl_set_fd(fd, a, &value) == -1 && errno == EINVAL);
     CHECK(permissions(3456, 2345, 1, 0) == 0);
+    value = perms;
+    value.acl_entry[1].ae_entry_type = ACL_ENTRY_TYPE_ALLOW;
+    value.acl_entry[1].ae_flags = ACL_ENTRY_FILE_INHERIT;
+    CHECK(__acl_set_fd(fd, a, &value) == 0);
+    CHECK(__acl_get_fd(fd, a, &value) == 0);
+    CHECK(value.acl_entry[1].ae_entry_type == 0 && value.acl_entry[1].ae_flags == 0);
     CHECK(__acl_set_file(file, a, &perms) == 0);
     CHECK(fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0760);
     CHECK(permissions(1234, 2345, 1, 0) == 0); // named user precedes group

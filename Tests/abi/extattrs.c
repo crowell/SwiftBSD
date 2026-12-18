@@ -42,6 +42,46 @@ unprivileged(int fd)
 }
 
 static int
+readonly(int fd, const char *dir)
+{
+    const int user = EXTATTR_NAMESPACE_USER, system = EXTATTR_NAMESPACE_SYSTEM;
+    char buf[16];
+    int status;
+
+    // On tmpfs, SYSTEM attributes require privilege instead of VWRITE.
+    // Test both pathname and read-only descriptor access on a fresh mount.
+    ERROR(openat(fd, "denied", O_CREAT | O_EXCL | O_WRONLY, 0600), EROFS);
+    ERROR(extattr_set_fd(fd, user, "root", "x", 1), EROFS);
+    CHECK(extattr_list_fd(fd, system, NULL, 0) == 0);
+    CHECK(extattr_set_file(dir, system, "root", "sys", 3) == 3);
+    CHECK(extattr_list_file(dir, system, buf, sizeof(buf)) == 5 && !memcmp(buf, "\004root", 5));
+    CHECK(extattr_list_link(dir, system, buf, 3) == 3 && !memcmp(buf, "\004ro", 3));
+    CHECK(extattr_get_fd(fd, system, "root", buf, sizeof(buf)) == 3 && !memcmp(buf, "sys", 3));
+    CHECK(extattr_set_fd(fd, system, "root", "new", 3) == 3);
+    CHECK(extattr_get_file(dir, system, "root", buf, sizeof(buf)) == 3 && !memcmp(buf, "new", 3));
+    CHECK(extattr_list_fd(fd, user, NULL, 0) == 0);
+    ERROR(extattr_get_fd(fd, user, "root", NULL, 0), ENOATTR);
+    ERROR(extattr_set_fd(fd, 3, "root", "x", 1), EPERM);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(setuid(65534) == 0);
+        ERROR(extattr_set_fd(fd, user, "root", "x", 1), EROFS);
+        ERROR(extattr_set_file(dir, system, "root", "x", 1), EPERM);
+        ERROR(extattr_list_fd(fd, system, NULL, 0), EPERM);
+        ERROR(extattr_get_fd(fd, system, "root", NULL, 0), EPERM);
+        ERROR(extattr_delete_link(dir, system, "root"), EPERM);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(extattr_get_link(dir, system, "root", buf, sizeof(buf)) == 3 && !memcmp(buf, "new", 3));
+    CHECK(extattr_delete_file(dir, system, "root") == 0);
+    ERROR(extattr_delete_fd(fd, system, "root"), ENOATTR);
+    CHECK(extattr_list_file(dir, system, NULL, 0) == 0);
+    return 0;
+}
+
+static int
 mounted(void)
 {
     const int user = EXTATTR_NAMESPACE_USER, system = EXTATTR_NAMESPACE_SYSTEM;
@@ -88,13 +128,8 @@ mounted(void)
     ERROR(extattr_get_file(dir, user, "root", NULL, 0), ENOATTR);
     ERROR(extattr_set_file(dir, user, "root", "x", 1), EROFS);
     ERROR(extattr_delete_file(dir, user, "root"), EROFS);
-    if (getenv("STOCK_FREEBSD_TEST")) {
-        CHECK(extattr_set_file(dir, system, "root", "x", 1) == 1);
-        CHECK(extattr_delete_file(dir, system, "root") == 0);
-    } else {
-        ERROR(extattr_set_file(dir, system, "root", "x", 1), EROFS);
-        ERROR(extattr_delete_file(dir, system, "root"), EROFS);
-    }
+    fd = open(dir, O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0 && readonly(fd, dir) == 0 && close(fd) == 0);
     CHECK(unmount(dir, 0) == 0);
     CHECK(mount("fdescfs", dir, 0, NULL) == 0);
     ERROR(extattr_list_file(dir, user, NULL, 0), EOPNOTSUPP);

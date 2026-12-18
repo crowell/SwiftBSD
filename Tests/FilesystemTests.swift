@@ -919,12 +919,16 @@ struct FSTests {
         precondition(call(354, 3, 2, buffer, uid: 100) == .value(0))
         precondition(call(350, 3, 2, buffer, uid: 100) == .error(1))
         precondition(call(350, 3, 2, buffer) == .value(0))
-        // No partial mutation on invalid IDs, permissions, flags or missing mask.
-        for (offset, bad, good) in [(44, 0xffff_ffff, 100), (48, 8, 0), (52, 1, 0), (88, 4, 16)] {
+        // No partial mutation on invalid IDs, permissions or missing mask.
+        for (offset, bad, good) in [(44, 0xffff_ffff, 100), (48, 8, 0), (88, 4, 16)] {
             put(offset, UInt64(bad))
             precondition(call(350, 3, 2, buffer) == .error(22))
             put(offset, UInt64(good))
         }
+        put(52, 0x0001_0100) // ignored NFSv4 fields in a POSIX.1e entry
+        precondition(call(354, 3, 2, buffer) == .value(0))
+        precondition(call(350, 3, 2, buffer) == .value(0))
+        precondition(call(349, 3, 2, buffer) == .value(0) && UserSpace.word(564, 4) == 0)
         fs.groups.insert(42)
         precondition(call(33, path, 4, uid: 100) == .error(13))
         precondition(call(33, path, 4, uid: 101) == .value(0))

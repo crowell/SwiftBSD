@@ -4661,10 +4661,12 @@ struct Filesystem {
         } else if !entry.biba.dominates(groups.biba.effective) { return .error(13) }
         #endif
         let namespace = UInt32(truncatingIfNeeded: r.x1)
+        // tmpfs uses extattr_check_cred. USER changes require VWRITE,
+        // including its read-only mount check. SYSTEM uses the separate
+        // PRIV_VFS_EXTATTR_SYSTEM privilege even on a read-only tmpfs.
         if namespace == 1 {
             if let e = entry.access(op.changes ? 2 : 4, uid: uid, groups: groups) { return .error(e) }
         } else if namespace != 2 || uid != 0 { return .error(1) }
-        else if op.changes && entry.mountReadOnly { return .error(30) }
         return Table.access { table in
             let result = table.attributes.apply(
                 op, index: i, namespace: UInt8(namespace), name: name.bytes.span.extracting(0..<name.count),
