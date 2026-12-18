@@ -3,7 +3,10 @@ enum Mounts {
     private static let recordSize: UInt64 = 2344
     private static var fixed: UInt64 {
         #if STORAGE
-        Filesystem.dataMounted ? 4 : 3
+        #if NATIVE_DISK && PACKAGES && XFCE
+        if NativeDesktop.active { return 3 }
+        #endif
+        return Filesystem.dataMounted ? 4 : 3
         #else
         3
         #endif
@@ -60,13 +63,18 @@ enum Mounts {
                     volume(Filesystem.rootType, "zfs", "zroot/ROOT/default", "/",
                            flags: flags, block: 512, blocks: usage?.blocks ?? layout.sectors,
                            free: usage?.free ?? 0, files: rootFiles, available: 0)
-                } else if let usage = NativeFiles.ufsUsage {
-                    volume(Filesystem.rootType, "ufs", VirtioBlock.ufsSource, "/",
-                           flags: flags, block: usage.block, blocks: usage.blocks, free: usage.free,
-                           files: usage.files, available: usage.available)
                 } else {
-                    volume(Filesystem.rootType, "ufs", VirtioBlock.ufsSource, "/",
-                           flags: flags, block: 512, blocks: layout.sectors, free: 0, files: rootFiles, available: 0)
+                    func ufs(_ path: String) {
+                        let usage = NativeFiles.ufsUsage
+                        volume(Filesystem.rootType, "ufs", path, "/",
+                               flags: flags, block: usage?.block ?? 512, blocks: usage?.blocks ?? layout.sectors,
+                               free: usage?.free ?? 0, files: usage?.files ?? rootFiles, available: usage?.available ?? 0)
+                    }
+                    switch VirtioBlock.transport {
+                    case .virtio: ufs("/dev/vtbd0p2")
+                    case .ahci: ufs("/dev/ada0p2")
+                    case .nvme: ufs("/dev/nda0p2")
+                    }
                 }
                 return
             }
@@ -145,8 +153,9 @@ enum Mounts {
             default: mount = fs.mountID(handle: r.x0, uid: uid)
             }
             guard case .value(let id) = mount else { return mount }
-            guard id > 0, id <= fixed || id >= 6 else { return .error(9) }
-            first = id
+            let visible = Filesystem.publicMount(id)
+            guard visible > 0, visible <= fixed || visible >= 6 else { return .error(9) }
+            first = visible
             records = 1
             address = r.x1
         case 557: // getfsstat

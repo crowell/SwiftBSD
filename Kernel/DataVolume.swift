@@ -42,14 +42,22 @@ struct DataVolume {
     #if hasFeature(Embedded)
     // Freeze the geometry on first use. A device error may clear the live
     // capacity, but cannot move volatile inodes or change their backing.
-    private static let mediaSectors: UInt64 = VirtioBlock.start() ? VirtioBlock.sectors : 0
+    private static let mediaSectors: UInt64 = {
+        #if NATIVE_DISK
+        if let layout = VirtioBlock.attachRoot(), layout.packageSectors == 0 { return layout.sectors }
+        #endif
+        return VirtioBlock.start() ? VirtioBlock.sectors : 0
+    }()
     #else
     private static var mediaSectors: UInt64 { VirtioBlock.sectors }
     #endif
     static var expanded: Bool { mediaSectors > sectors }
     static var records: Int { expanded ? 131040 : 8192 }
     static var blockCount: Int {
-        expanded ? Int((mediaSectors / 2 - UInt64(records + 2)) / 128) : extents.count
+        #if NATIVE_DISK
+        if NativeDesktop.active { return Int(mediaSectors / 128) }
+        #endif
+        return expanded ? Int((mediaSectors / 2 - UInt64(records + 2)) / 128) : extents.count
     }
     private static let diskMagic = "SBSDBNK7"
     private var store = PackageStore()
@@ -148,6 +156,9 @@ struct DataVolume {
     mutating func changed(_ index: Int) {
         precondition(Self.slots.contains(index))
         totals = nil
+        #if NATIVE_DISK
+        if NativeDesktop.active { NativeDesktop.changed(index) }
+        #endif
         if Self.expanded { invalidateDirectory(index) }
         end = max(end, index + 1)
         dirty = true
@@ -157,6 +168,9 @@ struct DataVolume {
         for i in 0..<pool.blocks.count where UserSpace.needsFileSync(Self.fileCount + i) {
             guard let owner = pool.blocks[i].owner, Self.slots.contains(owner) else { continue }
             pool.blocks[i].banks = 0
+            #if NATIVE_DISK
+            if NativeDesktop.active { NativeDesktop.changed(owner) }
+            #endif
             if Self.expanded { invalidateDirectory(owner) }
             dirty = true
         }
@@ -345,6 +359,16 @@ struct DataVolume {
     mutating func mount(_ files: inout Files, _ bytes: inout Payload) -> Bool {
         var identity = Sector(repeating: 0)
         var buffer = identity.mutableSpan
+        #if NATIVE_DISK && PACKAGES && XFCE
+        if NativeDesktop.active {
+            guard !mounted, Self.expanded, NativeFiles.writable,
+                  let loaded = NativeDesktop.mount(&files) else { return false }
+            end = loaded
+            generation = 1
+            for i in active { store.used += PackagePool.count(files[i].size) }
+            return true
+        }
+        #endif
         guard !mounted, VirtioBlock.start() else { return false }
         #if PACKAGES && XFCE
         guard Self.supported(VirtioBlock.sectors) else { return false }
@@ -999,6 +1023,12 @@ struct DataVolume {
     // partial overwrite cannot conceal damage. Cold runs have already been
     // authenticated in full by load(). Keep all DMA within the final sector.
     private func readBlock(_ i: Int, _ block: Int, _ length: Int, _ data: inout Block) -> Bool {
+        #if NATIVE_DISK
+        if NativeDesktop.active {
+            var part = data.mutableSpan._consumingExtracting(0..<length)
+            return NativeDesktop.read(i, at: block * Self.slotBytes, into: &part)
+        }
+        #endif
         let pending = staged == i
         let first = pending ? 0 : Int(store.saved[i].first)
         let source = Self.location(pending ? inactive : bank, first + block)
@@ -1058,6 +1088,20 @@ struct DataVolume {
               offset >= 0, input.count <= size - offset, staged == nil || staged == i else { return 22 }
         if files[i].pinned(i) { return 16 }
         guard space(i, delta, &files) else { return 28 }
+        #if NATIVE_DISK
+        if NativeDesktop.active {
+            if files[i].extent >= 0 {
+                guard NativeDesktop.commit(files.span, active, bytes) else { return 5 }
+            }
+            guard NativeDesktop.stream(i, size: size, offset: offset, input: input) else { return 5 }
+            pool.release(i, files[i].run)
+            files[i].extent = -1
+            files[i].size = size
+            store.used += delta
+            changed(i)
+            return nil
+        }
+        #endif
         let initial = staged == nil
         if initial {
             let invalid = Sector(repeating: 0)
@@ -1137,7 +1181,14 @@ struct DataVolume {
             let result = pool.resize(i, old, &files, bytes)
             files[i].size = old
             if let result { files[i].extent = -1; return result }
-            guard transfer(i, old, caching: files[i].extent, bytes) else {
+            #if NATIVE_DISK
+            let restored = NativeDesktop.active
+                ? NativeDesktop.fill(i, size: old, at: Self.offset(files[i].backing(i)), bytes)
+                : transfer(i, old, caching: files[i].extent, bytes)
+            #else
+            let restored = transfer(i, old, caching: files[i].extent, bytes)
+            #endif
+            guard restored else {
                 pool.release(i, files[i].run)
                 files[i].extent = -1
                 return 5
@@ -1163,6 +1214,13 @@ struct DataVolume {
     mutating func commit(_ files: borrowing Files, _ bytes: borrowing Payload) -> Bool {
         if !dirty { return true }
         guard mounted, generation < UInt64.max else { return false }
+        #if NATIVE_DISK && PACKAGES && XFCE
+        if NativeDesktop.active {
+            guard NativeDesktop.commit(files.span, active, bytes) else { return false }
+            dirty = false
+            return true
+        }
+        #endif
         // Indexing a borrowed InlineArray directly can copy the complete
         // file table on every access under Embedded Swift. Take one span.
         let entries = files.span

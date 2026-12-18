@@ -283,6 +283,9 @@ struct TemporaryFile {
         // Overlay directories under /usr/local share st_dev with /data.
         // Their image inode numbers occupy the UInt32 range from 1024.
         // Keep legacy slot IDs stable and put larger slots above it.
+        #if NATIVE_DISK
+        if NativeDesktop.active && DataVolume.slots.contains(index) { return (1 << 60) + UInt64(index) }
+        #endif
         if index >= 512 && DataVolume.slots.contains(index) { return (1 << 32) + UInt64(index) }
         #endif
         return UInt64(512 + index)
@@ -623,6 +626,9 @@ struct Filesystem {
                 #endif
                 if let i = BaseImage.lookup(index, name) { return imageChild(name, index: i) }
                 #if NATIVE_DISK
+                #if XFCE && PACKAGES
+                if NativeDesktop.active && writableParent != nil { return nil }
+                #endif
                 if let i = NativeFiles.lookup(index, name) { return imageChild(name, index: i) }
                 #endif
                 return nil
@@ -673,8 +679,12 @@ struct Filesystem {
                 #endif
                 #if NATIVE_DISK
                 if more {
+                    #if PACKAGES && XFCE
+                    if NativeDesktop.active && writableParent != nil { return }
+                    #endif
                     NativeFiles.visit(index) { name, child in
                         #if PACKAGES && XFCE
+                        if index == BaseImage.root && Filesystem.dataMounted && name.equals("data") { return true }
                         if let overlay, Table.access({ $0.diskChild(overlay, name) }) != nil { return true }
                         #endif
                         guard let node = imageChild(name, index: child) else { return false }
@@ -1197,7 +1207,7 @@ struct Filesystem {
             var links: UInt64 = self == .binary ? 6 : directory?.links ?? 1
             var owner: UInt64 = 0
             var group: UInt64 = 0
-            var deviceID = mount
+            var deviceID = Filesystem.publicMount(mount)
             var ioSize: UInt64 = 4096
             var blocks = (length + 511) / 512
             #if NETWORK
@@ -3408,6 +3418,15 @@ struct Filesystem {
         return .value(entry.mount)
     }
 
+    // The cache has its own internal ID for sync and quota operations.
+    // Native desktop files are on the same device as the root directory.
+    static func publicMount(_ id: UInt64) -> UInt64 {
+        #if NATIVE_DISK && XFCE && PACKAGES
+        if id == 4 && NativeDesktop.active { return 1 }
+        #endif
+        return id
+    }
+
     static var dataMounted: Bool {
         #if STORAGE
         Table.access { $0.disk.mounted }
@@ -3735,6 +3754,11 @@ struct Filesystem {
                         uid: UInt64, directory: Bool, replacing whiteout: Int? = nil,
                         regular: Bool = false, alias: Bool = false, linkSize: Int = 0) -> Lookup {
         let parent: Int
+        #if NATIVE_DISK && PACKAGES && XFCE
+        if NativeDesktop.active && dir == .data && name.bytes.span.extracting(0..<name.count).equals(".swiftbsd") {
+            return .error(13)
+        }
+        #endif
         if let writable = dir.writableParent { parent = writable }
         else {
             #if NATIVE_DISK

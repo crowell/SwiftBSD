@@ -64,8 +64,14 @@ func kernelMain() {
     if !NativeFiles.start() { Console.write("FreeBSD base mounted read-only\n") }
     #endif
     #if STORAGE
-    if Filesystem.mountData() { Console.write("Mounted /data on virtio-blk\n") }
-    else { Console.write("Data disk unavailable or invalid, /data offline\n") }
+    if Filesystem.mountData() {
+        #if NATIVE_DISK && XFCE && PACKAGES
+        if NativeDesktop.active { Console.write("Desktop storage on native root\n") }
+        else { Console.write("Mounted /data on virtio-blk\n") }
+        #else
+        Console.write("Mounted /data on virtio-blk\n")
+        #endif
+    } else { Console.write("Data disk unavailable or invalid, /data offline\n") }
     #endif
     #if GRAPHICS && FRAMEBUFFER
     Framebuffer.start()

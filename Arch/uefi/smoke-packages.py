@@ -257,9 +257,12 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                 raise TimeoutError("firmware did not reach login")
             print(f"UEFI login after {time.monotonic() - start:.2f} s")
             for line in (b"SwiftBSD: UEFI ARM64" if args.arm64 else b"SwiftBSD: UEFI x64",
-                         b"Mounted /data on virtio-blk", b"IPv4 online", b"Mounting late filesystems:"):
+                         b"IPv4 online", b"Mounting late filesystems:"):
                 if line not in console.log:
                     raise RuntimeError(f"missing boot marker {line!r}")
+            native_data = installed and b"Desktop storage on native root" in console.log
+            if not native_data and b"Mounted /data on virtio-blk" not in console.log:
+                raise RuntimeError("Desktop storage was not mounted")
             if installed:
                 source = re.search(rb"SwiftBSD: loaded FreeBSD files from (UFS2|ZFS)", console.log)
                 expected = {"ufs": b"UFS2", "zfs": b"ZFS"}
@@ -287,7 +290,8 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                 console.run("echo swiftbsd-ok >/data/test && sync && cat /data/test", b"\nswiftbsd-ok\n")
             elif token and reopen:
                 marker = f"/data/home/.boot-check-{token}"
-                console.run(f'test "$(cat {marker})" = {token} && rm {marker}')
+                console.run(f'test "$(cat {marker})" = {token}' +
+                            ("" if getattr(args, "inspect_disk", False) else f" && rm {marker}"))
             if args.autostart:
                 console.run("test -S /dev/log && logger -p user.notice -t swiftbsd-test rc-logging")
                 console.run("for i in 1 2 3; do grep -q 'swiftbsd-test.*rc-logging' /var/log/messages "
@@ -295,6 +299,9 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
             if args.cron:
                 check_cron(console, reopen)
             # Test a normal login before adding launcher environment variables.
+            if native_data:
+                console.run('test "$(stat -f %d /)" = "$(stat -f %d /data/home)" && '
+                            'test "$(stat -f %d /)" = "$(stat -f %d /usr/local)"')
             console.run("pkg -vv", b"/usr/share/keys/pkg")
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
             console.send("export PATH=/usr/local/bin:/usr/local/libexec:/bin:/usr/bin:/sbin:/usr/sbin")

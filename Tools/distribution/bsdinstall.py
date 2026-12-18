@@ -83,7 +83,7 @@ def base_archive(arch, fetch):
     return base, digest
 
 
-def plan(arch, fs, app_sha, target="vtbd2"):
+def plan(arch, fs, app_sha, target="vtbd2", *, desktop=False):
     """A bsdinstall script for our private VM or the media's placeholder."""
     if target not in ("vtbd2", "SWIFTBSD_TARGET"):
         raise ValueError("Unexpected installer target")
@@ -107,13 +107,14 @@ cmp /boot/boot1.efi /boot/efi/efi/freebsd/loader.efi
 echo swiftbsd-native > /etc/hostname
 dd if=/dev/zero of=/root/swiftbsd.txt bs=4096 count=1
 chmod 600 /root/swiftbsd.txt
+{'install -d -m 700 /data/home /data/.swiftbsd /data/pkgdb /data/cache' if desktop else ''}
 fsync /root/swiftbsd.txt
 echo
 echo SWIFTBSD-PAYLOAD-OK
 """
 
 
-def setup(arch, fs, base_sha, tar_sha, app_sha):
+def setup(arch, fs, base_sha, tar_sha, app_sha, *, desktop=False, size=SIZE):
     # No host paths or arbitrary shell commands enter either script. Require
     # the actual release MANIFEST to agree with the host pin before installing.
     return f"""set -e
@@ -123,7 +124,7 @@ export BSDINSTALL_LOG=/tmp/installer.log
 mount -t tmpfs tmpfs /var
 mkdir -p /var/run /var/log /var/tmp /var/db
 test -c /dev/vtbd2
-test "$(diskinfo /dev/vtbd2 | awk '{{print $3}}')" = "{SIZE}"
+test "$(diskinfo /dev/vtbd2 | awk '{{print $3}}')" = "{size}"
 cd /tmp
 cp /usr/freebsd-dist/MANIFEST dist/MANIFEST
 test "$(awk '$1 == "base.txz" {{print $2}}' dist/MANIFEST)" = "{base_sha}"
@@ -132,7 +133,7 @@ test "$(sha256 -q dist/swift.tar)" = "{tar_sha}"
 printf 'swift.tar\\t%s\\t1\\tswift\\t"SwiftBSD EFI"\\ton\\n' "{tar_sha}" >> dist/MANIFEST
 {"kldload -n zfs" if fs == "zfs" else ""}
 cat >setup <<'END'
-{plan(arch, fs, app_sha)}END
+{plan(arch, fs, app_sha, desktop=desktop)}END
 bsdinstall script /tmp/setup </dev/null || {{ tail -60 /tmp/installer.log; exit 1; }}
 {"tunefs -L SwiftBSD_RW /dev/vtbd2p2" if fs == "ufs" else ""}
 gpart show vtbd2
@@ -161,11 +162,12 @@ def package(app, desktop=None):
     return stream.getvalue()
 
 
-def payload(path, arch, fs, base, digest, app, *, desktop=False):
+def payload(path, arch, fs, base, digest, app, *, desktop=False, size=SIZE):
     # vtbd1 is a read-only tar stream. Strip all host metadata including
     # archive paths, links and ownership before making it visible to FreeBSD.
     swift = package(app, arch if desktop else None)
-    script = setup(arch, fs, digest, hashlib.sha256(swift).hexdigest(), hashlib.sha256(app).hexdigest())
+    script = setup(arch, fs, digest, hashlib.sha256(swift).hexdigest(), hashlib.sha256(app).hexdigest(),
+                   desktop=desktop, size=size)
     with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as tar:
         with base.open("rb") as src:
             entry = tarfile.TarInfo("dist/base.txz")
@@ -175,54 +177,13 @@ def payload(path, arch, fs, base, digest, app, *, desktop=False):
         add(tar, "run.sh", script)
 
 
-def provision_packages(arch, qemu, firmware, media, disk, work, accel):
-    # The first FreeBSD run owns the complete, initially 4 GiB GPT.
-    # Grow the private file only after that VM has exited. FreeBSD moves
-    # the backup table and creates p3 without touching the root extent.
-    layout = runpy.run_path(str(TOOLS / "data-disk.py"))
-    packages = layout["desktop_format"](16)
-    seed = work / "packages.raw"
-    layout["prepare"](seed, packages)
-    with seed.open("rb") as source:
-        initial = source.read(5 * 512)
-    final_size = SIZE + packages.size + (1 << 20)
-    with disk.open("r+b") as stream:
-        if os.fstat(stream.fileno()).st_size != SIZE:
-            raise ValueError("Unexpected system disk length")
-        stream.truncate(final_size)
-    script = f"""set -eu
-test -c /dev/vtbd2
-test ! -c /dev/vtbd2p3
-test "$(diskinfo /dev/vtbd2 | awk '{{print $3}}')" = "{final_size}"
-gpart recover vtbd2
-gpart add -i 3 -b {SIZE // 512} -s {packages.size // 512} -l SwiftBSD-pkg -t '!3d84bc35-a87e-46c5-bacd-a0c139cdd333' vtbd2
-test "$(diskinfo /dev/vtbd2p3 | awk '{{print $3}}')" = "{packages.size}"
-dd if=/tmp/seed of=/dev/vtbd2p3 bs=512
-gpart show vtbd2
-sync
-echo SWIFTBSD-PACKAGES-OK
-echo REFERENCE-DONE
-"""
-    bundle = work / "packages.tar"
-    with tarfile.open(bundle, "x") as tar:
-        add(tar, "run.sh", script.encode("ascii"))
-        add(tar, "seed", initial)
-    cmd = reference.command(arch, qemu, firmware, media, bundle, accel)
-    cmd += ["-drive", f"file={disk},format=raw,if=virtio"]
-    output = reference.run(arch, cmd, work / "packages.log", timeout=360)
-    with disk.open("rb") as stream:
-        stream.seek(SIZE)
-        if b"SWIFTBSD-PACKAGES-OK" not in output.splitlines() or stream.read(len(initial)) != initial:
-            raise RuntimeError("FreeBSD failed to prepare the package partition")
-
-
-def check_install(disk, fs, output):
+def check_install(disk, fs, output, size=SIZE):
     lines = output.splitlines()
     if b"SWIFTBSD-PAYLOAD-OK" not in lines or b"SWIFTBSD-INSTALL-OK" not in lines:
         raise RuntimeError("FreeBSD did not confirm both EFI setup and bsdinstall completion")
     # Confirm the requested GPT types on the actual image after clean halt.
     with disk.open("rb") as src:
-        if os.fstat(src.fileno()).st_size != SIZE:
+        if os.fstat(src.fileno()).st_size != size:
             raise RuntimeError("Unexpected installed image size")
         src.seek(512)
         header = src.read(512)
@@ -230,7 +191,9 @@ def check_install(disk, fs, output):
         if header[:8] != b"EFI PART" or not 2 <= lba <= 2048 or count < 2 or stride != 128:
             raise RuntimeError("Missing primary GPT")
         src.seek(lba * 512)
-        table = src.read(256)
+        table = src.read(384)
+        if len(table) != 384 or any(table[256:]):
+            raise RuntimeError("Expected only an ESP and the root partition")
         if table[:16] != PARTITION["efi"].bytes_le or table[128:144] != PARTITION[fs].bytes_le:
             raise RuntimeError(f"Expected EFI and freebsd-{fs} partitions")
 
@@ -275,17 +238,19 @@ def install(args):
         work = Path(temp)
         bundle, disk, log = work / "payload.tar", work / "disk.raw", work / "install.log"
         desktop = getattr(args, "desktop", False)
-        payload(bundle, arch, fs, base, digest, app, desktop=desktop)
+        gib = getattr(args, "disk_gib", None)
+        size = ((20 if desktop else 4) if gib is None else gib) << 30
+        if size < SIZE or size >= 1 << 57:
+            raise ValueError("Expected a disk of at least 4 GiB within the kernel's LBA range")
+        payload(bundle, arch, fs, base, digest, app, desktop=desktop, size=size)
         with disk.open("xb") as target:
-            target.truncate(SIZE)
+            target.truncate(size)
         cmd = reference.command(arch, qemu, firmware, media, bundle, accel, memory_mib=3584)
         cmd += ["-drive", f"file={disk},format=raw,if=virtio"]
         print(f"Installing FreeBSD 15.2 and SwiftBSD on a new {arch} {fs.upper()} disk", flush=True)
         try:
             output = reference.run(arch, cmd, log, volume_mib=768 if desktop else 512, timeout=900)
-            check_install(disk, fs, output)
-            if desktop:
-                provision_packages(arch, qemu, firmware, media, disk, work, accel)
+            check_install(disk, fs, output, size)
         except (RuntimeError, subprocess.SubprocessError):
             if log.is_file():
                 print(log.read_bytes()[-2048:].decode("utf-8", "replace"), file=sys.stderr)
@@ -307,12 +272,13 @@ def main():
     parser.add_argument("--arch", required=True, choices=MACHINE)
     parser.add_argument("--fs", required=True, choices=PLAN)
     parser.add_argument("--app", required=True, type=Path, help="native-root SwiftBSD EFI application")
-    parser.add_argument("--output", required=True, type=Path, help="new raw image file (4 GiB base plus optional desktop storage)")
+    parser.add_argument("--output", required=True, type=Path, help="new raw GPT image")
+    parser.add_argument("--disk-gib", type=int, help="sparse disk size in GiB (default 4, or 20 for Xfce)")
     parser.add_argument("--fetch", action="store_true", help="download missing pinned FreeBSD releases")
     parser.add_argument("--test", action="store_true", help="verify the installed system before publication")
     parser.add_argument("--accel", choices=("hvf", "tcg"))
     parser.add_argument("--login", action="store_true", help="test the multi-user native login profile")
-    parser.add_argument("--desktop", action="store_true", help="install Xfce files and a persistent 16 GiB package partition")
+    parser.add_argument("--desktop", action="store_true", help="install Xfce with home and packages on the root filesystem")
     parser.add_argument("--qemu")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
     install(parser.parse_args())
