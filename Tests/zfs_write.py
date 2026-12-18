@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Swift ZIL writes and recovery with two stock FreeBSD 15.2 boots."""
+"""Check Swift ZIL writes and recovery with stock FreeBSD 15.2 boots."""
 
 import argparse
 import io
@@ -59,6 +59,17 @@ echo REFERENCE-DONE
 """
 
 
+# Force a new log head on the mounted dataset before exporting. No
+# changes to the previous chain are attempted by SwiftBSD.
+RETIRE = CHECK.replace(b"zpool export swiftwrite", b"""tmp="$(mktemp /tmp/test/root/.log.XXXXXX)"
+echo allocate > "$tmp"
+fsync "$tmp"
+rm "$tmp"
+zpool export swiftwrite""")
+FINAL = CHECK.replace(b"zpool export swiftwrite", b"""test "$(cat /tmp/test/root/generation)" = next
+zpool export swiftwrite""")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cpu", choices=REFERENCE["RELEASE"])
@@ -97,11 +108,14 @@ def main():
 
         boot("create", CREATE)
         subprocess.run([tool, "write"], cwd=directory, check=True)
-        log = boot("check", CHECK)
-        for marker in (b"scrub repaired 0B", b"with 0 errors", b"errors: No known data errors",
-                       b"No leaks (block sum matches space maps exactly)"):
-            if marker not in log:
-                raise RuntimeError(f"FreeBSD check missing {marker!r}")
+        for stage, script in (("retire", RETIRE), ("check", FINAL)):
+            log = boot(stage, script)
+            for marker in (b"scrub repaired 0B", b"with 0 errors", b"errors: No known data errors",
+                           b"No leaks (block sum matches space maps exactly)"):
+                if marker not in log:
+                    raise RuntimeError(f"FreeBSD {stage} missing {marker!r}")
+            if stage == "retire":
+                subprocess.run([tool, stage], cwd=directory, check=True)
         subprocess.run([tool, "verify"], cwd=directory, check=True)
         print(f"FreeBSD {args.cpu} replay, scrub, space maps and Swift re-open passed")
 

@@ -222,10 +222,23 @@ struct ZFSWriteTests {
         case "write":
             change(disk)
             move(disk)
+        case "retire":
+            // OpenZFS replay advanced the TXG, retired the original chain
+            // and allocated another blank head. Verify a second chain.
+            var pool = disk.open()!
+            precondition(pool.writable && pool.remainingTransactions == 1024)
+            let entry = pool.create("/root/generation".utf8Span.span, mode: 0o644, uid: 0, gid: 0,
+                                    read: disk.read, write: disk.write, flush: disk.flush)!
+            precondition(pool.write(entry, offset: 0, from: "next".utf8Span.span,
+                                    read: disk.read, write: disk.write, flush: disk.flush))
+            precondition(pool.remainingTransactions == 1022)
         case "verify": break
         default: preconditionFailure()
         }
         let pool = disk.open()!
+        if CommandLine.arguments[1] != "write" {
+            precondition(disk.contents("/root/generation", pool) == Array("next".utf8))
+        }
         precondition(disk.contents("/root/first", pool) == nil)
         precondition(disk.contents("/root/second", pool) == Array("staged".utf8))
         precondition(disk.contents("/root/third", pool) == Array("first\n".utf8))

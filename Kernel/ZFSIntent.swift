@@ -66,10 +66,10 @@ struct ZFSIntent {
     var reservedBytes: UInt64 { headed ? UInt64(count + 1) * 8192 : 0 }
 
     // In the log spacemap each double-word extent uses 512-byte units
-    // relative to its vdev. Reject any touch of our candidate metaslab,
-    // even a free, and any unrecognized or incomplete encoding.
-    private static func below(_ first: UInt64, log: ZFSNode, on disk: ZFSVdev,
-                              cache: inout ZFSCache, read: ZFSRead) -> Bool {
+    // relative to its vdev. Rule out every touched metaslab, even for a
+    // free, and reject unrecognized or incomplete extent encodings.
+    private static func exclude(_ candidates: inout InlineArray<16384, Bool>, log: ZFSNode,
+                                on disk: ZFSVdev, cache: inout ZFSCache, read: ZFSRead) -> Bool {
         guard log.type == 8, log.raw[4] == 7, log.bonusSize >= 24,
               log.blockSize > 0, log.lastBlock == 0 else { return false }
         let length = log.raw.span.zfs64(log.bonus + 8)
@@ -84,7 +84,11 @@ struct ZFSIntent {
             guard word >> 62 == 3, word & 0xff_ffff == 0, i < Int(length) else { return false }
             let start = block.span.zfs64(i) & 0x7fff_ffff_ffff_ffff
             let size = ((word >> 24) & 0xf_ffff_ffff) + 1
-            guard start < first, size <= first - start else { return false }
+            guard start < disk.allocationSectors, size <= disk.allocationSectors - start else { return false }
+            let first = start >> (disk.msShift - 9)
+            let last = (start + size - 1) >> (disk.msShift - 9)
+            guard last < candidates.count else { return false }
+            for n in Int(first)...Int(last) { candidates[n] = false }
             i += 8
         }
         return true
@@ -92,8 +96,9 @@ struct ZFSIntent {
 
     // A zero entry in the metaslab array means no persistent space map.
     // Check the log spacemap ZAP as well, or there could still be
-    // outstanding allocation records. Use only a complete final metaslab.
-    private static func pristine(_ mos: ZFSNode, on disk: ZFSVdev, cache: inout ZFSCache,
+    // outstanding allocation records. After replay OpenZFS may own the
+    // previous log's metaslab. Select a wholly unused one deterministically.
+    private static func pristine(_ mos: ZFSNode, head: UInt64, on disk: ZFSVdev, cache: inout ZFSCache,
                                  read: ZFSRead) -> UInt64? {
         var buf = ZFSBuffer(repeating: 0)
         guard (24...34).contains(disk.msShift), disk.msArray > 0,
@@ -109,15 +114,20 @@ struct ZFSIntent {
               maps.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
         let shift = disk.msShift - 9
         let slabs = disk.allocationSectors >> shift
-        guard slabs >= 2, slabs <= UInt64(maps.blockSize / 8),
-              buf.span.zfs64(Int(slabs - 1) * 8) == 0 else { return nil }
-        let first = (slabs - 1) << shift
+        var candidates = InlineArray<16384, Bool>(repeating: false)
+        guard slabs >= 2, slabs <= UInt64(maps.blockSize / 8), slabs <= candidates.count else { return nil }
+        for i in 1..<Int(slabs) {
+            candidates[i] = buf.span.zfs64(i * 8) == 0 && UInt64(i) != head >> shift
+        }
         guard zap.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
         for i in stride(from: 64, to: zap.blockSize, by: 64) where buf[i + 14] != 0 {
             guard let log = mos.object(buf.span.zfs64(i), on: disk, cache: &cache, read: read),
-                  below(first, log: log, on: disk, cache: &cache, read: read) else { return nil }
+                  exclude(&candidates, log: log, on: disk, cache: &cache, read: read) else { return nil }
         }
-        return first
+        for i in stride(from: Int(slabs) - 1, through: 1, by: -1) where candidates[i] {
+            return UInt64(i) << shift
+        }
+        return nil
     }
 
     mutating func open(_ root: ZFSPointer, dataset id: UInt64, mos: ZFSNode, meta: ZFSNode,
@@ -149,8 +159,7 @@ struct ZFSIntent {
             // Do not silently ignore a damaged continuation of this TXG.
             return buf.span.zfs64(88) != txg || buf.span.zfs64(136) != 184
         }
-        guard let first = Self.pristine(mos, on: disk, cache: &cache, read: read),
-              head + 8 <= first else { return empty }
+        guard let first = Self.pristine(mos, head: head, on: disk, cache: &cache, read: read) else { return empty }
         start = first
         enabled = disk.clean
         if empty {
