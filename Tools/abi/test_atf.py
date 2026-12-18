@@ -1,0 +1,67 @@
+"""Validate case-level comparisons without requiring QEMU or release media."""
+import contextlib
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import atf
+
+
+class AtfTests(unittest.TestCase):
+    def setUp(self):
+        self.names = atf.case_names()
+        self.assertTrue({"mutex:mutexattr2", "getdirentries:getdirentries_einval",
+                         "o_search:o_search_nord", "timerfd:timerfd__many_timers"} <= self.names)
+        self.lines = {name: f"ATF {name} 0 passed" for name in self.names}
+        self.lines["mutex:mutexattr2"] = "ATF mutex:mutexattr2 0 expected_failure: PR # 211802"
+        self.ufs = ("ATF getdirentries:getdirentries_einval 0 expected_failure: "
+                    "incorrectly returns 0 instead of EINVAL on ufs: detail")
+
+    def output(self):
+        return ("boot messages\r\n" + "\r\n".join(self.lines.values()) +
+                "\r\natf probe passed\r\n").encode()
+
+    def test_matrix(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(atf.reference, "CACHE", Path(directory)):
+            for cpu in atf.TESTS:
+                atf.record(cpu, "swiftbsd", self.output())
+            self.lines["getdirentries:getdirentries_einval"] = self.ufs
+            with self.assertRaisesRegex(ValueError, "Unexpected"):
+                atf.results(self.output())
+            for cpu in atf.TESTS:
+                atf.record(cpu, "freebsd", self.output())
+            with contextlib.redirect_stdout(io.StringIO()):
+                atf.compare()
+            self.lines["mutex:mutexattr2"] = "ATF mutex:mutexattr2 0 passed"
+            atf.record("amd64", "freebsd", self.output())
+            with self.assertRaisesRegex(ValueError, "Different"):
+                atf.compare()
+
+    def test_missing_or_repeated(self):
+        name, line = self.lines.popitem()
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            atf.results(self.output())
+        self.lines[name] = line
+        with self.assertRaisesRegex(ValueError, "Repeated"):
+            atf.results(self.output() + line.encode())
+
+    def test_failure_is_not_an_expected_failure(self):
+        for result in ("1 passed", "0 skipped: reason", "0 failed: problem",
+                       "0 expected_failure: PR # 211802"):
+            with self.subTest(result=result), self.assertRaises(ValueError):
+                self.lines["o_search:o_search_nord"] = f"ATF o_search:o_search_nord {result}"
+                atf.results(self.output())
+
+    def test_driver(self):
+        for ufs in (True, False):
+            script = atf.driver("/tmp" if ufs else "/usr/bin", ufs=ufs).decode()
+            cases = []
+            for line in script.splitlines():
+                if line.startswith("run "):
+                    _, user, name, *tests = line.split()
+                    for test in tests:
+                        self.assertEqual(user == "nobody", test in atf.UNPRIVILEGED.get(name, "").split())
+                        cases.append(f"{name}:{test}")
+            self.assertCountEqual(cases, self.names)

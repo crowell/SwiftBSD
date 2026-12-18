@@ -13,6 +13,7 @@
 #include <sys/rtprio.h>
 #include <sys/sysctl.h>
 #include <sys/thr.h>
+#include <sys/timerfd.h>
 #include <sys/user.h>
 #include <time.h>
 #include <unistd.h>
@@ -145,6 +146,55 @@ explicit_fifo(void *unused)
     CHECK(sched_getscheduler(0) == SCHED_FIFO);
     CHECK(sched_getparam(0, &sched) == 0 && sched.sched_priority == 11);
     return unused;
+}
+
+// The serial harness queues shell commands while this probe runs. A
+// real-time waiter must yield to the normal thread that wakes it even
+// when terminal input is pending. Each timeout bounds a broken wakeup.
+struct io_pair {
+    int notify[2], data[2], timer;
+};
+
+static void *
+realtime_io(void *arg)
+{
+    struct io_pair *io = arg;
+    struct timespec limit = { .tv_sec = 2 };
+    struct itimerspec long_wait = { .it_value = limit };
+    struct sched_param priority = { .sched_priority = 10 };
+    struct kevent change, result;
+    uint64_t count;
+    int queue = kqueue();
+    CHECK(queue >= 0 && sched_setscheduler(0, SCHED_FIFO, &priority) == 0);
+    CHECK(timerfd_settime(io->timer, 0, &long_wait, NULL) == 0);
+    CHECK(write(io->notify[1], "t", 1) == 1);
+    CHECK(read(io->timer, &count, sizeof(count)) == sizeof(count) && count == 1);
+    EV_SET(&change, io->data[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+    CHECK(write(io->notify[1], "k", 1) == 1);
+    CHECK(kevent(queue, &change, 1, &result, 1, &limit) == 1);
+    CHECK(result.filter == EVFILT_READ && result.ident == (uintptr_t)io->data[0]);
+    CHECK(close(queue) == 0);
+    return NULL;
+}
+
+static void
+wake_realtime_io(void)
+{
+    struct io_pair io;
+    struct itimerspec old, early = { .it_value = { .tv_nsec = 10000000 } };
+    pthread_t thread;
+    char which;
+    CHECK(pipe(io.notify) == 0 && pipe(io.data) == 0);
+    io.timer = timerfd_create(CLOCK_MONOTONIC, 0);
+    CHECK(io.timer >= 0 && pthread_create(&thread, NULL, realtime_io, &io) == 0);
+    CHECK(read(io.notify[0], &which, 1) == 1 && which == 't');
+    CHECK(timerfd_settime(io.timer, 0, &early, &old) == 0);
+    CHECK(old.it_value.tv_sec != 0 || old.it_value.tv_nsec != 0);
+    CHECK(read(io.notify[0], &which, 1) == 1 && which == 'k');
+    CHECK(write(io.data[1], "k", 1) == 1 && pthread_join(thread, NULL) == 0);
+    CHECK(close(io.timer) == 0);
+    for (int i = 0; i < 2; ++i)
+        CHECK(close(io.notify[i]) == 0 && close(io.data[i]) == 0);
 }
 
 static void
@@ -398,6 +448,8 @@ main(int argc, char **argv)
     }
     puts("pthread probe started");
     thread_arguments();
+    if (geteuid() == 0)
+        wake_realtime_io();
     local = 99;
     CHECK(sem_init(&ready, 0, 0) == 0);
     CHECK(pthread_rwlock_wrlock(&access_lock) == 0);

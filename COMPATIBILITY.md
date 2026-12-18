@@ -127,13 +127,24 @@ The harness invokes the programs directly and checks each ATF result
 file and exit status. It counts the known FreeBSD PR 211802 mutex
 failure separately. The GENERIC UFS run also recognizes the upstream
 getdirentries invalid-offset expected failure. SwiftBSD must pass that
-case. Skips and unexpected failures fail the suite. The
-complete Kyua suite is outside this selection.
+case. Skips and unexpected failures fail the suite.
+
+The harness runs permission cases under UID and GID 65534. It stages
+the release ATF shell runtime and pthread test helpers on the disposable
+reference volume. For the dynamic loading tests, the reference loader
+maps the missing absolute helper path to the same library extracted from
+the pinned base archive. Guest programs remain unmodified.
+
+Each successful run writes `.build/reference/atf-{swiftbsd,freebsd}-{arm64,amd64}.json`.
+Run `python3 -B Tools/abi/atf.py compare` to compare those four reports
+again. The comparison rejects missing, duplicated or unexpected cases
+and unexplained differences. This selection covers part of FreeBSD's
+Kyua suite.
 
 ## What the syscall tests cover
 
 `make check-native` requires all 414 slots to appear in the combined
-diagnostic guests, then boots stock FreeBSD with the 89 identical
+diagnostic guests, then boots stock FreeBSD with the 93 identical
 programs from the ABI, local IPC, SCTP and pthread volumes.
 
 `make check-reference` runs the ABI probes, the pthread workload and four
@@ -159,7 +170,7 @@ single probe can use many calls, and a successful return can still hide an
 untested error path.
 
 On December 17, `make observe-all` exercised all 414 native FreeBSD 15.2
-slots on both architectures. It combines the 83-program ABI image with
+slots on both architectures. It combines the 87-program ABI image with
 local IPC and SCTP boots, including the stock logging service. All programs
 must pass before a report is accepted. The gate measures entry coverage.
 It records the two indirect traps separately from their decoded operations
@@ -213,10 +224,10 @@ comparison. That test does not run Xfce.
 
 | Area | Exercised behavior and limits |
 | --- | --- |
-| Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Volatile mounts support extended attributes, POSIX.1e ACLs, hard links, FIFOs, device node metadata and handle-based links. Device nodes created outside devfs return EOPNOTSUPP on open. Handles require root. Hard links require owner or root. Descriptor execution is limited to ELF files. Chroot confines pathname and interpreter lookup. |
+| Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Volatile mounts support extended attributes, POSIX.1e ACLs, hard links, FIFOs, device node metadata and handle-based links. Device nodes created outside devfs return EOPNOTSUPP on open. Handles require root. Hard links require owner or root. Path-only descriptors support empty-path lookups. PTY path handles remain unsupported. EVFILT_VNODE covers NOTE_DELETE on volatile files. Descriptor execution is limited to ELF files. Chroot confines pathname and interpreter lookup. |
 | Event queues | `EVFILT_SIGNAL` counts posted signals including ignored and blocked signals. `EVFILT_PROC` supports `NOTE_EXIT` with wait status, including children already in the zombie state. Fork tracking, exec and reap notifications remain unsupported. |
 | SCTP | Four system calls support IPv4 loopback one-to-many sockets, association discovery, record delivery and peeloff in network profiles. Limits include 12 associations, 10 streams and 16 shared 4 KiB records. No external SCTP packets, multihoming or partial reliability. The stock comparison loads `sctp.ko`. |
-| Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover legacy thread creation, atomic credential changes and timer profiling. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
+| Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover session login names, process file and working directory reports, legacy thread creation, atomic credential changes and timer profiling. FIFO and round-robin scheduling require timer preemption. Some socket and event details in file reports remain unavailable. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
 | IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. On package kernels, process-shared semaphores mapped through volatile files use inode generation and byte offset, including across different virtual addresses. System V supports eight segments and eight attachments per process. The package desktop supports 128 POSIX shared memory objects. Both kinds grow within the physical frame budget there. Other profiles limit each object to 8 MiB and support 16 POSIX objects. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
 | Machine-specific operations | amd64 reads and sets per-thread FS and GS bases, including signal return and fork. ARM64 `sysarch(ARM64_GUARD_PAGE)` enforces branch targets on BTI-capable CPUs across fork and protection changes. SwiftBSD leaves the BTI auxiliary-vector bit clear. SVE state is unsupported and `ARM64_GET_SVE_VL` returns `EINVAL`. |
 | Cooperative tracing | Single-threaded children may opt in with `PT_TRACE_ME`. A parent can observe stops with waitpid and pdwait, query thread IDs and exec masks, continue or detach. Descriptor tracing requires `PD_PTRACE_CAP` and `CAP_PTRACE`. Attaching to running processes, memory or register access, stepping and signal injection remain unsupported. |

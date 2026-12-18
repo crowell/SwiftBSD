@@ -500,6 +500,7 @@ struct SystemInfo {
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
         case guest = 0x1040a
         case swapTotal = 0x20400, swapCount = 0x20401, swapInfo = 0x20402, firstSwap = 0x204020000
+        case inotifyEvents = 0x0003_0401_0400
         case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
         case mac = 0x0400_0401, macVersion = 0x0400_0401_0400, macLabeled = 0x0400_0401_0401
         #if MAC_BIBA
@@ -660,6 +661,7 @@ struct SystemInfo {
             case .jailChildLimit: body("security.jail.param.children.max")
             case .jailIPv4: body("security.jail.param.ip4.addr")
             case .jailIPv6: body("security.jail.param.ip6.addr")
+            case .inotifyEvents: body("vfs.inotify.max_queued_events")
             case .rootMountHold: body("vfs.root_mount_hold")
             case .localBase: body("user.localbase")
             case .pagesize: body("hw.pagesize")
@@ -706,6 +708,7 @@ struct SystemInfo {
                     if let key = Key(rawValue: id), key.withName({ name.equals($0) }) { return key }
                 }
             }
+            if Key.inotifyEvents.withName({ name.equals($0) }) { return .inotifyEvents }
             if Key.rootMountHold.withName({ name.equals($0) }) { return .rootMountHold }
             if Key.localBase.withName({ name.equals($0) }) { return .localBase }
             if name.equals("vm.swap_total") { return .swapTotal }
@@ -807,7 +810,7 @@ struct SystemInfo {
                  .smpMaxID, .smpMaxCPUs, .smpActive, .smpCPUs, .smpThreads, .smpCores,
                  .pidMax, .osreldate, .maxProc, .maxFiles,
                  .msgmni, .msgmnb, .msgtql, .msgmax, .msgssz, .msgseg,
-                 .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
+                 .inotifyEvents, .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
             default: body(3, "A")
             }
         }
@@ -994,6 +997,7 @@ struct SystemInfo {
              .dropRedirect, .logRedirect, .forward, .sourceRoute, .acceptSource, .arpProxy:
             return number(key.fixedSetting ?? 0)
         #endif
+        case .inotifyEvents: return number(UInt64(DescriptorCapacity.events))
         case .rootMountHold: return string("")
         case .localBase: return string("/usr/local")
         case .secureLevel: return number(0xffff_ffff) // -1, securelevels disabled

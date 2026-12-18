@@ -283,6 +283,14 @@ struct Scheduler {
             guard pid > 0, pid <= slots.count, let target = slots.span[Int(pid) - 1],
                   current.process.jid == 0 || target.process.jid == current.process.jid else { return nil }
             return target.process.info.image
+        }, files: { pid, cwdOnly in
+            if pid == current.process.pid { return current.process.fs.processFiles(r, cwdOnly: cwdOnly) }
+            guard pid > 0, pid <= slots.count, let target = slots.span[Int(pid) - 1],
+                  current.process.jid == 0 || target.process.jid == current.process.jid else { return .error(3) }
+            if case .zombie = target.state { return .error(3) }
+            guard current.process.credentials.canDebug(target.process.credentials),
+                  current.process.fs.sameRoot(as: target.process.fs) else { return .error(1) }
+            return target.process.fs.processFiles(r, cwdOnly: cwdOnly)
         }) { rows, peers, includeThreads in
             for i in 0..<slots.count where current.process.jid == 0 || slots.span[i]?.process.jid == current.process.jid {
                 rows[i] = slots.span[i]?.record(running: false, includeThreads: includeThreads)
@@ -343,13 +351,19 @@ struct Scheduler {
         let pid = parent.process.pid
         var count: UInt64 = 1
         var candidates: UInt64 = 0
+        // A reaped leader's slot may be empty while the session or group
+        // still has members. Never give a new process that live identity.
+        func reserved(_ id: UInt64) -> UInt64 { id == 0 ? 0 : 1 << (id - 1) }
+        var identities = reserved(parent.process.session) | reserved(parent.process.group)
         for i in 0..<slots.count {
             if let uid = slots[i]?.process.uid {
+                identities |= reserved(slots[i]!.process.session) | reserved(slots[i]!.process.group)
                 if uid == parent.process.uid { count += 1 }
             } else if i > root && i + 1 != pid {
                 candidates |= 1 << i
             }
         }
+        candidates &= ~identities
         guard count < parent.process.resources.processLimit, candidates != 0 else { return .error(35) }
         if let i = UserSpace.firstAvailableTableSlot(candidates) {
             let prepared = spawning ? UserSpace.reserveProcess(i) : UserSpace.clone(into: i)
@@ -1490,7 +1504,7 @@ struct Scheduler {
                 }
                 if !retrying && r.x2 != 0 { wakeIO() }
                 guard let check else {
-                    task.state = .io(nil)
+                    task.state = .io(.kevent(console: task.process.fs.pollConsole))
                     task.retry = true
                     return
                 }
@@ -1592,8 +1606,11 @@ struct Scheduler {
                     } else if task.process.fs.shouldBlock(r) {
                         // Capture the original wait channel before a peer
                         // can close or replace the descriptor number.
-                        let pipe = task.process.fs.waitingOnPipe(r)
-                        task.state = .io(pipe ? (r.x8 == 3 || r.x8 == 120 ? .read : .write) : nil)
+                        if task.process.fs.waitingOnPipe(r) {
+                            task.state = .io(r.x8 == 3 || r.x8 == 120 ? .read : .write)
+                        } else {
+                            task.state = .io(task.process.fs.waitingOnConsole(r) ? .console : nil)
+                        }
                         task.retry = true
                         return
                     }
@@ -2085,15 +2102,11 @@ extension Scheduler {
 
     private static func ioReady(_ now: UInt64, _ deadline: UInt64?, _ earliest: inout UInt64?,
                                 _ inputReady: inout Bool?, _ reason: ProcessInfo.IOWaitReason?) -> Bool {
-        // Keep periodic device servicing for network and graphics, but
-        // queued console commands must not spin unrelated pollers or pipes.
+        // Keep periodic device servicing for network and graphics. Only
+        // explicit UART waiters may retry for queued terminal input, or a
+        // real-time waiter can starve the task that would unblock it.
         if inputReady == nil { inputReady = TerminalDevice.ready() != 0 }
-        if inputReady == true {
-            switch reason {
-            case nil, .select(console: true): return true
-            default: break
-            }
-        }
+        if inputReady == true && reason?.watchesConsole == true { return true }
         guard let deadline else { return false }
         if deadline <= now { return true }
         earliest = min(earliest ?? deadline, deadline)

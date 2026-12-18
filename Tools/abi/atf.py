@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import runpy
@@ -152,7 +153,19 @@ LIBRT = {
     "rt_sem": ("basic child timedwait clockwait_monotonic_absolute clockwait_monotonic_relative "
                "clockwait_absolute_intr_remaining clockwait_relative_intr_remaining"),
 }
+FILE = {
+    # path_ioctl also requires /dev/mem. The native opath probe
+    # checks the descriptor and device restrictions using /dev/null.
+    "path": ("path_access path_aio path_capsicum path_capsicum_empty path_directory "
+             "path_empty path_empty_root path_event path_fcntl path_fexecve path_fifo path_funlinkat "
+             "path_io path_lock path_pipe_fstatat path_rights path_unix path_unlinked"),
+}
 KERN = {
+    "inotify": ("inotify_capsicum inotify_coalesce inotify_mask_create inotify_devfs "
+                "inotify_queue_overflow inotify_event_access_file inotify_event_access_dir "
+                "inotify_event_attrib inotify_event_close_nowrite inotify_event_close_write "
+                "inotify_event_create inotify_event_delete inotify_event_delete_ignored "
+                "inotify_event_move inotify_event_move_dir inotify_event_open"),
     "kern_descrip": "dup2__simple dup2__ebadf_when_2nd_arg_out_of_range",
     "getdirentries": ("getdirentries_ok getdirentries_ebadf getdirentries_efault "
                       "getdirentries_einval getdirentries_enoent getdirentries_enotdir"),
@@ -177,6 +190,7 @@ KERN_PROCESS = {
     "basic_signal": "signal_test",
     "pdeathsig": "arg_validation fork_no_inherit exec_inherit signal_delivered",
     "exterr_test": "gettext_extended gettext_noextended gettext_noextended_after_extended",
+    "sysctl_kern_proc": "sysctl_kern_proc_cwd sysctl_kern_proc_filedesc",
     "sys_getrandom": "getrandom_count getrandom_fault getrandom_randomness",
     "kill_zombie": "kill_zombie",
     "sigaltstack": "ss_onstack",
@@ -202,7 +216,7 @@ PIPE = {
 GROUPS = (("lib/libc/sys", LIBC), ("lib/libc/c063", C063), ("lib/libthr", LIBTHR),
           ("lib/libthr", LIBTHR_SHELL), ("lib/libthr/dlopen", LIBTHR_DSO),
           ("lib/librt", LIBRT), ("sys/kern", KERN), ("sys/kern", KERN_PROCESS),
-          ("sys/kern/pipe", PIPE))
+          ("sys/kern/pipe", PIPE), ("sys/file", FILE))
 CASES = {name: cases for _, group in GROUPS for name, cases in group.items()}
 if len(CASES) != sum(len(group) for _, group in GROUPS):
     raise ValueError("Two upstream test binaries share a guest name")
@@ -212,6 +226,7 @@ if len(CASES) != sum(len(group) for _, group in GROUPS):
 # mkdir_perm and unlink_perm require a writable root. The native chroot
 # probe checks both in a disposable tree on the writable test volume.
 UNPRIVILEGED = {
+    "path": "path_directory_not_root path_empty_not_root",
     "access": "access_access",
     "chroot": "chroot_perm",
     "getlogin": "setlogin_perm",
@@ -257,6 +272,75 @@ def programs(cpu, directory):
     if requested:
         raise ValueError(f"Missing ATF programs {requested}")
     return found
+
+
+def case_names():
+    names = [f"{program}:{case}" for group in (CASES, UNPRIVILEGED)
+             for program, cases in group.items() for case in cases.split()]
+    if not UNPRIVILEGED.keys() <= CASES.keys() or len(names) != len(set(names)):
+        raise ValueError("Missing unprivileged test binary or duplicate ATF case")
+    return set(names)
+
+
+def results(data, *, ufs=False):
+    # Check the host manifest independently of the runner baked into the
+    # guest. An old image can otherwise satisfy its own older total.
+    expected = case_names()
+    found = {}
+    for line in data.decode(errors="replace").splitlines():
+        if not line.startswith("ATF ") or " passed, " in line:
+            continue
+        fields = line.split(" ", 3)
+        if len(fields) != 4:
+            raise ValueError(f"Malformed ATF result {line!r}")
+        _, name, status, outcome = fields
+        if name in found or name not in expected:
+            raise ValueError(f"Repeated or unknown ATF case {name}")
+        if status != "0":
+            raise ValueError(f"Failed ATF program {line}")
+        if outcome == "passed":
+            found[name] = outcome
+        elif (outcome.startswith("expected_failure: ") and
+              ((name == "mutex:mutexattr2" and "PR # 211802" in outcome) or
+               (ufs and name == "getdirentries:getdirentries_einval" and
+                "incorrectly returns 0 instead of EINVAL on ufs:" in outcome))):
+            found[name] = "expected_failure"
+        else:
+            raise ValueError(f"Unexpected ATF result {line}")
+    missing = expected - found.keys()
+    if missing:
+        raise ValueError(f"Missing ATF results {sorted(missing)}")
+    return found
+
+
+def report(cpu, kernel):
+    return reference.CACHE / f"atf-{kernel}-{cpu}.json"
+
+
+def record(cpu, kernel, data):
+    rows = results(data, ufs=kernel == "freebsd")
+    reference.CACHE.mkdir(exist_ok=True, parents=True)
+    report(cpu, kernel).write_text(json.dumps(rows, indent=2, sort_keys=True) + "\n")
+
+
+def compare():
+    runs = {(cpu, kernel): json.loads(report(cpu, kernel).read_text())
+            for cpu in TESTS for kernel in ("swiftbsd", "freebsd")}
+    names = case_names()
+    if any(run.keys() != names for run in runs.values()):
+        raise ValueError("ATF suite changed. Rerun all four guests with make check-atf")
+    for name in sorted(names):
+        values = {key: run[name] for key, run in runs.items()}
+        if set(values.values()) == {"passed"}:
+            continue
+        if name == "mutex:mutexattr2" and set(values.values()) == {"expected_failure"}:
+            continue
+        if name == "getdirentries:getdirentries_einval" and all(
+                result == ("expected_failure" if kernel == "freebsd" else "passed")
+                for (_, kernel), result in values.items()):
+            continue
+        raise ValueError(f"Different ATF results for {name} {values}")
+    print(f"Compared {len(names)} ATF cases on both CPUs and both kernels")
 
 
 def filename(name):
@@ -399,26 +483,37 @@ def stock(cpu, directory, args):
             add("run.sh", b"\n".join(script) + b"\n")
         argv = reference.command(cpu, qemu, firmware, disk, path, args.accel)
         log = reference.CACHE / f"atf-{cpu}.log"
-        data = reference.run(cpu, argv, log, timeout=480)
+        # inotify_queue_overflow creates 16,385 files at the release
+        # defaults. A 64 MiB UFS volume runs out of inodes first.
+        data = reference.run(cpu, argv, log, volume_mib=384, timeout=480)
         for line in data.splitlines():
             if line.startswith(b"ATF "):
                 print(line.decode(errors="replace"))
         if b"ATF-EXIT 0" not in data.splitlines() or b"atf probe passed" not in data.splitlines():
             raise SystemExit(f"Upstream ATF failed, see {log}")
+        record(cpu, "freebsd", data)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("build", "fetch", "stock", "run"))
-    parser.add_argument("cpu", choices=TESTS)
+    parser.add_argument("mode", choices=("build", "fetch", "stock", "run", "compare"))
+    parser.add_argument("cpu", choices=TESTS, nargs="?")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--accel", choices=("hvf", "tcg", "auto"), default="auto")
     args, rest = parser.parse_known_args()
+    if args.mode == "compare":
+        if args.cpu or rest:
+            parser.error("compare reads the four saved result files")
+        compare()
+        return
     cpu = args.cpu
+    if not cpu:
+        parser.error("specify arm64 or amd64")
     directory = reference.BUILD if cpu == "arm64" else reference.BUILD / "x86_64"
     if args.mode == "run":
         guest = runpy.run_path(str(ROOT / "Tests/threads.py"))
-        guest["run"](rest, (("atf", None),), timeout=420)
+        data = guest["run"](rest, (("atf", None),), timeout=600)
+        record(cpu, "swiftbsd", data)
         return
     if rest:
         parser.error(f"Unexpected arguments {rest}")

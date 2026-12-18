@@ -31,7 +31,11 @@ enum MessageCapacity {
     static let perQueue: UInt64 = 2048
 }
 
+// One slot is reserved for the IN_Q_OVERFLOW record.
+typealias InotifySlots<Element> = InlineArray<33, Element>
+
 enum DescriptorCapacity {
+    static let events = InotifySlots<UInt8>(repeating: 0).count - 1
     static let perProcess = DescriptorSlots<UInt8>(repeating: 0).count
     static let system = OpenFileSlots<UInt8>(repeating: 0).count
 }

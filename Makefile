@@ -492,6 +492,7 @@ smoke-atf-x86_64:
 check-atf: smoke-atf smoke-atf-x86_64
 	python3 -B Tools/abi/atf.py stock arm64 $(REFERENCE_FLAGS)
 	python3 -B Tools/abi/atf.py stock amd64 $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/atf.py compare
 
 .PHONY: smoke-abi smoke-abi-x86_64 check-abi
 .build/abi.img: Tests/threads.py $(wildcard Tests/abi/*.c Tests/abi/*.h) Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue

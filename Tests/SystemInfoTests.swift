@@ -89,6 +89,9 @@ struct SystemInfoTests {
             precondition(SystemInfo.call(r, uid: 1001) == .value(0))
             precondition(UserSpace.word(64) == 4 && UserSpace.word(128) == 0xffff_ffff_0000_0000)
         }
+        UserSpace.put(128, 0)
+        precondition(SystemInfo.call(named("vfs.inotify.max_queued_events")) == .value(0))
+        precondition(UserSpace.word(64) == 4 && UserSpace.word(128) == DescriptorCapacity.events)
         for (name, value) in [("kern.vm_guest", "none\0"), ("user.localbase", "/usr/local\0"), ("vfs.root_mount_hold", "\0"),
                               ("kern.version", "FreeBSD 15.2-RELEASE (SwiftBSD)\0")] {
             precondition(SystemInfo.call(named(name)) == .value(0))

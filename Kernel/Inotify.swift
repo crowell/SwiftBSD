@@ -16,8 +16,15 @@ struct Inotify {
             mask & (add | createOnly) != (add | createOnly)
     }
 
+    // devfs accepts watches but never publishes device I/O activity.
+    // Keep the identity space disjoint from volatile files and roots.
+    enum Subject: Equatable {
+        case entry(Int)
+        case devfs(UInt64)
+    }
+
     private struct Watch {
-        let node: Int
+        let node: Subject
         let id: UInt32
         var mask: UInt32
     }
@@ -49,18 +56,18 @@ struct Inotify {
         fileprivate var active = false
         private var watches = InlineArray<24, Watch?>(repeating: nil)
         private var nextID: UInt32 = 1
-        private var records = InlineArray<33, Record>(repeating: Record())
+        private var records = InotifySlots<Record>(repeating: Record())
         private var head = 0
         private(set) var count = 0
         private(set) var bytes: UInt64 = 0
         private(set) var revision: UInt64 = 0
 
         fileprivate func pins(_ node: Int) -> Bool {
-            for i in 0..<watches.count where watches.span[i]?.node == node { return true }
+            for i in 0..<watches.count where watches.span[i]?.node == .entry(node) { return true }
             return false
         }
 
-        mutating func watch(_ node: Int, _ mask: UInt32) -> ResultCode {
+        mutating func watch(_ node: Subject, _ mask: UInt32) -> ResultCode {
             var empty: Int?
             for i in 0..<watches.count {
                 guard var watch = watches[i] else { empty = i; continue }
@@ -105,7 +112,7 @@ struct Inotify {
         fileprivate mutating func send(_ node: Int, _ event: UInt32, name: borrowing TemporaryFile.Name,
                                        cookie: UInt32) {
             for i in 0..<watches.count {
-                guard let watch = watches[i], watch.node == node else { continue }
+                guard let watch = watches[i], watch.node == .entry(node) else { continue }
                 let matches = watch.mask & event != 0
                 if matches {
                     enqueue(Record(id: watch.id, mask: event, cookie: cookie, name: copy name))

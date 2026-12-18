@@ -346,6 +346,8 @@ struct TemporaryFile {
 
 struct Filesystem {
     private static let motd = "Welcome to SwiftBSD.\n"
+    private static let pathFlag: UInt32 = 0x0040_0000 // O_PATH
+    private static let emptyPath: UInt32 = 0x0200_0000 // O_EMPTY_PATH
     private static let closeOnFork: UInt32 = 0x0800_0000
     private static let closeOnExec: UInt32 = 0x0010_0000
 
@@ -1336,6 +1338,7 @@ struct Filesystem {
         }) else { return .error(14) }
         guard fd >= 0 && fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot) else { return .error(9) }
+        guard !file.pathOnly else { return .error(9) }
         let type = (flags >> 32) & 0xffff
         guard (1...3).contains(type) else { return .error(22) }
         guard let key = AdvisoryLock(file.node, exclusive: type == 3) else { return .error(9) }
@@ -1375,7 +1378,10 @@ struct Filesystem {
         var flags: UInt32
         // O_SEARCH and O_EXEC are the same bit. Neither grants read
         // access even though O_ACCMODE alone looks like O_RDONLY.
-        var readable: Bool { flags & 0x40000 == 0 && flags & 3 != 1 }
+        var pathOnly: Bool { flags & Filesystem.pathFlag != 0 }
+        var readable: Bool { !pathOnly && flags & 0x40000 == 0 && flags & 3 != 1 }
+        // FKQALLOWED reuses O_RESOLVE_BENEATH internally after lookup.
+        var pathEvents: Bool { flags & 0x0080_0000 != 0 }
         var fifo: Pipes.FIFO?
         var stream: Bool { fifo != nil || node.stream }
         var jailOwner = false
@@ -1717,9 +1723,11 @@ struct Filesystem {
         }
 
         mutating func removing(_ i: Int, replacing: Bool = false) {
-            guard notify.active != 0, !Self.onDisk(i) else { return }
-            let directory = volume[i].isDirectory
+            guard !Self.onDisk(i) else { return }
             let inode = volume[i].linked ?? i
+            if volume[inode].opens != 0 && Kqueue.deleted(inode) { notify.wake = true }
+            guard notify.active != 0 else { return }
+            let directory = volume[i].isDirectory
             if !directory { notify.send(inode, Inotify.attrib, directory: false) }
             if volume[inode].links == 1 { notify.send(inode, Inotify.deleteSelf, directory: directory) }
             if !replacing {
@@ -2333,6 +2341,13 @@ struct Filesystem {
                     table.files[slot]?.references -= 1
                     return
                 }
+                // O_PATH pins the inode without opening a device, FIFO or
+                // ordinary file. Never invoke a device close or emit IN_CLOSE.
+                if file.pathOnly {
+                    if let i = file.node.temporaryIndex { table.unpin(i) }
+                    table.files[slot] = nil
+                    return
+                }
                 if let i = file.node.watchIndex {
                     table.report(i, file.flags & 3 == 0 ? Inotify.closeRead : Inotify.closeWrite)
                 }
@@ -2451,12 +2466,12 @@ struct Filesystem {
     // The caller checks descriptor and description capacity before any
     // operation that can create or truncate a file.
     private mutating func install(_ node: Node, flags: UInt32, at fd: Int, slot: Int,
-                                  lock: AdvisoryLock? = nil, chargeUID: UInt64 = 0) {
+                                  lock: AdvisoryLock? = nil, chargeUID: UInt64 = 0, pathEvents: Bool = false) {
         Table.access { table in
             if let i = node.temporaryIndex {
                 table.volume[i].opens += 1
             }
-            if node == .console && serialGeneration != table.serialGeneration {
+            if node == .console && flags & Self.pathFlag == 0 && serialGeneration != table.serialGeneration {
                 // Discard old line input and terminal control, preserving
                 // the process session for a fresh TIOCSCTTY.
                 let session = line.session
@@ -2464,7 +2479,8 @@ struct Filesystem {
                 line.session = session
                 serialGeneration = table.serialGeneration
             }
-            table.files[slot] = File(node: node, flags: flags & 0x4000f,
+            let status = (flags & (Self.pathFlag | 0x4000f)) | (pathEvents ? 0x0080_0000 : 0)
+            table.files[slot] = File(node: node, flags: status,
                                      chargeUID: UInt32(truncatingIfNeeded: chargeUID), lock: lock)
         }
         descriptors[fd] = Descriptor(slot: slot, closeOnExec: flags & Self.closeOnExec != 0,
@@ -2557,6 +2573,11 @@ struct Filesystem {
     #endif
 
     func hasDescriptor(_ fd: UInt64) -> Bool { node(Int(fd & 0xffff_ffff)) != nil }
+
+    func pathOnly(_ fd: Int) -> Bool {
+        guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd] else { return false }
+        return Table.file(handle.slot)?.pathOnly == true
+    }
 
     private func node(_ fd: Int) -> Node? {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd] else { return nil }
@@ -3826,13 +3847,14 @@ struct Filesystem {
             if directory, let e = moveError(other, to: destination, uid: uid) { return .error(e) }
         }
         Table.access { table in
-            guard table.notify.active > 0, !Table.onDisk(index) else { return }
-            table.moving(index, to: parent, name: name)
-            if let replaced {
-                if exchange {
+            guard !Table.onDisk(index) else { return }
+            if table.notify.active > 0 {
+                table.moving(index, to: parent, name: name)
+                if exchange, let replaced {
                     table.moving(replaced, to: table.volume[index].parent, name: table.volume[index].name)
-                } else { table.removing(replaced, replacing: true) }
+                }
             }
+            if !exchange, let replaced { table.removing(replaced, replacing: true) }
         }
         Table.edit(index, changingName: true, replacing: replaced) { volume in
             if !Table.onDisk(index), let now = FileTime.now {
@@ -4079,7 +4101,7 @@ struct Filesystem {
     private func flock(_ fd: Int, _ how: UInt64) -> ResultCode {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot) else { return .error(9) }
-        guard let request = AdvisoryLock(file.node, exclusive: how & 2 != 0) else { return .error(45) }
+        guard !file.pathOnly, let request = AdvisoryLock(file.node, exclusive: how & 2 != 0) else { return .error(45) }
         let slot = handle.slot
         return Table.access { table in
             // sys_flock gives LOCK_UN precedence, then LOCK_EX, then LOCK_SH.
@@ -4160,7 +4182,12 @@ struct Filesystem {
         // O_NOCTTY, O_DIRECTORY, O_CLOEXEC, O_VERIFY, O_SHLOCK and O_EXLOCK.
         // FreeBSD cp -R confines every destination open to the original
         // dirfd. O_RESOLVE_BENEATH applies to lookup, not the open file.
-        guard flags & 3 != 3, flags & ~0x08b6_8f3f == 0 else { return .error(22) }
+        let pathOnly = flags & Self.pathFlag != 0
+        let allowEmpty = flags & Self.emptyPath != 0
+        // Only the access mode is ignored. O_EXEC still requires VEXEC.
+        let flags = pathOnly ? flags & ~3 : flags
+        guard flags & 3 != 3, flags & ~(0x08b6_8f3f | Self.pathFlag | Self.emptyPath) == 0,
+              !allowEmpty || flags & 0x200 == 0 else { return .error(22) }
         let search = flags & 0x40000 != 0
         // O_DIRECTORY is independent. On a regular file O_SEARCH
         // requests O_EXEC, including on a newly created file.
@@ -4177,7 +4204,8 @@ struct Filesystem {
             let follow = flags & 0x100 == 0 && flags & 0xa00 != 0xa00
             var sourceFD: Int?
             resolved = UserSpace.string(path, limit: 1024, tooLong: Lookup.error(63)) { name in
-                resolve(name, at: fd, uid: uid, follow: follow, beneath: flags & 0x0080_0000 != 0,
+                resolve(name, at: fd, allowEmpty: allowEmpty, uid: uid, follow: follow,
+                        beneath: flags & 0x0080_0000 != 0,
                         alias: { sourceFD = $0; return true })
             } ?? .error(14)
             if let sourceFD {
@@ -4204,17 +4232,26 @@ struct Filesystem {
         case .found(let node):
             if flags & 0xa00 == 0xa00 { return .error(17) }
             #if NETWORK && LOCAL_SOCKETS
-            if node.mode & 0o170000 == 0o140000 { return .error(45) }
+            if !pathOnly && node.mode & 0o170000 == 0o140000 { return .error(45) }
             #endif
-            if node.isSymlink { return .error(31) } // O_NOFOLLOW
+            if node.isSymlink && (!pathOnly || search) { return .error(31) } // O_NOFOLLOW
             if flags & 0x20000 != 0 && node.directory == nil { return .error(20) }
-            let requested: UInt64 = (search ? 1 : (flags & 3 == 1 ? 0 : 4)) | (flags & 0x403 != 0 ? 2 : 0)
+            // Empty lookups may return pipe and socket descriptions that
+            // are not filesystem nodes and cannot be reopened as vnodes.
+            if allowEmpty && node.mount == 5 { return .error(20) }
+            // A PTY slot can be recycled after hangup. A path-only open
+            // must not pin the live endpoint or reopen its successor.
+            if case .pty = node, pathOnly || allowEmpty { return .error(45) }
+            let requested: UInt64 = pathOnly ? (search ? 1 : 0)
+                : (search ? 1 : (flags & 3 == 1 ? 0 : 4)) | (flags & 0x403 != 0 ? 2 : 0)
             if node.directory != nil && requested & 2 != 0 { return .error(21) }
             if let e = node.access(requested, uid: uid, groups: groups, checkText: true) { return .error(e) }
             // This provider belongs to the pager. Never expose its raw
             // backing or permit ordinary reads/writes of other tasks' data.
             if node == .memoryDisk { return .error(16) }
-            if node == .tty, let pty {
+            if pathOnly {
+                entry = node
+            } else if node == .tty, let pty {
                 guard Pseudoterminal.active(pty) else { return .error(6) }
                 entry = .pty(pty.index, master: false)
                 if let e = entry.access(requested, uid: uid, groups: groups) { return .error(e) }
@@ -4222,6 +4259,18 @@ struct Filesystem {
                 if node == .tty && controllingTTY == nil { return .error(6) }
                 entry = node == .tty ? .console : node
             }
+        }
+        if pathOnly {
+            // path_fileops retains vnode identity for *at, fstat and
+            // fexecve. There is no VOP_OPEN or advisory lock acquisition.
+            if let i = entry.watchIndex { Table.access { $0.report(i, Inotify.open) } }
+            // vn_open clears O_TRUNC after creating a fresh vnode.
+            if flags & 0x400 != 0, case .found = resolved { return .error(22) }
+            let type = entry.mode & 0o170000
+            let events = (type == 0o100000 || type == 0o040000) &&
+                entry.access(4, uid: uid, groups: groups) == nil
+            install(entry, flags: flags, at: target, slot: slot, chargeUID: uid, pathEvents: events)
+            return .value(UInt64(target))
         }
         // Open holds the CPU until install. Test the lock before O_TRUNC
         // so a failed acquisition neither changes the file nor leaks an fd.
@@ -4298,6 +4347,7 @@ struct Filesystem {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot) else { return .error(9) }
         if operation == 0 { return .value(0) }
+        if file.pathOnly { return .error(9) }
         let required: UInt64 = operation & 8 != 0 ? 0x100 : (operation & 1 != 0 ? 14 : 13)
         guard handle.capability.allows(required) else { return .error(93) }
         if operation & 1 != 0 && file.flags & 3 == 0 { return .error(9) }
@@ -4545,9 +4595,15 @@ struct Filesystem {
         case .found(let entry):
             if let e = entry.access(4, uid: uid, groups: groups) { return .error(e) }
             if mask & Inotify.onlyDirectory != 0 && entry.directory == nil { return .error(20) }
-            guard let i = entry.watchIndex, !Table.onDisk(i),
-                  entry.directory != nil || entry.mode & 0o170000 == 0o100000 else { return .error(45) }
-            return Table.access { $0.notify.queues[index].watch(i, mask) }
+            let subject: Inotify.Subject
+            if entry.mount == 2 {
+                subject = .devfs(entry.inode)
+            } else {
+                guard let i = entry.watchIndex, !Table.onDisk(i),
+                      entry.directory != nil || entry.mode & 0o170000 == 0o100000 else { return .error(45) }
+                subject = .entry(i)
+            }
+            return Table.access { $0.notify.queues[index].watch(subject, mask) }
         }
     }
 
@@ -4609,6 +4665,7 @@ struct Filesystem {
         let entry: Node
         switch r.x8 {
         case 349, 350, 352, 354:
+            if (r.x8 == 350 || r.x8 == 352) && pathOnly(fd) { return .error(9) }
             guard let file = node(fd) else { return .error(9) }
             guard file.mount != 5 else { return .error(22) }
             entry = file
@@ -5245,6 +5302,7 @@ struct Filesystem {
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               handle.capability.allows(0, 32),
               let file = Table.file(handle.slot) else { return nil }
+        if file.pathOnly && !file.pathEvents { return nil }
         if case .pty(let i, let master) = file.node {
             return Pseudoterminal.withPair(i) { $0.status(master: master, writing: writing) }
         }
@@ -5293,7 +5351,8 @@ struct Filesystem {
         if !file.stream {
             let size = file.node.size
             let remain = size - min(size, UInt64(file.offset))
-            return Kqueue.Status(data: writing ? 0 : remain, ready: writing || remain > 0)
+            let inode = file.node.temporaryIndex.flatMap { Table.onDisk($0) ? nil : $0 }
+            return Kqueue.Status(data: writing ? 0 : remain, ready: writing || remain > 0, vnode: inode)
         }
         let events: UInt16 = writing ? 4 : 1
         let bits = readiness(fd, events) ?? 0
@@ -5306,6 +5365,7 @@ struct Filesystem {
         guard let file = node(Int(Int32(truncatingIfNeeded: r.x0))) else { return .error(9) }
         guard case .kqueue(let index) = file else { return .error(22) }
         pollTimer = nil
+        pollConsole = false
         let result = Kqueue.call(index, r, wait: &wait, wakeAt: &wakeAt, retry: retry, now: now, hz: hz,
                                  owner: owner, target: target) {
             eventStatus($0, writing: $1)
@@ -5325,7 +5385,7 @@ struct Filesystem {
         if fd < 0 { return 0 }
         guard fd < descriptors.count, let handle = descriptors[fd],
               handle.capability.allows(0, 32),
-              let file = Table.file(handle.slot) else { return 0x20 } // POLLNVAL
+              let file = Table.file(handle.slot), !file.pathOnly else { return 0x20 } // POLLNVAL
         if let fifo = file.fifo { return fifo.poll(events) }
         switch file.node {
         case .revoked: return events & ~UInt16(0x1ff) == 0 ? 0x10 | (events & 0x41) : 0x20
@@ -5403,6 +5463,10 @@ struct Filesystem {
         return interrupted ? .error(4) : .value(total)
     }
 
+    func waitingOnConsole(_ r: UserFrame) -> Bool {
+        r.x8 == 3 && waitingFIFO == nil && node(Int(Int32(truncatingIfNeeded: r.x0))) == .console
+    }
+
     func waitingOnPipe(_ r: UserFrame) -> Bool {
         guard r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 else { return false }
         if waitingFIFO != nil { return true }
@@ -5469,7 +5533,7 @@ struct Filesystem {
         let at = r.x8 == 490 || r.x8 == 491 || r.x8 == 540
         let entry: Node
         if r.x8 == 35 || r.x8 == 123 || r.x8 == 124 {
-            guard let opened = node(fd) else { return .error(9) }
+            guard !pathOnly(fd), let opened = node(fd) else { return .error(9) }
             entry = opened
         } else {
             let flags = at ? UInt32(truncatingIfNeeded: r.x8 == 491 ? r.x4 : r.x3) : 0
@@ -5538,7 +5602,11 @@ struct Filesystem {
         if entry.mount == 4 && Self.dataFailed { return .error(30) }
         #endif
         if entry.mountReadOnly { return .error(30) }
-        guard var attributes = entry.permissions else { return .error(30) }
+        guard var attributes = entry.permissions else {
+            // Fixed devfs entries belong to root. A non-owner fails the
+            // ownership check before attempting a change to their metadata.
+            return .error(entry.device && uid != 0 ? 1 : 30)
+        }
         if r.x8 == 16 || r.x8 == 123 || r.x8 == 254 || r.x8 == 491 {
             let result = attributes.chown(value, at ? r.x3 : r.x2, user: uid, groups: groups)
             if case .error = result { return result }
@@ -5687,7 +5755,7 @@ struct Filesystem {
         }
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
               let file = Table.file(handle.slot) else { return .error(9) }
-        if file.stream && !file.node.device { return .error(29) }
+        if file.pathOnly || (file.stream && !file.node.device) { return .error(29) }
         if allocating && file.flags & 3 == 0 { return .error(9) }
         guard file.node.mode & 0o170000 == 0o100000 else { return .error(19) }
         // Advisory cache hints need no synchronous I/O.
@@ -5792,7 +5860,7 @@ struct Filesystem {
         let entry: Node
         if descriptor {
             if skip { return .value(0) } // futimens exits before getvnode
-            guard let opened = node(fd) else { return .error(9) }
+            guard !pathOnly(fd), let opened = node(fd) else { return .error(9) }
             entry = opened
         } else {
             let follow = r.x8 != 276 && flags & 0x200 == 0
@@ -6102,6 +6170,7 @@ struct Filesystem {
                 }
             }
             switch r.x1 {
+            case 1: return .value(entry.mount == 3 ? UInt64(Int32.max) : 65500) // LINK_MAX
             case 4: return .value(255)  // NAME_MAX
             case 5: return .value(1024) // PATH_MAX
             case 8: return .value(1)    // NO_TRUNC
@@ -6238,7 +6307,8 @@ struct Filesystem {
                 result = .found(entry)
             } else {
                 let follow = r.x8 != 58 && r.x8 != 500 && flags & 0x200 == 0
-                result = lookup(at ? r.x1 : r.x0, at: at ? fd : -100, allowEmpty: flags & 0x4000 != 0,
+                result = lookup(at ? r.x1 : r.x0, at: at ? fd : -100,
+                                allowEmpty: flags & 0x4000 != 0 || r.x8 == 500,
                                 uid: uid, follow: follow, beneath: flags & 0x2000 != 0)
             }
             switch result {
@@ -6295,6 +6365,15 @@ struct Filesystem {
                   let file = Table.file(handle.slot) else { return .error(9) }
             if let fifo = file.fifo, r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 {
                 return transferFIFO(fifo, handle.slot, file.flags, r, mayYield: mayYield)
+            }
+            if file.pathOnly {
+                switch r.x8 {
+                case 6, 41, 90: break
+                case 92 where r.x1 != 4: break
+                case 478: return .error(29) // ESPIPE
+                case 480: return .error(22) // EINVAL
+                default: return .error(9) // EBADF
+                }
             }
             if file.flags & 0x40000 != 0 {
                 switch r.x8 {
@@ -7184,5 +7263,212 @@ extension Filesystem {
             }
             return .error(28)
         }
+    }
+}
+
+// FreeBSD 15.2 LP64 kinfo_file. KERN_PROC_CWD returns one full record.
+// KERN_PROC_FILEDESC trims path padding and aligns each record to 8 bytes.
+// Do not build a per-process array of these 1392-byte records on the stack.
+extension Filesystem {
+    private struct ReportPath {
+        var bytes = InlineArray<1024, UInt8>(repeating: 0)
+        var count = 0
+
+        mutating func set(_ dir: Span<UInt8>, leaf: Span<UInt8> = .init()) {
+            let slash = dir.count > 1 && !leaf.isEmpty
+            let start = dir.count + (slash ? 1 : 0)
+            guard start + leaf.count < bytes.count else { return }
+            for i in 0..<dir.count { bytes[i] = dir[i] }
+            if slash { bytes[dir.count] = 47 }
+            for i in 0..<leaf.count { bytes[start + i] = leaf[i] }
+            count = start + leaf.count
+        }
+    }
+
+    private func reportPath(_ node: Node) -> ReportPath {
+        var path = ReportPath()
+        switch node {
+        case .dir(let dir):
+            if visible(dir) { _ = directoryPath(dir) { path.set($0); return .value(0) } }
+        case .temporary(let i):
+            // Reconstruct the current path after rename. Unlinked files
+            // retain their file ID, but their parent can have been reused.
+            let (parent, name) = Table.withVolume { ($0[i].parent, $0[i].name) }
+            let dir = Directory.temporary(parent)
+            if name.count > 0 && visible(dir) {
+                _ = directoryPath(dir) {
+                    path.set($0, leaf: name.bytes.span.extracting(0..<name.count))
+                    return .value(0)
+                }
+            }
+        case .base(let index):
+            if let parent = node.metadata?.parent, visible(.base(parent)) {
+                _ = BaseImage.path(index) { visiblePath($0) { path.set($0) } }
+            }
+        case .world(let index, _) where root == .root:
+            _ = World.withEntry(index) { name, _ in path.set(name) }
+        default:
+            if root == .root && node.device {
+                let dir: Directory
+                if case .pty(_, false) = node { dir = .pts } else { dir = .dev }
+                dir.visit { name, child in
+                    guard child == node else { return true }
+                    _ = dir.fixedPath { path.set($0, leaf: name) }
+                    return false
+                }
+            }
+        }
+        return path
+    }
+
+    private static func fileDetails(_ node: Node, _ file: File?, into out: inout MutableSpan<UInt8>) {
+        var kind: UInt64 = 1 // KF_TYPE_VNODE
+        switch node {
+        case .process(let i):
+            kind = 11
+            out.put(304, UInt64(i + 1), width: 4)
+        case .event(_, let semaphore):
+            kind = 13
+            out.put(32, file?.counter ?? 0)
+            out.put(40, semaphore ? 1 : 0, width: 4)
+        case .channel(let i, _, _):
+            let socket = Pipes.socketInfo(i)
+            kind = socket == nil ? 3 : 2
+            if let info = socket {
+                out.put(36, 1, width: 4) // AF_LOCAL
+                out.put(40, info.datagram ? 2 : (info.seqpacket ? 5 : 1), width: 4)
+                out.put(332, Pipes.count(i), width: 4)
+            } else {
+                out.put(320, Pipes.count(i), width: 4)
+                out.put(332, Pipes.socketCapacity, width: 4)
+            }
+        case .kqueue: kind = 5
+        case .mq: kind = 7
+        case .shm: kind = 8
+        case .ksem: kind = 9
+        case .pty(let i, true):
+            kind = 10
+            let dev = Node.pty(i, master: false).inode
+            out.put(304, dev, width: 4)
+            out.put(312, dev)
+        case .timer: kind = 14
+        case .notify(let index, _, _):
+            kind = 15
+            let pending = Table.access { ($0.notify.queues[index].count, $0.notify.queues[index].bytes) }
+            out.put(32, UInt64(pending.0))
+            out.put(40, pending.1)
+        case .jail(let ticket, _):
+            kind = 16
+            out.put(32, ticket & 0xfffff, width: 4)
+        case .revoked: kind = 255
+        default:
+            if node.mount == 5 { kind = 2; break } // sockets
+            let mode = node.mode
+            let type: UInt64
+            switch mode & 0o170000 {
+            case 0o100000: type = 1
+            case 0o040000: type = 2
+            case 0o060000: type = 3
+            case 0o020000: type = 4
+            case 0o120000: type = 5
+            case 0o140000: type = 6
+            case 0o010000:
+                type = 7 // KF_VTYPE_VFIFO
+                if file?.fifo != nil { kind = 4 } // O_PATH is still KF_TYPE_VNODE
+            default: type = 255
+            }
+            var links = node.metadata?.links ?? node.directory?.links ?? 1
+            var rdev: UInt64 = node.device ? node.inode : 0
+            if case .temporary(let i) = node {
+                Table.withVolume {
+                    links = UInt64($0[i].links)
+                    if case .device(let number, _) = $0[i].special { rdev = number }
+                }
+            }
+            out.put(32, type, width: 4)
+            out.put(280, links)
+            out.put(288, node.mount)
+            out.put(296, rdev)
+            out.put(304, node.inode)
+            out.put(312, node.size)
+            out.put(320, node.mount, width: 4)
+            out.put(324, rdev, width: 4)
+            out.put(328, mode, width: 2)
+        }
+        out.put(4, kind, width: 4)
+        // An omitted protocol-specific payload is not a valid snapshot.
+        switch kind {
+        case 1, 3, 4, 10, 11, 13, 15, 16: out.put(336, 1, width: 2) // KF_ATTR_VALID
+        default: break
+        }
+    }
+
+    func sameRoot(as other: borrowing Filesystem) -> Bool { root == other.root }
+
+    func processFiles(_ r: UserFrame, cwdOnly: Bool) -> ResultCode {
+        let capacity: UInt64
+        if r.x2 != 0 {
+            guard let limit = UserSpace.read(r.x3, 8, { Self.fileWord($0, 0) }) else { return .error(14) }
+            capacity = limit
+        } else { capacity = .max }
+        var used: UInt64 = 0
+        var failure: UInt64?
+        func emit(_ node: Node, fd: Int, file: File? = nil, rights: Capability? = nil) {
+            guard failure == nil else { return }
+            let path = reportPath(node)
+            let size = cwdOnly ? 1392 : (368 + path.count + 8) & ~7
+            guard UInt64(size) <= capacity - used else { failure = 12; return }
+            if r.x2 != 0 {
+                let (address, wrapped) = r.x2.addingReportingOverflow(used)
+                guard !wrapped, UserSpace.write(address, UInt64(size), { out in
+                    out.update(repeating: 0)
+                    out.put(0, UInt64(size), width: 4)
+                    out.put(8, UInt64(truncatingIfNeeded: fd), width: 4)
+                    out.put(12, UInt64(truncatingIfNeeded: file?.references ?? -1), width: 4)
+                    var flags: UInt64 = fd == -6 ? 3 : 1
+                    if let file {
+                        flags = file.readable ? 1 : 0
+                        if file.flags & 3 != 0 { flags |= 2 }
+                        if file.flags & 8 != 0 { flags |= 4 }
+                        if file.flags & 4 != 0 { flags |= 0x20 }
+                        if file.flags & 0x40000 != 0 { flags |= 0x4000 }
+                        if file.lock != nil { flags |= 0x80 }
+                    }
+                    out.put(16, flags, width: 4)
+                    out.put(24, UInt64(truncatingIfNeeded: file?.offset ?? -1))
+                    Self.fileDetails(node, file, into: &out)
+                    Capability.export(rights, into: &out, at: 344)
+                    for i in 0..<path.count { out[368 + i] = path.bytes[i] }
+                }) else { failure = 14; return }
+            }
+            used += UInt64(size)
+        }
+        if !cwdOnly {
+            if let textSlot, let image = Table.access({ $0.images[textSlot] }) {
+                switch image {
+                case .temporary(let i): emit(.temporary(i), fd: -5)
+                case .immutable(let inode):
+                    if let node = imageNode(inode, uid: 0) { emit(node, fd: -5) }
+                }
+            }
+            if controllingTTY != nil {
+                if let pty { emit(.pty(pty.index, master: false), fd: -6) }
+                else { emit(.console, fd: -6) }
+            }
+        }
+        emit(.dir(cwd), fd: -1)
+        if !cwdOnly {
+            emit(.dir(root), fd: -2)
+            for fd in 0..<descriptors.count {
+                guard failure == nil else { break }
+                guard let handle = descriptors[fd], let file = Table.file(handle.slot) else { continue }
+                emit(file.node, fd: fd, file: file, rights: handle.capability)
+            }
+        }
+        if failure == nil || failure == 12 {
+            guard UserSpace.write(r.x3, 8, { $0.put(0, used) }) else { return .error(14) }
+        }
+        if let failure { return .error(failure) }
+        return .value(0)
     }
 }

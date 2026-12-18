@@ -22,6 +22,13 @@ struct Capability {
     // immutable lists in a shared bank, so fork never copies a 2 KiB list.
     private var ioctls: UInt8 = 0
 
+    // KERN_PROC_FILEDESC also exports these words. Pseudo descriptors
+    // have no rights but still carry both ABI index tags.
+    static func export(_ rights: Capability?, into out: inout MutableSpan<UInt8>, at offset: Int) {
+        out.put(offset, (rights?.first ?? 0) | firstTag)
+        out.put(offset + 8, UInt64(rights?.second ?? 0) | secondTag)
+    }
+
     // pdfork and pdopenpid require explicit PD_PTRACE_CAP opt-in.
     mutating func removeTraceRight() { second &= ~(1 << 24) }
 
@@ -83,8 +90,7 @@ struct Capability {
                 guard UInt32(truncatingIfNeeded: r.x0) == 0 else { return .error(22) }
                 guard valid else { return .error(9) }
                 return UserSpace.write(r.x2, 16) {
-                    $0.put(0, rights.first | Capability.firstTag)
-                    $0.put(8, UInt64(rights.second) | Capability.secondTag)
+                    Capability.export(rights, into: &$0, at: 0)
                 } ? .value(0) : .error(14)
             case 533:
                 guard let version = UserSpace.read(r.x1, 8, { $0[7] >> 6 }) else { return .error(14) }

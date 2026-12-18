@@ -13,12 +13,50 @@
     fprintf(stderr, "login line %d (%s), errno %d\n", __LINE__, #x, errno); \
     return 1; } } while (0)
 
+// A reaped process group's leader cannot lend its PID to a new session.
+static int
+group_lifetime(void)
+{
+    int gate[2], hold[2], status;
+    CHECK(pipe(gate) == 0);
+    pid_t leader = fork();
+    CHECK(leader >= 0);
+    if (leader == 0) {
+        char byte;
+        close(gate[1]);
+        _exit(read(gate[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    CHECK(setpgid(leader, leader) == 0);
+    CHECK(pipe(hold) == 0);
+    pid_t member = fork();
+    CHECK(member >= 0);
+    if (member == 0) {
+        char byte;
+        close(gate[0]);
+        close(gate[1]);
+        close(hold[1]);
+        _exit(read(hold[0], &byte, 1) == 0 && getpgrp() == leader ? 0 : 1);
+    }
+    CHECK(setpgid(member, leader) == 0);
+    CHECK(close(gate[0]) == 0 && write(gate[1], "x", 1) == 1);
+    CHECK(waitpid(leader, &status, 0) == leader && status == 0);
+    pid_t next = fork();
+    CHECK(next >= 0);
+    if (next == 0)
+        _exit(getpid() != leader && setsid() == getpid() ? 0 : 1);
+    CHECK(close(gate[1]) == 0 && close(hold[0]) == 0 && close(hold[1]) == 0);
+    CHECK(waitpid(next, &status, 0) == next && status == 0);
+    CHECK(waitpid(member, &status, 0) == member && status == 0);
+    return 0;
+}
+
 static int
 verify(void)
 {
     char login[MAXLOGNAME + 1];
     const char name[] = "0123456789abcdefghijklmnopqrstuv";
     CHECK(sizeof(name) == MAXLOGNAME);
+    CHECK(group_lifetime() == 0);
     CHECK(setlogin("first") == 0);
     pid_t pid = fork();
     CHECK(pid >= 0);

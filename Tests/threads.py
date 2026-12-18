@@ -221,6 +221,7 @@ def run(argv, probes=THREADS, *, workers=0, timeout=180):
         verify_links(output)
     if code or not sent or missing:
         raise SystemExit(f"Guest checks failed (QEMU status {code}, missing {missing})")
+    return bytes(output)
 
 
 if __name__ == "__main__":

@@ -311,6 +311,20 @@ The scheduler rotates runnable threads inside each process while sharing
 its page tables, descriptors and credentials. Ordinary profiles have 64
 extra thread contexts. Xfce has 384. The scheduler limits peer scans
 to the highest occupied slot and shrinks the range when threads exit.
+When hardware timer preemption is available, the scheduler supports
+SCHED_FIFO and SCHED_RR for privileged callers. It scans real-time
+threads only while one exists. Higher priorities run first. Equal
+priorities use arrival order, with round-robin threads rotating after
+10 ms even when they make frequent system calls. Blocking and explicit
+yields release the processor. Serial input wakes readers and event
+waiters watching the console. Other blocked threads keep their own
+deadlines and wake conditions.
+
+A process inherits its login name across fork. A successful setlogin
+updates every member of its session, while setsid keeps an independent
+copy. The allocator reserves live session and process group IDs even
+after the original leader exits.
+
 The implemented libthr subset includes private waits and wakes, mutex and
 reader/writer locks, condition variables, semaphores, TLS, directed signals,
 suspend and wake, creation, exit and join. Process-shared locks,

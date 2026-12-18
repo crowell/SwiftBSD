@@ -73,9 +73,14 @@ main(void)
     ERROR(rename(file, "/tmp/mnt-out"), EXDEV);
     ERROR(link(file, "/tmp/mnt-out"), EXDEV);
     ERROR(unmount(dir, 0), EBUSY);
+    int pathfd = open(file, O_PATH);
+    CHECK(pathfd >= 0);
     CHECK(unlink(file) == 0);
     ERROR(unmount(dir, 0), EBUSY);
     CHECK(close(fd) == 0);
+    ERROR(unmount(dir, 0), EBUSY);
+    CHECK(fstatfs(pathfd, &view) == 0 && !memcmp(&view.f_fsid, &current.f_fsid, sizeof(fsid_t)));
+    CHECK(close(pathfd) == 0);
     CHECK(mkdir(file, 0700) == 0 && chdir(file) == 0);
     ERROR(unmount(dir, 0), EBUSY);
     char cwd[128];

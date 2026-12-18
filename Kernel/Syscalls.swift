@@ -251,6 +251,7 @@ struct Process {
         let requested = r.x2 & 0xffff_ffff
         let prot: UInt64 = requested == 2 ? 3 : requested
         let fd = r.x4 & 0xffff_ffff
+        if fd != 0xffff_ffff && fs.pathOnly(Int(fd)) { return .error(19) } // ENODEV
         if !guardAllocated, r.x0 == 0x07df_f000, r.x1 == 4096, prot == 0,
            flags == 0x1000, fd == 0xffff_ffff, r.x5 == 0 {
             guardAllocated = true

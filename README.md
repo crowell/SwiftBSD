@@ -473,6 +473,7 @@ temporary services to host loopback and resolve a test name inside the guest.
 | `make check-abi` | FreeBSD libc probes in [Tests/abi](Tests/abi) on both CPUs |
 | `make check-ipc` | Descriptor passing, directory-relative local sockets, pseudoterminal I/O, foreground signals and a real shell |
 | `make check-reference REFERENCE_FLAGS=--fetch` | Run the same ABI, pthread and IPC binaries on both SwiftBSD guests and stock FreeBSD 15.2 GENERIC on both CPUs. Omit the fetch flag after caching the images. |
+| `make fetch-atf && make check-atf REFERENCE_FLAGS=--fetch` | Run release ATF programs and compare each case across SwiftBSD and FreeBSD 15.2 GENERIC on both architectures. |
 | `make observe-abi` | Record native calls reached by the ABI workload and distinguish successful returns, errors and unsupported operations |
 | `make check-stack` | Check fixed Swift stack frames in both desktop kernel objects |
 | `make check-vm-xfce`, `make check-vm-packages` | Copy-on-write isolation across 32 regular and 64 package desktop process slots on both CPUs |

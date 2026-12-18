@@ -12,10 +12,11 @@ struct Kqueue {
         var ready = false
         var revision: UInt64?
         var detachedWriter = false
+        var vnode: Int?
     }
     enum ProcessState { case live, exited(UInt16), missing, restricted }
     typealias ProcessProbe = (UInt64) -> ProcessState
-    private static let process: Int16 = -5, signal: Int16 = -6
+    private static let vnode: Int16 = -4, process: Int16 = -5, signal: Int16 = -6
     private static let exit: UInt32 = 0x8000_0000
     typealias Probe = (Int, Bool) -> Status?
     private static let read: Int16 = -1, write: Int16 = -2, timer: Int16 = -7, user: Int16 = -11
@@ -70,6 +71,7 @@ struct Kqueue {
     // Ready on registration precedes later wakeups, even when EV_RECEIPT
     // returned only change acknowledgements in the registering call.
     private var activated: UInt64 = 0
+    private var vnodeNotes: UInt64 = 0
     private var id: UInt64 = 0
     private var owner: UInt64 = 0
 
@@ -110,12 +112,34 @@ struct Kqueue {
         access { pool in
             for i in 0..<pool.queues[index].notes.count {
                 guard let event = pool.queues[index].notes[i]?.event,
-                      event.ident == fd, event.filter == read || event.filter == write else { continue }
+                      event.ident == fd,
+                      event.filter == read || event.filter == write || event.filter == vnode else { continue }
                 pool.queues[index].notes[i] = nil
+                pool.queues[index].vnodeNotes &= ~(1 << i)
                 pool.queues[index].activated &= ~(1 << i)
             }
         }
     }
+    // An open descriptor pins its inode. Latch NOTE_DELETE before a
+    // hard link disappears, even if another name still points at it.
+    static func deleted(_ inode: Int) -> Bool {
+        access { pool in
+            var wake = false
+            for i in 0..<pool.queues.count {
+                var bits = pool.queues[i].vnodeNotes
+                while bits != 0 {
+                    let slot = bits.trailingZeroBitCount
+                    bits &= bits - 1
+                    if pool.queues[i].notes[slot]?.event.data == UInt64(inode) {
+                        pool.queues[i].notes[slot]?.triggered = true
+                        wake = true
+                    }
+                }
+            }
+            return wake
+        }
+    }
+
     // Count notifications when posted, even if the signal is ignored,
     // blocked, or already pending. The owning process loses all kqueue
     // descriptors on exit, before the scheduler can reuse its PID.
@@ -199,6 +223,7 @@ struct Kqueue {
         if flags & Self.delete != 0 {
             guard let match else { return 2 }
             notes[match] = nil
+            vnodeNotes &= ~(1 << match)
             activated &= ~(1 << match)
             return 0
         }
@@ -218,6 +243,12 @@ struct Kqueue {
                 if status.detachedWriter { return 32 } // EPIPE on a new write filter
                 if status.ready || status.eof { activated |= 1 << slot }
                 else { activated &= ~(1 << slot) }
+            case Self.vnode:
+                guard event.ident < 0x8000_0000, let status = probe(Int(event.ident), false)
+                else { return 9 }
+                guard event.options == 1, let inode = status.vnode else { return 45 } // NOTE_DELETE
+                note.event.data = UInt64(inode)
+                vnodeNotes |= 1 << slot
             case Self.signal:
                 note.event.flags = (note.event.flags & ~Self.add) | Self.clear
                 note.event.data = notes[slot]?.event.data ?? 0
@@ -283,6 +314,10 @@ struct Kqueue {
             if status.eof { event.flags |= 0x8000 }
             if status.detachedWriter { event.flags |= once }
             event.data = status.data
+        case vnode:
+            guard note.triggered else { return nil }
+            event.data = 0
+            if event.flags & clear != 0 { note.triggered = false }
         case signal:
             guard event.data != 0 else { return nil }
             note.event.data = 0
@@ -367,6 +402,7 @@ struct Kqueue {
             guard var note = notes[i], note.enabled else { continue }
             if let event = Self.sample(&note, now, probe) {
                 guard event.store(r.x3 + n * 64) else { return .error(14) }
+                if event.flags & Self.once != 0 { vnodeNotes &= ~(1 << i) }
                 notes[i] = event.flags & Self.once == 0 ? note : nil
                 n += 1
                 cursor = (i + 1) % notes.count

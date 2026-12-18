@@ -249,6 +249,13 @@ struct ProcessInfoTests {
         peer!.ioWait = .select(console: false)
         precondition(query(17, 3) == .value(0))
         precondition(UserSpace.word(64 + 1088 + 411) == 0x7463656c6573) // select
+        precondition(peer!.ioWait?.watchesConsole == false)
+        peer!.ioWait = .kevent(console: true)
+        precondition(peer!.ioWait?.watchesConsole == true && query(17, 3) == .value(0))
+        precondition(UserSpace.word(64 + 1088 + 411) == 0x64616572716b) // kqread
+        peer!.ioWait = .console
+        precondition(peer!.ioWait?.watchesConsole == true && query(17, 3) == .value(0))
+        precondition(UserSpace.word(64 + 1088 + 411) == 0x6e69797474) // ttyin
         precondition(UserSpace.word(64 + 1088 + 502) & 0xffff_ffff == 0x535251)
         precondition(UserSpace.word(64 + 256) == 131072 && UserSpace.word(64 + 264) == 16)
         precondition(UserSpace.word(64 + 280) == 4 && UserSpace.word(64 + 288) == 1)

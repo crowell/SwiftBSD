@@ -31,7 +31,16 @@ struct ProcessInfo {
         }
     }
 
-    enum IOWaitReason { case read, write, select(console: Bool) }
+    enum IOWaitReason {
+        case read, write, console, select(console: Bool), kevent(console: Bool)
+
+        var watchesConsole: Bool {
+            switch self {
+            case .console, .select(console: true), .kevent(console: true): true
+            default: false
+            }
+        }
+    }
 
     struct Thread {
         let pid: UInt64
@@ -171,6 +180,8 @@ struct ProcessInfo {
                 case .read: message("piperd")
                 case .write: message("pipewr")
                 case .select: message("select")
+                case .kevent: message("kqread")
+                case .console: message("ttyin")
                 }
             }
             for i in 0..<loginName.count where base + 420 + i < bytes.count {
@@ -309,6 +320,7 @@ struct ProcessInfo {
     }
 
     static func call(_ r: UserFrame, pathname: (UInt64) -> Image? = { _ in nil },
+                     files: (UInt64, Bool) -> ResultCode = { _, _ in .error(2) },
                      populate: (inout Rows, inout ThreadSlots<Thread?>, Bool) -> Void) -> ResultCode? {
         guard r.x8 == 202 else { return nil } // __sysctl
         let n = r.x1 & 0xffff_ffff
@@ -318,6 +330,11 @@ struct ProcessInfo {
              n == 4 ? bytes.littleWord(at: 8) >> 32 : 0)
         }) else { return .error(14) }
         guard mib.0 == (14 << 32 | 1) else { return nil } // CTL_KERN, KERN_PROC
+        if mib.1 == 33 || mib.1 == 42 { // KERN_PROC_FILEDESC, KERN_PROC_CWD
+            guard n == 4 else { return .error(22) }
+            guard r.x4 == 0 else { return .error(1) }
+            return files(mib.2, mib.1 == 42)
+        }
         if mib.1 == 12 { // KERN_PROC_PATHNAME
             guard n == 4 else { return .error(22) }
             guard r.x4 == 0 else { return .error(1) }
