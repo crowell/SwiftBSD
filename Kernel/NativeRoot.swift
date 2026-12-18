@@ -4,6 +4,33 @@
 // Only the loader knows the EFI calling convention and DMA alignment rules.
 public typealias ReadBlocks = @convention(c) (UInt64, UInt64, UInt64, UInt64) -> UInt64
 
+// Private scratch during native_load only. UEFI has already reserved
+// these pages. The running kernel reclaims this memory after handoff,
+// and builds its own index from fresh reads using its frame allocator.
+enum BootRecords {
+    static let bytes = 128 << 20
+    #if arch(x86_64)
+    private static let base: UInt = 0x1800_0000
+    #else
+    private static let base: UInt = 0x4900_0000
+    #endif
+
+    static func read<T>(at offset: Int, count: Int, _ body: (Span<UInt8>) -> T) -> T? {
+        guard offset >= 0, count > 0, count <= bytes - offset else { return nil }
+        let start = unsafe UnsafePointer<UInt8>(bitPattern: base + UInt(offset))!
+        let data = unsafe UnsafeBufferPointer(start: start, count: count)
+        return unsafe body(data.span)
+    }
+
+    static func write(at offset: Int, bytes data: Span<UInt8>) -> Bool {
+        guard offset >= 0, !data.isEmpty, data.count <= bytes - offset else { return false }
+        let target = unsafe UnsafeMutablePointer<UInt8>(bitPattern: base + UInt(offset))!
+        var span = unsafe UnsafeMutableBufferPointer(start: target, count: data.count).mutableSpan
+        for i in 0..<data.count { span[i] = data[i] }
+        return true
+    }
+}
+
 private struct BootPartition: UFSBlockDevice {
     let sectors, context: UInt64
     let transfer: ReadBlocks
