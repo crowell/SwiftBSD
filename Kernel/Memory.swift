@@ -1362,16 +1362,33 @@ enum UserSpace {
     // without reducing the COW credits reserved for future user writes.
     private static func reclaim(_ requested: Int, excluding replaced: Range<UInt64>) -> Bool {
         guard SwapDevice.remaining >= requested - free else { return false }
+        // The caller already counted frames in the replaced range as
+        // recoverable. Exclude only that process, even for high aliases.
+        #if XFCE && PACKAGES
+        if replaced.lowerBound >= AnonymousMemory.sparseStart &&
+           replaced.lowerBound < AnonymousMemory.sparseEnd { return false }
+        #endif
         for index in 0..<Int(pidMax) {
             let table = base(index)
             for i in (AnonymousMemory.lowerBound / page)..<pageCount(table) {
-                // The caller already counted these frames as recoverable.
-                let leaf = table + i * 8
-                if replaced.contains(leaf) { continue }
-                pageOut(leaf)
+                if table == leaves && replaced.contains(i * page) { continue }
+                pageOut(table + i * 8)
                 if free >= requested { return true }
                 if SwapDevice.remaining == 0 { return false }
             }
+            #if XFCE && PACKAGES
+            var pair = RAM.get(pairHead(table))
+            while pair != 0 {
+                let address = RAM.get(node(pair) + 16)
+                for i in 0..<UInt64(512) {
+                    if table == leaves && replaced.contains(address + i * page) { continue }
+                    pageOut(pair + i * 8)
+                    if free >= requested { return true }
+                    if SwapDevice.remaining == 0 { return false }
+                }
+                pair = RAM.get(node(pair))
+            }
+            #endif
         }
         return false
     }
@@ -1612,6 +1629,7 @@ enum UserSpace {
                 let fresh = acquire()
                 RAM.copy(from: old & addressMask, to: fresh, count: page)
                 bind(to, fresh, 3, inherit: old)
+                if codeTag(bits) != 0 { RAM.set(to, RAM.get(to) | codeTag(bits)) }
                 continue
             }
             if immutableText(old) || sealed(old & addressMask) {
@@ -1630,6 +1648,47 @@ enum UserSpace {
             RAM.set(to, bits)
         }
     }
+
+    // A valid user PTE has no need for the inaccessible bit. Reuse
+    // it to tag private code caches. The backing's zero-on-fork flag
+    // is independent. Explicit mprotect and unmap remove this tag.
+    private static func codeTag(_ bits: UInt64) -> UInt64 {
+        #if XFCE && PACKAGES
+        return bits & 1 != 0 ? bits & UserPage.inaccessible : 0
+        #else
+        return 0
+        #endif
+    }
+
+    #if XFCE && PACKAGES
+    static func markCodeCache(_ base: UInt64, _ count: UInt64) {
+        precondition(base & mask == 0 && inTables(base, count))
+        var address = base
+        while address < base + count {
+            let leaf = slot(address)
+            let backing = RAM.get(leaf + tableBytes)
+            precondition(backing & (anonymous | heap | external | UserPage.zeroOnFork) == anonymous)
+            let bits = RAM.get(leaf)
+            precondition(permits(bits, writing: bits & copyOnWrite == 0))
+            RAM.set(leaf, bits | UserPage.inaccessible)
+            address += page
+        }
+    }
+
+    static func codeFault(_ address: UInt64, writing: Bool) -> Bool {
+        guard inTables(address, 1) else { return false }
+        let base = address & ~mask
+        let leaf = slot(base)
+        let bits = RAM.get(leaf)
+        guard codeTag(bits) != 0, executable(base) == writing else { return false }
+        // Reuse mprotect's cache maintenance, break-before-make and COW
+        // accounting. A store also needs a private supervisor alias.
+        guard change(base, page, writing ? 3 : 5) else { return false }
+        RAM.set(leaf, RAM.get(leaf) | UserPage.inaccessible)
+        if writing && RAM.get(leaf) & copyOnWrite != 0 { return splitWrite(address) }
+        return true
+    }
+    #endif
 
     // Retry a store only for a present, logically writable COW page.
     static func splitWrite(_ address: UInt64) -> Bool {
@@ -1655,6 +1714,7 @@ enum UserSpace {
         RAM.set(leaf + tableBytes, 0)
         flush_page(address, alias + address)
         bind(leaf, pa, 3, inherit: old)
+        if codeTag(bits) != 0 { RAM.set(leaf, RAM.get(leaf) | codeTag(bits)) }
         flush_page(address, alias + address)
         return true
     }
@@ -2093,7 +2153,7 @@ enum UserSpace {
             if prot == 5 { sync_code() }
         } else {
             let needed = prot == 0 ? 0 : pages - refunded
-            guard needed <= free || (address < end && reclaim(needed, excluding: slot(address)..<slot(limit)))
+            guard needed <= free || reclaim(needed, excluding: address..<limit)
             else { outOfMemory(); return false }
             if prior != 0 {
                 // No fallible work remains. Drop both aliases before recycling
@@ -2294,6 +2354,7 @@ enum UserSpace {
                 flush_page(va, alias + va)
                 unsafe frames.reserveZero()
                 bind(leaf, zeroPage, prot, inherit: old)
+                if codeTag(bits) != 0 { RAM.set(leaf, RAM.get(leaf) | codeTag(bits)) }
                 flush_page(va, alias + va)
             }
             va += page
@@ -2311,7 +2372,14 @@ enum UserSpace {
         #if !XFCE || !PACKAGES
         guard address < AnonymousMemory.upperBound, count <= AnonymousMemory.upperBound - address else { return false }
         #endif
-        guard address >= page, inTables(address, count),
+        // FreeBSD vm_map_delete skips holes. A previous partial unmap may
+        // have returned one or more whole slices to the pair pool.
+        #if XFCE && PACKAGES
+        let highUnmap = prot == nil && address >= AnonymousMemory.extendedStart && addressRange(address, count)
+        #else
+        let highUnmap = false
+        #endif
+        guard address >= page, highUnmap || inTables(address, count),
               address & mask == 0, count > 0,
               prot == nil || prot == 0 || prot == 1 || prot == 3 || prot == 5 else { return false }
         let limit = (address + count + mask) & ~mask
@@ -2327,7 +2395,8 @@ enum UserSpace {
         #endif
         var va = address
         var newBytes: UInt64 = 0
-        if prot == nil {
+        if prot == nil && !highUnmap {
+            // Extended slices can hold only private mappings and guards.
             while va < limit {
                 // System V uses shmdt on the entire attachment. POSIX
                 // mappings follow normal page-granular munmap semantics.
@@ -2377,6 +2446,12 @@ enum UserSpace {
         va = address
         while va < limit {
             if prot == nil {
+                #if XFCE && PACKAGES
+                if highUnmap && RAM.get(sparseEntry(va)) == 0 {
+                    va = (va & ~(block - 1)) + block
+                    continue
+                }
+                #endif
                 #if arch(arm64)
                 clearGuard(slot(va))
                 #endif
@@ -2479,7 +2554,7 @@ enum UserSpace {
             if RAM.get(slot(current) + tableBytes) & (video | 1) == video { return false }
             #endif
             let pte = RAM.get(slot(current))
-            if !permits(pte, writing: writing && pte & copyOnWrite == 0) { return false }
+            if !permits(pte, writing: writing && pte & copyOnWrite == 0 && codeTag(pte) == 0) { return false }
             current = (current & ~mask) + page
         }
         return true
@@ -2495,7 +2570,7 @@ enum UserSpace {
         #endif
         var address = va
         while address < va + count {
-            guard RAM.get(slot(address)) & sharedReadOnly == 0,
+            guard RAM.get(slot(address)) & sharedReadOnly == 0, codeTag(RAM.get(slot(address))) == 0,
                   RAM.get(slot(address) + tableBytes) & (UserPage.executable | external) == 0 else { return false }
             address += page
         }
@@ -2535,7 +2610,13 @@ enum UserSpace {
         // range first, then privatize every page before lending the span.
         var current = va
         while current < va + count {
-            if RAM.get(slot(current)) & copyOnWrite != 0 && !splitWrite(current) { return false }
+            let bits = RAM.get(slot(current))
+            #if XFCE && PACKAGES
+            if codeTag(bits) != 0 && executable(current & ~mask) {
+                guard codeFault(current, writing: true) else { return false }
+            }
+            #endif
+            if bits & copyOnWrite != 0 && !splitWrite(current) { return false }
             current = (current & ~mask) + page
         }
         RAM.edit(alias + va, Int(count), body)

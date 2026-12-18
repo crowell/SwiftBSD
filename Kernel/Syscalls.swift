@@ -220,7 +220,19 @@ struct Process {
     private mutating func mmap(_ r: UserFrame) -> ResultCode {
         if let error = ExtendedError.mappingError(r) { return .error(error) }
         if wireFuture && !UserSpace.canWire(r.x1, limit: resources.lockLimit) { return .error(12) }
+        #if XFCE && PACKAGES
+        // Private anonymous code caches start RW. Alternate RW and RX
+        // on faults. No PTE ever grants both permissions at once.
+        let flags = r.x3 & 0xffff_ffff
+        let code = r.x2 & 0xffff_ffff == 7 && (flags == 0x1002 || flags == 0x1012)
+            && r.x4 & 0xffff_ffff == 0xffff_ffff && r.x5 == 0
+        var request = r
+        if code { request.x2 = 3 }
+        let result = installMap(request)
+        if code, case .value(let address) = result { UserSpace.markCodeCache(address, r.x1) }
+        #else
         let result = installMap(r)
+        #endif
         if wireFuture, case .value(let address) = result { UserSpace.wireMapped(address, r.x1) }
         return result
     }
@@ -239,10 +251,10 @@ struct Process {
         // their low guard page separately with mprotect.
         let mode = flags & ~0x60000  // NOCORE, PREFAULT_READ
         let options: UInt64
-        switch mode {
+        switch mode & 0x00ff_ffff {
         case 0x400, 0x402, 0x1400, 0x1402:
             guard prot == 3, fd == 0xffff_ffff else { return .error(22) }
-            options = 0x1002
+            options = 0x1002 | (mode & 0xff00_0000)
         default: options = mode
         }
         var memory = anon
@@ -295,7 +307,9 @@ struct Process {
         #endif
         #if PACKAGES && XFCE
         if prot == 0, r.x1 >= 512 << 20, fd == 0xffff_ffff, r.x5 == 0,
-           options == 0x1002 || options == 0x1000 {
+           options & 0x00ff_ffff == 0x1002 || options & 0x00ff_ffff == 0x1000 {
+            let shift = options >> 24
+            guard shift <= 1 || (12...63).contains(shift) else { return .error(22) }
             guard !wireFuture, let start = anon.reserveSparse(r.x1, flags: options) else { return .error(12) }
             self.memory.mapped(r.x1, reservation: true)
             return .value(start)
@@ -539,6 +553,16 @@ struct Process {
             let writeFault = (esr >> 26) & 0x3f == 0x24 && esr & 0x7ff == 0x4f
             #endif
             if writeFault && UserSpace.splitWrite(r.far) { return .retry }
+            #if XFCE && PACKAGES
+            #if arch(x86_64)
+            let fetchFault = esr == 0x8000_0000_0000_150e
+            #else
+            let fetchFault = (esr >> 26) & 0x3f == 0x20 && esr & 0x7ff == 0xf
+            #endif
+            if (writeFault || fetchFault) && UserSpace.codeFault(r.far, writing: writeFault) {
+                return .retry
+            }
+            #endif
             if isChild {
                 #if arch(x86_64)
                 switch esr & 255 {

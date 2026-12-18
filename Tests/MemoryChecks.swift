@@ -140,6 +140,36 @@ enum MemoryChecks {
         return process.dispatch(r)
     }
 
+    private static func codeCache(initial: Int) {
+        var p = Process(path: "/vm")
+        let page: UInt64 = 4096, extent: UInt64 = 1 << 30
+        guard case .value(let base) = vmCall(&p, 477, 0, extent, 0, 0x1002),
+              case .value(base) = vmCall(&p, 477, base, 16 * page, 7, 0x1012),
+              !UserSpace.executable(base),
+              UserSpace.write(base, 1, { $0[0] = 17 }),
+              UserSpace.codeFault(base, writing: false), UserSpace.executable(base),
+              !UserSpace.codeFault(base, writing: false),
+              UserSpace.clone(into: 1)
+        else { Console.failure("VM code cache mapping") }
+        UserSpace.activate(1)
+        guard UserSpace.executable(base), UserSpace.codeFault(base, writing: true),
+              !UserSpace.executable(base), UserSpace.write(base, 1, { $0[0] = 19 }),
+              UserSpace.codeFault(base, writing: false), UserSpace.executable(base),
+              UserSpace.read(base, 1, { $0[0] }) == 19
+        else { Console.failure("VM code cache child") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.read(base, 1, { $0[0] }) == 17, UserSpace.executable(base),
+              UserSpace.write(base, 1, { $0[0] = 23 }), !UserSpace.executable(base),
+              UserSpace.codeFault(base, writing: false),
+              case .value(0) = vmCall(&p, 74, base, page, 1),
+              !UserSpace.codeFault(base, writing: false), !UserSpace.codeFault(base, writing: true),
+              !UserSpace.write(base, 1, { $0[0] = 25 }),
+              case .value(0) = vmCall(&p, 73, base, extent),
+              !UserSpace.codeFault(base, writing: true), UserSpace.availableFrames == initial
+        else { Console.failure("VM code cache protection and cleanup") }
+    }
+
     // Drive the actual mmap path. A large private heap, libthr stack,
     // guards and sparse reservations must be independently addressable.
     private static func extended(initial: Int) {
@@ -154,11 +184,11 @@ enum MemoryChecks {
               UserSpace.write(start + size - 1, 1, { $0[0] = 3 }),
               case .error(22) = vmCall(&process, 477, start, page, 3, 0x5012),
               case .error(22) = vmCall(&process, 477, start + size + 1, page, 3, 0x5012),
-              case .error(22) = vmCall(&process, 477, 0, page, 3, 0x2100_1002),
+              case .error(22) = vmCall(&process, 477, 0, page, 3, 0x4000_1002),
               case .error = vmCall(&process, 477, end - page, page * 2, 3, 0x5012),
               !UserSpace.accessible(end - 1, 2), !UserSpace.accessible(start - 1, 2),
               !UserSpace.addressRange(start, .max), !UserSpace.addressRange(end, 1),
-              case .value(let stack) = vmCall(&process, 477, 0, block + page, 3, 0x1402),
+              case .value(let stack) = vmCall(&process, 477, 0, block + page, 3, 0x1500_1402),
               stack == start + size, case .value = vmCall(&process, 74, stack, page, 0),
               !UserSpace.accessible(stack, 1), UserSpace.accessible(stack + page, block, writing: true),
               case .value = vmCall(&process, 477, end - page, page, 0, 0x6010),
@@ -178,7 +208,10 @@ enum MemoryChecks {
               UserSpace.write(edge, 2, { $0[0] = 9; $0[1] = 8 }),
               UserSpace.read(start + size - 1, 1, { $0[0] }) == 3,
               UserSpace.change(start + block, block, nil),
-              !UserSpace.accessible(start + block, 1), UserSpace.accessible(start + 2 * block, 1)
+              !UserSpace.accessible(start + block, 1), UserSpace.accessible(start + 2 * block, 1),
+              !UserSpace.change(start, 3 * block, 3),
+              UserSpace.change(start, 3 * block, nil), !UserSpace.accessible(start, 1),
+              !UserSpace.accessible(start + 2 * block, 1)
         else { Console.failure("VM extended fork") }
         UserSpace.activate(0)
         UserSpace.destroy(31)
@@ -206,6 +239,9 @@ enum MemoryChecks {
               case .value = vmCall(&process, 73, low, block),
               case .value(let sparse) = vmCall(&process, 477, 0, 1 << 30, 0, 0x1002),
               sparse == AnonymousMemory.sparseStart,
+              case .value(let aligned) = vmCall(&process, 477, 0, 1 << 30, 0, 0x2100_1002),
+              aligned == sparse + (8 << 30),
+              case .value = vmCall(&process, 73, aligned, 1 << 30),
               case .value = vmCall(&process, 74, sparse, page, 3),
               UserSpace.write(sparse, 1, { $0[0] = 42 }),
               case .value = vmCall(&process, 73, sparse, 1 << 30),
@@ -219,6 +255,19 @@ enum MemoryChecks {
               UserSpace.read(start, 1, { $0[0] }) == 0, UserSpace.change(start, block, nil),
               process.memory.resident == 0, process.memory.virtual == 0,
               UserSpace.availableFrames == initial else { Console.failure("VM extended reuse") }
+        // A lone touched page in a high slice must be reclaimable under
+        // pressure. Its next alias may be active or owned by a sleeper.
+        let budget = UInt64(initial) * page
+        guard UserSpace.installExtended(start, budget, 3),
+              UserSpace.write(start, 1, { $0[0] = 0x7d }), UserSpace.availableFrames == 0,
+              case .value = UserSpace.swap(enabling: true),
+              UserSpace.installExtended(start + budget, page, 3),
+              SwapDevice.used == 1, UserSpace.read(start, 1, { $0[0] }) == 0x7d,
+              UserSpace.change(start + budget, page, nil),
+              case .value = UserSpace.swap(enabling: false, force: true),
+              UserSpace.read(start, 1, { $0[0] }) == 0x7d,
+              UserSpace.change(start, budget, nil), UserSpace.availableFrames == initial
+        else { Console.failure("VM extended reclaim") }
         Console.write("VM checked extended mmap\n")
     }
 
@@ -315,6 +364,7 @@ enum MemoryChecks {
         library(initial: initial)
         mappedGrowth(initial: initial)
         sparse(initial: initial)
+        codeCache(initial: initial)
         extended(initial: initial)
         let first = AnonymousMemory.highStart
         let length: UInt64 = 192 << 20

@@ -44,10 +44,12 @@ struct AnonymousMemory {
     private var reservations = InlineArray<16, Range<UInt64>?>(repeating: nil)
 
     mutating func reserveSparse(_ length: UInt64, flags: UInt64) -> UInt64? {
-        guard length > 0, length <= Self.sparseEnd - Self.sparseStart,
-              flags == 0x1002 || flags == 0x1000 else { return nil }
+        let options = flags & 0x00ff_ffff, shift = flags >> 24
+        guard options == 0x1002 || options == 0x1000, shift <= 1 || (12...63).contains(shift),
+              length > 0, length <= Self.sparseEnd - Self.sparseStart else { return nil }
         let size = (length + 4095) & ~4095
-        var start = Self.sparseStart
+        let mask = shift <= 1 ? 4095 : (UInt64(1) << shift) - 1
+        var start = (Self.sparseStart + mask) & ~mask
         var vacant: Int?
         // Jump to the end of each collision. There are at most 16.
         while start <= Self.sparseEnd - size {
@@ -61,7 +63,7 @@ struct AnonymousMemory {
                 reservations[vacant] = start..<(start + size)
                 return start
             }
-            start = next
+            start = (next + mask) & ~mask
         }
         return nil
     }
@@ -129,7 +131,7 @@ struct AnonymousMemory {
         let lower = extended ? Self.extendedStart : Self.lowerBound
         let upper = extended ? Self.extendedEnd : Self.upperBound
         let cursor = extended ? nextExtended : next
-        let maximum: UInt64 = extended ? 32 : 26
+        let maximum: UInt64 = extended ? 63 : 26
         #else
         let lower = Self.lowerBound, upper = Self.upperBound, cursor = next
         let maximum: UInt64 = 26
