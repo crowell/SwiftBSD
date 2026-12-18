@@ -86,6 +86,7 @@ extension NativeFiles {
     }
     nonisolated(unsafe) private static var entries = InlineArray<1024, Entry>(repeating: Entry())
     nonisolated(unsafe) private static var used = 0
+    nonisolated(unsafe) private static var misses = NativeMissCache()
 
     static func owns(_ i: Int) -> Bool { unsafe i >= first && i - first < used }
 
@@ -155,8 +156,12 @@ extension NativeFiles {
     }
 
     static func lookup(_ parent: Int, _ name: Span<UInt8>) -> Int? {
-        guard let entry = component(parent, name) else { return nil }
-        return register(entry)
+        guard unsafe !misses.contains(parent, name), let entry = component(parent, name) else { return nil }
+        guard let i = register(entry) else {
+            if unsafe used < 1024 && VirtioBlock.attachRoot() != nil { unsafe misses.insert(parent, name) }
+            return nil
+        }
+        return i
     }
 
     static func visit(_ parent: Int, _ body: (Span<UInt8>, Int) -> Bool) {
@@ -223,6 +228,7 @@ extension NativeFiles {
 
     static func create(_ parent: Int, _ name: Span<UInt8>, mode: UInt64, uid: UInt64, gid: UInt64) -> Int? {
         guard editable(parent, directory: true), unsafe used < 1024, let entry = component(parent, name) else { return nil }
+        unsafe misses.remove(parent, name)
         if let fs = unsafe ufs {
             guard let dir = BaseImage.path(parent, { fs.lookup($0, follow: false) }) ?? nil,
                   fs.create(dir, name, mode: mode, uid: uid, gid: gid, now: now) != nil else { return nil }
