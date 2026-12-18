@@ -133,6 +133,21 @@ main(void)
     CHECK(read(copy, &c, 1) == 1 && c == 'b');
     CHECK(close(fd) == 0 && close(copy) == 0 && unmount(dir, 0) == 0);
     CHECK(unlink(other) == 0 && rmdir(dir) == 0);
+    /* A nested base directory must preserve its parent across a temporary
+     * mount. The release's empty cron spool is never written directly. */
+    const char *spool = "/var/cron/tabs";
+    struct stat prior;
+    CHECK(stat(spool, &prior) == 0 && S_ISDIR(prior.st_mode));
+    CHECK(system("/sbin/mount -t tmpfs -o mode=0700 tmpfs /var/cron/tabs") == 0);
+    CHECK(chdir(spool) == 0 && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, spool));
+    CHECK(stat(".", &st) == 0 && (st.st_mode & 0777) == 0700 && st.st_dev != prior.st_dev);
+    fd = open("probe", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(chdir("..") == 0 && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/var/cron"));
+    CHECK(stat("tabs/probe", &st) == 0);
+    CHECK(unmount(spool, 0) == 0);
+    ERROR(stat("tabs/probe", &st), ENOENT);
+    CHECK(stat(spool, &st) == 0 && st.st_dev == prior.st_dev && st.st_ino == prior.st_ino);
     puts("mounts probe passed");
     return 0;
 }

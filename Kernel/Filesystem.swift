@@ -267,7 +267,9 @@ struct TemporaryFile {
     var device: UInt64 = 3
     var mountedRoot = false
     var descriptorRoot = false
-    var baseRoot = false
+    // One-based index into Table.mounts for roots covering a base directory.
+    // The parent of such a mount is not a volatile inode.
+    var baseMount: UInt8 = 0
     var readOnly = false
     // A secondary directory entry pins the original slot, even after
     // its initial name is removed. Link chains are never created.
@@ -429,7 +431,14 @@ struct Filesystem {
                 if let index = BaseImage.lookup(BaseImage.root, "var".utf8Span.span) {
                     .base(index)
                 } else { .root }
-            case .scratch(let i): Table.withVolume { $0[i].baseRoot ? .root : .temporary($0[i].parent) }
+            case .scratch(let i):
+                Table.access { table in
+                    let slot = Int(table.volume[i].baseMount)
+                    if slot != 0, let covered = table.mounts.span[slot - 1]?.covered {
+                        return covered.parent
+                    }
+                    return .temporary(table.volume[i].parent)
+                }
             case .base(let index):
                 if let ancestor = BaseImage.stat(index)?.parent, ancestor != BaseImage.root {
                     .base(ancestor)
@@ -6935,10 +6944,23 @@ extension Filesystem {
             let file = Table.withVolume { $0[i] }
             guard file.opens == 0 else { return .error(16) }
             (parent, name, original, base) = (file.parent, file.name, file.attributes, false)
-        case .base where path.equals("/mnt"):
+        case .base(let index):
+            // Permit mounts on empty immutable directories such as /mnt
+            // and /var/cron/tabs. Don't shadow package overlays, other
+            // mounts or any children of the distribution image.
+            guard node.mount == 1, let info = BaseImage.stat(index) else { return .error(45) }
+            var empty = true
+            BaseImage.visit(index) { _, _ in empty = false; return false }
+            guard empty else { return .error(45) }
+            var first = path.count
+            while first > 0 {
+                if path[first - 1] == 47 { break }
+                first -= 1
+            }
+            guard first > 0, first < path.count, path.count - first <= 255 else { return .error(22) }
             parent = -1
-            name = TemporaryFile.Name("mnt".utf8Span.span)
-            original = FilePermissions(uid: 0, gid: 0, mode: node.mode & 0o1777)
+            name = TemporaryFile.Name(path.extracting(first..<path.count))
+            original = FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode & 0o1777)
             base = true
         default: return .error(45)
         }
@@ -6955,7 +6977,6 @@ extension Filesystem {
                 file.isDirectory = true
                 file.device = id
                 file.mountedRoot = true
-                file.baseRoot = base
                 file.descriptorRoot = request.fdesc
                 file.readOnly = request.readOnly || request.fdesc
                 file.attributes = FilePermissions(uid: request.uid ?? original.uid,
@@ -6963,6 +6984,7 @@ extension Filesystem {
                                                   mode: request.fdesc ? 0o555 : request.mode ?? original.mode)
                 if let now = FileTime.now { file.times = FileTimes(access: now, modified: now, changed: now, birth: now) }
                 for k in 0..<table.mounts.count where table.mounts.span[k] == nil {
+                    if base { file.baseMount = UInt8(k + 1) }
                     table.mounts[k] = Mounted(covered: target, index: i, id: id, request: request)
                     table.nextMount += 1
                     table.live += 1
