@@ -2425,7 +2425,7 @@ enum UserSpace {
     }
 
     static func advise(_ address: UInt64, _ count: UInt64, behavior: UInt64) -> ResultCode {
-        if behavior == 10 { return .error(45) } // MADV_PROTECT needs procctl
+        // MADV_PROTECT is a process attribute handled in Scheduler.
         guard behavior < 10, (count == 0 && address <= end) || inTables(address, count)
         else { return .error(22) }
         if count == 0 { return .value(0) }

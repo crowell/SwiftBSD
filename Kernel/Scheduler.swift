@@ -165,6 +165,7 @@ struct Scheduler {
         // elevates set-ID executables, so ordinary exec preserves it.
         var deathSignal: UInt64 = 0
         var enforceOnExec = false
+        var protection = ProcessInfo.Protection.normal
 
         mutating func procctl(_ r: UserFrame) -> ResultCode {
             guard r.x0 & 0xffff_ffff == 0, r.x1 == 0 || r.x1 == process.pid else { return .error(22) }
@@ -234,6 +235,7 @@ struct Scheduler {
             row.thread.usage = (includeThreads ? threadUsage : usage).snapshot
             row.children = children.snapshot
             row.footprint = process.memory
+            row.protection = protection
             if let start = SystemInfo.wall.at(started) {
                 row.started = (start.seconds, start.nanos / 1000)
             }
@@ -355,6 +357,7 @@ struct Scheduler {
             child.setID = parent.setID
             child.domainPolicy = parent.domainPolicy
             child.enforceOnExec = parent.enforceOnExec
+            child.protection = parent.protection.child
             child.process.ppid = detached ? UInt64(root + 1) : pid
             child.process.pid = UInt64(i + 1)
             if let updated {
@@ -443,6 +446,82 @@ struct Scheduler {
         }
         guard let live else { return .error(10) }
         return request.noEvent(pid: live.pid, uid: live.uid)
+    }
+
+    // kern_procctl.c protect_set. P_PROTECTED excludes a process from
+    // selection by an overcommit killer. This VM currently returns ENOMEM
+    // to a failed allocation and never kills a different process for it.
+    // Preserve the state across exec and expose it in KERN_PROC.
+    private mutating func protect(_ r: UserFrame, current: inout Task) -> ResultCode {
+        let flags: UInt32
+        let group: Bool
+        let target: UInt64
+        if r.x8 == 75 { // MADV_PROTECT ignores address and length.
+            flags = 1
+            group = false
+            target = current.process.pid
+        } else {
+            guard let value = UserSpace.read(r.x3, 4, { bytes in
+                var value: UInt32 = 0
+                for i in 0..<4 { value |= UInt32(bytes[i]) << (8 * i) }
+                return value
+            }) else { return .error(14) }
+            flags = value
+            switch UInt32(truncatingIfNeeded: r.x0) {
+            case 0: group = false // P_PID
+            case 2: group = true  // P_PGID
+            default: return .error(22)
+            }
+            target = !group && r.x1 == 0 ? current.process.pid : r.x1
+        }
+        // The running task has been taken out of its slot. Include it
+        // explicitly in group and descendant walks. No scheduling occurs
+        // between identifying the process tree and applying the flags.
+        let active = Int(current.process.pid - 1)
+        var parents = ProcessSlots<UInt64>(repeating: 0)
+        var available: UInt64 = 0
+        var selected: UInt64 = 0
+        for i in 0..<slots.count {
+            let pgid: UInt64
+            if i == active {
+                pgid = current.process.group
+                parents[i] = current.process.ppid
+            } else {
+                guard let task = slots.span[i] else { continue }
+                if case .zombie = task.state { continue }
+                #if MAC_BIBA
+                if current.process.credentials.groups.biba.signalError(task.process.credentials.groups.biba) != nil {
+                    continue
+                }
+                #endif
+                pgid = task.process.group
+                parents[i] = task.process.ppid
+            }
+            let bit = UInt64(1) << i
+            available |= bit
+            if (group ? pgid : UInt64(i + 1)) == target { selected |= bit }
+        }
+        guard selected != 0 else { return .error(3) }
+        let op = flags & 15
+        guard (op == 1 || op == 2) && flags & ~0x3f == 0 else { return .error(22) }
+        guard current.process.uid == 0 && current.process.jid == 0 else { return .error(1) }
+        if flags & 0x10 != 0 { // PPROT_DESCEND
+            var previous: UInt64 = 0
+            while previous != selected {
+                previous = selected
+                for i in 0..<slots.count where parents[i] > 0 && parents[i] <= slots.count {
+                    if selected & (1 << (parents[i] - 1)) != 0 { selected |= UInt64(1) << i }
+                }
+            }
+        }
+        selected &= available
+        while selected != 0 {
+            let i = selected.trailingZeroBitCount
+            selected &= selected - 1
+            if i == active { current.protection.apply(flags) }
+            else { slots[i]?.protection.apply(flags) }
+        }
+        return .value(0)
     }
 
     private mutating func groupCall(_ r: UserFrame, _ process: inout Process) -> ResultCode {
@@ -1307,6 +1386,8 @@ struct Scheduler {
                     }
                 }
                 continue
+            case 75 where r.x2 & 0xffff_ffff == 10, 544 where r.x2 & 0xffff_ffff == 1:
+                result = protect(r, current: &task)
             case 544: result = task.procctl(r)
             case 232, 234, 247:
                 result = cpuClock(r, current: task) ?? task.process.dispatch(r)

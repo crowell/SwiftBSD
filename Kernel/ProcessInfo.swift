@@ -42,6 +42,18 @@ struct ProcessInfo {
         case zombie(UInt16) // wait status, including signal bits
     }
 
+    enum Protection {
+        case normal, protected, inheritable
+
+        mutating func apply(_ flags: UInt32) {
+            if flags & 15 == 2 { self = .normal } // PPROT_CLEAR
+            else if flags & 0x20 != 0 { self = .inheritable }
+            else if self == .normal { self = .protected }
+        }
+
+        var child: Self { self == .inheritable ? .inheritable : .normal }
+    }
+
     struct Record {
         var pid: UInt64, ppid: UInt64, uid: UInt64, jid: UInt64
         var group: UInt64, session: UInt64
@@ -60,6 +72,7 @@ struct ProcessInfo {
         var started: (seconds: UInt64, micros: UInt64) = (0, 0)
         var children = Usage()
         var footprint = MemoryUsage()
+        var protection = Protection.normal
 
         func matches(_ selector: UInt64, _ argument: UInt64) -> Bool {
             switch selector {
@@ -123,8 +136,11 @@ struct ProcessInfo {
             put(344, started.micros, 8)
             put(352, children.runtime / 1_000_000, 8)
             put(360, children.runtime % 1_000_000, 8)
-            // P_INMEM, P_CONTROLT, P_JAILED, P_TRACED
-            put(368, 0x10000000 | (tty == nil ? 0 : 2) | (jid == 0 ? 0 : 0x01000000) | (traced ? 0x800 : 0))
+            // P_INMEM, P_CONTROLT, P_JAILED, P_TRACED, P_PROTECTED
+            var flags: UInt64 = 0x10000000 | (tty == nil ? 0 : 2) | (jid == 0 ? 0 : 0x01000000) | (traced ? 0x800 : 0)
+            if protection != .normal { flags |= 0x00100000 }
+            put(368, flags)
+            if protection == .inheritable { put(580, 1) } // ki_flag2, P2_INHERIT_PROTECTED
             put(376, (pid == session ? 2 : 0) | (tty == nil ? 0 : 1)) // KI_SLEADER, KI_CTTY
             switch state {
             case .running, .runnable: put(388, 2, 1) // SRUN
