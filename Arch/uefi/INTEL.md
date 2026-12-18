@@ -105,6 +105,11 @@ the firmware storage mode on a machine with an existing OS for this test.
 
 ## Reproduce the checks
 
+Run `make test-nvme` for the host test. The simulated controller completes
+commands immediately or withholds a completion while reporting a fatal
+error. The test checks that the driver stops when the controller loses
+readiness, fails or disappears, including when polling would be skipped.
+
 From the repository root, build an amd64 console kernel and use a fresh
 output path. The USB test boots a virtual xHCI installer, rejects invalid
 selections, provisions an AHCI UFS disk and an NVMe ZFS disk, and boots

@@ -1,4 +1,4 @@
-#if arch(x86_64) && NATIVE_DISK && VIRTIO && hasFeature(Embedded)
+#if NVME_TEST || (arch(x86_64) && NATIVE_DISK && VIRTIO && hasFeature(Embedded))
 // NVM Express PCIe, NVM command set. One admin and one I/O queue pair,
 // one command in flight. No interrupts or controller memory buffer.
 struct NVMe {
@@ -20,6 +20,10 @@ struct NVMe {
         var phase: UInt16 = 1
         var tag: UInt16 = 0
 
+        // CSTS.RDY must stay set and CSTS.CFS clear. A fast completion
+        // can skip the polling loop entirely, so check both edges too.
+        private func ready(_ regs: IntelRegisters) -> Bool { regs[0x1c] & 3 == 1 }
+
         mutating func send(_ regs: IntelRegisters, _ opcode: UInt64, ns: UInt32 = 0,
                            first: UInt64 = 0, second: UInt64 = 0,
                            cdw10: UInt64 = 0, cdw12: UInt64 = 0) -> Bool {
@@ -36,14 +40,16 @@ struct NVMe {
             tail = (tail + 1) % entries
             let doorbell = 0x1000 + 2 * id * stride
             virtio_fence()
+            guard ready(regs) else { return false }
             regs[doorbell] = UInt32(tail)
             let completion = complete + head * 16
             var timeout = DiskTimeout(30)
             while virtio_acquire(completion + 14) & 1 != phase {
-                if regs[0x1c] & 3 != 1 || timeout.expired() { return false }
+                if !ready(regs) || timeout.expired() { return false }
                 virtio_pause()
             }
             virtio_fence()
+            guard ready(regs) else { return false }
             var result: UInt64 = 0
             VirtioDMA.withBytes(completion, 16) { result = $0.span.littleWord(at: 8) }
             // Matching SQ head, queue id, CID, phase and successful status.
