@@ -328,7 +328,10 @@ ARM_SCREEN = $(SCREEN) -device virtio-keyboard-device -device virtio-tablet-devi
 .build/x11.o: PROFILE = $(X11_FLAGS)
 .build/x11.o .build/desktop.o .build/net.o .build/system.o .build/packages.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile Tools/devices.mk | .build
 	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
-.build/x11.elf .build/desktop.elf: .build/display.o
+.build/compositor.o: Arch/display.S | .build
+	$(CLANG) -target aarch64-none-none-elf -DCOMPOSITOR -c $< -o $@
+.build/desktop.elf: .build/compositor.o
+.build/x11.elf: .build/display.o
 .build/x11.elf .build/desktop.elf .build/system.elf .build/net.elf .build/packages.elf: .build/%.elf: .build/%.o $(ARM_OBJS) Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
 

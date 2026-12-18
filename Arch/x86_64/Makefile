@@ -175,7 +175,9 @@ $(OUT)/xfce-packages-efi.o $(OUT)/xfce-packages.o $(OUT)/xfce-gaps.o $(OUT)/xfce
 	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 $(OUT)/Xfce.elf: $(DEVICE_OBJS) $(OUT)/xfce.o $(OUT)/display.o
 $(OUT)/X11.elf: $(DEVICE_OBJS) $(OUT)/x11.o $(OUT)/display.o
-$(OUT)/Desktop.elf: $(DEVICE_OBJS) $(OUT)/desktop.o $(OUT)/display.o
+$(OUT)/compositor.o: Arch/display.S | $(OUT)
+	$(CLANG) -target x86_64-none-none-elf -DCOMPOSITOR -c $< -o $@
+$(OUT)/Desktop.elf: $(DEVICE_OBJS) $(OUT)/desktop.o $(OUT)/compositor.o
 $(OUT)/System.elf: $(DEVICE_OBJS) $(OUT)/system.o
 $(OUT)/Net.elf: $(DEVICE_OBJS) $(OUT)/net.o
 .PHONY: system desktop network smoke-network smoke-desktop smoke-system

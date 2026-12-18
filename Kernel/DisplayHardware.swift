@@ -8,6 +8,7 @@ enum DisplayHardware {
     enum Surface: Int { case front, work, wallpaper }
 
     static func pixels(_ surface: Surface, _ paint: (inout MutableSpan<UInt32>) -> Void) {
+        precondition(display_dma() - display_frame() == UInt64(3 * width * height * 4))
         let address = unsafe UnsafeMutablePointer<UInt32>(bitPattern: UInt(display_frame()) + UInt(surface.rawValue * width * height * 4))!
         let buffer = unsafe UnsafeMutableBufferPointer(start: address, count: width * height)
         var span = unsafe buffer.mutableSpan

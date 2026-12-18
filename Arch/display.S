@@ -1,9 +1,13 @@
 // The QEMU frame and DMA pages stay supervisor-only, NX and identity mapped.
-// Front, composition and wallpaper surfaces, 1024 x 768 x 4 bytes each. One page for fw_cfg and two 8 KiB rings.
+// Xorg owns one 1024 x 768 x 4 scanout. The built-in desktop also needs
+// work and wallpaper surfaces. DMA uses a page for fw_cfg and two 8 KiB rings.
 .bss
 .balign 4096
 frame:
-    .skip 3 * 3145728
+    .skip 3145728
+#ifdef COMPOSITOR
+    .skip 2 * 3145728
+#endif
 dma:
     .skip 20480
 

@@ -5,8 +5,7 @@ enum Framebuffer {
     static let stride = UInt64(DisplayHardware.width * 4)
     static let size = stride * UInt64(DisplayHardware.height)
 
-    // Only the first surface is scanout. Neither the two compositor
-    // surfaces nor the fw_cfg/virtio queues may enter a user page table.
+    // The scanout ends before the private fw_cfg and virtio queues.
     struct Mapping {
         let start: UInt64
         let count: UInt64
@@ -43,7 +42,7 @@ enum Framebuffer {
     static func start() {
         let base = display_frame()
         guard base != 0, base & 4095 == 0, size == 3_145_728,
-              base < display_dma(), display_dma() - base == 3 * size,
+              base < display_dma(), display_dma() - base == size,
               DisplayHardware.attach() else {
             Console.write("Framebuffer unavailable, using serial\n")
             return
