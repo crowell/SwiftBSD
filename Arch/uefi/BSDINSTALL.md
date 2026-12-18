@@ -292,11 +292,16 @@ Add `--links` to exercise replacement, symlinks, hard links, chained moves
 and modes. The extended `--online --firefox` regression also asks Xfce
 Terminal to install Firefox, tests a browser tab after a cold boot, and
 checks the libdeflate hard links from FreeBSD. Use a disposable disk
-and allow time and space for the dependency downloads.
+and allow time and space for the dependency downloads. Use
+`--online --editors` to install Vim and Neovim, type in both terminal
+windows and check their saved text after reboot. For ZFS, adding
+`--links --checkpoint` runs a third SwiftBSD boot after a FreeBSD import and
+export. It appends through a hard link and uses FreeBSD again to
+validate the new bytes, both names and the symlink.
 
 ```sh
 python3 -B Tests/installed_desktop.py --arch arm64 --accel hvf --fs ufs SwiftBSD-arm64-ufs.raw
-python3 -B Tests/installed_desktop.py --arch amd64 --fs zfs SwiftBSD-amd64-zfs.raw
+python3 -B Tests/installed_desktop.py --arch amd64 --fs zfs --links --checkpoint SwiftBSD-amd64-zfs.raw
 ```
 
 ## Renew a SwiftBSD ZFS log
