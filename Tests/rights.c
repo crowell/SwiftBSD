@@ -26,6 +26,13 @@ main(void)
         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)
     };
     CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, pair) == 0);
+    const int options[] = { SO_SNDBUF, SO_RCVBUF };
+    for (int i = 0; i < 2; ++i) {
+        int size = 0;
+        socklen_t len = sizeof(size);
+        CHECK(getsockopt(pair[i], SOL_SOCKET, options[i], &size, &len) == 0);
+        CHECK(len == sizeof(size) && size > 0);
+    }
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (pid == 0) {

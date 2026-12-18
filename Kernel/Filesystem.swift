@@ -5445,13 +5445,19 @@ struct Filesystem {
                 guard flags & ~allowed == 0, r.x4 == 0 else { return .error(45) }
                 if receiving { return Pipes.read(i, r.x1, r.x2, peek: flags & 2 != 0) }
                 return Pipes.write(i, r.x1, r.x2, eor: flags & 8 != 0)
-            case 118 where r.x1 & 0xffff_ffff == 0xffff && r.x2 & 0xffff_ffff == 0x1008: // SO_TYPE
+            case 118 where r.x1 & 0xffff_ffff == 0xffff:
+                let value: UInt64
+                switch r.x2 & 0xffff_ffff {
+                case 0x1001, 0x1002: value = socket.capacity // SO_SNDBUF, SO_RCVBUF
+                case 0x1008: value = socket.seqpacket ? 5 : 1 // SO_TYPE
+                default: return .error(42)
+                }
                 guard let size = UserSpace.read(r.x4, 4, { bytes in
                     var n: UInt64 = 0
                     for i in 0..<4 { n |= UInt64(bytes[i]) << (8 * i) }
                     return min(n, 4)
                 }) else { return .error(14) }
-                if size != 0 && !UserSpace.write(r.x3, size, { $0.put(0, socket.seqpacket ? 5 : 1, width: Int(size)) }) {
+                if size != 0 && !UserSpace.write(r.x3, size, { $0.put(0, value, width: Int(size)) }) {
                     return .error(14)
                 }
                 return UserSpace.write(r.x4, 4) { $0.put(0, size, width: 4) } ? .value(0) : .error(14)

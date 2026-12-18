@@ -422,6 +422,7 @@ struct LocalStreams {
         switch (level, option) {
         case (0xffff, 0x0002): value = streams[index].listener == nil ? 0 : 1
         case (0xffff, 0x0800): value = streams[index].noSignal ? 1 : 0
+        case (0xffff, 0x1001), (0xffff, 0x1002): value = Pipes.socketCapacity // SO_SNDBUF, SO_RCVBUF
         case (0xffff, 0x1007): value = 0 // connect and shutdown complete synchronously
         case (0xffff, 0x1008), (0xffff, 0x1019): value = 1 // STREAM and AF_LOCAL
         case (0xffff, 0x1016): value = 0

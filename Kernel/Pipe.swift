@@ -3,6 +3,9 @@
 // A pair can only be reused once both
 // endpoints have lost their last reference (including inherited references).
 enum Pipes {
+    private typealias QueueBytes = InlineArray<16384, UInt8>
+    // Both directions of a socket pair use identical byte queues.
+    static let socketCapacity = UInt64(MemoryLayout<QueueBytes>.size)
     private struct Endpoint {
         var references = 0
         var generation: UInt64 = 0
@@ -13,7 +16,7 @@ enum Pipes {
         var endings = InlineArray<256, UInt64>(repeating: 0)
         var sendingFile = false
         var receiveClosed = false
-        var bytes = InlineArray<16384, UInt8>(repeating: 0)
+        var bytes = QueueBytes(repeating: 0)
         var arrivals: UInt64 = 0
         var drains: UInt64 = 0
         var head = 0

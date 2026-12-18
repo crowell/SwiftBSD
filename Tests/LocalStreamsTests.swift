@@ -253,6 +253,13 @@ struct LocalStreamsTests {
         // LOCAL_PEERCRED snapshots server credentials at listen and
         // client credentials at connect, including groups and PID.
         for fd: UInt64 in [4, 6] {
+            for option: UInt64 in [0x1001, 0x1002] {
+                put(624, 8)
+                put(640, .max)
+                precondition(call(118, fd, 0xffff, option, 640, 624) == .value(0))
+                precondition(UserSpace.word(624, 4) == 4 && UserSpace.word(640, 4) == 16384)
+                precondition(UserSpace.word(644, 4) == 0xffff_ffff)
+            }
             put(624, 88)
             precondition(call(118, fd, 0, 1, 640, 624) == .value(0))
             precondition(UserSpace.word(644, 4) == (fd == 4 ? 501 : 502))

@@ -105,8 +105,9 @@ firefox --version
 ```
 
 The Firefox install test covers dependencies, hard links, service accounts
-and checksums across a cold boot on both CPUs. It does not establish that
-a Firefox window can load pages. Use Dillo for the bundled browser.
+and checksums across a cold boot on both CPUs. The browser still fails
+during startup with memory and tab process errors. Use the bundled Dillo
+browser for now.
 
 The base remains read-only. Package files can cover bundled files,
 and removing those copies reveals the originals. FreeBSD service

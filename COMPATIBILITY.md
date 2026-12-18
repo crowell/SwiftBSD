@@ -43,9 +43,11 @@ No row implies full conformance.
   format, ordinary reads and writes can exceed the resident payload cache.
   Firefox and its dependencies installed from quarterly on both CPUs.
   The Xfce test checks libdeflate hard links, service accounts and package
-  integrity after a cold boot. An interactive Firefox session remains
-  unverified. Applications can still fail when they need more address
-  space or thread contexts than the kernel provides.
+  integrity after a cold boot. Both `firefox --version` and `firefox --help`
+  pass. Opening `about:blank` still fails. The ARM64 launch log reports
+  a failed tab subprocess and out-of-memory errors in WebRender and
+  JavaScript garbage collection. Other applications can also exceed the
+  available address space or thread contexts.
 
 ## Reproduce failures and measure changes
 
