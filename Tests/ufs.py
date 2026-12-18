@@ -61,6 +61,13 @@ for dev in vtbd2 vtbd3 vtbd4; do
     test "$(dd if=/mnt/dir/indirect bs=$b skip=12 2>/dev/null)" = persisted
     test -f /mnt/dir/item-63
     test -f /mnt/dir/item-549
+    n=$((b / 8))
+    triple=$(((12 + n + n*n) * b))
+    test "$(stat -f '%z %b' /mnt/dir/triple)" = "$((triple+2)) $((7*b/512))"
+    test "$(tail -c 3 /mnt/dir/triple)" = XYZ
+    test "$(stat -f '%z' /mnt/dir/multi)" = 25165824
+    test "$(tail -c 3 /mnt/dir/multi)" = ZZZ
+    test "$(dd if=/mnt/dir/multi bs=1 skip=16777215 count=3 2>/dev/null)" = ZZZ
     test "$(stat -f '%u %g %Lp %l' /mnt/dir/sub/nested)" = '51 52 751 2'
     test "$(stat -f %i /mnt/dir/sub/hard)" = "$(stat -f %i /mnt/dir/sub/nested)"
     test "$(readlink /mnt/dir/short)" = sub/hard

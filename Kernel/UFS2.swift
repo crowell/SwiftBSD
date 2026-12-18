@@ -578,9 +578,73 @@ private extension Span where Element == UInt8 {
     }
 }
 
+// A write may touch any range of the three-level UFS2 pointer tree.
+// The preflight counts allocated fragments and checks aliasing in bounded
+// bitmap windows. Move the window and repeat for references further out.
+private struct UFSResize {
+    let old, size: UInt64
+    let writing: Range<UInt64>
+    let owner: UInt64
+    var group: UInt64
+    var hint = 0
+    var reserve = 0
+    var held: UInt64 = 0
+    var live: UInt64 = 0
+    var building = false
+    var retiring = false
+    var releaseNeeded = false
+    var digest = UInt32.max
+    var first: UInt64 = 0
+    var next = UInt64.max
+    var seen = InlineArray<65536, UInt8>(repeating: 0)
+
+    init(_ file: UFSInode, size: UInt64, writing: Range<UInt64>, group: UInt64) {
+        self.old = file.size
+        self.size = size
+        self.writing = writing
+        self.owner = group
+        self.group = group
+    }
+
+    func touched(_ lo: UInt64, _ hi: UInt64) -> Bool {
+        if writing.isEmpty { return size > old && lo < size && hi >= size }
+        return lo < writing.upperBound && hi > writing.lowerBound
+    }
+
+    // Each extent is contained in one naturally aligned filesystem block
+    // of at most eight fragments. Windows start on eight-fragment bounds.
+    mutating func track(_ ptr: UInt64, _ count: Int) -> Bool {
+        held += UInt64(count)
+        if ptr < first { return true }
+        if ptr - first >= UInt64(seen.count * 8) {
+            next = min(next, ptr & ~7)
+            return true
+        }
+        let index = Int((ptr - first) / 8)
+        let mask = UInt8(truncatingIfNeeded: ((1 << count) - 1) << (Int(ptr & 7)))
+        guard seen[index] & mask == 0 else { return false }
+        seen[index] |= mask
+        return true
+    }
+
+    mutating func restart() {
+        first = next
+        next = .max
+        if first != .max {
+            var bitmap = seen.mutableSpan
+            bitmap.update(repeating: 0)
+        }
+        held = 0
+        live = 0
+        reserve = 0
+        digest = .max
+    }
+}
+
 // One checked cylinder group at a time, plus its summary entry and the
 // primary superblock. Keep workspace bounded even on a multi-TiB disk.
 private struct UFSChange {
+    var writing: Range<UInt64> = 0..<0
     var sb = InlineArray<8192, UInt8>(repeating: 0)
     var group = InlineArray<65536, UInt8>(repeating: 0)
     var counts = UFSSector(repeating: 0)
@@ -786,15 +850,15 @@ extension UFS2 where Device: UFSWritableDevice {
         return true
     }
 
-    // Allocate direct extents from one group per transaction. Keeping
-    // the bitmap private until allocation succeeds avoids leaked blocks
-    // on ENOSPC. Allocation never straddles a filesystem block boundary.
+    // Never straddle a filesystem block boundary. Report exhaustion
+    // via the end hint, distinct from metadata or accounting failure.
     private func reserve(_ count: Int, in n: UInt64, hint: inout Int, _ edit: inout UFSChange) -> UInt64? {
         let frag = Int(blockSize / fragmentSize)
         let end = Int(edit.group.span.ufs32(20))
         let map = Int(edit.group.span.ufs32(96))
-        var p = max(hint, Int(n == 0 ? summaryEnd : data))
+        var p = max(hint, n == 0 ? Int(summaryEnd) : 0)
         while p + count <= end {
+            if p >= backup && p < data { p = Int(data); continue }
             if p % frag + count > frag { p += frag - p % frag; continue }
             var i = 0
             while i < count && edit.group.span.ufsBit(map, p + i) { i += 1 }
@@ -807,6 +871,7 @@ extension UFS2 where Device: UFSWritableDevice {
             }
             p += i + 1
         }
+        hint = end
         return nil
     }
 
@@ -823,189 +888,224 @@ extension UFS2 where Device: UFSWritableDevice {
         return Int((min(blockSize, size - begin) + fragmentSize - 1) / fragmentSize)
     }
 
-    private var indirectLimit: UInt64 { (12 + blockSize / 8) * blockSize }
-
-    // Only direct blocks at EOF can be fragments. All indirect data
-    // blocks and the pointer block itself occupy a whole filesystem block.
-    private func indirectCount(_ size: UInt64) -> Int {
-        max(0, Int((size + blockSize - 1) / blockSize) - 12)
-    }
-
-    // No indirect checksum is available on these disks. Validate physical
-    // bounds, allocation bits and a dense map with a zero suffix. Store
-    // 1-based indices (at most 8192) to detect aliases without allocating.
-    private func validateTable(_ file: UFSInode, _ table: Span<UInt8>, count: Int,
-                               _ edit: inout UFSChange) -> Bool {
-        var seen = InlineArray<16384, UInt16>(repeating: 0)
-        let frag = blockSize / fragmentSize
-        for i in 0..<Int(blockSize / 8) {
-            let ptr = table.ufs64(i * 8)
-            if i >= count {
-                if ptr != 0 { return false }
-                continue
-            }
-            guard ptr != 0, allocated(ptr, blockSize, &edit) else { return false }
-            for j in 0...12 where ptr == file.addresses[j] { return false }
-            var slot = Int(((ptr / frag) &* 0x9e3779b97f4a7c15) >> 50)
-            while seen[slot] != 0 {
-                if table.ufs64((Int(seen[slot]) - 1) * 8) == ptr { return false }
-                slot = (slot + 1) & 16383
-            }
-            seen[slot] = UInt16(i + 1)
-        }
-        return true
-    }
-
-    // Check every old extent before starting a transaction. Direct blocks
-    // are shared with the indirect path and may still include holes.
-    private func checkMap(_ file: UFSInode, _ size: UInt64, _ table: inout MutableSpan<UInt8>,
-                          _ edit: inout UFSChange) -> Int? {
-        guard file.size <= indirectLimit, size <= indirectLimit,
-              file.addresses[13] == 0, file.addresses[14] == 0 else { return nil }
-        var needed = 0, held = 0
-        for i in 0..<12 {
-            let old = extent(file.size, i), new = extent(size, i)
-            let ptr = file.addresses[i]
-            if ptr != 0 {
-                guard old > 0, allocated(ptr, UInt64(old) * fragmentSize, &edit) else { return nil }
-                for k in 0..<i where file.addresses[k] != 0 {
-                    let previous = file.addresses[k]
-                    guard previous + UInt64(extent(file.size, k)) <= ptr || ptr + UInt64(old) <= previous else { return nil }
-                }
-                held += old
-            }
-            if new > 0 && (old < new || ptr == 0) { needed += 1 }
-        }
-        let old = indirectCount(file.size), new = indirectCount(size)
-        let root = file.addresses[12]
-        if old != 0 {
-            guard root != 0, allocated(root, blockSize, &edit),
-                  let addr = sector(root, length: blockSize) else { return nil }
-            for i in 0..<12 where file.addresses[i] == root { return nil }
-            guard device.read(addr, into: &table),
-                  validateTable(file, table.span, count: old, &edit) else { return nil }
-            if old > new { edit.retiringMap = table.span.ufsCRC() }
-            held += (1 + old) * Int(blockSize / fragmentSize)
-        } else if root != 0 { return nil }
-        guard UInt64(held) * (fragmentSize / 512) == file.blocks else { return nil }
-        if new != 0 && new != old { needed += 1 + max(0, new - old) }
-        return needed
-    }
-
-    private func canDrop(_ file: UFSInode, _ edit: inout UFSChange) -> Bool {
-        if file.symlink && file.size < 120 { return file.blocks == 0 }
-        var buffer = InlineArray<65536, UInt8>(repeating: 0)
-        var table = buffer.mutableSpan._consumingExtracting(0..<Int(blockSize))
-        return checkMap(file, 0, &table, &edit) != nil
-    }
-
-    // Reserve an entire change in one cylinder group before dirtying any
-    // on-disk state. Never rewrite an indirect block the old inode names.
-    private func allocate(_ file: UFSInode, _ size: UInt64, needed: Int,
-                          _ image: inout MutableSpan<UInt8>, _ table: inout MutableSpan<UInt8>,
-                          _ edit: inout UFSChange) -> Bool {
+    // Preflight enough whole blocks, even for partial extents. The
+    // writer holds exclusive access. A later allocation can therefore
+    // switch groups and persist the previous bitmap without an ENOSPC
+    // failure stranding reservations. Include the area before the backup
+    // superblock in every group except group zero.
+    private func room(_ needed: Int, from owner: UInt64, _ edit: inout UFSChange) -> Bool {
+        if needed == 0 { return true }
+        if edit.sb.span.ufs64(1016) < UInt64(needed) { return false }
+        var left = needed
+        let frag = Int(blockSize / fragmentSize)
         for delta in 0..<groups {
-            let n = (file.inode / inodesPerGroup + delta) % groups
+            let n = (owner + delta) % groups
             guard loadGroup(n, &edit) else { return false }
-            if edit.group.span.ufs32(28) < UInt64(needed) { continue }
-            var hint = 0
-            for i in 0..<12 {
-                let old = extent(file.size, i), new = extent(size, i)
-                if new > 0 && (old < new || file.addresses[i] == 0) {
-                    guard let ptr = reserve(new, in: n, hint: &hint, &edit) else { return false }
-                    image.putUFS(ptr, 112 + i * 8, 8)
+            if edit.group.span.ufs32(28) == 0 { continue }
+            let end = Int(edit.group.span.ufs32(20))
+            let map = Int(edit.group.span.ufs32(96))
+            var p = n == 0 ? (Int(summaryEnd) + frag - 1) & ~(frag - 1) : 0
+            while p + frag <= end {
+                if p == backup { p = Int(data); continue }
+                let byte = Int(edit.group[map + p / 8])
+                if ((byte >> (p & 7)) & ((1 << frag) - 1)) == (1 << frag) - 1 {
+                    left -= 1
+                    if left == 0 { return true }
                 }
+                p += frag
             }
-            let old = indirectCount(file.size), new = indirectCount(size)
-            if new != 0 && new != old {
-                let frag = Int(blockSize / fragmentSize)
-                guard let root = reserve(frag, in: n, hint: &hint, &edit) else { return false }
-                image.putUFS(root, 208, 8)
-                for i in min(old, new)..<max(old, new) {
-                    if i >= new {
-                        table.putUFS(0, i * 8, 8)
-                    } else {
-                        guard let ptr = reserve(frag, in: n, hint: &hint, &edit) else { return false }
-                        table.putUFS(ptr, i * 8, 8)
-                    }
-                }
-            }
-            return true
         }
         return false
     }
 
-    // Preserve unaffected blocks. Relocate a growing direct tail, zero
-    // newly exposed bytes and release displaced fragments only after the
-    // updated inode has reached stable storage.
-    private func resize(_ file: UFSInode, _ size: UInt64, _ image: inout MutableSpan<UInt8>,
-                        _ edit: inout UFSChange, overwriting: Range<UInt64> = 0..<0) -> Bool {
+    // During the first pass a sentinel stands for a new pointer. It
+    // never reaches disk. Changed indirect tables are copied bottom-up.
+    private func take(_ count: Int, _ plan: inout UFSResize, _ edit: inout UFSChange) -> UInt64? {
+        if !plan.building {
+            plan.reserve += 1
+            return .max
+        }
+        for _ in 0..<groups {
+            guard loadGroup(plan.group, &edit) else { return nil }
+            if let ptr = reserve(count, in: plan.group, hint: &plan.hint, &edit) { return ptr }
+            guard plan.hint == edit.group.span.ufs32(20) else { return nil }
+            plan.group = (plan.group + 1) % groups
+            plan.hint = 0
+        }
+        return nil
+    }
+
+    private func fill(_ src: UInt64, from old: Int, to dst: UInt64, count: Int, at base: UInt64,
+                      _ plan: inout UFSResize) -> Bool {
+        let length = UInt64(count) * fragmentSize
+        if src == dst && (base + length <= plan.old || plan.size <= plan.old) { return true }
+        if base >= plan.writing.lowerBound && base + length <= plan.writing.upperBound { return true }
+        guard let output = sector(dst, length: length) else { return false }
+        var buffer = InlineArray<65536, UInt8>(repeating: 0)
+        var bytes = buffer.mutableSpan._consumingExtracting(0..<Int(length))
+        if src != 0 {
+            let previous = min(length, UInt64(old) * fragmentSize)
+            guard let input = sector(src, length: previous), base < plan.old else { return false }
+            var part = bytes._mutatingExtracting(0..<Int(previous))
+            guard device.read(input, into: &part) else { return false }
+            let retain = Int(min(plan.old - base, previous))
+            for i in retain..<Int(previous) { bytes[i] = 0 }
+        }
+        return device.write(output, from: bytes.span)
+    }
+
+    private func leaf(_ ptr: UInt64, at index: UInt64, _ plan: inout UFSResize,
+                      _ edit: inout UFSChange) -> UInt64? {
+        let base = index * blockSize
+        let old = index < 12 ? extent(plan.old, Int(index)) : Int(blockSize / fragmentSize)
+        if ptr != 0 {
+            guard base < plan.old, old > 0 else { return nil }
+            if !plan.building && !plan.retiring {
+                guard allocated(ptr, UInt64(old) * fragmentSize, &edit),
+                      plan.track(ptr, old) else { return nil }
+            }
+        }
+        var updated: UInt64 = 0
+        if base < plan.size && (ptr != 0 || plan.touched(base, base + blockSize)) {
+            let count = index < 12 ? extent(plan.size, Int(index)) : Int(blockSize / fragmentSize)
+            if ptr == 0 || count > old {
+                guard let p = take(count, &plan, &edit) else { return nil }
+                updated = p
+            } else { updated = ptr }
+            plan.live += UInt64(count)
+            if plan.building && !fill(ptr, from: old, to: updated, count: count, at: base, &plan) { return nil }
+        }
+        if ptr != 0 {
+            let kept = updated == 0 || updated != ptr ? 0 :
+                (index < 12 ? extent(plan.size, Int(index)) : old)
+            if kept < old {
+                plan.releaseNeeded = true
+                if plan.retiring && !release(ptr + UInt64(kept), old - kept, &edit) { return nil }
+            }
+        }
+        return updated
+    }
+
+    // There are at most three recursive frames. Missing subtrees that
+    // do not intersect a write stay holes regardless of logical length.
+    private func tree(_ ptr: UInt64, first: UInt64, span: UInt64, _ plan: inout UFSResize,
+                      _ edit: inout UFSChange) -> UInt64? {
+        let begin = first * blockSize, end = (first + span) * blockSize
+        if ptr == 0 && !plan.touched(begin, end) { return 0 }
+        let frag = Int(blockSize / fragmentSize)
+        if ptr != 0 {
+            guard begin < plan.old else { return nil }
+            if !plan.building && !plan.retiring {
+                guard allocated(ptr, blockSize, &edit), plan.track(ptr, frag) else { return nil }
+            }
+        }
+        let n = blockSize / 8
+        let stride = span / n
+        guard stride > 0 else { return nil }
         var storage = InlineArray<65536, UInt8>(repeating: 0)
         var table = storage.mutableSpan._consumingExtracting(0..<Int(blockSize))
-        guard let needed = checkMap(file, size, &table, &edit) else { return false }
-        if needed > 0 && !allocate(file, size, needed: needed, &image, &table, &edit) { return false }
-        let old = indirectCount(file.size), new = indirectCount(size)
-        if new == 0 { image.putUFS(0, 208, 8) }
-        guard begin(&edit) else { return false }
-        var buffer = InlineArray<65536, UInt8>(repeating: 0)
-        for i in 0..<(12 + new) {
-            let n = i < 12 ? extent(size, i) : Int(blockSize / fragmentSize)
-            guard n > 0 else { image.putUFS(0, 112 + i * 8, 8); continue }
-            let pointer = i < 12 ? image.span.ufs64(112 + i * 8) : table.span.ufs64((i - 12) * 8)
-            let previous = i < 12 ? file.addresses[i] : (i - 12 < old ? pointer : 0)
-            let base = UInt64(i) * blockSize
-            let count = UInt64(n) * fragmentSize
-            if pointer == previous && base + count <= min(file.size, size) { continue }
-            // store() supplies every sector before the inode is published.
-            // Partial blocks must still preserve old data and zero the gap.
-            if base >= overwriting.lowerBound && base + count <= overwriting.upperBound { continue }
-            guard let dst = sector(pointer, length: count) else { return false }
-            var buf = buffer.mutableSpan._consumingExtracting(0..<Int(count))
-            buf.update(repeating: 0)
-            if previous != 0 {
-                let length = i < 12 ? min(count, UInt64(extent(file.size, i)) * fragmentSize) : blockSize
-                guard let src = sector(previous, length: length) else { return false }
-                var part = buf._mutatingExtracting(0..<Int(length))
-                guard device.read(src, into: &part) else { return false }
-                let keep = Int(min(min(file.size, size) - base, length))
-                for j in keep..<Int(length) { buf[j] = 0 }
+        if ptr != 0 {
+            guard let addr = sector(ptr, length: blockSize), device.read(addr, into: &table) else { return nil }
+            plan.digest = table.span.ufsCRC(plan.digest)
+        }
+        var any = false, changed = false, had = false
+        for i in 0..<Int(n) {
+            let old = table.span.ufs64(i * 8)
+            let index = first + UInt64(i) * stride
+            if old != 0 { had = true }
+            else if !plan.touched(index * blockSize, (index + stride) * blockSize) { continue }
+            let result = stride == 1 ? leaf(old, at: index, &plan, &edit)
+                : tree(old, first: index, span: stride, &plan, &edit)
+            guard let updated = result else { return nil }
+            if updated != 0 { any = true }
+            if old != updated {
+                changed = true
+                table.putUFS(updated, i * 8, 8)
             }
-            guard device.write(dst, from: buf.span) else { return false }
         }
-        if new > 0 && new != old {
-            guard let dst = sector(image.span.ufs64(208), length: blockSize),
-                  device.write(dst, from: table.span) else { return false }
+        guard ptr == 0 || had else { return nil }
+        if any { plan.live += UInt64(frag) }
+        if !changed { return ptr }
+        if ptr != 0 {
+            plan.releaseNeeded = true
+            if plan.retiring && !release(ptr, frag, &edit) { return nil }
         }
-        image.putUFS(size, 16, 8)
-        let allocated = new > 0 ? UInt64(13 + new) * blockSize
-            : ((size + fragmentSize - 1) / fragmentSize) * fragmentSize
-        image.putUFS(allocated / 512, 24, 8)
+        if !any { return 0 }
+        guard let output = take(frag, &plan, &edit) else { return nil }
+        if plan.building {
+            guard let addr = sector(output, length: blockSize), device.write(addr, from: table.span) else { return nil }
+        }
+        return output
+    }
+
+    private func walk(_ file: UFSInode, _ image: inout MutableSpan<UInt8>, _ plan: inout UFSResize,
+                      _ edit: inout UFSChange) -> Bool {
+        var start: UInt64 = 12, span: UInt64 = 1
+        for i in 0..<15 {
+            let ptr = file.addresses[i]
+            let result: UInt64?
+            if i < 12 {
+                result = leaf(ptr, at: UInt64(i), &plan, &edit)
+            } else {
+                span *= blockSize / 8
+                result = tree(ptr, first: start, span: span, &plan, &edit)
+                start += span
+            }
+            guard let next = result else { return false }
+            if plan.building { image.putUFS(next, 112 + 8 * i, 8) }
+        }
         return true
     }
 
+    private func inspect(_ file: UFSInode, _ plan: inout UFSResize, _ edit: inout UFSChange) -> Bool {
+        let n = blockSize / 8
+        let maximum = (12 + n + n * n + n * n * n) * blockSize - 1
+        guard plan.size <= maximum, plan.size <= edit.sb.span.ufs64(1328) else { return false }
+        var sink = MutableSpan<UInt8>()
+        while true {
+            guard walk(file, &sink, &plan, &edit), plan.held * (fragmentSize / 512) == file.blocks else { return false }
+            if plan.next == .max { break }
+            plan.restart()
+        }
+        edit.retiringMap = plan.releaseNeeded ? plan.digest : nil
+        edit.writing = plan.writing
+        return true
+    }
+
+    private func canDrop(_ file: UFSInode, _ edit: inout UFSChange) -> Bool {
+        if file.symlink && file.size < 120 { return file.blocks == 0 }
+        var plan = UFSResize(file, size: 0, writing: 0..<0, group: file.inode / inodesPerGroup)
+        return inspect(file, &plan, &edit)
+    }
+
+    // Validate all old references and reserve capacity before starting.
+    // The data and replacement maps precede publication of the inode.
+    private func resize(_ file: UFSInode, _ size: UInt64, _ image: inout MutableSpan<UInt8>,
+                        _ edit: inout UFSChange, overwriting: Range<UInt64> = 0..<0) -> Bool {
+        var plan = UFSResize(file, size: size, writing: overwriting, group: file.inode / inodesPerGroup)
+        guard inspect(file, &plan, &edit), room(plan.reserve, from: plan.owner, &edit) else { return false }
+        let expected = plan.live, digest = plan.digest
+        plan.restart()
+        plan.building = true
+        guard begin(&edit), walk(file, &image, &plan, &edit), plan.digest == digest,
+              plan.live == expected else { return false }
+        image.putUFS(size, 16, 8)
+        image.putUFS(expected * (fragmentSize / 512), 24, 8)
+        return true
+    }
+
+    // Retire old storage only after the replacement inode is durable.
+    // Re-read and check all old pointer tables before releasing anything.
     private func retire(_ file: UFSInode, _ image: Span<UInt8>, _ edit: inout UFSChange) -> Bool {
-        let size = image.ufs64(16)
-        if size == file.size || (file.symlink && file.size < 120) { return true }
-        guard device.flush() else { return false }
-        let root = file.addresses[12]
-        if root != 0 && root != image.ufs64(208) {
-            let old = indirectCount(file.size), new = indirectCount(size)
-            let frag = Int(blockSize / fragmentSize)
-            if new < old {
-                // Never free from an unverified second read of the old map.
-                var buffer = InlineArray<65536, UInt8>(repeating: 0)
-                var table = buffer.mutableSpan._consumingExtracting(0..<Int(blockSize))
-                guard let addr = sector(root, length: blockSize), device.read(addr, into: &table),
-                      edit.retiringMap == table.span.ufsCRC() else { return false }
-                for i in new..<old where !release(table.span.ufs64(i * 8), frag, &edit) { return false }
-            }
-            guard release(root, frag, &edit) else { return false }
-        }
-        for i in 0..<12 where file.addresses[i] != 0 {
-            let old = extent(file.size, i)
-            let kept = file.addresses[i] == image.ufs64(112 + i * 8) ? extent(size, i) : 0
-            if kept < old && !release(file.addresses[i] + UInt64(kept), old - kept, &edit) { return false }
-        }
+        guard let digest = edit.retiringMap else { return true }
+        if file.symlink && file.size < 120 { return true }
+        var plan = UFSResize(file, size: image.ufs64(16), writing: edit.writing, group: file.inode / inodesPerGroup)
+        guard device.flush(), inspect(file, &plan, &edit), digest == plan.digest else { return false }
+        plan.restart()
+        plan.retiring = true
+        var sink = MutableSpan<UInt8>()
+        guard walk(file, &sink, &plan, &edit), plan.digest == digest else { return false }
+        edit.retiringMap = nil
         return true
     }
 
@@ -1058,12 +1158,19 @@ extension UFS2 where Device: UFSWritableDevice {
         let size = length ?? max(offset + UInt64(bytes.count), file.size)
         let slot = Int(file.inode % 2) * 256
         var data = block.mutableSpan._consumingExtracting(slot..<(slot + 256))
-        if size != file.size {
-            let range = offset..<(offset + UInt64(bytes.count))
-            guard resize(file, size, &data, &edit, overwriting: range) else { return false }
-        } else if bytes.isEmpty { return true }
+        let range = offset..<(offset + UInt64(bytes.count))
+        var grow = size != file.size
+        if !grow {
+            if bytes.isEmpty { return true }
+            var cache = Indirect()
+            for i in (offset / blockSize)...((range.upperBound - 1) / blockSize) {
+                guard let ptr = fileSector(file, block: i, cache: &cache) else { return false }
+                if ptr == 0 { grow = true; break }
+            }
+        }
+        if grow && !resize(file, size, &data, &edit, overwriting: range) { return false }
         guard let proposed = UFSInode(file.inode, data.span, check: false),
-              store(proposed, offset, bytes, &edit), saveGroup(&edit), size == file.size || device.flush(),
+              store(proposed, offset, bytes, &edit), saveGroup(&edit), !grow || device.flush(),
               saveInode(file.inode, data.span, now: now), retire(file, data.span, &edit) else { return false }
         return finish(&edit, now: now)
     }

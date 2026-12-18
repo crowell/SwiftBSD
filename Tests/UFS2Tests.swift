@@ -355,16 +355,24 @@ struct UFS2Tests {
         precondition(empty.free == before.free + 15 * (b / fs.fragmentSize))
         let limit = (12 + b / 8) * b
         let start = disk.writes
-        precondition(!fs.truncate(file, size: limit + 1, now: now))
-        precondition(fs.write(file, offset: limit, from: "X".utf8Span.span, now: now) == nil)
+        precondition(!fs.truncate(file, size: .max, now: now))
         precondition(start == disk.writes && fs.writable())
+        let triple = limit + b * (b / 8) * (b / 8)
+        for (base, blocks) in [(limit, 3), (triple, 4)] {
+            precondition(fs.truncate(file, size: base + 1, now: now))
+            precondition(fs.write(file, offset: base, from: "X".utf8Span.span, now: now) == 1)
+            let large = fs.stat(file.inode)!
+            precondition(large.blocks == UInt64(blocks) * b / 512)
+            precondition(read(fs, large, Int(base - 1), 2) == [0, 88])
+            precondition(fs.truncate(file, size: 0, now: now) && fs.usage()?.free == empty.free)
+        }
         // Cross the direct boundary, then a sector in the indirect map.
         precondition(fs.write(file, offset: boundary - 1, from: "bridge".utf8Span.span, now: now) == 6)
-        precondition(fs.stat(file.inode)?.blocks == 14 * b / 512)
+        precondition(fs.stat(file.inode)?.blocks == 3 * b / 512)
         precondition(fs.write(file, offset: boundary + 20, from: "near".utf8Span.span, now: now) == 4)
         precondition(fs.write(file, offset: 78 * b + 2, from: "far".utf8Span.span, now: now) == 3)
         let grown = fs.stat(file.inode)!
-        precondition(grown.blocks == 80 * b / 512 && grown.size == 78 * b + 5)
+        precondition(grown.blocks == 4 * b / 512 && grown.size == 78 * b + 5)
         precondition(read(fs, grown, Int(78 * b), 8) == [0, 0, 102, 97, 114])
         precondition(read(fs, grown, Int(boundary + 20), 4) == Array("near".utf8))
         if b == 4096 {
@@ -372,13 +380,13 @@ struct UFS2Tests {
             // have a single-indirect range larger than these 64 MiB disks.
             precondition(fs.write(file, offset: limit - 1, from: "X".utf8Span.span, now: now) == 1)
             let full = fs.stat(file.inode)!
-            precondition(full.size == limit && full.blocks == (limit + b) / 512)
+            precondition(full.size == limit && full.blocks == 5 * b / 512)
             precondition(read(fs, full, Int(limit - 2), 4) == [0, 88])
         }
         precondition(fs.truncate(file, size: boundary + 5, now: now))
         precondition(fs.truncate(file, size: boundary + 25, now: now))
         let shrunk = fs.stat(file.inode)!
-        precondition(shrunk.blocks == 14 * b / 512)
+        precondition(shrunk.blocks == 3 * b / 512)
         let tail = read(fs, shrunk, Int(boundary - 1), 26)!
         precondition(tail.prefix(6).elementsEqual("bridge".utf8))
         precondition(tail.dropFirst(6).allSatisfy { $0 == 0 })
@@ -409,8 +417,6 @@ struct UFS2Tests {
             precondition(create(name) == nil)
         }
         let marker = "changed across an indirect block"
-        if fs.blockSize == 4096 { precondition(!fs.truncate(big, size: 0, now: now)) }
-        precondition(fs.write(sparse, offset: 0, from: marker.utf8Span.span, now: now) == nil)
         precondition(fs.write(big, offset: .max, from: marker.utf8Span.span, now: now) == nil)
         precondition(disk.writes == 0)
         // Corrupting the inode group's check-hash must reject mutation.
@@ -423,6 +429,8 @@ struct UFS2Tests {
         precondition(create("fail") == nil && disk.writes == 0)
         disk.data[bad] ^= 1
         indirect(fs, disk, now: now)
+        precondition(fs.write(sparse, offset: 0, from: marker.utf8Span.span, now: now) == marker.utf8.count)
+        precondition(read(fs, fs.stat(sparse.inode)!, 0, 4) == Array("chan".utf8))
         // Crossing from the first to second indirect page on the 4 KiB
         // case also exercises the partial-sector read/modify/write path.
         let offset: UInt64 = 524 * 4096 - 3
@@ -518,6 +526,32 @@ struct UFS2Tests {
         }
         // Exhaust the initial inode table prefix in the first group.
         for i in 64..<550 { precondition(create("item-\(i)") != nil) }
+        let b = fs.blockSize
+        let limit = (12 + b / 8) * b
+        let triple = limit + (b / 8) * (b / 8) * b
+        let huge = create("triple")!
+        // A sparse write straddling the double/triple boundary requires
+        // two data blocks, two double table blocks and three triple blocks.
+        precondition(fs.write(huge, offset: triple - 1, from: "XYZ".utf8Span.span, now: now) == 3)
+        let mapped = fs.stat(huge.inode)!
+        precondition(mapped.size == triple + 2 && mapped.blocks == 7 * b / 512)
+        precondition(read(fs, mapped, Int(triple) - 3, 8) == [0, 0, 88, 89, 90])
+        let large = create("multi")!
+        // A single transaction spanning more than one cylinder group.
+        // With 4 KiB blocks it also needs several double-indirect leaves.
+        let bytes = [UInt8](repeating: 90, count: 24 << 20)
+        let usage = fs.usage()!
+        precondition(fs.replace(large, from: bytes.span, now: now))
+        precondition(read(fs, fs.stat(large.inode)!, (16 << 20) - 1, 3) == [90, 90, 90])
+        precondition(fs.truncate(large, size: 0, now: now))
+        precondition(fs.usage()?.free == usage.free)
+        precondition(fs.replace(large, from: bytes.span, now: now))
+        // Exhaustion has to be reported before any groups are dirtied.
+        let writes = disk.writes
+        let impossible = [UInt8](repeating: 0, count: 64 << 20)
+        precondition(!fs.replace(large, from: impossible.span, now: now))
+        precondition(disk.writes == writes && fs.writable())
+        precondition(fs.stat(large.inode)?.size == UInt64(bytes.count))
         let next = UFS2(disk)!
         precondition(next.writable() && fs.fsid == next.fsid)
         let persisted = next.lookup("/dir/persist".utf8Span.span)!
@@ -534,7 +568,7 @@ struct UFS2Tests {
         precondition(!fs.truncate(file, size: 0, now: now))
         let count = disk.writes
         precondition(!fs.writable() && !UFS2(disk)!.writable() && create("refuse") == nil && disk.writes == count)
-        print("UFS2 direct and single-indirect writes, block size \(fs.blockSize), cold reads and failure guards passed")
+        print("UFS2 sparse and multi-group writes through triple indirection, block size \(fs.blockSize), cold reads and failure guards passed")
     }
 
     static func main() throws {
