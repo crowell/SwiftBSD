@@ -60,6 +60,27 @@ struct ZFSIntent {
     private var txg: UInt64 = 0
     private var records = InlineArray<1024, Record>(repeating: Record())
     private var count = 0
+    // A boot may read thousands of unrelated vnodes after a large write.
+    // A clear bit proves there are no records affecting that object. A set
+    // bit is only a hint, so collisions still take the full checked path.
+    private var changed = InlineArray<128, UInt64>(repeating: 0)
+    private mutating func mark(_ id: UInt64) {
+        changed[Int((id >> 6) & 127)] |= 1 << (id & 63)
+    }
+
+    private func affected(_ id: UInt64) -> Bool {
+        changed[Int((id >> 6) & 127)] & (1 << (id & 63)) != 0
+    }
+
+    private mutating func remember(_ event: Record) {
+        if event.creation { highestCreated = max(highestCreated, event.object) }
+        mark(event.object)
+        if event.creation || event.removal || event.kind == 8 { mark(event.offset) }
+        if event.replaced != 0 { mark(event.replaced) }
+        records[count] = event
+        count += 1
+    }
+
     private(set) var highestCreated: UInt64 = 0
     var writable: Bool { enabled && count < records.count }
     var remaining: Int { enabled ? records.count - count : 0 }
@@ -258,9 +279,7 @@ struct ZFSIntent {
                     event.replaced = id
                 }
             }
-            if event.creation { highestCreated = max(highestCreated, event.object) }
-            records[count] = event
-            count += 1
+            remember(event)
         }
         return false
     }
@@ -449,14 +468,13 @@ struct ZFSIntent {
             headed = true
         }
         guard commit(count, block: &block, read: read, write: write, flush: flush) else { return false }
-        if event.creation { highestCreated = max(highestCreated, event.object) }
-        records[count] = event
-        count += 1
+        remember(event)
         enabled = true
         return true
     }
 
     func size(_ object: UInt64, base: UInt64) -> UInt64 {
+        guard affected(object) else { return base }
         var current = base
         for i in 0..<count where records[i].object == object {
             let op = records[i]
@@ -468,6 +486,7 @@ struct ZFSIntent {
 
     func overlay(_ object: UInt64, offset: UInt64, count n: Int, into bytes: inout MutableSpan<UInt8>,
                  read: ZFSRead) -> Bool {
+        guard affected(object) else { return true }
         let end = offset + UInt64(n)
         var block = ZILBlock(repeating: 0)
         for i in 0..<count where records[i].object == object {
@@ -489,11 +508,13 @@ struct ZFSIntent {
     }
 
     func created(_ object: UInt64) -> Bool {
+        guard affected(object) else { return false }
         for i in 0..<count where records[i].object == object && records[i].creation { return true }
         return false
     }
 
     func removed(_ object: UInt64) -> Bool {
+        guard affected(object) else { return false }
         for i in 0..<count {
             let op = records[i]
             if (op.removal && op.object == object) || (op.kind == 8 && op.replaced == object) { return true }
@@ -502,6 +523,7 @@ struct ZFSIntent {
     }
 
     func moved(_ object: UInt64, after index: Int = -1) -> Bool {
+        guard affected(object) else { return false }
         for i in (index + 1)..<count where records[i].kind == 8 && records[i].object == object {
             return true
         }
@@ -509,6 +531,7 @@ struct ZFSIntent {
     }
 
     func directoryCounts(_ object: UInt64, size: UInt64, links: UInt64) -> (UInt64, UInt64) {
+        guard affected(object) else { return (size, links) }
         var n = size, l = links
         for i in 0..<count where records[i].offset == object {
             switch records[i].kind {
@@ -549,7 +572,7 @@ struct ZFSIntent {
     }
 
     func find(_ parent: UInt64, name: Span<UInt8>, read: ZFSRead) -> Entry? {
-        if count == 0 { return .base }
+        guard affected(parent) else { return .base }
         let hash = Self.key(name)
         var block = ZILBlock(repeating: 0)
         var index = count
@@ -572,6 +595,7 @@ struct ZFSIntent {
     }
 
     func visit(_ parent: UInt64, read: ZFSRead, _ body: (Span<UInt8>, UInt64, Creation?) -> Bool) -> Bool {
+        guard affected(parent) else { return true }
         var block = ZILBlock(repeating: 0)
         for i in 0..<count where records[i].offset == parent {
             let op = records[i]
