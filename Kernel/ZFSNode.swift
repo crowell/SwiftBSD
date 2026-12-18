@@ -15,7 +15,7 @@ struct ZFSNode {
               bonus + bonusSize <= 512 - (raw[7] & 4 == 0 ? 0 : 128) else { return nil }
     }
 
-    func load(_ id: UInt64, on disk: ZFSVdev, into block: inout ZFSBuffer, read: ZFSRead) -> Bool {
+    func load(_ id: UInt64, on disk: ZFSVdev, into block: inout ZFSBuffer, cache: inout ZFSCache, read: ZFSRead) -> Bool {
         let levels = Int(raw[2]), shift = Int(raw[1]) - 7
         guard id <= lastBlock, blockSize > 0, blockSize <= block.count,
               (1...8).contains(levels), (3...10).contains(shift) else { return false }
@@ -30,20 +30,21 @@ struct ZFSNode {
                 data.update(repeating: 0)
                 return true
             }
+            let child = level == 0 ? 0 : Int((id >> ((level - 1) * shift)) & ((1 << shift) - 1)) * 128
             guard bp.logical == (level == 0 ? blockSize : 128 << shift),
-                  disk.fetch(bp, type: type, level: level, into: &block, read: read) else { return false }
+                  cache.fetch(bp, type: type, level: level, child: child,
+                              on: disk, into: &block, read: read) else { return false }
             if level == 0 { return true }
             level -= 1
-            let child = (id >> (level * shift)) & ((1 << shift) - 1)
-            bp = ZFSPointer(block.span, Int(child) * 128)
+            bp = ZFSPointer(block.span, child)
         }
     }
 
-    func object(_ id: UInt64, on disk: ZFSVdev, read: ZFSRead) -> Self? {
+    func object(_ id: UInt64, on disk: ZFSVdev, cache: inout ZFSCache, read: ZFSRead) -> Self? {
         guard type == 10, id > 0, blockSize > 0 else { return nil }
         let perBlock = UInt64(blockSize / 512)
         var buf = ZFSBuffer(repeating: 0)
-        guard load(id / perBlock, on: disk, into: &buf, read: read) else { return nil }
+        guard load(id / perBlock, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
         return Self(buf.span, at: Int(id % perBlock) * 512)
     }
 
@@ -123,9 +124,9 @@ extension ZFSNode {
         return nil
     }
 
-    func zap(_ key: Span<UInt8>, on disk: ZFSVdev, read: ZFSRead) -> ZFSValue? {
+    func zap(_ key: Span<UInt8>, on disk: ZFSVdev, cache: inout ZFSCache, read: ZFSRead) -> ZFSValue? {
         var buf = ZFSBuffer(repeating: 0)
-        guard !key.isEmpty, key.count <= 255, load(0, on: disk, into: &buf, read: read) else { return nil }
+        guard !key.isEmpty, key.count <= 255, load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
         if buf.span.zfs64(0) == 0x8000_0000_0000_0003 {
             guard lastBlock == 0 else { return nil }
             if key.count < 50 {
@@ -153,14 +154,57 @@ extension ZFSNode {
         } else {
             let offset = UInt64(index * 8 / blockSize)
             guard offset < count, first <= lastBlock, offset <= lastBlock - first,
-                  load(first + offset, on: disk, into: &buf, read: read) else { return nil }
+                  load(first + offset, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
             leaf = buf.span.zfs64((index * 8) % blockSize)
         }
-        guard leaf > 0, load(leaf, on: disk, into: &buf, read: read) else { return nil }
+        guard leaf > 0, load(leaf, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
         return Self.leaf(buf.span.extracting(0..<blockSize), key: key, hash: hash)
     }
 
-    func value(_ key: String, on disk: ZFSVdev, read: ZFSRead) -> UInt64? {
-        zap(key.utf8Span.span, on: disk, read: read)?.scalar
+    func value(_ key: String, on disk: ZFSVdev, cache: inout ZFSCache, read: ZFSRead) -> UInt64? {
+        zap(key.utf8Span.span, on: disk, cache: &cache, read: read)?.scalar
+    }
+}
+
+// A boot session repeatedly traverses the same dnode tree and ZAPs.
+// Keep 16 verified metadata pages. For a large indirect block, retain
+// just the 16 KiB page containing the requested child. No file contents
+// enter the cache. Matching the complete pointer includes birth, checksum,
+// type and level, so a new block at the same DVA cannot reuse old bytes.
+struct ZFSCache {
+    private struct Page {
+        var key: ZFSPointer?
+        var start = 0
+        var stamp: UInt64 = 0
+        var data = InlineArray<16384, UInt8>(repeating: 0)
+    }
+    private var pages = InlineArray<16, Page>(repeating: Page())
+    private var clock: UInt64 = 0
+
+    mutating func fetch(_ bp: ZFSPointer, type: UInt8, level: Int, child: Int,
+                        on disk: ZFSVdev, into block: inout ZFSBuffer, read: ZFSRead) -> Bool {
+        let count = level == 0 ? bp.logical : 128
+        if level == 0 && (type == 19 || count > 16384) {
+            return disk.fetch(bp, type: type, level: level, into: &block, read: read)
+        }
+        guard bp.raw[54] == type, bp.raw[55] & 31 == level, child >= 0,
+              child % 128 == 0, child <= bp.logical - count, bp.logical <= block.count else { return false }
+        let start = child & ~16383
+        clock &+= 1
+        var oldest = 0
+        for i in 0..<pages.count {
+            if pages[i].stamp < pages[oldest].stamp { oldest = i }
+            guard pages[i].start == start, let key = pages[i].key,
+                  key.raw.span.zfsEquals(bp.raw.span) else { continue }
+            pages[i].stamp = clock
+            for j in 0..<count { block[child + j] = pages[i].data[child - start + j] }
+            return true
+        }
+        guard disk.fetch(bp, type: type, level: level, into: &block, read: read) else { return false }
+        pages[oldest].start = start
+        pages[oldest].stamp = clock
+        pages[oldest].key = bp
+        for j in 0..<min(16384, bp.logical - start) { pages[oldest].data[j] = block[start + j] }
+        return true
     }
 }

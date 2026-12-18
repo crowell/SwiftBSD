@@ -8,6 +8,7 @@ private final class Disk {
     var bad = Set<UInt64>()
     var lost = Set<UInt64>()
     var lastRead: UInt64 = 0
+    var requests = 0
 
     init(_ path: String) throws {
         file = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
@@ -17,6 +18,7 @@ private final class Disk {
     func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
         precondition(bytes.count > 0 && bytes.count <= 65536 && bytes.count % 512 == 0)
         precondition(sector < sectors && UInt64(bytes.count / 512) <= sectors - sector)
+        requests += 1
         lastRead = sector
         if lost.contains(sector) { return false }
         try! file.seek(toOffset: sector * 512)
@@ -107,7 +109,33 @@ struct ZFSTests {
         } == nil)
     }
 
+    private static func bootReads(_ disk: Disk, sample: [UInt8]) {
+        guard var pool = disk.open() else { fatalError("boot pool not readable") }
+        func load(_ n: Int, expect: Bool) -> [UInt8] {
+            var data = [UInt8](repeating: 0xfe, count: n)
+            var span = data.mutableSpan
+            let ok = pool.readExact("/boot/raw".utf8Span.span, into: &span, read: disk.read)
+            precondition(ok == expect)
+            return data
+        }
+
+        let start = disk.requests
+        precondition(load(sample.count, expect: true) == sample)
+        let first = disk.requests - start
+        precondition(load(sample.count, expect: true) == sample)
+        let second = disk.requests - start - first
+        precondition(second > 0 && second < first)
+        // A warm metadata cache cannot mask damage to file contents.
+        disk.bad = [disk.lastRead]
+        _ = load(sample.count, expect: false)
+        disk.bad = []
+        for n in [sample.count - 1, sample.count + 1] {
+            precondition(load(n, expect: false).allSatisfy { $0 == 0xfe })
+        }
+    }
+
     private static func fixture(_ disk: Disk, sample: [UInt8]) {
+        bootReads(disk, sample: sample)
         guard let pool = disk.open() else { fatalError("FreeBSD pool not readable") }
         precondition(pool.poolGUID != 0 && pool.txg > 0)
         for name in ["/boot/data", "/boot/raw", "/boot/a-name-long-enough-to-force-a-fat-zap-directory-on-disk"] {
