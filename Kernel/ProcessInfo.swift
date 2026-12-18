@@ -5,12 +5,37 @@ struct ProcessInfo {
     typealias Rows = ProcessSlots<Record?>
     typealias Command = InlineArray<20, UInt8> // MAXCOMLEN + NUL
     typealias ThreadSlots<Element> = PeerSlots<Element>
+    // FreeBSD LP64 rusage. Use the same value snapshot for getrusage,
+    // wait and KERN_PROC, including short sysctl output buffers.
+    struct Usage {
+        var userUS: UInt64 = 0
+        var systemUS: UInt64 = 0
+        var maxRSS: UInt64 = 0
+        var faults: UInt64 = 0
+        var voluntary: UInt64 = 0
+        var involuntary: UInt64 = 0
+
+        var runtime: UInt64 { userUS &+ systemUS }
+
+        func encode(_ put: (Int, UInt64) -> Void) {
+            put(0, userUS / 1_000_000)
+            put(8, userUS % 1_000_000)
+            put(16, systemUS / 1_000_000)
+            put(24, systemUS % 1_000_000)
+            put(32, maxRSS)
+            put(64, faults)
+            put(128, voluntary)
+            put(136, involuntary)
+        }
+    }
+
     struct Thread {
         let pid: UInt64
         let tid: UInt64
         let name: Command?
         let priority: UInt8 // relative to PRI_MIN_TIMESHARE
         let runnable: Bool
+        var usage = Usage()
     }
     enum State: Equatable {
         case running, runnable, sleeping, stopped
@@ -32,6 +57,8 @@ struct ProcessInfo {
         fileprivate let groups: InlineArray<16, UInt32>
         fileprivate let groupCount: Int
         fileprivate let groupOverflow: Bool
+        var started: (seconds: UInt64, micros: UInt64) = (0, 0)
+        var children = Usage()
 
         func matches(_ selector: UInt64, _ argument: UInt64) -> Bool {
             switch selector {
@@ -79,6 +106,11 @@ struct ProcessInfo {
             put(184, savedGID)
             put(188, UInt64(groupCount), 2)
             for i in 0..<groupCount { put(192 + 4 * i, UInt64(groups[i])) }
+            put(328, thread.usage.runtime, 8)
+            put(336, started.seconds, 8)
+            put(344, started.micros, 8)
+            put(352, children.runtime / 1_000_000, 8)
+            put(360, children.runtime % 1_000_000, 8)
             // P_INMEM, P_CONTROLT, P_JAILED, P_TRACED
             put(368, 0x10000000 | (tty == nil ? 0 : 2) | (jid == 0 ? 0 : 0x01000000) | (traced ? 0x800 : 0))
             put(376, (pid == session ? 2 : 0) | (tty == nil ? 0 : 1)) // KI_SLEADER, KI_CTTY
@@ -111,6 +143,9 @@ struct ProcessInfo {
             put(600, thread.tid)
             put(604, 3, 1) // PRI_TIMESHARE
             for i in 605...607 { put(i, 56 + UInt64(thread.priority), 1) }
+            thread.usage.encode { put(608 + $0, $1, 8) }
+            // FreeBSD fills only the two child timevals in ki_rusage_ch.
+            children.encode { if $0 < 32 { put(752 + $0, $1, 8) } }
             put(1072, 1)       // PS_INMEM
         }
     }

@@ -17,18 +17,19 @@ struct ResourceUsage {
         involuntary &+= other.involuntary
     }
 
-    func store(_ bytes: inout MutableSpan<UInt8>, at offset: Int) {
+    var snapshot: ProcessInfo.Usage {
         let hz = SystemInfo.frequency
-        if hz != 0 {
-            bytes.put(offset, user / hz)
-            bytes.put(offset + 8, (user % hz) * 1_000_000 / hz)
-            bytes.put(offset + 16, system / hz)
-            bytes.put(offset + 24, (system % hz) * 1_000_000 / hz)
+        func micros(_ ticks: UInt64) -> UInt64 {
+            if hz == 0 { return 0 }
+            return (ticks / hz) &* 1_000_000 &+ (ticks % hz) * 1_000_000 / hz
         }
-        bytes.put(offset + 32, peak / 1024) // ru_maxrss in KiB
-        bytes.put(offset + 64, faults)
-        bytes.put(offset + 128, voluntary)
-        bytes.put(offset + 136, involuntary)
+        return ProcessInfo.Usage(userUS: micros(user), systemUS: micros(system),
+                                 maxRSS: peak / 1024, faults: faults,
+                                 voluntary: voluntary, involuntary: involuntary)
+    }
+
+    func store(_ bytes: inout MutableSpan<UInt8>, at offset: Int) {
+        snapshot.encode { bytes.put(offset + $0, $1) }
     }
 
     func copyOut(_ address: UInt64, children: ResourceUsage? = nil) -> Bool {

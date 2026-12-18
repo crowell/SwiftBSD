@@ -220,6 +220,11 @@ struct ProcessInfoTests {
         peer = .init(pid: 3, tid: 100103, name: threadName, priority: 5, runnable: false)
         rows[16] = info.record(pid: 3, ppid: 2, uid: 1000, group: 3, session: 2, state: .running,
                                thread: main, threadCount: 2)
+        rows[16]!.started = (123, 456)
+        rows[16]!.thread.usage = .init(userUS: 1_900_001, systemUS: 500_000, maxRSS: 16,
+                                       faults: 37, voluntary: 4, involuntary: 5)
+        rows[16]!.children = .init(userUS: 3_750_000, systemUS: 750_000, faults: 23)
+        peer!.usage = .init(userUS: 500, faults: 7)
         precondition(query(1, 3) == .value(0) && UserSpace.word(32) == 1088)
         precondition(query(0) == .value(0) && UserSpace.word(32) == 5 * 1088)
         request.x2 = 64
@@ -230,6 +235,18 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64 + 1088 + 388) & 255 == 3)
         precondition(UserSpace.word(64 + 1088 + 394) == 0x4847464544434241)
         precondition(UserSpace.word(64 + 1088 + 502) & 0xffff_ffff == 0x535251)
+        precondition(UserSpace.word(64 + 328) == 2_400_001 && UserSpace.word(64 + 1088 + 328) == 500)
+        precondition(UserSpace.word(64 + 336) == 123 && UserSpace.word(64 + 344) == 456)
+        precondition(UserSpace.word(64 + 352) == 4 && UserSpace.word(64 + 360) == 500_000)
+        precondition(UserSpace.word(64 + 608) == 1 && UserSpace.word(64 + 616) == 900_001)
+        precondition(UserSpace.word(64 + 632) == 500_000 && UserSpace.word(64 + 640) == 16)
+        precondition(UserSpace.word(64 + 672) == 37 && UserSpace.word(64 + 1088 + 672) == 7)
+        precondition(UserSpace.word(64 + 736) == 4 && UserSpace.word(64 + 744) == 5)
+        precondition(UserSpace.word(64 + 752) == 3 && UserSpace.word(64 + 776) == 750_000)
+        precondition(UserSpace.word(64 + 816) == 0)
+        UserSpace.put(32, 673)
+        UserSpace.put(64 + 673, .max)
+        precondition(query(1, 3) == .error(12) && UserSpace.word(64 + 673) == .max)
         peer = nil
         request.x2 = 0
         let count = UInt64(rows.count)

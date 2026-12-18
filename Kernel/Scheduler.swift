@@ -209,7 +209,7 @@ struct Scheduler {
         }
         var timeout: UInt64?
 
-        func record(running: Bool) -> ProcessInfo.Record {
+        func record(running: Bool, includeThreads: Bool) -> ProcessInfo.Record {
             let status: ProcessInfo.State
             switch state {
             case .ready: status = running ? .running : .runnable
@@ -217,7 +217,7 @@ struct Scheduler {
             default: status = .sleeping
             }
             let ids = process.credentials
-            return ids.groups.withSupplementary { groups in
+            var row = ids.groups.withSupplementary { groups in
                 process.info.record(pid: process.pid, ppid: process.ppid, uid: process.uid,
                                     group: process.group, session: process.session,
                                     tty: process.fs.controllingTTY, state: stopped ? .stopped : status,
@@ -229,6 +229,14 @@ struct Scheduler {
                                                   runnable: status == .runnable || status == .running),
                                     threadCount: peers + 1, jid: process.jid, traced: traced)
             }
+            // PROC and PID aggregate every thread. ALL and INC_THREAD
+            // expose only the named thread's counters in each record.
+            row.thread.usage = (includeThreads ? threadUsage : usage).snapshot
+            row.children = children.snapshot
+            if let start = SystemInfo.wall.at(started) {
+                row.started = (start.seconds, start.nanos / 1000)
+            }
+            return row
         }
     }
 
@@ -253,15 +261,16 @@ struct Scheduler {
             return target.process.info.image
         }) { rows, peers, includeThreads in
             for i in 0..<slots.count where current.process.jid == 0 || slots.span[i]?.process.jid == current.process.jid {
-                rows[i] = slots.span[i]?.record(running: false)
+                rows[i] = slots.span[i]?.record(running: false, includeThreads: includeThreads)
             }
-            rows[Int(current.process.pid) - 1] = current.record(running: true)
+            rows[Int(current.process.pid) - 1] = current.record(running: true, includeThreads: includeThreads)
             guard includeThreads && peerBound != 0 else { return }
             for i in 0..<peerBound {
                 guard let t = threads.span[i] else { continue }
                 let ready: Bool
                 if case .ready = t.state { ready = true } else { ready = false }
-                peers[i] = .init(pid: t.pid, tid: t.tid, name: t.name, priority: t.priority, runnable: ready)
+                peers[i] = .init(pid: t.pid, tid: t.tid, name: t.name, priority: t.priority,
+                                 runnable: ready, usage: t.threadUsage.snapshot)
             }
         }
     }

@@ -1,7 +1,10 @@
 // FreeBSD LP64 process, thread, descendant and resource-limit accounting.
+#include <sys/types.h>
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <signal.h>
@@ -116,6 +119,29 @@ child_usage(void)
 }
 
 static int
+process_info(void)
+{
+    struct kinfo_proc kp;
+    struct rusage before, after;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    size_t n = sizeof(kp);
+    CHECK(getrusage(RUSAGE_SELF, &before) == 0);
+    CHECK(sysctl(mib, 4, &kp, &n, NULL, 0) == 0 && n == sizeof(kp));
+    CHECK(getrusage(RUSAGE_SELF, &after) == 0);
+    CHECK(kp.ki_pid == getpid() && kp.ki_start.tv_sec > 0 && kp.ki_runtime > 0);
+    CHECK(cpu_us(&kp.ki_rusage) > 0 && kp.ki_rusage.ru_minflt > 0);
+    CHECK(kp.ki_rusage.ru_minflt >= before.ru_minflt && kp.ki_rusage.ru_minflt <= after.ru_minflt);
+    CHECK(kp.ki_rusage.ru_maxrss >= before.ru_maxrss && kp.ki_rusage.ru_maxrss <= after.ru_maxrss);
+    CHECK(cpu_us(&kp.ki_rusage_ch) > 0);
+    CHECK(kp.ki_childtime.tv_sec * 1000000LL + kp.ki_childtime.tv_usec == cpu_us(&kp.ki_rusage_ch));
+    mib[2] |= KERN_PROC_INC_THREAD;
+    n = sizeof(kp);
+    CHECK(sysctl(mib, 4, &kp, &n, NULL, 0) == 0 && n == sizeof(kp));
+    CHECK(kp.ki_numthreads == 1 && kp.ki_runtime > 0 && kp.ki_rusage.ru_minflt > 0);
+    return 0;
+}
+
+static int
 job_control(void)
 {
     siginfo_t info;
@@ -153,6 +179,7 @@ main(void)
     CHECK(getrusage(RUSAGE_SELF, &after) == 0 && cpu_us(&after) > cpu_us(&before));
     CHECK(limits() == 0);
     CHECK(child_usage() == 0);
+    CHECK(process_info() == 0);
     CHECK(job_control() == 0);
     puts("accounting probe passed");
     return 0;
