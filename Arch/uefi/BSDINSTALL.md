@@ -285,7 +285,11 @@ copy, cold boots it, runs the program and checks package integrity.
 A matching stock FreeBSD VM then mounts the root and verifies the
 home and root markers, the SQLite header and the installed ELF.
 Use `--online` for quarterly or omit it for the offline fixture.
-Add `--links` to exercise replacement, symlinks, hard links and modes.
+Add `--links` to exercise replacement, symlinks, hard links, chained moves
+and modes. The extended `--online --firefox` regression also asks Xfce
+Terminal to install Firefox, tests a browser tab after a cold boot, and
+checks the libdeflate hard links from FreeBSD. Use a disposable disk
+and allow time and space for the dependency downloads.
 
 ```sh
 python3 -B Tests/installed_desktop.py --arch arm64 --accel hvf --fs ufs SwiftBSD-arm64-ufs.raw

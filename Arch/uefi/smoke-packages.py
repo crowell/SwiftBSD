@@ -379,6 +379,8 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
             console.until(b"System halted")
             if guest.wait(timeout=10):
                 raise RuntimeError("QEMU exited with an error")
+            if b"root cache sync failed" in console.log or b"root write failed" in console.log:
+                raise RuntimeError("Kernel rejected a desktop write during sync")
             print("PASS UEFI package disk, FreeBSD login and Xfce")
         except Exception:
             print(console.log[-3000:].decode("utf-8", "replace"), file=sys.stderr)
