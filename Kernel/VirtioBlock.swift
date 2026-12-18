@@ -1,10 +1,12 @@
-#if VIRTIO && STORAGE
-// One QEMU data volume. Only the serialized kernel execution path
+#if VIRTIO && (STORAGE || NATIVE_DISK)
+// One QEMU block device. Only the serialized kernel execution path
 // calls this driver. No user or filesystem pointers enter a DMA descriptor.
 enum VirtioBlock {
     private static let header = VirtioDMA.storage + 65536
     private static let payload = header + 4096
+    #if STORAGE
     private static let expectedSectors: UInt64 = DataVolume.sectors
+    #endif
     private enum Command: UInt64 { case read = 0, write = 1, flush = 4, identify = 8 }
 
     private struct Driver {
@@ -13,9 +15,24 @@ enum VirtioBlock {
         var capacity: UInt64 = 0
         var firstSector: UInt64 = 0
 
+        #if NATIVE_DISK
+        var root: NativeGPT?
+        var attempted = false
+        mutating func attach() -> NativeGPT? {
+            if !attempted {
+                attempted = true
+                _ = start()
+            }
+            return root
+        }
+        #endif
+
         mutating func fail(_ why: StaticString) -> Bool {
             // Never recycle a buffer after a timeout or invalid completion.
             capacity = 0
+            #if NATIVE_DISK
+            root = nil
+            #endif
             device.stop()
             Console.write("virtio-blk: "); Console.write(why); Console.write("\n")
             return false
@@ -28,7 +45,9 @@ enum VirtioBlock {
                   device.features & 0x20 == 0 else { return fail("no writable device with flush support") }
             var size: UInt64 = 0
             for i in 0..<8 { size |= UInt64(device.configByte(UInt32(i))) << (i * 8) }
-            #if PACKAGES && XFCE
+            #if NATIVE_DISK
+            guard size >= 1024, size < 1 << 48 else { return fail("invalid disk capacity") }
+            #elseif PACKAGES && XFCE
             guard DataVolume.supported(size) || InstalledDisk.supported(size) else {
                 return fail("wrong desktop disk capacity")
             }
@@ -38,6 +57,37 @@ enum VirtioBlock {
             guard queue.setup(device, index: 0, dma: VirtioDMA.storage), device.start() else {
                 return fail("queue setup failed")
             }
+            #if NATIVE_DISK
+            VirtioDMA.withBytes(payload, 20) { $0.update(repeating: 0) }
+            guard issue(.identify, 0, 20) else { return false }
+            var correct = false
+            VirtioDMA.withBytes(payload, 20) {
+                correct = $0[13] == 0 && $0.span.extracting(0..<13).equals("SwiftBSD-root")
+            }
+            guard correct else { return fail("unexpected root disk serial") }
+            var primary: NativeGPT?, backup: NativeGPT?
+            guard issue(.read, 1, NativeGPT.length) else { return false }
+            VirtioDMA.withBytes(payload, NativeGPT.length) {
+                primary = NativeGPT($0.span, capacity: size, backup: false)
+            }
+            guard issue(.read, size - 33, NativeGPT.length) else { return false }
+            VirtioDMA.withBytes(payload, NativeGPT.length) {
+                backup = NativeGPT($0.span, capacity: size, backup: true)
+            }
+            guard let layout = primary, layout == backup else { return fail("invalid root disk GPT") }
+            #if PACKAGES && XFCE
+            guard DataVolume.supported(layout.packageSectors),
+                  issue(.read, layout.packages, 512) else { return fail("missing package partition") }
+            VirtioDMA.withBytes(payload, 512) {
+                correct = DataVolume.validIdentity($0.span, sectors: layout.packageSectors)
+            }
+            guard correct else { return fail("invalid package partition") }
+            firstSector = layout.packages
+            capacity = layout.packageSectors
+            #endif
+            root = layout
+            return true
+            #else
             #if PACKAGES && XFCE
             // Installed disks need no serial. Raw disks of the same size
             // must still present both the volume identity and the serial.
@@ -77,10 +127,11 @@ enum VirtioBlock {
             guard matches else { return fail("unexpected disk serial") }
             capacity = size
             return true
+            #endif
         }
 
         mutating func issue(_ command: Command, _ sector: UInt64, _ length: Int,
-                            also second: UInt64? = nil) -> Bool {
+                            also second: UInt64? = nil, absolute: Bool = false) -> Bool {
             let input = command == .read || command == .identify
             let count = second == nil ? 1 : 2
             precondition(count == 1 || (command == .read && length <= 65536))
@@ -91,7 +142,7 @@ enum VirtioBlock {
                     $0.storeWord(command.rawValue, at: 0) // type + zero I/O priority
                     // firstSector remains zero for physical probe reads.
                     // Translate both heads of a paired volume read.
-                    let base = command == .read || command == .write ? firstSector : 0
+                    let base = !absolute && (command == .read || command == .write) ? firstSector : 0
                     $0.storeWord(base + (i == 0 ? sector : second!), at: 8)
                     $0[16] = 255
                 }
@@ -151,7 +202,42 @@ enum VirtioBlock {
 
     nonisolated(unsafe) private static var disk = Driver()
     static var sectors: UInt64 { unsafe disk.capacity }
+    #if NATIVE_DISK
+    static func attachRoot() -> NativeGPT? { unsafe disk.attach() }
+    static func start() -> Bool { attachRoot() != nil && sectors != 0 }
+    static func disconnect() { _ = unsafe disk.fail("root identity mismatch") }
+
+    private static func rootSector(_ sector: UInt64, _ length: Int) -> UInt64? {
+        guard let root = unsafe disk.root, length > 0, length <= 131072,
+              length % 512 == 0, sector < root.sectors,
+              UInt64(length / 512) <= root.sectors - sector else { return nil }
+        return root.start + sector
+    }
+
+    static func readRoot(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        guard let lba = rootSector(sector, bytes.count),
+              unsafe disk.issue(.read, lba, bytes.count, absolute: true) else { return false }
+        VirtioDMA.withBytes(payload, bytes.count) { data in
+            for i in 0..<bytes.count { bytes[i] = data[i] }
+        }
+        return true
+    }
+
+    static func writeRoot(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
+        guard let lba = rootSector(sector, bytes.count) else { return false }
+        VirtioDMA.withBytes(payload, bytes.count) { data in
+            for i in 0..<bytes.count { data[i] = bytes[i] }
+        }
+        return unsafe disk.issue(.write, lba, bytes.count, absolute: true)
+    }
+
+    static func flushRoot() -> Bool {
+        guard unsafe disk.root != nil else { return false }
+        return unsafe disk.issue(.flush, 0, 0)
+    }
+    #else
     static func start() -> Bool { unsafe disk.start() }
+    #endif
 
     private static func valid(_ sector: UInt64, _ size: Int) -> Bool {
         size > 0 && size <= 65536 && size % 512 == 0 &&

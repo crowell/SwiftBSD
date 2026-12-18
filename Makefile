@@ -746,7 +746,13 @@ test-package-disk: .build/test-PackageDisk .build/test-PackagePool
 .PHONY: test-virtio-block
 test-virtio-block: .build/test-VirtioBlock
 	python3 -B Tests/virtio_block.py $<
-test: test-package-disk test-virtqueue test-virtio-block
+test: test-package-disk test-virtqueue test-virtio-block test-native-gpt
+
+.build/test-NativeGPT: Tests/NativeGPTTests.swift Kernel/NativeGPT.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
+.PHONY: test-native-gpt
+test-native-gpt: .build/test-NativeGPT
+	python3 -B Tests/native_gpt.py $<
 .PHONY: test-virtqueue
 .build/test-VirtQueue: Tests/VirtQueueTests.swift Kernel/Virtio.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DVIRTIO -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@

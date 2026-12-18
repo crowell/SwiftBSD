@@ -125,6 +125,9 @@ if ! env -i PATH="$PATH" TERM="${TERM:-xterm}" TMPDIR="$work" BSDINSTALL_DISTDIR
     tail -30 "$work/log" || true
     stop "Installation failed. The target may be partially written. See $work/log."
 fi
+if [ "$fs" = ufs ]; then
+    tunefs -L SwiftBSD_RW "/dev/${disk}p2" || stop 'Failed to label the installed UFS root.'
+fi
 sync
 echo SWIFTBSD-INSTALL-OK
 echo 'Installation complete. Shut down and remove the installer before booting the new disk.'

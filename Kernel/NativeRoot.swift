@@ -29,7 +29,9 @@ private func fillRegion(_ address: UInt64, _ count: Int, _ fill: (inout MutableS
 
 private func populate(_ load: (Span<UInt8>, inout MutableSpan<UInt8>) -> Bool) -> UInt64 {
     #if FULL_BASE
-    #if arch(x86_64)
+    #if arch(x86_64) && XFCE && PACKAGES
+    let volume: UInt64 = 0x4800_0000
+    #elseif arch(x86_64)
     let volume: UInt64 = 0x4000_0000
     #else
     let volume: UInt64 = 0x8000_0000

@@ -179,7 +179,7 @@ Status efi_main(void *image, SystemTable *system) {
 #endif
     }
 #ifdef FULL_BASE
-#ifdef NATIVE_ROOT
+#if defined(NATIVE_ROOT) && !defined(XFCE_PACKAGES)
     size_t extra_pages = login_pages();
     if (!extra_pages) {
         release_kernel(bs, base, pages);
