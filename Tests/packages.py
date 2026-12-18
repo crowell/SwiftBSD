@@ -37,11 +37,18 @@ INSTALL = [
     "pkg install -y tree unzip",
     *VERIFY,
     "stat -f %m /usr/local/bin/tree > /data/mtime",
+    # A metadata-only checkpoint after the package payload is durable.
+    "sync && chflags nodump /usr/local/bin/tree && sync",
+    'test "$(stat -f %f /usr/local/bin/tree)" = 1',
 ]
 REOPEN = [
     'test "$(grep -xc /usr/local/bin/testshell /etc/shells)" = 1',
     "cat /data/original > /etc/shells && cmp /data/original /etc/shells",
     'test "$(stat -f %m /usr/local/bin/tree)" = "$(cat /data/mtime)"',
+    'test "$(stat -f %f /usr/local/bin/tree)" = 1',
+    "chroot -u nobody / /bin/chflags dump /usr/local/bin/tree 2>&1 | grep -F '/usr/local/bin/tree: Operation not permitted'",
+    'test "$(stat -f %f /usr/local/bin/tree)" = 1',
+    'chflags dump /usr/local/bin/tree && test "$(stat -f %f /usr/local/bin/tree)" = 0',
     *VERIFY, *REMOVE,
     # The dependency and jq both use a POST-INSTALL script to rebuild
     # the runtime linker cache. Check it in this boot, before rc can help.

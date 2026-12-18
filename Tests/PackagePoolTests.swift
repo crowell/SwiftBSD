@@ -192,8 +192,23 @@ struct PackagePoolTests {
             // in slot 32 targeting the final inode under parent 131070.
             precondition(links("/data") == 3 && links("/data/dir") == 2)
             directory("/data/dir", ["file"])
+            func flags(_ name: String) -> UInt64 {
+                precondition(call(552, UInt64(bitPattern: -100), path(name), 512) == .value(0))
+                let bytes = UserSpace.memory
+                return bytes.span.littleWord(at: 512 + 132) & 0xffff_ffff
+            }
+            precondition(flags("/data/link") == 0x8000)
+            precondition(call(34, path("/data/link"), 0x8001) == .value(0))
+            precondition(flags("/data/dir/file") == 0x8001)
+            let stat = UserSpace.memory
+            precondition(stat.span.littleWord(at: 512 + 64) == 0) // mtime
+            precondition(stat.span.littleWord(at: 512 + 80) == FileTime.now?.seconds) // ctime
             precondition(call(5, path("/data/link"), 2) == .value(3))
             precondition(call(5, path("/data/dir/file")) == .value(4))
+            let clear = UserFrame(x0: 3, x1: 0, x2: 0, x3: 0, x4: 0, x5: 0, x8: 35)
+            precondition(fs.call(clear, uid: 65534) == .error(1))
+            precondition(call(35, 4, 2) == .error(45)) // unsupported UF_IMMUTABLE
+            precondition(flags("/data/link") == 0x8001)
             precondition(call(5, path("/data/extra"), 0x202, 0o600) == .error(28))
             UserSpace.memory[256] = 42
             precondition(call(4, 3, 256, 1) == .value(1))
@@ -201,6 +216,7 @@ struct PackagePoolTests {
             precondition(call(95, 3) == .value(0))
             checkVolume { disk, files, bytes in
                 precondition(files[32].linked == 131071 && files[131071].aliases == 1)
+                precondition(files[32].userFlags == 0 && files[131071].userFlags == 0x8001)
                 precondition(files[131071].parent == 131070 && files[131071].size == 1)
                 precondition(disk.resize(131071, 1, &files, bytes) == nil)
                 precondition(bytes[PackagePayload.offset(files[131071].backing(131071))] == 42)
@@ -222,6 +238,7 @@ struct PackagePoolTests {
             precondition(VirtioBlock.transferred == (128 + 96 + 3) * 512)
             checkVolume { disk, files, bytes in
                 precondition(files[32].name.count == 0 && files[131071].aliases == 0)
+                precondition(files[131071].userFlags == 0x8001)
                 precondition(files[131071].parent == -4 && files[131071].name.count == 4)
                 precondition(disk.resize(131071, 1, &files, bytes) == nil)
                 precondition(bytes[PackagePayload.offset(files[131071].backing(131071))] == 78)

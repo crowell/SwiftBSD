@@ -394,6 +394,8 @@ def graphics(console, directory, args, http=None):
             console.run("echo '[21,21]' | jq -M add", b"\n42\n")
             console.run("tree /usr/local/bin | grep xfce4-terminal")
             console.run("pkg delete -y tree && pkg autoremove -y")
+            if not args.online:
+                package_flags(console, reopen=False)
             if args.online:
                 # zip is absent from the staged package set. Run pkg in a
                 # real terminal child after Xfce and its D-Bus session start.
@@ -461,6 +463,21 @@ def diagnose(console):
 def catalogue_check(console):
     console.run('test "$(stat -f %z /data/pkgdb/repos/FreeBSD-ports/db)" -gt 16777216')
     console.run("pkg -o REPO_AUTOUPDATE=false search -q '^fd-find-'", b"\nfd-find-")
+
+
+def package_flags(console, reopen):
+    # Disposable Xfce package disks support persistent hard links. Change
+    # only flags after both names have been committed to the first snapshot.
+    if not reopen:
+        console.run("ln /usr/local/bin/jq /data/jq-link && sync")
+        console.run("chflags nodump /data/jq-link && sync")
+    console.run("test /usr/local/bin/jq -ef /data/jq-link")
+    console.run('test "$(stat -f %f /usr/local/bin/jq)" = 1 && test "$(stat -f %f /data/jq-link)" = 1')
+    if reopen:
+        console.run("chroot -u nobody / /bin/chflags dump /data/jq-link 2>&1 | grep -F '/data/jq-link: Operation not permitted'")
+        console.run('test "$(stat -f %f /usr/local/bin/jq)" = 1')
+        console.run('chflags dump /usr/local/bin/jq && test "$(stat -f %f /data/jq-link)" = 0')
+        console.run("rm /data/jq-link")
 
 
 def account_check(console, reopen):
@@ -543,6 +560,8 @@ def smoke(args, directory, work):
                 console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
                 console.run("test ! -f /usr/local/bin/tree && test -x /usr/local/bin/xfce4-terminal")
                 console.run("echo '[21,21]' | /usr/local/bin/jq -M add", b"\n42\n")
+                if not args.online:
+                    package_flags(console, reopen=True)
                 if args.online:
                     catalogue_check(console)
                     check_editors(console)

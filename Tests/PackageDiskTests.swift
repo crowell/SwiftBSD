@@ -111,6 +111,7 @@ struct PackageDiskTests {
         precondition(call(95, 3) == .error(5) && !Filesystem.sync())
         precondition(call(4, 3, text, 3) == .error(5))
         precondition(call(480, 3, 0) == .error(5))
+        precondition(call(34, disk, 1) == .error(30) && call(35, 3, 1) == .error(30))
         precondition(call(5, disk, 2) == .error(30))
         precondition(call(6, 3) == .value(0))
         precondition(call(5, disk) == .value(3))

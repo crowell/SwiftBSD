@@ -5359,7 +5359,12 @@ struct Filesystem {
             #endif
             guard uid == 0 || entry.permissions?.uid == uid else { return .error(1) }
             guard value & ~TemporaryFile.userFlagMask == 0 else { return .error(45) }
-            Table.edit(i) { $0[i].userFlags = UInt16(value) }
+            Table.edit(i) { volume in
+                volume[i].userFlags = UInt16(value)
+                // Table.edit timestamps volatile inodes. A flag change on
+                // a package file also updates ctime, never mtime.
+                if Table.onDisk(i), let now = FileTime.now { volume[i].times.changed = now }
+            }
             Table.access { $0.report(i, Inotify.attrib) }
             return .value(0)
         }

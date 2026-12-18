@@ -83,8 +83,10 @@ def test_hardlinks(path, version, slots, pool=None):
         table[i * 512 + 64:i * 512 + 64 + len(name)] = name
     parent = last - 1
     struct.pack_into("<BBB5xQ48x3s", table, (slots - 2) * 512, 3, 0, 1, 0o755, b"dir")
-    struct.pack_into("<BBBxH2xQ48x4s", table, (slots - 1) * 512,
-                     4, parent & 255, 0, parent >> 8, 0o644, b"file")
+    # UF_HIDDEN in bytes 6..7 must survive migration alongside the high
+    # parent byte. The link record stores only a reference to this inode.
+    struct.pack_into("<BBBxHHQ48x4s", table, (slots - 1) * 512,
+                     4, parent & 255, 0, parent >> 8, 0x8000, 0o644, b"file")
     struct.pack_into("<BBB53xQ4s", table, 0, 4, 0, 3, last, b"link")
 
     def write():
@@ -108,6 +110,11 @@ def test_hardlinks(path, version, slots, pool=None):
         assert copy.read(len(table)) == table
     if pool is not None:
         subprocess.run([pool, new, "--high"], check=True)
+    # Recomputed directory and bank CRCs cannot authorize unknown flags.
+    table[(slots - 1) * 512 + 6] = 2  # UF_IMMUTABLE is not supported.
+    write()
+    assert "usable generation 1" in tool(path, "--desktop", "--check")
+    table[(slots - 1) * 512 + 6] = 0
     # V7 uses only bit zero of byte 5. Earlier pooled formats reserve it.
     table[5] = 2 if version == b"SBSDBNK7" else 1
     write()
