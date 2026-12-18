@@ -203,9 +203,12 @@ def replay(args, disk, work, pool):
 
 def checkpoint(args):
     image = source(args.image)
-    source_format, output_format = image_format(image), image_format(args.output)
-    dest = installer.destination(args.output)
-    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".zfs-checkpoint-") as temp:
+    source_format = image_format(image)
+    dest = None
+    if args.output is not None:
+        output_format = image_format(args.output)
+        dest = installer.destination(args.output)
+    with tempfile.TemporaryDirectory(dir=dest.parent if dest else None, prefix=".zfs-checkpoint-") as temp:
         work = Path(temp)
         private, disk = work / "input", work / "disk.raw"
         original = stage(image, private)
@@ -216,6 +219,15 @@ def checkpoint(args):
         private.unlink()
         tool = build_probe(work)
         before = inspect(tool, args.arch, disk)
+        if dest is None:
+            if fingerprint(image.lstat()) != original:
+                raise ValueError("Source changed during inspection. Shut down the guest and retry.")
+            print(f"SwiftBSD ZFS {args.arch}, txg {before.txg}")
+            if before.writable:
+                print(f"Writable, {before.remaining} of {LOG_CAPACITY} intent log records available")
+            else:
+                print("Read-only, no intent log records available to SwiftBSD")
+            return
         print(f"Replaying a private copy with FreeBSD 15.2 {args.arch}", flush=True)
         replay(args, disk, work, before)
         after = inspect(tool, args.arch, disk)
@@ -245,7 +257,9 @@ def main():
     parser.add_argument("--accel", choices=("auto", "hvf", "tcg"), default="auto")
     parser.add_argument("--fetch", action="store_true", help="download missing pinned FreeBSD media")
     parser.add_argument("image", type=Path, help="powered-off installed ZFS disk (.raw or standalone .qcow2)")
-    parser.add_argument("--output", type=Path, required=True, help="new .raw or standalone .qcow2 disk")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--status", action="store_true", help="inspect available log records without starting FreeBSD")
+    mode.add_argument("--output", type=Path, help="new .raw or standalone .qcow2 disk")
     checkpoint(parser.parse_args())
 
 

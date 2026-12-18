@@ -131,6 +131,26 @@ class CheckpointTests(unittest.TestCase):
              patch.object(tool, "replay", side_effect=replay), redirect_stdout(io.StringIO()):
             tool.checkpoint(self.args)
 
+    def test_status_uses_a_private_copy_without_replay(self):
+        self.args.output = None
+        def convert(argv, check):
+            self.assertNotIn(self.image, argv)
+            shutil.copyfile(argv[-2], argv[-1])
+
+        for pool, expected in ((self.fresh, "1024 of 1024"),
+                               (self.fresh._replace(remaining=7), "7 of 1024"),
+                               (self.fresh._replace(writable=0, remaining=0), "Read-only")):
+            result = io.StringIO()
+            with patch.object(tool.subprocess, "run", side_effect=convert), \
+                 patch.object(tool, "build_probe", return_value="inspect"), \
+                 patch.object(tool, "inspect", return_value=pool), \
+                 patch.object(tool, "replay") as replay, redirect_stdout(result):
+                tool.checkpoint(self.args)
+                replay.assert_not_called()
+            self.assertIn(expected, result.getvalue())
+            self.assertEqual(self.image.read_bytes(), self.data)
+            self.assertEqual(list(self.root.iterdir()), [self.image])
+
     def test_atomic_publication(self):
         self.publish(self.fresh)
         self.assertEqual(self.output.read_bytes(), b"renewed")

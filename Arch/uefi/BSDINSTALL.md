@@ -269,8 +269,17 @@ python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-ar
 
 ## Renew a SwiftBSD ZFS log
 
-After a clean guest shutdown, use the following command from the SwiftBSD
-checkout. Keep the original image as a backup. Choose a fresh output name
+After a clean guest shutdown, check how many write records SwiftBSD
+can still use. The status check uses a temporary copy and does not boot
+FreeBSD. A read-only result can also mean the pool lacks a usable log,
+for example after another operating system imported and exported it.
+
+```sh
+python3 -B Tools/distribution/zfs_checkpoint.py --arch amd64 --status SwiftBSD-amd64-zfs.raw
+```
+
+For renewal, run the following commands from the SwiftBSD checkout.
+Keep the original image as a backup. Choose a fresh output name
 and allow space for temporary copies. The tool needs a host Swift compiler,
 QEMU, qemu-img and matching FreeBSD 15.2 installer media. Use `--fetch`
 to obtain missing media.
