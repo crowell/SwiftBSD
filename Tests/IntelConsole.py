@@ -62,7 +62,7 @@ class Console(Session):
             time.sleep(0.25)
         raise TimeoutError(f"Waiting for {marker!r}\n{screen}")
 
-    def exercise(self, login, capture, native):
+    def exercise(self, login, capture, native, verify_root=None):
         if login:
             self.expect("login:", 600)
             self.type("root\r")
@@ -75,6 +75,16 @@ class Console(Session):
         if native:
             self.type("/bin/cat /etc/hostname\r")
             self.expect("\nswiftbsd-native\n", 10)
+        if verify_root:
+            self.type("/sbin/mount\r")
+            self.expect(verify_root + " on / (", 10)
+            # The test drive is a QEMU snapshot. Copy a real installed file
+            # and require its name on a separate line from the echoed input.
+            self.type("cp /etc/hostname /root/pc-storage-check\r")
+            self.type("sync\r")
+            self.type("ls -1 /root/pc-storage-check\r")
+            self.expect("\n/root/pc-storage-check\n", 20)
+            self.type("rm /root/pc-storage-check\r")
         self.type("echo checkx")
         self.key("backspace")
         self.type("ed\r")
@@ -96,6 +106,8 @@ def main():
     parser.add_argument("--login", action="store_true")
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--native", action="store_true")
+    parser.add_argument("--verify-root", choices=("ufs", "zfs"),
+                        help="check mount and writes on an installed AHCI or NVMe disk")
     parser.add_argument("--utm", action="store_true", help="use the bsdinstall UTM machine settings")
     parser.add_argument("--bus", choices=("virtio", "nvme", "sata"), default="virtio")
     parser.add_argument("--qemu", default=os.getenv("QEMU_X86", "qemu-system-x86_64"))
@@ -103,6 +115,12 @@ def main():
     parser.add_argument("--variables", default=os.getenv("OVMF_VARS", firmware + "/edk2-i386-vars.fd"))
     parser.add_argument("--format", default=os.getenv("OVMF_VARS_FORMAT"))
     args = parser.parse_args()
+    source = None
+    if args.verify_root:
+        if not (args.login and args.native and args.bus in ("sata", "nvme")):
+            parser.error("--verify-root requires --login --native and --bus sata or nvme")
+        ufs = "/dev/ada0p2" if args.bus == "sata" else "/dev/nda0p2"
+        source = ufs if args.verify_root == "ufs" else "zroot/ROOT/default"
     fmt = args.format or ("qcow2" if args.variables.startswith(firmware) else "raw")
     cpu = "Broadwell-noTSX,-hypervisor,-avx,-fsgsbase,-pcid,-tsc-deadline,-invpcid"
     machine, ram = "q35", "2560M" if args.login else "1G"
@@ -126,7 +144,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
             try:
-                Console(guest, Path(tmp), None).exercise(args.login, args.capture, args.native)
+                Console(guest, Path(tmp), None).exercise(args.login, args.capture, args.native, source)
             finally:
                 if guest.poll() is None:
                     guest.kill()

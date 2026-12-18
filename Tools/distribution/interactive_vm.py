@@ -138,7 +138,8 @@ def verify(media, firmware, login, *, optical=False, pc=False, systems=("ufs", "
             if pc:
                 boot.extend(["-drive", f"file={disk},format=raw,if=none,id=target,snapshot=on",
                              "-device", controller])
-                flag = "--native-login-" if login else "--native-"
+                mode = "ahci" if fs == "ufs" else "nvme"
+                flag = f"--native-{mode}-login-" if login else "--native-"
                 subprocess.run([sys.executable, "-B", bsd.ROOT / "Tests/boot.py", flag + fs, *boot], check=True)
             else:
                 bsd.boot("amd64", fs, qemu, firmware, disk, "tcg", login=login)

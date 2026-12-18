@@ -15,9 +15,12 @@ if sys.argv[1] == "--vm":
         sys.exit("Guest memory checks or subsequent user-mode execution failed")
     sys.exit(0)
 
-native_rw = sys.argv[1] in ("--native-rw-login-ufs", "--native-rw-login-zfs")
+pc = {"--native-ahci-login-ufs": b"AHCI SATA", "--native-nvme-login-zfs": b"NVMe"}.get(sys.argv[1])
+native_rw = pc is not None or sys.argv[1] in ("--native-rw-login-ufs", "--native-rw-login-zfs")
 native_login = native_rw or sys.argv[1] in ("--native-login-ufs", "--native-login-zfs")
 profile = sys.argv[1].replace("-rw-login-", "-").replace("-login-", "-")
+if pc:
+    profile = profile.replace("-ahci-", "-").replace("-nvme-", "-")
 native = {"--native-ufs": b"UFS2", "--native-zfs": b"ZFS"}.get(profile)
 system = sys.argv[1] == "--system"
 login = system or native_login or sys.argv[1] == "--login"
@@ -42,6 +45,9 @@ commands += (b'/bin/mkdir -p /tmp/a/b && cd /tmp/a/b && /bin/pwd\n'
 if native:
     # This file is written only by bsdinstall's post-install script.
     commands += b"/bin/cat /etc/hostname\n"
+    if pc:
+        commands += (b"echo native-''write-ok >/root/storage-test && sync && "
+                     b"cat /root/storage-test && rm /root/storage-test && echo native-''remove-ok\n")
 if init:
     # A foreground child stops itself. The parent must observe WUNTRACED,
     # regain the terminal, and resume the child in the foreground.
@@ -164,7 +170,12 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                      b"base-ok", b"SerrOFQ", b"applecherrywalnut", b"root /bin/sh",
                      b"hw.availpages: 65536", b"AT_EXECPATH:\t/bin/ps", b"AT_CANARYLEN:\t64"]
         if native_rw:
-            source, fs = (b"zroot/ROOT/default", b"zfs") if native == b"ZFS" else (b"/dev/vtbd0p2", b"ufs")
+            if pc:
+                if not any(line.startswith(pc + b" boot controller ") for line in lines):
+                    sys.exit("Missing native boot controller " + repr(pc))
+                required += [b"native-write-ok", b"native-remove-ok"]
+            ufs_device = b"/dev/ada0p2" if pc else b"/dev/vtbd0p2"
+            source, fs = (b"zroot/ROOT/default", b"zfs") if native == b"ZFS" else (ufs_device, b"ufs")
             required += [b"Mounted " + source + b" on / (" + fs + b", read/write)",
                          source + b" on / (" + fs + b", local, nosuid)"]
         else:

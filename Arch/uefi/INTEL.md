@@ -1,0 +1,111 @@
+# Intel AHCI and NVMe root disks
+
+The amd64 native login kernel has polled AHCI and NVMe block drivers for
+the disk selected by FreeBSD's EFI boot loader. Both drivers have been
+tested in QEMU on Q35. **Physical Intel PCs have not been verified.**
+Use a disposable test machine, back up your data and disconnect unrelated
+storage before testing. Installing erases the selected disk.
+
+## Install or test in a VM
+
+Follow the [bsdinstall guide](BSDINSTALL.md) for the amd64 UEFI ISO or
+USB installer and [PC prerequisites](README.md#physical-intel-machines).
+The console image boots to a FreeBSD login. The desktop is a separate
+build. The installer boots FreeBSD and the installed disk boots SwiftBSD.
+Select UFS2 for initial hardware testing.
+
+On the SwiftBSD console, check the output from `mount` and the startup
+messages. Expect `AHCI SATA boot controller` or `NVMe boot controller`
+and a read/write mount on `/`. SwiftBSD names the selected UFS root
+`/dev/ada0p2` or `/dev/nda0p2`. A ZFS root uses `zroot/ROOT/default`.
+If the kernel reports `FreeBSD base mounted read-only`, it has fallen
+back to the boot cache. Avoid using that boot for persistence tests.
+
+Try an ordinary file and a clean shutdown before starting the same disk
+again. Use a fresh filename.
+
+```sh
+echo first-boot > /root/pc-storage-test
+sync
+/sbin/reboot -pq
+```
+
+After booting again, run `cat /root/pc-storage-test`. The
+[filesystem limits](BSDINSTALL.md#persistence-tests-and-limits) still
+apply. AHCI and NVMe provide disk access only. Native network adapters,
+USB keyboard support after firmware exit and GPUs are separate concerns.
+
+## How the kernel selects a disk
+
+* During EFI startup, the loader requests the PCI I/O handle for the
+  loaded image's device path. It saves the bus, device, function,
+  SATA port or NVMe namespace, register BAR descriptor and GPT partition
+  information. The handoff contains no firmware handles or pointers.
+* After ExitBootServices, the Swift kernel maps a supervisor-only,
+  uncached register window. It checks PCI class and BAR configuration
+  and polls a single command at a time using reserved DMA buffers.
+  It never scans other SATA ports or namespaces for a filesystem.
+* Before mounting, the kernel checks both GPT copies, root partition
+  GUID, location and size against the EFI path and verifies the UFS
+  filesystem identity or ZFS pool, boot dataset and committed state.
+  An unexpected layout disables native writes. I/O errors and timeouts
+  disconnect the device. The driver does not retry a failed write.
+* AHCI uses direct SATA, ATA DMA EXT and cache flush commands. NVMe
+  uses one admin queue and one I/O queue with 4 KiB host pages,
+  PRP lists and a transfer ceiling derived from Identify Controller.
+
+The current drivers require a firmware-initialized, non-removable disk,
+512-byte logical sectors, PCI segment zero and coherent identity DMA.
+They require firmware-allocated register BARs and disabled MSI/MSI-X.
+Intel VMD, RAID mode, active DMA remapping, hotplug, SATA port multipliers,
+4Kn and NVMe protection metadata are outside this profile. Do not change
+the firmware storage mode on a machine with an existing OS for this test.
+
+## Reproduce the checks
+
+From the repository root, build an amd64 console kernel and use a fresh
+output path. The USB test boots a virtual xHCI installer, rejects invalid
+selections, provisions an AHCI UFS disk and an NVMe ZFS disk, and boots
+each installed disk by itself in QEMU. It requires the expected driver,
+a writable root and a successful create, flush, readback and removal.
+
+```sh
+make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1
+python3 -B Tools/distribution/interactive.py --fetch --test-pc --login \
+  --app .build/uefi/NativeLogin/EFI/BOOT/BOOTX64.EFI \
+  --output SwiftBSD-amd64-memstick.img
+```
+
+For an existing amd64 raw login disk created by `bsdinstall.py`, select
+either transport explicitly. The test uses a private copy, refuses
+conflicting GPTs, checks the disk stayed unchanged, writes files on a
+valid disk, verifies cold boot persistence and compares the contents
+under stock FreeBSD. Substitute `--fs zfs` and a matching ZFS image to
+exercise pool import and scrub.
+
+```sh
+for controller in ahci nvme; do
+  python3 -B Tests/installed_root.py --arch amd64 --fs ufs \
+    --controller "$controller" --check-refusal --directories --indirect \
+    SwiftBSD-amd64-ufs.raw
+done
+```
+
+For a console check without a UART, the following command boots QEMU with
+a Broadwell CPU, the hypervisor bit hidden, GOP output and PS/2 input.
+It uses a temporary snapshot and verifies the mount and a file copy by
+reading screen pixels. Override the UTM firmware defaults with `--code`
+and `--variables` for another EDK2 installation.
+
+```sh
+python3 -B Tests/IntelConsole.py SwiftBSD-amd64-ufs.raw \
+  --login --native --bus sata --verify-root ufs
+```
+
+For an interactive boot that **writes the named disk image**, use a VM
+copy you can discard.
+
+```sh
+python3 -B Tools/distribution/boot_installed.py --arch amd64 \
+  --writable --controller nvme SwiftBSD-amd64-ufs.raw
+```

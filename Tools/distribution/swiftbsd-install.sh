@@ -109,7 +109,7 @@ work=$(mktemp -d /tmp/swiftbsd.XXXXXXXX)
 sed "s/SWIFTBSD_TARGET/$disk/g" "$share/$fs" > "$work/plan"
 printf '\n%s\n' "$snapshot"
 printf 'WARNING! FreeBSD will erase ALL partitions and data on /dev/%s and create a new GPT with %s.\n' "$disk" "$fs"
-printf 'The installed SwiftBSD system reads boot files from this disk. It has no persistent write support.\n'
+printf 'Experimental storage. Use a disposable disk. Native login builds can persist changes on supported AHCI and NVMe disks. Check mount after boot.\n'
 printf 'To proceed, type exactly ERASE %s %s > ' "$disk" "$fs"
 IFS= read -r answer || exit 1
 [ "$answer" = "ERASE $disk $fs" ] || stop 'Confirmation did not match. No disk was changed.'
