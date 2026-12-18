@@ -130,6 +130,11 @@ struct Scheduler {
         var children = ResourceUsage()
         var exitValue: UInt32 = 0
 
+        mutating func caughtSignal() {
+            processUsage.signals &+= 1
+            threadUsage.signals &+= 1
+        }
+
         var usage: ResourceUsage {
             var value = processUsage
             value.peak = process.memory.peak
@@ -962,17 +967,20 @@ struct Scheduler {
                 task.complete(result, r)
             }
             if task.extended.deferredClear && !task.extended.clear() { task.process.signals.post(11) }
-            if !task.retry, let signal = task.process.signals.deliver(&task.frame, traced: task.traced) {
-                if SignalState.stops(UInt64(signal)) || (task.traced && signal != 9) {
-                    task.stop(signal)
-                    if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
-                    notifyJobParent(task.process.ppid)
-                } else {
-                    finish(&task, signal)
-                }
-                return
-            }
             if !task.retry {
+                switch task.process.signals.deliver(&task.frame, traced: task.traced) {
+                case .none: break
+                case .caught: task.caughtSignal()
+                case .action(let signal):
+                    if SignalState.stops(UInt64(signal)) || (task.traced && signal != 9) {
+                        task.stop(signal)
+                        if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
+                        notifyJobParent(task.process.ppid)
+                    } else {
+                        finish(&task, signal)
+                    }
+                    return
+                }
                 let before = clock_ticks()
                 task.processUsage.system &+= before &- since
                 task.threadUsage.system &+= before &- since
@@ -1000,6 +1008,7 @@ struct Scheduler {
                         finish(&task, fatal)
                         return
                     }
+                    task.caughtSignal()
                     continue
                 }
             }

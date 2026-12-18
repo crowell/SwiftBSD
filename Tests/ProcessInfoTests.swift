@@ -225,9 +225,9 @@ struct ProcessInfoTests {
         rows[16]!.footprint = .init(text: 16384, data: 4096, stack: 32768, resident: 65536, virtual: 131072)
         rows[16]!.started = (123, 456)
         rows[16]!.thread.usage = .init(userUS: 1_900_001, systemUS: 500_000, maxRSS: 16,
-                                       faults: 37, voluntary: 4, involuntary: 5)
+                                       faults: 37, signals: 9, voluntary: 4, involuntary: 5)
         rows[16]!.children = .init(userUS: 3_750_000, systemUS: 750_000, faults: 23)
-        peer!.usage = .init(userUS: 500, faults: 7)
+        peer!.usage = .init(userUS: 500, faults: 7, signals: 2)
         precondition(query(1, 3) == .value(0) && UserSpace.word(32) == 1088)
         precondition(query(0) == .value(0) && UserSpace.word(32) == 5 * 1088)
         request.x2 = 64
@@ -247,6 +247,7 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64 + 608) == 1 && UserSpace.word(64 + 616) == 900_001)
         precondition(UserSpace.word(64 + 632) == 500_000 && UserSpace.word(64 + 640) == 16)
         precondition(UserSpace.word(64 + 672) == 37 && UserSpace.word(64 + 1088 + 672) == 7)
+        precondition(UserSpace.word(64 + 728) == 9 && UserSpace.word(64 + 1088 + 728) == 2)
         precondition(UserSpace.word(64 + 736) == 4 && UserSpace.word(64 + 744) == 5)
         precondition(UserSpace.word(64 + 752) == 3 && UserSpace.word(64 + 776) == 750_000)
         precondition(UserSpace.word(64 + 816) == 0)

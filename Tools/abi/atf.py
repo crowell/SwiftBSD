@@ -25,6 +25,10 @@ TESTS = {
 WAIT_VARIANTS = ("waitpid waitid wait3 wait4 wait6 waitpid_options waitid_options "
                  "wait3_options wait4_options wait6_options")
 LIBC = {
+    "getrusage": "getrusage_err getrusage_sig",
+    "getitimer": "getitimer_err setitimer_basic setitimer_err",
+    "setrlimit": "setrlimit_current setrlimit_err setrlimit_nofile_1",
+    "mkfifo": "mkfifo_stat",
     "getcontext": "getcontext_err setcontext_err",
     "issetugid": "issetugid_egid issetugid_euid issetugid_rgid issetugid_ruid",
     "kill": "kill_basic kill_err",
@@ -55,6 +59,7 @@ LIBC = {
     "mincore": "mincore_err mincore_resid",
 }
 LIBTHR = {
+    "pthread_kill": "simple",
     "atfork": "preinit_atfork basic_atfork multi_atfork",
     "sigmask": "before_threads",
     "siglongjmp": "siglongjmp1",
@@ -74,8 +79,9 @@ CASES = {**LIBC, **LIBTHR}
 def programs(cpu, directory):
     archive = directory / "tests.txz"
     reference.verify(archive, TESTS[cpu])
+    # Both libc and libthr ship a kill_test, but each must have its own guest filename.
     requested = {"./usr/tests/lib/" + ("libc/sys/" if name in LIBC else "libthr/") +
-                 name + "_test": name for name in CASES}
+                 ("kill" if name == "pthread_kill" else name) + "_test": name for name in CASES}
     found = {}
     with tarfile.open(archive, "r|xz") as tar:
         for member in tar:

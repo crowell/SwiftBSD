@@ -118,6 +118,45 @@ child_usage(void)
     return 0;
 }
 
+static volatile sig_atomic_t caught;
+
+static void
+catch_signal(int signo)
+{
+    if (signo == SIGUSR1)
+        caught++;
+}
+
+static int
+signal_usage(void)
+{
+    struct rusage self, thread, children, current;
+    sigset_t mask, saved;
+    int status;
+    CHECK(getrusage(RUSAGE_SELF, &self) == 0);
+    CHECK(getrusage(RUSAGE_THREAD, &thread) == 0);
+    CHECK(signal(SIGUSR1, SIG_IGN) != SIG_ERR && raise(SIGUSR1) == 0);
+    CHECK(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGUSR1) == 0);
+    CHECK(sigprocmask(SIG_BLOCK, &mask, &saved) == 0);
+    CHECK(signal(SIGUSR1, catch_signal) != SIG_ERR && raise(SIGUSR1) == 0);
+    CHECK(caught == 0);
+    CHECK(getrusage(RUSAGE_SELF, &current) == 0 && current.ru_nsignals == self.ru_nsignals);
+    CHECK(getrusage(RUSAGE_THREAD, &current) == 0 && current.ru_nsignals == thread.ru_nsignals);
+    CHECK(sigprocmask(SIG_SETMASK, &saved, NULL) == 0 && caught == 1);
+    CHECK(getrusage(RUSAGE_SELF, &current) == 0 && current.ru_nsignals == self.ru_nsignals + 1);
+    CHECK(getrusage(RUSAGE_THREAD, &current) == 0 && current.ru_nsignals == thread.ru_nsignals + 1);
+    CHECK(getrusage(RUSAGE_CHILDREN, &children) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0)
+        _exit(raise(SIGUSR1) == 0 && caught == 2 ? 0 : 1);
+    CHECK(wait4(pid, &status, 0, &current) == pid && status == 0 && current.ru_nsignals == 1);
+    CHECK(getrusage(RUSAGE_CHILDREN, &current) == 0 && current.ru_nsignals == children.ru_nsignals + 1);
+    CHECK(getrusage(RUSAGE_SELF, &current) == 0 && current.ru_nsignals == self.ru_nsignals + 1);
+    CHECK(signal(SIGUSR1, SIG_DFL) != SIG_ERR);
+    return 0;
+}
+
 static int
 process_info(void)
 {
@@ -140,7 +179,8 @@ process_info(void)
     CHECK(cpu_us(&kp.ki_rusage) > 0 && kp.ki_rusage.ru_minflt > 0);
     CHECK(kp.ki_rusage.ru_minflt >= before.ru_minflt && kp.ki_rusage.ru_minflt <= after.ru_minflt);
     CHECK(kp.ki_rusage.ru_maxrss >= before.ru_maxrss && kp.ki_rusage.ru_maxrss <= after.ru_maxrss);
-    CHECK(cpu_us(&kp.ki_rusage_ch) > 0);
+    CHECK(kp.ki_rusage.ru_nsignals == before.ru_nsignals);
+    CHECK(cpu_us(&kp.ki_rusage_ch) > 0 && kp.ki_rusage_ch.ru_nsignals == 0);
     CHECK(kp.ki_childtime.tv_sec * 1000000LL + kp.ki_childtime.tv_usec == cpu_us(&kp.ki_rusage_ch));
     mib[2] |= KERN_PROC_INC_THREAD;
     n = sizeof(kp);
@@ -187,6 +227,7 @@ main(void)
     CHECK(getrusage(RUSAGE_SELF, &after) == 0 && cpu_us(&after) > cpu_us(&before));
     CHECK(limits() == 0);
     CHECK(child_usage() == 0);
+    CHECK(signal_usage() == 0);
     CHECK(process_info() == 0);
     CHECK(job_control() == 0);
     puts("accounting probe passed");

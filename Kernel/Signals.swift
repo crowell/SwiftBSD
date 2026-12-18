@@ -182,21 +182,23 @@ struct SignalState {
         saved = nil
     }
 
-    // Called before returning to user mode. Return a stopping or terminating signal
-    // when the default action applies or a handler cannot be installed.
-    mutating func deliver(_ r: inout UserFrame, traced: Bool = false) -> UInt16? {
+    // Count a caught signal only after installing its user frame. A deferred
+    // or ignored signal, trace stop or default action does not run a handler.
+    enum Delivery { case none, caught, action(UInt16) }
+
+    mutating func deliver(_ r: inout UserFrame, traced: Bool = false) -> Delivery {
         while ready {
             let lo = all.lo & ~block.lo
             // Check the word only with a deliverable signal and with this
             // thread's address space active. SIGKILL and SIGSTOP bypass it.
             if let address = fastBlock, lo & Mask.unmaskable == 0 {
-                guard let value = blockWord(address) else { fastBlock = nil; return 11 }
+                guard let value = blockWord(address) else { fastBlock = nil; return .action(11) }
                 if value & ~0xf != 0 {
                     guard UserSpace.write(address, 4, { $0.put(0, UInt64(value | 1), width: 4) }) else {
                         fastBlock = nil
-                        return 11
+                        return .action(11)
                     }
-                    return nil
+                    return .none
                 }
             }
             let forced = lo & Mask.unmaskable
@@ -206,11 +208,12 @@ struct SignalState {
             let notice = take(signal)
             // A cooperative trace stop consumes this delivery. The supported
             // PT_CONTINUE and PT_DETACH requests both suppress the signal.
-            if traced && signal != 9 { return UInt16(signal) }
+            if traced && signal != 9 { return .action(UInt16(signal)) }
             if ignored(signal) { continue }
-            return install(&r, signal, notice)
+            if let fatal = install(&r, signal, notice) { return .action(fatal) }
+            return .caught
         }
-        return nil
+        return .none
     }
 
     // A synchronous trap belongs to the faulting thread. It cannot be

@@ -12,6 +12,7 @@ struct ProcessInfo {
         var systemUS: UInt64 = 0
         var maxRSS: UInt64 = 0
         var faults: UInt64 = 0
+        var signals: UInt64 = 0
         var voluntary: UInt64 = 0
         var involuntary: UInt64 = 0
 
@@ -24,6 +25,7 @@ struct ProcessInfo {
             put(24, systemUS % 1_000_000)
             put(32, maxRSS)
             put(64, faults)
+            put(120, signals)
             put(128, voluntary)
             put(136, involuntary)
         }

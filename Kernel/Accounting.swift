@@ -5,6 +5,7 @@ struct ResourceUsage {
     var system: UInt64 = 0
     var peak: UInt64 = 0
     var faults: UInt64 = 0
+    var signals: UInt64 = 0
     var voluntary: UInt64 = 0
     var involuntary: UInt64 = 0
 
@@ -13,6 +14,7 @@ struct ResourceUsage {
         system &+= other.system
         peak = max(peak, other.peak)
         faults &+= other.faults
+        signals &+= other.signals
         voluntary &+= other.voluntary
         involuntary &+= other.involuntary
     }
@@ -24,7 +26,7 @@ struct ResourceUsage {
             return (ticks / hz) &* 1_000_000 &+ (ticks % hz) * 1_000_000 / hz
         }
         return ProcessInfo.Usage(userUS: micros(user), systemUS: micros(system),
-                                 maxRSS: peak / 1024, faults: faults,
+                                 maxRSS: peak / 1024, faults: faults, signals: signals,
                                  voluntary: voluntary, involuntary: involuntary)
     }
 
