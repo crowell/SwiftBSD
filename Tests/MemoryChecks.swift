@@ -457,6 +457,23 @@ enum MemoryChecks {
         #endif
         #if PACKAGES && arch(x86_64)
         let tableFrames = (count - 32) * 1024
+        // Occupy the first run and offer its physical range alongside
+        // another candidate. A failed search must not consume any credits.
+        let firstRun: UInt64 = 1 << 32, lastRun: UInt64 = 1 << 63
+        guard UserSpace.reserveProcess(32),
+              UserSpace.firstAvailableTableSlot(firstRun) == nil,
+              UserSpace.firstAvailableTableSlot(firstRun | lastRun) == 63,
+              UserSpace.availableFrames == initial - 1024,
+              UserSpace.reserveProcess(63) else { Console.failure("VM busy table run") }
+        UserSpace.activate(63)
+        UserSpace.resetProcess(63)
+        guard UserSpace.firstAvailableTableSlot(firstRun | lastRun) == nil,
+              UserSpace.availableFrames == initial - 2048 else { Console.failure("VM table reset") }
+        UserSpace.destroy(63)
+        UserSpace.destroy(63)
+        UserSpace.destroy(32)
+        guard UserSpace.firstAvailableTableSlot(firstRun | lastRun) == 32,
+              UserSpace.availableFrames == initial else { Console.failure("VM table reuse") }
         #else
         let tableFrames = 0
         #endif

@@ -644,6 +644,25 @@ enum UserSpace {
         #endif
     }
 
+    // A single live frame can block one amd64 table pair while later
+    // candidates remain usable. Select a slot before scanning the parent's
+    // mappings for fork credits. Selection never claims a frame.
+    static func firstAvailableTableSlot(_ candidates: UInt64) -> Int? {
+        #if XFCE && PACKAGES && arch(x86_64)
+        var remaining = candidates
+        while remaining != 0 {
+            let index = remaining.trailingZeroBitCount
+            if index < fixedSlots { return index }
+            let first = frameIndex(base(index))
+            if unsafe frames.tablesAvailable(first: first, count: Int(2 * tableBytes / page)) { return index }
+            remaining &= remaining - 1
+        }
+        return nil
+        #else
+        return candidates == 0 ? nil : candidates.trailingZeroBitCount
+        #endif
+    }
+
     static func reserveProcess(_ index: Int, preserving: Int = 0) -> Bool {
         guard free >= preserving else { return false }
         #if XFCE && PACKAGES

@@ -326,11 +326,18 @@ struct Scheduler {
         if descriptor {
             guard flags & ~15 == 0 else { return .error(22) }
         }
-        var count: UInt64 = 1
-        for i in 0..<slots.count where slots[i]?.process.uid == parent.process.uid { count += 1 }
-        guard count < parent.process.resources.processLimit else { return .error(35) }
         let pid = parent.process.pid
-        for i in (root + 1)..<slots.count where slots[i] == nil && i + 1 != pid {
+        var count: UInt64 = 1
+        var candidates: UInt64 = 0
+        for i in 0..<slots.count {
+            if let uid = slots[i]?.process.uid {
+                if uid == parent.process.uid { count += 1 }
+            } else if i > root && i + 1 != pid {
+                candidates |= 1 << i
+            }
+        }
+        guard count < parent.process.resources.processLimit, candidates != 0 else { return .error(35) }
+        if let i = UserSpace.firstAvailableTableSlot(candidates) {
             let prepared = spawning ? UserSpace.reserveProcess(i) : UserSpace.clone(into: i)
             guard prepared else { return .error(12) }
             // Copy out after cloning the address space, before acquiring
@@ -386,7 +393,7 @@ struct Scheduler {
             slots[i] = child
             return .value(child.process.pid)
         }
-        return .error(35)
+        return .error(12)
     }
 
     private mutating func limitUsage(_ r: UserFrame, current: borrowing Task) -> ResultCode {

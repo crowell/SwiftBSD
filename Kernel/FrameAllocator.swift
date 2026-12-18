@@ -73,13 +73,17 @@ struct FrameAllocator {
     #if XFCE && PACKAGES && arch(x86_64)
     // The upper process slots can borrow whole, aligned runs of low RAM.
     // Check both residency and uncommitted credits before touching a bit.
-    mutating func reserveTables(first: Int, count: Int) -> Bool {
+    func tablesAvailable(first: Int, count: Int) -> Bool {
         precondition(first >= 0 && first % 64 == 0 && count > 0 &&
                      count % 64 == 0 && first + count <= Self.capacity)
         guard free >= count else { return false }
-        let words = (first / 64)..<((first + count) / 64)
-        for i in words where available[i] != .max { return false }
-        for i in words { available[i] = 0 }
+        for i in (first / 64)..<((first + count) / 64) where available[i] != .max { return false }
+        return true
+    }
+
+    mutating func reserveTables(first: Int, count: Int) -> Bool {
+        guard tablesAvailable(first: first, count: count) else { return false }
+        for i in (first / 64)..<((first + count) / 64) { available[i] = 0 }
         free -= count
         return true
     }

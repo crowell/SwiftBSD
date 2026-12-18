@@ -355,9 +355,10 @@ The scheduler tracks timers and process descriptors with one bit per slot.
 Slots above 32 initialize their 4 MiB leaf table pairs on demand. ARM64
 uses dedicated RAM up to the 4 GiB boundary. On amd64 each upper slot
 borrows a specific 4 MiB run at the identity-mapped end of the frame pool.
-Fork returns ENOMEM if the run is occupied or outstanding COW and zero-page
-commitments leave too few free frames. Exit unlinks both table views before
-returning the frames. Unused slots cost no frame credits.
+Fork skips occupied runs and returns ENOMEM if no candidate has a free run
+or outstanding COW and zero-page commitments leave too few free frames.
+Exit unlinks both table views before returning the frames. Unused slots
+cost no frame credits.
 
 | Resource | Current ceiling |
 | --- | --- |
