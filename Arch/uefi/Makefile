@@ -4,6 +4,7 @@ ifeq ($(AUTOSTART),1)
 OUT := .build/uefi/standalone
 PACKAGE_VOLUME := xfce-boot.img
 SESSION := --autostart
+SMOKE_FLAGS := $(SESSION) $(if $(filter 1,$(ONLINE_FIREFOX)),--online-firefox)
 else
 OUT := .build/uefi
 PACKAGE_VOLUME := xfce-pkg.img
@@ -126,7 +127,7 @@ run shell smoke single-user smoke-init world smoke-world multi-user smoke-login 
 
 .PHONY: smoke-packages
 smoke-packages: $(OUT)/XfcePackages.img $(filter $(OUT)/utm-qemu,$(QEMU_X86))
-	python3 -Bu Arch/uefi/smoke-packages.py $(SESSION) --qemu "$(QEMU_X86)" --image "$<" \
+	python3 -Bu Arch/uefi/smoke-packages.py $(SMOKE_FLAGS) --qemu "$(QEMU_X86)" --image "$<" \
 	    --code "$(OVMF_CODE)" --variables "$(OVMF_VARS)" --format "$(OVMF_VARS_FORMAT)"
 
 # ARM64 boots through EDK2 with no kernel or filesystem injected by QEMU.
@@ -185,5 +186,5 @@ smoke-packages-arm64: $(ARM_XFCE).img
 smoke-system-arm64: $(ARM_SYSTEM).img
 smoke-system-arm64: TEST_PROFILE = --system
 smoke-packages-arm64 smoke-system-arm64: $(filter .build/utm-qemu,$(QEMU_ARM))
-	python3 -Bu Arch/uefi/smoke-packages.py $(SESSION) --arm64 --accel "$(ACCEL)" --qemu "$(QEMU_ARM)" \
+	python3 -Bu Arch/uefi/smoke-packages.py $(SMOKE_FLAGS) --arm64 --accel "$(ACCEL)" --qemu "$(QEMU_ARM)" \
 	    --image "$(filter %.img,$^)" --code "$(ARM_CODE)" $(TEST_PROFILE)

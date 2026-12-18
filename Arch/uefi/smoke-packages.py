@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 import argparse
 import re
+import secrets
 import os
 from pathlib import Path
 import subprocess
@@ -15,7 +16,7 @@ from smoke import Console, Session, start_xorg
 from session import prepare, launch, open_desktop_apps, visible, wait_for_focus, windows
 
 
-def command(args, work, disk=None, *, interactive=False):
+def command(args, work, disk=None, *, interactive=False, online=False):
     disk = disk or work / "data.raw"
     if any("," in str(path) for path in (args.image, args.code, args.variables, work, disk)):
         raise ValueError("QEMU drive paths cannot contain commas")
@@ -24,7 +25,7 @@ def command(args, work, disk=None, *, interactive=False):
     display_mode = [] if interactive else ["-display", "none"]
     control = (["-serial", "stdio"] if args.system or interactive else
                ["-qmp", "stdio", "-serial", "pipe:" + str(work / "uart")])
-    net = "user,id=net0" if interactive else "user,id=net0,restrict=on"
+    net = "user,id=net0" if interactive or online else "user,id=net0,restrict=on"
     if args.arm64:
         hvf = args.accel == "hvf"
         machine = "virt,gic-version=3,acpi=off" if hvf else "virt,gic-version=2,acpi=off"
@@ -54,7 +55,7 @@ def command(args, work, disk=None, *, interactive=False):
             "-device", "virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0", "-device", "ramfb"]
 
 
-def check_terminal(console, work, token):
+def focus_terminal(console, work):
     # The automatic session has its own login environment. A pkg invocation
     # from the serial shell cannot verify what an Xfce user will see.
     pattern = rb'(0x[0-9a-f]+) "Terminal": \("xfce4-terminal" "Xfce4-terminal"\)'
@@ -62,6 +63,10 @@ def check_terminal(console, work, token):
     window = re.search(pattern, tree).group(1)
     console.session.click(727, 685)
     wait_for_focus(console, window)
+
+
+def check_terminal(console, work, token):
+    focus_terminal(console, work)
     script = f"/tmp/boot-check-{token}"
     marker = f".boot-check-{token}"
     console.run(f"""cat >{script} <<'EOF'
@@ -78,7 +83,7 @@ EOF""", quiet=True)
     print("PASS keyboard command, Xfce home and quarterly pkg configuration", flush=True)
 
 
-def smoke(args, disk=None, *, token=None, reopen=False):
+def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=args.image.parent)))
 
@@ -89,7 +94,8 @@ def smoke(args, disk=None, *, token=None, reopen=False):
             stack.callback(os.close, fd)
             return fd
 
-        argv = command(args, work, disk)
+        # Only the installation boot needs outbound networking.
+        argv = command(args, work, disk, online=firefox and not reopen)
         if args.system:
             subprocess.run([sys.executable, ROOT / "Tests/boot.py", "--system", *argv], check=True)
             return
@@ -98,6 +104,8 @@ def smoke(args, disk=None, *, token=None, reopen=False):
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
+        if firefox:
+            session.deadline = start + 2400
         console = Console(session, reader, sender, start)
         try:
             if not console.until(b"login: ", timeout=100):
@@ -121,6 +129,10 @@ def smoke(args, disk=None, *, token=None, reopen=False):
             elif token and reopen:
                 marker = f"/data/home/.boot-check-{token}"
                 console.run(f'test "$(cat {marker})" = {token} && rm {marker}')
+            if args.autostart:
+                console.run("test -S /dev/log && logger -p user.notice -t swiftbsd-test rc-logging")
+                console.run("for i in 1 2 3; do grep -q 'swiftbsd-test.*rc-logging' /var/log/messages "
+                            "&& break; sleep 1; done; grep -q 'swiftbsd-test.*rc-logging' /var/log/messages")
             console.run("/usr/local/bin/pkg -v")
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
             console.send("export PATH=/usr/local/bin:/usr/local/libexec:/bin:/usr/bin:/sbin:/usr/sbin")
@@ -136,6 +148,18 @@ def smoke(args, disk=None, *, token=None, reopen=False):
                 (work / "xfce-desktop.ppm").replace(args.image.with_suffix(".ppm"))
                 if token and not reopen:
                     check_terminal(console, work, token)
+            if firefox:
+                from smoke import install_firefox, verify_firefox
+                from session import check_firefox
+                focus_terminal(console, work)
+                if reopen:
+                    verify_firefox(console)
+                    console.run("firefox --version", b"Mozilla Firefox ")
+                    check_firefox(console, work, keyboard=True)
+                    for name in ("xfce-firefox", "xfce-firefox-tab"):
+                        (work / (name + ".ppm")).replace(args.image.with_suffix("." + name + ".ppm"))
+                else:
+                    install_firefox(console, keyboard=True)
             console.run("sync")
             console.send("/sbin/reboot -pq")
             console.until(b"System halted")
@@ -152,6 +176,8 @@ if __name__ == "__main__":
     parser.add_argument("--arm64", action="store_true")
     parser.add_argument("--autostart", action="store_true")
     parser.add_argument("--system", action="store_true", help="ARM64 headless system media")
+    parser.add_argument("--online-firefox", action="store_true",
+                        help="install Firefox from FreeBSD quarterly on a disposable disk and test it after reboot")
     parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--qemu", required=True)
     parser.add_argument("--image", type=Path, required=True)
@@ -161,4 +187,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not args.arm64 and (args.system or not args.variables or not args.format or args.accel != "tcg"):
         parser.error("x86_64 requires TCG and firmware variables")
-    smoke(args)
+    if args.online_firefox:
+        if args.system or not args.autostart:
+            parser.error("--online-firefox requires an autostart desktop")
+        with tempfile.TemporaryDirectory(dir=args.image.parent) as directory:
+            disk = Path(directory) / "data.raw"
+            subprocess.run([sys.executable, ROOT / "Tools/data-disk.py", "--desktop",
+                            "--size-gib", "32", disk], check=True)
+            token = secrets.token_hex(12)
+            smoke(args, disk, token=token, firefox=True)
+            smoke(args, disk, token=token, reopen=True, firefox=True)
+    else:
+        smoke(args)

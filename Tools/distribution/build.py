@@ -82,6 +82,8 @@ def main():
     parser.add_argument("--arch", required=True, choices=("arm64", "x86_64", "amd64"))
     parser.add_argument("--fetch", action="store_true", help="allow signed guest package downloads")
     parser.add_argument("--output", type=Path, default=ROOT / ".build/dist")
+    parser.add_argument("--test", action="store_true",
+                        help="require two offline boots of a clean installation before saving the bundle")
     parser.add_argument("--uefi", choices=("hvf", "tcg"),
                         help="self-starting GPT guest with this accelerator (requires EDK2 at runtime)")
     options = parser.parse_args()
@@ -126,6 +128,13 @@ def main():
         print(f"Packaging {arch} desktop in {filename}", flush=True)
         package(arch, revision, payload(arch, media), path, options.uefi)
         checksum = digest(path)
+        if options.test:
+            trial = Path(tmp) / "desktop"
+            subprocess.run([sys.executable, "-I", path, trial], check=True)
+            subprocess.run([trial / "swiftbsd", "--test"], check=True)
+            subprocess.run([trial / "swiftbsd", "--verify"], check=True)
+            if digest(path) != checksum:
+                raise ValueError("Installer changed during the desktop check")
         record = path.with_suffix(".pyz.sha256")
         record.write_text(f"{checksum}  {filename}\n", encoding="ascii")
         if os.path.lexists(dest) or os.path.lexists(directory / record.name):

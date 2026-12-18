@@ -125,7 +125,18 @@ make -f Arch/uefi/Makefile smoke-packages-arm64 ACCEL=hvf AUTOSTART=1
 
 Use `ACCEL=tcg` for emulated ARM64. The [installer](../../Tools/distribution/README.md)
 provides a persistent data disk and a graphical launcher. Run
-`sync && /sbin/reboot -pq` in the guest before closing QEMU.
+`sync && /sbin/reboot -pq` in the guest before closing QEMU. The standalone
+desktop also starts FreeBSD newsyslog and syslogd with Internet sockets
+disabled. Its test sends a local message and checks `/var/log/messages`.
+
+Add `ONLINE_FIREFOX=1` to either autostart smoke command to exercise the
+public FreeBSD quarterly repository. This test downloads packages over
+IPv4 into a fresh, disposable 32 GiB sparse guest disk. It issues the
+installation through the virtual keyboard in Xfce Terminal, verifies
+dependencies, checksums and the libdeflate hard link, then starts a second
+guest with external networking disabled. It opens Firefox from the desktop
+terminal, checks a rendered page and opens and closes another tab. Allow
+time for the full dependency download, extraction, verification and reboot.
 
 ## Physical Intel machines
 

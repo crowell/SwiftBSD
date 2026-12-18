@@ -333,11 +333,16 @@ def verify_firefox(console):
     console.run("sync")
 
 
-def install_firefox(console):
+def install_firefox(console, *, keyboard=False):
     # Run the real pkg in a terminal child. Keep its long progress log off
     # the bounded UART buffer and off the small volatile /tmp filesystem.
     started = time.monotonic()
-    console.send("""xfce4-terminal --disable-server -x /bin/sh -c 'pkg install -y firefox >/data/firefox.log 2>&1; echo $? >/tmp/firefox-status' &""")
+    command = "pkg install -y firefox >/data/firefox.log 2>&1; echo $? >/tmp/firefox-status"
+    if keyboard:
+        console.run(f"echo '{command}' >/tmp/install-firefox", quiet=True)
+        console.session.type("sh /tmp/install-firefox\r")
+    else:
+        console.send(f"xfce4-terminal --disable-server -x /bin/sh -c '{command}' &")
     console.run("while ! test -s /tmp/firefox-status; do sleep 1; done")
     console.run("tail -c 2048 /data/firefox.log", diagnostic=True)
     console.run('test "$(cat /tmp/firefox-status)" = 0')

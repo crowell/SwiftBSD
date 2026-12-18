@@ -263,7 +263,7 @@ def firefox_painted(frame, bounds):
     return stripe >= 8 and field >= 80 and text >= 12
 
 
-def check_firefox(c, directory):
+def check_firefox(c, directory, *, keyboard=False):
     import secrets
 
     token = secrets.token_hex(6)
@@ -274,8 +274,15 @@ def check_firefox(c, directory):
             f"<b>Firefox on SwiftBSD</b><p>Local page {token}</p>")
     profile = f"/data/firefox-{token}"
     c.run(f"mkdir -m 700 {profile} && printf '%s' '{html}' >/tmp/firefox.html")
-    c.send(f"firefox --no-remote -profile {profile} file:///tmp/firefox.html "
-           ">/data/firefox-run.log 2>&1 & browser=$!")
+    command = (f"firefox --no-remote -profile {profile} file:///tmp/firefox.html "
+               ">/data/firefox-run.log 2>&1")
+    if keyboard:
+        c.run(f"echo 'echo $$ >/tmp/browser-pid; exec {command}' >/tmp/start-browser", quiet=True)
+        c.session.type("sh /tmp/start-browser\r")
+        c.run('i=0; while ! test -s /tmp/browser-pid && test $i -lt 20; '
+              'do i=$((i+1)); sleep 1; done; browser=$(cat /tmp/browser-pid)')
+    else:
+        c.send(f"{command} & browser=$!")
     started = time.monotonic()
     end = min(c.session.deadline - 10, started + 420)
     failure = "Firefox did not show the local page"

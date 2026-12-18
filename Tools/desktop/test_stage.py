@@ -113,6 +113,7 @@ class Probe(unittest.TestCase):
         self.assertRegex(data[identifier.start:identifier.start + identifier.size], rb"^[0-9a-f]{32}\n$")
         self.assertIn(b"/usr/local/etc/swiftbsd-panel.sh", nodes)
         self.assertNotIn(b"/etc/rc.local", nodes)
+        self.assertNotIn(b"/etc/rc.conf.local", nodes)
         with self.assertRaises(ValueError):
             stage.desktop_config(nodes, output)
 
@@ -133,6 +134,10 @@ class Probe(unittest.TestCase):
 
         script = b"/usr/local/etc/swiftbsd-session.sh"
         self.assertIn(script, contents(b"/etc/rc.local"))
+        services = contents(b"/etc/rc.conf.local").splitlines()
+        self.assertIn(b'newsyslog_enable="YES"', services)
+        self.assertIn(b'syslogd_enable="YES"', services)
+        self.assertIn(b'syslogd_flags="-ss"', services)
         self.assertIn(b"xfce4-session", contents(script))
         self.assertIn(b"/data/home", contents(script))
         self.assertIn(b"pkg install", contents(b"/usr/local/share/swiftbsd/index.html"))

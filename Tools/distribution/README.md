@@ -73,7 +73,10 @@ Keep a backup of the stopped VM before an upgrade.
 
 The `--console`, `--firefox` and `--accel` options apply to direct boot.
 UEFI starts both clients through FreeBSD's rc.local. Use the terminal
-inside the guest to start additional applications.
+inside the guest to start additional applications. FreeBSD syslogd
+records local messages in `/var/log/messages` for the current boot.
+The UEFI `--test` command also exercises the keyboard and verifies that
+the graphical shell can use the quarterly package configuration offline.
 
 ## Update an installation
 

@@ -24,8 +24,9 @@ Use `--arch amd64` for an Intel guest. To package a self-starting UEFI
 disk instead, add `--uefi hvf` for Apple silicon or `--uefi tcg` for
 emulation on either architecture. These variants need EDK2 firmware.
 
-The builder prints the installer
-path and SHA-256. Copy that file to the destination host. For example,
+Add `--test` to install the new bundle in a temporary directory and
+require two offline boots and a disk integrity check before saving it.
+The builder prints the installer path and SHA-256. Copy that file to the destination host. For example,
 after naming the installer `SwiftBSD.pyz`, run
 
 ```sh

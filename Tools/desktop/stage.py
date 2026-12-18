@@ -180,6 +180,11 @@ def desktop_config(nodes, output, autostart=False):
         from session import XORG_CONFIG
         files["/usr/local/etc/X11/swiftbsd.conf"] = XORG_CONFIG.encode("ascii")
         files["/usr/local/etc/swiftbsd-session.sh"] = Path(__file__).with_name("start-session.sh").read_bytes()
+        # Enable stock local logging on the standalone desktop only. Use
+        # both -s flags to suppress the network socket entirely.
+        files["/etc/rc.conf.local"] = (b'newsyslog_enable="YES"\n'
+                                       b'syslogd_enable="YES"\n'
+                                       b'syslogd_flags="-ss"\n')
         files["/etc/rc.local"] = (b"/bin/sh /usr/local/etc/swiftbsd-session.sh "
                                   b"</dev/null >/tmp/swiftbsd-session.log 2>&1 &\n")
     for filename, data in files.items():
