@@ -221,7 +221,69 @@ struct LocalStreamsTests {
         fs.onExit()
     }
 
+    static func datagrams() {
+        var fs = Filesystem()
+        defer { fs.onExit() }
+        var uid: UInt64 = 501
+        func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  _ d: UInt64 = 0, _ e: UInt64 = 0, _ f: UInt64 = 0) -> ResultCode? {
+            let r = UserFrame(x0: a, x1: b, x2: c, x3: d, x4: e, x5: f, x8: n)
+            return fs.localCall(r, uid: uid, pid: 40) ?? fs.call(r, uid: uid)
+        }
+        let path = Array("/tmp/dgram".utf8)
+        let length = UInt64(2 + path.count)
+        put(64, length | 0x100, 2)
+        UserSpace.memory.replaceSubrange(66..<(66 + path.count), with: path)
+        put(66 + path.count, 0, 1)
+        for fd in 3...5 { precondition(call(97, 1, 0x2000_0002) == .value(UInt64(fd))) }
+        precondition(call(124, 3, 0o600) == .value(0))
+        precondition(call(104, 3, 64, length) == .value(0))
+        precondition(call(104, 4, 64, length) == .error(48))
+        uid = 502
+        precondition(call(98, 4, 64, length) == .error(13))
+        precondition(call(133, 4, 64, 1, 0, 64, length) == .error(13))
+        uid = 501
+        precondition(call(98, 4, 64, length) == .value(0))
+        precondition(call(98, 5, 64, length) == .value(0))
+        precondition(fs.readiness(3, 5) == 4)
+
+        // Fault after allocating two blocks: no partial publication or
+        // leaked blocks even after more than one pool's worth of retries.
+        put(128, 512); put(136, 900)
+        put(144, .max); put(152, 8)
+        for _ in 0..<600 { precondition(call(121, 4, 128, 2) == .error(14)) }
+        precondition(fs.readiness(3, 5) == 4)
+        put(144, 64)
+        precondition(call(121, 4, 128, 2) == .value(908))
+        precondition(call(29, 3, 2048, 2, 2) == .value(2))
+        // The peeked datagram stays first when the next sender activates.
+        precondition(call(4, 5, 64, 1) == .value(1))
+        precondition(call(3, 3, 2048, 1024) == .value(908))
+        precondition(UserSpace.word(2948, 8) == UserSpace.word(64, 8))
+        precondition(call(3, 3, 2048, 1) == .value(1))
+
+        put(200, 1024)
+        precondition(call(105, 4, 0xffff, 0x1001, 200, 4) == .value(0))
+        precondition(call(4, 4, 512, 1008) == .value(1008))
+        precondition(call(4, 4, 512, 1) == .error(55))
+        precondition(call(4, 5, 512, 1) == .value(1))
+        precondition(call(6, 3) == .value(0))
+        precondition(call(4, 4, 512, 1) == .error(54))
+        precondition(call(4, 4, 512, 1) == .error(39))
+        precondition(call(98, 4, 64, length) == .error(61))
+        precondition(call(10, 66) == .value(0))
+        // Self-connected cleanup cannot leave an outgoing queue attached
+        // to a newly allocated socket that reuses the same table slot.
+        precondition(call(104, 4, 64, length) == .value(0))
+        precondition(call(98, 4, 64, length) == .value(0))
+        precondition(call(4, 4, 0, 0) == .value(0))
+        precondition(call(6, 4) == .value(0))
+        precondition(call(97, 1, 2) == .value(3) && fs.readiness(3, 5) == 4)
+        precondition(call(10, 66) == .value(0))
+    }
+
     static func main() {
+        datagrams()
         var fs = Filesystem()
         fs.groups = GroupSet(77)
         fs.groups.insert(78)
@@ -241,7 +303,7 @@ struct LocalStreamsTests {
         UserSpace.memory.replaceSubrange(130..<(130 + name.count), with: name)
         // SUN_LEN excludes the trailing NUL. Bytes beyond are not a pathname.
         put(128 + Int(length), 88, 1)
-        precondition(call(97, 1, 1, 1) == .error(43))
+        precondition(call(97, 1, 1, 1) == .value(3) && call(6, 3) == .value(0))
         precondition(call(97, 1, 0x2000_0001) == .value(3))
         precondition(call(106, 3, 9) == .error(22))
         precondition(call(104, 3, 128, 2) == .error(22))

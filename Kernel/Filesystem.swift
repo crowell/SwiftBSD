@@ -5085,6 +5085,10 @@ struct Filesystem {
         if case .process = file.node { return nil }
         if case .kqueue = file.node { return nil } // no recursion into the queue bank
         if case .ksem = file.node { return nil }
+        #if NETWORK && LOCAL_SOCKETS
+        if case .local(let index, _, _) = file.node,
+           let status = Table.access({ $0.local.datagramEvent(index, writing: writing) }) { return status }
+        #endif
         if case .channel(let index, _, _) = file.node {
             let status = Pipes.event(index, writing: writing)
             return Kqueue.Status(data: status.data, eof: status.eof,
@@ -5291,7 +5295,10 @@ struct Filesystem {
         #endif
         #endif
         #if NETWORK && LOCAL_SOCKETS
-        if case .local = entry { return .error(22) }
+        if case .local(let index, _, _) = entry {
+            guard r.x8 == 124 else { return .error(22) }
+            return Table.access { $0.local.setBindMode(index, value) }
+        }
         #endif
         if case .channel = entry { return .error(22) }
         if case .revoked = entry { return .error(9) }
@@ -6414,7 +6421,7 @@ extension Filesystem {
 extension Filesystem {
     // bindat/connectat prepend a signed directory descriptor. Preserve the
     // caller's sockaddr for getsockname even after a rename of the directory.
-    private func localPath(_ r: UserFrame, uid: UInt64, pid: UInt64) -> ResultCode? {
+    private func localPath(_ r: UserFrame, uid: UInt64, pid: UInt64, sending: NetworkIO? = nil) -> ResultCode? {
         let at = r.x8 == 538 || r.x8 == 539
         let binding = r.x8 == 104 || r.x8 == 538
         let dir = at ? Int(Int32(truncatingIfNeeded: r.x0)) : -100
@@ -6423,9 +6430,14 @@ extension Filesystem {
             // Other protocols handle ordinary bind and connect themselves.
             guard case .local = socket else { return nil }
         }
-        let length = (at ? r.x3 : r.x2) & 0xffff_ffff
+        if !binding && sending == nil, case .local(let index, _, _) = socket {
+            // A fresh connect first detaches any old datagram peer,
+            // even if resolving the new address subsequently fails.
+            Table.access { $0.local.disconnectDatagram(index) }
+        }
+        let length = (sending?.nameLength ?? (at ? r.x3 : r.x2)) & 0xffff_ffff
         var address = LocalAddress()
-        if let error = address.load(at ? r.x2 : r.x1, length: length) { return .error(error) }
+        if let error = address.load(sending?.name ?? (at ? r.x2 : r.x1), length: length) { return .error(error) }
         guard let socket else { return .error(9) }
         guard case .local(let index, _, _) = socket else {
             return .error(socket.mode & 0o170000 == 0o140000 ? 45 : 38)
@@ -6446,6 +6458,9 @@ extension Filesystem {
                 return .error(38)
             }
             if let error = node.access(2, uid: uid, groups: groups) { return .error(error) }
+            if let sending {
+                return Table.access { $0.local.datagramIO(index, io: sending, receiving: false, to: inode) }
+            }
             let who = LocalPeer(uid: uid, pid: pid, groups: groups)
             return Table.access { $0.local.connect(index, inode: inode, credentials: who) }
         case .missing(let directory, let name, let whiteout):
@@ -6453,7 +6468,8 @@ extension Filesystem {
             // The persistent disk format stores regular files and directories only.
             guard let parent = directory.temporaryParent else { return .error(30) }
             guard !Table.onDisk(parent) else { return .error(45) }
-            switch create(in: directory, name: name, mode: 0o777, uid: uid, directory: false, replacing: whiteout) {
+            let mode = Table.access { $0.local.bindMode(index) }
+            switch create(in: directory, name: name, mode: mode, uid: uid, directory: false, replacing: whiteout) {
             case .found(.temporary(let inode)):
                 Table.access { table in
                     table.volume[inode].socket = true
@@ -6489,6 +6505,12 @@ extension Filesystem {
         let receiving = r.x8 == 3 || r.x8 == 27 || r.x8 == 29 || r.x8 == 120
         var io = NetworkIO()
         if let error = io.load(r, receiving: receiving, local: true) { return .error(error) }
+        if Table.access({ $0.local.datagram(index) }) {
+            if !receiving && io.name != 0 {
+                return localPath(r, uid: uid, pid: pid, sending: io) ?? .error(38)
+            }
+            return Table.access { $0.local.datagramIO(index, io: io, receiving: receiving) }
+        }
         var operation = LocalTransfer()
         if r.x8 == 28 && io.controlLength != 0 {
             let sender = LocalPeer(uid: uid, pid: pid, groups: groups,
@@ -6528,10 +6550,10 @@ extension Filesystem {
         case 98, 104, 538, 539: return localPath(r, uid: uid, pid: pid)
         case 97:
             let type = r.x1 & 0xffff_ffff
-            guard r.x0 & 0xffff_ffff == 1, type & ~0x7000_0000 == 1 else { return nil }
-            guard r.x2 & 0xffff_ffff == 0 else { return .error(43) }
+            let kind = type & ~0x7000_0000
+            guard r.x0 & 0xffff_ffff == 1, kind == 1 || kind == 2 else { return nil }
             return localDescriptor(flags: type, uid: uid) { streams in
-                guard let index = streams.open() else { return .error(55) }
+                guard let index = streams.open(datagram: kind == 2) else { return .error(55) }
                 return .value(UInt64(index))
             }
         case 3, 4, 27...32, 54, 105, 106, 118, 120, 121, 133, 134, 541: break

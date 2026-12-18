@@ -1,5 +1,5 @@
 #if NETWORK && LOCAL_SOCKETS
-// FreeBSD AF_LOCAL stream sockets. Filesystem resolves all paths before
+// FreeBSD AF_LOCAL stream and datagram sockets. Filesystem resolves all paths before
 // entering this table. A bind references its inode until the final close,
 // so unlink+rebind cannot redirect a pending or established connection.
 private extension Span where Element == UInt8 {
@@ -18,6 +18,7 @@ private extension MutableSpan where Element == UInt8 {
 
 struct LocalAddress {
     private var bytes = InlineArray<104, UInt8>(repeating: 0)
+    var length: Int { Int(size) }
     private var size: UInt64 = 16 // FreeBSD sun_noname is a zero-filled struct sockaddr
     private var count = 0
 
@@ -263,6 +264,9 @@ private struct LocalControls {
 struct LocalStreams {
     private struct Stream {
         var used = false
+        var datagram = false
+        var bindMode: UInt64 = 0o777
+        var reuse: UInt64 = 0
         var bound: Int?
         var local = LocalAddress()
         var remote = LocalAddress()
@@ -284,9 +288,10 @@ struct LocalStreams {
     #endif
     private var streams = Slots<Stream>(repeating: Stream())
 
-    mutating func open() -> Int? {
+    mutating func open(datagram: Bool = false) -> Int? {
         for i in 0..<streams.count where !streams[i].used {
             streams[i].used = true
+            streams[i].datagram = datagram
             return i
         }
         return nil
@@ -321,6 +326,7 @@ struct LocalStreams {
     }
 
     mutating func close(_ index: Int) -> Int? {
+        if streams[index].datagram { LocalDatagrams.access { $0.close(index) } }
         for i in 0..<streams[index].waiting {
             let child = streams[index].pending[i]
             if let endpoint = streams[child].endpoint { Pipes.release(endpoint) }
@@ -334,6 +340,16 @@ struct LocalStreams {
 
     // An inout borrow avoids materializing the entire InlineArray on
     // each lookup. These accessors only inspect a single stream.
+    mutating func datagram(_ index: Int) -> Bool { streams.span[index].datagram }
+
+    mutating func bindMode(_ index: Int) -> UInt64 { streams.span[index].bindMode }
+
+    mutating func setBindMode(_ index: Int, _ mode: UInt64) -> ResultCode {
+        guard streams[index].bound == nil else { return .error(22) }
+        streams[index].bindMode = mode & 0o777
+        return .value(0)
+    }
+
     mutating func canBind(_ index: Int) -> Bool { streams.span[index].bound == nil && streams.span[index].endpoint == nil }
 
     mutating func bind(_ index: Int, inode: Int, address: LocalAddress) {
@@ -342,11 +358,16 @@ struct LocalStreams {
     }
 
     mutating func listen(_ index: Int, backlog: Int32, credentials: LocalPeer) -> ResultCode {
+        guard !streams[index].datagram else { return .error(45) }
         guard streams[index].bound != nil, streams[index].endpoint == nil else { return .error(22) }
         let limit = streams[index].pending.count
         streams[index].backlog = backlog < 0 ? limit : min(limit, max(1, Int(backlog)))
         streams[index].listener = credentials
         return .value(0)
+    }
+
+    mutating func disconnectDatagram(_ index: Int) {
+        if streams[index].datagram { LocalDatagrams.access { $0.disconnect(index) } }
     }
 
     mutating func connectError(_ index: Int) -> UInt64? {
@@ -357,6 +378,13 @@ struct LocalStreams {
     mutating func connect(_ index: Int, inode: Int, credentials: LocalPeer) -> ResultCode {
         if let error = connectError(index) { return .error(error) }
         for i in 0..<streams.count where streams[i].bound == inode {
+            guard streams[i].datagram == streams[index].datagram else { return .error(41) }
+            if streams[index].datagram {
+                let name = streams[i].local
+                streams[index].remote = name
+                LocalDatagrams.access { $0.connect(index, to: i) }
+                return .value(0)
+            }
             let n = streams[i].waiting
             guard let server = streams[i].listener, n < streams[i].backlog else { return .error(61) }
             guard let child = open() else { return .error(55) }
@@ -395,12 +423,34 @@ struct LocalStreams {
         return .value(UInt64(child))
     }
 
+    mutating func datagramIO(_ index: Int, io: NetworkIO, receiving: Bool, to inode: Int? = nil) -> ResultCode {
+        if receiving { return LocalDatagrams.access { $0.receive(index, io: io) } }
+        var target: Int?
+        if let inode {
+            for i in 0..<streams.count where streams[i].bound == inode {
+                guard streams[i].datagram else { return .error(41) }
+                target = i
+                break
+            }
+            guard target != nil else { return .error(61) }
+        }
+        let source = streams[index].local
+        return LocalDatagrams.access { $0.send(index, to: target, source: source, io: io) }
+    }
+
+    mutating func datagramEvent(_ index: Int, writing: Bool) -> Kqueue.Status? {
+        guard streams[index].datagram else { return nil }
+        return LocalDatagrams.access { $0.status(index, writing: writing) }
+    }
+
     mutating func poll(_ index: Int, _ events: UInt16) -> UInt16 {
+        if let status = datagramEvent(index, writing: false) { return events & (status.ready ? 0x45 : 4) }
         if let endpoint = streams.span[index].endpoint { return Pipes.poll(endpoint, events) }
         return streams.span[index].waiting > 0 ? events & 0x41 : 0
     }
 
     mutating func count(_ index: Int) -> UInt64 {
+        if let status = datagramEvent(index, writing: false) { return status.data }
         guard let endpoint = streams.span[index].endpoint else { return 0 }
         return Pipes.count(endpoint)
     }
@@ -412,10 +462,20 @@ struct LocalStreams {
     private mutating func option(_ index: Int, _ r: UserFrame) -> ResultCode {
         let level = r.x1 & 0xffff_ffff, option = r.x2 & 0xffff_ffff
         if r.x8 == 105 {
-            guard level == 0xffff, option == 0x800 else { return .error(42) }
+            guard level == 0xffff else { return .error(42) }
             guard r.x4 & 0xffff_ffff == 4 else { return .error(22) }
             guard let value = UserSpace.read(r.x3, 4, { $0.localWord }) else { return .error(14) }
-            streams[index].noSignal = value != 0
+            switch option {
+            case 0x4, 0x200:
+                // These flags never override the inode uniqueness check.
+                if value != 0 { streams[index].reuse |= option }
+                else { streams[index].reuse &= ~option }
+            case 0x800: streams[index].noSignal = value != 0
+            case 0x1001, 0x1002:
+                guard streams[index].datagram else { return .error(42) }
+                return LocalDatagrams.access { $0.setLimit(index, send: option == 0x1001, size: value) }
+            default: return .error(42)
+            }
             return .value(0)
         }
         let value: UInt64
@@ -423,9 +483,13 @@ struct LocalStreams {
         switch (level, option) {
         case (0xffff, 0x0002): value = streams[index].listener == nil ? 0 : 1
         case (0xffff, 0x0800): value = streams[index].noSignal ? 1 : 0
-        case (0xffff, 0x1001), (0xffff, 0x1002): value = Pipes.socketCapacity // SO_SNDBUF, SO_RCVBUF
-        case (0xffff, 0x1007): value = 0 // connect and shutdown complete synchronously
-        case (0xffff, 0x1008), (0xffff, 0x1019): value = 1 // STREAM and AF_LOCAL
+        case (0xffff, 0x4), (0xffff, 0x200): value = streams[index].reuse & option
+        case (0xffff, 0x1001), (0xffff, 0x1002):
+            value = streams[index].datagram ? LocalDatagrams.access { $0.limit(index, send: option == 0x1001) }
+                                            : Pipes.socketCapacity
+        case (0xffff, 0x1007): value = streams[index].datagram ? LocalDatagrams.access { $0.takeError(index) } : 0
+        case (0xffff, 0x1008): value = streams[index].datagram ? 2 : 1
+        case (0xffff, 0x1019): value = 1
         case (0xffff, 0x1016): value = 0
         case (0, 1): // SOL_LOCAL, LOCAL_PEERCRED
             guard let peer = streams[index].peer else { return .error(57) }
@@ -446,13 +510,18 @@ struct LocalStreams {
         switch r.x8 {
         case 105, 118: return option(index, r)
         case 31, 32:
-            if r.x8 == 31 && streams[index].endpoint == nil { return .error(57) }
+            if r.x8 == 31 && streams[index].endpoint == nil {
+                guard streams[index].datagram, LocalDatagrams.access({ $0.connected(index) }) else { return .error(57) }
+            }
             let name = r.x8 == 31 ? streams[index].remote : streams[index].local
-            return name.store(r.x1, length: r.x2) ? .value(0) : .error(14)
+            return name.store(r.x1, length: r.x2, fullSize: true) ? .value(0) : .error(14)
         case 54:
             let bytes = count(index)
             return UserSpace.write(r.x2, 4) { $0.storeLocal(0, bytes) } ? .value(0) : .error(14)
         case 134:
+            if streams[index].datagram {
+                return LocalDatagrams.access { $0.shutdown(index, UInt32(truncatingIfNeeded: r.x1)) }
+            }
             guard let endpoint = streams[index].endpoint else { return .error(57) }
             return Pipes.shutdown(endpoint, UInt32(truncatingIfNeeded: r.x1))
         default: return .error(45)
@@ -506,6 +575,318 @@ struct LocalStreams {
             operation.effect = deliver ? .deliver : .discard
         }
         return result
+    }
+}
+
+// FreeBSD uipc_sosend_dgram queues connected sends on the sender and
+// sendto on the destination. These are independent high-water marks.
+// Store messages in a shared bounded pool, separate from stream pipes.
+private struct LocalDatagrams {
+    private struct Queue {
+        var first: Int?
+        var last: Int?
+        var charge = 0
+        var count = 0
+        var bytes = 0
+        var priority: UInt64 = 0
+    }
+
+    private struct Socket {
+        var target: Int?
+        var outgoing = Queue()
+        var direct = Queue()
+        var peeked: Int?
+        var bytes = 0
+        var pending = 0
+        var revision: UInt64 = 0
+        var reset = false
+        var shutRead = false
+        var shutWrite = false
+        var sendLimit = 16384
+        var receiveLimit = 16384
+    }
+
+    // Only the first block carries a message header. All source names
+    // are snapshots, never references to a sender or an inode.
+    private struct Block {
+        var next: Int?
+        var continuation: Int?
+        var source = LocalAddress()
+        var length = 0
+        var bytes = InlineArray<512, UInt8>(repeating: 0)
+    }
+    private var blocks = InlineArray<1024, Block>(repeating: Block())
+    private var free: Int?
+    private var allocated = 0
+    private var sockets = LocalStreams.Slots<Socket>(repeating: Socket())
+    private var serial: UInt64 = 0
+
+    #if hasFeature(Embedded)
+    private nonisolated(unsafe) static var pool = LocalDatagrams()
+    #else
+    private static var pool = LocalDatagrams()
+    #endif
+
+    // The kernel is single-CPU. Never suspend or enter another syscall
+    // while borrowing the pool or copying its contents to/from userspace.
+    static func access<T>(_ body: (inout LocalDatagrams) -> T) -> T {
+        #if hasFeature(Embedded)
+        unsafe body(&pool)
+        #else
+        body(&pool)
+        #endif
+    }
+
+    private mutating func allocate() -> Int? {
+        if let slot = free {
+            free = blocks[slot].next
+            blocks[slot].next = nil
+            blocks[slot].continuation = nil
+            return slot
+        }
+        guard allocated < blocks.count else { return nil }
+        allocated += 1
+        return allocated - 1
+    }
+
+    private mutating func release(_ first: Int) {
+        var current: Int? = first
+        while let slot = current {
+            current = blocks[slot].continuation
+            blocks[slot].next = free
+            free = slot
+        }
+    }
+
+    private mutating func release(_ queue: Queue) {
+        var current = queue.first
+        while let slot = current {
+            current = blocks[slot].next
+            release(slot)
+        }
+    }
+
+    private mutating func dequeue(_ queue: inout Queue) -> Int {
+        let slot = queue.first!
+        queue.first = blocks[slot].next
+        if queue.first == nil { queue.last = nil }
+        queue.count -= 1
+        queue.bytes -= blocks[slot].length
+        queue.charge -= blocks[slot].length + blocks[slot].source.length
+        return slot
+    }
+
+    mutating func connected(_ index: Int) -> Bool { sockets.span[index].target != nil }
+
+    mutating func connect(_ index: Int, to target: Int) {
+        sockets[index].target = target
+    }
+
+    mutating func disconnect(_ index: Int) {
+        guard let target = sockets[index].target else { return }
+        sockets[index].target = nil
+        let pending = sockets[index].outgoing
+        sockets[index].outgoing = Queue()
+        guard pending.count != 0 else { return }
+        // Preserve unread datagrams on disconnect only if they cannot
+        // crowd out unrelated sendto traffic (unp_disconnect).
+        if !sockets[target].shutRead && sockets[target].direct.count == 0 {
+            sockets[target].direct = pending
+        } else {
+            sockets[target].pending -= pending.count
+            sockets[target].bytes -= pending.bytes
+            release(pending)
+        }
+    }
+
+    private mutating func flush(_ index: Int) {
+        release(sockets[index].direct)
+        sockets[index].direct = Queue()
+        if let first = sockets[index].peeked { release(first) }
+        sockets[index].peeked = nil
+        for sender in 0..<sockets.count where sockets[sender].target == index {
+            release(sockets[sender].outgoing)
+            sockets[sender].outgoing = Queue()
+        }
+        sockets[index].pending = 0
+        sockets[index].bytes = 0
+    }
+
+    mutating func close(_ index: Int) {
+        flush(index)
+        disconnect(index)
+        for sender in 0..<sockets.count where sockets[sender].target == index {
+            sockets[sender].target = nil
+            sockets[sender].reset = true
+            sockets[sender].revision &+= 1
+        }
+        sockets[index] = Socket()
+    }
+
+    mutating func shutdown(_ index: Int, _ how: UInt32) -> ResultCode {
+        guard how <= 2 else { return .error(22) }
+        if how != 1 {
+            flush(index)
+            sockets[index].shutRead = true
+        }
+        if how != 0 { sockets[index].shutWrite = true }
+        return connected(index) ? .value(0) : .error(57)
+    }
+
+    mutating func takeError(_ index: Int) -> UInt64 {
+        guard sockets[index].reset else { return 0 }
+        sockets[index].reset = false
+        return 54
+    }
+
+    mutating func limit(_ index: Int, send: Bool) -> UInt64 {
+        UInt64(send ? sockets[index].sendLimit : sockets[index].receiveLimit)
+    }
+
+    mutating func setLimit(_ index: Int, send: Bool, size: UInt64) -> ResultCode {
+        guard size > 0 else { return .error(22) }
+        guard size <= 512 * 1024 else { return .error(55) }
+        if send { sockets[index].sendLimit = Int(size) }
+        else { sockets[index].receiveLimit = Int(size) }
+        return .value(0)
+    }
+
+    mutating func status(_ index: Int, writing: Bool) -> Kqueue.Status {
+        if writing { return Kqueue.Status(data: UInt64(sockets[index].sendLimit), eof: sockets[index].shutWrite, ready: true) }
+        return Kqueue.Status(data: UInt64(sockets[index].bytes), eof: sockets[index].shutRead,
+                             ready: sockets[index].pending > 0 || sockets[index].reset || sockets[index].shutRead,
+                             revision: sockets[index].revision)
+    }
+
+    mutating func send(_ index: Int, to destination: Int?, source: LocalAddress, io: NetworkIO) -> ResultCode {
+        guard io.flags & ~0x20088 == 0, io.controlLength == 0 else { return .error(45) }
+        guard io.size <= 8192 else { return .error(40) }
+        guard !sockets[index].shutWrite else { return .error(32) }
+        if takeError(index) != 0 { return .error(54) }
+        if destination != nil && connected(index) { return .error(56) }
+        guard let target = destination ?? sockets[index].target else { return .error(39) }
+        let direct = destination != nil
+        if direct && sockets[target].shutRead { return .error(55) }
+        var queue = direct ? sockets[target].direct : sockets[index].outgoing
+        let capacity = direct ? sockets[target].receiveLimit : sockets[index].sendLimit
+        let charge = Int(io.size) + source.length
+        guard queue.charge + charge <= capacity, queue.count < capacity / 64,
+              let first = allocate() else { return .error(55) }
+        blocks[first].source = source
+        blocks[first].length = Int(io.size)
+        var slot = first
+        var offset = 0
+        for i in 0..<io.count {
+            let vector = io.vectors[i]
+            if vector.size == 0 { continue }
+            let error = UserSpace.read(vector.address, vector.size) { input -> UInt64 in
+                for j in 0..<input.count {
+                    if offset == blocks[slot].bytes.count {
+                        guard let next = allocate() else { return 55 }
+                        blocks[slot].continuation = next
+                        slot = next
+                        offset = 0
+                    }
+                    blocks[slot].bytes[offset] = input[j]
+                    offset += 1
+                }
+                return 0
+            } ?? 14
+            if error != 0 {
+                release(first)
+                return .error(error)
+            }
+        }
+        // Publish once. Failed reads or allocations never expose a prefix.
+        if let last = queue.last { blocks[last].next = first }
+        else {
+            serial &+= 1
+            queue.priority = serial
+            queue.first = first
+        }
+        queue.last = first
+        queue.count += 1
+        queue.charge += charge
+        queue.bytes += Int(io.size)
+        if direct { sockets[target].direct = queue }
+        else { sockets[index].outgoing = queue }
+        sockets[target].pending += 1
+        sockets[target].bytes += Int(io.size)
+        sockets[target].revision &+= 1
+        return .value(io.size)
+    }
+
+    // FreeBSD serves a previously peeked datagram first, then connected
+    // senders in order of most recently activated queue, then sendto.
+    private mutating func select(_ index: Int) -> Int {
+        if let peeked = sockets[index].peeked { return peeked }
+        var selected: Int?
+        var priority: UInt64 = 0
+        for i in 0..<sockets.count where sockets[i].target == index && sockets[i].outgoing.count > 0 {
+            if selected == nil || sockets[i].outgoing.priority > priority {
+                priority = sockets[i].outgoing.priority
+                selected = i
+            }
+        }
+        var queue = selected.map { sockets[$0].outgoing } ?? sockets[index].direct
+        let first = dequeue(&queue)
+        if let selected { sockets[selected].outgoing = queue }
+        else { sockets[index].direct = queue }
+        sockets[index].peeked = first
+        return first
+    }
+
+    mutating func receive(_ index: Int, io: NetworkIO) -> ResultCode {
+        guard io.flags & ~0x440092 == 0 else { return .error(45) }
+        let peek = io.flags & 2 != 0
+        if sockets[index].pending == 0 {
+            if sockets[index].reset {
+                if !peek { sockets[index].reset = false }
+                return .error(54)
+            }
+            guard io.size == 0 || sockets[index].shutRead else { return .error(35) }
+            if io.name != 0 && !UserSpace.write(io.nameLength, 4, { $0.update(repeating: 0) }) { return .error(14) }
+            return .value(0)
+        }
+        let first = select(index)
+        let size = blocks[first].length
+        defer {
+            if !peek {
+                sockets[index].peeked = nil
+                sockets[index].pending -= 1
+                sockets[index].bytes -= size
+                release(first)
+            }
+        }
+        let n = min(Int(io.size), size)
+        var remaining = n
+        var slot = first
+        var offset = 0
+        for i in 0..<io.count where remaining > 0 {
+            let vector = io.vectors[i]
+            let count = min(remaining, Int(vector.size))
+            if count == 0 { continue }
+            guard UserSpace.write(vector.address, UInt64(count), { output in
+                for j in 0..<count {
+                    if offset == blocks[slot].bytes.count {
+                        slot = blocks[slot].continuation!
+                        offset = 0
+                    }
+                    output[j] = blocks[slot].bytes[offset]
+                    offset += 1
+                }
+            }) else { return .error(14) }
+            remaining -= count
+        }
+        if io.name != 0 && !blocks[first].source.store(io.name, length: io.nameLength) { return .error(14) }
+        if io.header != 0 {
+            if io.name == 0 && !UserSpace.write(io.nameLength, 4, { $0.update(repeating: 0) }) { return .error(14) }
+            guard UserSpace.write(io.header + 40, 8, {
+                $0.storeLocal(0, 0)
+                $0.storeLocal(4, (io.flags & ~16) | (n < size ? 16 : 0))
+            }) else { return .error(14) }
+        }
+        return .value(UInt64(io.flags & 16 != 0 ? size : n))
     }
 }
 #endif
