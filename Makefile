@@ -671,6 +671,13 @@ observe-all-amd64:
 	$(MAKE) -f Arch/x86_64/Makefile observe-all
 observe-all: observe-all-arm64 observe-all-amd64
 
+# Compare the exact workload binaries on stock FreeBSD. Keep the two
+# architecture runs sequential because reference logs are per CPU.
+.PHONY: check-native
+check-native: observe-all smoke-threads smoke-threads-x86_64
+	python3 -B Tools/abi/reference.py arm64 --also .build/ipc.img --also .build/sctp.img --also .build/threads.img $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 --also .build/x86_64/ipc.img --also .build/x86_64/sctp.img --also .build/x86_64/threads.img $(REFERENCE_FLAGS)
+
 # A separate package disk per ABI. Tests only use private temporary disks.
 .PHONY: packages packages-x86_64 smoke-packages smoke-packages-x86_64 check-packages check-packages-reference
 .build/packages-hvf.elf: .build/packages.o .build/time-hvf.o $(filter-out .build/time.o,$(ARM_OBJS)) Arch/kernel.ld

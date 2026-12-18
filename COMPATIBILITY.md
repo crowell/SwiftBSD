@@ -16,6 +16,10 @@ No row implies full conformance.
 * FreeBSD's runtime linker and libc run the packaged binaries. The system
   profile starts `/sbin/init`, runs `/etc/rc` under [site settings](Config/rc.conf)
   and reaches getty, login and a real shell. Several services are disabled.
+* The standalone UEFI desktop also starts FreeBSD newsyslog and
+  syslogd with network sockets disabled. Its log files last for one
+  boot. A separate IPC test runs cron with a private tmpfs spool and
+  one local job. The desktop keeps cron disabled.
 * The direct Xfce profile logs in as root via the guest serial console.
   A host launcher starts Xorg, D-Bus and Xfce. The standalone UEFI
   installer starts them from FreeBSD's rc.local as root before serial
@@ -123,6 +127,10 @@ complete Kyua suite is outside this selection.
 
 ## What the syscall tests cover
 
+`make check-native` requires all 414 slots to appear in the combined
+diagnostic guests, then boots stock FreeBSD with the 87 identical
+programs from the ABI, local IPC, SCTP and pthread volumes.
+
 `make check-reference` runs the ABI probes, the pthread workload and four
 local IPC tests on each SwiftBSD architecture. It boots each stock
 15.2-RELEASE GENERIC kernel from verified media in a disposable QEMU
@@ -156,8 +164,8 @@ operation or verify a specific error.
 
 | CPU | Partial routes across profiles | Explicitly rejected | No route | Entered across the three boots | Returned a value at least once |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| amd64 | 407 | 3 | 4 | 414 | 368 |
-| arm64 | 404 | 3 | 7 | 414 | 365 |
+| amd64 | 407 | 3 | 4 | 414 | 377 |
+| arm64 | 404 | 3 | 7 | 414 | 374 |
 
 For individual error and success flags, see the [runtime measurement guide](Tools/abi/README.md#measure-the-calls-the-abi-workload-reaches).
 A call may have both flags. For example, some uses of `mmap` work while

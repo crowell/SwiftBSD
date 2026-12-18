@@ -312,8 +312,10 @@ workload uses isolated QEMU networking. Every guest workload must pass.
 Each shutdown report is independently validated before taking the union.
 The combined per-CPU reports are `.build/observe-all.json` and
 `.build/x86_64/observe-all.json`. This target fails if any native slot
-was never entered. Use `make check-reference check-sctp` separately to
-compare outcomes against stock FreeBSD with the same binaries.
+was never entered. Use `make check-native` to run the complete survey together with
+the pthread workload and run the same ELF binaries on FreeBSD 15.2 GENERIC.
+The reference guest loads the SCTP module after the route-free RPC test.
+Add `REFERENCE_FLAGS=--fetch` on the first run to obtain verified media.
 
 * `dispatch` is the static inventory across all kernel profiles.
 * `entered` counts a decoded request from the guest, including the shell,

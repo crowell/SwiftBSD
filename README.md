@@ -6,6 +6,11 @@ FreeBSD's own `/sbin/init` runs as PID 1. Its runtime linker, libraries,
 `/etc/rc`, getty, PAM, login and shell run in hardware user mode. The
 kernel handles their system calls directly.
 
+`make check-native REFERENCE_FLAGS=--fetch` tests entry to all 414 native
+FreeBSD 15.2 syscall slots on both CPUs and compares the same probe
+executables against stock FreeBSD. The [compatibility report](COMPATIBILITY.md)
+distinguishes entry coverage, successful returns and known limitations.
+
 ## Install the QEMU desktop preview
 
 A [standalone installer](Tools/distribution/README.md) sets up the kernel,

@@ -22,7 +22,22 @@ TESTS = {
 # Independent ATF cases that need neither an installed Kyua database nor
 # special host devices. Run every named case explicitly and check the result
 # file as well as the exit status. A skip must never count as a pass.
+WAIT_VARIANTS = ("waitpid waitid wait3 wait4 wait6 waitpid_options waitid_options "
+                 "wait3_options wait4_options wait6_options")
 LIBC = {
+    "getcontext": "getcontext_err setcontext_err",
+    "issetugid": "issetugid_egid issetugid_euid issetugid_rgid issetugid_ruid",
+    "kill": "kill_basic kill_err",
+    "nanosleep": "nanosleep_basic nanosleep_err",
+    "sigaction": "sigaction_basic sigaction_noflags sigaction_resethand",
+    "sigqueue": "sigqueue_basic sigqueue_err",
+    "sigtimedwait": "sigtimedwait_all0timeout",
+    "wait_noproc": "wait " + WAIT_VARIANTS,
+    "wait_noproc_wnohang": WAIT_VARIANTS,
+    "truncate": "ftruncate_basic truncate_basic",
+    "umask": "umask_fork umask_open umask_previous",
+    "unlink": "unlink_basic unlink_fifo",
+    "write": "write_pipe write_pos write_ret writev_iovmax",
     "getpid": "getpid_process getpid_thread",
     "gettimeofday": "gettimeofday_err gettimeofday_mono",
     "getsid": "getsid_current getsid_err getsid_process",
@@ -40,6 +55,10 @@ LIBC = {
     "mincore": "mincore_err mincore_resid",
 }
 LIBTHR = {
+    "atfork": "preinit_atfork basic_atfork multi_atfork",
+    "sigmask": "before_threads",
+    "siglongjmp": "siglongjmp1",
+    "sigsuspend": "sigsuspend",
     "barrier": "barrier",
     "equal": "pthread_equal",
     "once": "once1 once2 once3",
