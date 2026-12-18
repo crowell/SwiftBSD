@@ -73,6 +73,26 @@ arm64_has_bti:
     cset x0, eq
     ret
 
+// ID_AA64ISAR0_EL1.CRC32 advertises the optional Armv8.0 extension.
+// All data words come from bounds-checked Swift spans, never a raw pointer.
+.global arm64_has_crc32
+arm64_has_crc32:
+    mrs x0, id_aa64isar0_el1
+    ubfx x0, x0, #16, #4
+    cmp x0, #1
+    cset x0, eq
+    ret
+
+.arch_extension crc
+.global arm64_crc32_words
+arm64_crc32_words:
+    crc32x w0, w0, x1
+    crc32x w0, w0, x2
+    crc32x w0, w0, x3
+    crc32x w0, w0, x4
+    ret
+.arch_extension nocrc
+
 .global enable_mmu
 enable_mmu:
     // 39-bit TTBR0, 4 KiB granule, inner shareable WBWA, no TTBR1.

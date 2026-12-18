@@ -52,15 +52,23 @@ enum VirtioBlock {
             return true
         }
 
-        mutating func issue(_ command: Command, _ sector: UInt64, _ length: Int) -> Bool {
+        mutating func issue(_ command: Command, _ sector: UInt64, _ length: Int,
+                            also second: UInt64? = nil) -> Bool {
             let input = command == .read || command == .identify
-            VirtioDMA.withBytes(header, 17) {
-                $0.storeWord(command.rawValue, at: 0) // type + zero I/O priority
-                $0.storeWord(sector, at: 8)
-                $0[16] = 255
+            let count = second == nil ? 1 : 2
+            precondition(count == 1 || (command == .read && length <= 65536))
+            for i in 0..<count {
+                let request = header + UInt64(i) * 32
+                let buffer = payload + UInt64(i) * 65536
+                VirtioDMA.withBytes(request, 17) {
+                    $0.storeWord(command.rawValue, at: 0) // type + zero I/O priority
+                    $0.storeWord(i == 0 ? sector : second!, at: 8)
+                    $0[16] = 255
+                }
+                guard queue.request(header: request, data: buffer, length: UInt32(length),
+                                    writable: input, paired: i != 0) else { return fail("invalid request") }
             }
-            guard queue.request(header: header, data: payload, length: UInt32(length), writable: input)
-            else { return fail("invalid request") }
+            var remaining = count
             queue.notify(device)
             let started = clock_ticks()
             // An expanded snapshot can dirty several GiB of host data.
@@ -80,11 +88,17 @@ enum VirtioBlock {
             var i = 0
             while stalled < 10_000 {
                 if let result = queue.pop() {
+                    // The device may finish either head first. pop()
+                    // rejects duplicates and unsubmitted descriptor IDs.
+                    guard result.id == 0 || (result.id == 3 && count == 2) else { return fail("invalid head") }
+                    let request = header + (result.id == 0 ? 0 : 32)
                     var status: UInt8 = 255
-                    VirtioDMA.withBytes(header + 16, 1) { status = $0[0] }
-                    guard result.id == 0, status == 0, result.length == (input ? length + 1 : 1)
+                    VirtioDMA.withBytes(request + 16, 1) { status = $0[0] }
+                    guard status == 0, result.length == (input ? length + 1 : 1)
                     else { return fail("invalid completion or I/O error") }
-                    return true
+                    remaining -= 1
+                    if remaining == 0 { return true }
+                    continue
                 }
                 if queue.failed { return fail("invalid used ring") }
                 i += 1
@@ -135,6 +149,26 @@ enum VirtioBlock {
         }
         return true
     }
+
+    #if PACKAGES && XFCE
+    // nil requests the sequential fallback on a four-entry legacy ring.
+    // Data never aliases a pending request. Read the entire sector padding
+    // and compare it in place before deciding whether the copy is needed.
+    static func readAndMirror(_ sector: UInt64, comparing other: UInt64,
+                         into bytes: inout MutableSpan<UInt8>) -> Bool? {
+        guard unsafe disk.queue.count >= 6 else { return nil }
+        guard valid(sector, bytes.count), valid(other, bytes.count),
+              unsafe disk.issue(.read, sector, bytes.count, also: other) else { return false }
+        var equal = false
+        VirtioDMA.withBytes(payload, bytes.count) { primary in
+            copy(primary.span, into: &bytes)
+            VirtioDMA.withBytes(payload + 65536, bytes.count) { secondary in
+                equal = DataVolume.same(primary.span, secondary.span)
+            }
+        }
+        return equal || write(other, from: bytes.span)
+    }
+    #endif
 
     static func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
         guard valid(sector, bytes.count) else { return false }

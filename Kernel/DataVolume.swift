@@ -252,10 +252,30 @@ struct DataVolume {
     }()
     #endif
 
+    #if PACKAGES && XFCE && arch(arm64) && hasFeature(Embedded)
+    private static let hardwareCRC = arm64_has_crc32() != 0
+    #endif
+
     private static func crc(_ data: Span<UInt8>, after checksum: UInt64 = 0) -> UInt64 {
         var n = ~UInt32(checksum)
         var offset = 0
         #if PACKAGES && XFCE
+        #if arch(arm64) && hasFeature(Embedded)
+        if hardwareCRC {
+            // ARM CRC32X uses the same reflected IEEE polynomial. Keep
+            // the running accumulator uncomplemented between chunks.
+            let bytes = data.bytes
+            let bulk = data.count & ~31
+            while offset < bulk {
+                n = arm64_crc32_words(n,
+                    bytes.load(fromByteOffset: offset, as: UInt64.self),
+                    bytes.load(fromByteOffset: offset + 8, as: UInt64.self),
+                    bytes.load(fromByteOffset: offset + 16, as: UInt64.self),
+                    bytes.load(fromByteOffset: offset + 24, as: UInt64.self))
+                offset += 32
+            }
+        }
+        #endif
         let end = data.count & ~7
         while offset < end {
             let word = UInt64(n) ^ UInt64(littleEndian: data.bytes.load(fromByteOffset: offset, as: UInt64.self))
@@ -822,11 +842,14 @@ struct DataVolume {
     // A cold mount has no trusted mirror bits. Read the inactive block
     // before rewriting it and reuse it only after a complete comparison,
     // including the sector padding. Never trust a stale directory or CRC.
-    private static func mirror(_ sector: UInt64, _ source: Span<UInt8>) -> Bool {
+    private static func mirror(_ sector: UInt64, to target: UInt64, into source: inout MutableSpan<UInt8>) -> Bool {
+        #if hasFeature(Embedded)
+        if let result = VirtioBlock.readAndMirror(sector, comparing: target, into: &source) { return result }
+        #endif
         var existing = Block(repeating: 0)
         var part = existing.mutableSpan._consumingExtracting(0..<source.count)
-        guard VirtioBlock.read(sector, into: &part) else { return false }
-        return same(part.span, source) || VirtioBlock.write(sector, from: source)
+        guard VirtioBlock.read(sector, into: &source), VirtioBlock.read(target, into: &part) else { return false }
+        return same(part.span, source.span) || VirtioBlock.write(target, from: source.span)
     }
 
     // Refill the cache or copy an unchanged nonresident file across banks.
@@ -841,7 +864,11 @@ struct DataVolume {
             let length = min(Self.slotBytes, size - n * Self.slotBytes)
             let rounded = (length + 511) & ~511
             var part = block.mutableSpan._consumingExtracting(0..<rounded)
-            guard VirtioBlock.read(Self.location(bank, Int(place.first) + n), into: &part) else { return false }
+            let source = Self.location(bank, Int(place.first) + n)
+            if start != 0 && place.first == place.planned {
+                let target = Self.location(start, Int(place.planned) + n)
+                guard Self.mirror(source, to: target, into: &part) else { return false }
+            } else if !VirtioBlock.read(source, into: &part) { return false }
             let data = part.span.extracting(0..<length)
             let sum = UInt32(Self.crc(data))
             digest = Self.fold(digest, sum)
@@ -850,11 +877,9 @@ struct DataVolume {
                 pool.blocks[first + n].length = UInt32(length)
                 pool.blocks[first + n].checksum = sum
                 pool.blocks[first + n].banks = place.mirrored ? 3 : bank == 1 ? 1 : 2
-            } else {
+            } else if place.first != place.planned {
                 let target = Self.location(start, Int(place.planned) + n)
-                if place.first == place.planned {
-                    guard Self.mirror(target, part.span) else { return false }
-                } else if !VirtioBlock.write(target, from: part.span) { return false }
+                guard VirtioBlock.write(target, from: part.span) else { return false }
             }
         }
         if start != 0 { store.saved[i].mirrored = place.first == place.planned }

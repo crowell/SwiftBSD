@@ -685,4 +685,9 @@ check-packages-reference: .build/pkg/aarch64/root.img .build/pkg/amd64/root.img
 .PHONY: test-package-disk
 test-package-disk: .build/test-PackageDisk .build/test-PackagePool
 	python3 -B Tests/package_disk.py $^
-test: test-package-disk
+test: test-package-disk test-virtqueue
+.PHONY: test-virtqueue
+.build/test-VirtQueue: Tests/VirtQueueTests.swift Kernel/Virtio.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -O -DVIRTIO -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
+test-virtqueue: .build/test-VirtQueue
+	$<

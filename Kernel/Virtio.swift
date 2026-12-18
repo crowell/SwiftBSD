@@ -1,4 +1,5 @@
 #if VIRTIO
+#if hasFeature(Embedded)
 // Single CPU, coherent DMA, no device interrupts. Only the QEMU test
 // machines map these supervisor-only identity regions and device registers.
 enum VirtioDMA {
@@ -182,6 +183,8 @@ struct VirtioDevice {
     }
 }
 
+#endif
+
 // Legacy split ring. Queue memory and data buffers occupy disjoint
 // 64 KiB-aligned regions. Only the driver writes descriptors and avail.
 struct VirtQueue {
@@ -243,16 +246,22 @@ struct VirtQueue {
         return true
     }
 
-    // Exactly one block request in flight, with distinct header, optional
-    // payload and status descriptors as required by legacy virtio-blk.
-    mutating func request(header: UInt64, data: UInt64, length: UInt32, writable: Bool) -> Bool {
-        guard sent == received,
-              descriptor(0, address: header, length: 16, writable: false, next: length == 0 ? 2 : 1),
-              descriptor(2, address: header + 16, length: 1, writable: true) else { return false }
-        if length != 0 && !descriptor(1, address: data, length: length, writable: writable, next: 2) {
+    // Block chains use descriptors 0...2, plus 3...5 for the optional
+    // paired read. Both heads stay reserved until their completions arrive.
+    mutating func request(header: UInt64, data: UInt64, length: UInt32, writable: Bool,
+                          paired: Bool = false) -> Bool {
+        let head: UInt16 = paired ? 3 : 0
+        if paired {
+            guard writable, length > 0, length <= 65536, count >= 6,
+                  sent &- received == 1, pending[0] == length + 2 else { return false }
+        } else if sent != received { return false }
+        guard descriptor(head, address: header, length: 16, writable: false,
+                         next: length == 0 ? head + 2 : head + 1),
+              descriptor(head + 2, address: header + 16, length: 1, writable: true) else { return false }
+        if length != 0 && !descriptor(head + 1, address: data, length: length, writable: writable, next: head + 2) {
             return false
         }
-        publish(0, writableBytes: writable ? length + 1 : 1)
+        publish(head, writableBytes: writable ? length + 1 : 1)
         return true
     }
 
