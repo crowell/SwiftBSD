@@ -368,7 +368,16 @@ enum UserSpace {
         #if FULL_BASE && !(XFCE && PACKAGES)
         let volume = table + page
         RAM.set(low + 8, volume | 1)
-        for i in 0..<UInt64(512) {
+        #if NATIVE_ROOT
+        // Match the UEFI reservation. The manifest lives in kernel
+        // rodata and is accessible even before mapping the login files.
+        let size = Platform.withWorld { BaseImage.nativeSize($0) }
+        precondition(size >= 24 && size < 1 << 30)
+        let blocks = (UInt64(size) + block - 1) / block
+        #else
+        let blocks: UInt64 = 512
+        #endif
+        for i in 0..<blocks {
             RAM.set(volume + i * 8, (0x4000_0000 + i * block) | 0x81 | nx)
         }
         #endif

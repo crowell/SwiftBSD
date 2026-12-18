@@ -101,6 +101,20 @@ static void map_gib(uint64_t address) {
 enum { volume = 0x48000000, extra_pages = (2048 + 752) * 256 };
 static const uint64_t extra_address = 4ULL << 30;
 _Static_assert(volume + (1U << 30) <= LOW_LIMIT, "volume exceeds low reservation");
+#elif defined(NATIVE_ROOT)
+enum { extra_address = 0x40000000 };
+// The linked login manifest is a four-byte prefix length followed by
+// SBF1. Its size field fixes the extent the Swift reader will populate.
+// Match the kernel's two MiB read-only page mappings. On large Q35 VMs
+// firmware may occupy the top of the first two GiB of physical RAM.
+static size_t login_pages(void) {
+    const size_t offset = NATIVE_WORLD - base;
+    if (offset > kernel.size || kernel.size - offset < 28) return 0;
+    const uint8_t *size = kernel.bytes + offset + 12;
+    size_t bytes = size[0] | (size[1] << 8) | (size[2] << 16) | ((size_t)size[3] << 24);
+    if (bytes < 24 || bytes >= (1U << 30)) return 0;
+    return ((bytes + (1 << 21) - 1) >> 21) * 512;
+}
 #else
 enum { volume = 0x40000000, extra_address = volume, extra_pages = (1 << 30) / 4096 };
 #endif
@@ -165,10 +179,19 @@ Status efi_main(void *image, SystemTable *system) {
 #endif
     }
 #ifdef FULL_BASE
+#ifdef NATIVE_ROOT
+    size_t extra_pages = login_pages();
+    if (!extra_pages) {
+        release_kernel(bs, base, pages);
+        return unsupported(system, L"SwiftBSD: invalid login manifest.\r\n");
+    }
+#endif
     if (!reserve(bs, extra_address, extra_pages)) {
         release_kernel(bs, base, pages);
 #ifdef XFCE_PACKAGES
         return unsupported(system, L"SwiftBSD: need free RAM from 4096 to 6896 MiB.\r\n");
+#elif defined(NATIVE_ROOT)
+        return unsupported(system, L"SwiftBSD: login image needs contiguous RAM starting at 1 GiB.\r\n");
 #else
         return unsupported(system, L"SwiftBSD: need free RAM from 1 to 2 GiB for BASE.IMG.\r\n");
 #endif

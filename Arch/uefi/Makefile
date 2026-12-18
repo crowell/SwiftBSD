@@ -256,12 +256,13 @@ $(X_NATIVE).bin $(ARM_NATIVE).bin: | $(OUT)
 $(ARM_NATIVE).obj: Arch/uefi/arm64.S $(ARM_NATIVE).bin Arch/uefi/Makefile
 	$(CLANG) $(ARM_TARGET) -DPAYLOAD='"$(ARM_NATIVE).bin"' -c $< -o $@
 
+$(X_NATIVE).loader.obj: MANIFEST = -DNATIVE_WORLD=0x$$($(SWIFTBIN)llvm-nm $(filter %.elf,$^) | awk '$$3=="world_begin"{print $$1}')
 $(X_NATIVE).loader.obj: Arch/uefi/loader.c .build/x86_64/Native$(LOGIN).elf
 $(ARM_NATIVE).loader.obj: Arch/uefi/arm64.c .build/native$(if $(LOGIN),-login)$(ARM_SUFFIX).elf
 $(X_NATIVE).loader.obj $(X_NATIVE).stack.obj: ARCH_FLAGS = $(TARGET) -mno-red-zone
 $(ARM_NATIVE).loader.obj $(ARM_NATIVE).stack.obj: ARCH_FLAGS = $(ARM_TARGET) -DBASE_BYTES=0
 $(X_NATIVE).loader.obj $(ARM_NATIVE).loader.obj: Arch/uefi/native.h Arch/uefi/efi.h Arch/uefi/Makefile | $(OUT)
-	$(CLANG) $(ARCH_FLAGS) -DNATIVE_ROOT $(if $(LOGIN),-DFULL_BASE) -DNATIVE_ENTRY=0x$$($(SWIFTBIN)llvm-nm $(filter %.elf,$^) | awk '$$3=="swiftbsd_boot_files"{print $$1}') \
+	$(CLANG) $(ARCH_FLAGS) -DNATIVE_ROOT $(if $(LOGIN),-DFULL_BASE $(MANIFEST)) -DNATIVE_ENTRY=0x$$($(SWIFTBIN)llvm-nm $(filter %.elf,$^) | awk '$$3=="swiftbsd_boot_files"{print $$1}') \
 	    -O2 -ffreestanding -fno-stack-protector -Wall -Wextra -Werror -c $(filter %.c,$^) -o $@
 $(X_NATIVE).stack.obj $(ARM_NATIVE).stack.obj: Arch/uefi/native.S Arch/uefi/Makefile | $(OUT)
 	$(CLANG) $(ARCH_FLAGS) -c $< -o $@
