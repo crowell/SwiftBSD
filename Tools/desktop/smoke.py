@@ -108,7 +108,7 @@ def command(args, directory, serial, http=None):
             raise ValueError(f"missing or unsupported path: {path}")
     flags = [qemu, "-accel", args.accel, "-smp", "1", "-m", "6G" if args.packages else "2G",
              "-no-reboot", "-monitor", "none", "-qmp", "stdio", "-serial", "pipe:" + str(serial)]
-    if not args.hold or args.vnc is not None:
+    if not args.hold or args.vnc is not None or getattr(args, "boot_check", None):
         flags += ["-display", "none"]
     if args.vnc is not None:
         flags += ["-vnc", f"127.0.0.1:{args.vnc}"]
@@ -130,7 +130,8 @@ def command(args, directory, serial, http=None):
         disk = prepare_disk(args, serial)
         nic = "virtio-net-device" if arm else "virtio-net-pci,disable-modern=on,addr=0x06"
         block = "virtio-blk-device" if arm else "virtio-blk-pci,disable-modern=on,addr=0x05"
-        net = "user,id=net0" + ("" if args.hold or args.online else ",restrict=on")
+        external = (args.hold or args.online) and not getattr(args, "boot_check", None)
+        net = "user,id=net0" + ("" if external else ",restrict=on")
         if http is not None:
             # Only this guest destination may reach our ephemeral loopback server.
             net += f",guestfwd=tcp:10.0.2.100:8080-tcp:127.0.0.1:{http.server_port}"
@@ -428,6 +429,16 @@ def graphics(console, directory, args, http=None):
         xeyes(console, directory)
         if args.diagnose:
             diagnose(console)
+    if getattr(args, "boot_check", None):
+        # Exercise the installed desktop, including its persistent home.
+        # The generated marker is unique to these two boots.
+        token = args.boot_check
+        path = f'"$HOME/.boot-check-{token}"'
+        if args.reopen:
+            console.run(f'test "$(cat {path})" = {token} && rm {path}')
+        else:
+            console.run(f'(set -C; echo {token} >{path}) && sync')
+        return
     if args.hold:
         if args.vnc is not None:
             print(f"VNC listening on 127.0.0.1 port {5900 + args.vnc}")
@@ -539,7 +550,7 @@ def smoke(args, directory, work):
                 print("PASS Firefox package integrity after cold boot")
             if args.packages and not args.hold and not args.online:
                 account_check(console, args.reopen)
-            if args.packages and args.reopen and not args.online_firefox:
+            if args.packages and args.reopen and not args.online_firefox and not args.hold:
                 console.run("cksum </data/large", b"3645778696 33554434")
                 console.run("rm /data/large")
                 console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")

@@ -6,6 +6,34 @@ FreeBSD's own `/sbin/init` runs as PID 1. Its runtime linker, libraries,
 `/etc/rc`, getty, PAM, login and shell run in hardware user mode. The
 kernel handles their system calls directly.
 
+## Install the QEMU desktop preview
+
+A [standalone installer](Tools/distribution/README.md) sets up the kernel,
+FreeBSD 15.2, Xfce, Xfce Terminal, Dillo and pkg in a new directory. The
+installed desktop needs Python 3.9+ and QEMU. It uses a separate sparse
+data disk, defaulting to 32 GiB, and runs as root inside the guest.
+Use trusted inputs and a disposable environment.
+
+To build the installer from a configured development checkout, run
+
+```sh
+python3 Tools/distribution/build.py --arch arm64 --fetch
+```
+
+Use `--arch amd64` for an Intel guest. The builder prints the installer
+path and SHA-256. Copy that file to the destination host. For example,
+after naming the installer `SwiftBSD.pyz`, run
+
+```sh
+python3 SwiftBSD.pyz "$HOME/SwiftBSD"
+"$HOME/SwiftBSD/swiftbsd" --test
+"$HOME/SwiftBSD/swiftbsd"
+```
+
+The test checks two cold boots with public networking disabled. The normal
+launcher enables FreeBSD quarterly over IPv4. See the
+[compatibility report](COMPATIBILITY.md) before using this preview.
+
 ## Boot Xfce with a browser and terminal
 
 On Apple silicon, install the Xcode command line tools, standalone QEMU
