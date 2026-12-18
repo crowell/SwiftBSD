@@ -108,6 +108,22 @@ def swiftbsd(command, log, args, token, *, cold):
             else:
                 check(f"cat {existing}", token)
                 check(f"cat {created}", f"first\n{token}")
+            if args.directories:
+                folder = f"/root/dir-{token}"
+                if not cold:
+                    check(f"/rescue/mkdir {folder} && echo created", "created")
+                    check(f"(cd {folder} && echo old > draft && /rescue/mv draft final && cat final)", "old")
+                    check(f"(cd {folder} && echo {token} > draft && /rescue/mv -f draft final && cat final)", token)
+                    check(f"(cd {folder} && echo gone > extra && /rescue/rm extra && echo removed)", "removed")
+                    check(f"(cd {folder} && /rescue/mkdir empty && /rescue/rmdir empty && echo removed)", "removed")
+                check(f"cat {folder}/final", token)
+                for leaf in ("draft", "extra", "empty"):
+                    check(f"test ! -e {folder}/{leaf} && echo absent", "absent")
+            if cold:
+                # Allocate again after reopening the volume. On ZFS this must
+                # skip object IDs used by previous, still-unreplayed intents.
+                second = f"{created}-cold"
+                check(f"test ! -e {second} && echo again > {second} && cat {second}", "again")
             send("/sbin/reboot -pq", b"System halted")
             if vm.wait(timeout=20):
                 raise RuntimeError(f"Shutdown failed, see {log}")
@@ -122,8 +138,14 @@ def freebsd(work, disk, log, args, runtime, media, token):
     script += f"""
 cmp /tmp/existing /mnt/root/swiftbsd.txt
 cmp /tmp/created /mnt/root/test-{token}
-echo CONTENTS-MATCH
+cmp /tmp/second /mnt/root/test-{token}-cold
 """
+    if args.directories:
+        script += f"""
+cmp /tmp/existing /mnt/root/dir-{token}/final
+for leaf in draft extra empty; do test ! -e "/mnt/root/dir-{token}/$leaf"; done
+"""
+    script += "echo CONTENTS-MATCH\n"
     script += "umount /mnt\n" if args.fs == "ufs" else SCRUB
     script += "echo REFERENCE-DONE\n"
     payload = work / "verify.tar"
@@ -131,6 +153,7 @@ echo CONTENTS-MATCH
         installer.add(archive, "run.sh", script.encode("ascii"))
         installer.add(archive, "existing", f"{token}\n".encode("ascii"))
         installer.add(archive, "created", f"first\n{token}\n".encode("ascii"))
+        installer.add(archive, "second", b"again\n")
     qemu, firmware, accel = runtime
     cmd = installer.reference.command(args.arch, qemu, firmware, media, payload, accel, memory_mib=3072)
     cmd += ["-drive", f"file={disk},if=virtio,format=raw"]
@@ -138,7 +161,7 @@ echo CONTENTS-MATCH
     if b"CONTENTS-MATCH" not in data.splitlines():
         raise RuntimeError(f"Missing independent content check, see {log}")
     check = "fsck_ufs" if args.fs == "ufs" else "ZFS import and scrub"
-    print(f"FreeBSD {args.arch} {check} and both exact file comparisons passed")
+    print(f"FreeBSD {args.arch} {check} and exact file comparisons passed")
 
 
 def main():
@@ -146,9 +169,13 @@ def main():
     parser.add_argument("--arch", choices=("arm64", "amd64"), required=True)
     parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
     parser.add_argument("--accel", choices=("hvf", "tcg"))
+    parser.add_argument("--directories", action="store_true",
+                        help="exercise UFS mkdir, rmdir, unlink, rename and replacement")
     parser.add_argument("--fetch", action="store_true", help="fetch pinned FreeBSD media if missing")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
+    if args.directories and args.fs != "ufs":
+        parser.error("--directories requires --fs ufs")
     image = args.image.expanduser().resolve(strict=True)
     if boot.disk_format(image) != "raw":
         raise ValueError("Expected a raw GPT disk from bsdinstall")
