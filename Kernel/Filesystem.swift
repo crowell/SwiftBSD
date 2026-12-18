@@ -1326,7 +1326,7 @@ struct Filesystem {
         let type = (flags >> 32) & 0xffff
         guard (1...3).contains(type) else { return .error(22) }
         guard let key = AdvisoryLock(file.node, exclusive: type == 3) else { return .error(9) }
-        if r.x1 != 11 && ((type == 1 && file.flags & 3 == 1) || (type == 3 && file.flags & 3 == 0)) {
+        if r.x1 != 11 && ((type == 1 && !file.readable) || (type == 3 && file.flags & 3 == 0)) {
             return .error(9)
         }
         let origin: Int64
@@ -1360,6 +1360,9 @@ struct Filesystem {
     private struct File {
         var node: Node
         var flags: UInt32
+        // O_SEARCH and O_EXEC are the same bit. Neither grants read
+        // access even though O_ACCMODE alone looks like O_RDONLY.
+        var readable: Bool { flags & 0x40000 == 0 && flags & 3 != 1 }
         var fifo: Pipes.FIFO?
         var stream: Bool { fifo != nil || node.stream }
         var jailOwner = false
@@ -2733,10 +2736,20 @@ struct Filesystem {
         return .value(0)
     }
 
+    // FreeBSD 15.2 libc encodes descriptor flags in bits 16...31 of
+    // fcntl's int command. The low half identifies F_DUP3FD.
+    static func isDup3Command(_ command: UInt64) -> Bool { command & 0xffff == 24 }
+
     private mutating func duplicate(_ source: Int, _ target: Int, fixed: Bool, cloexec: Bool, clofork: Bool = false) -> ResultCode {
-        guard let handle = descriptors[source] else { return .error(9) }
+        guard source >= 0, source < descriptors.count, let handle = descriptors[source] else { return .error(9) }
         guard target >= 0 && target < descriptorLimit else { return .error(fixed ? 9 : 22) }
-        if fixed && target == source { return .value(UInt64(source)) }
+        if fixed && target == source {
+            // dup3() rejects this in libc. Direct fcntl adds requested
+            // bits to the existing descriptor without closing it.
+            if cloexec { descriptors[source]?.closeOnExec = true }
+            if clofork { descriptors[source]?.closeOnFork = true }
+            return .value(UInt64(source))
+        }
         for i in target..<descriptorLimit where fixed || descriptors[i] == nil {
             if fixed { close(i) }
             Table.retain(handle.slot)
@@ -3856,7 +3869,7 @@ struct Filesystem {
         #if XFCE
         guard Table.access({ $0.ensureResident(i) }) else { return nil }
         #endif
-        return (Table.withVolume { $0[i].backing(i) }, UInt64(file.node.size), file.flags & 3 != 1, writable)
+        return (Table.withVolume { $0[i].backing(i) }, UInt64(file.node.size), file.readable, writable)
     }
     #endif
 
@@ -3875,7 +3888,7 @@ struct Filesystem {
     func withContents<T>(_ fd: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         let index = Int(Int32(truncatingIfNeeded: fd))
         guard index >= 0, index < descriptors.count, let descriptor = descriptors[index],
-              let file = Table.file(descriptor.slot), file.flags & 3 != 1 else { return nil }
+              let file = Table.file(descriptor.slot), file.readable else { return nil }
         guard file.fifo == nil else { return nil }
         #if PACKAGES && XFCE
         // A quarterly dependency often installs precisely the library
@@ -4115,7 +4128,10 @@ struct Filesystem {
         // dirfd. O_RESOLVE_BENEATH applies to lookup, not the open file.
         guard flags & 3 != 3, flags & ~0x08b6_8f3f == 0 else { return .error(22) }
         let search = flags & 0x40000 != 0
-        if search && (flags & 0x20000 == 0 || flags & 0x603 != 0) { return .error(22) }
+        // O_DIRECTORY is independent. On a regular file O_SEARCH
+        // requests O_EXEC, including on a newly created file.
+        if search && flags & 3 != 0 { return .error(22) }
+        if flags & 0x20a00 == 0x20a00 { return .error(22) } // O_DIRECTORY | O_CREAT | O_EXCL
         var free: Int?
         for i in 0..<descriptorLimit where descriptors[i] == nil { free = i; break }
         guard let target = free else { return .error(24) }
@@ -4158,7 +4174,7 @@ struct Filesystem {
             #endif
             if node.isSymlink { return .error(31) } // O_NOFOLLOW
             if flags & 0x20000 != 0 && node.directory == nil { return .error(20) }
-            let requested: UInt64 = search ? 1 : (flags & 3 == 1 ? 0 : 4) | (flags & 0x403 != 0 ? 2 : 0)
+            let requested: UInt64 = (search ? 1 : (flags & 3 == 1 ? 0 : 4)) | (flags & 0x403 != 0 ? 2 : 0)
             if node.directory != nil && requested & 2 != 0 { return .error(21) }
             if let e = node.access(requested, uid: uid, groups: groups, checkText: true) { return .error(e) }
             // This provider belongs to the pager. Never expose its raw
@@ -4182,7 +4198,7 @@ struct Filesystem {
             lock = request
         }
         if case .temporary(let i) = entry {
-            if Table.withVolume({ $0[i].isFIFO }) {
+            if !search && Table.withVolume({ $0[i].isFIFO }) {
                 let existing = Table.withVolume { $0[i].fifoQueue }
                 switch Pipes.FIFO.open(existing, flags: flags) {
                 case .error(let error): return .error(error)
@@ -4251,7 +4267,7 @@ struct Filesystem {
         let required: UInt64 = operation & 8 != 0 ? 0x100 : (operation & 1 != 0 ? 14 : 13)
         guard handle.capability.allows(required) else { return .error(93) }
         if operation & 1 != 0 && file.flags & 3 == 0 { return .error(9) }
-        if operation & 2 != 0 && file.flags & 3 == 1 { return .error(9) }
+        if operation & 2 != 0 && !file.readable { return .error(9) }
         guard !file.stream, file.node.mode & 0o170000 == 0o100000 else { return .error(45) }
         Table.retain(handle.slot)
         return .value(UInt64(handle.slot))
@@ -5528,7 +5544,7 @@ struct Filesystem {
         let flags = UInt32(truncatingIfNeeded: r.x5)
         guard flags & ~0x0080_0000 == 0 else { return .error(22) }
         guard input >= 0, input < descriptors.count, let src = descriptors[input],
-              let reader = Table.file(src.slot), reader.flags & 3 != 1 else { return .error(9) }
+              let reader = Table.file(src.slot), reader.readable else { return .error(9) }
         if reader.node.mount == 5 { return .error(22) }
         let output = Int(Int32(truncatingIfNeeded: r.x2))
         guard output >= 0, output < descriptors.count, let dst = descriptors[output],
@@ -6199,6 +6215,11 @@ struct Filesystem {
             case .value(let value): return .value(value)
             }
         case 580: return spaceControl(fd, r)
+        case 92 where Self.isDup3Command(r.x1):
+            let flags = UInt32(truncatingIfNeeded: r.x1) >> 16
+            guard flags & ~5 == 0 else { return .error(22) } // FD_CLOEXEC | FD_CLOFORK
+            return duplicate(fd, Int(Int32(truncatingIfNeeded: r.x2)), fixed: true,
+                             cloexec: flags & 1 != 0, clofork: flags & 4 != 0)
         case 3, 4, 6, 41, 54, 90, 92, 95, 120, 121, 289, 290, 475, 476, 478, 480, 550, 554:
             guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
                   let file = Table.file(handle.slot) else { return .error(9) }
@@ -6755,7 +6776,7 @@ extension Filesystem {
         guard r.x2 <= Int.max else { return 22 }
         let fd = Int(Int32(truncatingIfNeeded: r.x0))
         guard fd >= 0, fd < descriptors.count, let input = descriptors[fd],
-              let file = Table.file(input.slot), file.flags & 3 != 1 else { return 9 }
+              let file = Table.file(input.slot), file.readable else { return 9 }
         func reject(_ error: UInt64) -> UInt64 {
             Self.reportSent(r.x5, 0)
             return error

@@ -48,7 +48,7 @@ LIBC = {
     "getgroups": "getgroups_err getgroups_getgid getgroups_setgid getgroups_zero",
     "clock_gettime": "clock_gettime_real",
     "access": "access_fault access_inval access_notdir access_notexist access_text access_toolong",
-    "dup": "dup2_basic dup2_err dup2_max dup2_mode dup_err dup_max dup_mode",
+    "dup": "dup2_basic dup2_err dup2_max dup2_mode dup3_err dup3_max dup3_mode dup_err dup_max dup_mode",
     "fsync": "fsync_err fsync_sync",
     "link": "link_count link_err link_stat",
     "mkdir": "mkdir_err mkdir_mode mkdir_trail",
@@ -75,6 +75,7 @@ C063 = {
     "linkat": "linkat_fd linkat_fdcwd linkat_fdcwderr linkat_fderr linkat_fdlink1 linkat_fdlink2",
     "mkdirat": "mkdirat_fd mkdirat_fdcwd mkdirat_fdcwderr mkdirat_fderr",
     "mkfifoat": "mkfifoat_fd mkfifoat_fdcwd mkfifoat_fdcwderr mkfifoat_fderr mknodat_s_ififo",
+    "o_search": "o_search_root_flag1 o_search_root_flag2 o_search_notdir o_search_getdents",
     "openat": "openat_fd openat_fdcwd openat_fdcwderr openat_fderr1 openat_fderr2 openat_fderr3",
     "readlinkat": ("readlinkat_fd readlinkat_fdcwd readlinkat_fdcwderr "
                    "readlinkat_fderr1 readlinkat_fderr2"),

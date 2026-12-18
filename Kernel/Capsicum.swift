@@ -153,6 +153,7 @@ struct Capability {
         case 3...6: return fcntls & (1 << command) != 0
         case 11...14: return allows(1 << 16)
         case 0, 1, 2, 10, 17...21, 23: return true
+        case _ where Filesystem.isDup3Command(command): return true // preserves source rights
         default: return allows(0x8000)
         }
     }
