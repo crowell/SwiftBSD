@@ -108,9 +108,14 @@ def verify(media, firmware, login, *, optical=False, pc=False, systems=("ufs", "
                     "-vga", "none", "-device", "virtio-rng-pci",
                     "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/edk2-x86_64-code.fd",
                     "-drive", f"if=pflash,format=raw,snapshot=on,file={firmware}/edk2-i386-vars.fd"]
+            # Keep the installer's RAM size for the hardware-layout
+            # reboot, including Q35's PCI split below the 4 GiB mark.
             boot = argv.copy()
+            boot[boot.index("-cpu") + 1] = "max,-avx,-fsgsbase"
             if pc:
-                argv.extend(["-device", "qemu-xhci",
+                # Emulate a USB 2 flash drive on xHCI. With SuperSpeed
+                # FreeBSD 15.2 times out on root reads under QEMU 11.1.
+                argv.extend(["-device", "qemu-xhci,p3=0,msi=off,msix=off",
                              "-drive", f"file={media},format=raw,if=none,id=usb,snapshot=on",
                              "-device", "usb-storage,drive=usb,removable=on,bootindex=1"])
             elif optical:

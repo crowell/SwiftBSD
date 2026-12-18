@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 import interactive
+import interactive_iso
 
 
 class InteractiveTests(unittest.TestCase):
@@ -99,18 +100,26 @@ source=da0
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode == 0, allowed, result.stderr)
 
-    def test_source_disk(self):
+    def test_usb_source(self):
+        self.check_source(interactive.SCRIPT.read_text(),
+                          "/dev/ufs/SwiftBSD_Setup / ufs ro,noatime 1 1",
+                          "ufs/SwiftBSD_Setup N/A da2s2a", "da2", ["da2p2", "da2s2", "cd0"])
+
+    def test_optical_source(self):
+        optical = interactive_iso.optical_script(interactive.SCRIPT.read_bytes())
+        self.check_source(optical.decode(), "/dev/iso9660/SWIFTBSD_SETUP / cd9660 ro 0 0",
+                          "iso9660/SWIFTBSD_SETUP N/A cd0", "cd0", ["cd1", "da0", "da2s2a"])
+
+    def check_source(self, script, root, label, source, invalid):
         # Exercise just the identity check with simulated FreeBSD metadata.
-        script = interactive.SCRIPT.read_text()
         function = script[script.index("source_disk()"):script.index("eligible()")]
-        root = "/dev/ufs/SwiftBSD_Setup / ufs ro,noatime 1 1"
-        label = "ufs/SwiftBSD_Setup N/A da2s2a"
+        prefix = label.rsplit(" ", 1)[0]
         for mounts, labels, expected in [
-            (root, label, "da2"),
+            (root, label, source),
             (root, "", None),
             (root, label + "\n" + label, None),
-            (root, label.replace("s2a", "p2"), None),
-            (root.replace("ro,", "rw,"), label, None),
+            *((root, f"{prefix} {name}", None) for name in invalid),
+            (root.replace(" ro", " rw"), label, None),
             (root + "\n/dev/ada1p2 /mnt ufs rw 1 1", label, None),
         ]:
             shell = '''mount() { printf '%s\\n' "$MOUNTS"; }
