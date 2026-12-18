@@ -50,7 +50,7 @@ struct ProcessInfoTests {
     static func main() {
         let peers = PeerSlots<UInt8>(repeating: 0).count
         #if XFCE
-        precondition(peers == 192)
+        precondition(peers == 384)
         #else
         precondition(peers == 64)
         #endif

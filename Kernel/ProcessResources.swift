@@ -167,7 +167,7 @@ struct ProcessResources {
         case 1: return 131072
         case 5, 6, 10: return 256 << 20
         #endif
-        case 15: return 128 * 16384
+        case 15: return 384 * 16384
         #else
         case 1: return 65536            // largest writable /tmp file
         case 5, 6, 10: return 128 << 20    // resident and virtual address space

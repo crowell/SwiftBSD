@@ -4,8 +4,8 @@
 typealias DescriptorSlots<Element> = InlineArray<256, Element>
 typealias OpenFileSlots<Element> = InlineArray<768, Element>
 typealias ProcessSlots<Element> = InlineArray<32, Element>
-typealias PeerSlots<Element> = InlineArray<192, Element>
-typealias ThreadWaitSlots<Element> = InlineArray<224, Element>
+typealias PeerSlots<Element> = InlineArray<384, Element>
+typealias ThreadWaitSlots<Element> = InlineArray<416, Element>
 #else
 typealias DescriptorSlots<Element> = InlineArray<19, Element>
 typealias OpenFileSlots<Element> = InlineArray<128, Element>

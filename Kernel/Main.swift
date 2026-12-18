@@ -44,7 +44,11 @@ func kernelMain() {
     #elseif FULL_BASE && arch(arm64)
     guard hardware.ramSize >= 2 << 30 else { Console.failure("full base needs 2 GiB") }
     #endif
+    #if XFCE && PACKAGES && arch(arm64)
+    UserSpace.initialize(upperGiB: min(3, (hardware.ramSize >> 30) - 3))
+    #else
     UserSpace.initialize()
+    #endif
     #if VM_CHECKS
     MemoryChecks.run()
     #endif

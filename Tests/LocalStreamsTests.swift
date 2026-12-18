@@ -399,7 +399,7 @@ struct LocalStreamsTests {
         precondition(call(552, .max - 99, 1440, 1600) == .value(0) && UserSpace.word(1616) == 1)
         precondition(UserSpace.word(1608) == inode && UserSpace.word(1712) == 4)
         precondition(call(10, 1440) == .value(0))
-        let pairCapacity = 64
+        let pairCapacity = 192
         #else
         let pairCapacity = 16
         #endif

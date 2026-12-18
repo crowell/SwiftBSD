@@ -123,7 +123,7 @@ stage2:
     jz fatal
 
     // Require a contiguous usable E820 record for each fixed physical arena.
-    // The package desktop also uses [4,5) GiB beyond the PCI hole.
+    // Package guests can use up to three GiB beyond the PCI hole.
     xorl %ebx, %ebx
 memory_map:
     movw $0x5000, %di
@@ -159,9 +159,17 @@ memory_map:
 check_high_end:
     cmpl $1, %edx
     jb check_low
-    ja high_covered
+    ja all_banks
     cmpl $0x40000000, %eax
     jb check_low
+    cmpl $0x80000000, %eax
+    jb high_covered
+    cmpl $0xc0000000, %eax
+    jae all_banks
+    movb $2, upper_banks
+    jmp high_covered
+all_banks:
+    movb $3, upper_banks
 high_covered:
     orb $2, arena_mask
 check_low:
@@ -288,6 +296,12 @@ real_mode:
 
 .code32
 setup_paging:
+#if XFCE && PACKAGES
+    // Pass the verified bank count in the retired E820 scratch buffer.
+    movzbl upper_banks, %eax
+    movl %eax, 0x5000
+    movl $0, 0x5004
+#endif
     // Temporary identity map, 320 supervisor-only 2 MiB pages. Swift
     // replaces it with per-region permissions before entering ring 3.
     xorl %eax, %eax
@@ -341,6 +355,7 @@ destination: .long 0x10000000
 remaining: .long KERNEL_CHUNKS
 #if XFCE && PACKAGES
 arena_mask: .byte 0
+upper_banks: .byte 1
 bad_memory: .asciz "SwiftBSD: need usable RAM at 256-3056 MiB and 4096-5120 MiB"
 #elif XFCE
 bad_memory: .asciz "SwiftBSD: need usable RAM at 256-1024 MiB"

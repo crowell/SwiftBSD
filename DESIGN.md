@@ -186,7 +186,7 @@ no payload. A 16 GiB disk yields about 7.9 GiB of usable space. The host
 expansion tool copies every valid generation to a new image and verifies
 both banks before publishing the new path. Never expand a running VM.
 
-A 4 GiB Xfce package guest reserves 16 MiB for temporary files, 640 MiB
+The Xfce package guest reserves 16 MiB for temporary files, 640 MiB
 for the v7 payload cache and 96 MiB for file metadata. The allocator
 never lends these pages to user processes. The kernel validates every
 live run at mount but fills the cache on demand. It checkpoints dirty data
@@ -259,15 +259,16 @@ keeping the stack, signal trampoline and privileged device mappings in
 place. The HVF link selects GICv3 and the virtual timer interrupt on PPI 27.
 A polled virtio entropy queue supplies randomness when RNDR is unavailable.
 
-The package desktop has 768 MiB of user frames below 4 GiB and another
-1 GiB at physical addresses [4,5) GiB. ARM64 checks the device tree.
-The amd64 BIOS loader requires usable E820 records for both banks.
-The kernel maps the upper bank supervisor-only and non-executable.
-Large anonymous mappings fit in the 640 MiB virtual interval from
-`0x18000000` to `0x40000000`, separate from the supervisor and device
-gap. The active address space has a supervisor alias at 128 GiB.
+The package desktop has 768 MiB of user frames below 4 GiB. It uses
+up to three complete GiB starting at physical address 4 GiB. ARM64 checks
+the device tree. The amd64 BIOS loader counts the banks covered by a usable
+E820 record. The kernel maps them supervisor-only and non-executable.
+The desktop launcher uses 6 GiB of RAM, yielding 3,840 MiB of managed
+frames. A 4 GiB guest still boots with 1,792 MiB of managed frames.
+The low virtual arena includes `0x18000000` through `0x3fffffff`.
+The active address space has a supervisor alias at 128 GiB.
 On amd64 the low 640 MiB of physical
-frames are also accessible at physical address plus 5 GiB. The read-only
+frames are also accessible at physical address plus 7 GiB. The read-only
 image starts at `0x48000000` on amd64 and `0x80000000` on ARM64.
 Large anonymous PROT_NONE reservations of at least 512 MiB use the
 [8,72) GiB interval. Each process can track 16 ranges. Up to 128 distinct
@@ -276,6 +277,23 @@ from the unmappable gap in the low arena. Their supervisor aliases are
 at [136,200) GiB. Writes, fork, unmap and protection changes use the same
 frame accounting and W^X rules as the low arena.
 
+Ordinary private anonymous heaps and thread stacks can use [72,76) GiB.
+The kernel allocates pairs of user and supervisor leaf tables on demand
+from a pool of 1,536 pairs. Unmapping the last page in a 2 MiB slice
+returns its pair. This pool is independent of sparse reservations.
+A private anonymous code cache requested with read, write and execute
+permissions starts writable and non-executable. A fetch fault publishes
+an RX page. A subsequent store fault switches back to RW and handles
+copy-on-write before the retry. Explicit protection changes remove the
+automatic switching permission. Shared files and devices never get it.
+
+The package kernel can reuse full read-only library pages at the same
+virtual address in separate processes. Every byte must match before
+reuse. A writable promotion takes a private copy when another process
+still owns the frame. POSIX and System V shared objects allocate one
+index page per 512 data pages. Resizing charges both against the physical
+frame pool before changing the object.
+
 Each process tracks the highest installed low leaf to bound fork and exit
 scans. ARM64 exposes CTR_EL0 and cache maintenance by virtual address
 for userland runtimes such as LuaJIT.
@@ -283,7 +301,7 @@ for userland runtimes such as LuaJIT.
 A thread gets its own trap frame, TLS pointer, signal mask and wait state.
 The scheduler rotates runnable threads inside each process while sharing
 its page tables, descriptors and credentials. Ordinary profiles have 64
-extra thread contexts. Xfce has 192. The scheduler limits peer scans
+extra thread contexts. Xfce has 384. The scheduler limits peer scans
 to the highest occupied slot and shrinks the range when threads exit.
 The implemented libthr subset includes private waits and wakes, mutex and
 reader/writer locks, condition variables, semaphores, TLS, directed signals,
@@ -320,8 +338,8 @@ Both libthr and the signal machinery run on one CPU.
 
 The resource limits below describe the ordinary profiles. Xfce has 32
 process slots. Its extra leaf tables occupy MiB 33 through 47 relative
-to the page table root, clear of DMA and firmware. Xfce has 64
-descriptors per process, 384 shared open descriptions, 64 pipe pairs and
+to the page table root, clear of DMA and firmware. Xfce has 256
+descriptors per process, 768 shared open descriptions, 192 pipe pairs and
 128 temporary entries of up to 128 KiB each.
 
 | Resource | Current ceiling |

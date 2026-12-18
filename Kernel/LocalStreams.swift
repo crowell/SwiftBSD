@@ -276,7 +276,7 @@ struct LocalStreams {
         var noSignal = false
     }
     #if XFCE
-    typealias Slots<Element> = InlineArray<80, Element>
+    typealias Slots<Element> = InlineArray<256, Element>
     #else
     typealias Slots<Element> = InlineArray<32, Element>
     #endif

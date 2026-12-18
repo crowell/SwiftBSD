@@ -2,17 +2,26 @@
 // all ownership metadata outside user memory and modify it on one CPU.
 struct FrameAllocator {
     #if XFCE && PACKAGES
-    static let sharedLimit = UInt64(capacity) * 4096
+    static var sharedLimit: UInt64 { UInt64(capacity) * 4096 }
     #else
     static let sharedLimit: UInt64 = 8 << 20
     #endif
 
     #if XFCE && PACKAGES
-    // 1 GiB above the PCI hole plus the original 768 MiB below 4 GiB.
-    static let highCount = 262144
-    static let capacity = highCount + 196608
-    private var available = InlineArray<7168, UInt64>(repeating: .max)
-    typealias Owners = InlineArray<458752, UInt8>
+    // One to three verified GiB above the PCI hole plus 768 MiB below.
+    // The single boot CPU sets the bank count before activating any user
+    // page tables. Frame indices and physical addresses then stay stable.
+    nonisolated(unsafe) private static var banks = 1
+    static var highCount: Int { unsafe banks * 262144 }
+    static var capacity: Int { highCount + 196608 }
+    private var available = InlineArray<15360, UInt64>(repeating: .max)
+    typealias Owners = InlineArray<983040, UInt8>
+
+    mutating func configure(upperGiB: UInt64) {
+        precondition((1...3).contains(upperGiB) && free == Self.capacity && deferred == 0)
+        unsafe Self.banks = Int(upperGiB)
+        free = Self.capacity
+    }
     #elseif XFCE
     // 640 MiB ending at the ARM64 supervisor alias or the x86 base image.
     static let capacity = 163840
@@ -52,7 +61,7 @@ struct FrameAllocator {
 
     mutating func take() -> Int? {
         guard free != 0 else { return nil }
-        while available[cursor] == 0 { cursor = (cursor + 1) % available.count }
+        while available[cursor] == 0 { cursor = (cursor + 1) % (Self.capacity / 64) }
         let bit = available[cursor].trailingZeroBitCount
         let index = cursor * 64 + bit
         available[cursor] &= ~(1 << bit)

@@ -49,7 +49,7 @@ enum Pipes {
     }
 
     #if XFCE
-    private typealias Table = InlineArray<128, Endpoint>
+    private typealias Table = InlineArray<384, Endpoint>
     #elseif NETWORK && LOCAL_SOCKETS
     private typealias Table = InlineArray<32, Endpoint>
     #else

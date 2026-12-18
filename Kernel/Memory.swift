@@ -7,7 +7,7 @@ private enum RAM {
     private static func direct(_ address: UInt64) -> UInt {
         #if arch(x86_64) && PACKAGES && XFCE
         if address >= 0x1800_0000 && address < 0x4000_0000 {
-            return UInt(0x1_4000_0000 + address)
+            return UInt(0x1_c000_0000 + address)
         }
         #endif
         return UInt(address)
@@ -289,22 +289,29 @@ enum UserSpace {
         precondition(pool == AnonymousMemory.highStart && poolEnd == Platform.imageStart)
         precondition(tables + tableBytes * 2 * pidMax <= PackagePayload.base && PackagePayload.end <= 0xc000_0000)
         let storage = scratch + 4 * page
-        let frames = scratch + 5 * page
+        let lowFrames = scratch + 5 * page
         let upperFrames = scratch + 6 * page
-        RAM.zero(storage, 3 * page)
-        RAM.set(low + (upperPool >> 30) * 8, upperFrames | 3 | nx)
-        for i in 0..<UInt64(512) {
-            RAM.set(upperFrames + 8 * i, (upperPool + i * block) | nx | 0x83)
+        let banks = RAM.get(0x5000)
+        unsafe frames.configure(upperGiB: banks)
+        precondition(upperFrames + banks * page <= sparseDirectory)
+        RAM.zero(storage, (2 + banks) * page)
+        for bank in 0..<banks {
+            let directory = upperFrames + bank * page
+            let start = upperPool + (bank << 30)
+            RAM.set(low + (start >> 30) * 8, directory | 3 | nx)
+            for i in 0..<UInt64(512) {
+                RAM.set(directory + 8 * i, (start + i * block) | nx | 0x83)
+            }
         }
         RAM.set(low + 2 * 8, storage | 3 | nx)
-        RAM.set(low + 5 * 8, frames | 3 | nx)
+        RAM.set(low + 7 * 8, lowFrames | 3 | nx)
         for i in (tables / block)..<(PackagePayload.end / block) {
             RAM.set(storage + 8 * (i & 511), i * block | nx | 0x83)
         }
         // The first 640 MiB of frames need the alternate supervisor
         // view. The remaining 128 MiB have a direct identity mapping.
         for i in (pool / block)..<(end / block) {
-            RAM.set(frames + 8 * i, i * block | nx | 0x83)
+            RAM.set(lowFrames + 8 * i, i * block | nx | 0x83)
         }
         let volume = scratch + 2 * page
         RAM.set(low + 8, volume | 3 | nx)
@@ -354,7 +361,7 @@ enum UserSpace {
     private static let user: UInt64 = 1 << 6
     private static let normal: UInt64 = 0x700  // AF, inner shareable
 
-    static func initialize() {
+    static func initialize(upperGiB: UInt64 = 1) {
         RAM.zero(root, scratch - root)
         RAM.set(root, low | 3)
         RAM.set(root + 8, high | 3)
@@ -381,7 +388,10 @@ enum UserSpace {
         precondition(tableLimit <= 0x1_0000_0000)
         RAM.zero(scratch, 2 * page)
         RAM.set(root + 24, scratch | 3)
-        RAM.set(root + (upperPool >> 30) * 8, upperPool | normal | 1 | pxn | uxn)
+        for bank in 0..<upperGiB {
+            let start = upperPool + (bank << 30)
+            RAM.set(root + (start >> 30) * 8, start | normal | 1 | pxn | uxn)
+        }
         RAM.set(root + (alias >> 30) * 8, aliasDirectory | 3)
         for i in (PackagePayload.base / block)..<(tableLimit / block) {
             RAM.set(scratch + 8 * (i & 511), i * block | normal | 1 | pxn | uxn)
@@ -396,6 +406,11 @@ enum UserSpace {
         setupSparse()
         #endif
         enable_mmu(root)
+        #if XFCE && PACKAGES
+        // Swift static initialization uses exclusive loads. They require
+        // normal memory attributes, available only after enabling the MMU.
+        unsafe frames.configure(upperGiB: upperGiB)
+        #endif
         initializeTables()
     }
 
@@ -417,13 +432,14 @@ enum UserSpace {
     static let pidMax = ProcessCapacity.count
     #if XFCE && PACKAGES
     private static let upperPool: UInt64 = 4 << 30
-    private static let upperCount = FrameAllocator.highCount
+    private static var upperCount: Int { FrameAllocator.highCount }
+    private static let poolEnd = pool + (768 << 20)
     #else
     private static let upperCount = 0
+    private static let poolEnd = pool + UInt64(FrameAllocator.capacity) * page
     #endif
-    private static let poolEnd = pool + UInt64(FrameAllocator.capacity - upperCount) * page
     #if XFCE && PACKAGES
-    // Leave slots 4 and 5 for upper RAM and the amd64 low frame alias.
+    // Leave slots 4 through 7 for upper RAM and the amd64 low frame alias.
     // Place both supervisor views beyond all guest reservations.
     private static let alias: UInt64 = 128 << 30
     #if arch(x86_64)
@@ -997,7 +1013,7 @@ enum UserSpace {
         #if XFCE && PACKAGES
         // Each private index page records 512 data frames. Allocate it
         // from the same physical budget without ever mapping it to users.
-        private var roots = InlineArray<1024, UInt32>(repeating: 0)
+        private var roots = InlineArray<1920, UInt32>(repeating: 0)
         private func entryAddress(_ n: Int) -> UInt64 {
             frameAddress(Int(roots[n / 512])) + UInt64(n % 512) * 8
         }
