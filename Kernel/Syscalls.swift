@@ -224,7 +224,9 @@ struct Process {
         // Private anonymous code caches start RW. Alternate RW and RX
         // on faults. No PTE ever grants both permissions at once.
         let flags = r.x3 & 0xffff_ffff
-        let code = r.x2 & 0xffff_ffff == 7 && (flags == 0x1002 || flags == 0x1012)
+        // mappingError already validated PROT_MAX. PCRE2 supplies an
+        // explicit RWX ceiling in addition to the three requested bits.
+        let code = r.x2 & 7 == 7 && (flags == 0x1002 || flags == 0x1012)
             && r.x4 & 0xffff_ffff == 0xffff_ffff && r.x5 == 0
         var request = r
         if code { request.x2 = 3 }

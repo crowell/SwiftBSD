@@ -143,6 +143,13 @@ enum MemoryChecks {
     private static func codeCache(initial: Int) {
         var p = Process(path: "/vm")
         let page: UInt64 = 4096, extent: UInt64 = 1 << 30
+        guard case .error = vmCall(&p, 477, 0, 16 * page, 0x30007, 0x1002),
+              case .value(let cache) = vmCall(&p, 477, 0, 16 * page, 0x70007, 0x1002),
+              UserSpace.write(cache, 1, { $0[0] = 42 }),
+              UserSpace.codeFault(cache, writing: false), UserSpace.executable(cache),
+              case .value(0) = vmCall(&p, 73, cache, 16 * page),
+              UserSpace.availableFrames == initial
+        else { Console.failure("VM code cache PROT_MAX") }
         guard case .value(let base) = vmCall(&p, 477, 0, extent, 0, 0x1002),
               case .value(base) = vmCall(&p, 477, base, 16 * page, 7, 0x1012),
               !UserSpace.executable(base),
