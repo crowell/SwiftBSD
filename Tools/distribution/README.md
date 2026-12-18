@@ -75,6 +75,26 @@ The `--console`, `--firefox` and `--accel` options apply to direct boot.
 UEFI starts both clients through FreeBSD's rc.local. Use the terminal
 inside the guest to start additional applications.
 
-The installer refuses existing destinations. To try a new release, install
-in a fresh directory. Keep the existing installation until you have verified
-the new one. Removing the installation directory also removes its guest data.
+## Update an installation
+
+Shut down the guest and wait for QEMU to exit. Keep a backup and choose
+a new directory outside the original installation. Use an installer for
+the same CPU architecture. You can switch between direct and UEFI boot.
+
+```sh
+python3 SwiftBSD-aarch64-REVISION.pyz "$HOME/SwiftBSD-next" --from-installation "$HOME/SwiftBSD"
+"$HOME/SwiftBSD-next/swiftbsd" --verify
+"$HOME/SwiftBSD-next/swiftbsd" --test
+```
+
+The installer locks the stopped installation and verifies its runtime
+files. It copies each intact snapshot of the package database, installed
+files and home directory to an independent sparse disk, then verifies
+the copy. If only one snapshot is valid, that snapshot supplies the data.
+The new disk keeps the old size by default. Use `--disk-gib 64` to
+grow it during migration. Shrinking a disk is unsupported.
+
+The original installation stays in place. Start the new installation
+with `"$HOME/SwiftBSD-next/swiftbsd"` and check your files and packages
+before removing the old directory. Removing either directory also
+removes its copy of the guest data.

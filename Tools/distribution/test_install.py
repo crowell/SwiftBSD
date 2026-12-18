@@ -1,10 +1,15 @@
+import fcntl
+import json
 import os
 from pathlib import Path
+import runpy
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 import build
 import install
@@ -61,9 +66,105 @@ class InstallerTests(unittest.TestCase):
         help_text = self.run_app(executable, "--help")
         self.assertIn("--code", help_text)
         self.assertNotIn("--firefox", help_text)
+        direct = self.base / "migrated"
+        self.run_app(self.bundle, direct, "--from-installation", self.root)
+        self.assertEqual((direct / "data.raw").stat().st_size, 32 << 30)
+        self.assertFalse((direct / "boot.raw").exists())
         boot.chmod(0o600)
         boot.write_bytes(b"changed")
         self.assertIn("file changed", self.run_app(executable, "--verify", ok=False))
+
+    def test_migrate(self):
+        self.run_app(self.bundle, self.root, "--disk-gib", "4")
+        tool = runpy.run_path(str(build.TOOLS / "data-disk.py"))
+        old = self.root / "data.raw"
+        layout = tool["desktop_format"](4)
+        # Store different file contents in both snapshots. The second
+        # snapshot changes its absolute sector if we grow the disk.
+        with old.open("r+b") as stream:
+            stream.seek(1024)
+            directory = bytearray(stream.read(1536) + bytes(512))
+            for start, generation in zip(layout.starts, (5, 4)):
+                content = f"kept-{generation}".encode()
+                digest = zlib.crc32(struct.pack("<I", zlib.crc32(content)))
+                struct.pack_into("<BBB5x6Q", directory, 1536, 8, 0, 0, 0o644, 0, 0, len(content), digest, 5)
+                directory[1600:1608] = b"keep.txt"
+                stream.seek((start + 1 + layout.slots) * 512 + 5 * 65536)
+                stream.write(content)
+                tool["publish"](stream, start, layout, generation, directory)
+        before = old.stat()
+        files = set(self.root.iterdir())
+        for size, extra in [(4, []), (6, ["--disk-gib", "6"])]:
+            target = self.base / f"new build {size}"
+            self.run_app(self.bundle, target, "--from-installation", self.root, *extra)
+            copy = target / "data.raw"
+            self.assertFalse(copy.samefile(old))
+            self.assertEqual(copy.stat().st_size, size << 30)
+            self.assertLess(copy.stat().st_blocks * 512, 1 << 20)
+            with tool["checked"](copy, layout) as (stream, actual, banks, _):
+                self.assertEqual(banks, [5, 4])
+                for start, generation in zip(actual.starts, banks):
+                    stream.seek((start + 1 + actual.slots) * 512 + 5 * 65536)
+                    self.assertEqual(stream.read(6), f"kept-{generation}".encode())
+            self.run_app(target / "swiftbsd", "--verify")
+        self.assertEqual(old.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(old.stat().st_ctime_ns, before.st_ctime_ns)
+        self.assertEqual(set(self.root.iterdir()), files)
+
+    def test_migration_lock(self):
+        self.run_app(self.bundle, self.root, "--disk-gib", "4")
+        target = self.base / "new"
+        with (self.root / ".running").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("running", self.run_app(self.bundle, target, "--from-installation", self.root, ok=False))
+        with install.stopped(self.root, target, "arm64"):
+            self.assertIn("running", self.run_app(self.root / "swiftbsd", "--verify", ok=False))
+        self.assertFalse(target.exists())
+
+    def test_invalid_previous(self):
+        self.run_app(self.bundle, self.root, "--disk-gib", "8")
+        target = self.base / "new"
+
+        def rejected(message, *options):
+            result = self.run_app(self.bundle, target, "--from-installation", self.root, *options, ok=False)
+            self.assertIn(message, result)
+            self.assertFalse(target.exists())
+
+        rejected("shrink", "--disk-gib", "4")
+        manifest = self.root / "manifest.json"
+        saved = manifest.read_bytes()
+        manifest.write_text(json.dumps(dict(json.loads(saved), arch="x86_64")))
+        rejected("arm64")
+        manifest.write_bytes(saved)
+        disk = self.root / "data.raw"
+        for name in ("data.raw", "manifest.json", ".running", "swiftbsd"):
+            path = self.root / name
+            backup = self.base / name
+            if path.exists():
+                path.rename(backup)
+            path.symlink_to(backup)
+            rejected("regular" if name != "swiftbsd" else "Invalid")
+            path.unlink()
+            if backup.exists():
+                backup.rename(path)
+        alternate = self.base / "other"
+        disk.rename(alternate)
+        os.link(alternate, disk)
+        rejected("regular")
+        disk.unlink()
+        os.mkfifo(disk)
+        rejected("regular")
+        disk.unlink()
+        alternate.rename(disk)
+        with disk.open("r+b") as stream:
+            stream.seek(1024)
+            stream.write(b"!")
+        rejected("No intact")
+        self.assertEqual(disk.stat().st_size, 8 << 30)
+        launcher = self.root / "swiftbsd"
+        launcher.chmod(0o600)
+        launcher.write_bytes(b"changed")
+        rejected("Checksum mismatch")
 
     def test_no_replace(self):
         self.root.symlink_to(self.base / "missing")
@@ -75,7 +176,7 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((self.base / "large").exists())
 
     def test_digests_and_names(self):
-        for name in ("swiftbsd", "../outside", "/dev/null", "/bogus", "dir//file"):
+        for name in ("swiftbsd", "../outside", "/dev/null", "/bogus", "dir//file", "data.raw", ".running"):
             with self.subTest(name=name), zipfile.ZipFile(self.bundle) as archive:
                 with self.assertRaises(ValueError):
                     install.unpack(archive, self.base, {"sha256": {name: "0" * 64}})
