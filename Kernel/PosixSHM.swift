@@ -52,8 +52,14 @@ struct PosixSHM {
     }
 
     private var nextInode: UInt64 = 1
-    private var objects = InlineArray<16, Object?>(repeating: nil)
-    private var pages = InlineArray<16, UserSpace.SharedPages>(repeating: UserSpace.SharedPages())
+    #if XFCE && PACKAGES
+    // Browser and compositor IPC keep many small anonymous objects alive.
+    private typealias Slots<T> = InlineArray<128, T>
+    #else
+    private typealias Slots<T> = InlineArray<16, T>
+    #endif
+    private var objects = Slots<Object?>(repeating: nil)
+    private var pages = Slots<UserSpace.SharedPages>(repeating: UserSpace.SharedPages())
     // Indexed only by the kernel frame allocator. A zero is not a POSIX
     // object. System V mappings have a different attachment lifetime.
     private var owners = FrameAllocator.Owners(repeating: 0)

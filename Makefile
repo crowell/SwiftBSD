@@ -63,7 +63,9 @@ clean:
 .build/test-Credentials .build/test-Filesystem .build/test-PackageDisk .build/test-PackagePool .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/MACLabel.swift
 .build/test-Network .build/test-LocalStreams .build/test-LocalStreams-XFCE .build/test-KernelModules .build/test-SystemInfo .build/test-UserMutex: Kernel/MACInterface.swift
 .build/test-UserMutex: Kernel/SystemInfo.swift Kernel/FrameAllocator.swift
-test: .build/test-KernelModules
+test: .build/test-KernelModules .build/test-ProcessInfo-XFCE
+.build/test-ProcessInfo-XFCE: Tests/ProcessInfoTests.swift Kernel/ProcessInfo.swift Kernel/ProcessSlots.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -DXFCE -module-cache-path .build/host-cache $^ -o $@
 .build/test-ProcessInfo .build/test-ProcessResources .build/test-FrameAllocator .build/test-SystemInfo .build/test-UserMutex: Kernel/ProcessSlots.swift
 .build/test-InitialStack: Kernel/ELF.swift
 .build/test-SystemInfo: SAFE += -DNETWORK
@@ -85,6 +87,7 @@ test: .build/test-KernelEnvironment .build/test-IOWait .build/test-Credentials .
 	.build/test-FrameAllocator
 	.build/test-SystemInfo
 	.build/test-ProcessInfo
+	.build/test-ProcessInfo-XFCE
 	.build/test-ARM64SignalFrame
 	.build/test-AMD64SignalFrame
 	.build/test-ELF .build/rescue .build/world.bin
@@ -435,6 +438,20 @@ smoke-threads-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-threads
 check-threads: test-umtx smoke-threads smoke-threads-x86_64
 
+# Reuse the check-threads ELF and volume on the desktop package kernel.
+# No additional disk, graphical session or network device is needed.
+.PHONY: check-threads80 smoke-threads80 smoke-threads80-x86_64
+ifeq ($(ACCEL),hvf)
+smoke-threads80: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf
+endif
+smoke-threads80: .build/xfce-packages$(ARM_ACCEL_SUFFIX).elf .build/threads.img $(QEMU_DEP)
+	python3 Tests/threads.py run-threads80 $(subst 2G,4G,$(ARM_DEVICES)) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device
+smoke-threads80-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-threads80
+check-threads80: smoke-threads80 smoke-threads80-x86_64
+	python3 -B Tools/abi/reference.py arm64 --threads80 $(REFERENCE_FLAGS)
+	python3 -B Tools/abi/reference.py amd64 --threads80 $(REFERENCE_FLAGS)
+
 .PHONY: smoke-abi smoke-abi-x86_64 check-abi
 .build/abi.img: Tests/threads.py $(wildcard Tests/abi/*.c Tests/abi/*.h) Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
 	python3 Tests/threads.py build-abi $(CLANG) .build/base.txz $@
@@ -515,9 +532,9 @@ gaps-xfce-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile gaps-xfce
 
 .PHONY: check-stack
-check-stack: .build/xfce-system.o
-	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/xfce-system.o
-	python3 -B Tools/check-stack.py --objdump $(SWIFTBIN)llvm-objdump $< .build/x86_64/xfce-system.o
+check-stack: .build/xfce-system.o .build/xfce-packages.o
+	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/xfce-system.o .build/x86_64/xfce-packages.o
+	python3 -B Tools/check-stack.py --objdump $(SWIFTBIN)llvm-objdump $^ .build/x86_64/xfce-system.o .build/x86_64/xfce-packages.o
 
 # Keep the syscall survey out of release and ordinary benchmark images.
 .PHONY: smoke-ffclock smoke-ffclock-x86_64 check-ffclock

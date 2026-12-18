@@ -43,8 +43,14 @@ struct Scheduler {
     }
 
     private var threads = ProcessInfo.ThreadSlots<Thread?>(repeating: nil)
-    private var peerCount = 0
+    // One past the highest occupied slot. Keep a small desktop's timer,
+    // I/O and wakeup scans independent of the configured peer capacity.
+    private var peerBound = 0
     private var nextID: UInt64 = 100100
+
+    private mutating func trimPeers() {
+        while peerBound > 0 && threads[peerBound - 1] == nil { peerBound -= 1 }
+    }
 
     private struct Task {
         var process: Process
@@ -250,8 +256,8 @@ struct Scheduler {
                 rows[i] = slots.span[i]?.record(running: false)
             }
             rows[Int(current.process.pid) - 1] = current.record(running: true)
-            guard includeThreads && peerCount != 0 else { return }
-            for i in 0..<threads.count {
+            guard includeThreads && peerBound != 0 else { return }
+            for i in 0..<peerBound {
                 guard let t = threads.span[i] else { continue }
                 let ready: Bool
                 if case .ready = t.state { ready = true } else { ready = false }
@@ -461,8 +467,8 @@ struct Scheduler {
     private mutating func wakeIO() {
         if didWakeIO { return }
         didWakeIO = true
-        if peerCount > 0 {
-            for i in 0..<threads.count {
+        if peerBound > 0 {
+            for i in 0..<peerBound {
                 if case .io = threads[i]?.state { threads[i]?.state = .ready }
             }
         }
@@ -477,8 +483,8 @@ struct Scheduler {
     // Every queue shares the same bounded pool of headers and segments.
     // Retrying in the waiter's address space also handles late IPC_RMID.
     private mutating func wakeMessages() {
-        if peerCount > 0 {
-            for i in 0..<threads.count {
+        if peerBound > 0 {
+            for i in 0..<peerBound {
                 if case .message = threads[i]?.state { threads[i]?.state = .ready }
             }
         }
@@ -522,8 +528,8 @@ struct Scheduler {
         if !process.signals.block.contains(signal) {
             return process.signals.post(signal, notice: notice)
         }
-        if peerCount > 0 {
-            for i in 0..<threads.count where threads[i]?.pid == process.pid {
+        if peerBound > 0 {
+            for i in 0..<peerBound where threads[i]?.pid == process.pid {
                 guard var t = threads[i], !t.mask.contains(signal) || t.waitingSignals?.contains(signal) == true
                 else { continue }
                 let accepted = Self.postPeer(signal, to: &t, using: &process.signals, notice: notice)
@@ -767,8 +773,8 @@ struct Scheduler {
         if task.desktopSession { Display.rootSession(false) }
         #endif
         discardThreads(&task)
-        if peerCount > 0 {
-            for i in 0..<threads.count {
+        if peerBound > 0 {
+            for i in 0..<peerBound {
                 if case .waiting = threads[i]?.state { threads[i]?.state = .ready }
             }
         }
@@ -1120,11 +1126,11 @@ struct Scheduler {
                 if r.x0 != 0 && ThreadStart.store(1, at: r.x0) {
                     _ = wake(task.process.pid, UserMutex.Key(r.x0), .max)
                 }
-                for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+                for i in 0..<peerBound where threads[i]?.pid == task.process.pid {
                     task.thread = threads[i]!
                     threads[i] = nil
                     task.peers -= 1
-                    peerCount -= 1
+                    trimPeers()
                     return
                 }
                 finish(&task, 0)
@@ -1383,9 +1389,9 @@ struct Scheduler {
                 } else {
                     result = task.process.dispatch(r)
                 }
-                if r.x8 == 416, case .value = result, r.x1 != 0, peerCount > 0,
+                if r.x8 == 416, case .value = result, r.x1 != 0, peerBound > 0,
                    task.process.signals.ignored(r.x0) {
-                    for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+                    for i in 0..<peerBound where threads[i]?.pid == task.process.pid {
                         threads[i]?.pending.remove(r.x0)
                     }
                 }
@@ -1474,8 +1480,8 @@ struct Scheduler {
             // A ready check does not consume UART input. Share its result
             // across all sleepers until the next scan or user-mode entry.
             var inputReady: Bool?
-            if peerCount > 0 {
-                for j in 0..<threads.count where threads[j] != nil {
+            if peerBound > 0 {
+                for j in 0..<peerBound where threads[j] != nil {
                     Self.expire(&threads[j]!, now, &earliest, &inputReady)
                 }
             }
@@ -1512,9 +1518,10 @@ struct Scheduler {
                 var current = slots[i]!.thread
                 Self.expire(&current, now, &earliest, &inputReady)
                 if slots[i]!.peers != 0 {
-                    let cursor = slots[i]!.cursor
-                    for offset in 0..<threads.count {
-                        let j = (cursor + offset) % threads.count
+                    let cursor = slots[i]!.cursor < peerBound ? slots[i]!.cursor : 0
+                    for offset in 0..<peerBound {
+                        var j = cursor + offset
+                        if j >= peerBound { j -= peerBound }
                         if threads[j]?.pid == current.pid, case .ready = threads[j]?.state {
                             let ready = threads[j]!
                             threads[j] = current
@@ -1541,7 +1548,7 @@ struct Scheduler {
                 let slice = SystemInfo.frequency / (pendingIO ? 1000 : 2)
                 let until = now + min(deadline - now, slice)
                 if clock_wait(until) == 0 {
-                    for j in 0..<threads.count where threads[j] != nil {
+                    for j in 0..<peerBound where threads[j] != nil {
                         Self.clockFailure(&threads[j]!)
                     }
                     for i in 0..<slots.count where slots[i] != nil {
@@ -1630,7 +1637,7 @@ extension Scheduler {
             }
         }
         for i in 0..<slots.count where slots[i] != nil { adjust(&slots[i]!.thread) }
-        for i in 0..<threads.count where threads[i] != nil { adjust(&threads[i]!) }
+        for i in 0..<peerBound where threads[i] != nil { adjust(&threads[i]!) }
         wakeIO() // recompute timerfd read, poll, select and kevent waits
     }
 
@@ -1679,8 +1686,8 @@ extension Scheduler {
     // The owning thread may have moved between the process slot and the
     // suspended peer pool since the notification was queued.
     private mutating func updatePeerTimer(_ pid: UInt64, _ id: UInt32, extra: UInt64?) -> Bool {
-        guard peerCount > 0 else { return false }
-        for j in 0..<threads.count where threads[j]?.pid == pid {
+        guard peerBound > 0 else { return false }
+        for j in 0..<peerBound where threads[j]?.pid == pid {
             if threads[j]?.pending.updateTimer(id, extra: extra) == true { return true }
         }
         return false
@@ -1697,7 +1704,7 @@ extension Scheduler {
             // disarm the timer without waking a stopped process.
             var peer: Int?
             if slots[i]?.tid != UInt64(tid) {
-                for j in 0..<threads.count where threads[j]?.pid == pid && threads[j]?.tid == UInt64(tid) {
+                for j in 0..<peerBound where threads[j]?.pid == pid && threads[j]?.tid == UInt64(tid) {
                     peer = j
                     break
                 }
@@ -1765,7 +1772,7 @@ extension Scheduler {
             } else if key == current.tid { use = current.threadUsage }
             else {
                 var peer: ResourceUsage?
-                for i in 0..<threads.count where threads[i]?.pid == current.process.pid && threads[i]?.tid == key {
+                for i in 0..<peerBound where threads[i]?.pid == current.process.pid && threads[i]?.tid == key {
                     peer = threads[i]?.threadUsage
                 }
                 guard let peer else { return .error(22) }
@@ -1780,7 +1787,7 @@ extension Scheduler {
 
     private mutating func discardThreads(_ task: inout Task) {
         guard task.peers > 0 else { return }
-        for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+        for i in 0..<peerBound where threads[i]?.pid == task.process.pid {
             if let t = threads[i], t.retry && (t.frame.x8 == 459 || t.frame.x8 == 460) {
                 Filesystem.cancelMQ(t.tid)
             }
@@ -1797,7 +1804,7 @@ extension Scheduler {
             }
             threads[i] = nil
         }
-        peerCount -= task.peers
+        trimPeers()
         task.peers = 0
     }
 
@@ -1912,7 +1919,7 @@ extension Scheduler {
             guard case .value = result else { return result }
             nextID += 1
             task.peers += 1
-            peerCount += 1
+            peerBound = max(peerBound, i + 1)
             threads[i] = Thread(pid: task.process.pid, tid: id, frame: frame, mask: task.process.signals.block,
                                 priority: task.process.resources.normalPriority, domainPolicy: task.domainPolicy)
             return .value(0)
@@ -1923,9 +1930,9 @@ extension Scheduler {
     // Scheduler operations cannot interleave with a guest CAS on one CPU.
     // The active task is never present in the parked peer table.
     private mutating func wake(_ pid: UInt64, _ key: UserMutex.Key, _ count: Int) -> Int {
-        guard peerCount > 0 else { return 0 }
+        guard peerBound > 0 else { return 0 }
         var found = 0
-        for i in 0..<threads.count where threads[i]?.pid == pid {
+        for i in 0..<peerBound where threads[i]?.pid == pid {
             guard case .umtx = threads[i]?.state, threads[i]?.umtx.key == key else { continue }
             if found < count {
                 threads[i]?.timeout = nil
@@ -1950,7 +1957,7 @@ extension Scheduler {
         }
         let id = r.x0 & 0xffff_ffff
         if id == task.tid { task.threadName = name; return .value(0) }
-        for i in 0..<threads.count where threads[i]?.tid == id && threads[i]?.pid == task.process.pid {
+        for i in 0..<peerBound where threads[i]?.tid == id && threads[i]?.pid == task.process.pid {
             threads[i]?.name = name
             return .value(0)
         }
@@ -1973,7 +1980,7 @@ extension Scheduler {
                 break
             }
             if pid == 0 {
-                for i in 0..<threads.count where threads[i]?.tid == id {
+                for i in 0..<peerBound where threads[i]?.tid == id {
                     pid = threads[i]!.pid
                     peer = i
                     break
@@ -1992,7 +1999,7 @@ extension Scheduler {
             var priority = own ? task.process.resources.normalPriority : slots[index]!.process.resources.normalPriority
             if let peer { priority = threads[peer]!.priority }
             if all {
-                for i in 0..<threads.count where threads[i]?.pid == pid {
+                for i in 0..<peerBound where threads[i]?.pid == pid {
                     priority = min(priority, threads[i]!.priority)
                 }
             }
@@ -2028,7 +2035,7 @@ extension Scheduler {
                 slots[index]?.process.resources.normalPriority = value
             }
             if all {
-                for i in 0..<threads.count where threads[i]?.pid == pid { threads[i]?.priority = value }
+                for i in 0..<peerBound where threads[i]?.pid == pid { threads[i]?.priority = value }
             }
             return .value(0)
         default: return .error(22)
@@ -2040,7 +2047,7 @@ extension Scheduler {
             task.wakePending = true
             return .value(0)
         }
-        for i in 0..<threads.count where threads[i]?.pid == task.process.pid && threads[i]?.tid == id {
+        for i in 0..<peerBound where threads[i]?.pid == task.process.pid && threads[i]?.tid == id {
             if case .parked = threads[i]?.state {
                 ResultCode.value(0).apply(to: &threads[i]!.frame)
                 threads[i]?.state = .ready
@@ -2071,7 +2078,7 @@ extension Scheduler {
         for i in 0..<slots.count {
             if case .semaphore(index) = slots[i]?.state, grant(&slots[i]!.thread) { return }
         }
-        for i in 0..<threads.count {
+        for i in 0..<peerBound {
             if case .semaphore(index) = threads[i]?.state, grant(&threads[i]!) { return }
         }
     }
@@ -2166,7 +2173,7 @@ extension Scheduler {
             }
             found = true
         }
-        for i in 0..<threads.count where threads[i]?.pid == task.process.pid {
+        for i in 0..<peerBound where threads[i]?.pid == task.process.pid {
             guard var t = threads[i], id == .max || id == t.tid else { continue }
             guard Self.postPeer(signal, to: &t, using: &task.process.signals, notice: notice) else { return .error(35) }
             threads[i] = t
@@ -2234,8 +2241,8 @@ extension Scheduler {
             guard existingSet(set, task.setID) else { return .error(3) }
         } else if thread {
             if id != .max && id != task.tid {
-                if peerCount > 0 {
-                    for i in 0..<threads.count where threads.span[i]?.tid == id && threads.span[i]?.pid == pid {
+                if peerBound > 0 {
+                    for i in 0..<peerBound where threads.span[i]?.tid == id && threads.span[i]?.pid == pid {
                         peer = i
                         policy = threads.span[i]!.domainPolicy
                         break
@@ -2285,8 +2292,8 @@ extension Scheduler {
                 if let peer { threads[peer]?.domainPolicy = requested }
                 else if let process { slots[process]?.domainPolicy = requested }
                 else { task.domainPolicy = requested }
-                if !thread && peerCount != 0 {
-                    for i in 0..<threads.count where threads.span[i]?.pid == target {
+                if !thread && peerBound != 0 {
+                    for i in 0..<peerBound where threads.span[i]?.pid == target {
                         threads[i]?.domainPolicy = requested
                     }
                 }
@@ -2394,8 +2401,8 @@ extension Scheduler {
 
     private mutating func wakeProcessWaiters(_ index: Int) {
         for i in 0..<slots.count where slots[i]?.processWait?.index == index { slots[i]?.state = .ready }
-        if peerCount > 0 {
-            for i in 0..<threads.count where threads[i]?.processWait?.index == index { threads[i]?.state = .ready }
+        if peerBound > 0 {
+            for i in 0..<peerBound where threads[i]?.processWait?.index == index { threads[i]?.state = .ready }
         }
     }
 

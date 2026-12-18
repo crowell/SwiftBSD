@@ -48,6 +48,13 @@ enum UserSpace {
 @main
 struct ProcessInfoTests {
     static func main() {
+        let peers = PeerSlots<UInt8>(repeating: 0).count
+        #if XFCE
+        precondition(peers == 192)
+        #else
+        precondition(peers == 64)
+        #endif
+        precondition(ThreadWaitSlots<UInt8>(repeating: 0).count >= Int(ProcessCapacity.count) + peers)
         var info = ProcessInfo()
         var rows = ProcessInfo.Rows(repeating: nil)
         var peer: ProcessInfo.Thread?
@@ -67,7 +74,7 @@ struct ProcessInfoTests {
             return ProcessInfo.call(request) { output, peers, includeThreads in
                 snapshots += 1
                 output = rows
-                if includeThreads { peers[63] = peer }
+                if includeThreads { peers[peers.count - 1] = peer }
             }
         }
         func name(_ row: UInt64) -> String {

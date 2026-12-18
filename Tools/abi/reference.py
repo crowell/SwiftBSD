@@ -122,7 +122,7 @@ def select_probes(cpu, volumes, only):
     return probes
 
 
-def payload(path, probes):
+def payload(path, probes, *, threads80=False):
     # Read-only, unpartitioned tar disk. No network or shared host directories.
     script = ["#!/bin/sh", "ulimit -c 0", "cd /tmp || exit 2", "export STOCK_FREEBSD_TEST=1"]
     if "nlm" in probes:
@@ -159,8 +159,9 @@ def payload(path, probes):
             binary = name + "-probe"
             add(binary, program)
             h = hashlib.sha256(program).hexdigest()
+            extra = " --threads80" if threads80 else ""
             script += [f'test "$(sha256 -q {binary})" = {h} || exit 2',
-                       f'echo "BEGIN {name} {h}"', f"timeout -f -k 2 15 /tmp/{binary}",
+                       f'echo "BEGIN {name} {h}"', f"timeout -f -k 2 15 /tmp/{binary}{extra}",
                        f'echo "EXIT {name} $?"']
         script += ["echo REFERENCE-DONE"]
         add("run.sh", ("\n".join(script) + "\n").encode("ascii"))
@@ -253,7 +254,7 @@ def run(cpu, argv, log, *, racct=False, biba=False, volume_mib=64, timeout=300):
     return bytes(buf).replace(b"\r", b"")
 
 
-def results(cpu, data, probes):
+def results(cpu, data, probes, *, threads80=False):
     failed = []
     for name, program in sorted(probes.items()):
         digest = hashlib.sha256(program).hexdigest()
@@ -261,11 +262,12 @@ def results(cpu, data, probes):
         end = f"EXIT {name} ".encode()
         lines = data.partition(begin)[2]
         output, marker, tail = lines.partition(end)
-        if not marker or not tail.startswith(b"0\n") or f"{name} probe passed".encode() not in output.splitlines():
+        expected = "pthread80" if threads80 else name
+        if not marker or not tail.startswith(b"0\n") or f"{expected} probe passed".encode() not in output.splitlines():
             failed.append(name)
             print(f"{cpu} FAIL {name}  {output[-500:].decode('utf-8', 'replace').strip()}")
         else:
-            print(f"{cpu} PASS {name}")
+            print(f"{cpu} PASS {expected}")
     print(f"FreeBSD 15.2 GENERIC {cpu} passed {len(probes)-len(failed)}/{len(probes)}")
     return not failed
 
@@ -277,6 +279,7 @@ def main():
     parser.add_argument("--also", type=Path, action="append", default=[],
                         help="include probes from an additional SwiftBSD volume")
     parser.add_argument("--only", nargs="+", default=[], help="run just these probe names")
+    parser.add_argument("--threads80", action="store_true", help="exercise 80 simultaneous libthr workers")
     parser.add_argument("--biba", action="store_true", help="preload mac_biba and enable multilabel on the test volume")
     parser.add_argument("--racct", action="store_true", help="enable kern.racct.enable at boot")
     parser.add_argument("--fetch", action="store_true", help="allow verified mini-memstick download")
@@ -290,8 +293,12 @@ def main():
         parser.error("Install the matching QEMU emulator")
     firmware = args.firmware or Path(qemu).resolve().parents[1] / "share/qemu"
     default = "biba.img" if args.biba else "rctl.img" if args.racct else "abi.img"
+    if args.threads80:
+        default = "threads.img"
     image = args.image or (BUILD if arm else BUILD / "x86_64") / default
     probes = select_probes(args.cpu, [image, *args.also], args.only)
+    if args.threads80 and set(probes) != {"pthread"}:
+        parser.error("--threads80 needs just the pthread probe")
     if args.only:
         print(f"Explicit reference subset: {', '.join(sorted(probes))}", flush=True)
     CACHE.mkdir(exist_ok=True, parents=True)
@@ -299,11 +306,12 @@ def main():
         work = Path(workdir)
         disk = media(args.cpu, args.fetch, work)
         path = work / "probes.tar"
-        payload(path, probes)
+        payload(path, probes, threads80=args.threads80)
         argv = command(args.cpu, qemu, firmware, disk, path, args.accel)
         log = CACHE / (args.cpu + ".log")
         print(f"Booting FreeBSD {args.cpu} with {len(probes)} probes, log {log}", flush=True)
-        return 0 if results(args.cpu, run(args.cpu, argv, log, racct=args.racct, biba=args.biba), probes) else 1
+        data = run(args.cpu, argv, log, racct=args.racct, biba=args.biba)
+        return 0 if results(args.cpu, data, probes, threads80=args.threads80) else 1
 
 
 if __name__ == "__main__":

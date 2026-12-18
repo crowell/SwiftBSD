@@ -83,15 +83,16 @@ def verify_links(output):
             raise SystemExit(f"Missing or incomplete runtime linker trace for {path}")
 
 
-def run(argv, probes=THREADS):
+def run(argv, probes=THREADS, *, threads80=False):
     commands = [""]  # Accept /bin/sh at the single-user prompt.
     expected = [b"System halted"]
-    extra = " enabled" if probes is FFCLOCK else ""
+    extra = " --threads80" if threads80 else " enabled" if probes is FFCLOCK else ""
     if probes is FFCLOCK:
         expected.append(b"ffclock calibration and shared estimate passed")
     for name, _ in probes:
         commands.extend([f"/usr/bin/{name}-probe{extra}", f"echo {name}-status=$?"])
-        expected.extend([f"{name} probe passed".encode(), f"{name}-status=0".encode()])
+        marker = "pthread80" if threads80 else name
+        expected.extend([f"{marker} probe passed".encode(), f"{name}-status=0".encode()])
     # Exercise real PT_INTERP placement for the six largest release ELF
     # layouts. Trace library resolution without starting any RPC services.
     if probes is ABI:
@@ -186,7 +187,8 @@ def run(argv, probes=THREADS):
 
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
-    action, _, suite = command.partition("-")
+    threads80 = command == "run-threads80"
+    action, _, suite = ("run" if threads80 else command).partition("-")
     probes = {"": THREADS, "ipc": IPC, "abi": ABI, "rctl": RCTL, "biba": BIBA, "nlm": NLM,
               "ffclock": FFCLOCK, "sctp": SCTP}.get(suite)
     if not probes or any(not name.isascii() or not name.isalnum() for name, _ in probes):
@@ -194,6 +196,6 @@ if __name__ == "__main__":
     if len(sys.argv) == 5 and action == "build":
         build(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), probes)
     elif len(sys.argv) >= 3 and action == "run":
-        run(sys.argv[2:], probes)
+        run(sys.argv[2:], probes, threads80=threads80)
     else:
-        raise SystemExit("usage: threads.py build[-ipc|-abi|-biba|-rctl|-sctp|-nlm] CLANG BASE.txz TEST.img | run[-ipc|-abi|-biba|-rctl|-ffclock|-sctp|-nlm] QEMU [flags...]")
+        raise SystemExit("usage: threads.py build[-ipc|-abi|-biba|-rctl|-sctp|-nlm] CLANG BASE.txz TEST.img | run[-ipc|-abi|-biba|-rctl|-ffclock|-sctp|-nlm|-threads80] QEMU [flags...]")

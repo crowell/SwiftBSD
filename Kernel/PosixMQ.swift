@@ -1,20 +1,27 @@
 // FreeBSD 15.2 uipc_mqueue.c. Reserve capacity at creation, so a writer
 // with room in its queue never blocks on unrelated queues. The pool has
-// 128 queued messages plus one pending send for each of the 96 possible
-// threads. Each message can hold the full FreeBSD 16 KiB maximum.
+// 128 queued messages plus one pending send per thread. Each message
+// can hold the full FreeBSD 16 KiB maximum.
 struct PosixMQ {
     private static let size = 16384
     private static let reservations = 128
+    #if XFCE
+    private typealias Messages = InlineArray<352, Message?>
+    private typealias Payload = InlineArray<5767168, UInt8>
+    #else
+    private typealias Messages = InlineArray<224, Message?>
+    private typealias Payload = InlineArray<3670016, UInt8>
+    #endif
 
     // Single CPU, no queue access from interrupts, no recursive borrows.
     // Keep the zero-filled payload in BSS apart from metadata so even
     // initialization cannot require a kernel-stack copy of the pool.
     #if hasFeature(Embedded)
     private nonisolated(unsafe) static var shared = PosixMQ()
-    private nonisolated(unsafe) static var payload = InlineArray<3670016, UInt8>(repeating: 0)
+    private nonisolated(unsafe) static var payload = Payload(repeating: 0)
     #else
     private static var shared = PosixMQ()
-    private static var payload = InlineArray<3670016, UInt8>(repeating: 0)
+    private static var payload = Payload(repeating: 0)
     #endif
 
     static func access<T>(_ body: (inout PosixMQ) -> T) -> T {
@@ -25,7 +32,7 @@ struct PosixMQ {
         #endif
     }
 
-    private static func bytes(_ body: (inout InlineArray<3670016, UInt8>) -> Void) {
+    private static func bytes(_ body: (inout Payload) -> Void) {
         #if hasFeature(Embedded)
         unsafe body(&payload)
         #else
@@ -81,8 +88,8 @@ struct PosixMQ {
     }
 
     private var queues = InlineArray<100, Queue?>(repeating: nil)
-    private var messages = InlineArray<224, Message?>(repeating: nil)
-    private var waiters = InlineArray<96, Wait?>(repeating: nil)
+    private var messages = Messages(repeating: nil)
+    private var waiters = ThreadWaitSlots<Wait?>(repeating: nil)
     private var reserved = 0
     private(set) var revision: UInt64 = 0
 

@@ -4,7 +4,7 @@ struct ProcessInfo {
     typealias Terminal = (device: UInt64, foreground: UInt64)
     typealias Rows = ProcessSlots<Record?>
     typealias Command = InlineArray<20, UInt8> // MAXCOMLEN + NUL
-    typealias ThreadSlots<Element> = InlineArray<64, Element>
+    typealias ThreadSlots<Element> = PeerSlots<Element>
     struct Thread {
         let pid: UInt64
         let tid: UInt64

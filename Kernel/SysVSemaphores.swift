@@ -83,14 +83,13 @@ struct SysVSemaphores {
         }
     }
 
-    // SEMMNI, SEMMNS, SEMUME, SEMOPM. There are at most 32 main threads
-    // and 64 peers in the kernel, each with at most one pending semop.
+    // SEMMNI, SEMMNS, SEMUME, SEMOPM. At most one pending semop per thread.
     private var sets = InlineArray<50, Set?>(repeating: nil)
     private var serial = InlineArray<50, UInt64>(repeating: 0)
     private var cells = InlineArray<340, Cell>(repeating: Cell())
     private var used = 0
     private var undo = ProcessSlots<Undo>(repeating: Undo())
-    private var pending = InlineArray<96, Request?>(repeating: nil)
+    private var pending = ThreadWaitSlots<Request?>(repeating: nil)
     private(set) var revision: UInt64 = 0
     private static var seconds: UInt64 { FileTime.now?.seconds ?? 0 }
 
