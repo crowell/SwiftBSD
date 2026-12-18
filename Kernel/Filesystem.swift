@@ -227,6 +227,43 @@ struct FileTime {
     }
 }
 
+extension Pipes.Timeouts {
+    static func handles(_ r: UserFrame) -> Bool {
+        let name = r.x2 & 0xffff_ffff
+        return (r.x8 == 105 || r.x8 == 118) && r.x1 & 0xffff_ffff == 0xffff &&
+            (name == 0x1005 || name == 0x1006)
+    }
+
+    mutating func option(_ r: UserFrame) -> ResultCode {
+        let sending = r.x2 & 0xffff_ffff == 0x1005
+        func load(_ bytes: Span<UInt8>, _ offset: Int, _ width: Int) -> UInt64 {
+            var value: UInt64 = 0
+            for i in 0..<width { value |= UInt64(bytes[offset + i]) << (8 * i) }
+            return value
+        }
+        if r.x8 == 105 {
+            guard r.x4 & 0xffff_ffff >= 16 else { return .error(22) }
+            guard let (sec, usec) = UserSpace.read(r.x3, 16, {
+                (load($0, 0, 8), load($0, 8, 8))
+            }) else { return .error(14) }
+            guard sec <= Int64.max, usec < 1_000_000 else { return .error(33) } // EDOM
+            // FreeBSD saturates seconds above INT32_MAX at SBT_MAX.
+            let us = sec > Int32.max ? (UInt64(Int32.max) + 1) * 1_000_000 - 1 : sec * 1_000_000 + usec
+            if sending { send = us }
+            else { receive = us }
+            return .value(0)
+        }
+        let us = sending ? send : receive
+        guard let capacity = UserSpace.read(r.x4, 4, { load($0, 0, 4) }) else { return .error(14) }
+        let n = min(capacity, 16)
+        if n > 0 && !UserSpace.write(r.x3, n, { output in
+            output.put(0, us / 1_000_000, width: min(8, output.count))
+            if output.count > 8 { output.put(8, us % 1_000_000, width: output.count - 8) }
+        }) { return .error(14) }
+        return UserSpace.write(r.x4, 4) { $0.put(0, n, width: 4) } ? .value(0) : .error(14)
+    }
+}
+
 struct FileTimes {
     var access = FileTime(), modified = FileTime(), changed = FileTime(), birth = FileTime()
 
@@ -298,7 +335,7 @@ struct TemporaryFile {
 
     func pinned(_ index: Int, writersOnly: Bool = false) -> Bool {
         #if XFCE
-        if largeTemporary || DataVolume.slots.contains(index) {
+        if largeTemporary || DataVolume.slots.contains(index) || index >= DataVolume.inlineEnd {
             for block in run where UserSpace.fileBusy(DataVolume.fileCount + block, writersOnly: writersOnly) {
                 return true
             }
@@ -310,7 +347,9 @@ struct TemporaryFile {
     #endif
     func backing(_ index: Int) -> Int {
         #if PACKAGES && XFCE
-        if largeTemporary || DataVolume.slots.contains(index) { return DataVolume.fileCount + max(0, extent) }
+        if largeTemporary || DataVolume.slots.contains(index) || index >= DataVolume.inlineEnd {
+            return DataVolume.fileCount + max(0, extent)
+        }
         #endif
         return index
     }
@@ -1376,7 +1415,7 @@ struct Filesystem {
         return Table.access { $0.records.apply(request, command: r.x1, unlock: type == 2, address: r.x2) }
     }
 
-    // A descriptor belongs to one process. Its open file description
+    // A descriptor belongs to one table. Its open file description
     // (including offset and status flags) survives dup and fork by reference.
     private struct File {
         var node: Node
@@ -1479,6 +1518,20 @@ struct Filesystem {
             }
         }
 
+        #if PACKAGES && XFCE
+        // Do not scan unused tmpfs capacity on every path lookup.
+        private var temporaryEnd = 0
+
+        mutating func trimTemporary() {
+            let disk = DataVolume.slots
+            while temporaryEnd > 0 {
+                if temporaryEnd == disk.upperBound { temporaryEnd = disk.lowerBound }
+                let i = temporaryEnd - 1
+                if !volume[i].reusable(i) { break }
+                temporaryEnd = i
+            }
+        }
+        #endif
         func inodes(disk persistent: Bool = false, creating: Bool = false) -> InodeCursor {
             #if STORAGE
             if persistent {
@@ -1489,7 +1542,11 @@ struct Filesystem {
                 #endif
                 return InodeCursor(position: range.lowerBound, limit: range.upperBound)
             }
+            #if PACKAGES && XFCE
+            return InodeCursor(limit: creating ? volume.count : temporaryEnd, skip: DataVolume.slots)
+            #else
             return InodeCursor(limit: volume.count, skip: DataVolume.slots)
+            #endif
             #else
             return InodeCursor(limit: volume.count)
             #endif
@@ -1672,6 +1729,7 @@ struct Filesystem {
                     }
                     return result
                 }
+                defer { if changingName { table.trimTemporary() } }
                 #endif
                 return body(&table.volume)
             }
@@ -1730,6 +1788,9 @@ struct Filesystem {
         mutating func removing(_ i: Int, replacing: Bool = false) {
             guard !Self.onDisk(i) else { return }
             let inode = volume[i].linked ?? i
+            #if PACKAGES && XFCE
+            if volume[inode].opens == 0 && volume[inode].links == 1 { attributes.clear(inode) }
+            #endif
             if volume[inode].opens != 0 && Kqueue.deleted(inode) { notify.wake = true }
             guard notify.active != 0 else { return }
             let directory = volume[i].isDirectory
@@ -1902,7 +1963,7 @@ struct Filesystem {
 
         private mutating func reserveTemporary(_ index: Int, _ length: Int) -> UInt64? {
             let promote = !volume[index].largeTemporary
-            if promote && length <= Self.volatileCapacity { return nil }
+            if promote && index < DataVolume.inlineEnd && length <= Self.volatileCapacity { return nil }
             if length == 0 {
                 disk.pool.discardTemporary(index, &volume)
                 return nil
@@ -2139,6 +2200,7 @@ struct Filesystem {
 
         mutating func discardTemporary(_ index: Int) {
             #if PACKAGES && XFCE
+            temporaryEnd = max(temporaryEnd, index + 1)
             disk.pool.discardTemporary(index, &volume)
             #endif
         }
@@ -2146,7 +2208,15 @@ struct Filesystem {
         mutating func unpin(_ index: Int) {
             volume[index].opens -= 1
             #if PACKAGES
-            if volume[index].opens == 0 && volume[index].links == 0 { retire(index) }
+            if volume[index].opens == 0 && volume[index].links == 0 {
+                #if XFCE
+                if !Self.onDisk(index) {
+                    attributes.clear(index)
+                    trimTemporary()
+                }
+                #endif
+                retire(index)
+            }
             #endif
         }
 
@@ -2280,7 +2350,7 @@ struct Filesystem {
                 }
                 BaseImage.visit(directory) { name, child in
                     guard let info = BaseImage.stat(child), info.mode & 0o170000 == 0o040000 else { return true }
-                    var entries = table.inodes()
+                    var entries = table.inodes(creating: true)
                     while let i = entries.next() {
                         guard table.volume[i].reusable(i) else { continue }
                         table.discardTemporary(i)
@@ -2491,6 +2561,7 @@ struct Filesystem {
 
     var groups = GroupSet(0)
     var descriptorLimit = DescriptorCapacity.perProcess
+    var fileGroup: UInt64 = 0 // RFPROC peer slots including self, zero for private
 
     // FreeBSD vn_rlimit_fsizex clips a crossing write. Only a nonempty
     // write starting at or beyond the process limit generates SIGXFSZ.
@@ -2692,13 +2763,29 @@ struct Filesystem {
 
     private var textSlot: Int?
     private var queueFDs = 0
+    private func releaseClaims(_ fd: Int, owner: UInt64? = nil) {
+        let lockPID = owner ?? recordOwner, noticePID = owner ?? notifyingPID
+        if lockPID != 0, let node = node(fd), let key = AdvisoryLock(node, exclusive: false) {
+            Table.access { $0.records.close(key, owner: lockPID) }
+        }
+        if noticePID != 0, case .mq(let i) = node(fd) {
+            PosixMQ.access { $0.deregister(i, pid: noticePID, fd: fd) }
+        }
+    }
+
     private mutating func close(_ fd: Int) {
         guard let handle = descriptors[fd] else { return }
-        if recordOwner != 0, let node = node(fd), let key = AdvisoryLock(node, exclusive: false) {
-            Table.access { $0.records.close(key, owner: recordOwner) }
-        }
-        if notifyingPID != 0, case .mq(let i) = node(fd) {
-            PosixMQ.access { $0.deregister(i, pid: notifyingPID, fd: fd) }
+        if fileGroup == 0 {
+            releaseClaims(fd)
+        } else {
+            // Closing a shared fd releases locks held through it by any
+            // member of the table, including a different process.
+            var members = fileGroup
+            while members != 0 {
+                let pid = UInt64(members.trailingZeroBitCount + 1)
+                members &= members - 1
+                releaseClaims(fd, owner: pid)
+            }
         }
         if queueFDs > 0 {
             if case .kqueue = node(fd) { queueFDs -= 1 }
@@ -2711,9 +2798,20 @@ struct Filesystem {
         Table.release(handle.slot)
     }
 
-    // A newly copied process initially owns no references. Claim exactly
-    // the descriptors inherited by the child, skipping FD_CLOFORK aliases.
-    mutating func onFork(empty: Bool = false) {
+    // Shared rfork tables own one set of file and directory references.
+    // Credentials, text image and blocked calls remain per-process.
+    mutating func shareFiles(from other: borrowing Filesystem) {
+        fileGroup = other.fileGroup
+        descriptors = other.descriptors
+        hasLimits = other.hasLimits
+        queueFDs = other.queueFDs
+        cwd = other.cwd
+        root = other.root
+        firstRoot = other.firstRoot
+        mask = other.mask
+    }
+
+    mutating func onFork(empty: Bool = false, sharing: Bool = false) {
         waitingFIFO = nil
         notifyingPID = 0
         recordOwner = 0
@@ -2722,6 +2820,15 @@ struct Filesystem {
                 let file = table.images[slot]!
                 return table.pinText(file)
             }
+        }
+        if !sharing { copyFiles(empty: empty) }
+    }
+
+    // Acquire references when forking a private table or unsharing.
+    mutating func copyFiles(empty: Bool = false) {
+        fileGroup = 0
+        if recordOwner != 0 || notifyingPID != 0 {
+            for fd in 0..<descriptors.count where descriptors[fd] != nil { releaseClaims(fd) }
         }
         cwd.pin(1)
         root.pin(1)
@@ -2747,12 +2854,24 @@ struct Filesystem {
         }
     }
 
-    mutating func onExit() {
+    mutating func onExit(sharing: Bool = false) {
+        fileGroup = 0
         if let slot = textSlot {
             Table.access { $0.unpinText(slot) }
             textSlot = nil
         }
         if let slot = waitingFIFO { Self.cancelFIFO(slot); waitingFIFO = nil }
+        if sharing {
+            for fd in 0..<descriptors.count where descriptors[fd] != nil {
+                releaseClaims(fd)
+                descriptors[fd] = nil
+            }
+            queueFDs = 0
+            cwd = .root
+            root = .root
+            firstRoot = nil
+            return
+        }
         setWorkingDirectory(.root)
         root.pin(-1)
         firstRoot?.pin(-1)
@@ -2775,6 +2894,7 @@ struct Filesystem {
     // Called only after a successful image load. The loader and this
     // commit run on one CPU without yielding to a competing writer.
     mutating func onExec(_ file: ExecutableFile? = nil) {
+        if fileGroup != 0 { copyFiles() }
         let old = textSlot
         textSlot = Table.access { table in
             if let old { table.unpinText(old) }
@@ -3081,6 +3201,21 @@ struct Filesystem {
             }
         } ?? nil
     }
+
+    #if PACKAGES && XFCE
+    // Cache blocks can move during growth. Resolve the current physical
+    // block to an inode and stable byte offset on every semaphore call.
+    static func temporaryWord(block: Int, within: Int) -> (index: Int, offset: UInt64)? {
+        guard block >= 0, block < DataVolume.cacheBlocks, within >= 0, within < DataVolume.slotBytes else { return nil }
+        return Table.access { table in
+            guard let i = table.disk.pool.blocks[block].owner, !Table.onDisk(i) else { return nil }
+            let file = table.volume[i]
+            guard file.largeTemporary && file.run.contains(block) else { return nil }
+            let offset = (block - file.extent) * DataVolume.slotBytes + within
+            return offset + 4 <= file.size ? (i, UInt64(offset)) : nil
+        }
+    }
+    #endif
 
     // Issue a generation lazily, pinned to the inode, never to one of
     // its names. Reusing a slot resets its token but not the mount counter.
@@ -3451,6 +3586,9 @@ struct Filesystem {
                 count += 1
                 if !table.volume[i].reusable(i) { used += 1 }
             }
+            #if PACKAGES && XFCE
+            count = DataVolume.temporaryCount
+            #endif
             return (used, count, disk ? Table.diskCapacity : Table.volatileCapacity)
         }
     }
@@ -3608,7 +3746,7 @@ struct Filesystem {
                 table.changed(i)
                 table.volume[i] = TemporaryFile()
                 #if PACKAGES && XFCE
-                if disk && linkSize > 0 {
+                if linkSize > 0 {
                     // reserve() can publish a snapshot. Neither the name nor
                     // a quota charge may precede a successful reservation.
                     if let e = table.reserve(i, linkSize) { return .error(e) }
@@ -5175,7 +5313,74 @@ struct Filesystem {
         return true
     }
 
-    static func releaseTimer(_ slot: Int) { Table.release(slot) }
+    // Once a read/write sleeps it owns one open-description reference.
+    // No descriptor number or capability grant is carried across the wait.
+    func waitForIO(_ r: UserFrame, held: inout Int?, deadline: inout UInt64?) -> Bool {
+        if let slot = held {
+            guard let file = Table.file(slot), file.flags & 4 == 0 else { return false }
+            if case .timer = file.node {
+                return Self.timerWait(slot, retain: false, deadline: &deadline)
+            }
+            if let deadline { return clock_ticks() < deadline }
+            return true
+        }
+        if let timer = timerSlot(r) {
+            guard Self.timerWait(timer, retain: true, deadline: &deadline) else { return false }
+            held = timer
+            return true
+        }
+        guard shouldBlock(r, deadline: &deadline) else { return false }
+        // Named FIFO rendezvous have a separate reference and retry path.
+        guard waitingFIFO == nil, r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 else { return true }
+        let fd = Int(Int32(truncatingIfNeeded: r.x0))
+        guard fd >= 0, fd < descriptors.count, let slot = descriptors[fd]?.slot,
+              let file = Table.file(slot) else { return false }
+        switch file.node {
+        case .channel: break
+        #if NETWORK
+        case .inet: break
+        #if LOCAL_SOCKETS
+        case .local: break
+        #endif
+        #endif
+        default: return true
+        }
+        Table.retain(slot)
+        held = slot
+        return true
+    }
+
+    static func releaseIO(_ slot: Int) { Table.release(slot) }
+
+    mutating func resumeIO(_ slot: Int, _ r: UserFrame, uid: UInt64, pid: UInt64) -> ResultCode {
+        guard let file = Table.file(slot) else { return .error(9) }
+        switch file.node {
+        case .timer: return Self.timerRead(slot, r)
+        case .channel(let i, _, _): return Self.channelIO(i, r)
+        #if NETWORK
+        case .inet(let i, _, _): return Network.call(r, index: i, nonblocking: file.flags & 4 != 0)
+        #if LOCAL_SOCKETS
+        case .local(let i, _, _):
+            return localIO(i, r, uid: uid, pid: pid, realUID: nil, realGID: nil)
+        #endif
+        #endif
+        default: return .error(9)
+        }
+    }
+
+    private static func channelIO(_ i: Int, _ r: UserFrame) -> ResultCode {
+        switch r.x8 {
+        case 3: return Pipes.read(i, r.x1, r.x2)
+        case 4: return Pipes.write(i, r.x1, r.x2)
+        case 120:
+            if let socket = Pipes.socketInfo(i), socket.seqpacket || socket.datagram {
+                return readPacket(i, r, flags: 0, datagram: socket.datagram)
+            }
+            return vectors(r, start: 0) { address, length, _ in Pipes.read(i, address, length) }
+        case 121: return Pipes.writev(i, r.x1, r.x2)
+        default: return .error(22)
+        }
+    }
 
     static func timerRead(_ slot: Int, _ r: UserFrame) -> ResultCode {
         eventIO(r, slot: slot, semaphore: false, count: 0, timer: true)
@@ -5322,14 +5527,10 @@ struct Filesystem {
         return .value(ticket)
     }
 
-    // At fork, publish only after the parent-side copyout succeeds.
-    // pdopenpid returns the new descriptor as a syscall result instead.
-    mutating func installProcess(_ index: Int, uid: UInt64, gid: UInt64, flags: UInt64,
-                                 address: UInt64? = nil) -> ResultCode {
+    mutating func installProcess(_ index: Int, uid: UInt64, gid: UInt64, flags: UInt64) -> ResultCode {
         guard index >= 0 && index < 64 else { return .error(35) }
         for fd in 0..<descriptorLimit where descriptors[fd] == nil {
             guard let slot = Table.available() else { return .error(23) }
-            if let address, !UserSpace.write(address, 4, { $0.put(0, UInt64(fd), width: 4) }) { return .error(14) }
             Table.access {
                 if $0.processes[index] != nil { $0.processes[index]?.opens += 1 }
                 else { $0.processes[index] = ProcessDescription(uid: uid, gid: gid) }
@@ -5341,7 +5542,7 @@ struct Filesystem {
                 hasLimits = true
             }
             Table.access { $0.files[slot]?.processDaemon = flags & 1 != 0 }
-            return .value(UInt64(address == nil ? fd : index + 1))
+            return .value(UInt64(fd))
         }
         return .error(24)
     }
@@ -5468,7 +5669,7 @@ struct Filesystem {
         if case .ksem = file.node { return nil }
         #if NETWORK && LOCAL_SOCKETS
         if case .local(let index, _, _) = file.node,
-           let status = Table.access({ $0.local.datagramEvent(index, writing: writing) }) { return status }
+           let status = Table.access({ $0.local.event(index, writing: writing) }) { return status }
         #endif
         if case .channel(let index, _, _) = file.node {
             let status = Pipes.event(index, writing: writing)
@@ -5601,11 +5802,39 @@ struct Filesystem {
         r.x8 == 3 && waitingFIFO == nil && node(Int(Int32(truncatingIfNeeded: r.x0))) == .console
     }
 
-    func waitingOnPipe(_ r: UserFrame) -> Bool {
+    private func ioNode(_ descriptor: UInt64, held: Int?) -> Node? {
+        if let held { return Table.file(held)?.node }
+        return node(Int(Int32(truncatingIfNeeded: descriptor)))
+    }
+
+    func waitingOnPipe(_ r: UserFrame, held: Int? = nil) -> Bool {
         guard r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 else { return false }
         if waitingFIFO != nil { return true }
-        guard case .channel(let i, _, _) = node(Int(Int32(truncatingIfNeeded: r.x0))) else { return false }
+        guard case .channel(let i, _, _) = ioNode(r.x0, held: held) else { return false }
         return Pipes.socketInfo(i) == nil
+    }
+
+    // Nonblocking flags take precedence. After an unrelated wakeup retry
+    // the I/O first, preserving the original deadline if it still blocks.
+    func shouldBlock(_ r: UserFrame, deadline: inout UInt64?) -> Bool {
+        guard shouldBlock(r) else { return false }
+        if let deadline { return clock_ticks() < deadline }
+        let timeouts: Pipes.Timeouts
+        switch node(Int(Int32(truncatingIfNeeded: r.x0))) {
+        #if NETWORK && LOCAL_SOCKETS
+        case .local(let i, _, _): timeouts = Table.access { $0.local.timeouts(i) }
+        #endif
+        case .channel(let i, _, _): timeouts = Pipes.withTimeouts(i) { $0 }
+        default: return true
+        }
+        let sending = r.x8 == 4 || r.x8 == 28 || r.x8 == 121 || r.x8 == 133
+        let us = sending ? timeouts.send : timeouts.receive
+        if us > 0 {
+            let duration = FileTime(seconds: us / 1_000_000, nanos: us % 1_000_000 * 1000)
+            let now = clock_ticks()
+            deadline = now + min(duration.ticks(SystemInfo.frequency), UInt64.max - now)
+        }
+        return true
     }
 
     // Called only after EAGAIN, before exposing it to userspace. The
@@ -6258,6 +6487,7 @@ struct Filesystem {
         case 27, 28, 29, 31, 32, 105, 118, 133, 134:
             guard let entry = node(fd) else { return .error(9) }
             guard case .channel(let i, _, _) = entry, let socket = Pipes.socketInfo(i) else { return .error(38) }
+            if Pipes.Timeouts.handles(r) { return Pipes.withTimeouts(i) { $0.option(r) } }
             switch r.x8 {
             case 27, 28:
                 guard socket.seqpacket || socket.datagram else { return .error(45) }
@@ -6608,10 +6838,7 @@ struct Filesystem {
                         }
                     }
                 }
-                if case .channel(let i, _, _) = file.node {
-                    if r.x8 == 4 { return Pipes.write(i, r.x1, r.x2) }
-                    return Pipes.writev(i, r.x1, r.x2)
-                }
+                if case .channel(let i, _, _) = file.node { return Self.channelIO(i, r) }
                 if file.node == .random {
                     if r.x8 == 4 { return Self.feedRandom(r.x1, r.x2, 0) }
                     return Self.vectors(r, start: 0, Self.feedRandom)
@@ -6654,10 +6881,7 @@ struct Filesystem {
                 return Table.resize(i, r.x1, uid: uid)
             case 120, 289, 475: // readv, preadv, pread
                 guard file.flags & 3 != 1 else { return .error(9) }
-                if r.x8 == 120, case .channel(let i, _, _) = file.node, let socket = Pipes.socketInfo(i),
-                   socket.seqpacket || socket.datagram {
-                    return Self.readPacket(i, r, flags: 0, datagram: socket.datagram)
-                }
+                if r.x8 == 120, case .channel(let i, _, _) = file.node { return Self.channelIO(i, r) }
                 guard !file.stream else { return .error(r.x8 == 120 ? 45 : 29) }
                 guard r.x8 == 120 || r.x3 <= Int.max else { return .error(22) }
                 var source = file
@@ -6770,7 +6994,7 @@ struct Filesystem {
                     if case .pty(let i, let master) = file.node {
                         return Pseudoterminal.withPair(i) { $0.read(master: master, address: r.x1, length: r.x2) }
                     }
-                    if case .channel(let i, _, _) = file.node { return Pipes.read(i, r.x1, r.x2) }
+                    if case .channel(let i, _, _) = file.node { return Self.channelIO(i, r) }
                     if file.node == .null || file.node == .zero || file.node == .random {
                         return Self.readDevice(file.node, r.x1, r.x2)
                     }
@@ -6910,8 +7134,8 @@ struct Filesystem {
 
 #if NETWORK
 extension Filesystem {
-    func suppressesSignal(_ descriptor: UInt64) -> Bool {
-        switch node(Int(Int32(truncatingIfNeeded: descriptor))) {
+    func suppressesSignal(_ descriptor: UInt64, held: Int? = nil) -> Bool {
+        switch ioNode(descriptor, held: held) {
         case .inet(let index, _, _): return Network.suppressesSignal(index)
         #if LOCAL_SOCKETS
         case .local(let index, _, _): return Table.access { $0.local.suppressesSignal(index) }
@@ -7438,7 +7662,7 @@ extension Filesystem {
         guard Self.canonical(path, target) else { return .error(22) }
         return Table.access { table in
             guard table.live < table.mounts.count, table.nextMount <= Int32.max else { return .error(28) }
-            var entries = table.inodes()
+            var entries = table.inodes(creating: true)
             while let i = entries.next() {
                 guard table.volume[i].reusable(i) else { continue }
                 let id = table.nextMount

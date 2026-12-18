@@ -11,6 +11,7 @@ final class PackagePayload {
 
     static func offset(_ index: Int) -> Int {
         if DataVolume.extents.contains(index) { return DataVolume.offset(index) }
+        precondition(index < DataVolume.inlineEnd && !DataVolume.slots.contains(index))
         return (index < 32 ? index : index - DataVolume.slots.count) << 17
     }
     subscript(_ i: Int) -> UInt8 {
@@ -349,7 +350,7 @@ struct PackagePoolTests {
 
         // Directory link counts track both parents across replacement.
         // Volatile slots resume after the persistent range, even when
-        // all 128 are in use.
+        // the inline region is full.
         precondition(links("/data") == 5)
         directory("/data", ["pkgdb", "cache", "repo"])
         // Count the bytes for each name, including an alias. Changing the
@@ -386,7 +387,9 @@ struct PackagePoolTests {
             precondition(word(40) == free && word(48) == free)
             precondition(word(64) == inodes)
         }
-        checkTmp(0, free: 32, inodes: 128)
+        let total = DataVolume.temporaryCount
+        precondition(total > 1024 && DataVolume.extentBase == 16 << 20)
+        checkTmp(0, free: 32, inodes: UInt64(total))
 
         // Grow across the inline temporary slot using the same cache as
         // /data. Slot 0 must be a valid owner. Neither accounting nor
@@ -404,11 +407,11 @@ struct PackagePoolTests {
         UserSpace.pinned = inline
         UserSpace.borrowed = inline
         precondition(call(480, 4, UInt64(DataVolume.capacity / 2)) == .error(28))
-        checkTmp(18, free: 15, inodes: 126)
+        checkTmp(18, free: 15, inodes: UInt64(total - 2))
         precondition(UserSpace.pinned == inline && UserSpace.borrowed == inline)
         precondition(fs.packageFile(4)!.index == inline && fs.packageFile(4)!.size == 4096)
         precondition(call(480, 4, large) == .value(0))
-        checkTmp(31, free: 1, inodes: 126)
+        checkTmp(31, free: 1, inodes: UInt64(total - 2))
         precondition(UserSpace.pinned == nil && UserSpace.borrowed == nil)
         precondition(call(10, path("/tmp/mapped")) == .value(0) && call(6, 4) == .value(0))
         precondition(call(10, path("/tmp/held")) == .value(0) && call(6, 3) == .value(0))
@@ -417,7 +420,7 @@ struct PackagePoolTests {
             precondition(fs.packageFile(3)!.index == 0)
             UserSpace.memory[256] = 0x42
             precondition(call(476, 3, 256, 1, boundary - 1) == .value(1))
-            checkTmp(2, free: 32, inodes: 127)
+            checkTmp(2, free: 32, inodes: UInt64(total - 1))
             UserSpace.pinned = fs.packageFile(3)!.index
             precondition(call(480, 3, large) == .error(16))
             UserSpace.pinned = nil
@@ -426,7 +429,7 @@ struct PackagePoolTests {
             precondition(UserSpace.memory[257] == 0x42 && UserSpace.memory[258] == 0)
             let file = fs.packageFile(3)!
             precondition(file.volatile && file.size == large && DataVolume.extents.contains(file.index))
-            checkTmp(14, free: 18, inodes: 127)
+            checkTmp(14, free: 18, inodes: UInt64(total - 1))
             UserSpace.pinned = file.index
             UserSpace.modified = file.index
             precondition(call(480, 3, 0) == .error(16))
@@ -434,19 +437,53 @@ struct PackagePoolTests {
             precondition(call(10, path("/tmp/large")) == .value(0))
             precondition(call(475, 3, 257, 1, large - 1) == .value(1) && UserSpace.memory[257] == 0x42)
             precondition(call(6, 3) == .value(0) && fs.temporaryUsage.used == 1)
-            checkTmp(14, free: 18, inodes: 127)
+            checkTmp(14, free: 18, inodes: UInt64(total - 1))
             UserSpace.pinned = nil
             precondition(fs.temporaryUsage.used == 0 && Filesystem.usedBlocks == used)
-            checkTmp(0, free: 32, inodes: 128)
+            checkTmp(0, free: 32, inodes: UInt64(total))
         }
-        for i in 0..<128 {
+        for i in 0..<total {
             precondition(call(136, path("/tmp/d\(i)"), 0o755) == .value(0))
         }
         precondition(call(136, path("/tmp/extra"), 0o755) == .error(28))
-        precondition(links("/tmp") == 130 && fs.temporaryUsage.used == 128)
+        precondition(links("/tmp") == UInt64(total + 2) && fs.temporaryUsage.used == total)
         checkTmp(0, free: 32, inodes: 0)
-        precondition(call(137, path("/tmp/d32")) == .value(0))
-        precondition(links("/tmp") == 129 && fs.temporaryUsage.used == 127)
+        // Reuse a high metadata slot. A symlink and then a regular file
+        // must use separate cache runs with no stale data or attributes.
+        precondition(call(137, path("/tmp/d1024")) == .value(0))
+        precondition(links("/tmp") == UInt64(total + 1) && fs.temporaryUsage.used == total - 1)
+        precondition(call(57, path("test"), path("/tmp/link", 128)) == .value(0))
+        checkTmp(1, free: 31, inodes: 0)
+        precondition(call(58, path("/tmp/link"), 256, 4) == .value(4))
+        precondition(UserSpace.memory[256..<260].elementsEqual("test".utf8))
+        precondition(call(10, path("/tmp/link")) == .value(0))
+        precondition(call(5, path("/tmp/file"), 0x202, 0o600) == .value(3))
+        precondition(call(480, 3, 512) == .value(0))
+        precondition(fs.privateFileSlot(3) == nil)
+        guard let high = fs.packageFile(3) else { preconditionFailure() }
+        precondition(DataVolume.extents.contains(high.index) && high.volatile)
+        let block = high.index - DataVolume.fileCount
+        let word = Filesystem.temporaryWord(block: block, within: 4)
+        precondition(word?.index == DataVolume.records + 1024 && word?.offset == 4)
+        precondition(Filesystem.temporaryWord(block: block, within: 512) == nil)
+        precondition(call(3, 3, 256, 4) == .value(4))
+        precondition(UserSpace.memory[256..<260].allSatisfy { $0 == 0 })
+        func attribute(_ nr: UInt64) -> ResultCode? {
+            fs.call(UserFrame(x0: 3, x1: 1, x2: path("key"), x3: 256, x4: 1, x5: 0, x8: nr))
+        }
+        UserSpace.memory[256] = 91
+        precondition(attribute(371) == .value(1))
+        UserSpace.memory[256] = 0
+        precondition(attribute(372) == .value(1) && UserSpace.memory[256] == 91)
+        UserSpace.pinned = high.index
+        precondition(call(10, path("/tmp/file")) == .value(0) && call(6, 3) == .value(0))
+        precondition(call(5, path("/tmp/new"), 0x202, 0o600) == .error(28))
+        UserSpace.pinned = nil
+        precondition(call(5, path("/tmp/new"), 0x202, 0o600) == .value(3))
+        precondition(attribute(372) == .error(87))
+        precondition(Filesystem.temporaryWord(block: block, within: 4) == nil)
+        precondition(call(6, 3) == .value(0) && call(10, path("/tmp/new")) == .value(0))
+        checkTmp(0, free: 32, inodes: 1)
         precondition(fs.dataUsage.used == 3 && fs.dataUsage.capacity == 131040)
 
         // Statfs counts unlinked files until the last descriptor and

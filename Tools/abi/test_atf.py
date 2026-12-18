@@ -1,5 +1,6 @@
 """Validate case-level comparisons without requiring QEMU or release media."""
 import contextlib
+import csv
 import io
 from pathlib import Path
 import tempfile
@@ -39,6 +40,27 @@ class AtfTests(unittest.TestCase):
             self.lines["mutex:mutexattr2"] = "ATF mutex:mutexattr2 0 passed"
             atf.record("amd64", "freebsd", self.output())
             with self.assertRaisesRegex(ValueError, "Different"):
+                atf.compare()
+
+    def test_report_includes_arch_specific_gaps(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(atf.reference, "CACHE", Path(directory)),
+              patch.object(atf, "CASES", {"one": "a"}),
+              patch.object(atf, "UNPRIVILEGED", {}),
+              contextlib.redirect_stdout(io.StringIO())):
+            for cpu in atf.TESTS:
+                extra = "ident: only_amd64\n" if cpu == "amd64" else ""
+                (Path(directory) / f"atf-inventory-{cpu}.log").write_text(
+                    f"LIST one\nident: a\n{extra}END-LIST\nATF-EXIT 0\n")
+                for kernel in ("freebsd", "swiftbsd"):
+                    atf.record(cpu, kernel, b"ATF one:a 0 passed\n")
+            with atf.matrix().open(newline="") as stream:
+                first, second = csv.DictReader(stream)
+            self.assertEqual(first["freebsd arm64"], "passed")
+            self.assertEqual(second["swiftbsd amd64"], "unselected")
+            self.assertEqual(second["freebsd arm64"], "not_listed")
+            atf.report("arm64", "swiftbsd").write_text('{"one:a":"failed","one:a":"passed"}')
+            with self.assertRaisesRegex(ValueError, "Repeated ATF"):
                 atf.compare()
 
     def test_missing_or_repeated(self):

@@ -130,6 +130,7 @@ struct PackagePayload {
         if DataVolume.extents.contains(index) {
             return DataVolume.offset(index)
         }
+        precondition(index < DataVolume.inlineEnd && !DataVolume.slots.contains(index))
         let slot = index < 32 ? index : index - DataVolume.slots.count
         return slot << 17
     }
@@ -264,7 +265,6 @@ enum UserSpace {
     private static let scratch = high + 4096
     private static let stackTop: UInt64 = 0x0800_0000
     static let trampoline: UInt64 = 0x0700_0000
-    private static let stack = stackTop - (2 << 20)
     static let end = max(stackTop, AnonymousMemory.upperBound)
     private static let block: UInt64 = 2 << 20
     private static let page: UInt64 = 4096
@@ -1297,7 +1297,12 @@ enum UserSpace {
 
     private static func viewIndex(_ index: Int) -> Int {
         #if XFCE
-        // Disk mappings reference resident cache blocks, never inode numbers.
+        // View counters track physical payload slots. Skip both the disk
+        // records and metadata-only tmpfs slots before the extent bank.
+        if index >= DataVolume.fileCount {
+            return DataVolume.extentBase / DataVolume.temporaryBytes + (index - DataVolume.fileCount)
+        }
+        precondition(index < DataVolume.inlineEnd && !DataVolume.slots.contains(index))
         return index < 32 ? index : index - DataVolume.slots.count
         #else
         return index
@@ -1381,6 +1386,9 @@ enum UserSpace {
     // Inline backing can move only if all live aliases are private.
     static func canDetachPrivateViews(_ index: Int) -> Bool {
         guard index >= 0, index < DataVolume.fileCount, !DataVolume.slots.contains(index) else { return false }
+        #if XFCE
+        guard index < DataVolume.inlineEnd else { return false }
+        #endif
         let i = viewIndex(index)
         return unsafe views.borrowed[i] > 0 && views.pages[i] == views.borrowed[i]
     }
@@ -1417,6 +1425,9 @@ enum UserSpace {
     // copying. Movable cache extents and partial tails never enter here.
     static func mapPrivateFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64,
                                size: UInt64, protection: UInt64) -> Bool {
+        #if XFCE
+        guard index < DataVolume.inlineEnd else { return false }
+        #endif
         guard index >= 0, index < DataVolume.fileCount, !DataVolume.slots.contains(index),
               size <= DataVolume.temporaryBytes, offset <= size, length <= size - offset,
               offset & mask == 0, length & mask == 0, length / page <= free,
@@ -1448,6 +1459,12 @@ enum UserSpace {
               pa >= PackagePayload.base, pa < PackagePayload.end else { return nil }
         let offset = Int(pa - PackagePayload.base)
         let index = PackagePayload.index(at: offset)
+        #if XFCE
+        if DataVolume.extents.contains(index) {
+            let within = offset - DataVolume.offset(index) + Int(va & mask)
+            return Filesystem.temporaryWord(block: index - DataVolume.fileCount, within: within)
+        }
+        #endif
         guard index < DataVolume.fileCount, !DataVolume.slots.contains(index) else { return nil }
         return (index, UInt64(offset - PackagePayload.offset(index)) + (va & mask))
     }
@@ -1456,6 +1473,9 @@ enum UserSpace {
                         protection: UInt64, writable: Bool, volatile: Bool) -> Bool {
         let capacity: Int
         if index >= 0 && index < DataVolume.fileCount {
+            #if XFCE
+            guard index < DataVolume.inlineEnd && !DataVolume.slots.contains(index) else { return false }
+            #endif
             capacity = DataVolume.slots.contains(index) ? DataVolume.slotBytes : DataVolume.temporaryBytes
         } else {
             #if XFCE
@@ -2135,9 +2155,13 @@ enum UserSpace {
     // Collect accounting in the loader's existing segment walk. No page
     // table scans are required on a context switch, fork, or getrusage.
     static func loadWithUsage(_ image: ELFImage, _ bytes: Span<UInt8>,
-                           linker: ELFImage? = nil, library: Span<UInt8>? = nil) -> MemoryUsage? {
+                              linker: ELFImage? = nil, library: Span<UInt8>? = nil,
+                              stackLimit: UInt64? = nil) -> MemoryUsage? {
         var memory = MemoryUsage()
-        memory.stack = stackTop - stack
+        let requested = stackLimit ?? ProcessResources.initialStack
+        guard requested <= ProcessResources.maximumStack else { return nil }
+        memory.stack = max(UInt64(InitialStack.maximumBytes), (requested + mask) & ~mask)
+        let stack = stackTop - memory.stack
         memory.mapped(memory.stack + page) // stack plus signal trampoline
         guard let pages = required(image, bytes, linker: false, memory: &memory) else { return nil }
         let codeSize = trampoline_length()
@@ -2532,19 +2556,50 @@ enum UserSpace {
     // writable COW now, before returning to user mode.
     private static let wired: UInt64 = 1 << 58
 
-    static var lockedBytes: UInt64 {
-        var bytes: UInt64 = 0
-        let table = leaves
-        for i in 0..<pageCount(leaves) where RAM.get(table + i * 8) & wired != 0 { bytes += page }
-        #if XFCE && PACKAGES
-        eachPair(table) { pair, _ in
-            for i in 0..<UInt64(512) where RAM.get(pair + i * 8) & wired != 0 { bytes += page }
-        }
-        #endif
-        return bytes
+    static var maxUserWired: UInt64 {
+        get { unsafe frames.maxUserWired }
+        set { unsafe frames.maxUserWired = newValue }
     }
 
-    static func canWire(_ length: UInt64, limit: UInt64) -> Bool {
+    private static func wireCount(_ table: UInt64, additional: Bool = false) -> UInt64 {
+        func include(_ start: UInt64, _ count: UInt64) -> UInt64 {
+            var pages: UInt64 = 0
+            for i in 0..<count {
+                let bits = RAM.get(start + i * 8)
+                if additional ? (bits & wired == 0 && permits(bits, writing: false)) : bits & wired != 0 {
+                    pages += 1
+                }
+            }
+            return pages
+        }
+        var pages = include(table, pageCount(table))
+        #if XFCE && PACKAGES
+        eachPair(table) { pair, _ in pages += include(pair, 512) }
+        #endif
+        return pages
+    }
+
+    static var lockedBytes: UInt64 { wireCount(leaves) * page }
+
+    // The single CPU checks and installs the locks without yielding.
+    // An unlock, unmap, exec or exit may leave a conservative upper bound.
+    // Recount all live page tables only before denying a reservation.
+    private static func canAddWires(_ pages: UInt64) -> Bool {
+        let maximum = maxUserWired
+        guard pages <= maximum else { return false }
+        if unsafe frames.wireUpperBound <= maximum - pages { return true }
+        var actual: UInt64 = 0
+        for i in 0..<Int(pidMax) {
+            let table = base(i)
+            if hasTables(table) { actual += wireCount(table) }
+        }
+        unsafe frames.wireUpperBound = actual
+        return actual <= maximum - pages
+    }
+
+    static func canWireAll() -> Bool { canAddWires(wireCount(leaves, additional: true)) }
+
+    static func canWire(_ length: UInt64, limit: UInt64, additional: UInt64? = nil) -> Bool {
         #if XFCE && PACKAGES
         guard length <= AnonymousMemory.extendedEnd - AnonymousMemory.extendedStart else { return false }
         #else
@@ -2553,7 +2608,8 @@ enum UserSpace {
         let rounded = (length + mask) & ~mask
         // FreeBSD charges the whole requested range at preflight even
         // when some pages are already locked. Locks themselves do not nest.
-        return rounded <= limit && lockedBytes <= limit - rounded
+        return rounded <= limit && rounded / page <= maxUserWired &&
+            lockedBytes <= limit - rounded && canAddWires(additional ?? rounded / page)
     }
 
     private static func wire(_ va: UInt64) {
@@ -2565,6 +2621,7 @@ enum UserSpace {
             // splitWrite consumes the existing reservation, never new quota.
             guard splitWrite(va) else { preconditionFailure() }
         }
+        unsafe frames.wireUpperBound += 1
         RAM.set(leaf, RAM.get(leaf) | wired)
     }
 
@@ -2596,16 +2653,18 @@ enum UserSpace {
         guard !overflow, last <= UInt64.max - mask else { return .error(22) }
         let start = address & ~mask
         let stop = (last + mask) & ~mask
-        guard unlocking || canWire(stop - start, limit: limit) else { return .error(12) }
         if start == stop { return .value(0) }
         guard inTables(start, stop - start) else { return .error(12) }
         // Validate the entire interval before modifying a single page.
         var va = start
+        var additional: UInt64 = 0
         while va < stop {
             let bits = RAM.get(slot(va))
             guard bits != 0 && (unlocking || permits(bits, writing: false)) else { return .error(12) }
+            if bits & wired == 0 { additional += 1 }
             va += page
         }
+        guard unlocking || canWire(stop - start, limit: limit, additional: additional) else { return .error(12) }
         setLocks(start, stop, unlocking: unlocking)
         return .value(0)
     }
@@ -2677,11 +2736,38 @@ enum UserSpace {
         Platform.inImage(pa) || (sealed(pa) && (unsafe frames.shared(frameIndex(pa))))
     }
 
-    static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?,
+    // Changing RLIMIT_STACK adjusts access to the main stack. Keep
+    // contents when shrinking, including COW state inherited across fork.
+    // No frame reservations are needed above the default stack until a
+    // process explicitly asks for more space.
+    static func resizeStack(from old: UInt64, to new: UInt64, usage: inout MemoryUsage) -> Bool {
+        guard old <= ProcessResources.maximumStack, new <= ProcessResources.maximumStack else { return false }
+        let previous = (old + mask) & ~mask
+        let next = (new + mask) & ~mask
+        if previous == next { return true }
+        guard previous <= usage.stack, usage.stack <= ProcessResources.maximumStack else { return false }
+        let grow = max(usage.stack, next) - usage.stack
+        guard grow / page <= free else { return false }
+        let high = min(max(previous, next), usage.stack)
+        let low = min(previous, next)
+        if high > low && !change(stackTop - high, high - low, next > previous ? 3 : 0, stack: true) {
+            return false
+        }
+        if grow > 0 {
+            mapZero(stackTop - next, stackTop - usage.stack, 3)
+            flush_tlb()
+            usage.stack = next
+            usage.mapped(grow)
+        }
+        return true
+    }
+
+    static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?, stack: Bool = false,
                        failure: (UInt64) -> Void = { _ in }, committed: (UInt64) -> Void = { _ in },
                        removed: (Bool) -> Void = { _ in }) -> Bool {
         #if !XFCE || !PACKAGES
-        guard address < AnonymousMemory.upperBound, count <= AnonymousMemory.upperBound - address else { return false }
+        guard stack || (address < AnonymousMemory.upperBound && count <= AnonymousMemory.upperBound - address)
+        else { return false }
         #endif
         // FreeBSD vm_map_delete skips holes. A previous partial unmap may
         // have returned one or more whole slices to the pair pool.
@@ -2716,7 +2802,7 @@ enum UserSpace {
                 accessible(address, count, writing: true)
         }
         #if XFCE
-        if address < AnonymousMemory.highStart && limit > trampoline { return false }
+        if !stack && address < AnonymousMemory.highStart && limit > trampoline { return false }
         #endif
         var va = address
         var newBytes: UInt64 = 0

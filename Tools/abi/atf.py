@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run unmodified ATF programs from the FreeBSD release on two kernels."""
 import argparse
+import csv
 import hashlib
 import io
 import json
@@ -27,9 +28,11 @@ TESTS = {
 WAIT_VARIANTS = ("waitpid waitid wait3 wait4 wait6 waitpid_options waitid_options "
                  "wait3_options wait4_options wait6_options")
 LIBC = {
+    "listen": "listen_err listen_low_port",
+    "queue": "slist_test stailq_test",
     "errno": "errno_basic",
     "cpuset": "newset transient",
-    "mlock": "mlock_clip mlock_limits munlock_unlocked",
+    "mlock": "mlock_clip mlock_err mlock_limits mlock_mmap mlock_nested mlock_unaligned munlock_unlocked",
     "mmap": "mmap_loan mmap_err mmap_prot_1 mmap_prot_2 mmap_prot_3 mmap_truncate mmap_va0",
     "msync": "msync_err msync_async msync_sync msync_invalidate",
     "connect": "connect_foreign_family connect_low_port",
@@ -49,7 +52,7 @@ LIBC = {
     "msgsnd": "msgsnd_block msgsnd_count msgsnd_err msgsnd_nonblock msgsnd_perm",
     "getrusage": "getrusage_err getrusage_sig getrusage_utime_back",
     "getitimer": "getitimer_empty getitimer_err setitimer_basic setitimer_err setitimer_old",
-    "setrlimit": "setrlimit_basic setrlimit_current setrlimit_err setrlimit_fsize setrlimit_nofile_1 setrlimit_nofile_2",
+    "setrlimit": "setrlimit_basic setrlimit_current setrlimit_err setrlimit_fsize setrlimit_memlock setrlimit_nofile_1 setrlimit_nofile_2",
     "mkfifo": "mkfifo_block mkfifo_err mkfifo_nonblock mkfifo_stat",
     "getcontext": "getcontext_err setcontext_err setcontext_link",
     "ucontext": "ucontext_basic",
@@ -127,6 +130,17 @@ LIBC_SETJMP = {
     "threadjmp": "setjmp _setjmp sigsetjmp_save sigsetjmp_nosave",
 }
 LIBC_GEN = {
+    "getentropy": "getentropy_count getentropy_fault getentropy_sizes",
+    "opendir": "opendir_ok fdopendir_ok fdopendir_ebadf fdopendir_enotdir opendir_fifo",
+    "dir": "seekdir_basic",
+    "dir2": "telldir_after_seekdir telldir_at_end_of_block",
+    "ftok": "ftok_err ftok_link",
+    "getcwd": "getcwd_err getcwd_fts",
+    "popen": "popen_all_modes_test popen_rmodes_test popen_wmodes_test popen_rwmodes_test",
+    "realpath": "realpath_basic realpath_huge realpath_symlink",
+    "realpath2": "realpath_null realpath_empty realpath_buffer_overflow realpath_empty_symlink",
+    "ttyname": "ttyname_err ttyname_r_err ttyname_r_stdin ttyname_stdin",
+    "scandir": "scandir_test fdscandir_test scandirat_test scandir_none scandir_error",
     "alarm": "alarm_basic alarm_fork alarm_previous",
     "nice": "nice_priority nice_root nice_thread",
     "libc_cpuset": "cpuset_err cpuset_set cpuset_size",
@@ -259,7 +273,9 @@ KERN_PROCESS = {
     "unix_stream": (
         "getpeereid connected_writability unconnected_writability peershutdown_readability "
         "peershutdown_writability peerclosed_writability_level peerclosed_writability_edge "
-        "ourshutdown_kevent send_0"
+        "full_writability_kevent full_writability_poll full_writability_select "
+        "peershutdown_wakeup_kevent peershutdown_wakeup_poll peershutdown_wakeup_select "
+        "ourshutdown_kevent send_0 SO_SNDTIMEO"
     ),
     "unix_passfd_stream": (
         "simple_send_fd simple_send_fd_msg_cmsg_cloexec simple_send_fd_msg_cmsg_clofork two_files "
@@ -290,7 +306,7 @@ KERN_PROCESS = {
     "kill_zombie": "kill_zombie",
     "sigaltstack": "ss_onstack",
     "waitpid_nohang": "waitpid_nohang",
-    "pdrfork": "einval rfspawn",
+    "pdrfork": "child_gets_no_pidfd einval rfprocdesc rfspawn",
     "pdwait": ("basic capsicum enotcap ebadf twice efault1 efault2 efault3 einval "
                "pdwait_after_waitpid pdkill_after_pdwait"),
     "procdesc": ("pddupfd_basic pdopenpid_basic pdopenpid_cloexec pdopenpid_einval pdopenpid_emfile "
@@ -322,6 +338,7 @@ if len(CASES) != sum(len(group) for _, group in GROUPS):
 
 # Respect the require.user metadata when invoking ATF without Kyua.
 UNPRIVILEGED = {
+    "realpath2": "realpath_partial",
     "nice": "nice_err",
     "posix_spawn": "posix_spawnp_eacces",
     "fcntlflags": "creat_directory_permissions",
@@ -334,7 +351,7 @@ UNPRIVILEGED = {
     "mknod": "mknod_perm",
     "mkdir": "mkdir_perm",
     "unlink": "unlink_perm",
-    "setrlimit": "setrlimit_nproc setrlimit_perm",
+    "setrlimit": "setrlimit_nproc setrlimit_perm setrlimit_stack",
     "setuid": "setuid_perm",
     "truncate": "ftruncate_err truncate_err",
     "o_search": ("o_search_perm1 o_search_perm2 o_search_unpriv_flag1 o_search_unpriv_flag2 "
@@ -442,8 +459,15 @@ def record(cpu, kernel, data):
     report(cpu, kernel).write_text(json.dumps(rows, indent=2, sort_keys=True) + "\n")
 
 
+def unique_rows(pairs):
+    rows = dict(pairs)
+    if len(rows) != len(pairs):
+        raise ValueError("Repeated ATF case in saved report")
+    return rows
+
+
 def compare():
-    runs = {(cpu, kernel): json.loads(report(cpu, kernel).read_text())
+    runs = {(cpu, kernel): json.loads(report(cpu, kernel).read_text(), object_pairs_hook=unique_rows)
             for cpu in TESTS for kernel in ("swiftbsd", "freebsd")}
     names = case_names()
     if any(run.keys() != names for run in runs.values()):
@@ -460,6 +484,34 @@ def compare():
             continue
         raise ValueError(f"Different ATF results for {name} {values}")
     print(f"Compared {len(names)} ATF cases on both CPUs and both kernels")
+    return runs
+
+
+def matrix():
+    """Include gaps from the raw release listings, even across different architectures."""
+    runs = compare()
+    selected = case_names()
+    names = set(selected)
+    listed = {}
+    for cpu in TESTS:
+        path = reference.CACHE / f"atf-inventory-{cpu}.log"
+        raw = path.read_bytes()
+        if b"ATF-EXIT 0" not in raw.splitlines():
+            raise ValueError(f"Incomplete inventory {path}")
+        # Re-parse against the current selection. A previous summary can
+        # still have the right total after swapping two case names.
+        listed[cpu] = selected.union(inventory(raw)["unselected"])
+        names.update(listed[cpu])
+    path = reference.CACHE / "atf-matrix.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["Program", "Case", *(f"{kernel} {cpu}" for cpu, kernel in runs)])
+        for name in sorted(names):
+            statuses = [rows.get(name, "unselected" if name in listed[cpu] else "not_listed")
+                        for (cpu, _), rows in runs.items()]
+            writer.writerow([*name.split(":", 1), *statuses])
+    print(f"Wrote {len(names)} distinct cases in {len(CASES)} enrolled programs to {path}")
+    return path
 
 
 def filename(name):
@@ -523,7 +575,10 @@ def driver(prefix, *, ufs=False):
              '        esac',
              '        case "$prog:$name" in',
              '            msgget:msgget_limit) ;;',
-             f'            msg*|setrlimit:setrlimit_fsize) {prefix}/atf-"$prog" "${{name}}:cleanup" || exit 2 ;;',
+             # These page-locking tests temporarily raise vm.max_user_wired.
+             '            msg*|setrlimit:setrlimit_fsize|setrlimit:setrlimit_memlock|'
+             'mlock:mlock_err|mlock:mlock_mmap|mlock:mlock_nested|mlock:mlock_unaligned)',
+             f'                {prefix}/atf-"$prog" "${{name}}:cleanup" || exit 2 ;;',
              # FreeBSD 15.2 posixshm_test has no cleanup hooks. It uses
              # /$TMPDIR/tmp.XXXXXX%d in the shared memory namespace.
              # Deleting the working directory leaves these names live.
@@ -727,15 +782,18 @@ def stock(cpu, directory, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("build", "fetch", "stock", "run", "compare", "inventory"))
+    parser.add_argument("mode", choices=("build", "fetch", "stock", "run", "compare", "inventory", "matrix"))
     parser.add_argument("cpu", choices=TESTS, nargs="?")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--accel", choices=("hvf", "tcg", "auto"), default="auto")
     args, rest = parser.parse_known_args()
-    if args.mode == "compare":
+    if args.mode in ("compare", "matrix"):
         if args.cpu or rest:
-            parser.error("compare reads the four saved result files")
-        compare()
+            parser.error(f"{args.mode} reads the saved result files")
+        if args.mode == "matrix":
+            matrix()
+        else:
+            compare()
         return
     cpu = args.cpu
     if not cpu:

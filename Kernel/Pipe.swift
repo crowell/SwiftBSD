@@ -4,7 +4,12 @@
 // endpoints have lost their last reference (including inherited references).
 enum Pipes {
     private typealias QueueBytes = InlineArray<32768, UInt8>
-    static let socketCapacity: UInt64 = 16384
+    static let socketCapacity = DescriptorCapacity.socketBuffer
+    struct Timeouts {
+        // SO_SNDTIMEO and SO_RCVTIMEO are per socket. Zero means no deadline.
+        var send: UInt64 = 0 // microseconds
+        var receive: UInt64 = 0
+    }
     static let maxStreamBuffer = UInt64(MemoryLayout<QueueBytes>.size)
     private struct Endpoint {
         var references = 0
@@ -27,6 +32,7 @@ enum Pipes {
         var drains: UInt64 = 0
         var head = 0
         var used = 0
+        var timeouts = Timeouts()
         var sendLimit = UInt32(socketCapacity)
         var limit = Int(socketCapacity)
         // Changing a stream high-water mark must not reinterpret wrapped
@@ -112,6 +118,7 @@ enum Pipes {
                     entries[j].records = 0
                     entries[j].receiveClosed = false
                     entries[j].used = 0
+                    entries[j].timeouts = Timeouts()
                     entries[j].sendLimit = UInt32(socketCapacity)
                     entries[j].limit = Int(socketCapacity)
                     entries[j].head = 0
@@ -236,6 +243,10 @@ enum Pipes {
             let count = entries[index].used
             return (UInt64(count), count > 0, eof, entries[index].arrivals)
         }
+    }
+
+    static func withTimeouts<T>(_ index: Int, _ body: (inout Timeouts) -> T) -> T {
+        access { body(&$0[index].timeouts) }
     }
 
     static func sendLimit(_ index: Int, _ limit: UInt64) {

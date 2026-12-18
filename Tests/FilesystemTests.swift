@@ -652,6 +652,25 @@ struct FSTests {
         precondition(call(209, 2000, 2) == .value(2) && revents(0) == 0x51 && revents(1) == 0x10)
         precondition(call(575, 3, .max) == .value(0))
 
+        // Retry a vectored read after replacing the fd with a nonblocking
+        // pipe. The waiter owns one reference across any number of retries.
+        precondition(call(542, 3000, 0) == .value(0))
+        let readv = frame(120, 3, 3000, 1)
+        for i in 0..<16 { UserSpace.memory[3000 + i] = i == 0 || i == 8 ? 1 : 0 }
+        var pinned: Int?, timeout: UInt64?
+        precondition(fs.call(readv) == .error(35))
+        precondition(fs.waitForIO(readv, held: &pinned, deadline: &timeout))
+        guard let slot = pinned else { preconditionFailure() }
+        precondition(call(6, 3) == .value(0) && call(542, 4000, 4) == .value(0))
+        precondition(fs.resumeIO(slot, readv, uid: 0, pid: 1) == .error(35))
+        precondition(fs.waitForIO(readv, held: &pinned, deadline: &timeout) && pinned == slot)
+        precondition(call(4, 4, 1000, 1) == .value(1))
+        precondition(fs.resumeIO(slot, readv, uid: 0, pid: 1) == .value(1))
+        Filesystem.releaseIO(slot)
+        precondition(call(3, 4, 1000, 1) == .value(0))
+        precondition(fs.call(readv) == .error(35) && !fs.shouldBlock(readv))
+        precondition(call(575, 3, .max) == .value(0))
+
         // Fill the shared description table without exhausting this
         // process's fd slots. Failed creates must leave no inode behind.
         for _ in 0..<100 { precondition(Filesystem.executable(path("/bin/sh"))) }
@@ -1079,14 +1098,14 @@ struct FSTests {
         // description while another thread closes and reuses descriptor 3.
         spec(0, 0, 5000000)
         precondition(fs.call(frame(587, 3, 0, 256, .max)) == .error(14))
-        guard let held = fs.timerSlot(read) else { preconditionFailure() }
-        var deadline: UInt64?
-        precondition(Filesystem.timerWait(held, retain: true, deadline: &deadline) && deadline == 5000)
+        var deadline: UInt64?, timer: Int?
+        precondition(fs.waitForIO(read, held: &timer, deadline: &deadline) && deadline == 5000)
+        guard let held = timer else { preconditionFailure() }
         precondition(fs.call(frame(6, 3)) == .value(0))
         precondition(fs.call(frame(585, 5, 0x100004)) == .value(3))
         SystemInfo.monotonicTicks += 5000
-        precondition(Filesystem.timerRead(held, read) == .value(8) && UserSpace.word(512) == 1)
-        Filesystem.releaseTimer(held)
+        precondition(fs.resumeIO(held, read, uid: 0, pid: 1) == .value(8) && UserSpace.word(512) == 1)
+        Filesystem.releaseIO(held)
         precondition(fs.call(read) == .error(35))
         fs.onExec()
         precondition(fs.call(read) == .error(9))

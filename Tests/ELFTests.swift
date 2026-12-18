@@ -26,7 +26,7 @@ func cpu_random() -> UInt64 {
 enum UserSpace {
     static let loads = Mutex(0)
     static func loadWithUsage(_ image: ELFImage, _ bytes: Span<UInt8>,
-                     linker: ELFImage? = nil, library: Span<UInt8>? = nil) -> MemoryUsage? {
+                     linker: ELFImage? = nil, library: Span<UInt8>? = nil, stackLimit: UInt64? = nil) -> MemoryUsage? {
         loads.withLock { $0 += 1 }
         precondition(!bytes.isEmpty && image.entry < ELFImage.linkerBase)
         guard image.interpreted else { return linker == nil && library == nil ? MemoryUsage() : nil }

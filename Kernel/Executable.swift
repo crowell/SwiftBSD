@@ -13,18 +13,19 @@ struct Executable {
         return loadELF(bytes, directLinker: false) { World.withFile("/libexec/ld-elf.so.1", $0) ?? nil }
     }
 
-    static func loadELF(_ bytes: Span<UInt8>, directLinker: Bool,
+    static func loadELF(_ bytes: Span<UInt8>, directLinker: Bool, stackLimit: UInt64? = nil,
                         lookup: ((Span<UInt8>) -> Executable?) -> Executable?) -> Executable? {
         guard let image = ELFImage.parse(bytes, machine: Platform.machine, linker: directLinker),
               let canary = StackCanary(using: cpu_random) else { return nil }
         if !image.interpreted {
-            guard let memory = UserSpace.loadWithUsage(image, bytes) else { return nil }
+            guard let memory = UserSpace.loadWithUsage(image, bytes, stackLimit: stackLimit) else { return nil }
             return Executable(image: image, start: image.entry, canary: canary, memory: memory)
         }
         return lookup { linker -> Executable? in
             guard let rtld = ELFImage.parse(linker, machine: Platform.machine, linker: true,
                                             highLinker: image.interpreterBase == ELFImage.highLinkerBase),
-                  let memory = UserSpace.loadWithUsage(image, bytes, linker: rtld, library: linker) else { return nil }
+                  let memory = UserSpace.loadWithUsage(image, bytes, linker: rtld, library: linker,
+                                                       stackLimit: stackLimit) else { return nil }
             return Executable(image: image, start: rtld.entry, canary: canary, memory: memory)
         }
     }

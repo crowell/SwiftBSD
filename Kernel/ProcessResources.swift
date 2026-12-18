@@ -13,6 +13,12 @@ struct ProcessResources {
     private var processes = Limit(ProcessCapacity.count)
     private var fileSize = Limit(UInt64(Int64.max))
     var fileSizeLimit: UInt64 { fileSize.current }
+    // The main stack grows down from 128 MiB. The trampoline at
+    // 112 MiB and all anonymous mappings stay outside this reservation.
+    static let initialStack: UInt64 = 2 << 20
+    static let maximumStack: UInt64 = 8 << 20
+    private var stack = Limit(ProcessResources.maximumStack)
+    var stackLimit: UInt64 { stack.current }
     private var locked = Limit(ProcessResources.ceiling(6)!)
     var lockLimit: UInt64 { locked.current }
     #if arch(x86_64)
@@ -86,6 +92,7 @@ struct ProcessResources {
     private var classLength = 0
 
     init() {
+        stack.current = Self.initialStack
         let name = "default".utf8Span.span
         for i in 0..<name.count { loginClass[i] = name[i] }
         classLength = name.count
@@ -190,7 +197,7 @@ struct ProcessResources {
         case 15: return 8 * 16384       // pipe queues
         #endif
         case 2: return 32 << 20
-        case 3: return 2 << 20
+        case 3: return maximumStack
         case 7: return ProcessCapacity.count
         case 8: return UInt64(DescriptorCapacity.perProcess)
         case 13: return 32 // shared kqueue pool
@@ -200,12 +207,14 @@ struct ProcessResources {
         }
     }
 
-    private mutating func limit(_ r: UserFrame, uid: UInt64) -> ResultCode {
+    private mutating func limit(_ r: UserFrame, uid: UInt64,
+                                resizeStack: (UInt64, UInt64) -> Bool) -> ResultCode {
         let key = r.x0 & 0xffff_ffff
         guard let ceiling = Self.ceiling(key) else { return .error(22) }
         let old: Limit
         switch key {
         case 1: old = fileSize
+        case 3: old = stack
         case 6: old = locked
         case 7: old = processes
         case 8: old = descriptors
@@ -229,6 +238,9 @@ struct ProcessResources {
         next.current = max(floor, min(current, next.maximum))
         switch key {
         case 1: fileSize = next
+        case 3:
+            guard old.current == next.current || resizeStack(old.current, next.current) else { return .error(12) }
+            stack = next
         case 6: locked = next
         case 7: processes = next
         case 8: descriptors = next
@@ -238,7 +250,8 @@ struct ProcessResources {
         return .value(0)
     }
 
-    mutating func call(_ r: UserFrame, pid: UInt64, uid: UInt64) -> ResultCode? {
+    mutating func call(_ r: UserFrame, pid: UInt64, uid: UInt64,
+                       resizeStack: (UInt64, UInt64) -> Bool = { _, _ in false }) -> ResultCode? {
         switch r.x8 {
         case 44: return configureProfile(r)
         case 89: return .value(descriptors.current) // getdtablesize
@@ -249,7 +262,7 @@ struct ProcessResources {
             return .value(r.x8 == 332 ? UInt64(maximum) : 0)
         case 581: return .value(0) // sched_getcpu, CPU 0 is the only online processor
         case 96, 100: return priority(r, pid: pid, uid: uid)
-        case 194, 195: return limit(r, uid: uid)
+        case 194, 195: return limit(r, uid: uid, resizeStack: resizeStack)
         case 523:
             guard r.x1 > classLength else { return .error(34) } // ERANGE
             return UserSpace.write(r.x0, UInt64(classLength + 1)) { bytes in

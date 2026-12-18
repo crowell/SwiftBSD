@@ -44,6 +44,11 @@ extension Span where Element == UInt8 {
 
 enum UserSpace {
     static let pidMax: UInt64 = 17
+    private static let wireLimit = Mutex<UInt64>(512)
+    static var maxUserWired: UInt64 {
+        get { wireLimit.withLock { $0 } }
+        set { wireLimit.withLock { $0 = newValue } }
+    }
     private static let page = Mutex([UInt8](repeating: 0, count: 4096))
     static func read<T>(_ va: UInt64, _ count: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         guard va > 0, va < 4096, count <= 4096 - va else { return nil }
@@ -83,6 +88,17 @@ struct SystemInfoTests {
             UserSpace.put(64, 96)
             return UserFrame(x0: 256, x1: n, x2: 128, x3: 64, x8: 570)
         }
+        var wire = named("vm.max_user_wired")
+        wire.x4 = 512
+        wire.x5 = 8
+        UserSpace.put(512, 42)
+        precondition(SystemInfo.sysctl(wire, uid: 1000) == .error(1))
+        precondition(SystemInfo.sysctl(wire, uid: 0) == .value(0))
+        precondition(UserSpace.word(128) == 512 && UserSpace.word(64) == 8)
+        wire.x5 = 4
+        precondition(SystemInfo.sysctl(wire, uid: 0) == .error(22))
+        precondition(SystemInfo.sysctl(named("vm.max_user_wired"), uid: 1000) == .value(0))
+        precondition(UserSpace.word(128) == 42)
         for name in ["security.bsd.map_at_zero", "security.jail.jailed", "security.jail.vnet", "hw.bus.devctl_queue"] {
             let r = named(name)
             UserSpace.put(128, .max)

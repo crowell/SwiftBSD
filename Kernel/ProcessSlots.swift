@@ -35,6 +35,7 @@ enum MessageCapacity {
 typealias InotifySlots<Element> = InlineArray<33, Element>
 
 enum DescriptorCapacity {
+    static let socketBuffer: UInt64 = 16384
     static let events = InotifySlots<UInt8>(repeating: 0).count - 1
     static let perProcess = DescriptorSlots<UInt8>(repeating: 0).count
     static let system = OpenFileSlots<UInt8>(repeating: 0).count

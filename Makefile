@@ -150,7 +150,7 @@ single-user-uefi:
 smoke-init-uefi:
 	$(MAKE) -f Arch/uefi/Makefile smoke-init
 
-.build/test-Pipe: Tests/PipeTests.swift Kernel/Pipe.swift | .build
+.build/test-Pipe: Tests/PipeTests.swift Kernel/Pipe.swift Kernel/ProcessSlots.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 
 # Submakes share x86_64 artifacts, so finish each boot before the next.

@@ -499,6 +499,7 @@ struct SystemInfo {
         case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
         case guest = 0x1040a
+        case maxUserWired = 0x20403
         case swapTotal = 0x20400, swapCount = 0x20401, swapInfo = 0x20402, firstSwap = 0x204020000
         case inotifyEvents = 0x0003_0401_0400
         case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
@@ -520,6 +521,7 @@ struct SystemInfo {
         #endif
         case racct = 0x0001_0406_0400
         case devctlQueue = 0x0006_0401_0400
+        case localSendSpace = 0x0004_0001_0001_0400, localReceiveSpace
         #if NETWORK
         case inet = 0x0001_0405_0400
         case fibs = 0x0004_0400
@@ -585,6 +587,8 @@ struct SystemInfo {
         func withName<T>(_ body: (String) -> T) -> T {
             switch self {
             case .console: body("kern.console")
+            case .localSendSpace: body("net.local.stream.sendspace")
+            case .localReceiveSpace: body("net.local.stream.recvspace")
             case .guest: body("kern.vm_guest")
             #if MAC_BIBA
             case .biba: body("security.mac.biba")
@@ -630,6 +634,7 @@ struct SystemInfo {
             case .smpThreads: body("kern.smp.threads_per_core")
             case .smpCores: body("kern.smp.cores")
             case .ncpu: body("hw.ncpu")
+            case .maxUserWired: body("vm.max_user_wired")
             case .swapTotal: body("vm.swap_total")
             case .swapCount: body("vm.nswapdev")
             case .swapInfo: body("vm.swap_info")
@@ -691,6 +696,8 @@ struct SystemInfo {
         }
 
         static func named(_ name: Span<UInt8>) -> Key? {
+            if Key.localSendSpace.withName({ name.equals($0) }) { return .localSendSpace }
+            if Key.localReceiveSpace.withName({ name.equals($0) }) { return .localReceiveSpace }
             #if NETWORK
             if Key.fibs.withName({ name.equals($0) }) { return .fibs }
             if Key.currentFib.withName({ name.equals($0) }) { return .currentFib }
@@ -722,6 +729,7 @@ struct SystemInfo {
             if Key.inotifyEvents.withName({ name.equals($0) }) { return .inotifyEvents }
             if Key.rootMountHold.withName({ name.equals($0) }) { return .rootMountHold }
             if Key.localBase.withName({ name.equals($0) }) { return .localBase }
+            if name.equals("vm.max_user_wired") { return .maxUserWired }
             if name.equals("vm.swap_total") { return .swapTotal }
             if name.equals("vm.nswapdev") { return .swapCount }
             if name.equals("vm.swap_info") { return .swapInfo }
@@ -804,7 +812,7 @@ struct SystemInfo {
             case .cpuSetMinimum, .macVersion: body(6, "IU")
             case .macLabeled, .swapTotal: body(9, "QU")
             case .availPages: body(7, "L")
-            case .physMem, .realMem: body(8, "LU")
+            case .physMem, .realMem, .maxUserWired, .localSendSpace, .localReceiveSpace: body(8, "LU")
             case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
             case .jailID, .jailParent, .jailChildren, .jailChildLimit: body(2, "I")
@@ -864,7 +872,7 @@ struct SystemInfo {
         if (key == .ifoff || key.ifoffSetting) && MACInterface.active == nil { return .error(2) }
         if !translate && r.x4 != 0 {
             guard query == 0 else { return .error(1) }
-            if key.ifoffSetting {
+            if key.ifoffSetting || key == .maxUserWired {
                 guard uid == 0 else { return .error(1) }
             } else if key != .devname { // devname takes a device number as input
                 guard uid == 0, let expected = key.fixedSetting else { return .error(1) }
@@ -920,7 +928,7 @@ struct SystemInfo {
                     if bytes.count >= 4 {
                         switch key {
                         case .jailID, .jailPath: bytes[2] = 8; bytes[3] = 0x80 // CTLFLAG_RDTUN
-                        case .jailName, .jailHostname, .jailPersist, .jailChildLimit, .jailIPv4, .jailIPv6:
+                        case .maxUserWired, .jailName, .jailHostname, .jailPersist, .jailChildLimit, .jailIPv4, .jailIPv6:
                             bytes[3] = 0xc0
                         default: bytes[3] = key.fixedSetting != nil || key.ifoffSetting ? 0xc0 : 0x80
                         }
@@ -954,6 +962,13 @@ struct SystemInfo {
             }
             if r.x4 != 0, case .value = result { MACInterface.active = policy }
             return result
+        case .maxUserWired:
+            let old = number(UserSpace.maxUserWired, 8)
+            guard case .value = old, r.x4 != 0 else { return old }
+            guard r.x5 == 8 else { return .error(22) }
+            guard let next = UserSpace.read(r.x4, 8, { $0.littleWord(at: 0) }) else { return .error(14) }
+            UserSpace.maxUserWired = next
+            return old
         case .swapTotal: return number(SwapDevice.active ? UInt64(SwapDevice.blocks) * 4096 : 0, 8)
         case .swapCount: return number(SwapDevice.active ? 1 : 0)
         case .swapInfo: return .error(22) // the handler requires an index
@@ -1014,6 +1029,7 @@ struct SystemInfo {
             return number(key.fixedSetting ?? 0)
         #endif
         case .inotifyEvents: return number(UInt64(DescriptorCapacity.events))
+        case .localSendSpace, .localReceiveSpace: return number(DescriptorCapacity.socketBuffer, 8)
         case .rootMountHold: return string("")
         case .localBase: return string("/usr/local")
         case .secureLevel: return number(0xffff_ffff) // -1, securelevels disabled

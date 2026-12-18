@@ -32,7 +32,7 @@ struct Scheduler {
         var alternate = SignalState.AlternateStack()
         var saved: SignalState.Mask?
         var processWait: Filesystem.ProcessHold?
-        var timerRead: Int?
+        var blockedIO: Int?
         var sending: SendFile?
         var waitingFIFO: Int?
         var pending = PendingSignals()
@@ -79,7 +79,7 @@ struct Scheduler {
         var cursor = 0
         var realtimeOrder: UInt64 = 0
         var processWait: Filesystem.ProcessHold?
-        var timerRead: Int?
+        var blockedIO: Int?
         var sending: SendFile?
         #if RACCT
         var threadLimit: UInt64?
@@ -99,7 +99,7 @@ struct Scheduler {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
                        fastBlock: process.signals.fastBlock, alternate: process.signals.alternate, saved: process.signals.saved,
-                       processWait: processWait, timerRead: timerRead, sending: sending,
+                       processWait: processWait, blockedIO: blockedIO, sending: sending,
                        waitingFIFO: process.fs.waitingFIFO,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
                        name: threadName, priority: process.resources.scheduling, realtimeOrder: realtimeOrder,
@@ -121,7 +121,7 @@ struct Scheduler {
                 process.signals.alternate = newValue.alternate
                 process.signals.saved = newValue.saved
                 processWait = newValue.processWait
-                timerRead = newValue.timerRead
+                blockedIO = newValue.blockedIO
                 sending = newValue.sending
                 process.fs.waitingFIFO = newValue.waitingFIFO
                 process.signals.pending = newValue.pending
@@ -312,11 +312,33 @@ struct Scheduler {
         }
     }
 
+    // Only the active task mutates a file table on this single CPU. Publish
+    // before switching tasks, splitting the table, or inspecting a peer.
+    // This avoids a full table copy on every operation within a slice.
+    private mutating func publishFiles(_ task: borrowing Task) {
+        var members = task.process.fs.fileGroup & ~(1 << (task.process.pid - 1))
+        while members != 0 {
+            let i = members.trailingZeroBitCount
+            members &= members - 1
+            slots[i]!.process.fs.shareFiles(from: task.process.fs)
+        }
+    }
+
+    private mutating func leaveFiles(_ pid: UInt64, group: UInt64) {
+        var members = group & ~(1 << (pid - 1))
+        let remaining = members.nonzeroBitCount > 1 ? members : 0
+        while members != 0 {
+            let i = members.trailingZeroBitCount
+            members &= members - 1
+            slots[i]!.process.fs.fileGroup = remaining
+        }
+    }
+
     private mutating func fork(_ parent: inout Task) -> ResultCode {
         let syscall = parent.frame.x8
         let descriptor = syscall == 518 || syscall == 600
         let flags = parent.frame.x1 & 0xffff_ffff
-        var empty = false, detached = false, spawning = false
+        var empty = false, detached = false, spawning = false, sharing = false
         if syscall == 251 || syscall == 600 {
             var rf = (descriptor ? parent.frame.x2 : parent.frame.x0) & 0xffff_ffff
             let copy: UInt64 = 4, proc: UInt64 = 16, nowait: UInt64 = 64, clear: UInt64 = 4096
@@ -337,17 +359,18 @@ struct Scheduler {
             empty = rf & clear != 0
             detached = rf & nowait != 0
             if rf & proc == 0 {
-                // The calling process already owns a private descriptor
-                // table and address space. RFCFDG also resets the umask.
-                if empty {
+                if parent.process.fs.fileGroup != 0 && rf & (copy | clear) != 0 {
+                    publishFiles(parent)
+                    leaveFiles(parent.process.pid, group: parent.process.fs.fileGroup)
+                    parent.process.fs.copyFiles(empty: empty)
+                } else if empty {
                     parent.process.fs.clearDescriptors()
                     terminalEvents(&parent)
                     wakeIO()
                 }
                 return .value(0)
             }
-            // RFPROC alone requires sharing both the cwd and descriptor table.
-            if rf & (copy | clear) == 0 { return .error(45) }
+            sharing = rf & (copy | clear) == 0
         }
         if descriptor {
             guard flags & ~15 == 0 else { return .error(22) }
@@ -373,21 +396,20 @@ struct Scheduler {
         if let i = UserSpace.firstAvailableTableSlot(candidates) {
             let prepared = spawning ? UserSpace.reserveProcess(i) : UserSpace.clone(into: i)
             guard prepared else { return .error(12) }
-            // Copy out after cloning the address space, before acquiring
-            // any inherited references. Install in the parent only.
-            var updated: Filesystem?
+            var child = Task(process: parent.process, frame: parent.frame)
+            var returnedFD: UInt64?
             if descriptor {
                 let ids = parent.process.credentials
-                var fs = parent.process.fs
-                let result = fs.installProcess(i, uid: ids.realUID, gid: ids.realGID,
-                                               flags: flags, address: parent.frame.x0)
-                if case .error = result {
+                let result = parent.process.fs.installProcess(i, uid: ids.realUID, gid: ids.realGID, flags: flags)
+                guard case .value(let fd) = result else {
                     UserSpace.destroy(i)
                     return result
                 }
-                updated = fs
+                returnedFD = fd
             }
-            var child = Task(process: parent.process, frame: parent.frame)
+            if sharing {
+                parent.process.fs.fileGroup |= (1 << (pid - 1)) | (1 << i)
+            }
             #if RACCT
             child.threadLimit = parent.threadLimit
             #endif
@@ -411,13 +433,12 @@ struct Scheduler {
             child.subtree = parent.isReaper && pid != root + 1 ? UInt64(i + 1) : parent.subtree
             child.process.ppid = detached ? child.reaper : pid
             child.process.pid = UInt64(i + 1)
-            if let updated {
-                parent.process.fs = updated
+            if descriptor {
                 child.hasDescriptor = true
                 child.waitByPID = !detached && flags & 4 == 0 // PD_NOWAITPID
             }
             if child.process.jid != 0 { jails.inherit(child.process.jid) }
-            child.process.fs.onFork(empty: empty)
+            child.process.fs.onFork(empty: empty, sharing: sharing)
             child.process.signals.onFork(dropCaught: spawning)
             ResultCode.value(0).apply(to: &child.frame)
             #if arch(x86_64)
@@ -426,6 +447,11 @@ struct Scheduler {
             child.frame.x1 = 1
             #endif
             slots[i] = child
+            // FreeBSD copies out after fork1 commits. EFAULT leaves both
+            // the child and the parent's installed descriptor alive.
+            if let returnedFD, !UserSpace.write(parent.frame.x0, 4, { $0.put(0, returnedFD, width: 4) }) {
+                return .error(14)
+            }
             return .value(child.process.pid)
         }
         return .error(12)
@@ -791,8 +817,10 @@ struct Scheduler {
             let right = b == caller.pid ? caller.fs : slots.span[Int(b - 1)]!.process.fs
             return left.compareFile(r.x3, with: right, r.x4, object: r.x2 & 0xffff_ffff == 101)
         case 102...104:
-            // Every supported fork makes distinct descriptor, signal and VM
-            // tables. Threads of a process share all three.
+            if r.x2 & 0xffff_ffff == 102 { // KCMP_FILES
+                let members = a == caller.pid ? caller.fs.fileGroup : slots[Int(a - 1)]!.process.fs.fileGroup
+                if members & (1 << (b - 1)) != 0 { return .value(0) }
+            }
             return .value(a == b ? 0 : (a < b ? 1 : 2))
         default: return .error(22)
         }
@@ -1067,7 +1095,12 @@ struct Scheduler {
             }
         }
         armed &= ~(1 << (task.process.pid - 1))
-        task.process.fs.onExit()
+        let sharing = task.process.fs.fileGroup != 0
+        if sharing {
+            publishFiles(task)
+            leaveFiles(task.process.pid, group: task.process.fs.fileGroup)
+        }
+        task.process.fs.onExit(sharing: sharing)
         terminalEvents(&task)
         let pid = task.process.pid
         Filesystem.systemV { $0.exit(pid) }
@@ -1125,6 +1158,7 @@ struct Scheduler {
         let initialThread = task.tid
         var yielded = false
         defer {
+            if task.process.fs.fileGroup != 0 { publishFiles(task) }
             let ticks = clock_ticks() &- since
             task.processUsage.system &+= ticks
             if task.tid == initialThread {
@@ -1240,7 +1274,7 @@ struct Scheduler {
             // A sleeping operation with a pinned open file already passed
             // the check. Its original descriptor may now refer elsewhere.
             if task.process.fs.capabilityMode || task.process.fs.hasLimits,
-               !retrying || (task.sending == nil && task.timerRead == nil &&
+               !retrying || (task.sending == nil && task.blockedIO == nil &&
                              task.processWait == nil && task.process.fs.waitingFIFO == nil),
                let denial = task.process.fs.capabilityDenial(r, pid: task.process.pid) {
                 #if ABI_OBSERVE
@@ -1255,7 +1289,8 @@ struct Scheduler {
             case 515...517, 533...537:
                 result = task.process.fs.capabilityCall(r)
             case 338, 436, 506, 507, 508, 597, 598:
-                let attachable = !task.traced && task.peers == 0 && task.borrowedVM == nil && !aio.pending
+                let attachable = !task.traced && task.peers == 0 && task.borrowedVM == nil &&
+                    task.process.fs.fileGroup == 0 && !aio.pending
                 result = jails.call(r, process: &task.process, attachable: attachable)
                 if let jid = jails.removing { terminateJail(jid) }
                 wakeIO()
@@ -1356,6 +1391,7 @@ struct Scheduler {
             case 519, 520:
                 result = descriptorOperation(r, &task)
             case 603, 604:
+                if task.process.fs.fileGroup != 0 { publishFiles(task) }
                 result = openOrDuplicate(r, &task)
             case 601:
                 guard let reply = descriptorWait(r, &task) else {
@@ -1514,7 +1550,9 @@ struct Scheduler {
                 let signal = Self.abortSignal(r, pid: task.process.pid)
                 finish(&task, signal)
                 return
-            case 588: result = compare(r, caller: task.process)
+            case 588:
+                if task.process.fs.fileGroup != 0 { publishFiles(task) }
+                result = compare(r, caller: task.process)
             case 345, 346, 429: // sigtimedwait, sigwaitinfo, sigwait
                 guard let outcome = task.process.signals.wait(r, set: &task.waitingSignals,
                                                               deadline: &task.timeout) else {
@@ -1576,6 +1614,8 @@ struct Scheduler {
             case 59, 415, 492: // execve, __mac_execve, fexecve
                 saveMap(task)
                 let slot = task.borrowedVM == nil ? nil : Int(task.process.pid) - 1
+                let group = task.process.fs.fileGroup
+                if group != 0 { publishFiles(task) }
                 if let failure = task.process.exec(&task.frame, freshSlot: slot) {
                     // Even a partially built image must leave the borrowed
                     // VM intact. libc writes the exec error there before exit.
@@ -1585,6 +1625,7 @@ struct Scheduler {
                     }
                     task.complete(failure, r)
                 } else {
+                    if group != 0 { leaveFiles(task.process.pid, group: group) }
                     detachMap(&task)
                     #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
                     let parent = task.process.ppid
@@ -1650,6 +1691,7 @@ struct Scheduler {
             case 165:
                 result = Process.sysarch(&task.frame)
             case 202, 570:
+                if task.process.fs.fileGroup != 0 { publishFiles(task) }
                 if r.x8 == 202, let reply = processInfo(r, current: task) { result = reply }
                 else if task.process.jid != 0 { result = jails.sysctl(r, jid: task.process.jid) }
                 else { result = task.process.dispatch(r) }
@@ -1732,8 +1774,8 @@ struct Scheduler {
                 reply.apply(to: &task.frame)
                 return
             default:
-                if let slot = task.timerRead {
-                    result = Filesystem.timerRead(slot, r)
+                if let slot = task.blockedIO {
+                    result = task.process.fs.resumeIO(slot, r, uid: task.process.uid, pid: task.process.pid)
                 } else {
                     result = task.process.dispatch(r)
                 }
@@ -1754,37 +1796,28 @@ struct Scheduler {
                     let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
                                    (r.x8 == 28 && r.x2 & 0x20000 != 0) // MSG_NOSIGNAL
                     #if NETWORK
-                    if !noSignal && !task.process.fs.suppressesSignal(r.x0) { task.process.signals.post(13) }
+                    if !noSignal && !task.process.fs.suppressesSignal(r.x0, held: task.blockedIO) { task.process.signals.post(13) }
                     #else
                     if !noSignal { task.process.signals.post(13) }
                     #endif
                 }
                 if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
-                if case .error(35) = result {
-                    if let slot = task.timerRead ?? task.process.fs.timerSlot(r) {
-                        if Filesystem.timerWait(slot, retain: task.timerRead == nil, deadline: &task.timeout) {
-                            task.timerRead = slot
-                            task.state = .io(nil)
-                            task.retry = true
-                            return
-                        }
-                    } else if task.process.fs.shouldBlock(r) {
-                        // Capture the original wait channel before a peer
-                        // can close or replace the descriptor number.
-                        if task.process.fs.waitingOnPipe(r) {
-                            task.state = .io(r.x8 == 3 || r.x8 == 120 ? .read : .write)
-                        } else {
-                            task.state = .io(task.process.fs.waitingOnConsole(r) ? .console : nil)
-                        }
-                        task.retry = true
-                        return
+                if case .error(35) = result,
+                   task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
+                    if task.process.fs.waitingOnPipe(r, held: task.blockedIO) {
+                        task.state = .io(r.x8 == 3 || r.x8 == 120 ? .read : .write)
+                    } else {
+                        let console = task.blockedIO == nil && task.process.fs.waitingOnConsole(r)
+                        task.state = .io(console ? .console : nil)
                     }
+                    task.retry = true
+                    return
                 }
-                if let slot = task.timerRead {
-                    Filesystem.releaseTimer(slot)
-                    task.timerRead = nil
-                    task.timeout = nil
+                if let slot = task.blockedIO {
+                    Filesystem.releaseIO(slot)
+                    task.blockedIO = nil
                 }
+                if retrying { task.timeout = nil }
                 switch r.x8 {
                 case 54:
                     if r.x1 == 0x8004_667e { wakeIO() } // FIONBIO
@@ -2037,10 +2070,16 @@ struct Scheduler {
             }
             #endif
             if case .zombie(let status) = task.state, active == root {
+                for i in 0..<peerBound {
+                    if let slot = threads[i]?.blockedIO { Filesystem.releaseIO(slot) }
+                }
                 for i in 0..<slots.count where slots[i] != nil {
+                    if let slot = slots[i]?.blockedIO { Filesystem.releaseIO(slot) }
                     queues[i].discard()
                     slots[i]?.userTrace.close()
-                    slots[i]?.process.fs.onExit()
+                    // Release a shared table only at its last live member.
+                    let sharing = slots[i]!.process.fs.fileGroup >> i > 1
+                    slots[i]?.process.fs.onExit(sharing: sharing)
                     UserSpace.destroy(i)
                 }
                 sharedMemory.shutdown()
@@ -2270,7 +2309,7 @@ extension Scheduler {
             #endif
             if let tid = threads[i]?.tid { Filesystem.systemV { $0.cancel(tid) } }
             if let job = threads[i]?.sending { Filesystem.releaseSendFile(job) }
-            if let slot = threads[i]?.timerRead { Filesystem.releaseTimer(slot) }
+            if let slot = threads[i]?.blockedIO { Filesystem.releaseIO(slot) }
             if let slot = threads[i]?.waitingFIFO { Filesystem.cancelFIFO(slot) }
             if let index = threads[i]?.processWait { Filesystem.releaseProcess(index) }
             if case .semaphore(let index) = threads[i]?.state {
@@ -2650,9 +2689,9 @@ extension Scheduler {
                 Filesystem.releaseProcess(index)
                 thread.processWait = nil
             }
-            if let slot = thread.timerRead {
-                Filesystem.releaseTimer(slot)
-                thread.timerRead = nil
+            if let slot = thread.blockedIO {
+                Filesystem.releaseIO(slot)
+                thread.blockedIO = nil
             }
             if let slot = thread.waitingFIFO {
                 // Once both sides opened, the rendezvous succeeded even

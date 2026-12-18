@@ -787,8 +787,8 @@ enum MemoryChecks {
 
         // Count private ELF pages independently, including the partial
         // pages at both edges of each read-only or executable segment.
-        guard let image = ELFImage.parse(file, machine: Platform.machine), UserSpace.load(image, file)
-        else { Console.failure("VM ELF load") }
+        guard let image = ELFImage.parse(file, machine: Platform.machine),
+              var usage = UserSpace.loadWithUsage(image, file) else { Console.failure("VM ELF load") }
         var charged = (2 << 20) / Int(page) + 1 // stack and trampoline
         var writable: UInt64?
         var code: UInt64?
@@ -803,6 +803,18 @@ enum MemoryChecks {
             }
         }
         guard UserSpace.availableFrames == initial - charged else { Console.failure("VM ELF text charge") }
+        let top: UInt64 = 0x0800_0000
+        let larger: UInt64 = 4 << 20
+        let last = top - larger
+        guard !UserSpace.accessible(last, 1),
+              UserSpace.resizeStack(from: 2 << 20, to: larger, usage: &usage),
+              UserSpace.write(last, 1, { $0[0] = 31 }),
+              UserSpace.resizeStack(from: larger, to: page, usage: &usage),
+              !UserSpace.accessible(last, 1), !UserSpace.accessible(top - page - 1, 1),
+              UserSpace.accessible(top - page, 1, writing: true),
+              UserSpace.resizeStack(from: page, to: larger, usage: &usage),
+              UserSpace.read(last, 1, { $0[0] }) == 31
+        else { Console.failure("VM stack limit") }
         // rtld may repeat RW on writable ELF pages before it seals RELRO.
         // It must never regain write permission on a sealed page or on text.
         guard let writable, let code, writable < base, code < base,
@@ -838,7 +850,16 @@ enum MemoryChecks {
               UserSpace.read(base, 1, { $0[0] }) == 0x55,
               UserSpace.clone(into: 1), !UserSpace.splitWrite(base),
               UserSpace.lockedBytes == page else { Console.failure("VM mlock") }
+        let systemLimit = UserSpace.maxUserWired
+        UserSpace.maxUserWired = 1
+        guard case .value(0) = UserSpace.lock(base, page, limit: size),
+              case .error(12) = UserSpace.lock(base + page, page, limit: size),
+              !UserSpace.canWireAll() else { Console.failure("VM wire ceiling") }
         UserSpace.activate(1)
+        guard case .error(12) = UserSpace.lock(base, page, limit: size) else {
+            Console.failure("VM wire ceiling across fork")
+        }
+        UserSpace.maxUserWired = systemLimit
         guard UserSpace.lockedBytes == 0,
               UserSpace.write(base, 1, { $0[0] = 0x77 })
         else { Console.failure("VM unwired child") }

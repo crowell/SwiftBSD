@@ -14,7 +14,12 @@ struct DataVolume {
     typealias Payload = PackagePayload
     static let slotBytes = 65536
     static let temporaryBytes = 131072
-    static var fileCount: Int { records + 128 }
+    // Only the original 128 tmpfs slots have dedicated bytes. Additional
+    // inodes live in the metadata window and borrow cache blocks on demand.
+    // Neither the disk record range nor the cache's byte offsets change.
+    static let temporaryCount = 1536
+    static var fileCount: Int { records + temporaryCount }
+    static var inlineEnd: Int { records + extentBase / temporaryBytes }
     static var extents: Range<Int> { fileCount..<(fileCount + cacheBlocks) }
     static var cacheBlocks: Int {
         #if hasFeature(Embedded)

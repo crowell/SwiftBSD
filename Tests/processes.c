@@ -83,15 +83,15 @@ roundtrip(int stock)
 // Verify a shared semaphore wakes through a different mapping, after
 // the inode has lost both its pathname and last open description.
 static int
-shared_sem(void)
+shared_sem(off_t offset)
 {
     char name[] = "/tmp/sem-alias.XXXXXX";
     size_t len = 2 * sizeof(sem_t);
     int fd = mkstemp(name), status;
-    CHECK(fd >= 0 && unlink(name) == 0 && ftruncate(fd, len) == 0);
+    CHECK(fd >= 0 && unlink(name) == 0 && ftruncate(fd, offset + len) == 0);
     int prot = PROT_READ | PROT_WRITE, flags = MAP_SHARED | MAP_NOSYNC;
-    sem_t *a = mmap(NULL, len, prot, flags, fd, 0);
-    sem_t *b = mmap(NULL, len, prot, flags, fd, 0);
+    sem_t *a = mmap(NULL, len, prot, flags, fd, offset);
+    sem_t *b = mmap(NULL, len, prot, flags, fd, offset);
     CHECK(a != MAP_FAILED && b != MAP_FAILED && a != b && close(fd) == 0);
     CHECK(sem_init(a, 1, 0) == 0 && sem_init(a + 1, 1, 0) == 0);
     pid_t pid = fork();
@@ -135,7 +135,9 @@ main(void)
     }
     CHECK(roundtrip(stock) == 0);
     CHECK(roundtrip(stock) == 0);
-    CHECK(shared_sem() == 0);
+    CHECK(shared_sem(0) == 0);
+    // A nonzero offset beyond the inline slot forces cache-backed tmpfs.
+    CHECK(shared_sem(128 * 1024) == 0);
     puts("processes probe passed");
     return 0;
 }

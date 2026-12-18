@@ -47,6 +47,15 @@ struct FrameAllocator {
     // the pool. Each mapping still commits a full private frame.
     private(set) var deferred = 0
 
+    // vm.max_user_wired is measured in pages. The default follows the
+    // four-fifths policy in FreeBSD vm_pageout.c after memory discovery.
+    private var wireOverride: UInt64?
+    var maxUserWired: UInt64 {
+        get { wireOverride ?? UInt64(Self.capacity) * 4 / 5 }
+        set { wireOverride = newValue }
+    }
+    var wireUpperBound: UInt64 = 0
+
     mutating func reserveZero() {
         precondition(free > 0)
         deferred += 1

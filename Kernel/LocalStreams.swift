@@ -300,6 +300,7 @@ struct LocalStreams {
         var pending = InlineArray<8, Int>(repeating: 0)
         var waiting = 0
         var noSignal = false
+        var timeouts = Pipes.Timeouts()
         var sendLimit = UInt32(Pipes.socketCapacity)
         var receiveLimit = UInt32(Pipes.socketCapacity)
     }
@@ -427,6 +428,8 @@ struct LocalStreams {
             // enters the listen queue, before accept can change flags.
             let noSignal = streams[i].noSignal
             streams[child].noSignal = noSignal
+            let timeouts = streams[i].timeouts
+            streams[child].timeouts = timeouts
             let send = streams[i].sendLimit, receive = streams[i].receiveLimit
             streams[child].sendLimit = send
             streams[child].receiveLimit = receive
@@ -474,7 +477,15 @@ struct LocalStreams {
         return LocalDatagrams.access { $0.send(index, to: target, source: source, io: io) }
     }
 
-    mutating func datagramEvent(_ index: Int, writing: Bool) -> Kqueue.Status? {
+    // Poll reports POLLRDHUP only if requested. A read knote must
+    // also carry EV_EOF and the exact remaining byte count on SHUT_WR.
+    mutating func event(_ index: Int, writing: Bool) -> Kqueue.Status? {
+        guard let endpoint = streams.span[index].endpoint else { return datagramEvent(index, writing: writing) }
+        let status = Pipes.event(endpoint, writing: writing)
+        return Kqueue.Status(data: status.data, eof: status.eof, ready: status.ready, revision: status.revision)
+    }
+
+    private mutating func datagramEvent(_ index: Int, writing: Bool) -> Kqueue.Status? {
         guard streams[index].datagram else { return nil }
         return LocalDatagrams.access { $0.status(index, writing: writing) }
     }
@@ -495,7 +506,10 @@ struct LocalStreams {
 
     mutating func suppressesSignal(_ index: Int) -> Bool { streams.span[index].noSignal }
 
+    mutating func timeouts(_ index: Int) -> Pipes.Timeouts { streams.span[index].timeouts }
+
     private mutating func option(_ index: Int, _ r: UserFrame) -> ResultCode {
+        if Pipes.Timeouts.handles(r) { return streams[index].timeouts.option(r) }
         let level = r.x1 & 0xffff_ffff, option = r.x2 & 0xffff_ffff
         if r.x8 == 105 {
             guard level == 0xffff else { return .error(42) }

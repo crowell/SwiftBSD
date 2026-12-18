@@ -40,6 +40,11 @@ extension MutableSpan where Element == UInt8 {
 }
 enum UserSpace {
     static let pidMax: UInt64 = 17
+    private static let wireLimit = Mutex<UInt64>(512)
+    static var maxUserWired: UInt64 {
+        get { wireLimit.withLock { $0 } }
+        set { wireLimit.withLock { $0 = newValue } }
+    }
     private static let memory = Mutex([UInt8](repeating: 0, count: 4096))
     static func accessible(_ va: UInt64, _ size: UInt64, writing: Bool = false) -> Bool {
         let end: UInt64 = writing ? 3584 : 4096

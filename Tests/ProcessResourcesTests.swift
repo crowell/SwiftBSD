@@ -161,7 +161,8 @@ struct ProcessResourcesTests {
         var resources = ProcessResources()
         func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
                   uid: UInt64 = 0) -> ResultCode? {
-            resources.call(UserFrame(x0: a, x1: b, x2: c, x8: n), pid: 2, uid: uid)
+            resources.call(UserFrame(x0: a, x1: b, x2: c, x8: n), pid: 2, uid: uid,
+                           resizeStack: { _, _ in true })
         }
         let word = UserSpace.word
         var affinity = UserFrame(x0: 3, x1: 1, x2: .max, x8: 487, x3: 128, x4: 64)
@@ -215,7 +216,7 @@ struct ProcessResourcesTests {
         precondition(call(523, 223, 33) == .value(0) && resources.loginClass[32] == 0)
 
         let infinity = UInt64(Int64.max)
-        let ceilings: [UInt64] = [infinity, infinity, 32 << 20, 2 << 20, 0, 128 << 20, 128 << 20,
+        let ceilings: [UInt64] = [infinity, infinity, 32 << 20, 8 << 20, 0, 128 << 20, 128 << 20,
                                   17, 19, 0, 128 << 20, 8, 0, 32, 0, 8 * 16384]
         for (index, ceiling) in ceilings.enumerated() {
             let key = UInt64(index)
@@ -231,8 +232,14 @@ struct ProcessResourcesTests {
         precondition(call(194, 0, 241) == .error(14))
         precondition(call(195, 8, .max) == .error(14))
         UserSpace.limits(1024, 2048)
-        precondition(call(195, 3, 16) == .error(45))
-        precondition(call(194, 3, 16) == .value(0) && word(16) == 2 << 20)
+        let change = UserFrame(x0: 3, x1: 16, x2: 0, x8: 195)
+        precondition(resources.call(change, pid: 2, uid: 1000, resizeStack: { _, _ in false }) == .error(12))
+        precondition(call(194, 3, 16) == .value(0) && word(16) == 8 << 20)
+        UserSpace.limits(1024, 2048)
+        precondition(call(195, 3, 16, uid: 1000) == .value(0))
+        precondition(call(194, 3, 16) == .value(0) && word(16) == 1024 && word(24) == 2048)
+        UserSpace.limits(4096, 4096)
+        precondition(call(195, 3, 16, uid: 1000) == .error(1))
         UserSpace.limits(2, 5)
         precondition(call(195, 1, 16, uid: 1000) == .value(0))
         let inherited = resources

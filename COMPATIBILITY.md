@@ -132,17 +132,29 @@ mknod. The GENERIC UFS run also recognizes the upstream
 getdirentries invalid-offset expected failure. SwiftBSD must pass that
 case. Skips and unexpected failures fail the suite.
 
-On both architectures, the 778-case run had 773 passes and five
-expected failures on SwiftBSD. GENERIC had 772 passes and the six
-expected failures above. The enrolled programs listed 886 cases on
-ARM64 and 887 on amd64. Other FreeBSD test programs are outside this
-inventory.
+The December 18 comparison ran 833 unmodified cases per guest.
+The 170 enrolled programs listed two additional amd64 cases,
+`dir:telldir_leak` and `posixshm:largepage_pkru`. The unselected counts
+include cases with missing kernel support, hardware requirements,
+upstream skips or unreliable test fixtures. Other FreeBSD programs are
+outside this inventory.
+
+| Guest | Passed | Expected failures | Skipped | Unexpected failures | Unselected | Listed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SwiftBSD ARM64 | 828 | 5 | 0 | 0 | 93 | 926 |
+| FreeBSD GENERIC ARM64 | 827 | 6 | 0 | 0 | 93 | 926 |
+| SwiftBSD amd64 | 828 | 5 | 0 | 0 | 95 | 928 |
+| FreeBSD GENERIC amd64 | 827 | 6 | 0 | 0 | 95 | 928 |
+
+For example, `pdrfork:efault` can have the child race its parent for the
+ATF result file. The native `processfork` probe independently checks
+the failed copyout, child lifetime and installed descriptor. This does
+not count as passing the upstream case.
 
 The harness configures both loopback addresses on the reference
 guests. Neither guest needs a network adapter. It runs permission cases
 under UID and GID 65534, with a writable, root-owned test tree inside a
-chroot for mkdir and unlink. It stages
-the release ATF shell runtime and pthread test helpers on the disposable
+chroot for mkdir and unlink. It stages the release ATF shell runtime and pthread test helpers on the disposable
 reference volume. For the dynamic loading tests, the reference loader
 maps the missing absolute helper path to the same library extracted from
 the pinned base archive. Guest programs remain unmodified.
@@ -156,6 +168,11 @@ Kyua suite.
 Run `make inventory-atf` to list the cases in each enrolled binary on
 FreeBSD GENERIC. The resulting `.build/reference/atf-inventory-*.json`
 reports list unselected case names separately for each architecture.
+After both runs, `python3 -B Tools/abi/atf.py matrix` rechecks the four
+results and the original program listings, then writes
+`.build/reference/atf-matrix.csv`. Each column covers one kernel and
+architecture. An unselected case was listed by the release program.
+A case marked `not_listed` was absent on that architecture.
 They exclude programs outside the manifest. Listing a case does not run it.
 
 ## What the syscall tests cover
@@ -245,8 +262,10 @@ comparison. That test does not run Xfce.
 | Memory mapping | Package builds borrow whole pages of inline temporary files for private mappings until a write splits the page. Partial pages, fixed mappings, larger files and persistent files still use private snapshots. |
 | Event queues | `EVFILT_SIGNAL` counts posted signals including ignored and blocked signals. `EVFILT_PROC` supports `NOTE_EXIT` with wait status, including children already in the zombie state. Fork tracking, exec and reap notifications remain unsupported. |
 | SCTP | Four system calls support IPv4 loopback one-to-many sockets, association discovery, record delivery and peeloff in network profiles. Limits include 12 associations, 10 streams and 16 shared 4 KiB records. No external SCTP packets, multihoming or partial reliability. The stock comparison loads `sctp.ko`. |
+| Process limits | The main stack starts at 2 MiB and can grow to 8 MiB. Regular file writes respect file size limits and signal `SIGXFSZ` when appropriate. Per-process and system page lock limits are enforced. |
+| Shared descriptor tables | `rfork(RFPROC)` shares descriptors, directory state and umask. The tests cover duplication, unsharing, close-on-fork and exec. Blocked read, write, readv and writev calls on sockets and pipes retain their open descriptions across descriptor replacement. Socket-specific sendmsg and recvmsg calls lack that protection. The scheduler publishes changes between tasks on a single CPU. |
 | Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover orphan adoption, nested reaper signaling and subtree ID retention, session login names, process file and working directory reports, legacy thread creation, atomic credential changes and timer profiling. FIFO and round-robin scheduling require timer preemption. Some socket and event details in file reports remain unavailable. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
-| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. On package kernels, process-shared semaphores mapped through volatile files use inode generation and byte offset, including across different virtual addresses. System V supports eight segments and eight attachments per process. Shared anonymous mappings survive fork and partial unmap. They use the POSIX shared memory pool and support read and write access without a fixed address. The package desktop supports 128 POSIX shared memory objects. Both kinds grow within the physical frame budget there. Other profiles limit each object to 8 MiB and support 16 POSIX objects. A mapped object cannot shrink. Named local `SOCK_SEQPACKET` sockets and pairs support explicit record endings and `MSG_WAITALL`. Local stream and sequenced packet buffers can grow to 32 KiB. Local stream and TCP sendfile accept regular files and POSIX shared memory. |
+| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. On package kernels, process-shared semaphores mapped through volatile files use inode generation and byte offset, including across different virtual addresses. System V supports eight segments and eight attachments per process. Shared anonymous mappings survive fork and partial unmap. They use the POSIX shared memory pool and support read and write access without a fixed address. The package desktop supports 128 POSIX shared memory objects. Both kinds grow within the physical frame budget there. Other profiles limit each object to 8 MiB and support 16 POSIX objects. A mapped object cannot shrink. Named local `SOCK_SEQPACKET` sockets and pairs support explicit record endings and `MSG_WAITALL`. Local stream and sequenced packet buffers can grow to 32 KiB. The kernel supports local socket timeouts and reports EOF through kqueue. Local stream and TCP sendfile accept regular files and POSIX shared memory. |
 | Internet sockets | IPv4 TCP and UDP, plus isolated IPv6 loopback for TCP and UDP. Loopback datagrams up to 9,216 bytes support `MSG_TRUNC` and `MSG_PEEK`. Ethernet UDP payloads remain limited to 1,472 bytes. IPv6 routing and IPv4-mapped IPv6 sockets are unavailable. |
 | Machine-specific operations | amd64 reads and sets per-thread FS and GS bases, including signal return and fork. ARM64 `sysarch(ARM64_GUARD_PAGE)` enforces branch targets on BTI-capable CPUs across fork and protection changes. SwiftBSD leaves the BTI auxiliary-vector bit clear. SVE state is unsupported and `ARM64_GET_SVE_VL` returns `EINVAL`. |
 | Cooperative tracing | Single-threaded children may opt in with `PT_TRACE_ME`. A parent can observe stops with waitpid and pdwait, query thread IDs and exec masks, continue or detach. Descriptor tracing requires `PD_PTRACE_CAP` and `CAP_PTRACE`. Attaching to running processes, memory or register access, stepping and signal injection remain unsupported. |
@@ -257,7 +276,7 @@ comparison. That test does not run Xfce.
 | MAC | Default label query and rejection paths match the tested GENERIC settings. Optional Biba enforcement covers process and file labels, child inheritance and access checks. See `make check-biba`. |
 | Swap | Root can enable and drain a dedicated 14 MiB RAM disk. No physical disk paging. |
 | NFS and RPC | Service control, statistics, user mapping registration and a limited IPv4 loopback network lock manager. No mounted network filesystem or RPC TLS service. |
-| Mounts | Up to eight root-only tmpfs or fdescfs mounts at supported scratch directories or `/mnt`. Temporary files share a bounded pool. No nested mounts, forced unmounts, remounts or executable mounts. Descriptor views support numeric enumeration and open with shared offsets. |
+| Mounts | Up to eight root-only tmpfs or fdescfs mounts at supported scratch directories or `/mnt`. Temporary files share a bounded pool. The package desktop has 1,536 temporary entries, with dedicated data space for the first 128 and package cache storage for additional payloads. Up to 134 owners can have opaque extended attributes at once. No nested mounts, forced unmounts, remounts or executable mounts. Descriptor views support numeric enumeration and open with shared offsets. |
 | Audit | Six BSM calls preserve process audit IDs, sessions, terminal IDs and masks. Privileged callers can open a trail, submit user BSM records, suspend, resume and disable logging. Writes are synchronous. Automatic kernel-event recording, audit pipes and most policy controls remain unsupported. |
 | Accounting | FreeBSD `lastcomm` reads per-process exit records. Integral RSS and block I/O counters remain zero. Records are skipped when the bounded log fills. An optional RACCT profile adds process usage and thread denial rules. See [the accounting test](Tools/abi/README.md#resource-accounting). |
 | Heap | On amd64, `break` grows into unoccupied pages and checks resource limits. Shrink preserves unrelated mappings and protected image pages. FreeBSD 15.2 arm64 returns `ENOSYS` for this slot. The ARM64 probe expects that result and the dispatch inventory still lists the slot as absent. |

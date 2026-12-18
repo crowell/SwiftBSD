@@ -35,7 +35,12 @@ struct ExtendedAttributes {
         var access = FileACL()
         var defaults = FileACL()
     }
-    #if XFCE
+    #if PACKAGES && XFCE
+    // ACLs follow the inode. Opaque attributes use the existing 134
+    // buffers, claimed on first write and released with the final entry.
+    private var lists = InlineArray<1542, Lists>(repeating: Lists())
+    private var buffers = InlineArray<1542, UInt8>(repeating: 0)
+    #elseif XFCE
     private var lists = InlineArray<134, Lists>(repeating: Lists())
     #else
     private var lists = InlineArray<38, Lists>(repeating: Lists())
@@ -47,11 +52,18 @@ struct ExtendedAttributes {
     }
 
     mutating func clear(_ index: Int) {
-        let slot = Self.slot(index)
+        let inode = Self.slot(index)
+        lists[inode] = Lists()
+        #if PACKAGES && XFCE
+        let slot = Int(buffers[inode]) - 1
+        guard slot >= 0 else { return }
+        buffers[inode] = 0
+        #else
+        let slot = inode
+        #endif
         let base = slot * Self.capacity
         for i in 0..<used[slot] { bytes[base + i] = 0 }
         used[slot] = 0
-        lists[slot] = Lists()
     }
 
     private func next(_ i: Int) -> Int {
@@ -132,7 +144,21 @@ struct ExtendedAttributes {
 
     mutating func apply(_ op: Operation, index: Int, namespace: UInt8, name: Span<UInt8>,
                         data: UInt64, count: UInt64) -> ResultCode {
+        #if PACKAGES && XFCE
+        let inode = Self.slot(index)
+        var slot = Int(buffers[inode]) - 1
+        if slot < 0 {
+            if op == .list { return .value(0) }
+            guard (1...255).contains(name.count) else { return .error(22) }
+            guard op == .set else { return .error(87) }
+            slot = 0
+            while slot < used.count && used[slot] != 0 { slot += 1 }
+            guard slot < used.count else { return .error(28) }
+        }
+        defer { buffers[inode] = used[slot] == 0 ? 0 : UInt8(slot + 1) }
+        #else
         let slot = Self.slot(index)
+        #endif
         let base = slot * Self.capacity
         let region = base..<(base + used[slot])
         if op == .list { return list(region, namespace, data, count) }

@@ -361,13 +361,17 @@ contexts are per thread.
 Both libthr and the signal machinery run on one CPU.
 
 The resource limits below describe the ordinary profiles. Xfce has 384
-descriptors per process, 768 shared open descriptions, 192 pipe pairs and
-128 temporary entries of up to 128 KiB each. Xfce without packages has
+descriptors per process, 768 shared open descriptions and 192 pipe pairs.
+Xfce without packages has 128 temporary entries of up to 128 KiB each and
 32 process slots. Its extra leaf tables occupy MiB 33 through 47 relative
 to the page table root, clear of DMA and firmware.
 
-On the package desktop, temporary files that outgrow their 128 KiB slot
-borrow contiguous blocks from the package cache. They stay out of the disk
+On the package desktop, tmpfs supports 1,536 entries. The first 128 have
+128 KiB of inline storage each. Larger files and files beyond those slots
+borrow contiguous blocks from the package cache when they acquire data.
+Directory scans stop at the last occupied slot. ACLs belong to each inode.
+Opaque extended attributes share 134 buffers allocated on first use.
+Temporary files stay out of the disk
 directory, snapshot and quota accounting. A live shared mapping blocks
 growth beyond the inline slot. Whole private pages can borrow the inline
 backing until first write. The VM reserves a frame for each borrowed page
@@ -377,6 +381,12 @@ disappear. Cache pressure can reclaim their blocks, or evict clean
 persistent files on expanded disks. On the package desktop, `statfs`
 counts available cache blocks separately from free file slots. The total
 can exceed the largest contiguous allocation when the cache is fragmented.
+
+The initial main stack is 2 MiB. A process can raise `RLIMIT_STACK` up to
+8 MiB. Shrinking protects the excluded pages, so growth can restore their
+contents. Page locking enforces per-process and system limits. The kernel
+recounts wired pages before rejecting a request that might fit after an
+unmap, exit or unlock.
 
 The package desktop has 64 process slots, including init and zombies.
 The scheduler tracks timers and process descriptors with one bit per slot.

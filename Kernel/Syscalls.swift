@@ -65,6 +65,7 @@ struct Process {
     private struct Interpreters {
         let shell, linker: Filesystem.Interpreter
         let freshSlot: Int?
+        let stackLimit: UInt64
 
         func loadImage(_ bytes: Span<UInt8>, _ args: borrowing ExecArguments, directLinker: Bool,
                        footprint: inout MemoryUsage, errno: inout UInt64) -> UserFrame? {
@@ -73,7 +74,8 @@ struct Process {
                 // All user strings have been staged. From here on only
                 // kernel-owned bytes are used to construct the new image.
                 if let freshSlot { UserSpace.activate(freshSlot) }
-                return Executable.loadELF(image, directLinker: !script && directLinker) { body in
+                return Executable.loadELF(image, directLinker: !script && directLinker,
+                                          stackLimit: stackLimit) { body in
                     switch linker.contents(body) {
                     case .value(let loaded): return loaded
                     case .error(let error): errno = error; return nil
@@ -122,7 +124,7 @@ struct Process {
         var errno: UInt64 = 8
         let interpreters = Interpreters(shell: .init("/bin/sh".utf8Span.span, in: fs, uid: uid),
                                          linker: .init("/libexec/ld-elf.so.1".utf8Span.span, in: fs, uid: uid),
-                                         freshSlot: freshSlot)
+                                         freshSlot: freshSlot, stackLimit: resources.stackLimit)
         let loaded: Filesystem.ExecutableResult<UserFrame?>
         if r.x8 == 492 {
             loaded = fs.descriptorExecutable(r.x0, uid: uid, identified: { image = $0 }) { path, bytes in
@@ -160,6 +162,11 @@ struct Process {
         }
         footprint.peak = max(memory.peak, footprint.peak)
         memory = footprint
+        // The loader stages argv and envp in four pages before user entry.
+        // A smaller inherited limit may hide some of those pages.
+        if resources.stackLimit < InitialStack.maximumBytes {
+            precondition(UserSpace.resizeStack(from: memory.stack, to: resources.stackLimit, usage: &memory))
+        }
         wireFuture = false
         info = updated
         anon = AnonymousMemory()
@@ -434,7 +441,9 @@ struct Process {
             fs.groups = credentials.groups
             return result
         }
-        if let result = resources.call(r, pid: pid, uid: uid) {
+        if let result = resources.call(r, pid: pid, uid: uid, resizeStack: { old, new in
+            UserSpace.resizeStack(from: old, to: new, usage: &memory)
+        }) {
             fs.descriptorLimit = resources.descriptorLimit
             fs.fileSize.bytes = resources.fileSizeLimit
             return result
@@ -550,7 +559,7 @@ struct Process {
             let flags = UInt32(truncatingIfNeeded: r.x0)
             guard flags > 0 && flags <= 3 else { return .error(22) }
             if flags & 1 != 0 {
-                guard memory.virtual <= resources.lockLimit else { return .error(12) }
+                guard memory.virtual <= resources.lockLimit, UserSpace.canWireAll() else { return .error(12) }
                 UserSpace.lockAll(unlocking: false)
             }
             if flags & 2 != 0 { wireFuture = true }
