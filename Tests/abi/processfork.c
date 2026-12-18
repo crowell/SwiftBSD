@@ -1,5 +1,6 @@
 // FreeBSD 15.2 descriptor inheritance, process handles and remote dup.
 #include <sys/types.h>
+#include <sys/capsicum.h>
 #include <sys/procdesc.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -88,6 +89,34 @@ main(void)
     CHECK(pdwait(pd, &status, WEXITED, NULL, NULL) == 0);
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     CHECK(waitpid(pid, &status, 0) == pid && close(pd) == 0);
+    // Capability mode permits opening a live child, masks other PID
+    // lookups, and still enforces descriptor-specific wait rights.
+    CHECK(feature_present("security_capabilities"));
+    CHECK(feature_present("security_capability_mode"));
+    CHECK(pipe(pipefd) == 0);
+    pid = fork();
+    if (pid == 0) {
+        char ch;
+        close(pipefd[1]);
+        _exit(read(pipefd[0], &ch, 1) == 1 ? 21 : 22);
+    }
+    CHECK(pid > 0 && close(pipefd[0]) == 0);
+    CHECK(cap_enter() == 0);
+    CHECK(pdopenpid(getpid(), 0) == -1 && errno == ECAPMODE);
+    CHECK(pdopenpid(getppid(), 0) == -1 && errno == ECAPMODE);
+    CHECK(pdopenpid(-1, 0) == -1 && errno == ECAPMODE);
+    CHECK(pdopenpid(pid, PD_NOWAITPID) == -1 && errno == EINVAL);
+    pd = pdopenpid(pid, PD_DAEMON);
+    CHECK(pd >= 0 && pdgetpid(pd, &id) == 0 && id == pid);
+    alias = dup(pd);
+    cap_rights_t rights;
+    CHECK(alias >= 0 && cap_rights_limit(alias, cap_rights_init(&rights, CAP_PDGETPID)) == 0);
+    CHECK(pdgetpid(alias, &id) == 0 && id == pid);
+    CHECK(pdwait(alias, NULL, WEXITED | WNOHANG, NULL, NULL) == -1 && errno == ENOTCAPABLE);
+    CHECK(write(pipefd[1], "y", 1) == 1 && close(pipefd[1]) == 0);
+    CHECK(pdwait(pd, &status, WEXITED, NULL, NULL) == 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 21);
+    CHECK(close(alias) == 0 && close(pd) == 0);
     puts("processfork probe passed");
     return 0;
 }

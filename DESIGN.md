@@ -371,9 +371,12 @@ borrow contiguous blocks from the package cache. They stay out of the disk
 directory, snapshot and quota accounting. A live shared mapping blocks
 growth beyond the inline slot. Whole private pages can borrow the inline
 backing until first write. The VM reserves a frame for each borrowed page
-and detaches private views only after a successful growth reservation. Unlinked files remain
-pinned until their last descriptor and mapping disappear. Cache pressure
-can reclaim their blocks, or evict clean persistent files on expanded disks.
+and detaches private views only after a successful growth reservation.
+Unlinked files remain pinned until their last descriptor and mapping
+disappear. Cache pressure can reclaim their blocks, or evict clean
+persistent files on expanded disks. On the package desktop, `statfs`
+counts available cache blocks separately from free file slots. The total
+can exceed the largest contiguous allocation when the cache is fragmented.
 
 The package desktop has 64 process slots, including init and zombies.
 The scheduler tracks timers and process descriptors with one bit per slot.

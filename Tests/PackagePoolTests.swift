@@ -377,6 +377,17 @@ struct PackagePoolTests {
         precondition(call(137, path("/data/repo/b")) == .value(0))
         directory("/data/repo", [])
         precondition(links("/data/repo") == 2)
+        func checkTmp(_ used: UInt64, free: UInt64, inodes: UInt64) {
+            func word(_ offset: Int) -> UInt64 { UserSpace.word(4096 + offset) }
+            let request = UserFrame(x0: path("/tmp"), x1: 4096, x2: 0, x3: 0, x4: 0, x5: 0, x8: 555)
+            precondition(Mounts.call(request, fs: fs) == .value(0))
+            precondition(word(16) == DataVolume.slotBytes)
+            precondition(word(32) == used + free)
+            precondition(word(40) == free && word(48) == free)
+            precondition(word(64) == inodes)
+        }
+        checkTmp(0, free: 32, inodes: 128)
+
         // Grow across the inline temporary slot using the same cache as
         // /data. Slot 0 must be a valid owner. Neither accounting nor
         // directory snapshots may include these borrowed blocks.
@@ -393,9 +404,11 @@ struct PackagePoolTests {
         UserSpace.pinned = inline
         UserSpace.borrowed = inline
         precondition(call(480, 4, UInt64(DataVolume.capacity / 2)) == .error(28))
+        checkTmp(18, free: 15, inodes: 126)
         precondition(UserSpace.pinned == inline && UserSpace.borrowed == inline)
         precondition(fs.packageFile(4)!.index == inline && fs.packageFile(4)!.size == 4096)
         precondition(call(480, 4, large) == .value(0))
+        checkTmp(31, free: 1, inodes: 126)
         precondition(UserSpace.pinned == nil && UserSpace.borrowed == nil)
         precondition(call(10, path("/tmp/mapped")) == .value(0) && call(6, 4) == .value(0))
         precondition(call(10, path("/tmp/held")) == .value(0) && call(6, 3) == .value(0))
@@ -404,6 +417,7 @@ struct PackagePoolTests {
             precondition(fs.packageFile(3)!.index == 0)
             UserSpace.memory[256] = 0x42
             precondition(call(476, 3, 256, 1, boundary - 1) == .value(1))
+            checkTmp(2, free: 32, inodes: 127)
             UserSpace.pinned = fs.packageFile(3)!.index
             precondition(call(480, 3, large) == .error(16))
             UserSpace.pinned = nil
@@ -412,6 +426,7 @@ struct PackagePoolTests {
             precondition(UserSpace.memory[257] == 0x42 && UserSpace.memory[258] == 0)
             let file = fs.packageFile(3)!
             precondition(file.volatile && file.size == large && DataVolume.extents.contains(file.index))
+            checkTmp(14, free: 18, inodes: 127)
             UserSpace.pinned = file.index
             UserSpace.modified = file.index
             precondition(call(480, 3, 0) == .error(16))
@@ -419,14 +434,17 @@ struct PackagePoolTests {
             precondition(call(10, path("/tmp/large")) == .value(0))
             precondition(call(475, 3, 257, 1, large - 1) == .value(1) && UserSpace.memory[257] == 0x42)
             precondition(call(6, 3) == .value(0) && fs.temporaryUsage.used == 1)
+            checkTmp(14, free: 18, inodes: 127)
             UserSpace.pinned = nil
             precondition(fs.temporaryUsage.used == 0 && Filesystem.usedBlocks == used)
+            checkTmp(0, free: 32, inodes: 128)
         }
         for i in 0..<128 {
             precondition(call(136, path("/tmp/d\(i)"), 0o755) == .value(0))
         }
         precondition(call(136, path("/tmp/extra"), 0o755) == .error(28))
         precondition(links("/tmp") == 130 && fs.temporaryUsage.used == 128)
+        checkTmp(0, free: 32, inodes: 0)
         precondition(call(137, path("/tmp/d32")) == .value(0))
         precondition(links("/tmp") == 129 && fs.temporaryUsage.used == 127)
         precondition(fs.dataUsage.used == 3 && fs.dataUsage.capacity == 131040)
@@ -437,14 +455,19 @@ struct PackagePoolTests {
         precondition(call(5, path("/data/count"), 0x202, 0o600) == .value(3))
         precondition(fs.dataUsage.used == 4 && Filesystem.usedBlocks == 0)
         precondition(call(476, 3, 256, 1, 65536) == .value(1))
+        // A named disk file can be evicted until pinned. The last
+        // unmap also makes an unlinked file reclaimable.
+        checkTmp(0, free: 32, inodes: 1)
         precondition(fs.dataUsage.used == 4 && Filesystem.usedBlocks == 2)
         UserSpace.pinned = fs.packageFile(3)!.index
         precondition(call(10, path("/data/count")) == .value(0))
+        checkTmp(0, free: 30, inodes: 1)
         precondition(fs.dataUsage.used == 4 && Filesystem.usedBlocks == 2)
         precondition(call(6, 3) == .value(0))
         precondition(fs.dataUsage.used == 4 && Filesystem.usedBlocks == 2)
         UserSpace.pinned = nil
         precondition(fs.dataUsage.used == 3 && Filesystem.usedBlocks == 0)
+        checkTmp(0, free: 32, inodes: 1)
 
         // A file stays resident while mapped. Require more than twice
         // the entire cache, with a different marker in each short tail.
@@ -458,6 +481,7 @@ struct PackagePoolTests {
         }
         precondition(VirtioBlock.transferred > 0)
         precondition(fs.packageFile(3)!.index + 4 == UserSpace.pinned)
+        checkTmp(0, free: 24, inodes: 1)
         precondition(call(480, 3, 1) == .error(16))
         UserSpace.pinned = nil
         for n in 0..<10 {

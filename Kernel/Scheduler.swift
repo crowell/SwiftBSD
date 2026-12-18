@@ -355,13 +355,14 @@ struct Scheduler {
         let pid = parent.process.pid
         var count: UInt64 = 1
         var candidates: UInt64 = 0
-        // A reaped leader's slot may be empty while the session or group
-        // still has members. Never give a new process that live identity.
+        // A reaped leader's slot may be empty while the session, process
+        // group or reaper subtree still has members. Reserve its identity.
         func reserved(_ id: UInt64) -> UInt64 { id == 0 ? 0 : 1 << (id - 1) }
-        var identities = reserved(parent.process.session) | reserved(parent.process.group)
+        var identities = reserved(parent.process.session) | reserved(parent.process.group) | reserved(parent.subtree)
         for i in 0..<slots.count {
             if let uid = slots[i]?.process.uid {
                 identities |= reserved(slots[i]!.process.session) | reserved(slots[i]!.process.group)
+                identities |= reserved(slots[i]!.subtree)
                 if uid == parent.process.uid { count += 1 }
             } else if i > root && i + 1 != pid {
                 candidates |= 1 << i
@@ -407,7 +408,7 @@ struct Scheduler {
             child.enforceOnExec = parent.enforceOnExec
             child.protection = parent.protection.child
             child.reaper = parent.isReaper ? pid : parent.reaper
-            child.subtree = parent.isReaper ? UInt64(i + 1) : parent.subtree
+            child.subtree = parent.isReaper && pid != root + 1 ? UInt64(i + 1) : parent.subtree
             child.process.ppid = detached ? child.reaper : pid
             child.process.pid = UInt64(i + 1)
             if let updated {
@@ -492,6 +493,7 @@ struct Scheduler {
                         // but the process has left its reaper's list.
                         slots[i]?.waitByPID = false
                         slots[i]?.reaper = 0
+                        slots[i]?.subtree = 0
                     } else { slots[i] = nil }
                 } else { slots[i]?.jobEvent = nil }
             }
@@ -928,6 +930,7 @@ struct Scheduler {
         } else {
             guard target <= slots.count, let other = slots.span[Int(target) - 1],
                   task.process.jid == 0 || task.process.jid == other.process.jid else { return .error(3) }
+            if case .zombie = other.state { return .error(3) }
             guard cmd == 4 else { return .error(1) }
             owner = other.isReaper ? target : other.reaper
         }
@@ -1002,10 +1005,30 @@ struct Scheduler {
         guard (1...128).contains(args.0), args.1 <= 2 else { return .error(22) }
         var killed: UInt64 = 0, failed: UInt64 = 0xffff_ffff
         var result = ResultCode.error(3)
-        for i in 0..<slots.count where slots[i]?.reaper == owner {
-            if args.1 == 1 && slots[i]?.process.ppid != owner { continue }
-            if args.1 == 2 && slots[i]?.subtree != args.2 { continue }
-            if case .zombie = slots[i]?.state { continue }
+        // REAPER_KILL_CHILDREN follows parent links, including children
+        // born before ACQUIRE. Otherwise descend into nested reap lists,
+        // applying the optional subtree filter only to the outer list.
+        var pending: UInt64 = 1 << (owner - 1)
+        var targets: UInt64 = 0
+        while pending != 0 {
+            let leader = UInt64(pending.trailingZeroBitCount + 1)
+            pending &= pending - 1
+            for i in 0..<slots.count {
+                guard let child = slots.span[i] else { continue }
+                if case .zombie = child.state { continue }
+                if args.1 == 1 {
+                    if child.process.ppid != owner { continue }
+                } else {
+                    if child.reaper != leader { continue }
+                    if leader == owner && args.1 == 2 && child.subtree != args.2 { continue }
+                    if child.isReaper { pending |= 1 << i }
+                }
+                targets |= 1 << i
+            }
+        }
+        while targets != 0 {
+            let i = targets.trailingZeroBitCount
+            targets &= targets - 1
             var request = r
             request.x8 = 37
             request.x0 = UInt64(i + 1)
@@ -1996,6 +2019,7 @@ struct Scheduler {
         var queues = ProcessSlots<AsyncIO>(repeating: AsyncIO())
         slots[active] = Task(process: process, frame: Process.entry(pc: pc, stack: stack))
         slots[active]?.isReaper = true
+        slots[active]?.subtree = process.pid
         while true {
             UserSpace.activate(slots[active]!.borrowedVM ?? active)
             var task = slots[active]!
@@ -2085,6 +2109,15 @@ extension Scheduler {
         if opening {
             guard flags & ~11 == 0 else { return .error(22) }
             pid = r.x0 & 0xffff_ffff
+            if task.process.fs.capabilityMode {
+                // FreeBSD p_canopen permits the caller's direct child.
+                // kern_pdopenpid masks lookup and permission failures.
+                guard pid > 0, pid <= slots.count, let child = slots.span[Int(pid) - 1],
+                      child.process.ppid == task.process.pid,
+                      child.process.jid == task.process.jid,
+                      task.process.credentials.canDebug(child.process.credentials) else { return .error(94) }
+                if case .zombie = child.state { return .error(94) }
+            }
         } else {
             guard r.x2 & 0xffff_ffff == 0 else { return .error(22) }
             let result = task.process.fs.processID(r.x0, forWait: true)

@@ -24,6 +24,7 @@ enum Mounts {
     }()
 
     private static func encode(_ id: UInt64, usage: (used: Int, capacity: Int, slotBytes: Int),
+                               tmp: (size: UInt64, blocks: UInt64, free: UInt64),
                                into data: inout MutableSpan<UInt8>, at start: Int) {
         func word(_ i: Int, _ value: UInt64) { data.storeWord(value, at: start + i) }
         func text(_ i: Int, _ name: String) {
@@ -65,8 +66,7 @@ enum Mounts {
             volume(113, "devfs", "devfs", "/dev", flags: 0x100c,
                    block: 512, blocks: 2, free: 2, files: 0, available: 0)
         default:
-            // Each file or subdirectory reserves one fixed slot. Unlinked
-            // files remain charged while an open description references them.
+            // File slots and data blocks can run out independently.
             let free = UInt64(usage.capacity - usage.used)
             #if STORAGE
             if id == 4 {
@@ -96,7 +96,7 @@ enum Mounts {
                                block: 512, blocks: 2, free: 2, files: 0, available: 0)
                     } else {
                         volume(135, "tmpfs", "tmpfs", "", flags: flags,
-                               block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
+                               block: tmp.size, blocks: tmp.blocks, free: tmp.free,
                                files: UInt64(usage.capacity + 1), available: free)
                     }
                     for j in 0..<path.count { data[start + 1320 + j] = path[j] }
@@ -104,7 +104,7 @@ enum Mounts {
                 return
             }
             volume(135, "tmpfs", "tmpfs", "/tmp", flags: 0x0800100c,
-                   block: UInt64(usage.slotBytes), blocks: UInt64(usage.capacity), free: free,
+                   block: tmp.size, blocks: tmp.blocks, free: tmp.free,
                    files: UInt64(usage.capacity + 1), available: free)
         }
     }
@@ -138,7 +138,14 @@ enum Mounts {
         // Directory walks call fstatfs for each open. Skip the mutable
         // inode scans unless the result includes that particular mount.
         let empty = (used: 0, capacity: 0, slotBytes: 0)
-        let usage = first != 4 && first + records > 3 ? fs.temporaryUsage : empty
+        let needTmp = first != 4 && first + records > 3
+        let usage = needTmp ? fs.temporaryUsage : empty
+        #if PACKAGES && XFCE
+        let cache = needTmp ? Filesystem.temporaryBlocks : (used: 0, available: 0)
+        let tmp = (UInt64(DataVolume.slotBytes), UInt64(cache.used + cache.available), UInt64(cache.available))
+        #else
+        let tmp = (UInt64(usage.slotBytes), UInt64(usage.capacity), UInt64(usage.capacity - usage.used))
+        #endif
         #if STORAGE
         let disk = first <= 4 && first + records > 4 && fixed >= 4 ? fs.dataUsage : empty
         #endif
@@ -152,7 +159,7 @@ enum Mounts {
                 #else
                 let current = usage
                 #endif
-                encode(id, usage: current, into: &bytes, at: Int(i * recordSize))
+                encode(id, usage: current, tmp: tmp, into: &bytes, at: Int(i * recordSize))
             }
         }) else { return .error(14) }
         return .value(r.x8 == 557 ? records : 0)

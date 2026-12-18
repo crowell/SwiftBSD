@@ -117,10 +117,65 @@ protection(void)
     return 0;
 }
 
+// A nested reaper has a separate list. GETPIDS exposes the outer list
+// only, but a subtree kill reaches both generations. Keep each child
+// blocked until its parent has registered it with the kernel.
+static int
+nested_reaper(void)
+{
+    struct procctl_reaper_status st;
+    struct procctl_reaper_pidinfo info[2] = {0};
+    struct procctl_reaper_pids pids = { .rp_count = 2, .rp_pids = info };
+    int gate[2], status;
+    CHECK(procctl(P_PID, 0, PROC_REAP_ACQUIRE, NULL) == 0);
+    CHECK(procctl(P_PID, 0, PROC_REAP_ACQUIRE, NULL) == -1 && errno == EBUSY);
+    CHECK(pipe(gate) == 0);
+    pid_t child = fork(), grandchild;
+    CHECK(child >= 0);
+    if (child == 0) {
+        alarm(5);
+        CHECK(procctl(P_PID, 0, PROC_REAP_ACQUIRE, NULL) == 0);
+        grandchild = fork();
+        CHECK(grandchild >= 0);
+        if (grandchild == 0) {
+            alarm(5);
+            grandchild = getpid();
+            CHECK(write(gate[1], &grandchild, sizeof(grandchild)) == sizeof(grandchild));
+        }
+        for (;;)
+            pause();
+    }
+    CHECK(close(gate[1]) == 0);
+    CHECK(read(gate[0], &grandchild, sizeof(grandchild)) == sizeof(grandchild));
+    CHECK(close(gate[0]) == 0);
+    CHECK(procctl(P_PID, 0, PROC_REAP_GETPIDS, &pids) == 0);
+    CHECK(info[0].pi_pid == child && info[0].pi_subtree == child);
+    CHECK((info[0].pi_flags & REAPER_PIDINFO_REAPER) != 0 && info[1].pi_flags == 0);
+    CHECK(procctl(P_PID, child, PROC_REAP_STATUS, &st) == 0);
+    CHECK(st.rs_reaper == child && st.rs_descendants == 1 && st.rs_pid == grandchild);
+    struct procctl_reaper_kill action = {
+        .rk_sig = SIGKILL, .rk_flags = REAPER_KILL_SUBTREE, .rk_subtree = child,
+    };
+    CHECK(procctl(P_PID, 0, PROC_REAP_KILL, &action) == 0 && action.rk_killed == 2);
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    // The grandchild keeps the leader's subtree ID alive after its reap.
+    pid_t next = fork();
+    CHECK(next >= 0);
+    if (next == 0)
+        _exit(0);
+    CHECK(next != child);
+    CHECK(waitpid(next, &status, 0) == next && status == 0);
+    CHECK(waitpid(grandchild, &status, 0) == grandchild && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    CHECK(procctl(P_PID, 0, PROC_REAP_RELEASE, NULL) == 0);
+    CHECK(procctl(P_PID, 0, PROC_REAP_RELEASE, NULL) == -1 && errno == EINVAL);
+    return 0;
+}
+
 int
 main(void)
 {
     CHECK(protection() == 0);
+    CHECK(nested_reaper() == 0);
     int done[2], status, value = -1;
     CHECK(procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &value) == -1 && errno == EINVAL);
     int stock = getenv("STOCK_FREEBSD_TEST") != NULL;

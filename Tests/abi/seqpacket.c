@@ -116,6 +116,23 @@ main(void)
     CHECK(readv(s[0], v, 2) == 9 && !memcmp(buf, "llo world", 9));
     CHECK(recv(s[0], buf, sizeof(buf), 0) == 11 && !memcmp(buf, "hello world", 11));
 
+    // MSG_WAITALL waits for the delayed continuation, but must stop
+    // at the record boundary even though our iovecs have room to spare.
+    CHECK(send(s[0], "first", 5, 0) == 5);
+    pid_t continuation = fork();
+    CHECK(continuation >= 0);
+    if (continuation == 0) {
+        CHECK(close(s[1]) == 0);
+        CHECK(usleep(30000) == 0);
+        CHECK(send(s[0], "second", 6, MSG_EOR) == 6);
+        CHECK(send(s[0], "third", 5, MSG_EOR) == 5);
+        _exit(0);
+    }
+    CHECK(recvmsg(s[1], &msg, MSG_WAITALL) == 11 && !memcmp(buf, "firstsecond", 11));
+    CHECK(msg.msg_flags & MSG_EOR);
+    CHECK(recv(s[1], buf, sizeof(buf), MSG_WAITALL) == 5 && !memcmp(buf, "third", 5));
+    CHECK(waitpid(continuation, &status, 0) == continuation && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
     // pkg_script_run polls a nonblocking endpoint while a forked script
     // writes its output to the other endpoint. Drain data before EOF.
     CHECK(fcntl(s[0], F_SETFL, O_NONBLOCK) == 0);

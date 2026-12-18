@@ -3311,6 +3311,48 @@ struct Filesystem {
     static var usedBlocks: Int {
         Table.access { $0.disk.usage($0.volume.span).blocks }
     }
+
+    // Large tmpfs files and resident disk files share the cache. Charge
+    // each resident run once. Scanning the cache avoids walking the entire
+    // on-disk namespace, including files with no resident data.
+    static var temporaryBlocks: (used: Int, available: Int) {
+        Table.access { table in
+            let canEvict = DataVolume.expanded && table.disk.mounted && !table.failed
+            let blocks = table.disk.pool.blocks.span
+            let files = table.volume.span
+            var used = 0, available = DataVolume.cacheBlocks
+            var cursor = 0
+            while cursor < DataVolume.cacheBlocks {
+                guard let i = blocks[cursor].owner else { cursor += 1; continue }
+                let file = files[i]
+                let n = file.run.count
+                precondition(n > 0 && file.extent == cursor)
+                cursor += n
+                if file.largeTemporary {
+                    if file.reusable(i) { continue }
+                    used += n
+                } else if canEvict {
+                    // Match DataVolume.evict after a successful flush.
+                    if file.reusable(i) || (file.name.count != 0 && !file.pinned(i) && !table.disk.quotaFile(i)) {
+                        continue
+                    }
+                } else if !DataVolume.expanded && file.reusable(i) {
+                    continue
+                }
+                available -= n
+            }
+            // Unused inline bytes are private to each slot and cannot
+            // contribute to another file's growth.
+            var entries = table.inodes()
+            while let i = entries.next() {
+                let file = files[i]
+                if !file.largeTemporary && file.size > 0 && !file.reusable(i) {
+                    used += PackagePool.count(file.size)
+                }
+            }
+            return (used, available)
+        }
+    }
     #endif
     #endif
 
@@ -6186,7 +6228,8 @@ struct Filesystem {
             switch r.x8 {
             case 27, 28:
                 guard socket.seqpacket || socket.datagram else { return .error(45) }
-                return Self.packetMessage(i, r, datagram: socket.datagram)
+                let waitAll = r.x8 == 27 && r.x2 & 0x40 != 0 && shouldBlock(r)
+                return Self.packetMessage(i, r, datagram: socket.datagram, waitAll: waitAll)
             case 31, 32:
                 if r.x8 == 31 && !socket.connected { return .error(57) }
                 guard let size = Self.pairNameSize(r.x2), Self.pairName(r.x1, size, r.x2, full: true)
@@ -6205,15 +6248,19 @@ struct Filesystem {
                        !Self.pairName(r.x4, hasSource ? size : 0, r.x5) { return .error(14) }
                     return result
                 }
-                let allowed: UInt32 = socket.seqpacket || socket.datagram ? (receiving ? 0x92 : 0x20088) : (receiving ? 0x82 : 0x80)
+                let allowed: UInt32 = socket.seqpacket || socket.datagram ?
+                    (receiving ? (socket.seqpacket ? 0xd2 : 0x92) : 0x20088) : (receiving ? 0x82 : 0x80)
                 guard flags & ~allowed == 0, r.x4 == 0 else { return .error(45) }
-                if receiving { return Pipes.read(i, r.x1, r.x2, peek: flags & 2 != 0) }
+                if receiving {
+                    if flags & 0x40 != 0 && shouldBlock(r) && Pipes.waitForRecord(i, bytes: r.x2) { return .error(35) }
+                    return Pipes.read(i, r.x1, r.x2, peek: flags & 2 != 0)
+                }
                 return Pipes.write(i, r.x1, r.x2, eor: flags & 8 != 0)
             case 105 where r.x1 & 0xffff_ffff == 0xffff:
                 // Stream socketpairs also exist in profiles without the
                 // local pathname socket service. Duplicates share a queue.
                 let option = r.x2 & 0xffff_ffff
-                guard !socket.datagram && !socket.seqpacket,
+                guard !socket.datagram,
                       option == 0x1001 || option == 0x1002 else { return .error(42) }
                 guard r.x4 & 0xffff_ffff == 4 else { return .error(22) }
                 guard let size = UserSpace.read(r.x3, 4, { bytes -> UInt64 in
@@ -6722,7 +6769,7 @@ struct Filesystem {
 
     // LP64 msghdr. Only connected, unaddressed data messages are
     // supported here. Never silently drop requested ancillary transfers.
-    private static func packetMessage(_ index: Int, _ r: UserFrame, datagram: Bool) -> ResultCode {
+    private static func packetMessage(_ index: Int, _ r: UserFrame, datagram: Bool, waitAll: Bool) -> ResultCode {
         guard let message = UserSpace.read(r.x1, 48, { bytes in
             (fileWord(bytes, 0), fileWord(bytes, 16), fileWord(bytes, 24) & 0xffff_ffff,
              fileWord(bytes, 40) & 0xffff_ffff, fileWord(bytes, 8) & 0xffff_ffff)
@@ -6733,23 +6780,24 @@ struct Filesystem {
             guard message.0 == 0, message.3 == 0, flags & ~0x20088 == 0 else { return .error(45) }
             return Pipes.writev(index, message.1, message.2, eor: flags & 8 != 0)
         }
-        guard flags & ~0x92 == 0 else { return .error(45) }
+        guard flags & ~(datagram ? 0x92 : 0xd2) == 0 else { return .error(45) }
         var vectors = r
         vectors.x1 = message.1
         vectors.x2 = message.2
         return readPacket(index, vectors, flags: flags, datagram: datagram,
-                          header: r.x1, name: message.0, size: message.4)
+                          header: r.x1, name: message.0, size: message.4, waitAll: waitAll)
     }
 
     private static func readPacket(_ index: Int, _ r: UserFrame, flags: UInt64, datagram: Bool,
-                                   header: UInt64 = 0, name: UInt64 = 0, size: UInt64 = 0) -> ResultCode {
+                                   header: UInt64 = 0, name: UInt64 = 0, size: UInt64 = 0,
+                                   waitAll: Bool = false) -> ResultCode {
         let end = Pipes.recordEnd(index)
         let peek = flags & 2 != 0
         // A datagram spans all iovecs. Peek into one record while
         // scattering, then consume it once, including any unread tail.
         let staged = datagram && end != nil
         var fault = false
-        let result = Self.vectors(r, start: 0) { address, length, offset in
+        let result = Self.vectors(r, start: 0, waitRecord: waitAll ? index : nil) { address, length, offset in
             if end == offset { return .value(0) }
             let part = Pipes.read(index, address, length, peek: peek || staged, skip: peek || staged ? offset : 0)
             if case .error(14) = part { fault = true }
@@ -6783,7 +6831,7 @@ struct Filesystem {
     // copyinuio validates the complete list before the first transfer.
     // Snapshot descriptors so a readv destination may alias its own list.
     @inline(never)
-    private static func vectors(_ r: UserFrame, start: Int,
+    private static func vectors(_ r: UserFrame, start: Int, waitRecord: Int? = nil,
                                 _ transfer: (UInt64, UInt64, Int) -> ResultCode) -> ResultCode {
         struct Vector {
             var address: UInt64 = 0
@@ -6793,6 +6841,7 @@ struct Filesystem {
         let count = Int(UInt32(truncatingIfNeeded: r.x2))
         guard count <= list.count else { return .error(22) }
         if count == 0 { return .value(0) }
+        var requested: UInt64 = 0
         guard let valid = UserSpace.read(r.x1, UInt64(count * 16), { bytes in
             var remaining = UInt64(Int.max)
             for i in 0..<count {
@@ -6801,9 +6850,11 @@ struct Filesystem {
                 remaining -= length
                 list[i] = Vector(address: Self.fileWord(bytes, i * 16), length: length)
             }
+            requested = UInt64(Int.max) - remaining
             return true
         }) else { return .error(14) }
         guard valid else { return .error(22) }
+        if let waitRecord, Pipes.waitForRecord(waitRecord, bytes: requested) { return .error(35) }
         var total: UInt64 = 0
         for i in 0..<count where list[i].length != 0 {
             guard total <= UInt64(Int.max - start) else { return .error(22) }
@@ -6948,7 +6999,10 @@ extension Filesystem {
                 if !operation.targets.append(i) || operation.targets.full { break }
             }
         }
-        let result = Table.access { $0.local.transfer(index, io: io, receiving: receiving, operation: &operation) }
+        let waitAll = receiving && io.flags & 0x40 != 0 && shouldBlock(r)
+        let result = Table.access {
+            $0.local.transfer(index, io: io, receiving: receiving, operation: &operation, waitAll: waitAll)
+        }
         let rights = operation.message.rights
         for i in 0..<rights.count {
             switch operation.effect {
@@ -6973,9 +7027,9 @@ extension Filesystem {
         case 97:
             let type = r.x1 & 0xffff_ffff
             let kind = type & ~0x7000_0000
-            guard r.x0 & 0xffff_ffff == 1, kind == 1 || kind == 2 else { return nil }
+            guard r.x0 & 0xffff_ffff == 1, kind == 1 || kind == 2 || kind == 5 else { return nil }
             return localDescriptor(flags: type, uid: uid) { streams in
-                guard let index = streams.open(datagram: kind == 2) else { return .error(55) }
+                guard let index = streams.open(datagram: kind == 2, seqpacket: kind == 5) else { return .error(55) }
                 return .value(UInt64(index))
             }
         case 3, 4, 27...32, 54, 105, 106, 118, 120, 121, 133, 134, 541: break
@@ -7048,6 +7102,7 @@ extension Filesystem {
         #if NETWORK && LOCAL_SOCKETS
         case .local(let i, _, _):
             guard let e = Table.access({ $0.local.endpoint(i) }) else { return reject(57) }
+            if Pipes.socketInfo(e)?.seqpacket == true { return reject(22) }
             endpoint = e
         #endif
         #if NETWORK

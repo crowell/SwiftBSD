@@ -510,6 +510,7 @@ struct SystemInfo {
         case ifoffEnabled = 0x0400_0401_0402_0400, ifoffLoop = 0x0400_0401_0402_0401
         case ifoffOther = 0x0400_0401_0402_0402, ifoffBPF = 0x0400_0401_0402_0403
         case exterrStrings = 0x0001_0405_0402
+        case capMode = 0x0001_0405_0403, capRights = 0x0001_0405_0404
         case msgmni = 0x0001_001e_0400, msgmnb = 0x0001_001e_0401
         case msgtql = 0x0001_001e_0402, msgmax = 0x0001_001e_0403
         case msgssz = 0x0001_001e_0404, msgseg = 0x0001_001e_0405
@@ -614,6 +615,8 @@ struct SystemInfo {
             case .devname: body("kern.devname")
             case .pidMax: body("kern.pid_max")
             case .machine: body("hw.machine")
+            case .capMode: body("kern.features.security_capability_mode")
+            case .capRights: body("kern.features.security_capabilities")
             case .exterrStrings: body("kern.features.exterr_strings")
             case .cpuSetSize: body("kern.sched.cpusetsize")
             case .cpuSetMinimum: body("kern.sched.cpusetsizemin")
@@ -751,6 +754,8 @@ struct SystemInfo {
             if Key.devname.withName({ name.equals($0) }) { return .devname }
             if Key.pidMax.withName({ name.equals($0) }) { return .pidMax }
             if Key.machine.withName({ name.equals($0) }) { return .machine }
+            if Key.capMode.withName({ name.equals($0) }) { return .capMode }
+            if Key.capRights.withName({ name.equals($0) }) { return .capRights }
             if Key.exterrStrings.withName({ name.equals($0) }) { return .exterrStrings }
             if Key.cpuSetSize.withName({ name.equals($0) }) { return .cpuSetSize }
             if Key.cpuSetMinimum.withName({ name.equals($0) }) { return .cpuSetMinimum }
@@ -809,7 +814,7 @@ struct SystemInfo {
             #if FFCLOCK
             case .ffclock, .ffclockVersion: body(2, "I")
             #endif
-            case .exterrStrings, .cpuSetSize, .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
+            case .capMode, .capRights, .exterrStrings, .cpuSetSize, .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
                  .smpMaxID, .smpMaxCPUs, .smpActive, .smpCPUs, .smpThreads, .smpCores,
                  .mapAtZero, .pidMax, .osreldate, .maxProc, .maxFiles,
                  .msgmni, .msgmnb, .msgtql, .msgmax, .msgssz, .msgseg,
@@ -1052,6 +1057,8 @@ struct SystemInfo {
             }
         // FreeBSD 15.2 GENERIC uses a 1024-bit cpuset_t. CPU 0 fits
         // in a one-byte mask, the size libthr requests for affinity.
+        // feature_present(3) reports the compiled mode and rights APIs.
+        case .capMode, .capRights: return number(1)
         case .exterrStrings: return number(1) // ExtendedError stores the format alongside its arguments.
         case .cpuSetSize: return number(128)
         case .smpMaxID, .smpActive: return number(0)

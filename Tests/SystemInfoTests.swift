@@ -89,6 +89,11 @@ struct SystemInfoTests {
             precondition(SystemInfo.call(r, uid: 1001) == .value(0))
             precondition(UserSpace.word(64) == 4 && UserSpace.word(128) == 0xffff_ffff_0000_0000)
         }
+        for name in ["kern.features.security_capabilities", "kern.features.security_capability_mode"] {
+            UserSpace.put(128, 0)
+            precondition(SystemInfo.call(named(name), uid: 1001) == .value(0))
+            precondition(UserSpace.word(64) == 4 && UserSpace.word(128) == 1)
+        }
         UserSpace.put(128, 0)
         precondition(SystemInfo.call(named("vfs.inotify.max_queued_events")) == .value(0))
         precondition(UserSpace.word(64) == 4 && UserSpace.word(128) == DescriptorCapacity.events)

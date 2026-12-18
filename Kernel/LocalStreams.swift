@@ -195,7 +195,7 @@ struct LocalMessage {
     // or internal file slot. A peek can read credentials but must neither
     // install nor consume descriptors.
     func copyOut(_ io: NetworkIO, targets: LocalDescriptors,
-                 deliver: inout Bool) -> UInt64? {
+                 deliver: inout Bool, eor: Bool = false) -> UInt64? {
         let capacity = io.control == 0 ? 0 : io.controlLength
         var used: UInt64 = 0
         var truncated = false
@@ -225,7 +225,7 @@ struct LocalMessage {
         }
         guard UserSpace.write(io.header + 40, 8, {
             $0.storeLocal(0, used)
-            $0.storeLocal(4, truncated ? 0x20 : 0)
+            $0.storeLocal(4, (truncated ? 0x20 : 0) | (eor ? 8 : 0))
         }) else { return 14 }
         return nil
     }
@@ -286,6 +286,7 @@ struct LocalStreams {
     private struct Stream {
         var used = false
         var datagram = false
+        var seqpacket = false
         var bindMode: UInt64 = 0o777
         var reuse: UInt64 = 0
         var bound: Int?
@@ -311,10 +312,11 @@ struct LocalStreams {
     #endif
     private var streams = Slots<Stream>(repeating: Stream())
 
-    mutating func open(datagram: Bool = false) -> Int? {
+    mutating func open(datagram: Bool = false, seqpacket: Bool = false) -> Int? {
         for i in 0..<streams.count where !streams[i].used {
             streams[i].used = true
             streams[i].datagram = datagram
+            streams[i].seqpacket = seqpacket
             return i
         }
         return nil
@@ -401,7 +403,9 @@ struct LocalStreams {
     mutating func connect(_ index: Int, inode: Int, credentials: LocalPeer) -> ResultCode {
         if let error = connectError(index) { return .error(error) }
         for i in 0..<streams.count where streams[i].bound == inode {
-            guard streams[i].datagram == streams[index].datagram else { return .error(41) }
+            let packet = streams[index].seqpacket
+            guard streams[i].datagram == streams[index].datagram,
+                  streams[i].seqpacket == packet else { return .error(41) }
             if streams[index].datagram {
                 let name = streams[i].local
                 streams[index].remote = name
@@ -410,8 +414,8 @@ struct LocalStreams {
             }
             let n = streams[i].waiting
             guard let server = streams[i].listener, n < streams[i].backlog else { return .error(61) }
-            guard let child = open() else { return .error(55) }
-            guard let (clientEnd, serverEnd) = Pipes.allocate(socket: true) else {
+            guard let child = open(seqpacket: packet) else { return .error(55) }
+            guard let (clientEnd, serverEnd) = Pipes.allocate(socket: true, seqpacket: packet) else {
                 streams[child].used = false
                 return .error(55)
             }
@@ -530,7 +534,7 @@ struct LocalStreams {
             value = streams[index].datagram ? LocalDatagrams.access { $0.limit(index, send: option == 0x1001) }
                                             : UInt64(option == 0x1001 ? streams[index].sendLimit : streams[index].receiveLimit)
         case (0xffff, 0x1007): value = streams[index].datagram ? LocalDatagrams.access { $0.takeError(index) } : 0
-        case (0xffff, 0x1008): value = streams[index].datagram ? 2 : 1
+        case (0xffff, 0x1008): value = streams[index].datagram ? 2 : streams[index].seqpacket ? 5 : 1
         case (0xffff, 0x1019): value = 1
         case (0xffff, 0x1016): value = 0
         case (0, 2), (0, 3): value = 0 // Automatic credential delivery disabled
@@ -576,11 +580,11 @@ struct LocalStreams {
     }
 
     mutating func transfer(_ index: Int, io: NetworkIO, receiving: Bool,
-                           operation: inout LocalTransfer) -> ResultCode {
+                           operation: inout LocalTransfer, waitAll: Bool = false) -> ResultCode {
         guard let endpoint = streams[index].endpoint else { return .error(57) }
         if !receiving {
             guard io.name == 0 else { return .error(56) }
-            guard io.flags & ~0x20080 == 0 else { return .error(45) }
+            guard io.flags & ~(streams[index].seqpacket ? 0x20088 : 0x20080) == 0 else { return .error(45) }
             if operation.message.empty { return Pipes.send(endpoint, io) }
             guard io.size != 0 else { return .error(22) }
             let target = endpoint ^ 1
@@ -596,17 +600,24 @@ struct LocalStreams {
             }
             return .error(32)
         }
-        let allowed: UInt64 = io.header == 0 ? 0x82 : 0x440082
+        var allowed: UInt64 = io.header == 0 ? 0x82 : 0x440082
+        if streams[index].seqpacket { allowed |= 0x50 }
         guard io.flags & ~allowed == 0 else { return .error(45) }
         if io.size == 0 { return .value(0) }
-        let n = streams[index].controls.limit(min(io.size, Pipes.count(endpoint)))
+        let end = streams[index].seqpacket ? Pipes.recordEnd(endpoint) : nil
+        let available = end.map { UInt64($0) } ?? Pipes.count(endpoint)
+        let n = streams[index].controls.limit(min(io.size, available))
+        if waitAll && streams[index].controls.empty && Pipes.waitForRecord(endpoint, bytes: io.size) {
+            return .error(35)
+        }
         if n == 0 && Pipes.poll(endpoint, 1) & 1 == 0 { return .error(35) }
         if io.name != 0 && !streams[index].remote.store(io.name, length: io.nameLength) { return .error(14) }
         var deliver = false
         if let first = streams[index].controls.first, n > 0 { operation.message = first }
         if io.header != 0 {
             if io.name == 0 && !UserSpace.write(io.header + 8, 4, { $0.update(repeating: 0) }) { return .error(14) }
-            if let error = operation.message.copyOut(io, targets: operation.targets, deliver: &deliver) {
+            if let error = operation.message.copyOut(io, targets: operation.targets, deliver: &deliver,
+                                                     eor: end == Int(n)) {
                 // FreeBSD unp_externalize drops the failed control on EMFILE,
                 // leaving its data readable. A copy fault can be retried.
                 if error == 24 {

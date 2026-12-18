@@ -726,7 +726,7 @@ check-packages-reference: .build/pkg/aarch64/root.img .build/pkg/amd64/root.img
 	$(MAKE) -f Arch/x86_64/Makefile $@
 
 .build/test-PackagePool: SAFE += -DXFCE
-.build/test-PackagePool: Tests/PackagePoolTests.swift Kernel/PackagePool.swift
+.build/test-PackagePool: Tests/PackagePoolTests.swift Kernel/PackagePool.swift Kernel/StatFS.swift
 .build/test-PackageDisk .build/test-PackagePool: Tests/PackageDiskTests.swift $(STORAGE_TEST_SOURCES) | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DSTORAGE -DPACKAGES -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-package-disk

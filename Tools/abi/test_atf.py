@@ -77,3 +77,4 @@ class AtfTests(unittest.TestCase):
                         self.assertEqual(user == "nobody", test in atf.UNPRIVILEGED.get(name, "").split())
                         cases.append(f"{name}:{test}")
             self.assertCountEqual(cases, self.names)
+            self.assertEqual(cases[-1], "procdesc:pdopenpid_capmode")

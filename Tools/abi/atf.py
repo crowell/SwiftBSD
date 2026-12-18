@@ -224,7 +224,12 @@ POSIXSHM = {
     ),
 }
 KERN = {
-    "unix_seqpacket": "create_socketpair shutdown_recv",
+    "unix_seqpacket": ("create_socket create_socketpair listen_unbound bind listen_bound connect "
+                       "send_before_accept send_to_closed accept fcntl_nonblock resize_buffers "
+                       "resize_connected_buffers send_recv send_recv_nonblocking send_recv_with_connect "
+                       "shutdown_send shutdown_send_sigpipe shutdown_recv sendrecv_8k sendrecv_8k_nonblocking "
+                       "implied_connect sendto_recvfrom eagain_8k_8k sendrecv_16k sendrecv_16k_nonblocking "
+                       "sendrecv_32k sendrecv_32k_nonblocking pipe_8k_8k pipe_simulator_8k_8k"),
     "resolve_beneath": ("faccessat_beneath fchmodat_beneath unlinkat_rmdir_beneath utimensat_beneath "
                         "linkat_beneath getfhat_beneath unlinkat_beneath funlinkat_beneath "
                         "funlinkat_rmdir_beneath chflagsat_beneath fchownat_beneath"),
@@ -279,10 +284,10 @@ KERN_PROCESS = {
     "sigaltstack": "ss_onstack",
     "waitpid_nohang": "waitpid_nohang",
     "pdrfork": "einval rfspawn",
-    "pdwait": ("basic ebadf twice efault1 efault2 efault3 einval "
+    "pdwait": ("basic capsicum enotcap ebadf twice efault1 efault2 efault3 einval "
                "pdwait_after_waitpid pdkill_after_pdwait"),
     "procdesc": ("pddupfd_basic pdopenpid_basic pdopenpid_cloexec pdopenpid_einval pdopenpid_emfile "
-                 "pdopenpid_esrch pdopenpid_pdfork_then_open "
+                 "pdopenpid_esrch pdopenpid_child pdopenpid_capmode pdopenpid_pdfork_then_open "
                  "pdopenpid_fork_then_open pdopenpid_close_one_of_two pdopenpid_open_twice "
                  "pdopenpid_pdwait_only_one pdopenpid_self pdopenpid_no_wakeup pdopenpid_exiting "
                  "poll_exit_wakeup poll_close_race"),
@@ -505,12 +510,21 @@ def driver(prefix, *, ufs=False):
         lines.append(f"ln -s {prefix}/atf-truncate /tmp/atf-truncate || exit 2")
     lines.append("touch /tmp/truncate_test.root_owned && chmod 0644 /tmp/truncate_test.root_owned || exit 2")
     count = 0
+    last = []
     for user, group in (("root", CASES), ("nobody", UNPRIVILEGED)):
         for name, cases in group.items():
-            if cases:
+            tests = cases.split()
+            count += len(tests)
+            # This test enters capability mode before trying to kill its
+            # grandchild by PID. Shut the guest down immediately after it
+            # so the sleeper cannot affect subsequent tests.
+            if name == "procdesc" and "pdopenpid_capmode" in tests:
+                tests.remove("pdopenpid_capmode")
+                last.append(f"run {user} {name} pdopenpid_capmode")
+            if tests:
                 mode = "shell" if name in LIBTHR_SHELL else user
-                lines.append(f"run {mode} {name} {cases}")
-                count += len(cases.split())
+                lines.append(f"run {mode} {name} {' '.join(tests)}")
+    lines.extend(last)
     lines += ['echo "ATF $passed passed, $xfail expected failure, failure flag $failed"',
               f'[ "$failed" = 0 ] && [ "$((passed + xfail))" = {count} ] || exit 1',
               'echo "atf probe passed"']

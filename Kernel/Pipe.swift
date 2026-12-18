@@ -19,7 +19,7 @@ enum Pipes {
         // for the 256 short messages that fit FreeBSD's default mbuf limit.
         var first = 0
         var records = 0
-        var endings = InlineArray<256, UInt64>(repeating: 0)
+        var endings = InlineArray<512, UInt64>(repeating: 0)
         var sendingFile = false
         var receiveClosed = false
         var bytes = QueueBytes(repeating: 0)
@@ -30,8 +30,8 @@ enum Pipes {
         var sendLimit = UInt32(socketCapacity)
         var limit = Int(socketCapacity)
         // Changing a stream high-water mark must not reinterpret wrapped
-        // data. Pipes and packet sockets retain their original ring size.
-        var ringSize: Int { socket && !datagram && !seqpacket ? bytes.count : Int(socketCapacity) }
+        // data. Pipes and datagram sockets retain their original ring size.
+        var ringSize: Int { socket && !datagram ? bytes.count : Int(socketCapacity) }
         var space: Int { max(0, limit - used) }
 
         // FreeBSD 15.2 uipc_soreceive_stream_or_seqpacket stops only
@@ -311,6 +311,17 @@ enum Pipes {
 
     static func recordEnd(_ index: Int) -> Int? { access { $0[index].recordEnd() } }
 
+    // MSG_WAITALL on a sequenced packet stops at the first record,
+    // EOF, or the requested length. Return a partial read when the
+    // sender would otherwise block on a full receive queue.
+    static func waitForRecord(_ index: Int, bytes: UInt64) -> Bool {
+        access { entries in
+            entries[index].seqpacket && !entries[index].receiveClosed &&
+                entries[index ^ 1].references > 0 && entries[index].used < bytes &&
+                entries[index].space > 0 && entries[index].recordEnd() == nil
+        }
+    }
+
     static func discardDatagram(_ index: Int) { access { $0[index].discardDatagram() } }
 
     static func read(_ index: Int, _ address: UInt64, _ count: UInt64, peek: Bool = false,
@@ -407,7 +418,7 @@ enum Pipes {
                 }
                 guard entries[peer].references != 0 else { return .error(39) }
                 let records = entries[peer].records
-                guard records < entries[peer].endings.count,
+                guard records < 256,
                       entries[peer].used + count + 16 * (records + 1) <= entries[peer].ringSize
                     else { return .error(55) }
                 guard count == 0 || stage(&entries[peer], count) else { return .error(14) }
@@ -438,7 +449,7 @@ enum Pipes {
     // Snapshot of validated iovecs from NetworkIO. Publish or dequeue
     // data only after the whole transfer succeeds, including across wrap.
     static func send(_ index: Int, _ io: NetworkIO) -> ResultCode {
-        enqueue(index, Int(io.size)) { queue, n in
+        enqueue(index, Int(io.size), eor: io.flags & 8 != 0) { queue, n in
             var offset = 0
             for i in 0..<io.count {
                 let vector = io.vectors[i]
@@ -466,6 +477,10 @@ enum Pipes {
                 offset += length
             }
             if io.flags & 2 == 0 {
+                if n > 0 && entries[index].seqpacket {
+                    let pos = (head + n - 1) % capacity
+                    entries[index].endings[pos >> 6] &= ~(UInt64(1) << (pos & 63))
+                }
                 entries[index].head = (head + n) % capacity
                 entries[index].used -= n
                 if n > 0 { entries[index].drains &+= 1 }
