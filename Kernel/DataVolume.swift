@@ -32,7 +32,12 @@ struct DataVolume {
     static let extentBytes = slotBytes
     static let extentBase = 16 << 20
     static var capacity: Int { cacheBlocks * slotBytes }
-    static var maxFileSize: Int { blockCount * slotBytes }
+    static var maxFileSize: Int {
+        #if NATIVE_DISK
+        if NativeDesktop.active { return NativeFiles.maximumFileSize }
+        #endif
+        return blockCount * slotBytes
+    }
     // Avoid displacing libraries and databases for large sequential I/O.
     static var streamThreshold: Int { min(128 << 20, capacity) }
     static let sectors: UInt64 = 3145728 // legacy
@@ -1071,6 +1076,11 @@ struct DataVolume {
     }
 
     private mutating func space(_ i: Int, _ delta: Int, _ files: inout Files) -> Bool {
+        #if NATIVE_DISK
+        // Only snapshot media allocates one slot for every logical 64 KiB.
+        // Native filesystems allocate their own extents during writeback.
+        if NativeDesktop.active { return true }
+        #endif
         if store.used + delta > Self.blockCount {
             for j in active where j != i && files[j].size > 0 && files[j].reusable(j) { discard(j, &files) }
         }

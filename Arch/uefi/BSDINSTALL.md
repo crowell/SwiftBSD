@@ -289,7 +289,8 @@ A matching stock FreeBSD VM then mounts the root and verifies the
 home and root markers, the SQLite header and the installed ELF.
 Use `--online` for quarterly or omit it for the offline fixture.
 Add `--links` to exercise replacement, symlinks, hard links, chained moves
-and modes. The extended `--online --firefox` regression also asks Xfce
+and modes. Use `--sparse` to write one byte after a 32 GiB hole on the
+20 GiB disk and check its physical allocation from FreeBSD. The extended `--online --firefox` regression also asks Xfce
 Terminal to install Firefox, tests a browser tab after a cold boot, and
 checks the libdeflate hard links from FreeBSD. Use a disposable disk
 and allow time and space for the dependency downloads. Use

@@ -34,6 +34,14 @@ for f in /mnt/data/home/.boot-check-{token} /mnt/data/pkgdb/local.sqlite /mnt/us
     stat -f '%N %z %p' "$f"
 done
 """
+    if args.sparse:
+        script += f"""
+f=/mnt/data/home/.sparse-{token}
+test "$(stat -f %z "$f")" = 34359738369
+test "$(stat -f %b "$f")" -lt 4096
+test "$(tail -c 1 "$f")" = X
+echo VERIFIED-SPARSE
+"""
     if args.editors:
         script += """
 test -x /mnt/usr/local/bin/nvim
@@ -44,7 +52,10 @@ echo VERIFIED-EDITORS
 """
     if args.firefox:
         script += """
-test -x /mnt/usr/local/bin/firefox
+# An absolute symlink would otherwise resolve inside the reference VM.
+test "$(readlink /mnt/usr/local/bin/firefox)" = /usr/local/lib/firefox/firefox
+test -x /mnt/usr/local/lib/firefox/firefox
+test "$(head -c 4 /mnt/usr/local/lib/firefox/libxul.so | hexdump -ve '1/1 "%02x"')" = 7f454c46
 test -s /mnt/data/firefox.log
 test /mnt/usr/local/bin/libdeflate-gzip -ef /mnt/usr/local/bin/libdeflate-gunzip
 test "$(stat -f %d /mnt/usr/local/bin/libdeflate-gzip)" = "$(stat -f %d /mnt)"
@@ -113,6 +124,8 @@ def main():
                         help="SwiftBSD disk controller (AHCI and NVMe are amd64 only)")
     parser.add_argument("--online", action="store_true", help="use quarterly instead of the offline test packages")
     parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--sparse", action="store_true",
+                        help="exercise a 32 GiB hole on a smaller root filesystem")
     parser.add_argument("--editors", action="store_true",
                         help="install Vim and Neovim, type into both and verify their saved files")
     parser.add_argument("--firefox", action="store_true",
@@ -151,6 +164,7 @@ def main():
         profile.test_online = args.online
         profile.inspect_disk = True
         profile.check_links = args.links
+        profile.check_sparse = args.sparse
         profile.check_editors = args.editors
         smoke(profile, disk, token=token, firefox=args.firefox)
         smoke(profile, disk, token=token, reopen=True, firefox=args.firefox)

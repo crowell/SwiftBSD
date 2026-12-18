@@ -345,6 +345,13 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                     console.run(f"cat /root/swiftbsd-{token}.txt", f"\n{token}\n".encode())
                     console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
                     console.run("echo '[21,21]' | jq -M add", b"\n42\n")
+                    if getattr(args, "check_sparse", False):
+                        sparse = f"/data/home/.sparse-{token}"
+                        if not reopen:
+                            console.run(f"printf X | dd of={sparse} bs=1 count=1 seek=34359738368 "
+                                        "conv=notrunc status=none && sync")
+                        console.run(f'test "$(stat -f %z {sparse})" = 34359738369 && '
+                                    f'test "$(tail -c 1 {sparse})" = X')
                     if getattr(args, "check_links", False):
                         home = f"/data/home/test-{token}"
                         page = "/usr/local/share/swiftbsd/index.html"

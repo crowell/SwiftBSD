@@ -79,6 +79,7 @@ struct UFSInode {
 struct UFS2<Device: UFSBlockDevice> {
     private let device: Device
     let start, blockSize, fragmentSize, fragments, fsid: UInt64
+    let maximumFileSize: UInt64
     private let groups, inodesPerGroup, fragmentsPerGroup: UInt64
     private let backup, inodes, data, summary, summaryEnd: UInt64
     private let checkInodes: Bool
@@ -121,6 +122,9 @@ struct UFS2<Device: UFSBlockDevice> {
               frag >= 1, frag <= 8, frag * fragmentSize == blockSize,
               bytes.ufs32(116) == blockSize / 8, bytes.ufs32(120) == blockSize / 256,
               bytes.ufs32(100) == UInt64(fragmentSize.trailingZeroBitCount - 9) else { return nil }
+        let pointers = blockSize / 8
+        let blocks = 12 + pointers + pointers * pointers + pointers * pointers * pointers
+        maximumFileSize = min(bytes.ufs64(1328), blocks * blockSize - 1)
         groups = bytes.ufs32(44)
         inodesPerGroup = bytes.ufs32(184)
         fragmentsPerGroup = bytes.ufs32(188)
