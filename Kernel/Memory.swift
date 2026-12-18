@@ -273,6 +273,26 @@ enum UserSpace {
     #if arch(x86_64)
     private static let nx: UInt64 = 1 << 63
 
+    #if NATIVE_DISK && VIRTIO
+    static func bootStorage() -> IntelDiskPath? {
+        RAM.read(0x1600_6000, 128) { IntelDiskPath($0) }
+    }
+
+    // One supervisor-only UC/NX leaf table follows the bootstrap handoff.
+    // Share the LAPIC directory, beyond the optional 64 MiB GOP window.
+    private static func mapStorage(_ directory: UInt64) {
+        guard let path = bootStorage(), path.transport != .virtio else { return }
+        let base = path.address & ~mask
+        let pages = (min(path.length, 256 << 10) + (path.address & mask) + mask) / page
+        let leaf: UInt64 = 0x1600_7000
+        let slot = directory + ((IntelDiskPath.window / block) & 511) * 8
+        precondition(pages <= 512 && RAM.get(slot) == 0)
+        RAM.zero(leaf, page)
+        for i in 0..<pages { RAM.set(leaf + i * 8, (base + i * page) | nx | 0x1b) }
+        RAM.set(slot, leaf | nx | 3)
+    }
+    #endif
+
     static func initialize() {
         // PML4 -> PDPT -> PD. The shared upper levels allow user access,
         // with actual permissions checked by the final page or block.
@@ -365,6 +385,9 @@ enum UserSpace {
         RAM.set(low + 3 * 8, directory | 3)
         RAM.set(directory + ((apic / block) & 511) * 8, table | 3)
         RAM.set(table, apic | nx | 0x1b)
+        #if NATIVE_DISK && VIRTIO
+        mapStorage(directory)
+        #endif
         #if FULL_BASE && !(XFCE && PACKAGES)
         let volume = table + page
         RAM.set(low + 8, volume | 1)

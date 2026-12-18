@@ -36,7 +36,9 @@ typedef struct {
     Status (*wait)(size_t, void **, size_t *);
     void *unused[6];
     Status (*handle_protocol)(void *, const Guid *, void **);
-    void *unused2[9];
+    void *unused2[3];
+    Status (*locate_path)(const Guid *, void **, void **);
+    void *unused3[5];
     Status (*exit_boot_services)(void *, size_t);
     void *get_next_monotonic_count;
     Status (*stall)(size_t);
@@ -67,6 +69,7 @@ typedef struct {
 _Static_assert(offsetof(SystemTable, tables) == 112, "EFI_CONFIGURATION_TABLE");
 _Static_assert(offsetof(SystemTable, boot) == 96, "EFI_SYSTEM_TABLE");
 _Static_assert(offsetof(BootServices, handle_protocol) == 152, "EFI_HANDLE_PROTOCOL");
+_Static_assert(offsetof(BootServices, locate_path) == 184, "EFI_LOCATE_DEVICE_PATH");
 _Static_assert(offsetof(BootServices, exit_boot_services) == 232, "EFI_BOOT_SERVICES");
 _Static_assert(offsetof(BootServices, stall) == 248, "EFI_STALL");
 

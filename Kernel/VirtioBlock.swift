@@ -1,5 +1,5 @@
 #if VIRTIO && (STORAGE || NATIVE_DISK)
-// One QEMU block device. Only the serialized kernel execution path
+// One boot disk or a legacy virtio data device. Only the serialized kernel execution path
 // calls this driver. No user or filesystem pointers enter a DMA descriptor.
 enum VirtioBlock {
     private static let header = VirtioDMA.storage + 65536
@@ -16,6 +16,9 @@ enum VirtioBlock {
         var firstSector: UInt64 = 0
 
         #if NATIVE_DISK
+        #if arch(x86_64) && hasFeature(Embedded)
+        var intel: IntelDisk?
+        #endif
         var root: NativeGPT?
         var attempted = false
         mutating func attach() -> NativeGPT? {
@@ -32,14 +35,32 @@ enum VirtioBlock {
             capacity = 0
             #if NATIVE_DISK
             root = nil
+            #if arch(x86_64) && hasFeature(Embedded)
+            intel?.stop()
+            #endif
             #endif
             device.stop()
-            Console.write("virtio-blk: "); Console.write(why); Console.write("\n")
+            Console.write("block: "); Console.write(why); Console.write("\n")
             return false
         }
 
         mutating func start() -> Bool {
             if capacity != 0 { return true }
+            #if NATIVE_DISK && arch(x86_64) && hasFeature(Embedded)
+            guard let path = UserSpace.bootStorage() else { return fail("unsupported EFI disk path") }
+            if path.transport != .virtio {
+                intel = IntelDisk(path)
+                Console.write(path.transport == .ahci ? "AHCI SATA" : "NVMe")
+                Console.write(" boot controller "); Console.hex(UInt64(path.selector))
+                Console.write(" unit "); Console.hex(UInt64(path.unit)); Console.write("\n")
+                guard let count = intel?.start() else { return fail("controller initialization failed") }
+                return mount(count)
+            }
+            #endif
+            return startVirtio()
+        }
+
+        mutating func startVirtio() -> Bool {
             // Inspect RO and require FLUSH. Legacy devices have no FEATURES_OK.
             guard device.open(kind: .block, supported: 0x220, required: 0x200),
                   device.features & 0x20 == 0 else { return fail("no writable device with flush support") }
@@ -65,30 +86,7 @@ enum VirtioBlock {
                 correct = $0[13] == 0 && $0.span.extracting(0..<13).equals("SwiftBSD-root")
             }
             guard correct else { return fail("unexpected root disk serial") }
-            var primary: NativeGPT?, backup: NativeGPT?
-            guard issue(.read, 1, NativeGPT.length) else { return false }
-            VirtioDMA.withBytes(payload, NativeGPT.length) {
-                primary = NativeGPT($0.span, capacity: size, backup: false)
-            }
-            guard issue(.read, size - 33, NativeGPT.length) else { return false }
-            VirtioDMA.withBytes(payload, NativeGPT.length) {
-                backup = NativeGPT($0.span, capacity: size, backup: true)
-            }
-            guard let layout = primary, layout == backup else { return fail("invalid root disk GPT") }
-            #if PACKAGES && XFCE
-            if layout.packageSectors != 0 {
-                guard DataVolume.supported(layout.packageSectors),
-                      issue(.read, layout.packages, 512) else { return fail("missing package partition") }
-                VirtioDMA.withBytes(payload, 512) {
-                    correct = DataVolume.validIdentity($0.span, sectors: layout.packageSectors)
-                }
-                guard correct else { return fail("invalid package partition") }
-                firstSector = layout.packages
-                capacity = layout.packageSectors
-            }
-            #endif
-            root = layout
-            return true
+            return mount(size)
             #else
             #if PACKAGES && XFCE
             // Installed disks need no serial. Raw disks of the same size
@@ -132,8 +130,59 @@ enum VirtioBlock {
             #endif
         }
 
+        #if NATIVE_DISK
+        mutating func mount(_ size: UInt64) -> Bool {
+            var primary: NativeGPT?, backup: NativeGPT?
+            guard issue(.read, 1, NativeGPT.length) else { return false }
+            VirtioDMA.withBytes(payload, NativeGPT.length) {
+                primary = NativeGPT($0.span, capacity: size, backup: false)
+            }
+            guard issue(.read, size - 33, NativeGPT.length) else { return false }
+            VirtioDMA.withBytes(payload, NativeGPT.length) {
+                backup = NativeGPT($0.span, capacity: size, backup: true)
+            }
+            guard let layout = primary, layout == backup else { return fail("invalid root disk GPT") }
+            #if arch(x86_64) && hasFeature(Embedded)
+            guard let path = UserSpace.bootStorage(), path.matches(layout) else {
+                return fail("root partition differs from EFI boot device")
+            }
+            #endif
+            #if PACKAGES && XFCE
+            if layout.packageSectors != 0 {
+                guard DataVolume.supported(layout.packageSectors),
+                      issue(.read, layout.packages, 512) else { return fail("missing package partition") }
+                var correct = false
+                VirtioDMA.withBytes(payload, 512) {
+                    correct = DataVolume.validIdentity($0.span, sectors: layout.packageSectors)
+                }
+                guard correct else { return fail("invalid package partition") }
+                firstSector = layout.packages
+                capacity = layout.packageSectors
+            }
+            #endif
+            root = layout
+            return true
+        }
+        #endif
+
         mutating func issue(_ command: Command, _ sector: UInt64, _ length: Int,
                             also second: UInt64? = nil, absolute: Bool = false) -> Bool {
+            #if NATIVE_DISK && arch(x86_64) && hasFeature(Embedded)
+            if intel != nil {
+                let cmd: IntelDisk.Command
+                switch command {
+                case .read: cmd = .read
+                case .write: cmd = .write
+                case .flush: cmd = .flush
+                case .identify: return fail("unexpected identify")
+                }
+                let base = absolute || command == .flush ? 0 : firstSector
+                guard second == nil,
+                      intel?.issue(cmd, sector: sector + base, length: length, payload: payload) == true
+                else { return fail("controller I/O failure") }
+                return true
+            }
+            #endif
             let input = command == .read || command == .identify
             let count = second == nil ? 1 : 2
             precondition(count == 1 || (command == .read && length <= 65536))
@@ -206,8 +255,14 @@ enum VirtioBlock {
     static var sectors: UInt64 { unsafe disk.capacity }
     #if NATIVE_DISK
     enum Storage { case virtio, ahci, nvme }
-    static var transport: Storage { .virtio }
-    static var ufsSource: String { "/dev/vtbd0p2" }
+    static var transport: Storage {
+        #if arch(x86_64) && hasFeature(Embedded)
+        if let intel = unsafe disk.intel {
+            return intel.path.transport == .ahci ? .ahci : .nvme
+        }
+        #endif
+        return .virtio
+    }
     static func attachRoot() -> NativeGPT? { unsafe disk.attach() }
     static func start() -> Bool { attachRoot() != nil && sectors != 0 }
     static func disconnect() { _ = unsafe disk.fail("root identity mismatch") }

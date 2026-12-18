@@ -30,6 +30,14 @@ virtio_write32:
     str w1, [x0]
     ret
 #else
+// UC register window programmed once by UserSpace.initialize.
+.global storage_read32, storage_write32
+storage_read32:
+    movl (%rdi), %eax
+    ret
+storage_write32:
+    movl %esi, (%rdi)
+    ret
 // TSO provides acquire and release for aligned loads and stores.
 virtio_acquire:
     movzwl (%rdi), %eax

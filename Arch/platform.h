@@ -59,6 +59,8 @@ unsigned int virtio_read32(unsigned int reg);
 void virtio_write32(unsigned int reg, unsigned int value);
 #ifdef __x86_64__
 unsigned int x86_tcg_features(void);
+unsigned int storage_read32(word address);
+void storage_write32(word address, unsigned int value);
 unsigned short virtio_read16(unsigned int reg);
 void virtio_write16(unsigned int reg, unsigned short value);
 void virtio_write8(unsigned int reg, unsigned char value);

@@ -52,6 +52,59 @@ static uint64_t populate(Partition *p) {
     return ((Populate)NATIVE_ENTRY)((uintptr_t)p, p->sectors, transfer);
 }
 
+#ifdef __x86_64__
+// Copy only the endpoint selected by boot1.efi. An EFI PCI I/O handle
+// identifies the right segment and BDF even behind a PCIe bridge. Never
+// enumerate other ports or carry a firmware pointer past ExitBootServices.
+typedef struct PciIO {
+    void *operations[14];
+    Status (*location)(struct PciIO *, size_t *, size_t *, size_t *, size_t *);
+    void *attributes;
+    Status (*bar)(struct PciIO *, uint8_t, uint64_t *, void **);
+} PciIO;
+_Static_assert(offsetof(PciIO, bar) == 128, "EFI_PCI_IO_PROTOCOL.GetBarAttributes");
+
+static void boot_endpoint(BootServices *bs, void *device, const Media *media) {
+    static const Guid path = {0x09576e91,0x6d3f,0x11d2,{0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b}};
+    static const Guid pci = {0x4cf5b200,0x68b8,0x4ca5,{0x9e,0xec,0xb2,0x3e,0x3f,0x50,0x02,0x9a}};
+    // Reserved just beyond the bootstrap page tables and BootConsole.
+    // IntelDisk.swift decodes these immutable firmware records.
+    uint8_t *record = (uint8_t *)0x16006000;
+    bs->fill(record, 128, 0);
+    void *rest, *controller, *handle;
+    size_t segment, bus, slot, function;
+    if (media->read_only || media->removable ||
+        bs->handle_protocol(device, &path, &rest) || !rest ||
+        bs->locate_path(&pci, &rest, &controller) || !controller || !rest ||
+        bs->handle_protocol(controller, &pci, &handle) || !handle) return;
+    PciIO *io = handle;
+    if (io->location(io, &segment, &bus, &slot, &function) ||
+        segment || bus > 255 || slot > 31 || function > 7) return;
+    const uint8_t *node = rest;
+    if (node[0] == 3) {
+        int sata = node[1] == 0x12 && node[2] == 10;
+        int nvme = node[1] == 0x17 && node[2] == 16;
+        if ((!sata && !nvme) || node[3]) return;
+        // Copy the ACPI QWord address descriptor for the register BAR.
+        void *address;
+        if (io->bar(io, sata ? 5 : 0, NULL, &address) || !address) return;
+        const uint8_t *resource = address;
+        if (resource[0] == 0x8a && resource[1] == 43 && resource[2] == 0)
+            bs->copy(record + 72, resource, 46);
+        bs->free_pool(address);
+        bs->copy(record + 8, node, node[2]);
+        node += node[2];
+    }
+    // HD() followed immediately by the end of the hardware device path.
+    if (node[0] != 4 || node[1] != 1 || node[2] != 42 || node[3] ||
+        node[42] != 0x7f || node[43] != 0xff || node[44] != 4 || node[45]) return;
+    bs->copy(record + 24, node, 42);
+    record[0] = bus;
+    record[1] = (slot << 3) | function;
+    record[2] = 1;
+}
+#endif
+
 static int native_load(SystemTable *system, void *image, uintptr_t entry, uintptr_t top) {
     static const Guid loaded = {0x5b1b31a1,0x9562,0x11d2,{0x8e,0x3f,0,0xa0,0xc9,0x69,0x72,0x3b}};
     static const Guid block = {0x964e5b21,0x6459,0x11d2,{0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b}};
@@ -66,6 +119,9 @@ static int native_load(SystemTable *system, void *image, uintptr_t entry, uintpt
     if (!m || !m->present || !m->partition || m->block != 512 || m->last == UINT64_MAX ||
         m->align > 4096 || (m->align & (m->align - 1))) return 0;
     Partition p = {bs, io, m->last + 1, m->id};
+#ifdef __x86_64__
+    boot_endpoint(bs, app->device, m);
+#endif
     if (out) out->print(out, L"SwiftBSD: reading boot partition\r\n");
     if (kernel.size > top - entry - (8 << 20)) return 0;
     bs->fill((void *)(entry + kernel.size), top - entry - kernel.size, 0);

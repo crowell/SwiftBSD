@@ -127,6 +127,18 @@ class InstallTests(unittest.TestCase):
                 if writable and arch == "amd64":
                     self.assertTrue(any("addr=0x05,drive=root" in str(arg) for arg in argv))
 
+    def test_amd64_controllers(self):
+        self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
+        for name, prefix in (("ahci", "ide-hd,bus=ide.0"), ("nvme", "nvme,addr=0x07")):
+            args = ("qemu", self.root, self.output, "tcg")
+            with self.assertRaises(ValueError):
+                launcher.boot_command("arm64", *args, writable=True, controller=name)
+            with self.assertRaises(ValueError):
+                launcher.boot_command("amd64", *args, controller=name)
+            argv = launcher.boot_command("amd64", *args, writable=True, controller=name)
+            self.assertIn(prefix + ",drive=root,serial=IntelTestDisk,bootindex=1", argv)
+            self.assertFalse(any("virtio-blk" in str(arg) for arg in argv))
+
     def test_standalone_qcow2(self):
         for version in (2, 3):
             header = bytearray(1024)

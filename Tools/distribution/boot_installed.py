@@ -54,7 +54,12 @@ def disk_format(path):
     return "raw"
 
 
-def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, network=False, writable=False):
+def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, network=False, writable=False,
+                 controller="virtio"):
+    if controller not in ("virtio", "ahci", "nvme"):
+        raise ValueError("Unknown disk controller")
+    if controller != "virtio" and (arch != "amd64" or not writable):
+        raise ValueError("AHCI and NVMe require amd64 and --writable")
     disk = Path(disk).expanduser().resolve(strict=True)
     firmware = Path(firmware).resolve()
     if "," in str(disk) or "," in str(firmware):
@@ -80,8 +85,13 @@ def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, networ
         cmd += ["-netdev", "user,id=net0", "-device", net + ",netdev=net0"]
     if writable:
         block = "virtio-blk-device" if arm else "virtio-blk-pci,disable-modern=on,addr=0x05"
+        if controller == "ahci":
+            block = "ide-hd,bus=ide.0"
+        elif controller == "nvme":
+            block = "nvme,addr=0x07"
+        serial = "SwiftBSD-root" if controller == "virtio" else "IntelTestDisk"
         cmd += ["-drive", f"file={disk},format={fmt},if=none,id=root",
-                "-device", block + ",drive=root,serial=SwiftBSD-root,bootindex=1"]
+                "-device", block + f",drive=root,serial={serial},bootindex=1"]
     else:
         cmd += ["-drive", f"file={disk},format={fmt},if=virtio,readonly=on"]
     return cmd
@@ -94,13 +104,15 @@ def main():
     parser.add_argument("--accel", choices=("hvf", "tcg"), help="match the installed ARM64 kernel")
     parser.add_argument("--network", action="store_true", help="enable QEMU outbound IPv4 with no port forwards")
     parser.add_argument("--writable", action="store_true", help="attach an installed SwiftBSD disk for persistent writes")
+    parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio",
+                        help="disk transport for --writable (AHCI and NVMe are amd64 only)")
     parser.add_argument("--qemu", help="path to the QEMU system emulator")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"),
                         help="directory containing QEMU's edk2-*.fd files")
     args = parser.parse_args()
     qemu, firmware, accel = runtime(args.arch, args.qemu, args.firmware, args.accel)
     cmd = boot_command(args.arch, qemu, firmware, args.image, accel, interactive=True,
-                       network=args.network, writable=args.writable)
+                       network=args.network, writable=args.writable, controller=args.controller)
     mode = "writable" if args.writable else "read-only"
     net = "outbound IPv4" if args.network else "no network"
     print(f"Starting SwiftBSD with a {mode} disk and {net}. Press Ctrl-A then X to quit.",

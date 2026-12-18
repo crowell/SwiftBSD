@@ -54,7 +54,8 @@ zpool export zroot
 def swiftbsd(command, log, args, token, *, cold):
     """Log in over serial, requiring output lines distinct from echoed commands."""
     machine = b"SwiftBSD | ARM64 |" if args.arch == "arm64" else b"SwiftBSD | x86_64 |"
-    marker = (b"Mounted /dev/vtbd0p2 on / (ufs, read/write)" if args.fs == "ufs"
+    driver = {"virtio": "vtbd", "ahci": "ada", "nvme": "nda"}[args.controller]
+    marker = (f"Mounted /dev/{driver}0p2 on / (ufs, read/write)".encode() if args.fs == "ufs"
               else b"Mounted zroot/ROOT/default on / (zfs, read/write)")
     prompt = b"root@swiftbsd:~ # "
     result = bytearray()
@@ -93,6 +94,10 @@ def swiftbsd(command, log, args, token, *, cold):
             for expected in (machine, marker, b"IPv4 online"):
                 if expected not in result:
                     raise RuntimeError(f"Missing boot marker {expected!r}, see {log}")
+            if args.controller != "virtio":
+                transport = b"AHCI SATA" if args.controller == "ahci" else b"NVMe"
+                if transport + b" boot controller " not in result:
+                    raise RuntimeError(f"Wrong storage backend, see {log}")
             send("root")
             elapsed = time.monotonic() - start
             existing, created = "/root/swiftbsd.txt", f"/root/test-{token}"
@@ -185,6 +190,7 @@ def main():
     parser.add_argument("--arch", choices=("arm64", "amd64"), required=True)
     parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
     parser.add_argument("--accel", choices=("hvf", "tcg"))
+    parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio")
     parser.add_argument("--indirect", action="store_true",
                         help="write and verify a 1 MiB file crossing the UFS2 direct block limit")
     parser.add_argument("--directories", action="store_true",
@@ -215,7 +221,8 @@ def main():
             raise ValueError("The disposable disk must be distinct from the input")
         disk.chmod(0o600)
         qemu, firmware, accel = runtime
-        cmd = boot.boot_command(args.arch, qemu, firmware, disk, accel, network=True, writable=True)
+        cmd = boot.boot_command(args.arch, qemu, firmware, disk, accel, network=True, writable=True,
+                                controller=args.controller)
         swiftbsd(cmd, logs / "write.log", args, token, cold=False)
         swiftbsd(cmd, logs / "cold.log", args, token, cold=True)
         freebsd(work, disk, logs / "freebsd.log", args, runtime, media, token)
