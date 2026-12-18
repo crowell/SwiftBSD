@@ -513,6 +513,8 @@ struct SystemInfo {
         case jailPersist, jailDying, jailParent, jailChildren, jailChildLimit
         case jailIPv4, jailIPv6
         case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
+        case physMem = 0x60005, realMem = 0x6000c
+        case smpMaxID = 0x0001_0409_0400, smpMaxCPUs, smpActive, smpCPUs, smpThreads, smpCores
 
         var ifoffSetting: Bool {
             switch self {
@@ -582,6 +584,14 @@ struct SystemInfo {
             case .machine: body("hw.machine")
             case .cpuSetSize: body("kern.sched.cpusetsize")
             case .cpuSetMinimum: body("kern.sched.cpusetsizemin")
+            case .physMem: body("hw.physmem")
+            case .realMem: body("hw.realmem")
+            case .smpMaxID: body("kern.smp.maxid")
+            case .smpMaxCPUs: body("kern.smp.maxcpus")
+            case .smpActive: body("kern.smp.active")
+            case .smpCPUs: body("kern.smp.cpus")
+            case .smpThreads: body("kern.smp.threads_per_core")
+            case .smpCores: body("kern.smp.cores")
             case .ncpu: body("hw.ncpu")
             case .swapTotal: body("vm.swap_total")
             case .swapCount: body("vm.nswapdev")
@@ -699,6 +709,14 @@ struct SystemInfo {
             if Key.machine.withName({ name.equals($0) }) { return .machine }
             if Key.cpuSetSize.withName({ name.equals($0) }) { return .cpuSetSize }
             if Key.cpuSetMinimum.withName({ name.equals($0) }) { return .cpuSetMinimum }
+            if Key.physMem.withName({ name.equals($0) }) { return .physMem }
+            if Key.realMem.withName({ name.equals($0) }) { return .realMem }
+            if Key.smpMaxID.withName({ name.equals($0) }) { return .smpMaxID }
+            if Key.smpMaxCPUs.withName({ name.equals($0) }) { return .smpMaxCPUs }
+            if Key.smpActive.withName({ name.equals($0) }) { return .smpActive }
+            if Key.smpCPUs.withName({ name.equals($0) }) { return .smpCPUs }
+            if Key.smpThreads.withName({ name.equals($0) }) { return .smpThreads }
+            if Key.smpCores.withName({ name.equals($0) }) { return .smpCores }
             if Key.ncpu.withName({ name.equals($0) }) { return .ncpu }
             if Key.pagesize.withName({ name.equals($0) }) { return .pagesize }
             if Key.arch.withName({ name.equals($0) }) { return .arch }
@@ -725,6 +743,7 @@ struct SystemInfo {
             case .cpuSetMinimum, .macVersion: body(6, "IU")
             case .macLabeled, .swapTotal: body(9, "QU")
             case .availPages: body(7, "L")
+            case .physMem, .realMem: body(8, "LU")
             case .random: body(5, "")
             case .boottime: body(5, "S,timeval")
             case .jailID, .jailParent, .jailChildren, .jailChildLimit: body(2, "I")
@@ -740,6 +759,7 @@ struct SystemInfo {
             case .ffclock, .ffclockVersion: body(2, "I")
             #endif
             case .cpuSetSize, .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
+                 .smpMaxID, .smpMaxCPUs, .smpActive, .smpCPUs, .smpThreads, .smpCores,
                  .pidMax, .osreldate, .maxProc, .maxFiles,
                  .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
             default: body(3, "A")
@@ -933,7 +953,11 @@ struct SystemInfo {
         case .maxFiles: return number(UInt64(DescriptorCapacity.system))
         // _SC_PHYS_PAGES is the total number of managed frames across
         // processes, independent of current use and reserved boot memory.
+        // FreeBSD physmem is the managed page count, independent of how
+        // many pages are free. Firmware RAM also covers reserved arenas.
         case .availPages: return number(UInt64(FrameAllocator.capacity), 8)
+        case .physMem: return number(UInt64(FrameAllocator.capacity) * 4096, 8)
+        case .realMem: return number(Platform.firmwareMemory & ~4095, 8)
         case .argMax: return number(15616)
         case .groups: return number(64)
         case .byteOrder: return number(1234)
@@ -966,7 +990,8 @@ struct SystemInfo {
         // FreeBSD 15.2 GENERIC uses a 1024-bit cpuset_t. CPU 0 fits
         // in a one-byte mask, the size libthr requests for affinity.
         case .cpuSetSize: return number(128)
-        case .cpuSetMinimum, .ncpu: return number(1)
+        case .smpMaxID, .smpActive: return number(0)
+        case .cpuSetMinimum, .ncpu, .smpMaxCPUs, .smpCPUs, .smpThreads, .smpCores: return number(1)
         case .pagesize: return number(4096)
         #if arch(x86_64)
         case .machine, .arch: return string("amd64")

@@ -44,7 +44,7 @@ extern const struct {
 extern int cpu_supported(void);
 extern int com1_present(void);
 extern int entropy_available(void);
-extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry);
+extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry, uint64_t ram);
 
 enum { base = 0x10000000, limit = 0x28000000, pages = (limit - base) / 4096 };
 static uint64_t *const root = (uint64_t *)0x16000000;
@@ -148,6 +148,27 @@ done:
 }
 #endif
 
+// Count loader code/data, boot services code/data and conventional RAM,
+// matching FreeBSD's EFI physical map. Do not count MMIO or PCI holes.
+// Descriptors may have a larger stride than the version 1 layout.
+static uint64_t memory_bytes(const uint8_t *map, size_t size, size_t stride) {
+    typedef struct {
+        uint32_t type, pad;
+        uint64_t start, virtual_start, pages, attributes;
+    } Descriptor;
+    if (!size || size > (1 << 20) || stride < sizeof(Descriptor) ||
+        stride % _Alignof(Descriptor) || size % stride) return 0;
+    uint64_t pages = 0;
+    for (size_t i = 0; i < size; i += stride) {
+        const Descriptor *d = (const Descriptor *)(map + i);
+        if ((d->type >= 1 && d->type <= 4) || d->type == 7) {
+            if (d->pages > (UINT64_MAX >> 12) - pages) return 0;
+            pages += d->pages;
+        }
+    }
+    return pages << 12;
+}
+
 Status efi_main(void *image, SystemTable *system) {
     const Status invalid_key = 0x8000000000000002ULL;
     BootServices *bs = system->boot;
@@ -205,8 +226,10 @@ Status efi_main(void *image, SystemTable *system) {
             }
             break;
         }
+        uint64_t ram = memory_bytes((void *)0x17000000, size, stride);
+        if (!ram) break;
         status = bs->exit_boot_services(image, key);
-        if (status == 0) enter_kernel((uintptr_t)root, base);
+        if (status == 0) enter_kernel((uintptr_t)root, base, ram);
         if (status != invalid_key) break;
     }
     // Firmware may already be partially shut down. Do not call it again.

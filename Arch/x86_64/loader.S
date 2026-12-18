@@ -132,7 +132,7 @@ memory_map:
     movl $24, %ecx
     movl $1, 20(%di)
     int $0x15
-    jc memory_error
+    jc memory_done               // Some firmware ends the list with CF set.
     cmpl $0x534d4150, %eax
     jne memory_error
     cmpl $20, %ecx
@@ -144,13 +144,20 @@ memory_map:
 1:
     cmpl $1, 16(%di)
     jne next_entry
-#if XFCE && PACKAGES
-    // Records may arrive in either order. Reject wrapped 64-bit ranges.
+    // Accumulate enabled E820 RAM, including memory outside the managed
+    // arenas. A PCI hole is not RAM. Reject wrapped addresses and totals.
     movl (%di), %eax
     movl 4(%di), %edx
     addl 8(%di), %eax
     adcl 12(%di), %edx
-    jc next_entry
+    jc memory_error
+    movl 8(%di), %ecx
+    addl %ecx, ram_bytes
+    movl 12(%di), %ecx
+    adcl %ecx, ram_bytes+4
+    jc memory_error
+#if XFCE && PACKAGES
+    // Records may arrive in either order.
     cmpl $1, 4(%di)
     ja next_entry
     jb check_high_end
@@ -174,38 +181,41 @@ high_covered:
     orb $2, arena_mask
 check_low:
     cmpl $0, 4(%di)
-    jne check_arenas
+    jne next_entry
     cmpl $0x10000000, (%di)
-    ja check_arenas
+    ja next_entry
     testl %edx, %edx
     jnz low_covered
     cmpl $0xbf000000, %eax
-    jb check_arenas
+    jb next_entry
 low_covered:
     orb $1, arena_mask
-check_arenas:
-    cmpb $3, arena_mask
-    je memory_ready
 #else
     cmpl $0, 4(%di)
     jne next_entry
-    movl (%di), %eax
-    cmpl $0x10000000, %eax
+    cmpl $0x10000000, (%di)
     ja next_entry
-    cmpl $0, 12(%di)
-    jne memory_ready
-    addl 8(%di), %eax
-    jc memory_ready
+    testl %edx, %edx
+    jnz low_covered
 #if XFCE
     cmpl $0x40000000, %eax
 #else
     cmpl $0x28000000, %eax
 #endif
-    jae memory_ready
+    jb next_entry
+low_covered:
+    orb $1, arena_mask
 #endif
 next_entry:
     testl %ebx, %ebx
     jnz memory_map
+memory_done:
+#if XFCE && PACKAGES
+    cmpb $3, arena_mask
+#else
+    cmpb $1, arena_mask
+#endif
+    je memory_ready
 memory_error:
     movw $bad_memory, %si
     jmp fatal
@@ -334,6 +344,7 @@ setup_paging:
 
 .code64
 long_mode:
+    movq ram_bytes(%rip), %rdi
     movl $0x10000000, %eax
     jmp *%rax
 
@@ -353,8 +364,9 @@ kernel_read:
     .quad 8
 destination: .long 0x10000000
 remaining: .long KERNEL_CHUNKS
-#if XFCE && PACKAGES
+ram_bytes: .quad 0
 arena_mask: .byte 0
+#if XFCE && PACKAGES
 upper_banks: .byte 1
 bad_memory: .asciz "SwiftBSD: need usable RAM at 256-3056 MiB and 4096-5120 MiB"
 #elif XFCE

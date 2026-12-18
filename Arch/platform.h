@@ -32,6 +32,7 @@ word cpu_random(void);
 unsigned char uart_read(void);
 #ifdef __x86_64__
 void initialize_user(void);
+word firmware_memory(void);
 #endif
 word world_address(void);
 word world_size(void);

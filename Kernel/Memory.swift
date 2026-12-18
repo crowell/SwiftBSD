@@ -194,11 +194,11 @@ struct PackagePayload {
 enum Platform {
     #if arch(x86_64)
     static let machine: UInt16 = 62
+    static let firmwareMemory = firmware_memory()
     #else
     static let machine: UInt16 = 183
-    static func discover() -> DeviceTree? {
-        RAM.read(0x4000_0000, 2 << 20) { DeviceTree.parse($0) }
-    }
+    static let hardware = RAM.read(0x4000_0000, 2 << 20) { DeviceTree.parse($0) }
+    static var firmwareMemory: UInt64 { hardware?.ramSize ?? 0 }
 
     #endif
 

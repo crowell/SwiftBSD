@@ -4,6 +4,7 @@
 _start:
     cli
     cld
+    movq %rdi, boot_ram(%rip)   // Both loaders supply the firmware byte count.
     xor %ebp, %ebp
     mov $stack_top, %esp
     mov $bss_start, %edi
@@ -52,7 +53,16 @@ no_entropy:
     call uart_write
     jmp 1b
 
+.data
+.balign 8
+boot_ram: .quad 0
+
 .text
+.global firmware_memory
+firmware_memory:
+    movq boot_ram(%rip), %rax
+    ret
+
 .global uart_write, uart_read
 uart_write:
     mov $0x3fd, %dx

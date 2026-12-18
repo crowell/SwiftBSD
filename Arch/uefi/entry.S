@@ -33,6 +33,7 @@ cpu_supported:
 enter_kernel:
     cli
     cld
+    movq %r8, %rdi             // Firmware RAM byte count for _start.
     movq %rcx, %r8
     movq %rdx, %r9
     movl $0xc0000080, %ecx

@@ -8,6 +8,8 @@ struct UserFrame {
 }
 enum ResultCode: Equatable { case value(UInt64), error(UInt64) }
 
+enum Platform { static let firmwareMemory: UInt64 = 6 << 30 }
+
 private let counter = Mutex<UInt64>(50_000)
 private let canWait = Mutex(true)
 func clock_ticks() -> UInt64 { counter.withLock { $0 } }
@@ -396,6 +398,22 @@ struct SystemInfoTests {
         })
         precondition(SystemInfo.call(r) == .value(0) && UserSpace.word(64) == 8)
         precondition(UserSpace.word(128) == UInt64(FrameAllocator.capacity))
+        for (oid, value) in [(5, UInt64(FrameAllocator.capacity) * 4096), (12, Platform.firmwareMemory)] {
+            UserSpace.put(8, 4 << 32)
+            UserSpace.put(16, 6 | UInt64(oid) << 32)
+            UserSpace.put(64, 8)
+            UserSpace.put(128, 0)
+            var query = UserFrame(x0: 8, x1: 4, x2: 128, x3: 64, x8: 202)
+            precondition(SystemInfo.call(query) == .value(0) && UserSpace.word(64) == 7)
+            precondition(UserSpace.word(128) == 0x554c_80000008) // CTLTYPE_ULONG, LU
+            query.x0 = 16
+            query.x1 = 2
+            UserSpace.put(64, 8)
+            precondition(SystemInfo.call(query) == .value(0) && UserSpace.word(128) == value)
+            query.x4 = 128
+            query.x5 = 8
+            precondition(SystemInfo.call(query) == .error(1))
+        }
         let pidName = Array("kern.pid_max".utf8)
         r.x1 = UInt64(pidName.count)
         precondition(UserSpace.write(32, r.x1) { b in

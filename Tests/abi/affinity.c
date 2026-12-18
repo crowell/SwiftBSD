@@ -3,6 +3,7 @@
 #include <sys/cpuset.h>
 #include <sys/domainset.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/thr.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -21,6 +22,32 @@ main(void)
     cpuset_t mask;
     domainset_t domains;
     int policy, status;
+    // The managed page count can be smaller than the firmware RAM
+    // when large ranges are reserved for the kernel or the base image.
+    unsigned long ram, managed, bynumber;
+    long pages;
+    size_t n = sizeof(pages);
+    CHECK(sysctlbyname("hw.availpages", &pages, &n, NULL, 0) == 0 && n == sizeof(pages) && pages > 0);
+    n = sizeof(ram);
+    CHECK(sysctlbyname("hw.realmem", &ram, &n, NULL, 0) == 0 && n == sizeof(ram));
+    n = sizeof(managed);
+    CHECK(sysctlbyname("hw.physmem", &managed, &n, NULL, 0) == 0 && n == sizeof(managed));
+    CHECK(managed == (unsigned long)pages * getpagesize() && ram >= managed && ram % getpagesize() == 0);
+    int mib[2] = {CTL_HW, HW_PHYSMEM};
+    n = sizeof(bynumber);
+    CHECK(sysctl(mib, 2, &bynumber, &n, NULL, 0) == 0 && bynumber == managed);
+    mib[1] = HW_REALMEM;
+    CHECK(sysctl(mib, 2, &bynumber, &n, NULL, 0) == 0 && bynumber == ram);
+    const char *online[] = {"hw.ncpu", "kern.smp.cpus", "kern.smp.cores", "kern.smp.threads_per_core"};
+    int count;
+    for (size_t i = 0; i < nitems(online); ++i) {
+        n = sizeof(count);
+        CHECK(sysctlbyname(online[i], &count, &n, NULL, 0) == 0 && n == sizeof(count) && count == 1);
+    }
+    CHECK(sysctlbyname("kern.smp.active", &count, &n, NULL, 0) == 0 && count == 0);
+    int maxid, maxcpus;
+    CHECK(sysctlbyname("kern.smp.maxcpus", &maxcpus, &n, NULL, 0) == 0);
+    CHECK(sysctlbyname("kern.smp.maxid", &maxid, &n, NULL, 0) == 0 && maxid >= 0 && maxid < maxcpus);
     CHECK(setfib(0) == 0);
     CHECK(setfib(-1) == -1 && errno == EINVAL);
     CHECK(setfib(1) == -1 && errno == EINVAL);
