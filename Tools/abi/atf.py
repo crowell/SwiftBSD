@@ -47,7 +47,7 @@ LIBC = {
     "getsid": "getsid_current getsid_err getsid_process",
     "getgroups": "getgroups_err getgroups_getgid getgroups_setgid getgroups_zero",
     "clock_gettime": "clock_gettime_real",
-    "access": "access_fault access_inval access_notdir access_notexist access_toolong",
+    "access": "access_fault access_inval access_notdir access_notexist access_text access_toolong",
     "dup": "dup2_basic dup2_err dup2_max dup2_mode dup_err dup_max dup_mode",
     "fsync": "fsync_err fsync_sync",
     "link": "link_count link_err link_stat",

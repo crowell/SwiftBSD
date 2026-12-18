@@ -291,14 +291,16 @@ struct TemporaryFile {
     // Unlinked quotas can outlive the last description through mmap.
     var quotaNext: Int32 = -1
 
-    func pinned(_ index: Int) -> Bool {
+    func pinned(_ index: Int, writersOnly: Bool = false) -> Bool {
         #if XFCE
         if DataVolume.slots.contains(index) {
-            for block in run where UserSpace.fileBusy(DataVolume.fileCount + block) { return true }
+            for block in run where UserSpace.fileBusy(DataVolume.fileCount + block, writersOnly: writersOnly) {
+                return true
+            }
             return false
         }
         #endif
-        return UserSpace.fileBusy(index)
+        return UserSpace.fileBusy(index, writersOnly: writersOnly)
     }
     #endif
     func backing(_ index: Int) -> Int {
@@ -695,6 +697,12 @@ struct Filesystem {
         }
     }
 
+    // Base-image hard links share an inode. Mutable package files use the
+    // original slot after link resolution, pinned across unlink and rename.
+    enum ExecutableFile: Equatable {
+        case immutable(UInt64), temporary(Int)
+    }
+
     private enum Node: Equatable {
         case dir(Directory), motd, binary, console, null, tty, zero, random, memoryDisk
         #if GRAPHICS && FRAMEBUFFER
@@ -964,12 +972,25 @@ struct Filesystem {
         }
         #endif
 
-        func access(_ requested: UInt64, uid: UInt64, groups: borrowing GroupSet) -> UInt64? {
+        var executableFile: ExecutableFile? {
+            switch self {
+            case .base, .world, .binary: .immutable(inode)
+            case .temporary(let i) where Table.onDisk(i): .temporary(i)
+            default: nil
+            }
+        }
+
+        func access(_ requested: UInt64, uid: UInt64, groups: borrowing GroupSet,
+                    checkText: Bool = false) -> UInt64? {
             #if MAC_BIBA
             let object = biba, subject = groups.biba.effective
             if requested & 5 != 0 && !object.dominates(subject) { return 13 }
             if requested & 2 != 0 && !subject.dominates(object) { return 13 }
             #endif
+            // vn_access runs vn_writechk after the MAC hook and before
+            // the mount's write-permission checks. X_OK alone is unaffected.
+            if checkText && requested & 2 != 0, let file = executableFile,
+               Table.access({ $0.running(file) }) { return 26 } // ETXTBSY
             if requested & 2 != 0 && mountReadOnly { return 30 }
             #if STORAGE
             if requested & 2 != 0 && mount == 4 && Filesystem.dataFailed { return 30 }
@@ -1681,6 +1702,29 @@ struct Filesystem {
         #if hasFeature(Embedded)
         var sendVectors = InlineArray<4, SendFile.Vectors>(repeating: SendFile.Vectors())
         #endif
+        // At most one live text reference per scheduler process. Threads
+        // share the process reference and never reserve another slot.
+        var images = ProcessSlots<ExecutableFile?>(repeating: nil)
+
+        func running(_ file: ExecutableFile) -> Bool {
+            for i in 0..<images.count where images[i] == file { return true }
+            return false
+        }
+
+        mutating func pinText(_ file: ExecutableFile) -> Int {
+            for slot in 0..<images.count where images[slot] == nil {
+                images[slot] = file
+                if case .temporary(let i) = file { volume[i].opens += 1 }
+                return slot
+            }
+            preconditionFailure("text references exceed process slots")
+        }
+
+        mutating func unpinText(_ slot: Int) {
+            if case .temporary(let i) = images[slot] { unpin(i) }
+            images[slot] = nil
+        }
+
         var files = OpenFileSlots<File?>(repeating: nil)
         var records = Records()
         var commandLists = Capability.Lists()
@@ -2517,6 +2561,7 @@ struct Filesystem {
         }
     }
 
+    private var textSlot: Int?
     private var queueFDs = 0
     private mutating func close(_ fd: Int) {
         guard let handle = descriptors[fd] else { return }
@@ -2543,6 +2588,12 @@ struct Filesystem {
         waitingFIFO = nil
         notifyingPID = 0
         recordOwner = 0
+        if let slot = textSlot {
+            textSlot = Table.access { table in
+                let file = table.images[slot]!
+                return table.pinText(file)
+            }
+        }
         cwd.pin(1)
         root.pin(1)
         firstRoot?.pin(1)
@@ -2568,6 +2619,10 @@ struct Filesystem {
     }
 
     mutating func onExit() {
+        if let slot = textSlot {
+            Table.access { $0.unpinText(slot) }
+            textSlot = nil
+        }
         if let slot = waitingFIFO { Self.cancelFIFO(slot); waitingFIFO = nil }
         setWorkingDirectory(.root)
         root.pin(-1)
@@ -2582,7 +2637,21 @@ struct Filesystem {
         mask = 0o022
     }
 
-    mutating func onExec() {
+    mutating func bootText(_ path: Span<UInt8>, uid: UInt64) {
+        if case .found(let node) = resolve(path, uid: uid), let file = node.executableFile {
+            textSlot = Table.access { $0.pinText(file) }
+        }
+    }
+
+    // Called only after a successful image load. The loader and this
+    // commit run on one CPU without yielding to a competing writer.
+    mutating func onExec(_ file: ExecutableFile? = nil) {
+        let old = textSlot
+        textSlot = Table.access { table in
+            if let old { table.unpinText(old) }
+            guard let file else { return nil }
+            return table.pinText(file)
+        }
         for i in 0..<descriptors.count where descriptors[i]?.closeOnExec == true { close(i) }
     }
 
@@ -3839,6 +3908,7 @@ struct Filesystem {
     // Keep pathname errors distinct from failures after entering the image
     // loader. Follow FreeBSD exec_check_permissions before exposing bytes.
     func executableResult<T>(_ path: UInt64, uid: UInt64 = 0,
+                             identified: (ExecutableFile) -> Void = { _ in },
                              resolved: (Span<UInt8>, Span<UInt8>) -> Void = { _, _ in },
                              _ body: (Span<UInt8>) -> T) -> ExecutableResult<T> {
         let entry: Node
@@ -3856,6 +3926,8 @@ struct Filesystem {
         case .found(let node): entry = node
         }
         if let error = executionError(entry, uid: uid) { return .error(error) }
+        guard let file = entry.executableFile else { return .error(13) }
+        identified(file)
         // Resolve before borrowing the image contents. A package path can
         // itself traverse the file table containing the executable.
         if name.count > 0 {
@@ -3873,6 +3945,11 @@ struct Filesystem {
     // the program requests it, so static fexecve still works after chroot.
     struct Interpreter {
         private let source: ExecutableResult<Node>
+
+        var file: ExecutableFile? {
+            if case .value(let node) = source { return node.executableFile }
+            return nil
+        }
 
         init(_ name: Span<UInt8>, in fs: borrowing Filesystem, uid: UInt64) {
             switch fs.resolve(name, uid: uid) {
@@ -3901,12 +3978,26 @@ struct Filesystem {
             return 13 // EACCES, including noexec and non-regular files
         }
         guard entry.size != 0 else { return 8 } // ENOEXEC
-        return entry.access(1, uid: uid, groups: groups)
+        if let error = entry.access(1, uid: uid, groups: groups) { return error }
+        #if PACKAGES
+        if case .temporary(let i) = entry {
+            // Closing a writable descriptor need not release the shared
+            // mapping, and a dup or inherited descriptor can keep it open.
+            return Table.access { table in
+                for slot in 0..<table.files.count {
+                    if let file = table.files[slot], file.node == entry && file.flags & 3 != 0 { return 26 }
+                }
+                return table.volume[i].pinned(i, writersOnly: true) ? 26 : nil
+            }
+        }
+        #endif
+        return nil
     }
 
     // fexecve checks current credentials against the pinned vnode. Neither
     // the file offset nor a subsequent change to a symlink affects it.
     func descriptorExecutable<T>(_ descriptor: UInt64, uid: UInt64,
+                                 identified: (ExecutableFile) -> Void = { _ in },
                                  _ body: (Span<UInt8>, Span<UInt8>) -> T) -> ExecutableResult<T> {
         let fd = Int(Int32(truncatingIfNeeded: descriptor))
         guard fd >= 0, fd < descriptors.count, let handle = descriptors[fd],
@@ -3914,6 +4005,8 @@ struct Filesystem {
         let entry = file.node
         if entry.mount == 5 { return .error(22) }
         if let error = executionError(entry, uid: uid) { return .error(error) }
+        guard let file = entry.executableFile else { return .error(13) }
+        identified(file)
         let result: T?
         switch entry {
         case .base(let index):
@@ -4067,7 +4160,7 @@ struct Filesystem {
             if flags & 0x20000 != 0 && node.directory == nil { return .error(20) }
             let requested: UInt64 = search ? 1 : (flags & 3 == 1 ? 0 : 4) | (flags & 0x403 != 0 ? 2 : 0)
             if node.directory != nil && requested & 2 != 0 { return .error(21) }
-            if let e = node.access(requested, uid: uid, groups: groups) { return .error(e) }
+            if let e = node.access(requested, uid: uid, groups: groups, checkText: true) { return .error(e) }
             // This provider belongs to the pager. Never expose its raw
             // backing or permit ordinary reads/writes of other tasks' data.
             if node == .memoryDisk { return .error(16) }
@@ -6037,7 +6130,7 @@ struct Filesystem {
                 #if NETWORK && LOCAL_SOCKETS
                 if Table.withVolume({ $0[index].socket }) { return .error(22) }
                 #endif
-                if let e = entry.access(2, uid: uid, groups: groups) { return .error(e) }
+                if let e = entry.access(2, uid: uid, groups: groups, checkText: true) { return .error(e) }
                 return Table.resize(index, r.x1, uid: uid)
             }
         case 56: return revoke(r.x0, uid: uid)
@@ -6084,7 +6177,7 @@ struct Filesystem {
                 default:
                     let mode = UInt32(truncatingIfNeeded: at ? r.x2 : r.x1)
                     if mode > 7 { return .error(22) }
-                    if let e = entry.access(UInt64(mode), uid: uid, groups: groups) { return .error(e) }
+                    if let e = entry.access(UInt64(mode), uid: uid, groups: groups, checkText: true) { return .error(e) }
                     return .value(0)
                 }
             }

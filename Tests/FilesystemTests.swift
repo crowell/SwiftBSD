@@ -249,6 +249,29 @@ struct FSTests {
             precondition(call(58, name, 3000, 1) == .error(22))
             precondition(call(10, name) == .value(0) && call(10, path("/tmp/private")) == .value(0))
         }
+        // The rescue applets are hard links. A failed load must leave
+        // the running image in place, including in a descriptorless child.
+        do {
+            fs.bootText("/rescue/cat".utf8Span.span, uid: 0)
+            precondition(call(33, path("/rescue/echo"), 2) == .error(26))
+            precondition(call(33, path("/rescue/cat"), 5) == .value(0))
+            precondition(call(33, path("/bin/sh"), 2) == .error(30))
+            expectExecError(fs, path("/missing"), 2)
+            var child = fs
+            child.onFork(empty: true)
+            fs.onExec()
+            precondition(call(376, path("/rescue/ls"), 2) == .error(26))
+            child.onExit()
+            precondition(call(33, path("/rescue/cat"), 2) == .error(30))
+            precondition(call(5, path("/rescue/cat")) == .value(3))
+            var image: Filesystem.ExecutableFile?
+            let result = fs.descriptorExecutable(3, uid: 0, identified: { image = $0 }) { _, _ in true }
+            guard case .value(true) = result, let image else { preconditionFailure() }
+            fs.onExec(image)
+            precondition(call(6, 3) == .value(0))
+            precondition(call(489, atcwd, path("/rescue/ls"), 2) == .error(26))
+            fs.onExec()
+        }
         precondition(call(42, 0) == nil && call(3, 0) == .value(0) && call(4, 1) == nil)
         precondition(!Filesystem.executable(path("/rescue")) && !Filesystem.executable(path("/etc/motd")))
         expectExecError(fs, path("/rescue"), 13)

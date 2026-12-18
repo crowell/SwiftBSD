@@ -1293,8 +1293,9 @@ enum UserSpace {
         return index
         #endif
     }
-    static func fileBusy(_ index: Int) -> Bool {
-        unsafe views.pages[viewIndex(index)] != 0
+    static func fileBusy(_ index: Int, writersOnly: Bool = false) -> Bool {
+        let i = viewIndex(index)
+        return writersOnly ? unsafe views.writers[i] != 0 : unsafe views.pages[i] != 0
     }
 
     static func needsFileSync(_ index: Int) -> Bool {

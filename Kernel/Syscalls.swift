@@ -117,6 +117,7 @@ struct Process {
         // Resolve the image and stage argv/envp before replacing the
         // address space. All entry points share the exec commit below.
         var updated = info
+        var image: Filesystem.ExecutableFile?
         var footprint = MemoryUsage()
         var errno: UInt64 = 8
         let interpreters = Interpreters(shell: .init("/bin/sh".utf8Span.span, in: fs, uid: uid),
@@ -124,7 +125,7 @@ struct Process {
                                          freshSlot: freshSlot)
         let loaded: Filesystem.ExecutableResult<UserFrame?>
         if r.x8 == 492 {
-            loaded = fs.descriptorExecutable(r.x0, uid: uid) { path, bytes in
+            loaded = fs.descriptorExecutable(r.x0, uid: uid, identified: { image = $0 }) { path, bytes in
                 // FreeBSD's script activator needs /dev/fd/N. Until that
                 // namespace exists, accept only native ELF descriptors.
                 if bytes.count >= 2 && bytes[0] == 35 && bytes[1] == 33 { return nil }
@@ -140,7 +141,7 @@ struct Process {
                 updated.rename(path)
                 directLinker = path.equals("/libexec/ld-elf.so.1")
                 return true }) == true else { return .error(14) }
-            loaded = fs.executableResult(r.x0, uid: uid, resolved: { directory, leaf in
+            loaded = fs.executableResult(r.x0, uid: uid, identified: { image = $0 }, resolved: { directory, leaf in
                 updated.image = ProcessInfo.Image(directory, leaf: leaf)
             }) { bytes -> UserFrame? in
                 guard let error = UserSpace.string(r.x0, { path in
@@ -163,7 +164,7 @@ struct Process {
         info = updated
         anon = AnonymousMemory()
         guardAllocated = false
-        fs.onExec()
+        fs.onExec(args.shellScript ? interpreters.shell.file : image)
         signals.onExec()
         credentials.onExec()
         return nil
@@ -187,6 +188,7 @@ struct Process {
         path.withUTF8Buffer { buffer in
             // The command is copied out of this borrowed literal.
             unsafe info.rename(buffer.span)
+            unsafe fs.bootText(buffer.span, uid: uid)
         }
     }
     var anon = AnonymousMemory()

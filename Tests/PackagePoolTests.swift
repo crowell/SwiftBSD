@@ -305,6 +305,48 @@ struct PackagePoolTests {
             return
         }
 
+        // Text exclusion is inode-based. Exercise the same package image
+        // through an alias, after unlink, and across a parent exec.
+        do {
+            let name = path("/data/program"), alias = path("/data/also", 128)
+            precondition(call(5, name, 0x202, 0o755) == .value(3))
+            precondition(call(4, 3, 400, 1) == .value(1))
+            precondition(call(9, name, alias) == .value(0))
+            let backing = fs.packageFile(3)!.index
+            func expectBusy() {
+                guard case .error(26) = fs.executableResult(alias, { _ in true }) else {
+                    preconditionFailure("writable executable passed exec checks")
+                }
+            }
+            expectBusy()
+            precondition(call(41, 3) == .value(4) && call(6, 3) == .value(0))
+            expectBusy()
+            UserSpace.pinned = backing
+            UserSpace.writer = true
+            precondition(call(6, 4) == .value(0))
+            expectBusy()
+            UserSpace.writer = false
+            var image: Filesystem.ExecutableFile?
+            let result = fs.executableResult(alias, identified: { image = $0 }) { $0.count == 1 }
+            guard case .value(true) = result, let image else { preconditionFailure() }
+            UserSpace.pinned = nil
+            fs.onExec(image)
+            var child = fs
+            child.onFork()
+            fs.onExec()
+            precondition(call(33, name, 2) == .error(26) && call(33, alias, 5) == .value(0))
+            precondition(call(5, name, 1) == .error(26) && call(5, alias, 0x402) == .error(26))
+            precondition(call(479, alias, 0) == .error(26))
+            precondition(call(10, name) == .value(0))
+            precondition(call(5, alias, 2) == .error(26))
+            precondition(call(10, alias) == .value(0) && fs.dataUsage.used == 4)
+            precondition(call(5, name, 0x202, 0o755) == .value(3))
+            precondition(fs.dataUsage.used == 5 && call(33, name, 2) == .value(0))
+            child.onExit()
+            precondition(fs.dataUsage.used == 4)
+            precondition(call(6, 3) == .value(0) && call(10, name) == .value(0))
+        }
+
         // Directory link counts track both parents across replacement.
         // Volatile slots resume after the persistent range, even when
         // all 128 are in use.

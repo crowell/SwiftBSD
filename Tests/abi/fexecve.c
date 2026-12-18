@@ -14,8 +14,12 @@
 } while (0)
 
 int
-main(void)
+main(int argc, char **argv)
 {
+    CHECK(argc == 1 && access(argv[0], R_OK | X_OK) == 0);
+    CHECK(access(argv[0], W_OK) == -1 && errno == ETXTBSY);
+    CHECK(faccessat(AT_FDCWD, argv[0], W_OK, 0) == -1 && errno == ETXTBSY);
+    CHECK(open(argv[0], O_WRONLY) == -1 && errno == ETXTBSY);
     char *args[] = {"sh", "-c", "test \"$PROBE\" = ok && test \"$1\" = passed",
         "sh", "passed", NULL};
     char *env[] = {"PROBE=ok", NULL};
@@ -23,6 +27,7 @@ main(void)
     int fd = open("/etc/passwd", O_RDONLY);
     CHECK(fd >= 0 && fexecve(fd, args, env) == -1 && errno == EACCES);
     CHECK(close(fd) == 0);
+    CHECK(eaccess(argv[0], W_OK) == -1 && errno == ETXTBSY);
 
     fd = open("/bin/sh", O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0 && lseek(fd, 64, SEEK_SET) == 64);

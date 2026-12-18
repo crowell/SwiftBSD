@@ -18,7 +18,10 @@ extension MutableSpan where Element == UInt8 {
 
 extension UserSpace {
     static var pinned: Int?
-    static func fileBusy(_ index: Int) -> Bool { index == pinned }
+    static var writer = false
+    static func fileBusy(_ index: Int, writersOnly: Bool = false) -> Bool {
+        index == pinned && (!writersOnly || writer)
+    }
     static var modified: Int?
     #if XFCE
     static func moveFileViews(from: Int, to: Int, blocks: Int) {
