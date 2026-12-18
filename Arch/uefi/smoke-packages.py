@@ -182,7 +182,8 @@ def check_terminal(console, work, token, *, install=False, online=False):
     package = ""
     if install:
         config = "" if online else "PKG_CONFIG_FILE=/packages/pkg.conf "
-        package = (f"{config}pkg install -y jq > /tmp/pkg-install.log 2>&1 || "
+        package = (f"{{ echo {token} > /root/swiftbsd-{token}.txt && "
+                   f"{config}pkg install -y jq; }} > /tmp/pkg-install.log 2>&1 || "
                    f"{{ echo failed >{marker}; exit 1; }}")
     console.run(f"""cat >{script} <<'EOF'
 set -Ce
@@ -266,8 +267,8 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                     raise RuntimeError("expected native UFS2/ZFS boot")
                 mount = (b"Mounted /dev/vtbd0p2 on / (ufs," if source[1] == b"UFS2" else
                          b"Mounted zroot/ROOT/default on / (zfs,")
-                if mount not in console.log:
-                    raise RuntimeError("missing native root mount")
+                if mount + b" read/write)" not in console.log:
+                    raise RuntimeError("missing writable native root mount")
                 print("PASS", next(line.decode() for line in console.log.splitlines() if mount in line))
             elif b"FreeBSD base mounted read-only" not in console.log:
                 raise RuntimeError("missing read-only base mount")
@@ -313,6 +314,7 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                     if args.test_online:
                         catalogue_check(console)
                     console.run("cat /etc/hostname", b"\nswiftbsd-native\n")
+                    console.run(f"cat /root/swiftbsd-{token}.txt", f"\n{token}\n".encode())
                     console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
                     console.run("echo '[21,21]' | jq -M add", b"\n42\n")
             if firefox:
