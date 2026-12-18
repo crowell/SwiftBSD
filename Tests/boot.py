@@ -15,11 +15,12 @@ if sys.argv[1] == "--vm":
         sys.exit("Guest memory checks or subsequent user-mode execution failed")
     sys.exit(0)
 
+native = {"--native-ufs": b"UFS2", "--native-zfs": b"ZFS"}.get(sys.argv[1])
 system = sys.argv[1] == "--system"
 login = system or sys.argv[1] == "--login"
 world = login or sys.argv[1] in ("--world", "--vm-full")
 init = world or sys.argv[1] == "--init"
-argv = sys.argv[2:] if init else sys.argv[1:]
+argv = sys.argv[2:] if init or native else sys.argv[1:]
 commands = (b'echo "shell=$((13*7))"\n/rescue/echo external\n/bin/ls -1 /\n'
             b'/bin/cat /etc/motd\necho status=$?\n/usr/bin/uname -sr\n')
 commands += (b"trap 'echo caught-USR1' USR1; kill -USR1 $$; echo resumed=$?\n"
@@ -35,6 +36,9 @@ commands += (b"trap 'echo caught-USR1' USR1; kill -USR1 $$; echo resumed=$?\n"
              b'/bin/sleep 0.01 && echo slept=$?\n')
 commands += (b'/bin/mkdir -p /tmp/a/b && cd /tmp/a/b && /bin/pwd\n'
              b'cd / && /bin/rmdir /tmp/a/b /tmp/a && echo cleaned=$?\n')
+if native:
+    # This file is written only by bsdinstall's post-install script.
+    commands += b"/bin/cat /etc/hostname\n"
 if init:
     # A foreground child stops itself. The parent must observe WUNTRACED,
     # regain the terminal, and resume the child in the foreground.
@@ -139,6 +143,15 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         if lines.count(b"exit=0x0") != 3:
             sys.exit("Unexpected user exit status")
         required = [b"hello SwiftBSD", b"FreeBSD shell", b"42", b"/"]
+    if native:
+        # Require boot1.efi to pass control to the expected native loader,
+        # then require the actual installed file content from /bin/cat.
+        block = output.find(b">> FreeBSD EFI boot block")
+        loader = output.find(b"Loader path: /boot/loader.efi")
+        loaded = output.find(b"SwiftBSD: loaded FreeBSD files from " + native)
+        if not 0 <= block < loader < loaded < output.find(b"FreeBSD user /rescue/echo"):
+            sys.exit("Missing FreeBSD boot1.efi or native filesystem handoff")
+        required += [b"swiftbsd-native"]
     if world:
         if sys.argv[1] == "--vm-full":
             required += [b"VM immutable text passed", b"VM checks passed"]
