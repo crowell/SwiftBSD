@@ -1,0 +1,199 @@
+// Read-only, single-disk OpenZFS vdev. All sectors are 512 bytes and
+// relative to the partition. Only these routines issue disk requests.
+typealias ZFSRead = (UInt64, inout MutableSpan<UInt8>) -> Bool
+typealias ZFSBuffer = InlineArray<131072, UInt8>
+
+// XDR nvlist in vdev_phys_t. Scan the encoded pair lengths, never the
+// native nvpair sizes (which describe the unpacked representation).
+private enum ZFSConfig {
+    private static func scan(_ list: Span<UInt8>,
+                             _ visit: (Span<UInt8>, Int, Int, Range<Int>) -> Bool) -> Bool {
+        guard list.count >= 16, list.xdr32(0) == 0, list.xdr32(4) == 1 else { return false }
+        var i = 8
+        while i <= list.count - 8 {
+            let size = list.xdr32(i)
+            if size == 0 { return list.xdr32(i + 4) == 0 }
+            guard size >= 24, size % 4 == 0, size <= list.count - i else { return false }
+            let count = list.xdr32(i + 8)
+            guard count > 0, count <= size - 20 else { return false }
+            let name = list.extracting((i + 12)..<(i + 12 + count))
+            let type = i + 12 + ((count + 3) & ~3)
+            guard visit(name, list.xdr32(type), list.xdr32(type + 4), (type + 8)..<(i + size))
+                else { return false }
+            i += size
+        }
+        return false
+    }
+
+    static func field(_ list: Span<UInt8>, _ key: String, _ kind: Int) -> Range<Int>? {
+        var result: Range<Int>?
+        let ok = scan(list) { name, type, count, range in
+            if name.zfsEquals(key.utf8Span.span) {
+                guard result == nil, type == kind, count == 1 else { return false }
+                result = range
+            }
+            return true
+        }
+        return ok ? result : nil
+    }
+
+    static func number(_ list: Span<UInt8>, _ key: String) -> UInt64? {
+        guard let range = field(list, key, 8), range.count == 8 else { return nil }
+        return list.zfs64(range.lowerBound).byteSwapped
+    }
+
+    static func supported(_ features: Span<UInt8>) -> Bool {
+        scan(features) { name, type, count, range in
+            guard type == 1, count == 0, range.isEmpty else { return false }
+            return name.zfsEquals("com.delphix:hole_birth".utf8Span.span) ||
+                   name.zfsEquals("com.delphix:embedded_data".utf8Span.span) ||
+                   name.zfsEquals("com.klarasystems:vdev_zaps_v2".utf8Span.span)
+        }
+    }
+}
+
+struct ZFSPointer {
+    var raw = InlineArray<128, UInt8>(repeating: 0)
+    var logical: Int {
+        raw.span[52] & 128 == 0 ? (raw.span.zfs16(48) + 1) * 512 : Int(raw.span.zfs32(48) & 0x1ff_ffff) + 1
+    }
+    var hole: Bool {
+        if raw.span[52] & 128 != 0 { return false }
+        for i in 0..<48 where raw.span[i] != 0 { return false }
+        return true
+    }
+
+    init(_ block: Span<UInt8>, _ offset: Int) {
+        for i in 0..<128 { raw[i] = block[offset + i] }
+    }
+}
+
+struct ZFSVdev {
+    let poolGUID: UInt64
+    private let diskGUID: UInt64
+    private let ashift: Int
+    private let allocationSectors: UInt64
+    private let configTXG: UInt64
+    private(set) var txg: UInt64 = 0
+    private var timestamp: UInt64 = 0
+    private(set) var root: ZFSPointer?
+
+    private init?(_ label: Span<UInt8>, sectors: UInt64) {
+        guard label.count == 112 * 1024, label.zfs32(0) == 0x101 else { return nil }
+        let config = label.extracting(4..<(label.count - 40))
+        guard ZFSConfig.number(config, "version") == 5000,
+              let state = ZFSConfig.number(config, "state"), state <= 1,
+              let tx = ZFSConfig.number(config, "txg"), tx > 0,
+              let pool = ZFSConfig.number(config, "pool_guid"), pool != 0,
+              let disk = ZFSConfig.number(config, "guid"), disk != 0,
+              ZFSConfig.number(config, "top_guid") == disk,
+              ZFSConfig.number(config, "vdev_children") == 1,
+              let tree = ZFSConfig.field(config, "vdev_tree", 19),
+              let features = ZFSConfig.field(config, "features_for_read", 19),
+              ZFSConfig.supported(config.extracting(features)) else { return nil }
+        let vdev = config.extracting(tree)
+        guard let kind = ZFSConfig.field(vdev, "type", 9), kind.count == 8,
+              vdev.xdr32(kind.lowerBound) == 4,
+              vdev.extracting((kind.lowerBound + 4)..<kind.upperBound).zfsEquals("disk".utf8Span.span),
+              ZFSConfig.number(vdev, "guid") == disk, ZFSConfig.number(vdev, "id") == 0,
+              let shift = ZFSConfig.number(vdev, "ashift"), (9...16).contains(shift),
+              let size = ZFSConfig.number(vdev, "asize"), size > 0,
+              size % 512 == 0, size / 512 <= sectors - 9216 else { return nil }
+        poolGUID = pool
+        diskGUID = disk
+        ashift = Int(shift)
+        allocationSectors = size / 512
+        configTXG = tx
+    }
+
+    // Read at most a single ZFS record, in transfers small enough for
+    // the virtio block queue. The caller has checked the entire range.
+    private static func load(_ sector: UInt64, _ count: Int, into buf: inout ZFSBuffer, read: ZFSRead) -> Bool {
+        var i = 0
+        while i < count {
+            let end = min(i + 65536, count)
+            var part = buf.mutableSpan._consumingExtracting(i..<end)
+            guard read(sector + UInt64(i / 512), &part) else { return false }
+            i = end
+        }
+        return true
+    }
+
+    // Four 256 KiB labels. The first 16 KiB are reserved and bootenv,
+    // followed by a 112 KiB config and the 128 KiB uberblock ring.
+    static func select(sectors: UInt64, read: ZFSRead) -> Self? {
+        let size = sectors & ~511
+        guard size > 9216, size <= UInt64.max / 512 else { return nil }
+        var selected: Self?
+        var block = ZFSBuffer(repeating: 0)
+        for index in 0..<4 {
+            let base = index < 2 ? UInt64(index * 512) : size - UInt64((4 - index) * 512)
+            guard load(base + 32, 112 * 1024, into: &block, read: read) else { continue }
+            var candidate: Self
+            do {
+                let label = block.span.extracting(0..<(112 * 1024))
+                guard ZFSBlock.label(label, offset: (base + 32) * 512),
+                      let disk = Self(label, sectors: size) else { continue }
+                candidate = disk
+            }
+            if let old = selected {
+                guard old.poolGUID == candidate.poolGUID, old.diskGUID == candidate.diskGUID,
+                      old.ashift == candidate.ashift else { return nil }
+            }
+            guard load(base + 256, 131072, into: &block, read: read) else { continue }
+            let step = 1 << min(max(candidate.ashift, 10), 13)
+            for i in stride(from: 0, to: 131072, by: step) {
+                let ub = block.span.extracting(i..<(i + step))
+                guard ub.zfs64(0) == 0xbab10c, ub.zfs64(8) == 5000,
+                      ub.zfs64(24) == candidate.poolGUID &+ candidate.diskGUID else { continue }
+                let tx = ub.zfs64(16), time = ub.zfs64(32)
+                guard tx >= candidate.configTXG, tx > candidate.txg || (tx == candidate.txg && time > candidate.timestamp),
+                      ZFSBlock.label(ub, offset: (base + 256) * 512 + UInt64(i)) else { continue }
+                candidate.txg = tx
+                candidate.timestamp = time
+                candidate.root = ZFSPointer(ub, 40)
+            }
+            if candidate.txg > (selected?.txg ?? 0) ||
+               (candidate.txg == selected?.txg && candidate.timestamp > (selected?.timestamp ?? 0)) {
+                selected = candidate
+            }
+        }
+        return selected
+    }
+
+    // Verify a physical copy before decompression. The DVA offset excludes
+    // the 4 MiB label/boot area and is in units of SPA_MINBLOCKSIZE.
+    func fetch(_ pointer: ZFSPointer, type: UInt8, level: Int, into block: inout ZFSBuffer, read: ZFSRead) -> Bool {
+        let bp = pointer.raw.span
+        let logical = pointer.logical
+        guard logical <= block.count, bp[54] == type, bp[55] & 0x1f == level,
+              bp[55] & 0xa0 == 0x80, bp.zfs64(80) > 0, bp.zfs64(80) <= txg else { return false }
+        var output = block.mutableSpan._consumingExtracting(0..<logical)
+        let compression = bp[52] & 127
+        if bp[52] & 128 != 0 {
+            // Embedded payload skips the property and logical birth words.
+            let n = Int(bp[51] >> 1) + 1
+            guard n <= 112, bp[53] == 0, level == 0 else { return false }
+            var data = InlineArray<112, UInt8>(repeating: 0)
+            for i in 0..<n { data[i] = bp[i + (i < 48 ? 0 : i < 72 ? 8 : 16)] }
+            return ZFSBlock.decode(compression, data.span.extracting(0..<n), into: &output)
+        }
+        let physical = bp.zfs16(50) + 1
+        guard physical * 512 <= logical else { return false }
+        var data = ZFSBuffer(repeating: 0)
+        for index in 0..<3 {
+            let allocated = bp.zfs64(index * 16)
+            let sector = bp.zfs64(index * 16 + 8)
+            // A nonzero vdev ID, gang bit or grid number fails these bounds.
+            guard allocated <= 0xff_ffff, allocated >= UInt64(physical),
+                  sector <= allocationSectors, allocated <= allocationSectors - sector,
+                  sector % (1 << (ashift - 9)) == 0,
+                  Self.load(8192 + sector, physical * 512, into: &data, read: read) else { continue }
+            let bytes = data.span.extracting(0..<(physical * 512))
+            if ZFSBlock.checksum(bp[53], bytes, bp.extracting(96..<128)) {
+                return ZFSBlock.decode(compression, bytes, into: &output)
+            }
+        }
+        return false
+    }
+}

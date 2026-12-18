@@ -1,0 +1,304 @@
+import Foundation
+
+private final class Disk: UFSBlockDevice {
+    var data: Data
+    var failure: UInt64?
+    var reads = 0
+    init(_ bytes: Data) { data = bytes }
+    var sectors: UInt64 { UInt64(data.count / 512) }
+    func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        precondition(bytes.count >= 512 && bytes.count <= 65536 && bytes.count % 512 == 0)
+        precondition(sector < sectors && UInt64(bytes.count / 512) <= sectors - sector)
+        reads += 1
+        if let failure, failure >= sector && failure - sector < UInt64(bytes.count / 512) { return false }
+        let start = Int(sector) * 512
+        for i in 0..<bytes.count { bytes[i] = data[start + i] }
+        return true
+    }
+}
+
+private extension Data {
+    mutating func put(_ value: Int, at i: Int, bytes: Int = 4) {
+        for j in 0..<bytes { self[i + j] = UInt8(truncatingIfNeeded: value >> (8 * j)) }
+    }
+
+    mutating func put(_ value: String, at i: Int) {
+        replaceSubrange(i..<(i + value.utf8.count), with: value.utf8)
+    }
+}
+
+@main
+struct UFS2Tests {
+    private static let sb = 65536
+    private static let root = 169 * 512
+    private static let directory = 185 * 512
+    private static let file = (1024 + 168) * 512 + 256
+    private static let doubleBlock = 12 + 512
+    private static let tripleBlock = doubleBlock + 512 * 512
+
+    // Two cylinder groups, 4096-byte blocks, 512-byte fragments. The
+    // regular file starts in group 1 but its first data blocks are in
+    // group 0, in reverse order. Most of this 1 GiB file is sparse.
+    private static func fixture() -> Data {
+        var data = Data(count: 2048 * 512)
+        let fields = [8: 144, 12: 160, 16: 168, 20: 184, 44: 2, 48: 4096,
+                      52: 512, 56: 8, 104: 1536, 116: 512, 120: 16, 156: 512,
+                      184: 32, 188: 1024, 1000: 65536, 1080: 2048, 1096: 184,
+                      1320: 120, 1372: 0x19540119]
+        for (offset, value) in fields { data.put(value, at: sb + offset) }
+        func inode(_ i: Int, _ type: Int, _ size: Int, _ pointer: Int) {
+            data.put(type | 0o644, at: i, bytes: 2)
+            data.put(1, at: i + 2, bytes: 2)
+            data.put(size, at: i + 16, bytes: 8)
+            data.put(pointer, at: i + 112, bytes: 8)
+        }
+        inode(root, 0o040000, 512, 185)
+        var pos = 0
+        for (number, name, type) in [(2, ".", 4), (2, "..", 4), (33, "data", 8),
+                                    (34, "tail", 8), (35, "link", 10), (36, "dir", 10),
+                                    (37, "loop", 10), (38, "long", 10)] {
+            let offset = directory + pos
+            let length = number == 38 ? 512 - pos : 16
+            data.put(number, at: offset)
+            data.put(length, at: offset + 4, bytes: 2)
+            data[offset + 6] = UInt8(type)
+            data[offset + 7] = UInt8(name.utf8.count)
+            data.put(name, at: offset + 8)
+            pos += length
+        }
+        inode(file, 0o100000, (tripleBlock + 2) * 4096, 200)
+        data.put(192, at: file + 120)
+        data.put(208, at: file + 200)
+        data.put(216, at: file + 208)
+        data.put(224, at: file + 216)
+        data.put(232, at: file + 224)
+        data.put(240, at: 216 * 512)
+        data.put(248, at: 216 * 512 + 8)
+        data.put(256, at: 216 * 512 + 511 * 8)
+        data.put(264, at: 224 * 512)
+        data.put(272, at: 264 * 512)
+        data.put(280, at: 232 * 512)
+        data.put(288, at: 280 * 512)
+        data.put(296, at: 288 * 512 + 8)
+        for (index, sector) in [200, 192, 208, 240, 248, 256, 272, 296].enumerated() {
+            let start = sector * 512
+            data.replaceSubrange(start..<(start + 4096), with: repeatElement(UInt8(index + 1), count: 4096))
+        }
+        inode(file + 256, 0o100000, 6, 190)
+        data.put("hello\n", at: 190 * 512)
+        for (index, name) in ["tail", "/", "loop"].enumerated() {
+            let i = file + (index + 2) * 256
+            inode(i, 0o120000, name.utf8.count, 0)
+            data.put(name, at: i + 112)
+        }
+        inode(file + 5 * 256, 0o120000, 120, 191)
+        data.put(String(repeating: "/", count: 116) + "tail", at: 191 * 512)
+        return data
+    }
+
+    private static func read(_ fs: UFS2<Disk>, _ file: UFSInode, _ offset: Int, _ count: Int) -> [UInt8]? {
+        var result = [UInt8](repeating: 0xff, count: count)
+        var out = result.mutableSpan
+        guard let n = fs.read(file, offset: UInt64(offset), into: &out) else { return nil }
+        result.removeLast(count - n)
+        return result
+    }
+
+    private static func reads(_ image: Data) {
+        let disk = Disk(image)
+        let fs = UFS2.mount(disk)!
+        let file = fs.lookup("/data".utf8Span.span)!
+        precondition(file.regular && file.inode == 33 && fs.stat(64) == nil)
+        precondition(fs.stat(.max) == nil && fs.stat(1) == nil)
+        precondition(read(fs, file, 4094, 5) == [1, 1, 2, 2, 2])
+        precondition(read(fs, file, 8191, 4) == [2, 0, 0, 0])
+        precondition(read(fs, file, 12 * 4096 - 2, 4) == [3, 3, 4, 4])
+        let before = disk.reads
+        precondition(read(fs, file, 12 * 4096, 8192)?.last == 5)
+        precondition(disk.reads - before == 3) // two blocks and one indirect sector
+        precondition(read(fs, file, doubleBlock * 4096 - 1, 2) == [6, 7])
+        precondition(read(fs, file, tripleBlock * 4096 - 1, 2) == [0, 0])
+        precondition(read(fs, file, Int(file.size) - 3, 9) == [8, 8, 8])
+        precondition(read(fs, file, Int.max, 32) == [])
+        disk.failure = 216
+        precondition(read(fs, file, 12 * 4096, 1) == nil)
+        disk.failure = 192
+        precondition(read(fs, file, 4095, 3) == nil)
+        disk.failure = nil
+        let root = fs.stat(2)!
+        precondition(read(fs, root, 0, 20) == nil)
+        var names = [String]()
+        precondition(fs.visit(root) { name, _ in
+            names.append(String(decoding: (0..<name.count).map { name[$0] }, as: UTF8.self))
+            return true
+        })
+        precondition(names == [".", "..", "data", "tail", "link", "dir", "loop", "long"])
+        for path in ["/tail", "//./tail", "/link", "/dir/tail", "/long"] {
+            let tail = fs.lookup(path.utf8Span.span)!
+            precondition(tail.inode == 34 && read(fs, tail, 1, 8) == Array("ello\n".utf8))
+        }
+        let link = fs.lookup("/link".utf8Span.span, follow: false)!
+        precondition(link.symlink && read(fs, link, 2, 4) == Array("il".utf8))
+        for path in ["", "tail", "/missing", "/tail/", "/loop", "/tail/x",
+                     "/" + String(repeating: "x", count: 1023)] {
+            precondition(fs.lookup(path.utf8Span.span) == nil)
+        }
+    }
+
+    private static func malformed(_ image: Data) {
+        let disk = Disk(image)
+        precondition(UFS2(disk, start: .max) == nil && UFS2(disk, sectors: .max) == nil)
+        precondition(UFS2(disk, sectors: disk.sectors - 1) == nil)
+        for field in [8, 12, 16, 20, 44, 48, 52, 56, 100, 104, 116, 120, 156, 184, 188,
+                      1000, 1080, 1096, 1320, 1372] {
+            disk.data = image
+            disk.data.put(-1, at: sb + field)
+            precondition(UFS2(disk) == nil)
+        }
+        disk.data = image
+        disk.data.put(0x200, at: sb + 1312)
+        disk.data.put(1, at: sb + 1308)
+        precondition(UFS2(disk) == nil) // incorrect superblock check-hash
+        disk.data.put(4, at: sb + 1308)
+        precondition(UFS2(disk) == nil) // incorrect inode check-hash
+        for (pos, value) in [(0, 64), (4, 0), (4, 513), (4, 510), (7, 16), (8, 47), (9, 9)] {
+            disk.data = image
+            disk.data.put(value, at: directory + pos, bytes: pos == 4 ? 2 : 1)
+            let fs = UFS2(disk)!
+            precondition(!fs.visit(fs.stat(2)!) { _, _ in true })
+        }
+        for pointer in [-1, 128, 168, 184, 201, 1024 + 144, 2048] {
+            disk.data = image
+            disk.data.put(pointer, at: file + 112, bytes: 8)
+            let fs = UFS2(disk)!
+            precondition(read(fs, fs.stat(33)!, 0, 1) == nil)
+        }
+        for i in [file + 216, 224 * 512, 264 * 512] {
+            disk.data = image
+            disk.data.put(-1, at: i, bytes: 8)
+            let fs = UFS2(disk)!
+            precondition(read(fs, fs.stat(33)!, doubleBlock * 4096, 1) == nil)
+        }
+    }
+
+    private static func partitions(_ image: Data) {
+        // The amd64 memstick's FreeBSD slice contains a BSD disklabel.
+        var mbr = Data(count: 17 * 512)
+        mbr.put(0xaa55, at: 510, bytes: 2)
+        mbr[450] = 0xa5
+        mbr.put(1, at: 454)
+        mbr.put(2064, at: 458)
+        let fields = [0: 0x82564557, 40: 512, 132: 0x82564557, 138: 8,
+                      148: 2048, 152: 16, 160: 7, 180: 2064]
+        for (offset, value) in fields { mbr.put(value, at: 1024 + offset) }
+        var checksum = 0
+        for i in 0..<138 {
+            checksum ^= Int(mbr[1024 + 2 * i]) | Int(mbr[1025 + 2 * i]) << 8
+        }
+        mbr.put(checksum, at: 1024 + 136, bytes: 2)
+        mbr.append(image)
+        precondition(UFS2.mount(Disk(mbr))?.start == 17)
+        mbr[1024 + 136] ^= 1
+        precondition(UFS2.mount(Disk(mbr)) == nil)
+        mbr.put(2065, at: 458)
+        precondition(UFS2.mount(Disk(mbr)) == nil)
+
+        // Standard GPT with a single freebsd-ufs entry. Both CRCs were
+        // computed independently with zlib.crc32 on the serialized bytes.
+        var gpt = Data(count: 34 * 512)
+        gpt.put(0xaa55, at: 510, bytes: 2)
+        gpt[450] = 0xee
+        gpt.put(1, at: 454)
+        gpt.put(2114, at: 458)
+        gpt.put("EFI PART", at: 512)
+        let header = [8: 65536, 12: 92, 16: 0x14609765, 24: 1, 32: 2114, 40: 34,
+                      48: 2081, 56: 1, 72: 2, 80: 128, 84: 128, 88: 0x322d6a9f]
+        for (offset, value) in header { gpt.put(value, at: 512 + offset) }
+        gpt.put(0x11d66ecf516e7cb6, at: 1024, bytes: 8)
+        gpt.put(0x2b71092d0200f88f, at: 1032, bytes: 8)
+        gpt.put(2, at: 1040)
+        gpt.put(34, at: 1056)
+        gpt.put(2081, at: 1064)
+        gpt.append(image)
+        gpt.append(Data(count: 33 * 512))
+        precondition(UFS2.mount(Disk(gpt))?.start == 34)
+        gpt[1024 + 127] ^= 1
+        precondition(UFS2.mount(Disk(gpt)) == nil)
+        gpt[1024 + 127] ^= 1
+        gpt[512 + 16] ^= 1
+        precondition(UFS2.mount(Disk(gpt)) == nil)
+    }
+
+    // Optional arguments are real FreeBSD memsticks or installed images.
+    private static func release(_ path: String) throws {
+        let image = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
+        let disk = Disk(image)
+        guard let fs = UFS2.mount(disk) else { fatalError("No UFS2 volume in \(path)") }
+        let shell = fs.lookup("/bin/sh".utf8Span.span)!
+        let elf = read(fs, shell, 0, 20)!
+        precondition(elf.starts(with: [127, 69, 76, 70]) && (elf[18] == 62 || elf[18] == 183))
+        let fstab = fs.lookup("/etc/fstab".utf8Span.span)!
+        let text = String(decoding: read(fs, fstab, 0, 1024)!, as: UTF8.self)
+        precondition(text.contains("ufs"))
+        let installer = fs.lookup("/usr/sbin/bsdinstall".utf8Span.span)!
+        precondition(read(fs, installer, 0, 9) == Array("#!/bin/sh".utf8))
+        let libc = fs.lookup("/lib/libc.so.7".utf8Span.span)!
+        precondition(libc.size > 12 * fs.blockSize && libc.size < 16 << 20)
+        let library = read(fs, libc, 0, Int(libc.size))!
+        precondition(library.starts(with: [127, 69, 76, 70]))
+        let offset = Int(12 * fs.blockSize) - 137
+        precondition(read(fs, libc, offset, 1000) == Array(library[offset..<(offset + 1000)]))
+        if text.contains("FreeBSD_Install") {
+            precondition(text == "/dev/ufs/FreeBSD_Install / ufs ro,noatime 1 1\n")
+        } else if let rescue = fs.lookup("/rescue/rescue".utf8Span.span) {
+            let local = elf[18] == 62 ? ".build/x86_64/rescue" : ".build/rescue"
+            if FileManager.default.fileExists(atPath: local) {
+                let expected = try Data(contentsOf: URL(fileURLWithPath: local))
+                precondition(rescue.size == expected.count)
+                precondition(Data(read(fs, rescue, 0, expected.count)!) == expected)
+            }
+        }
+        print("UFS2 \(path) at LBA \(fs.start), ELF machine \(elf[18]), libc \(libc.size) bytes")
+    }
+
+    // Tests/ufs.py creates these fixtures with the release's newfs and cp.
+    private static func newfs(_ path: String, size: UInt64) throws {
+        let image = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
+        let disk = Disk(image)
+        let fs = UFS2(disk)!
+        precondition(fs.blockSize == size && fs.fragmentSize == size / 8)
+        let data = fs.lookup("/dir/data".utf8Span.span)!
+        precondition(data.regular && data.size == 251 * 10001 && data.links == 2)
+        for name in ["/hard", "/link", "/abs/data"] {
+            precondition(fs.lookup(name.utf8Span.span)?.inode == data.inode)
+        }
+        let sample = read(fs, data, 0, Int(data.size))!
+        for i in sample.indices { precondition(sample[i] == UInt8(i % 251)) }
+        let sparse = fs.lookup("/sparse".utf8Span.span)!
+        precondition(sparse.size == (4 << 20) + 4096)
+        let tail = read(fs, sparse, (4 << 20) - 513, 4609)!
+        precondition(tail.prefix(513).allSatisfy { $0 == 0 })
+        precondition(tail.dropFirst(513).elementsEqual(sample.prefix(4096)))
+        // A modified primary superblock must fail metadata verification.
+        disk.data[sb + 144] ^= 1
+        precondition(UFS2(disk) == nil)
+        print("FreeBSD newfs UFS2, block size \(size), hard links, symlinks and sparse read passed")
+    }
+
+    static func main() throws {
+        let image = fixture()
+        reads(image)
+        malformed(image)
+        partitions(image)
+        var args = CommandLine.arguments.dropFirst()
+        while let path = args.popFirst() {
+            if path == "--newfs" {
+                precondition(args.count == 3)
+                for size: UInt64 in [4096, 32768, 65536] { try newfs(args.removeFirst(), size: size) }
+            } else {
+                try release(path)
+            }
+        }
+        print("UFS2 tests passed")
+    }
+}

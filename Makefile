@@ -752,3 +752,15 @@ test: test-package-disk test-virtqueue test-virtio-block
 	$(HOST_SWIFTC) $(SAFE) -O -DVIRTIO -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 test-virtqueue: .build/test-VirtQueue
 	$<
+
+.PHONY: test-ufs2
+test-ufs2: .build/test-UFS2
+	$<
+test: test-ufs2
+
+.build/test-ZFS: Tests/ZFSTests.swift $(wildcard Kernel/ZFS*.swift) | .build
+	$(HOST_SWIFTC) $(SAFE) -O -module-cache-path .build/host-cache $^ -o $@
+.PHONY: test-zfs
+test-zfs: .build/test-ZFS
+	$<
+test: test-zfs
