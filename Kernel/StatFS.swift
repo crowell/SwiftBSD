@@ -61,11 +61,11 @@ enum Mounts {
                            flags: flags, block: 512, blocks: usage?.blocks ?? layout.sectors,
                            free: usage?.free ?? 0, files: rootFiles, available: 0)
                 } else if let usage = NativeFiles.ufsUsage {
-                    volume(Filesystem.rootType, "ufs", "/dev/vtbd0p2", "/",
+                    volume(Filesystem.rootType, "ufs", VirtioBlock.ufsSource, "/",
                            flags: flags, block: usage.block, blocks: usage.blocks, free: usage.free,
                            files: usage.files, available: usage.available)
                 } else {
-                    volume(Filesystem.rootType, "ufs", "/dev/vtbd0p2", "/",
+                    volume(Filesystem.rootType, "ufs", VirtioBlock.ufsSource, "/",
                            flags: flags, block: 512, blocks: layout.sectors, free: 0, files: rootFiles, available: 0)
                 }
                 return

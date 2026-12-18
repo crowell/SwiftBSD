@@ -69,7 +69,9 @@ enum NativeFiles {
             }
             unsafe ufs = fs
             unsafe readWrite = fs.writable()
-            Console.write("Mounted /dev/vtbd0p2 on / (ufs")
+            Console.write("Mounted ")
+            Console.writePath(VirtioBlock.ufsSource)
+            Console.write(" on / (ufs")
         }
         unsafe mounted = true
         if writable { Console.write(", read/write)\n") }
@@ -93,14 +95,45 @@ extension NativeFiles {
         var pins = 0
     }
 
-    nonisolated(unsafe) private static var entries = InlineArray<8192, Entry>(repeating: Entry())
+    // Page-local entries keep stable indices while the registry grows.
+    // Only slots initialized by register() can ever be read. Reserve
+    // the next slot before changing a directory on disk.
+    private struct Registry {
+        private var pages = UserSpace.SharedPages()
+        private static var perPage: Int { 4096 / MemoryLayout<Entry>.stride }
+        private func offset(_ index: Int) -> Int {
+            index / Self.perPage * 4096 + index % Self.perPage * MemoryLayout<Entry>.stride
+        }
+        mutating func reserve(_ index: Int) -> Bool {
+            let needed = index / Self.perPage + 1
+            return needed <= pages.count || pages.resize(needed)
+        }
+        subscript(_ index: Int) -> Entry {
+            get {
+                pages.withChunk(at: offset(index), count: MemoryLayout<Entry>.size) {
+                    $0.withUnsafeBufferPointer { bytes in
+                        unsafe UnsafeRawBufferPointer(bytes).load(as: Entry.self)
+                    }
+                }!
+            }
+            set {
+                let start = offset(index)
+                let ok = withUnsafeBytes(of: newValue) { raw in
+                    unsafe pages.writeChunk(at: start, bytes: raw.bindMemory(to: UInt8.self).span)
+                }
+                precondition(ok)
+            }
+        }
+    }
+
+    nonisolated(unsafe) private static var entries = Registry()
     nonisolated(unsafe) private static var buckets = InlineArray<4096, Int>(repeating: 0)
     nonisolated(unsafe) private static var used = 0
     nonisolated(unsafe) private static var free = 0
     nonisolated(unsafe) private static var misses = NativeMissCache()
 
     static func owns(_ i: Int) -> Bool { unsafe i >= first && i - first < used }
-    private static var space: Bool { unsafe free != 0 || used < entries.count }
+    private static var space: Bool { unsafe free != 0 || entries.reserve(used) }
 
     static func stat(_ i: Int) -> BaseImage.Metadata? {
         guard owns(i) else { return nil }
