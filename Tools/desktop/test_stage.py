@@ -64,7 +64,7 @@ class Probe(unittest.TestCase):
         for path in ("bin/xfdesktop", "bin/Thunar", "bin/mousepad", "bin/iceauth",
                      "bin/xfce4-terminal", "bin/dillo", "libexec/dillo/dpi/file/file.dpi",
                      "share/themes/Default/xfwm4/themerc", "share/fonts/dejavu/DejaVuSans.ttf",
-                     "lib/xfce4/panel/plugins/liblauncher.so"):
+                     "lib/xfce4/panel/plugins/liblauncher.so", "share/licenses/dillo-3.2.0/LICENSE"):
             self.assertFalse(stage.selected("/usr/local/" + path))
             self.assertTrue(stage.selected("/usr/local/" + path, desktop=True))
         for path in ("/etc/machine-id", "/usr/local/etc/swiftbsd-panel.sh", "/usr/local/sbin/pkg"):
@@ -125,7 +125,8 @@ class Probe(unittest.TestCase):
             item = tarfile.TarInfo("." + path.decode())
             item.type = tarfile.DIRTYPE
             nodes[path] = stage.BASE["Node"](item)
-        stage.desktop_config(nodes, output, autostart=True)
+        provenance = {"abi": "amd64", "packages": [{"name": "dillo"}]}
+        stage.desktop_config(nodes, output, autostart=True, provenance=provenance)
 
         def contents(path):
             node = nodes[path]
@@ -134,6 +135,7 @@ class Probe(unittest.TestCase):
 
         script = b"/usr/local/etc/swiftbsd-session.sh"
         self.assertIn(script, contents(b"/etc/rc.local"))
+        self.assertEqual(json.loads(contents(b"/usr/local/share/swiftbsd/packages.json")), provenance)
         services = contents(b"/etc/rc.conf.local").splitlines()
         self.assertIn(b'newsyslog_enable="YES"', services)
         self.assertIn(b'syslogd_enable="YES"', services)

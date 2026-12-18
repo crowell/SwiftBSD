@@ -81,6 +81,14 @@ records local messages in `/var/log/messages` for the current boot.
 The UEFI `--test` command also exercises the keyboard and verifies that
 the graphical shell can use the quarterly package configuration offline.
 
+## Identify the desktop components
+
+In the guest, `/usr/local/share/swiftbsd/packages.json` lists the source
+FreeBSD ports, versions and package archive checksums used for the initial
+desktop. It includes the SHA-256 of the base distribution. Package license
+files are under `/usr/local/share/licenses`. Use `pkg info` to see packages
+added to the writable disk since installation.
+
 ## Update an installation
 
 Shut down the guest and wait for QEMU to exit. Keep a backup and choose

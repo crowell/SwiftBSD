@@ -1,6 +1,7 @@
 """Build a separate, read-only QEMU image for Xfce and Xorg compatibility probes."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import re
 import secrets
@@ -57,7 +58,7 @@ def selected(path, desktop=False):
                 "share/glib-2.0/schemas/", "share/applications/", "share/desktop-directories/",
                 "share/backgrounds/xfce/", "share/fonts/dejavu/", "share/dbus-1/services/",
                 "share/icons/hicolor/", "share/icons/Adwaita/", "share/mime/packages/",
-                "share/X11/locale/", "share/gtksourceview-4/")):
+                "share/X11/locale/", "share/gtksourceview-4/", "share/licenses/")):
             return True
     return (path in REQUIRED or path == XKB or path.startswith(KEYMAPS + "/")
             or path == "/usr/local/share/dbus-1/session.conf"
@@ -113,7 +114,7 @@ def append_member(nodes, output, archive, item, machine, desktop=False):
     output.write(payload)
 
 
-def desktop_config(nodes, output, autostart=False):
+def desktop_config(nodes, output, autostart=False, *, provenance=None):
     # Guest-only settings for an ephemeral, single-user workstation.
     # FreeBSD pkg normally populates its MIME database with an install-time
     # trigger. Keep only the essential image formats used by GTK here.
@@ -160,6 +161,9 @@ def desktop_config(nodes, output, autostart=False):
             b"MIME-Magic\0\n[80:image/png]\n>0=\0\4\x89PNG\n[80:image/jpeg]\n>0=\0\3\xff\xd8\xff\n"
             b"[80:image/gif]\n>0=\0\4GIF8\n[80:image/svg+xml]\n>0=\0\4<svg+200\n"),
     }
+    if provenance:
+        files["/usr/local/share/swiftbsd/packages.json"] = json.dumps(
+            provenance, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
     if autostart:
         files["/usr/local/share/swiftbsd/index.html"] = (
             b'<!doctype html><html><head><title>SwiftBSD Desktop</title><style>'
@@ -224,7 +228,12 @@ def image(abi, directory, rows, output, desktop=False, packages=None, autostart=
         # files are additions to the pinned release, never replacements.
         config = BASE["site_files"](PROJECT / "Config", release, directory / "xfce.img")
         BASE["add_site"](nodes, output, config)
-        desktop_config(nodes, output, autostart)
+        # Record the exact inputs whose bytes were checked above. Do not
+        # infer installed packages from the base image or populate pkg's DB.
+        provenance = {"abi": abi, "base_sha256": digest.hexdigest(),
+                      "packages": [{k: row[k] for k in ("name", "origin", "version", "sum")}
+                                   for row in rows.values()]}
+        desktop_config(nodes, output, autostart, provenance=provenance)
         for name in ("xfdesktop", "xfsettingsd", "xfce4-appfinder", "Thunar", "thunar",
                      "iceauth", "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "gdbus",
                      "xwininfo", "xprop", "mousepad", "xfce4-terminal", "dillo", "dpid", "dpidc", "xfce4-settings-manager", "fc-match", "gsettings"):
