@@ -1,5 +1,5 @@
 #if VIRTIO && STORAGE
-// One dedicated QEMU data disk. Only the serialized kernel execution path
+// One QEMU data volume. Only the serialized kernel execution path
 // calls this driver. No user or filesystem pointers enter a DMA descriptor.
 enum VirtioBlock {
     private static let header = VirtioDMA.storage + 65536
@@ -11,6 +11,7 @@ enum VirtioBlock {
         var device = VirtioDevice()
         var queue = VirtQueue()
         var capacity: UInt64 = 0
+        var firstSector: UInt64 = 0
 
         mutating func fail(_ why: StaticString) -> Bool {
             // Never recycle a buffer after a timeout or invalid completion.
@@ -28,13 +29,39 @@ enum VirtioBlock {
             var size: UInt64 = 0
             for i in 0..<8 { size |= UInt64(device.configByte(UInt32(i))) << (i * 8) }
             #if PACKAGES && XFCE
-            guard DataVolume.supported(size) else { return fail("wrong desktop disk capacity") }
+            guard DataVolume.supported(size) || InstalledDisk.supported(size) else {
+                return fail("wrong desktop disk capacity")
+            }
             #else
             guard size == expectedSectors else { return fail("wrong disk capacity") }
             #endif
             guard queue.setup(device, index: 0, dma: VirtioDMA.storage), device.start() else {
                 return fail("queue setup failed")
             }
+            #if PACKAGES && XFCE
+            // Installed disks need no serial. Raw disks of the same size
+            // must still present both the volume identity and the serial.
+            guard issue(.read, 0, InstalledDisk.prefixBytes) else { return false }
+            var raw = false, installed = false
+            VirtioDMA.withBytes(payload, InstalledDisk.prefixBytes) {
+                raw = DataVolume.supported(size) &&
+                    DataVolume.validIdentity($0.span.extracting(0..<512), sectors: size)
+                if !raw { installed = InstalledDisk.valid(&$0, sectors: size) }
+            }
+            if !raw {
+                guard installed else { return fail("invalid desktop disk or GPT") }
+                guard issue(.read, InstalledDisk.start, 512) else { return false }
+                let length = size - InstalledDisk.overhead
+                var matches = false
+                VirtioDMA.withBytes(payload, 512) {
+                    matches = DataVolume.validIdentity($0.span, sectors: length)
+                }
+                guard matches else { return fail("invalid data partition identity") }
+                firstSector = InstalledDisk.start
+                capacity = length
+                return true
+            }
+            #endif
             VirtioDMA.withBytes(payload, 20) { $0.update(repeating: 0) }
             guard issue(.identify, 0, 20) else { return false }
             var matches = false
@@ -62,7 +89,10 @@ enum VirtioBlock {
                 let buffer = payload + UInt64(i) * 65536
                 VirtioDMA.withBytes(request, 17) {
                     $0.storeWord(command.rawValue, at: 0) // type + zero I/O priority
-                    $0.storeWord(i == 0 ? sector : second!, at: 8)
+                    // firstSector remains zero for physical probe reads.
+                    // Translate both heads of a paired volume read.
+                    let base = command == .read || command == .write ? firstSector : 0
+                    $0.storeWord(base + (i == 0 ? sector : second!), at: 8)
                     $0[16] = 255
                 }
                 guard queue.request(header: request, data: buffer, length: UInt32(length),
@@ -171,7 +201,7 @@ enum VirtioBlock {
     #endif
 
     static func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
-        guard valid(sector, bytes.count) else { return false }
+        guard sector > 0, valid(sector, bytes.count) else { return false }
         VirtioDMA.withBytes(payload, bytes.count) { data in
             copy(bytes, into: &data)
         }

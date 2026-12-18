@@ -36,6 +36,7 @@ final class PackagePayload {
     }
 }
 
+#if !VIRTIO
 @main
 struct PackagePoolTests {
     @inline(never)
@@ -956,3 +957,4 @@ struct PackagePoolTests {
         else { legacy() }
     }
 }
+#endif

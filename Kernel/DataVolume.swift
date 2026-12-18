@@ -1,5 +1,5 @@
 #if STORAGE
-// Two complete snapshots occupy disjoint halves of a dedicated drive.
+// Two complete snapshots occupy disjoint halves of a data volume.
 // Sector zero is immutable. Device and RAM addresses derive only from
 // the selected format, slot number and a checked byte count.
 struct DataVolume {
@@ -260,7 +260,7 @@ struct DataVolume {
     private static let hardwareCRC = arm64_has_crc32() != 0
     #endif
 
-    private static func crc(_ data: Span<UInt8>, after checksum: UInt64 = 0) -> UInt64 {
+    static func crc(_ data: Span<UInt8>, after checksum: UInt64 = 0) -> UInt64 {
         var n = ~UInt32(checksum)
         var offset = 0
         #if PACKAGES && XFCE
@@ -326,6 +326,22 @@ struct DataVolume {
         return (header.span.littleWord(at: 8), checksum, records)
     }
 
+    // The block driver also checks this before exposing a GPT partition.
+    // Geometry must not query mediaSectors while the driver is starting.
+    static func validIdentity(_ bytes: Span<UInt8>, sectors size: UInt64) -> Bool {
+        guard bytes.count == 512, bytes.littleWord(at: 16) == size else { return false }
+        let tag = bytes.extracting(0..<16)
+        #if PACKAGES && XFCE
+        if size > sectors {
+            guard tag.equals("SwiftBSD Data v7") else { return false }
+        } else if !tag.equals(identity) { return false }
+        #else
+        guard tag.equals(identity) else { return false }
+        #endif
+        for i in 24..<512 where bytes[i] != 0 { return false }
+        return true
+    }
+
     mutating func mount(_ files: inout Files, _ bytes: inout Payload) -> Bool {
         var identity = Sector(repeating: 0)
         var buffer = identity.mutableSpan
@@ -336,16 +352,7 @@ struct DataVolume {
         guard VirtioBlock.sectors == Self.sectors else { return false }
         #endif
         guard VirtioBlock.read(0, into: &buffer),
-              identity.span.littleWord(at: 16) == VirtioBlock.sectors else { return false }
-        let tag = identity.span.extracting(0..<16)
-        #if PACKAGES && XFCE
-        if Self.expanded {
-            guard tag.equals("SwiftBSD Data v7") else { return false }
-        } else if !tag.equals(Self.identity) { return false }
-        #else
-        guard tag.equals(Self.identity) else { return false }
-        #endif
-        for i in 24..<512 where identity[i] != 0 { return false }
+              Self.validIdentity(identity.span, sectors: VirtioBlock.sectors) else { return false }
         let first = Self.header(1)
         let second = Self.header(Self.secondBank)
         for attempt in 0..<2 {

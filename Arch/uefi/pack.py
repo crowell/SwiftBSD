@@ -15,28 +15,46 @@ import tempfile
 MACHINES = {"x86_64": (b"BOOTX64 EFI", 62), "arm64": (b"BOOTAA64EFI", 183)}
 
 
+DATA_TYPE = UUID("3d84bc35-a87e-46c5-bacd-a0c139cdd333")
+
+
+def partition_tables(sectors, start, end, serial, data=None):
+    esp_type = UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+    disk_id = uuid5(esp_type, f"SwiftBSD-{serial:08x}")
+
+    # Protective MBR and two GPT headers with their own partition arrays.
+    mbr = bytearray(512)
+    pack_into("<B3sB3sII", mbr, 446, 0, b"\0\2\0", 0xee, b"\xff"*3, 1, sectors - 1)
+    mbr[510:512] = b"\x55\xaa"
+    entries = bytearray(128 * 128)
+    pack_into("<16s16sQQQ72s", entries, 0, esp_type.bytes_le, uuid5(disk_id, "ESP").bytes_le,
+              start, end - 1, 0, "SwiftBSD".encode("utf-16le"))
+    if data:
+        first, count = data
+        if first < end or first + count > sectors - 33:
+            raise ValueError("data partition overlaps EFI or backup GPT")
+        pack_into("<16s16sQQQ72s", entries, 128, DATA_TYPE.bytes_le, uuid5(disk_id, "data").bytes_le,
+                  first, first + count - 1, 0, "SwiftBSD Data".encode("utf-16le"))
+    headers = []
+    for current, backup, table in [(1, sectors - 1, 2), (sectors - 1, 1, sectors - 33)]:
+        header = bytearray(512)
+        pack_into("<8sIIIIQQQQ16sQIII", header, 0, b"EFI PART", 0x10000, 92, 0, 0,
+                  current, backup, 34, sectors - 34, disk_id.bytes_le,
+                  table, 128, 128, crc32(entries))
+        pack_into("<I", header, 16, crc32(header[:92]))
+        headers.append(header)
+    return mbr + headers[0] + entries, entries + headers[1]
+
+
 def build(disk, app, base_size, arch="x86_64"):
     sectors = len(disk) // 512
     cluster = 8 if sectors >= 320 * 2048 else 1
     cluster_bytes = cluster * 512
     start, end = 2048, sectors - 2048  # end is exclusive
     serial = crc32(app)
-    esp_type = UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
-    disk_id = uuid5(esp_type, f"SwiftBSD-{serial:08x}")
-
-    # Protective MBR and two GPT headers with their own partition arrays.
-    pack_into("<B3sB3sII", disk, 446, 0, b"\0\2\0", 0xee, b"\xff"*3, 1, sectors - 1)
-    disk[510:512] = b"\x55\xaa"
-    entries = bytearray(128 * 128)
-    pack_into("<16s16sQQQ72s", entries, 0, esp_type.bytes_le, uuid5(disk_id, "ESP").bytes_le,
-              start, end - 1, 0, "SwiftBSD".encode("utf-16le"))
-    for current, backup, table in [(1, sectors - 1, 2), (sectors - 1, 1, sectors - 33)]:
-        pos = 512 * current
-        disk[512 * table:512 * table + len(entries)] = entries
-        pack_into("<8sIIIIQQQQ16sQIII", disk, pos, b"EFI PART", 0x10000, 92, 0, 0,
-                  current, backup, 34, sectors - 34, disk_id.bytes_le,
-                  table, 128, 128, crc32(entries))
-        pack_into("<I", disk, pos + 16, crc32(disk[pos:pos + 92]))
+    primary, backup = partition_tables(sectors, start, end, serial)
+    disk[:len(primary)] = primary
+    disk[-len(backup):] = backup
 
     # Two FATs, each containing 128 entries per sector. Entry 2 is the root.
     reserved = 32

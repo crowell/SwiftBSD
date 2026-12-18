@@ -59,8 +59,8 @@ clean:
 
 .build/test-%: Tests/%Tests.swift Kernel/%.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/host-cache $^ -o $@
-.build/test-Filesystem .build/test-PackageDisk .build/test-PackagePool .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/TimerFD.swift Kernel/SysVSemaphores.swift Kernel/PosixMQ.swift Kernel/PosixSHM.swift Kernel/FrameAllocator.swift Kernel/ProcessSlots.swift Kernel/AccessControl.swift Kernel/Capsicum.swift Kernel/MountRequest.swift
-.build/test-Credentials .build/test-Filesystem .build/test-PackageDisk .build/test-PackagePool .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/MACLabel.swift
+.build/test-Filesystem .build/test-PackageDisk .build/test-PackagePool .build/test-VirtioBlock .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/TimerFD.swift Kernel/SysVSemaphores.swift Kernel/PosixMQ.swift Kernel/PosixSHM.swift Kernel/FrameAllocator.swift Kernel/ProcessSlots.swift Kernel/AccessControl.swift Kernel/Capsicum.swift Kernel/MountRequest.swift
+.build/test-Credentials .build/test-Filesystem .build/test-PackageDisk .build/test-PackagePool .build/test-VirtioBlock .build/test-Storage .build/test-Storage-XFCE .build/test-LocalStreams .build/test-LocalStreams-XFCE: Kernel/MACLabel.swift
 .build/test-Network .build/test-Network-Packages .build/test-LocalStreams .build/test-LocalStreams-XFCE .build/test-KernelModules .build/test-SystemInfo .build/test-UserMutex: Kernel/MACInterface.swift
 .build/test-UserMutex: Kernel/SystemInfo.swift Kernel/FrameAllocator.swift
 test: .build/test-KernelModules .build/test-ProcessInfo-XFCE
@@ -734,14 +734,19 @@ check-packages-reference: .build/pkg/aarch64/root.img .build/pkg/amd64/root.img
 .build/pkg/amd64/root.img: $(PACKAGE_INPUTS)
 	$(MAKE) -f Arch/x86_64/Makefile $@
 
-.build/test-PackagePool: SAFE += -DXFCE
-.build/test-PackagePool: Tests/PackagePoolTests.swift Kernel/PackagePool.swift Kernel/StatFS.swift
-.build/test-PackageDisk .build/test-PackagePool: Tests/PackageDiskTests.swift $(STORAGE_TEST_SOURCES) | .build
+.build/test-VirtioBlock: SAFE += -DVIRTIO
+.build/test-VirtioBlock: Tests/VirtioBlockTests.swift Kernel/VirtioBlock.swift Kernel/InstalledDisk.swift
+.build/test-PackagePool .build/test-VirtioBlock: SAFE += -DXFCE
+.build/test-PackagePool .build/test-VirtioBlock: Tests/PackagePoolTests.swift Kernel/PackagePool.swift Kernel/StatFS.swift
+.build/test-PackageDisk .build/test-PackagePool .build/test-VirtioBlock: Tests/PackageDiskTests.swift $(STORAGE_TEST_SOURCES) | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DSTORAGE -DPACKAGES -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-package-disk
 test-package-disk: .build/test-PackageDisk .build/test-PackagePool
 	python3 -B Tests/package_disk.py $^
-test: test-package-disk test-virtqueue
+.PHONY: test-virtio-block
+test-virtio-block: .build/test-VirtioBlock
+	python3 -B Tests/virtio_block.py $<
+test: test-package-disk test-virtqueue test-virtio-block
 .PHONY: test-virtqueue
 .build/test-VirtQueue: Tests/VirtQueueTests.swift Kernel/Virtio.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DVIRTIO -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@

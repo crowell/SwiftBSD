@@ -61,6 +61,7 @@ struct PackagePayload {
 
 #endif
 
+#if !VIRTIO
 enum VirtioBlock {
     static var fixture = Data()
     static var sectors: UInt64 { UInt64(fixture.count / 512) }
@@ -89,6 +90,7 @@ enum VirtioBlock {
         return true
     }
 }
+#endif
 
 #if !XFCE
 @main
