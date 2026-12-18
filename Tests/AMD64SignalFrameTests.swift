@@ -67,6 +67,7 @@ struct AMD64SignalFrameTests {
         r.pc = 0x1300
         r.pstate = 0xcd7
         r.tls = 0x3000
+        r.gsBase = 0x3180
         r.x0 = 17
         r.x1 = 18
         r.x2 = 19
@@ -92,6 +93,7 @@ struct AMD64SignalFrameTests {
         precondition(UserSpace.word(uc + 48) == 30 && UserSpace.word(uc + 104) == 31)
         precondition(UserSpace.word(frame + 192) == 0x1300 && UserSpace.word(frame + 216) == 0x41a8)
         precondition(UserSpace.word(frame + 256) == 0x37f && UserSpace.word(frame + 768) == 0x3000)
+        precondition(UserSpace.word(uc + 760) == 0x3180)
         precondition(UserSpace.word(frame + 672) == 0) // reserved FXSAVE bytes
         precondition(UserSpace.word(frame + 976) == 0xa5a5_a5a5_a5a5_a5a5) // padding and red zone
 
@@ -115,12 +117,14 @@ struct AMD64SignalFrameTests {
         r.x8 = 417
         r.x13 = 0
         r.x14 = 0
+        r.gsBase = 0x3220
         for (offset, value) in invalid {
             let original = UserSpace.word(uc + offset)
             UserSpace.put(uc + offset, value)
             precondition(SignalFrame.restore(&r, address: uc) == nil)
             precondition(SignalFrame.restore(&r, address: uc, signal: false) == nil)
             precondition(r.sp == frame && r.x8 == 417 && r.pc == 0x1800 && r.fpcr == 0)
+            precondition(r.gsBase == 0x3220)
             UserSpace.put(uc + offset, original)
         }
 
@@ -131,7 +135,7 @@ struct AMD64SignalFrameTests {
         precondition(masks?.0 == 5 && masks?.1 == 9)
         precondition(r.pc == 0x1300 && r.sp == 0x41a8 && r.tls == 0x3000 && r.pstate == 0xcd7)
         precondition(r.x0 == 17 && r.x1 == 18 && r.x2 == 19 && r.x3 == 20 && r.x8 == 25 && r.x12 == 29)
-        precondition(r.x13 == 30 && r.x14 == 31)
+        precondition(r.x13 == 30 && r.x14 == 31 && r.gsBase == 0x3180)
         precondition(r.fpcr == 1 && r.vectors.3 == 0xffff_0000_1fc0)
         precondition(r.vectors.20 == 0x1234 && r.vectors.51 == 0x5678 && r.vectors.52 == 0)
 
@@ -175,10 +179,12 @@ struct AMD64SignalFrameTests {
         let resumed = SignalFrame.restore(&r, address: address, signal: false)
         precondition(resumed?.0 == 7 && resumed?.1 == 9)
         precondition(r.x8 == 0 && r.x2 == 0 && r.pstate == 0x42 && r.vectors.51 == 1234)
-        // A context without _MC_HASBASES must leave FSBASE unchanged.
+        // A context without _MC_HASBASES must leave both bases unchanged.
         UserSpace.put(address + 160, 0x001b_001b_0000_0001)
         r.tls = 0x1234
+        r.gsBase = 0x4567
         precondition(SignalFrame.restore(&r, address: address, signal: false) != nil && r.tls == 0x1234)
+        precondition(r.gsBase == 0x4567)
         print("FreeBSD amd64 signal frame tests passed")
     }
 }

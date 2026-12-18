@@ -645,16 +645,17 @@ extension Process {
 #elseif arch(x86_64)
 extension Process {
     static func sysarch(_ r: inout UserFrame) -> ResultCode {
-        switch r.x0 {
-        case 129, 136: // AMD64_SET_FSBASE, AMD64_SET_TLSBASE
+        let op = UInt32(truncatingIfNeeded: r.x0)
+        switch op {
+        case 129, 131, 136: // AMD64_SET_FSBASE, AMD64_SET_GSBASE, AMD64_SET_TLSBASE
             guard let base = UserSpace.read(r.x1, 8, { $0.littleWord(at: 0) }) else {
                 return .error(14)
             }
             guard UserSpace.addressRange(base, 1) else { return .error(22) }
-            r.tls = base
+            if op == 131 { r.gsBase = base } else { r.tls = base }
             return .value(0)
-        case 128, 135:
-            let base = r.tls
+        case 128, 130, 135:
+            let base = op == 130 ? r.gsBase : r.tls
             let ok = UserSpace.write(r.x1, 8) { bytes in
                 for i in 0..<8 { bytes[i] = UInt8(truncatingIfNeeded: base >> (i * 8)) }
             }

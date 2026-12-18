@@ -1,4 +1,13 @@
 #if arch(x86_64) || TEST_AMD64_SIGNAL
+// amd64 saves floating point status in FXSAVE. Reuse the otherwise
+// unused FPSR word at offset 288 for the per-thread user GS base.
+extension UserFrame {
+    var gsBase: UInt64 {
+        get { fpsr }
+        set { fpsr = newValue }
+    }
+}
+
 // FreeBSD 15.2 x86/sigframe.h, x86/ucontext.h and sys/_ucontext.h.
 // The handler pointer is followed by an aligned ucontext_t and siginfo_t.
 // Register offsets below are relative to ucontext_t, as passed to sigreturn.
@@ -71,6 +80,7 @@ enum SignalFrame {
         bytes.storeWord(0x10002, at: base + 224) // _MC_FPFMT_XMM
         bytes.storeWord(r.fpcr == 0 ? 0x20000 : 0x20002, at: base + 232)
         bytes.storeWord(r.tls, at: base + 752) // mc_fsbase
+        bytes.storeWord(r.gsBase, at: base + 760) // mc_gsbase
     }
 
     // getcontext and swapcontext resume as successful calls. Leave uc_link
@@ -133,8 +143,9 @@ enum SignalFrame {
             let sp = bytes.littleWord(at: 200)
             let owned = bytes.littleWord(at: 232)
             let tls = flags & 2 != 0 ? bytes.littleWord(at: 752) : r.tls
+            let gs = flags & 2 != 0 ? bytes.littleWord(at: 760) : r.gsBase
             // The switch stub installs fixed user data segments and null
-            // FS/GS selectors. Only FSBASE can vary with the calling thread.
+            // FS/GS selectors. Both bases can vary with the calling thread.
             if flags & 1 != 0 {
                 guard segments >> 32 == 0x001b_001b, bytes.littleWord(at: 144) >> 32 == 0
                 else { return nil }
@@ -145,7 +156,7 @@ enum SignalFrame {
                   bytes.littleWord(at: 184) == 0x23, bytes.littleWord(at: 208) == 0x1b,
                   state & ~userFlags == 2, UserSpace.executable(pc),
                   sp >= 8, UserSpace.accessible(sp - 8, 8, writing: true),
-                  UserSpace.addressRange(tls, 1), bytes.littleWord(at: 760) == 0,
+                  UserSpace.addressRange(tls, 1), UserSpace.addressRange(gs, 1),
                   bytes.littleWord(at: 768) == 0, bytes.littleWord(at: 776) == 0,
                   bytes.littleWord(at: 784) == 0,
                   bytes.littleWord(at: 224) == 0x10002, (0x20000...0x20002).contains(owned)
@@ -165,6 +176,7 @@ enum SignalFrame {
             r.sp = sp
             r.pstate = state
             r.tls = tls
+            r.gsBase = gs
             return (bytes.littleWord(at: 0), bytes.littleWord(at: 8))
         } ?? nil
     }

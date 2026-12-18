@@ -61,6 +61,9 @@ enum ThreadStart {
         frame.x0 = args[1]
         frame.tls = args[4]
         #if arch(x86_64)
+        // FreeBSD copies the parent's PCB, then replaces only FSBASE
+        // with the new thread's TLS base.
+        frame.gsBase = r.gsBase
         frame.sp = aligned - 8
         frame.pstate = 2
         guard store(0, at: frame.sp) else { return .error(14) }

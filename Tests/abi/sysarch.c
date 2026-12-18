@@ -17,7 +17,45 @@
     return 1; \
 } } while (0)
 
-#if defined(__aarch64__)
+#if defined(__amd64__)
+#include <pthread.h>
+#include <sched.h>
+
+static volatile uint64_t initial = 0xabcdef, alternate = 0x12345678;
+static volatile sig_atomic_t delivered;
+
+static uint64_t
+read_gs(void)
+{
+    uint64_t word;
+    __asm__ volatile("movq %%gs:0, %0" : "=r"(word) : : "memory");
+    return word;
+}
+
+static void
+handler(int sig)
+{
+    uintptr_t other = (uintptr_t)&alternate;
+    if (sig == SIGUSR1 && read_gs() == initial &&
+        sysarch(AMD64_SET_GSBASE, &other) == 0 && read_gs() == alternate)
+        delivered = 1;
+}
+
+static void *
+worker(void *unused)
+{
+    uintptr_t inherited, other = (uintptr_t)&alternate;
+    if (sysarch(AMD64_GET_GSBASE, &inherited) != 0 ||
+        inherited != (uintptr_t)&initial || read_gs() != initial ||
+        sysarch(AMD64_SET_GSBASE, &other) != 0)
+        return (void *)1;
+    for (int i = 0; i < 8; i++) {
+        if (sched_yield() != 0 || read_gs() != alternate)
+            return (void *)1;
+    }
+    return NULL;
+}
+#elif defined(__aarch64__)
 // A page in this read-only test binary. Calling the first instruction
 // enters through BTI c. The second is an ordinary MOV, followed by RET.
 static const uint32_t targets[1024] __attribute__((aligned(4096), used)) = {
@@ -50,6 +88,33 @@ main(int argc, char **argv)
     CHECK(sysarch(AMD64_GET_FSBASE, &base) == 0 && base != 0);
     CHECK(sysarch(AMD64_GET_TLSBASE, &tls) == 0 && tls == base);
     CHECK(sysarch(AMD64_SET_FSBASE, &base) == 0);
+    uintptr_t saved, current, first = (uintptr_t)&initial, invalid = UINTPTR_MAX;
+    CHECK(sysarch(AMD64_GET_GSBASE, NULL) == -1 && errno == EFAULT);
+    CHECK(sysarch(AMD64_SET_GSBASE, NULL) == -1 && errno == EFAULT);
+    CHECK(sysarch(AMD64_GET_GSBASE, &saved) == 0);
+    CHECK(sysarch(AMD64_SET_GSBASE, &first) == 0 && read_gs() == initial);
+    CHECK(sysarch(AMD64_SET_GSBASE, &invalid) == -1 && errno == EINVAL);
+    CHECK(sysarch(AMD64_GET_GSBASE, &current) == 0 && current == first);
+    CHECK(sysarch(AMD64_GET_FSBASE, &current) == 0 && current == base);
+
+    CHECK(signal(SIGUSR1, handler) != SIG_ERR && raise(SIGUSR1) == 0);
+    CHECK(delivered && read_gs() == initial);
+    int status;
+    pid_t child = fork();
+    if (child == 0)
+        _exit(read_gs() != initial || sysarch(AMD64_SET_GSBASE, &saved) != 0);
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && status == 0);
+    CHECK(read_gs() == initial);
+
+    pthread_t thread;
+    void *result;
+    CHECK(pthread_create(&thread, NULL, worker, NULL) == 0);
+    for (int i = 0; i < 8; i++)
+        CHECK(sched_yield() == 0 && read_gs() == initial);
+    CHECK(pthread_join(thread, &result) == 0 && result == NULL);
+    CHECK(read_gs() == initial);
+    CHECK(sysarch(AMD64_SET_GSBASE, &saved) == 0);
+    CHECK(sysarch(AMD64_GET_GSBASE, &current) == 0 && current == saved);
 #else
     unsigned long vl = 0, features = 0;
     int reference = getenv("STOCK_FREEBSD_TEST") != NULL;

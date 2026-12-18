@@ -6,9 +6,11 @@
 .set FLAGS,   264
 .set TLS,     272
 .set HAS_FX,  280
+.set USER_GS, 288                // UserFrame.fpsr on amd64
 .set FAR,     296
 .set VECTORS, 304
 .set FSBASE, 0xc0000100
+.set GSBASE, 0xc0000101
 
 .macro gate ist
     movq %rdx, %rax
@@ -78,6 +80,10 @@ initialize_user:
     rdmsr
     orl $1, %eax
     wrmsr
+    movl $GSBASE, %ecx
+    xorl %edx, %edx
+    xorl %eax, %eax
+    wrmsr
     ret
 
 .global run_user
@@ -115,6 +121,16 @@ run_user:
     movl $FSBASE, %ecx
     wrmsr
 
+    // FSGSBASE stays disabled. A zero frame uses the kernel's zero
+    // GSBASE and avoids two extra WRMSRs on ordinary syscalls.
+    movq USER_GS(%rdi), %rax
+    testq %rax, %rax
+    jz 3f
+    movq %rax, %rdx
+    shrq $32, %rdx
+    movl $GSBASE, %ecx
+    wrmsr
+3:
     // IF is under kernel control. Only the final IRETQ may enable it.
     movl $2, %esi
     cmpl $0, x86_quantum_ticks(%rip)
@@ -221,6 +237,20 @@ resume_kernel:
     lidt idtr(%rip)
 1:
     fxrstor64 kernel_fx(%rip)
+    movq current_frame(%rip), %rdi
+    cmpq $0, USER_GS(%rdi)
+    je 2f
+    // Loading a segment selector can reset its hidden base. Capture
+    // the actual user value before restoring the kernel's null GS.
+    movl $GSBASE, %ecx
+    rdmsr
+    shlq $32, %rdx
+    orq %rax, %rdx
+    movq %rdx, USER_GS(%rdi)
+    xorl %edx, %edx
+    xorl %eax, %eax
+    wrmsr
+2:
     movw $0x10, %ax
     movw %ax, %ds
     movw %ax, %es
