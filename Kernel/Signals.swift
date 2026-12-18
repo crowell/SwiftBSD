@@ -76,6 +76,9 @@ struct SignalState {
     // Inherited by fork. A new pthread registers its own word.
     var fastBlock: UInt64?
     var pending = PendingSignals()
+    // Set lazily on the first kevent registration. Process kqueues
+    // observe signals posted to any thread of this process.
+    var kqueueOwner: UInt64 = 0
     var timers = PosixTimers()
     // Unlike a pthread_kill notification, a process signal blocked by
     // every thread remains available to the first thread to unblock it.
@@ -131,6 +134,7 @@ struct SignalState {
     mutating func takeStop(_ signal: UInt64) -> Bool {
         guard Self.stops(signal), actions[Int(signal - 1)].handler == 0,
               block.lo & (1 << (signal - 1)) == 0 else { return false }
+        Kqueue.postSignal(signal, to: kqueueOwner)
         remove(19)
         remove(signal)
         return true
@@ -143,13 +147,19 @@ struct SignalState {
         } else if Self.stops(signal) {
             remove(19)
         }
-        guard signal > 0, signal <= 128, !ignored(signal) else { return true }
-        if deferred { return shared.add(signal, notice) }
-        return pending.add(signal, notice)
+        guard signal > 0, signal <= 128 else { return true }
+        if ignored(signal) {
+            Kqueue.postSignal(signal, to: kqueueOwner)
+            return true
+        }
+        let accepted = deferred ? shared.add(signal, notice) : pending.add(signal, notice)
+        if accepted { Kqueue.postSignal(signal, to: kqueueOwner) }
+        return accepted
     }
 
     mutating func onFork(dropCaught: Bool = false) {
         if dropCaught { resetCaught() }
+        kqueueOwner = 0
         pending = PendingSignals()
         shared = PendingSignals()
         timers = PosixTimers()

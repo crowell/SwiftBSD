@@ -14,7 +14,7 @@ struct Kqueue {
     }
     enum ProcessState { case live, exited(UInt16), missing, restricted }
     typealias ProcessProbe = (UInt64) -> ProcessState
-    private static let process: Int16 = -5
+    private static let process: Int16 = -5, signal: Int16 = -6
     private static let exit: UInt32 = 0x8000_0000
     typealias Probe = (Int, Bool) -> Status?
     private static let read: Int16 = -1, write: Int16 = -2, timer: Int16 = -7, user: Int16 = -11
@@ -67,12 +67,14 @@ struct Kqueue {
     private var notes = InlineArray<64, Note?>(repeating: nil)
     private var cursor = 0
     private var id: UInt64 = 0
+    private var owner: UInt64 = 0
 
     // Shared by duplicate file descriptions. Ordinary kqueues are not
     // inherited across fork. Nested kqueues are rejected before probing.
     private struct Bank {
         var queues = InlineArray<32, Kqueue>(repeating: Kqueue())
         var serial: UInt64 = 0
+        var signalWake = false
     }
     #if hasFeature(Embedded)
     nonisolated(unsafe) private static var bank = Bank()
@@ -109,6 +111,35 @@ struct Kqueue {
             }
         }
     }
+    // Count notifications when posted, even if the signal is ignored,
+    // blocked, or already pending. The owning process loses all kqueue
+    // descriptors on exit, before the scheduler can reuse its PID.
+    static func postSignal(_ number: UInt64, to pid: UInt64) {
+        guard pid != 0 && number != 0 else { return }
+        access { pool in
+            for i in 0..<pool.queues.count where pool.queues[i].owner == pid {
+                if pool.queues[i].recordSignal(number) { pool.signalWake = true }
+            }
+        }
+    }
+
+    private mutating func recordSignal(_ number: UInt64) -> Bool {
+        for i in 0..<notes.count {
+            guard let note = notes[i], note.event.filter == Self.signal, note.event.ident == number else { continue }
+            notes[i]?.event.data = min(note.event.data + 1, UInt64(Int64.max))
+            return note.enabled
+        }
+        return false
+    }
+
+    static func takeSignalWake() -> Bool {
+        access { pool in
+            guard pool.signalWake else { return false }
+            pool.signalWake = false
+            return true
+        }
+    }
+
     // Latch the wait status while the PID still denotes this process.
     // Reaping and reuse of that slot cannot replace a pending event.
     static func exited(_ pid: UInt64, _ status: UInt16) {
@@ -178,6 +209,10 @@ struct Kqueue {
                 guard event.ident < 0x8000_0000, let status = probe(Int(event.ident), event.filter == Self.write)
                 else { return 9 }
                 guard event.options == 0, flags & Self.clear == 0 || status.revision != nil else { return 45 }
+            case Self.signal:
+                note.event.flags = (note.event.flags & ~Self.add) | Self.clear
+                note.event.data = notes[slot]?.event.data ?? 0
+                note.event.options = 0
             case Self.process:
                 guard event.options == Self.exit else { return 45 }
                 note.event.flags |= Self.clear
@@ -238,6 +273,9 @@ struct Kqueue {
             }
             if status.eof { event.flags |= 0x8000 }
             event.data = status.data
+        case signal:
+            guard event.data != 0 else { return nil }
+            note.event.data = 0
         case process:
             guard note.triggered else { return nil }
             event.flags |= 0x8000 | once // EV_EOF and EV_ONESHOT
@@ -258,9 +296,10 @@ struct Kqueue {
     }
 
     static func call(_ index: Int, _ r: UserFrame, wait: inout Wait, wakeAt: inout UInt64?,
-                     retry: Bool, now: UInt64, hz: UInt64, target: ProcessProbe, probe: Probe) -> ResultCode? {
+                     retry: Bool, now: UInt64, hz: UInt64, owner: UInt64, target: ProcessProbe, probe: Probe) -> ResultCode? {
         access { pool in
-            pool.queues[index].scan(r, wait: &wait, wakeAt: &wakeAt, retry: retry,
+            pool.queues[index].owner = owner
+            return pool.queues[index].scan(r, wait: &wait, wakeAt: &wakeAt, retry: retry,
                                    now: now, hz: hz, target: target, probe: probe)
         }
     }

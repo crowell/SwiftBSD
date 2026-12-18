@@ -95,6 +95,16 @@ def run(argv, probes=THREADS, *, workers=0):
         commands.extend([f"/usr/bin/{name}-probe{extra}", f"echo {name}-status=$?"])
         marker = f"pthread{workers}" if workers else name
         expected.extend([f"{marker} probe passed".encode(), f"{name}-status=0".encode()])
+    if probes is IPC:
+        # FreeBSD syslogd configures its local sockets, obtains the log
+        # descriptor via Casper and routes logger's message through kqueue.
+        # -ss disables Internet sockets. All files are on the guest tmpfs.
+        commands.extend(["echo '*.* /tmp/syslog.out' > /tmp/syslog.conf", "touch /tmp/syslog.out",
+                         "/usr/sbin/syslogd -ss -f /tmp/syslog.conf", "echo syslogd-status=$?",
+                         "/usr/bin/logger -t swift-ipc local-datagram-check",
+                         "for i in 1 2 3 4 5; do grep -q 'swift-ipc.*local-datagram-check' /tmp/syslog.out && break; sleep 1; done",
+                         "grep -q 'swift-ipc.*local-datagram-check' /tmp/syslog.out", "echo log-read-status=$?"])
+        expected.extend([b"syslogd-status=0", b"log-read-status=0"])
     # Exercise real PT_INTERP placement for the six largest release ELF
     # layouts. Trace library resolution without starting any RPC services.
     if probes is ABI:

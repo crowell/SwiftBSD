@@ -5111,12 +5111,13 @@ struct Filesystem {
     }
 
     mutating func kevent(_ r: UserFrame, wait: inout Kqueue.Wait, wakeAt: inout UInt64?,
-                         retry: Bool, now: UInt64, hz: UInt64, target: Kqueue.ProcessProbe) -> ResultCode? {
+                         retry: Bool, now: UInt64, hz: UInt64, owner: UInt64,
+                         target: Kqueue.ProcessProbe) -> ResultCode? {
         guard let file = node(Int(Int32(truncatingIfNeeded: r.x0))) else { return .error(9) }
         guard case .kqueue(let index) = file else { return .error(22) }
         pollTimer = nil
         let result = Kqueue.call(index, r, wait: &wait, wakeAt: &wakeAt, retry: retry, now: now, hz: hz,
-                                 target: target) {
+                                 owner: owner, target: target) {
             eventStatus($0, writing: $1)
         }
         if result == nil, let due = pollTimer { wakeAt = min(wakeAt ?? due, due) }

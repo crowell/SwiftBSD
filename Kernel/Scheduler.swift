@@ -519,7 +519,10 @@ struct Scheduler {
     private mutating func post(_ signal: UInt64, to index: Int, notice: SignalNotice = .init()) -> Bool {
         // Finishing a child already wakes waiters. Most parents ignore
         // SIGCHLD, so check that disposition before copying their task.
-        if signal == 20 && slots.span[index]?.process.signals.ignored(20) == true { return true }
+        if signal == 20 && slots.span[index]?.process.signals.ignored(20) == true {
+            Kqueue.postSignal(signal, to: slots.span[index]?.process.signals.kqueueOwner ?? 0)
+            return true
+        }
         guard var target = slots[index] else { return true }
         if case .zombie = target.state { return true }
         let accepted = postProcess(signal, to: &target.process, notice: notice)
@@ -1329,8 +1332,10 @@ struct Scheduler {
             case 560: // kevent, consume changes only on the initial syscall
                 let pid = task.process.pid, jid = task.process.jid
                 let restricted = task.process.fs.capabilityMode
+                if r.x2 != 0 { task.process.signals.kqueueOwner = pid }
                 let check = task.process.fs.kevent(r, wait: &task.eventWait, wakeAt: &task.timeout,
-                                                   retry: retrying, now: clock_ticks(), hz: SystemInfo.frequency) { id in
+                                                   retry: retrying, now: clock_ticks(), hz: SystemInfo.frequency,
+                                                   owner: pid) { id in
                     if restricted { return .restricted }
                     if id == pid { return .live }
                     guard id > 0, id <= slots.count, let target = slots.span[Int(id) - 1],
@@ -1490,6 +1495,9 @@ struct Scheduler {
                 if let due = slots[i]?.alarm.deadline { earliest = min(earliest ?? due, due) }
                 else if slots[i]?.process.signals.timers.active == 0 { armed &= ~bit }
             }
+            // Ignored and blocked signals may make a queue readable
+            // without interrupting its owner's kevent or poll.
+            if Kqueue.takeSignalWake() { wakeIO() }
             // A ready check does not consume UART input. Share its result
             // across all sleepers until the next scan or user-mode entry.
             var inputReady: Bool?
