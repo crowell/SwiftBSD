@@ -3820,6 +3820,9 @@ struct Filesystem {
                 }
                 #if XFCE
                 if disk {
+                    #if NATIVE_DISK
+                    if NativeDesktop.active { NativeDesktop.reuse(i) }
+                    #endif
                     table.disk.discard(i, &table.volume)
                 } else { table.discardTemporary(i) }
                 #endif

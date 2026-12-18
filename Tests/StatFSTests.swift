@@ -18,6 +18,7 @@ enum BaseImage {
     }
 }
 struct Filesystem {
+    static func publicMount(_ id: UInt64) -> UInt64 { id }
     static let liveMounts: UInt64 = 0
     static func mountNumber(_ ordinal: UInt64) -> UInt64 { 0 }
     static func describeMount(_ id: UInt64, _ body: (Span<UInt8>, Bool, Bool) -> Void) -> Bool { false }

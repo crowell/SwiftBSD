@@ -34,6 +34,20 @@ for f in /mnt/data/home/.boot-check-{token} /mnt/data/pkgdb/local.sqlite /mnt/us
     stat -f '%N %z %p' "$f"
 done
 """
+    if args.links:
+        script += f"""
+d=/mnt/data/home/test-{token}
+test "$(stat -f %i "$d/second")" = "$(stat -f %i "$d/value")"
+test "$(stat -f %l "$d/value")" = 2
+test "$(stat -f %Lp "$d/value")" = 640
+test "$(readlink "$d/link")" = value
+printf '%s\\nmore\\n' {token} | cmp - "$d/link"
+test ! -e "$d/old"
+test "$(cat "$d/moved")" = old
+test "$(cat "$d/b")" = first
+test "$(cat "$d/c")" = next
+echo VERIFIED-LINKS
+"""
     script += "umount /mnt\n" if args.fs == "ufs" else SCRUB
     script += "echo VERIFIED-NATIVE-DESKTOP\necho REFERENCE-DONE\n"
     payload = work / "verify.tar"
@@ -59,6 +73,7 @@ def main():
     parser.add_argument("--accel", choices=("hvf", "tcg"))
     parser.add_argument("--online", action="store_true", help="use quarterly instead of the offline test packages")
     parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--links", action="store_true", help="check replacement, hardlinks, symlinks and chmod")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
     source = args.image.resolve(strict=True)
@@ -82,6 +97,7 @@ def main():
         profile = desktop_boot.options(args.arch, args.fs, qemu, firmware, disk, accel, "raw")
         profile.test_online = args.online
         profile.inspect_disk = True
+        profile.check_links = args.links
         smoke(profile, disk, token=token)
         smoke(profile, disk, token=token, reopen=True)
         reference(args, disk, work, runtime, token)

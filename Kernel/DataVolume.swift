@@ -1091,7 +1091,10 @@ struct DataVolume {
         #if NATIVE_DISK
         if NativeDesktop.active {
             if files[i].extent >= 0 {
-                guard NativeDesktop.commit(files.span, active, bytes) else { return 5 }
+                // A closed mapping can still own dirty pages. Collect them
+                // before discarding the resident extent for a streamed write.
+                collectMappings()
+                guard NativeDesktop.commit(files.span, active, bytes, &pool) else { return 5 }
             }
             guard NativeDesktop.stream(i, size: size, offset: offset, input: input) else { return 5 }
             pool.release(i, files[i].run)
@@ -1188,6 +1191,11 @@ struct DataVolume {
             #else
             let restored = transfer(i, old, caching: files[i].extent, bytes)
             #endif
+            #if NATIVE_DISK
+            if NativeDesktop.active && restored {
+                for block in files[i].run { pool.blocks[block].banks = 1 }
+            }
+            #endif
             guard restored else {
                 pool.release(i, files[i].run)
                 files[i].extent = -1
@@ -1216,7 +1224,7 @@ struct DataVolume {
         guard mounted, generation < UInt64.max else { return false }
         #if NATIVE_DISK && PACKAGES && XFCE
         if NativeDesktop.active {
-            guard NativeDesktop.commit(files.span, active, bytes) else { return false }
+            guard NativeDesktop.commit(files.span, active, bytes, &pool) else { return false }
             dirty = false
             return true
         }

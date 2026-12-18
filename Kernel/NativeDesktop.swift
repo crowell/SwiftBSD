@@ -10,14 +10,27 @@ enum NativeDesktop {
     private struct Binding {
         var node: Int32 = 0
         var dirty = false
+        var recycled = false
     }
     nonisolated(unsafe) private static var slots = InlineArray<131072, Binding>(repeating: Binding())
     nonisolated(unsafe) private static var data = 0
     nonisolated(unsafe) private static var shadow = 0
 
     static func changed(_ i: Int) { unsafe slots[i].dirty = true }
+    static func reuse(_ i: Int) {
+        if node(i) != 0 { unsafe slots[i].recycled = true }
+    }
+    private static func disconnected(_ i: Int, _ file: TemporaryFile) -> Bool {
+        unsafe slots[i].recycled || file.name.count == 0
+    }
     private static func node(_ i: Int) -> Int { unsafe Int(slots[i].node) }
-    private static func bind(_ i: Int, _ file: Int) { unsafe slots[i].node = Int32(file) }
+    private static func bind(_ i: Int, _ file: Int) {
+        unsafe slots[i].node = Int32(file)
+        unsafe slots[i].recycled = false
+    }
+    private static func bound(_ i: Int) -> Int {
+        unsafe slots[i].recycled ? 0 : node(i)
+    }
 
     private static func directory(_ node: Int) -> Bool {
         NativeFiles.stat(node).map { $0.mode & 0o170000 == 0o040000 } == true
@@ -26,7 +39,7 @@ enum NativeDesktop {
     private static func scan(_ source: Int, parent: Int, end: inout Int,
                              files: inout Files) -> Bool {
         var success = true
-        NativeFiles.visit(source) { name, id in
+        let complete = NativeFiles.visit(source) { name, id in
             if parent == -4 && name.equals(".swiftbsd") { return true }
             guard let info = NativeFiles.stat(id), info.size <= DataVolume.maxFileSize,
                   end < DataVolume.slots.upperBound else { success = false; return false }
@@ -64,7 +77,7 @@ enum NativeDesktop {
             end += 1
             return true
         }
-        return success
+        return success && complete
     }
 
     static func mount(_ files: inout DataVolume.Files) -> Int? {
@@ -136,7 +149,7 @@ enum NativeDesktop {
             if DataVolume.accountParent(slot) { return unsafe shadow }
             return -7 - slot
         }
-        return slot >= DataVolume.firstSlot ? node(slot) : 0
+        return slot >= DataVolume.firstSlot ? bound(slot) : 0
     }
 
     private static func matches(_ id: Int, _ parent: Int, _ name: Span<UInt8>) -> Bool {
@@ -147,7 +160,7 @@ enum NativeDesktop {
     }
 
     private static func save(_ i: Int, _ file: TemporaryFile, in dir: Int,
-                             _ bytes: borrowing PackagePayload) -> Bool {
+                             _ bytes: borrowing PackagePayload, _ pool: inout PackagePool) -> Bool {
         let leaf = file.name.bytes.span.extracting(0..<file.name.count)
         let attrs = file.attributes
         var id = node(i)
@@ -175,8 +188,19 @@ enum NativeDesktop {
         if file.linked != nil || file.isSymlink { return true }
         if !file.isDirectory && file.extent >= 0 {
             let start = DataVolume.offset(file.backing(i))
-            if file.size != 0 {
-                guard bytes.withBytes(start..<(start + file.size), { write(id, offset: 0, $0) }) else { return false }
+            // The existing mmap and write paths invalidate individual
+            // cache blocks. Coalesce consecutive dirty blocks, leaving
+            // untouched database pages out of the ZFS log.
+            let range = file.run
+            var cursor = range.lowerBound
+            while cursor < range.upperBound {
+                if pool.blocks[cursor].banks != 0 { cursor += 1; continue }
+                let first = cursor
+                while cursor < range.upperBound && pool.blocks[cursor].banks == 0 { cursor += 1 }
+                let low = (first - range.lowerBound) * DataVolume.slotBytes
+                let high = min(file.size, (cursor - range.lowerBound) * DataVolume.slotBytes)
+                guard bytes.withBytes((start + low)..<(start + high), { write(id, offset: low, $0) }) else { return false }
+                for block in first..<cursor { pool.blocks[block].banks = 1 }
             }
             if NativeFiles.stat(id)?.size != UInt64(file.size) && !NativeFiles.truncate(id, size: UInt64(file.size)) {
                 return false
@@ -186,46 +210,48 @@ enum NativeDesktop {
     }
 
     static func commit(_ files: DataVolume.FileView, _ active: Range<Int>,
-                       _ bytes: borrowing PackagePayload) -> Bool {
+                       _ bytes: borrowing PackagePayload, _ pool: inout PackagePool) -> Bool {
         // Retire disconnected leaves first, then empty directories. Slots
         // can be reused between sync calls, so check the old vnode type.
         for i in active.reversed() where unsafe slots[i].dirty && node(i) != 0 {
             let id = node(i)
             let file = files[i]
             let folder = directory(id)
-            if file.name.count == 0 || folder != file.isDirectory {
+            if disconnected(i, file) || folder != file.isDirectory {
                 if !folder {
                     guard NativeFiles.remove(id, folder: false) else { return failure(id) }
                     bind(i, 0)
                 }
             }
         }
+        // A child may be moving out of a directory being removed. A
+        // rename may be waiting for another rename to vacate its target.
+        // Interleave both kinds of operation until all bindings settle.
         var again = true
         while again {
             again = false
             var progress = false
             for i in active.reversed() where unsafe slots[i].dirty && node(i) != 0 {
                 let file = files[i]
-                if (file.name.count == 0 || !file.isDirectory) && directory(node(i)) {
+                if (disconnected(i, file) || !file.isDirectory) && directory(node(i)) {
                     if NativeFiles.remove(node(i), folder: true) {
                         bind(i, 0)
                         progress = true
                     } else { again = true }
                 }
             }
-            if again && !progress { return false }
-        }
-        // Parents and hardlink sources may occupy higher-numbered slots.
-        again = true
-        while again {
-            again = false
-            var progress = false
             for i in active where unsafe slots[i].dirty {
                 let item = files[i]
+                if disconnected(i, item) && node(i) != 0 { again = true; continue }
                 if item.name.count > 0 {
                     let dir = parent(item.parent)
-                    if dir == 0 || item.linked.map({ node($0) == 0 }) == true { again = true; continue }
-                    guard save(i, item, in: dir, bytes) else {
+                    let leaf = item.name.bytes.span.extracting(0..<item.name.count)
+                    if dir == 0 || item.linked.map({ bound($0) == 0 }) == true ||
+                        NativeFiles.occupied(dir, leaf, except: node(i)) {
+                        again = true
+                        continue
+                    }
+                    guard save(i, item, in: dir, bytes, &pool) else {
                         Console.write("root write failed: ")
                         Console.writeName(item.name.bytes.span.extracting(0..<item.name.count))
                         Console.hex(UInt64(i))
@@ -233,6 +259,7 @@ enum NativeDesktop {
                     }
                 }
                 unsafe slots[i].dirty = false
+                unsafe slots[i].recycled = false
                 progress = true
             }
             if again && !progress { return false }

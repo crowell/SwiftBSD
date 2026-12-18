@@ -324,6 +324,23 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                     console.run(f"cat /root/swiftbsd-{token}.txt", f"\n{token}\n".encode())
                     console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
                     console.run("echo '[21,21]' | jq -M add", b"\n42\n")
+                    if getattr(args, "check_links", False):
+                        home = f"/data/home/test-{token}"
+                        if not reopen:
+                            console.run(f"mkdir {home} && echo old >{home}/value && sync")
+                            console.run(f"echo {token} >{home}/new && mv -f {home}/new {home}/value && sync")
+                            console.run(f"ln {home}/value {home}/second && ln -s value {home}/link && sync")
+                            console.run(f"echo more >>{home}/second && chmod 640 {home}/value && sync")
+                            console.run(f"(cd {home} && mkdir old && echo old >old/file && "
+                                        "echo first >a && echo next >b && sync)")
+                            console.run(f"(cd {home} && mv old/file moved && rmdir old && "
+                                        "mv b c && mv a b && sync)")
+                        console.run(f'(cd {home} && test ! -e old && test "$(cat moved)" = old && '
+                                    'test "$(cat b)" = first && test "$(cat c)" = next)')
+                        console.run(f'test "$(stat -f %i {home}/second)" = "$(stat -f %i {home}/value)" && '
+                                    f'test "$(stat -f %l {home}/second)" = 2 && '
+                                    f'test "$(readlink {home}/link)" = value && cat {home}/link',
+                                    f"\n{token}\nmore\n".encode())
             if firefox:
                 from smoke import install_firefox, verify_firefox
                 from session import check_firefox
