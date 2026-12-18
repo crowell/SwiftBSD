@@ -107,6 +107,7 @@ cmp /boot/boot1.efi /boot/efi/efi/freebsd/loader.efi
 echo swiftbsd-native > /etc/hostname
 dd if=/dev/zero of=/root/swiftbsd.txt bs=4096 count=1
 chmod 600 /root/swiftbsd.txt
+{'mkdir -p /usr/local' if desktop else ''}
 {'install -d -m 700 /data/home /data/.swiftbsd /data/pkgdb /data/cache' if desktop else ''}
 fsync /root/swiftbsd.txt
 echo

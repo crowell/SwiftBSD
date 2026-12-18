@@ -65,10 +65,21 @@ class DesktopTests(unittest.TestCase):
                 payload.add_desktop(dist, "arm64")
             buf.seek(0)
             with tarfile.open(fileobj=buf, mode="r") as dist:
-                self.assertEqual(set(dist.getnames()), {name[1:].decode() for name in payload.REQUIRED})
+                expected = {path[1:].decode().replace("usr/local/", "boot/swiftbsd-local/", 1): path
+                            for path in payload.REQUIRED}
+                self.assertEqual(set(dist.getnames()), set(expected))
                 for entry in dist:
                     self.assertTrue(entry.isfile())
-                    self.assertEqual(dist.extractfile(entry).read(), b"sample /" + entry.name.encode())
+                    self.assertEqual(dist.extractfile(entry).read(), b"sample " + expected[entry.name])
+
+    def test_efi_paths(self):
+        self.assertEqual(payload.installed_path(b"/packages/pkg-static"), b"/packages/pkg-static")
+        self.assertEqual(payload.installed_path(b"/usr/local/bin/app"), b"/boot/swiftbsd-local/bin/app")
+        root = b"/usr/local/" + b"sub/" * 250
+        name = root + b"a" * (1013 - len(root))
+        self.assertEqual(len(payload.installed_path(name)), 1023)
+        with self.assertRaisesRegex(ValueError, "EFI boot reader"):
+            payload.installed_path(name + b"x")
 
     def test_invalid_payload(self):
         original = image()

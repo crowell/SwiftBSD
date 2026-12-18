@@ -22,6 +22,16 @@ REQUIRED = SITE_FILES | {
 }
 
 
+def installed_path(path):
+    if not path.startswith(b"/usr/local/"):
+        return path
+    # The boot reader needs a spare byte in its PATH_MAX buffer.
+    target = b"/boot/swiftbsd-local/" + path[len(b"/usr/local/"):]
+    if len(target) >= 1024:
+        raise ValueError("desktop path exceeds EFI boot reader capacity")
+    return target
+
+
 def collect(image, machine):
     actual, table, records = NATIVE["entries"](image)
     if actual != machine:
@@ -54,7 +64,10 @@ def add_desktop(archive, arch):
     with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
         files = collect(image, machine)
         for path, row in files.items():
-            entry = tarfile.TarInfo(path[1:].decode("utf-8", "surrogateescape"))
+            # Keep EFI's fixed-size copies separate from mutable packages.
+            # The kernel merges the boot tree into /usr/local at runtime.
+            target = installed_path(path)
+            entry = tarfile.TarInfo(target[1:].decode("utf-8", "surrogateescape"))
             entry.mode = row[2] & 0o777
             entry.uid, entry.gid, entry.mtime = row[3], row[4], row[6]
             entry.size = row[12]

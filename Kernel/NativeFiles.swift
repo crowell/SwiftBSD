@@ -3,6 +3,7 @@
 // put the identity in .data. No firmware addresses survive this handoff.
 enum BootIdentity {
     nonisolated(unsafe) static var sectors: UInt64 = .max
+    nonisolated(unsafe) static var separateLocal: UInt64 = .max
     nonisolated(unsafe) static var fsid: UInt64 = .max
     nonisolated(unsafe) static var zfs = ZFSIdentity(poolGUID: .max, vdevGUID: .max,
         bootDataset: .max, txg: .max, rootChecksum0: .max, rootChecksum1: .max,
@@ -320,6 +321,18 @@ extension NativeFiles {
         return entry != id
     }
 
+    // A freshly installed package can replace the visible name of a
+    // boot file. The EFI reader has a protected original under /boot.
+    // Older layouts still rely on the visible file for boot.
+    private static func pinnedEntry(_ parent: Int, _ name: Span<UInt8>) -> Int? {
+        guard let base = BaseImage.lookup(parent, name) else { return nil }
+        #if XFCE && PACKAGES
+        if unsafe BootIdentity.separateLocal == 1, DataVolume.localParent(parent) != nil,
+           let info = BaseImage.stat(base), info.mode & 0o170000 != 0o040000 { return nil }
+        #endif
+        return base
+    }
+
     @discardableResult
     static func visit(_ parent: Int, pinned: (Int) -> Void = { _ in },
                       _ body: (Span<UInt8>, Int) -> Bool) -> Bool {
@@ -329,7 +342,7 @@ extension NativeFiles {
             guard let dir = directory(parent, on: fs) else { return false }
             let complete = fs.visit(dir) { name, number in
                 if name.equals(".") || name.equals("..") { return true }
-                if let base = BaseImage.lookup(parent, name) { pinned(base); return true }
+                if let base = pinnedEntry(parent, name) { pinned(base); return true }
                 if let i = find(parent, name) { return body(name, i) }
                 guard let file = fs.stat(number), file.regular || file.directory || file.symlink,
                       let i = register(name, metadata(file, parent), generation: file.generation) else {
@@ -343,7 +356,7 @@ extension NativeFiles {
         // Finish walking the pool before the caller can re-enter it.
         guard BaseImage.path(parent, { path in
             unsafe pool?.visit(in: path, read: VirtioBlock.readRoot) { name, file in
-                if let base = BaseImage.lookup(parent, name) { pinned(base); return true }
+                if let base = pinnedEntry(parent, name) { pinned(base); return true }
                 if find(parent, name) != nil { return true }
                 valid = register(name, metadata(file, parent)) != nil
                 return valid
@@ -489,7 +502,7 @@ extension NativeFiles {
             } else if fs.lookup(dest, to) != nil { return false }
             guard fs.rename(dir, from, into: dest, to: to, now: now) else { return false }
         } else {
-            guard destination == info.parent, path(i, { source in
+            guard path(i, { source in
                 component(destination, to) { destination in
                     unsafe pool?.rename(source, to: destination, read: VirtioBlock.readRoot,
                                         write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot) == true

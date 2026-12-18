@@ -75,7 +75,10 @@ New desktop images have two partitions, an ESP and a UFS2 or ZFS root.
 The home directory `/data/home`, pkg database `/data/pkgdb`, package
 cache `/data/cache`, and newly installed files under `/usr/local` live on
 the same filesystem as `/root`. The writeback cache flushes at sync and
-shutdown. The kernel keeps shell and account overrides in a protected
+shutdown. The installer puts the firmware's original desktop files under
+`/boot/swiftbsd-local`. The kernel presents those files under `/usr/local`
+until a package publishes a replacement. Unlinking the replacement reveals
+the original at that name. The kernel keeps shell and account overrides in a protected
 `/data/.swiftbsd` directory. Temporary mounts such as `/tmp` are volatile.
 Older p3 images retain their original layout. Back up files before any
 reinstall. Pass `--disk-gib 32` to bsdinstall.py for a 32 GiB sparse disk.
