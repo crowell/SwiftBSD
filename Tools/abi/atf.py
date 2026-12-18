@@ -28,7 +28,7 @@ LIBC = {
     "getrusage": "getrusage_err getrusage_sig",
     "getitimer": "getitimer_err setitimer_basic setitimer_err",
     "setrlimit": "setrlimit_current setrlimit_err setrlimit_nofile_1",
-    "mkfifo": "mkfifo_stat",
+    "mkfifo": "mkfifo_block mkfifo_err mkfifo_nonblock mkfifo_stat",
     "getcontext": "getcontext_err setcontext_err",
     "issetugid": "issetugid_egid issetugid_euid issetugid_rgid issetugid_ruid",
     "kill": "kill_basic kill_err",
@@ -41,22 +41,49 @@ LIBC = {
     "truncate": "ftruncate_basic truncate_basic",
     "umask": "umask_fork umask_open umask_previous",
     "unlink": "unlink_basic unlink_fifo",
-    "write": "write_pipe write_pos write_ret writev_iovmax",
+    "write": "write_err write_pipe write_pos write_ret writev_iovmax",
     "getpid": "getpid_process getpid_thread",
     "gettimeofday": "gettimeofday_err gettimeofday_mono",
     "getsid": "getsid_current getsid_err getsid_process",
     "getgroups": "getgroups_err getgroups_getgid getgroups_setgid getgroups_zero",
     "clock_gettime": "clock_gettime_real",
-    "dup": "dup2_basic dup2_err dup2_mode dup_err dup_mode",
+    "access": "access_fault access_inval access_notdir access_notexist access_toolong",
+    "dup": "dup2_basic dup2_err dup2_max dup2_mode dup_err dup_max dup_mode",
     "fsync": "fsync_err fsync_sync",
     "link": "link_count link_err link_stat",
     "mkdir": "mkdir_err mkdir_mode mkdir_trail",
     "pipe2": "pipe2_basic pipe2_consume pipe2_nonblock pipe2_cloexec pipe2_einval",
     "socketpair": "inet null_sv socketpair_basic socketpair_nonblock socketpair_cloexec socketpair_stream",
-    "stat": "stat_dir stat_err stat_size stat_symlink",
+    "posix_fallocate": "ebadf",
+    "stat": "stat_chflags stat_dir stat_err stat_mtime stat_perm stat_size stat_symlink",
     "poll": "poll_basic poll_err",
     "mprotect": "mprotect_access mprotect_err mprotect_write",
     "mincore": "mincore_err mincore_resid",
+}
+# The release ships POSIX directory-relative I/O cases in libc/c063.
+C063 = {
+    "faccessat": ("faccessat_fd faccessat_fdcwd faccessat_fdcwderr faccessat_fderr1 "
+                  "faccessat_fderr2 faccessat_fderr3 faccessat_fdlink faccessat_abs "
+                  "faccessat_abs_fddir faccessat_abs_fdcwd"),
+    "fchmodat": ("fchmodat_fd fchmodat_fdcwd fchmodat_fdcwderr fchmodat_fderr1 "
+                 "fchmodat_fderr2 fchmodat_fderr3 fchmodat_fdlink"),
+    "fchownat": ("fchownat_fd fchownat_fdcwd fchownat_fdcwderr fchownat_fderr1 "
+                 "fchownat_fderr2 fchownat_fderr3 fchownat_fdlink"),
+    "fexecve": "fexecve",
+    "fstatat": ("fstatat_fd fstatat_fdcwd fstatat_fdcwderr fstatat_fderr1 "
+                "fstatat_fderr2 fstatat_fderr3 fstatat_fdlink"),
+    "linkat": "linkat_fd linkat_fdcwd linkat_fdcwderr linkat_fderr linkat_fdlink1 linkat_fdlink2",
+    "mkdirat": "mkdirat_fd mkdirat_fdcwd mkdirat_fdcwderr mkdirat_fderr",
+    "mkfifoat": "mkfifoat_fd mkfifoat_fdcwd mkfifoat_fdcwderr mkfifoat_fderr mknodat_s_ififo",
+    "openat": "openat_fd openat_fdcwd openat_fdcwderr openat_fderr1 openat_fderr2 openat_fderr3",
+    "readlinkat": ("readlinkat_fd readlinkat_fdcwd readlinkat_fdcwderr "
+                   "readlinkat_fderr1 readlinkat_fderr2"),
+    "renameat": "renameat_fd renameat_fdcwd renameat_fdcwderr renameat_fderr",
+    "symlinkat": "symlinkat_fd symlinkat_fdcwd symlinkat_fdcwderr symlinkat_fderr",
+    "unlinkat": ("unlinkat_fd unlinkat_fdcwd unlinkat_fdcwderr unlinkat_fderr1 "
+                 "unlinkat_fderr2 unlinkat_fderr3 unlinkat_dir"),
+    "utimensat": ("utimensat_fd utimensat_fdcwd utimensat_fdcwderr utimensat_fderr1 "
+                  "utimensat_fderr2 utimensat_fderr3 utimensat_fdlink"),
 }
 LIBTHR = {
     "pthread_kill": "simple",
@@ -73,15 +100,18 @@ LIBTHR = {
     "rwlock": "rwlock1 rwlock_static",
     "sem": "unnamed",
 }
-CASES = {**LIBC, **LIBTHR}
+CASES = {**LIBC, **C063, **LIBTHR}
 
 
 def programs(cpu, directory):
     archive = directory / "tests.txz"
     reference.verify(archive, TESTS[cpu])
-    # Both libc and libthr ship a kill_test, but each must have its own guest filename.
-    requested = {"./usr/tests/lib/" + ("libc/sys/" if name in LIBC else "libthr/") +
-                 ("kill" if name == "pthread_kill" else name) + "_test": name for name in CASES}
+    requested = {}
+    for group, cases in (("libc/sys", LIBC), ("libc/c063", C063), ("libthr", LIBTHR)):
+        for name in cases:
+            # Both libc and libthr ship a kill_test, each with its own guest name.
+            program = "kill" if name == "pthread_kill" else name
+            requested[f"./usr/tests/lib/{group}/{program}_test"] = name
     found = {}
     with tarfile.open(archive, "r|xz") as tar:
         for member in tar:
