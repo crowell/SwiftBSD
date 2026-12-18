@@ -1187,7 +1187,7 @@ enum UserSpace {
     // POSIX objects and System V segments own each frame exactly once,
     // even with many mappings in one or more processes.
     struct SharedPages {
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || NATIVE_DISK
         // Each private index page records 512 data frames. Allocate it
         // from the same physical budget without ever mapping it to users.
         private var roots = InlineArray<1920, UInt32>(repeating: 0)
@@ -1201,7 +1201,7 @@ enum UserSpace {
 
         func frame(_ n: Int) -> Int {
             precondition(n >= 0 && n < count)
-            #if XFCE && PACKAGES
+            #if (XFCE && PACKAGES) || NATIVE_DISK
             return RAM.read(entryAddress(n), 8) { Int($0.littleWord(at: 0)) }
             #else
             return Int(indices[n])
@@ -1214,7 +1214,7 @@ enum UserSpace {
         }
 
         mutating func resize(_ desired: Int) -> Bool {
-            #if XFCE && PACKAGES
+            #if (XFCE && PACKAGES) || NATIVE_DISK
             guard desired >= 0, desired <= roots.count * 512 else { return false }
             // Check the whole charge before changing either object or
             // owner metadata. Shrink must succeed even when free is zero.
@@ -1227,14 +1227,14 @@ enum UserSpace {
                 let index = frame(count - 1)
                 unsafe frames.release(index)
                 count -= 1
-                #if XFCE && PACKAGES
+                #if (XFCE && PACKAGES) || NATIVE_DISK
                 if count % 512 == 0 { unsafe frames.release(Int(roots[count / 512])) }
                 #endif
             }
             while count < desired {
                 let pa = acquire()
                 RAM.zero(pa, page)
-                #if XFCE && PACKAGES
+                #if (XFCE && PACKAGES) || NATIVE_DISK
                 if count % 512 == 0 { roots[count / 512] = UInt32(frameIndex(acquire())) }
                 RAM.edit(entryAddress(count), 8) { $0.storeWord(UInt64(frameIndex(pa)), at: 0) }
                 #else
@@ -1252,6 +1252,18 @@ enum UserSpace {
             let within = UInt64(offset) & mask
             RAM.zero(pa + within, page - within)
         }
+
+        #if NATIVE_DISK
+        // Filesystem metadata uses private pages from the same bounded
+        // physical frame budget. No kernel page is mapped into user space.
+        mutating func writeChunk(at offset: Int, bytes: Span<UInt8>) -> Bool {
+            let within = offset & 4095
+            guard offset >= 0, !bytes.isEmpty, bytes.count <= 4096 - within,
+                  bytes.count <= count * 4096 - offset else { return false }
+            RAM.copy(bytes, to: frameAddress(frame(offset / 4096)) + UInt64(within))
+            return true
+        }
+        #endif
 
         // A single page borrowed for sendfile. Its only destination is a
         // kernel socket buffer, separate from all potentially aliased pages.
