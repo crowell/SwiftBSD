@@ -47,7 +47,7 @@ def parent(path):
     return path.rpartition(b"/")[0] or b"/"
 
 
-def payloads(source, output):
+def payloads(source, output, *, swiftbsd_host=False):
     # No host paths are derived from archive entries. Regular files stream
     # straight into the image on page boundaries, with no unpacked tree.
     nodes = {}
@@ -66,6 +66,15 @@ def payloads(source, output):
                     shutil.copyfileobj(data, output, length=1 << 20)
                 if output.tell() != node.start + node.size:
                     raise ValueError(f"short payload {path!r}")
+                if swiftbsd_host and path == b"/etc/hosts":
+                    # The desktop kernel reports this hostname. Preserve
+                    # the release entries and allow offline getaddrinfo(3)
+                    # to resolve the local machine without querying DNS.
+                    alias = b"\n127.0.0.1\t\tswiftbsd\n"
+                    if output.tell() + len(alias) >= LIMIT:
+                        raise ValueError("site data exceeds the image limit")
+                    output.write(alias)
+                    node.size += len(alias)
             elif member.issym():
                 target = member.linkname.encode("utf-8", "surrogateescape")
                 if not 0 < len(target) < 1024 or b"\0" in target:

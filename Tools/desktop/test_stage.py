@@ -13,6 +13,35 @@ import repository
 
 
 class Probe(unittest.TestCase):
+    def test_firefox_window(self):
+        from session import firefox_window
+        title = b"SwiftBSD 44abc"
+        tree = (b'     0x1000001 "firefox": ("firefox" "Firefox")  10x10+10+10  +10+10\n'
+                b'     0x1000023 "SwiftBSD 44abc - Mozilla Firefox": ("Navigator" "firefox")  '
+                b'800x600+1+25  -10+80\n')
+        self.assertEqual(firefox_window(tree, title), ("0x1000023", (0, 80, 790, 680)))
+        self.assertIsNone(firefox_window(tree, b"SwiftBSD 00def"))
+        self.assertIsNone(firefox_window(tree.replace(b"800x600", b"10x10"), title))
+        self.assertIsNone(firefox_window(tree.replace(b"-10+80", b"+1050+80"), title))
+        self.assertIsNone(firefox_window(tree.replace(b'"firefox")', b'"Dillo")'), title))
+
+    def test_firefox_pixels(self):
+        from session import firefox_painted
+        bounds = (20, 10, 600, 340)
+        frame = bytearray(1024 * 768 * 3)
+        def fill(x, y, w, h, rgb):
+            for row in range(y, y + h):
+                start = (1024 * row + x) * 3
+                frame[start:start + w * 3] = bytes.fromhex(rgb) * w
+        fill(24, 100, 540, 200, "184563")
+        fill(24, 80, 540, 20, "ffad56")
+        self.assertFalse(firefox_painted(frame, bounds))
+        fill(90, 150, 50, 20, "ffffff")
+        self.assertTrue(firefox_painted(frame, bounds))
+        self.assertFalse(firefox_painted(frame, (600, 10, 1024, 340)))
+        fill(24, 80, 540, 20, "000000")
+        self.assertFalse(firefox_painted(frame, bounds))
+
     def test_digest(self):
         # Legacy 512-bit digests are encoded low bits first in pkg.
         digest = ("2$tbt49a1x7ghzretnyjzsaxsp5j6hdmxpkzoqoye3icp4quriazmyy5a56t77jcbw"
@@ -43,6 +72,26 @@ class Probe(unittest.TestCase):
         self.assertFalse(stage.selected("/usr/local/lib/libvte-2.91-gtk4.so.0", desktop=True))
         self.assertTrue(set(repository.ROOTS) < set(repository.DESKTOP))
         self.assertEqual(len(repository.DESKTOP), len(set(repository.DESKTOP)))
+
+    def test_desktop_hostname(self):
+        original = b"::1 localhost\n127.0.0.1 localhost"
+        source = io.BytesIO()
+        with tarfile.open(fileobj=source, mode="w:xz") as archive:
+            for name in ("./etc/hosts", "./etc/hosts.allow"):
+                entry = tarfile.TarInfo(name)
+                entry.size = len(original)
+                archive.addfile(entry, io.BytesIO(original))
+        for desktop in (False, True):
+            source.seek(0)
+            output = io.BytesIO()
+            nodes = stage.BASE["payloads"](source, output, swiftbsd_host=desktop)
+            data = output.getvalue()
+            for path, node in nodes.items():
+                self.assertEqual(node.start % 4096, 0)
+                expected = original
+                if desktop and path == b"/etc/hosts":
+                    expected += b"\n127.0.0.1\t\tswiftbsd\n"
+                self.assertEqual(data[node.start:node.start + node.size], expected)
 
     def test_desktop_config(self):
         # Start deliberately unaligned, like a package ending with a symlink.

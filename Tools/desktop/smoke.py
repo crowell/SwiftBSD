@@ -106,7 +106,7 @@ def command(args, directory, serial, http=None):
     for path in (kernel, volume):
         if not path.is_file() or "," in str(path):
             raise ValueError(f"missing or unsupported path: {path}")
-    flags = [qemu, "-accel", args.accel, "-smp", "1", "-m", "4G" if args.packages else "2G",
+    flags = [qemu, "-accel", args.accel, "-smp", "1", "-m", "6G" if args.packages else "2G",
              "-no-reboot", "-monitor", "none", "-qmp", "stdio", "-serial", "pipe:" + str(serial)]
     if not args.hold or args.vnc is not None:
         flags += ["-display", "none"]
@@ -367,13 +367,17 @@ def install_firefox(console):
 def graphics(console, directory, args, http=None):
     if args.xfce:
         from session import prepare, launch, exercise, check_http
-        prepare(console)
+        prepare(console, persistent=args.packages)
     start_xorg(console)
     if args.xfce:
         launch(console, directory)
         if args.reopen and args.online_firefox:
             console.run("firefox --version", b"\nMozilla Firefox ")
             console.run("firefox --help", b"\nUsage: firefox [ options ... ] [URL]\n")
+            if args.firefox_gui:
+                from session import check_firefox
+                check_firefox(console, directory)
+                return
         if args.apps:
             from session import open_desktop_apps
             open_desktop_apps(console, directory, interactive=args.hold)
@@ -598,6 +602,8 @@ def main():
     parser.add_argument("--online", action="store_true")
     parser.add_argument("--online-firefox", action="store_true",
                         help="install Firefox, verify packages and restart Xfce after a cold boot")
+    parser.add_argument("--firefox-gui", action="store_true",
+                        help="after --online-firefox, check the browser window and local page pixels")
     parser.add_argument("--packages", action="store_true", help="use the Xfce package image and persistent disk")
     parser.add_argument("--apps", action="store_true", help="open Dillo and Xfce Terminal together")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
@@ -605,6 +611,8 @@ def main():
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--qemu")
     args = parser.parse_args()
+    if args.firefox_gui and (not args.online_firefox or args.apps):
+        parser.error("--firefox-gui requires --online-firefox without --apps")
     if args.online_firefox:
         if not args.packages or args.hold or args.http:
             parser.error("--online-firefox requires a disposable --packages desktop without --http")

@@ -3,9 +3,9 @@ import re
 import time
 
 
-def prepare(c):
-    # Writable per-boot directories only. Run both cache generators with
-    # the staged FreeBSD userspace in QEMU. No package script is executed.
+def prepare(c, *, persistent=False):
+    # Recreate the panel's transient menu and runtime directory on every
+    # boot. Only package guests have a data disk sized for a desktop home.
     c.run("mkdir -p /tmp/home/.config /tmp/home/.cache /tmp/run && chmod 700 /tmp/run")
     c.send("export HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run XDG_CONFIG_HOME=/tmp/home/.config")
     c.send("export XDG_CACHE_HOME=/tmp/home/.cache XDG_DATA_HOME=/tmp/home/.local/share")
@@ -13,6 +13,16 @@ def prepare(c):
     c.send("export DISPLAY=:1 GDK_BACKEND=x11 GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 GTK_USE_PORTAL=0")
     c.send("export XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce-")
     c.run(". /usr/local/etc/swiftbsd-panel.sh")
+    if persistent:
+        # Seed only missing files from this boot's panel and Dillo defaults.
+        # Keep XDG_RUNTIME_DIR in /tmp so stale sockets cannot survive reboot.
+        c.run("mkdir -p /data/home/.config /data/home/.cache /data/home/.local/share && chmod 700 /data/home")
+        c.run("(cd /tmp/home && for f in .dillo/* .config/menus/* .config/xfce4/panel/*/* "
+              ".config/xfce4/xfconf/xfce-perchannel-xml/*; do "
+              'test -f "$f" || continue; test ! -e "/data/home/$f" || continue; '
+              'mkdir -p "/data/home/${f%/*}" && cat "$f" >"/data/home/$f" || exit 1; done)')
+        c.send("export HOME=/data/home XDG_CONFIG_HOME=/data/home/.config")
+        c.send("export XDG_CACHE_HOME=/data/home/.cache XDG_DATA_HOME=/data/home/.local/share")
     c.run("dbus-uuidgen --get")
     c.run("glib-compile-schemas --targetdir=/tmp /usr/local/share/glib-2.0/schemas")
     c.send("export GSETTINGS_SCHEMA_DIR=/tmp")
@@ -187,6 +197,79 @@ def local_server(stack):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
     return server
+
+
+def firefox_window(tree, title):
+    # Use the client's absolute screen position after Xfwm reparents it.
+    # Firefox also creates an unmapped 10x10 startup window.
+    match = re.search(rb'(?im)^[ \t]*(0x[0-9a-f]+) "' + re.escape(title) +
+                      rb'[^"\n]*": \("[^"\n]*" "firefox"\)[ \t]+'
+                      rb'(\d+)x(\d+)[+-]\d+[+-]\d+[ \t]+([+-]\d+)([+-]\d+)', tree)
+    if match:
+        w, h, x, y = map(int, match.groups()[1:])
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(1024, x + w), min(768, y + h)
+        if right - left >= 360 and bottom - top >= 240:
+            return match[1].decode("ascii"), (left, top, right, bottom)
+
+
+def firefox_painted(frame, bounds):
+    # Require the page's gold stripe, dark field and white glyphs on the
+    # field, all within the visible portion of the matching Firefox client.
+    left, top, right, bottom = bounds
+    stripe = field = text = 0
+    for y in range(top, bottom):
+        row = frame[3 * (1024 * y + left):3 * (1024 * y + right)]
+        if row.count(b"\xff\xad\x56") >= 250:
+            stripe += 1
+        if row.count(b"\x18\x45\x63") >= 160:
+            field += 1
+            if row.count(b"\xff\xff\xff") >= 12:
+                text += 1
+    return stripe >= 8 and field >= 80 and text >= 12
+
+
+def check_firefox(c, directory):
+    import secrets
+
+    token = secrets.token_hex(6)
+    title = f"SwiftBSD {token}"
+    html = (f"<!doctype html><title>{title}</title>"
+            '<body style="margin:0;background:#184563;color:white;border-top:20px solid #ffad56;'
+            'font:24px sans-serif;padding:24px">'
+            f"<b>Firefox on SwiftBSD</b><p>Local page {token}</p>")
+    profile = f"/data/firefox-{token}"
+    c.run(f"mkdir -m 700 {profile} && printf '%s' '{html}' >/tmp/firefox.html")
+    c.send(f"firefox --no-remote -profile {profile} file:///tmp/firefox.html "
+           ">/data/firefox-run.log 2>&1 & browser=$!")
+    started = time.monotonic()
+    end = min(c.session.deadline - 10, started + 420)
+    failure = "Firefox did not show the local page"
+    while time.monotonic() < end:
+        c.until(None, timeout=2)
+        alive = c.run('kill -0 "$browser" 2>/dev/null || echo firefox-exited', quiet=True)
+        if b"\nfirefox-exited\n" in alive:
+            failure = "Firefox exited before painting the local page"
+            break
+        # Avoid repeated X clients and pipes while Firefox is starting.
+        # Confirm client identity and recapture inside its actual geometry.
+        if not firefox_painted(c.session.capture(), (0, 0, 1024, 768)):
+            continue
+        tree = c.run("xwininfo -root -tree || :", quiet=True)
+        found = firefox_window(tree, title.encode("ascii"))
+        if not found:
+            continue
+        window, bounds = found
+        info = c.run(f"xwininfo -id {window} 2>/dev/null || :", quiet=True)
+        if b"Map State: IsViewable" in info and firefox_painted(c.session.capture(), bounds):
+            shot = directory / "xfce-firefox.ppm"
+            c.session.shot.replace(shot)
+            print(f"PASS Firefox displayed {title} after {time.monotonic() - started:.2f} s", shot, flush=True)
+            return
+    c.session.capture()
+    c.session.shot.replace(directory / "xfce-firefox-failed.ppm")
+    c.run("tail -c 2048 /data/firefox-run.log", diagnostic=True)
+    raise RuntimeError(failure)
 
 
 def check_http(c, directory, server):

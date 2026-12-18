@@ -37,8 +37,10 @@ python3 Tools/run.py --packages --apps --fetch
 ```
 
 Add `--bootstrap-swift` on first setup if needed. On Apple silicon this
-boots ARM64 with HVF. Add `--arch x86_64` for Intel emulation. The 4 GiB
+boots ARM64 with HVF. Add `--arch x86_64` for Intel emulation. The 6 GiB
 guest runs FreeBSD rc, starts Xfce and opens Terminal and Dillo.
+Package desktops use `/data/home` for the desktop user's home, browser
+profiles and settings. Runtime sockets remain in `/tmp`.
 The launcher should print **FreeBSD quarterly via guest HTTPS**.
 In Xfce Terminal try
 
@@ -105,9 +107,13 @@ firefox --version
 ```
 
 The Firefox install test covers dependencies, hard links, service accounts
-and checksums across a cold boot on both CPUs. The browser still fails
-during startup with memory and tab process errors. Use the bundled Dillo
-browser for now.
+and checksums across a cold boot on both CPUs. On ARM64, the FreeBSD Firefox
+package has displayed a local page in Xfce. Try
+`firefox /usr/local/share/swiftbsd/index.html` in Xfce Terminal.
+Use a package desktop with the updated kernel and a fresh boot after
+installing libraries. Browser subprocesses can still exhaust resources.
+The [desktop tests](Tools/desktop/README.md) include a separate check
+for an actual painted page.
 
 The base remains read-only. Package files can cover bundled files,
 and removing those copies reveals the originals. FreeBSD service
@@ -434,9 +440,9 @@ temporary services to host loopback and resolve a test name inside the guest.
 * One CPU runs up to 17 processes with 19 descriptors each in ordinary
   profiles and 32 processes with 256 descriptors each in Xfce. The desktop
   shares 768 open file descriptions across processes. The frame
-  pools are 256 MiB for ordinary boots, 640 MiB for Xfce and 1,792 MiB
-  for Xfce with packages. Ordinary profiles have 64 extra thread contexts
-  and Xfce has 192.
+  pools are 256 MiB for ordinary boots, 640 MiB for Xfce and 3,840 MiB
+  for Xfce with packages at the launcher's default RAM size. Ordinary profiles have 64 extra thread contexts
+  and Xfce has 384.
   Fork reserves capacity and shares pages until a write.
 * The custom data filesystem has 96 file or directory slots, 64 KiB per
   file and 6 MiB of payload in ordinary boots. Package profiles use larger

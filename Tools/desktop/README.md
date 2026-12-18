@@ -36,7 +36,7 @@ networking has no port forwards. The disk defaults to `.local/data.raw`
 and can be changed with `--data-disk PATH` or `DATA_DISK=path`. Only `/data`
 persists, with 96 entries and up to 64 KiB per file. Use one VM at a time per disk.
 
-For the 4 GiB [package desktop](../../README.md#install-from-xfce-terminal),
+For the 6 GiB [package desktop](../../README.md#install-from-xfce-terminal),
 use `python3 Tools/run.py --packages --apps --fetch`. It has a dedicated
 disk per architecture, writable additions to `/usr/local` and a persistent
 package database. In Xfce Terminal try `pkg update -f` and
@@ -44,6 +44,15 @@ package database. In Xfce Terminal try `pkg update -f` and
 quarterly, selects its own mirrors and checks repository signatures.
 Select `--local` for the small offline repository. Headless tests use
 that repository unless explicitly started with `--online` or `--online-firefox`.
+
+To test Firefox on a disposable package desktop, run
+`python3 Tools/desktop/smoke.py arm64 --accel hvf --packages --online-firefox --firefox-gui`
+after building the package kernel and image. On amd64 use `x86_64 --accel tcg`.
+The GUI check replaces the panel exercise on the second boot. It verifies the
+unique local page title, a viewable Firefox client and rendered page colors
+and text inside that window. Look for `xfce-firefox.ppm` or
+`xfce-firefox-failed.ppm` in `.build/xfce/<ABI>/`. This optional test can
+fail even when package installation and the command-line checks pass.
 
 In the Xfce package profile, FreeBSD's `pw` and `pwd_mkdb` can create and
 update service accounts. Their database files, `/var/lib`, and new service

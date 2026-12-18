@@ -184,7 +184,7 @@ def image(abi, directory, rows, output, desktop=False, packages=None):
             raise ValueError(f"{release} does not match the pinned 15.2 release")
         source.seek(0)
         output.write(bytes(BASE["HEADER"].size))
-        nodes = BASE["payloads"](source, output)
+        nodes = BASE["payloads"](source, output, swiftbsd_host=desktop)
     for name, row in rows.items():
         with (directory / (name + ".pkg")).open("rb") as source:
             repository.verify(source, row)

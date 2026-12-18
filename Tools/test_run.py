@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -241,6 +242,29 @@ class Runner(unittest.TestCase):
             self.assertEqual(run.volume(run.parse([])), [])
             image.write_bytes(b"truncated")
             self.assertIn("--offline", run.volume(run.parse([]))[0])
+
+    def test_package_image_rebuilt_after_site_change(self):
+        tools = self.root / "Tools"
+        (tools / "desktop").mkdir(parents=True)
+        for source in ("pack-base.py", "packages.py", "desktop/stage.py",
+                       "desktop/repository.py", "desktop/panel.sh", "desktop/quarterly.py"):
+            (tools / source).touch()
+        self.archive.write_bytes(b"base")
+        (self.cache / "packagesite.pkg").touch()
+        image = self.cache / "xfce-pkg.img"
+        header = run.stage.BASE["HEADER"]
+        size = header.size + run.stage.BASE["ENTRY"].size + 1
+        image.write_bytes(header.pack(b"SBF1", 183, size, 1, header.size, size - 1)
+                          + bytes(size - header.size))
+        with patch.object(run, "TOOLS", tools), patch.dict(
+                run.stage.BASE["ARCHIVES"], {hashlib.sha256(b"base").hexdigest(): 183}):
+            self.assertEqual(run.volume(run.parse(["--packages"])), [])
+            newer = image.stat().st_mtime_ns + 1_000_000_000
+            os.utime(tools / "desktop/stage.py", ns=(newer, newer))
+            for flags in ([], ["--fetch"]):
+                stage, = run.volume(run.parse(["--packages", *flags]))
+                self.assertIn("--packages", stage)
+                self.assertEqual("--offline" in stage, not flags)
 
     def test_symlink_refusal(self):
         (self.cache / "xfce.img").symlink_to(self.root / "missing")
