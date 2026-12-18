@@ -25,6 +25,9 @@ import Foundation
         put(72, 0x2b8a)
         put(86, 0xfebf_f000)
         put(110, 1024)
+        put(86, 0x7fff_f000)
+        precondition(IntelDiskPath(path.span) == nil)
+        put(86, 0x8000_0000)
         let sata = IntelDiskPath(path.span)!
         precondition(sata.transport == .ahci && sata.unit == 1 && sata.matches(disk))
         for i in [2, 8, 9, 10, 13, 14, 16, 24, 28, 64, 65, 72, 75, 86, 102, 110] {

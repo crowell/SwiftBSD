@@ -6,13 +6,16 @@ Only a private copy of the regular GPT image is ever attached to a VM.
 """
 
 import argparse
+import filecmp
 import os
 from pathlib import Path
 import secrets
 import select
 import shutil
 import subprocess
+import struct
 import sys
+import zlib
 import tarfile
 import tempfile
 import time
@@ -149,6 +152,56 @@ def swiftbsd(command, log, args, token, *, cold):
     print(f"{'Cold read' if cold else 'Write and gateway'} passed, login in {elapsed:.2f}s", flush=True)
 
 
+def refuse_mismatched_gpt(command, log, original, disk):
+    """Boot a disposable copy with two individually valid, conflicting GPTs."""
+    with disk.open("r+b") as image:
+        image.seek(-512, os.SEEK_END)
+        sector = image.read(512)
+        if sector[:8] != b"EFI PART" or struct.unpack_from("<I", sector, 12)[0] != 92:
+            raise RuntimeError("Expected a 92-byte backup GPT header")
+        other = bytearray(sector)
+        other[56] ^= 1  # Change only the disk GUID, then repair the header CRC.
+        struct.pack_into("<I", other, 16, 0)
+        struct.pack_into("<I", other, 16, zlib.crc32(other[:92]))
+        image.seek(-512, os.SEEK_END)
+        image.write(other)
+    with log.open("wb") as out, subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
+        result = bytearray()
+        start = time.monotonic()
+        try:
+            while b"login: " not in result:
+                if time.monotonic() - start > 180 or len(result) > 4 << 20:
+                    raise RuntimeError(f"Expected a fallback login, see {log}")
+                if not select.select([vm.stdout], [], [], 1)[0]:
+                    continue
+                data = os.read(vm.stdout.fileno(), 8192)
+                if not data:
+                    raise RuntimeError(f"Unexpected VM exit, see {log}")
+                result.extend(data)
+                out.write(data)
+            if (b"block: invalid root disk GPT" not in result or
+                    b"FreeBSD base mounted read-only" not in result or b", read/write)" in result):
+                raise RuntimeError(f"Conflicting partition maps did not disable writes, see {log}")
+        finally:
+            if vm.poll() is None:
+                vm.terminate()
+                try:
+                    vm.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    vm.kill()
+                    vm.wait()
+    with disk.open("r+b") as image:
+        image.seek(-512, os.SEEK_END)
+        if image.read(512) != other:
+            raise RuntimeError("Guest modified the backup GPT")
+        image.seek(-512, os.SEEK_END)
+        image.write(sector)
+    if not filecmp.cmp(original, disk, shallow=False):
+        raise RuntimeError("Guest modified a disk with conflicting GPT copies")
+    print("Rejected mismatched GPT and verified disk unchanged", flush=True)
+
+
 def freebsd(work, disk, log, args, runtime, media, token):
     script = "set -eu\n" + (UFS if args.fs == "ufs" else ZFS)
     script += f"""
@@ -191,6 +244,8 @@ def main():
     parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
     parser.add_argument("--accel", choices=("hvf", "tcg"))
     parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio")
+    parser.add_argument("--check-refusal", action="store_true",
+                        help="also verify fallback and no disk changes with a conflicting backup GPT")
     parser.add_argument("--indirect", action="store_true",
                         help="write and verify a 1 MiB file crossing the UFS2 direct block limit")
     parser.add_argument("--directories", action="store_true",
@@ -223,6 +278,8 @@ def main():
         qemu, firmware, accel = runtime
         cmd = boot.boot_command(args.arch, qemu, firmware, disk, accel, network=True, writable=True,
                                 controller=args.controller)
+        if args.check_refusal:
+            refuse_mismatched_gpt(cmd, logs / "refusal.log", image, disk)
         swiftbsd(cmd, logs / "write.log", args, token, cold=False)
         swiftbsd(cmd, logs / "cold.log", args, token, cold=True)
         freebsd(work, disk, logs / "freebsd.log", args, runtime, media, token)

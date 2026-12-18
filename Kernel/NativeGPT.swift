@@ -68,7 +68,14 @@ struct IntelDiskPath {
         // Exclude both kernel RAM and the desktop high frame reservations.
         // Use at most 256 KiB, including doorbells. Never assume a whole
         // page of registers exists for an AHCI controller with a short BAR.
-        guard address >= 0x9000_0000, address < 1 << 48, address & 511 == 0,
+        // Q35 with a split at 2 GiB can place the AHCI BAR exactly at
+        // 0x80000000. The login reservation ends there at the latest.
+        #if PACKAGES && XFCE
+        let minimum: UInt64 = 0x9000_0000
+        #else
+        let minimum: UInt64 = 0x8000_0000
+        #endif
+        guard address >= minimum, address < 1 << 48, address & 511 == 0,
               length >= 512, length <= (1 << 48) - address,
               length & (length - 1) == 0, address & (length - 1) == 0,
               address + length <= 1 << 32 || address >= 7 << 30,
