@@ -50,53 +50,45 @@ enum IOWait {
     }
 
     private static func scanSelect(_ r: UserFrame, fs: inout Filesystem, expired: Bool) -> ResultCode? {
-        #if XFCE
-        let capacity = 64
-        #else
-        let capacity = 19
-        #endif
         let nfds = Int(Int32(truncatingIfNeeded: r.x0))
         guard (0...1024).contains(nfds) else { return .error(22) }
         if nfds == 0 { return expired ? .value(0) : nil }
         let addresses: InlineArray<3, UInt64> = [r.x1, r.x2, r.x3]
-        var masks = InlineArray<3, UInt64>(repeating: 0)
-        var output = InlineArray<3, UInt64>(repeating: 0)
-        let bytes = UInt64((nfds + 63) / 64 * 8)
+        // LP64 fd_set contains up to sixteen words. Work on a snapshot
+        // so overlapping user buffers and blocked retries keep their inputs.
+        let words = (nfds + 63) / 64
+        let bytes = UInt64(words * 8)
+        var masks = InlineArray<48, UInt64>(repeating: 0)
         for i in 0..<3 where addresses[i] != 0 {
-            // All descriptors fit in the first LP64 fd_mask. Higher
-            // requested bits are invalid, while bits past nfds are ignored.
-            guard let input = UserSpace.read(addresses[i], bytes, { data in
-                var selected: UInt64 = 0
-                for fd in 0..<nfds where data[fd / 8] & (1 << (fd % 8)) != 0 {
-                    if fd >= capacity { return UInt64.max }
-                    selected |= 1 << fd
-                }
-                return selected
-            }) else { return .error(14) }
-            guard input != .max else { return .error(9) }
-            masks[i] = input
+            guard UserSpace.read(addresses[i], bytes, { data -> Void in
+                for w in 0..<words { masks[i * 16 + w] = data.littleWord(at: w * 8) }
+                masks[i * 16 + words - 1] &= UInt64.max >> (words * 64 - nfds)
+            }) != nil else { return .error(14) }
         }
         // sys/kern/sys_generic.c, select's three poll masks.
         let events: InlineArray<3, UInt16> = [0x58, 0x1c, 0x88]
         var total: UInt64 = 0
-        for fd in 0..<min(nfds, capacity) {
-            let bit: UInt64 = 1 << fd
-            var requested: UInt16 = 0
-            for i in 0..<3 where masks[i] & bit != 0 { requested |= events[i] }
-            if requested == 0 { continue }
-            guard let ready = fs.readiness(fd, requested) else { return .error(4) }
-            if ready & 0x20 != 0 { return .error(fs.eventDenied(fd) ? 93 : 9) }
-            for i in 0..<3 where masks[i] & bit != 0 && ready & events[i] != 0 {
-                output[i] |= bit
-                total += 1
+        for w in 0..<words {
+            var pending = masks[w] | masks[16 + w] | masks[32 + w]
+            while pending != 0 {
+                let index = pending.trailingZeroBitCount
+                let fd = w * 64 + index
+                let bit: UInt64 = 1 << index
+                pending &= pending - 1
+                var requested: UInt16 = 0
+                for i in 0..<3 where masks[i * 16 + w] & bit != 0 { requested |= events[i] }
+                guard let ready = fs.readiness(fd, requested) else { return .error(4) }
+                if ready & 0x20 != 0 { return .error(fs.eventDenied(fd) ? 93 : 9) }
+                for i in 0..<3 where masks[i * 16 + w] & bit != 0 {
+                    if ready & events[i] != 0 { total += 1 }
+                    else { masks[i * 16 + w] &= ~bit }
+                }
             }
         }
-        // Preserve all input masks until ready or timed out. A retry can
-        // therefore use the same syscall frame without copying kernel pointers.
         if total == 0 && !expired { return nil }
         for i in 0..<3 where addresses[i] != 0 {
-            guard UserSpace.write(addresses[i], 8, { bytes in
-                bytes.storeWord(output[i], at: 0)
+            guard UserSpace.write(addresses[i], bytes, { data in
+                for w in 0..<words { data.storeWord(masks[i * 16 + w], at: w * 8) }
             }) else { return .error(14) }
         }
         return .value(total)

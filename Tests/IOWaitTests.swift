@@ -136,6 +136,30 @@ struct IOWaitTests {
         precondition(scan(wide) == .error(9))
         put(read + 120, 0)
         precondition(scan(wide) == .value(0))
+        // A fully populated word is valid. A retry must preserve every
+        // input bit, even the ignored ones above nfds in the last word.
+        fs.ready = [UInt16](repeating: 0, count: 256)
+        let many = UserFrame(x0: 193, x1: read, x2: write, x4: time, x8: 522)
+        timeout(2, 0)
+        put(read, .max)
+        put(read + 8, 1)
+        put(read + 16, 4)
+        put(read + 24, .max)
+        put(write, 0)
+        put(write + 16, 4)
+        precondition(scan(many) == nil && word(read) == .max && word(read + 24) == .max)
+        fs.ready[63] = 0x41
+        fs.ready[130] = 0x45
+        fs.ready[192] = 0x41
+        fs.ready[193] = 0x41
+        precondition(scan(many) == .value(4))
+        precondition(word(read) == 1 << 63 && word(read + 8) == 0)
+        precondition(word(read + 16) == 4 && word(read + 24) == 1 && word(write + 16) == 4)
+        timeout(0, 0)
+        precondition(scan(wide) == .value(3))
+        put(read + 32, 1)
+        precondition(scan(wide) == .error(9) && word(read + 32) == 1)
+        fs = Filesystem()
         for n: UInt64 in [1025, .max] {
             precondition(scan(UserFrame(x0: n, x4: time, x8: 93)) == .error(22))
         }

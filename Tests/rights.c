@@ -2,6 +2,10 @@
 #include <sys/types.h>
 #include <sys/capsicum.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/sysctl.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +30,34 @@ main(void)
         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)
     };
     CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, pair) == 0);
+    // Cross three LP64 fd_mask boundaries. The low and high aliases
+    // must both be reported, then both clear when the byte is consumed.
+    struct rlimit limit;
+    int ceiling;
+    size_t length = sizeof(ceiling);
+    CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur >= 256);
+    CHECK(sysctlbyname("kern.maxfilesperproc", &ceiling, &length, NULL, 0) == 0);
+    CHECK(length == sizeof(ceiling) && ceiling >= 256);
+    int high = fcntl(pair[0], F_DUPFD_CLOEXEC, 255);
+    CHECK(high == 255 && fcntl(high, F_GETFD) == FD_CLOEXEC);
+    CHECK(write(pair[1], "x", 1) == 1);
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(pair[0], &set);
+    FD_SET(high, &set);
+    struct timeval zero = {0};
+    CHECK(select(high + 1, &set, NULL, NULL, &zero) == 2);
+    CHECK(FD_ISSET(pair[0], &set) && FD_ISSET(high, &set));
+    struct pollfd watch = { .fd = high, .events = POLLIN };
+    CHECK(poll(&watch, 1, 0) == 1 && (watch.revents & POLLIN));
+    CHECK(read(high, &payload, 1) == 1 && payload == 'x');
+    struct timespec instant = {0};
+    CHECK(pselect(high + 1, &set, NULL, NULL, &instant, NULL) == 0);
+    CHECK(!FD_ISSET(pair[0], &set) && !FD_ISSET(high, &set));
+    CHECK(close(high) == 0);
+    FD_SET(high, &set);
+    CHECK(select(high + 1, &set, NULL, NULL, &zero) == -1 && errno == EBADF);
+
     const int options[] = { SO_SNDBUF, SO_RCVBUF };
     for (int i = 0; i < 2; ++i) {
         int size = 0;

@@ -18,11 +18,7 @@ struct ProcessResources {
     var dataLimit: UInt64 { Self.ceiling(2)! }
     var virtualLimit: UInt64 { Self.ceiling(10)! }
     #endif
-    #if XFCE
-    private var descriptors = Limit(64)
-    #else
-    private var descriptors = Limit(19)
-    #endif
+    private var descriptors = Limit(UInt64(DescriptorCapacity.perProcess))
     var timerOnline = false
 
     // sys/kern/subr_prof.c. Each delivered user timer interrupt contributes
@@ -170,17 +166,16 @@ struct ProcessResources {
         case 1: return 131072
         case 5, 6, 10: return 256 << 20
         #endif
-        case 8: return 64
         case 15: return 128 * 16384
         #else
         case 1: return 65536            // largest writable /tmp file
         case 5, 6, 10: return 128 << 20    // resident and virtual address space
-        case 8: return 19               // per-process descriptor table
         case 15: return 8 * 16384       // pipe queues
         #endif
         case 2: return 32 << 20
         case 3: return 2 << 20
         case 7: return ProcessCapacity.count
+        case 8: return UInt64(DescriptorCapacity.perProcess)
         case 13: return 32 // shared kqueue pool
         case 11: return 8 // pseudoterminals
         case 4, 9, 12, 14: return 0 // no cores, sockets, swap or shared umtx

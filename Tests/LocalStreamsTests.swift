@@ -289,8 +289,9 @@ struct LocalStreamsTests {
         precondition(call(28, 4, 960) == .value(8))
         precondition(call(27, 6, 960) == .value(8) && UserSpace.word(1000) == 0)
         #if XFCE
-        precondition(call(90, 3, 63) == .value(63) && call(90, 3, 64) == .error(9))
-        precondition(call(6, 63) == .value(0))
+        precondition(fs.descriptorLimit == 256)
+        precondition(call(90, 3, 255) == .value(255) && call(90, 3, 256) == .error(9))
+        precondition(call(6, 255) == .value(0))
         // One LP64 SCM_CREDS. Neither the bytes supplied by the user nor
         // the connect-time identity should be trusted by the receiver.
         put(984, 1); put(992, 1088); put(1000, 104)

@@ -1626,15 +1626,10 @@ struct Filesystem {
         #if NETWORK && LOCAL_SOCKETS
         var local = LocalStreams()
         #endif
-        #if XFCE
-        typealias Slots<Element> = InlineArray<384, Element>
-        #else
-        typealias Slots<Element> = InlineArray<128, Element>
-        #endif
         #if hasFeature(Embedded)
         var sendVectors = InlineArray<4, SendFile.Vectors>(repeating: SendFile.Vectors())
         #endif
-        var files = Slots<File?>(repeating: nil)
+        var files = OpenFileSlots<File?>(repeating: nil)
         var records = Records()
         var commandLists = Capability.Lists()
         // A process can have independent opened descriptions, each with
@@ -1643,7 +1638,7 @@ struct Filesystem {
         var processes = InlineArray<64, ProcessDescription?>(repeating: nil)
         var closedProcesses: UInt64 = 0
         var killProcesses: UInt64 = 0
-        var timers = Slots<TimerFD?>(repeating: nil)
+        var timers = OpenFileSlots<TimerFD?>(repeating: nil)
         var nextTimerInode: UInt64 = 2560
 
         mutating func modified(_ index: Int) {
@@ -2039,13 +2034,8 @@ struct Filesystem {
     }
 
     var groups = GroupSet(0)
-    #if XFCE
-    var descriptorLimit = 64
-    private var descriptors = InlineArray<64, Descriptor?>(repeating: nil)
-    #else
-    var descriptorLimit = 19
-    private var descriptors = InlineArray<19, Descriptor?>(repeating: nil)
-    #endif
+    var descriptorLimit = DescriptorCapacity.perProcess
+    private var descriptors = DescriptorSlots<Descriptor?>(repeating: nil)
     private var mask: UInt64 = 0o022
     private var cwd: Directory = .root
     // FreeBSD pwd_rdir and pwd_jdir. The first chroot also establishes
@@ -3974,8 +3964,11 @@ struct Filesystem {
         if case .scratch(let i) = dir, Table.withVolume({ $0[i].descriptorRoot }) {
             for fd in 0..<descriptors.count {
                 guard let child = node(fd) else { continue }
-                let name: InlineArray<2, UInt8> = [UInt8(48 + fd / 10), UInt8(48 + fd % 10)]
-                if !add(name.span.extracting((fd < 10 ? 1 : 0)..<2), child) { break }
+                let name: InlineArray<3, UInt8> = [
+                    UInt8(48 + fd / 100), UInt8(48 + fd / 10 % 10), UInt8(48 + fd % 10)
+                ]
+                let start = fd < 10 ? 2 : fd < 100 ? 1 : 0
+                if !add(name.span.extracting(start..<3), child) { break }
             }
         }
     }

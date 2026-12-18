@@ -928,13 +928,9 @@ struct SystemInfo {
         case .rootMountHold: return string("")
         case .localBase: return string("/usr/local")
         case .secureLevel: return number(0xffff_ffff) // -1, securelevels disabled
-        #if XFCE
-        case .maxFD: return number(48)
-        #else
-        case .maxFD: return number(19)
-        #endif
+        case .maxFD: return number(UInt64(DescriptorCapacity.perProcess))
         case .maxProc, .maxUserProc: return number(UserSpace.pidMax)
-        case .maxFiles: return number(128)
+        case .maxFiles: return number(UInt64(DescriptorCapacity.system))
         // _SC_PHYS_PAGES is the total number of managed frames across
         // processes, independent of current use and reserved boot memory.
         case .availPages: return number(UInt64(FrameAllocator.capacity), 8)

@@ -432,7 +432,8 @@ temporary services to host loopback and resolve a test name inside the guest.
   DMA, page tables and serialized shared state remain trusted. See
   [the design notes](DESIGN.md).
 * One CPU runs up to 17 processes with 19 descriptors each in ordinary
-  profiles and 32 processes with 64 descriptors each in Xfce. The frame
+  profiles and 32 processes with 256 descriptors each in Xfce. The desktop
+  shares 768 open file descriptions across processes. The frame
   pools are 256 MiB for ordinary boots, 640 MiB for Xfce and 1,792 MiB
   for Xfce with packages. Ordinary profiles have 64 extra thread contexts
   and Xfce has 192.
