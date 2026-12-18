@@ -366,6 +366,12 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                                     f'test "$(stat -f %l {home}/second)" = 2 && '
                                     f'test "$(readlink {home}/link)" = value && cat {home}/link',
                                     f"\n{token}\nmore\n".encode())
+            if getattr(args, "check_editors", False):
+                from smoke import editors, check_editors
+                if reopen:
+                    check_editors(console)
+                else:
+                    editors(console, work)
             if firefox:
                 from smoke import install_firefox, verify_firefox
                 from session import check_firefox

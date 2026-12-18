@@ -34,6 +34,14 @@ for f in /mnt/data/home/.boot-check-{token} /mnt/data/pkgdb/local.sqlite /mnt/us
     stat -f '%N %z %p' "$f"
 done
 """
+    if args.editors:
+        script += """
+test -x /mnt/usr/local/bin/nvim
+test -x /mnt/usr/local/bin/vim
+test "$(cat /mnt/data/nvim-keys)" = 'nvim keyboard test'
+test "$(cat /mnt/data/vim-keys)" = 'vim keyboard test'
+echo VERIFIED-EDITORS
+"""
     if args.firefox:
         script += """
 test -x /mnt/usr/local/bin/firefox
@@ -86,13 +94,15 @@ def main():
                         help="SwiftBSD disk controller (AHCI and NVMe are amd64 only)")
     parser.add_argument("--online", action="store_true", help="use quarterly instead of the offline test packages")
     parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--editors", action="store_true",
+                        help="install Vim and Neovim, type into both and verify their saved files")
     parser.add_argument("--firefox", action="store_true",
                         help="also install Firefox online, open it after reboot and check its disk files")
     parser.add_argument("--links", action="store_true", help="check replacement, hardlinks, symlinks and chmod")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
-    if args.firefox and not args.online:
-        parser.error("--firefox requires --online")
+    if (args.firefox or args.editors) and not args.online:
+        parser.error("--firefox and --editors require --online")
     if args.arch != "amd64" and args.controller != "virtio":
         parser.error("AHCI and NVMe require --arch amd64")
     source = args.image.resolve(strict=True)
@@ -118,6 +128,7 @@ def main():
         profile.test_online = args.online
         profile.inspect_disk = True
         profile.check_links = args.links
+        profile.check_editors = args.editors
         smoke(profile, disk, token=token, firefox=args.firefox)
         smoke(profile, disk, token=token, reopen=True, firefox=args.firefox)
         reference(args, disk, work, runtime, token)
