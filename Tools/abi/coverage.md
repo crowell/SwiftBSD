@@ -75,7 +75,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 66 | `vfork` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 73 | `munmap` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 74 | `mprotect` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
-| 75 | `madvise` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
+| 75 | `madvise` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift), [Syscalls](../../Kernel/Syscalls.swift) |
 | 78 | `mincore` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 81 | `getpgrp` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 82 | `setpgid` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
