@@ -5,6 +5,7 @@
 #include <sys/select.h>
 #include <sys/syscall.h>
 #include <sys/thr.h>
+#include <sys/time.h>
 #include <sys/uuid.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -17,6 +18,23 @@
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "dispatch line %d (%s) errno %d\n", __LINE__, #x, errno); \
     return 1; } } while (0)
+
+static int
+waiting(void)
+{
+    const struct timespec delay = {0, 20000000};
+    struct timespec wall0, wall1, cpu0, cpu1, elapsed, charged;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &wall0) == 0);
+    CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0) == 0);
+    CHECK(nanosleep(&delay, NULL) == 0);
+    CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu1) == 0);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &wall1) == 0);
+    timespecsub(&wall1, &wall0, &elapsed);
+    timespecsub(&cpu1, &cpu0, &charged);
+    CHECK(timespeccmp(&elapsed, &delay, >=));
+    CHECK(charged.tv_sec >= 0 && timespeccmp(&charged, &elapsed, <));
+    return 0;
+}
 
 int
 main(void)
@@ -37,6 +55,14 @@ main(void)
     CHECK(uuidgen(ids, 0) == -1 && errno == EINVAL);
     CHECK(clock_nanosleep(CLOCK_MONOTONIC, 0, &zero, NULL) == 0);
     CHECK(clock_nanosleep(CLOCK_MONOTONIC, 0, &invalid, NULL) == EINVAL);
+    CHECK(nanosleep(&zero, NULL) == 0);
+    CHECK(nanosleep(&invalid, NULL) == -1 && errno == EINVAL);
+    CHECK(waiting() == 0);
+    long tid;
+    CHECK(thr_self(&tid) == 0 && thr_wake(tid) == 0 && thr_wake(tid) == 0);
+    // Wakes coalesce. An invalid timeout leaves the pending wake intact.
+    CHECK(thr_suspend(&invalid) == -1 && errno == EINVAL);
+    CHECK(thr_suspend(&zero) == 0);
     CHECK(thr_suspend(&zero) == -1 && errno == ETIMEDOUT);
 
     int queue = kqueuex(KQUEUE_CLOEXEC);

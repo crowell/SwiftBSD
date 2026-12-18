@@ -1311,7 +1311,12 @@ struct Scheduler {
                     return
                 }
             case 417, 421...423: // sigreturn, getcontext, setcontext, swapcontext
-                if let reply = task.process.signals.context(&task.frame) { task.complete(reply, r) }
+                if let reply = task.process.signals.context(&task.frame) {
+                    #if ABI_OBSERVE
+                    trace.complete(r.x8, reply)
+                    #endif
+                    task.complete(reply, r)
+                }
                 continue
             #if MAC_BIBA
             case 384, 409:
@@ -1483,7 +1488,11 @@ struct Scheduler {
                 result = error == 0 || r.x8 == 244 ? .value(error) : .error(error)
             case 321, 331: // yield, sched_yield
                 yielded = true
-                ResultCode.value(0).apply(to: &task.frame)
+                let reply = ResultCode.value(0)
+                #if ABI_OBSERVE
+                trace.complete(r.x8, reply)
+                #endif
+                reply.apply(to: &task.frame)
                 return
             default:
                 if let slot = task.timerRead {

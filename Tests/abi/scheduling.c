@@ -62,6 +62,12 @@ main(void)
     CHECK(thr_set_name(0, (const char *)-1) == -1 && errno == EFAULT);
     CHECK(rtprio_thread(RTP_LOOKUP, tid, &prio) == 0);
     CHECK(prio.type == RTP_PRIO_NORMAL && (stock ? prio.prio <= 167 : prio.prio == 130));
+    // rtprio takes a process ID, while rtprio_thread takes a thread ID.
+    CHECK(rtprio(RTP_LOOKUP, self, &prio) == 0 && prio.type == RTP_PRIO_NORMAL);
+    prio.prio = 130;
+    CHECK(rtprio(RTP_SET, self, &prio) == 0);
+    CHECK(rtprio(RTP_LOOKUP, 0, &prio) == 0 && prio.type == RTP_PRIO_NORMAL);
+    CHECK(stock ? prio.prio <= 167 : prio.prio == 130);
     CHECK(rtprio_thread(RTP_SET, -1, NULL) == -1 && errno == ESRCH);
     CHECK(rtprio_thread(RTP_SET, 0, NULL) == -1 && errno == EFAULT);
     CHECK(rtprio_thread(RTP_LOOKUP, 0, NULL) == -1 && errno == EFAULT);
@@ -83,6 +89,7 @@ main(void)
         pid_t child = fork();
         CHECK(child != -1);
         if (child == 0) {
+            CHECK(thr_wake(tid) == -1 && errno == ESRCH);
             CHECK(thr_set_name(tid, "foreign") == -1 && errno == ESRCH);
             CHECK(rtprio_thread(RTP_LOOKUP, tid, &prio) == 0 && (stock ? prio.prio <= 167 : prio.prio == 130));
             CHECK(rtprio_thread(RTP_SET, tid, &prio) == 0);

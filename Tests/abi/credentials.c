@@ -1,5 +1,9 @@
 // Exercise the release libc wrappers in a disposable, initially root process.
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -28,9 +32,50 @@ group(gid_t r, gid_t e, gid_t s)
         getgid() == r && getegid() == e;
 }
 
+// FreeBSD 15 keeps the supplementary set independent of the effective
+// GID. A supplementary group grants file access, not setegid privilege.
+static int
+supplementary(const char *path)
+{
+    gid_t requested[] = { 71, 29, 13, 29 }, actual[4];
+    CHECK(setgroups(4, requested) == 0 && issetugid());
+    CHECK(getgroups(0, NULL) == 3 && group(0, 0, 0));
+    CHECK(getgroups(2, actual) == -1 && errno == EINVAL);
+    CHECK(setegid(29) == 0 && group(0, 29, 0));
+    CHECK(getgroups(4, actual) == 3 && actual[0] == 13 && actual[1] == 29 && actual[2] == 71);
+    CHECK(setresgid(7, 8, 9) == 0 && seteuid(1001) == 0);
+    CHECK(setegid(9) == 0 && group(7, 9, 9));
+    CHECK(setegid(7) == 0 && group(7, 7, 9));
+    CHECK(setegid(29) == -1 && errno == EPERM && group(7, 7, 9));
+    CHECK(setgroups(0, NULL) == -1 && errno == EPERM && getgroups(0, NULL) == 3);
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(open(path, O_WRONLY) == -1 && errno == EACCES);
+    CHECK(seteuid(0) == 0 && setgroups(0, NULL) == 0);
+    CHECK(getgroups(0, NULL) == 0 && group(7, 7, 9));
+    CHECK(setuid(1001) == 0 && open(path, O_RDONLY) == -1 && errno == EACCES);
+    return 0;
+}
+
+static int
+membership(void)
+{
+    const char *path = "/tmp/supplementary-access";
+    int status, fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && fchown(fd, 0, 29) == 0 && fchmod(fd, 0640) == 0 && close(fd) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0)
+        _exit(supplementary(path));
+    CHECK(waitpid(child, &status, 0) == child && unlink(path) == 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    return 0;
+}
+
 int
 main(void)
 {
+    CHECK(membership() == 0);
     CHECK(user(0, 0, 0) && group(0, 0, 0) && !issetugid());
     CHECK(setreuid(-1, -1) == 0 && setresgid(-1, -1, -1) == 0 && !issetugid());
     CHECK(setresuid(1000, 1000, 0) == 0 && issetugid());
