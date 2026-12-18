@@ -323,15 +323,20 @@ struct TemporaryFile {
     #endif
     var isDirectory = false
     var isSymlink = false
-    var isFIFO = false
     // A whiteout consumes a name slot, with no addressable file behind it.
     var isWhiteout = false
     // Passive user flags only. Never report immutable, append-only or
     // no-unlink without enforcing them on every mutation path.
     static let userFlagMask: UInt64 = 0x8a81 // NODUMP, SYSTEM, OFFLINE, ARCHIVE, HIDDEN
     var userFlags: UInt16 = 0
-    var fifoQueue: Int?
-    var fifoOwner: UInt32 = 0
+    // Volatile mknod entries are metadata, never handles into devfs.
+    // Use the FIFO payload space so persistent inodes do not grow.
+    enum Special {
+        case none
+        case fifo(Int?, owner: UInt32)
+        case device(UInt64, type: UInt16)
+    }
+    var special = Special.none
     var name = Name()
     var opens = 0
     var attributes = FilePermissions()
@@ -938,7 +943,11 @@ struct Filesystem {
             case .temporary(let index): Table.withVolume { volume in
                 let i = volume[index].linked ?? index
                 if volume[i].isSymlink { return 0o120000 | volume[i].attributes.mode }
-                if volume[i].isFIFO { return 0o010000 | volume[i].attributes.mode }
+                switch volume[i].special {
+                case .fifo: return 0o010000 | volume[i].attributes.mode
+                case .device(_, let type): return UInt64(type) | volume[i].attributes.mode
+                case .none: break
+                }
                 if volume[i].isWhiteout { return 0o160000 } // DT_WHT in getdirentries
                 #if NETWORK && LOCAL_SOCKETS
                 let type: UInt64 = volume[i].socket ? 0o140000 : 0o100000
@@ -1192,6 +1201,10 @@ struct Filesystem {
                 data.put(28, info?.uid ?? attributes?.uid ?? owner, width: 4)
                 data.put(32, info?.gid ?? attributes?.gid ?? group, width: 4)
                 if device { data.put(40, inode) }  // st_rdev
+                else if case .temporary(let index) = self,
+                        case .device(let number, _) = Table.withVolume({ $0[index].special }) {
+                    data.put(40, number)
+                }
                 if let (times, flags) = local {
                     data.put(132, UInt64(flags), width: 4) // st_flags
                     times.access.store(&data, at: 48)
@@ -2084,8 +2097,12 @@ struct Filesystem {
         }
 
         static func resize(_ index: Int, _ length: UInt64, uid: UInt64 = 0) -> ResultCode {
-            if withVolume({ $0[index].isFIFO }) { return .error(22) }
             guard length <= Int.max else { return .error(22) }
+            switch withVolume({ $0[index].special }) {
+            case .fifo: return .error(22)
+            case .device: return .value(0) // truncate succeeds without allocating storage
+            case .none: break
+            }
             guard length <= capacity(index) else { return .error(27) }
             #if PACKAGES
             if onDisk(index) && Filesystem.dataFailed { return .error(5) }
@@ -2342,7 +2359,7 @@ struct Filesystem {
                 case .channel(let i, _, _): Pipes.release(i)
                 case .temporary(let i), .dir(.scratch(let i)):
                     if let fifo = file.fifo {
-                        if fifo.close() { table.volume[i].fifoQueue = nil }
+                        if fifo.close() { table.volume[i].special = .fifo(nil, owner: 0) }
                         table.notify.wake = true
                     }
                     table.unpin(i)
@@ -2546,8 +2563,9 @@ struct Filesystem {
             if which == 15 {
                 var entries = table.inodes()
                 while let i = entries.next() {
-                    guard table.volume[i].fifoOwner == uid else { continue }
-                    if let input = table.volume[i].fifoQueue { n += Pipes.reserved(input) }
+                    guard case .fifo(let input?, let owner) = table.volume[i].special,
+                          owner == uid else { continue }
+                    n += Pipes.reserved(input)
                 }
             }
             for i in 0..<table.files.count {
@@ -2958,7 +2976,7 @@ struct Filesystem {
 
     // Issue a generation lazily, pinned to the inode, never to one of
     // its names. Reusing a slot resets its token but not the mount counter.
-    private static func temporaryGeneration(_ index: Int) -> UInt64 {
+    static func temporaryGeneration(_ index: Int) -> UInt64 {
         Table.access { table in
             if table.volume[index].handleGeneration == 0 {
                 repeat {
@@ -4198,16 +4216,16 @@ struct Filesystem {
             lock = request
         }
         if case .temporary(let i) = entry {
-            if !search && Table.withVolume({ $0[i].isFIFO }) {
-                let existing = Table.withVolume { $0[i].fifoQueue }
+            let special = Table.withVolume { $0[i].special }
+            if case .device = special { return .error(45) }
+            if !search, case .fifo(let existing, _) = special {
                 switch Pipes.FIFO.open(existing, flags: flags) {
                 case .error(let error): return .error(error)
                 case .opened(let fifo):
                     Table.access { table in
                         table.volume[i].opens += 1
                         if existing == nil {
-                            table.volume[i].fifoQueue = fifo.input
-                            table.volume[i].fifoOwner = UInt32(truncatingIfNeeded: uid)
+                            table.volume[i].special = .fifo(fifo.input, owner: UInt32(truncatingIfNeeded: uid))
                         }
                         table.files[slot] = File(node: entry, flags: flags & 15, fifo: fifo, lock: lock)
                         table.notify.wake = true
@@ -4349,7 +4367,9 @@ struct Filesystem {
         }
         // The same hardware source as getrandom(2). A zero word signals
         // failure. Never substitute predictable bytes for unavailable data.
-        let length = min(count, 4096)
+        // Match an LP64 MAXPHYS transfer. Bound device work per turn
+        // while allowing a full large read without 256 extra syscalls.
+        let length = min(count, 1 << 20)
         var written: UInt64 = 0
         let ok = UserSpace.write(address, length) { data in
             var bits: UInt64 = 0
@@ -4431,6 +4451,9 @@ struct Filesystem {
     private func list(_ file: File, _ r: UserFrame) -> ResultCode {
         guard let dir = file.node.directory else { return .error(20) }
         guard r.x2 <= Int.max else { return .error(22) }
+        if case .scratch(let i) = dir, Table.withVolume({ $0[i].links == 0 }) {
+            return .error(2) // rmdir left the directory open but detached.
+        }
         // Measure whole records before copying. A valid short read need not
         // have writable pages for the entire byte count requested by the user.
         func batch(_ emit: (Int, Int, Span<UInt8>, Node) -> Void) -> Int {
@@ -4438,17 +4461,25 @@ struct Filesystem {
             var count = 0
             visit(dir) { name, child in
                 let length = Self.recordSize(name.count)
-                offset += length
-                if offset <= file.offset { return true }
-                if count + length > Int(r.x2) { return false }
+                // d_off is the byte position of the next whole record.
+                // Only that boundary (including exact EOF) can resume a scan.
+                if offset < file.offset {
+                    offset += length
+                    return offset <= file.offset
+                }
+                guard offset == file.offset, count >= 0 else { return false }
+                if count + length > Int(r.x2) {
+                    if count == 0 { count = -1 }
+                    return false
+                }
                 emit(count, length, name, child)
                 count += length
                 return true
             }
-            return count
+            return offset == file.offset ? count : -1
         }
         let count = batch { _, _, _, _ in }
-        if count == 0 && file.offset < file.node.size { return .error(22) }
+        guard count >= 0 else { return .error(22) }
         if count > 0 {
             let ok = UserSpace.write(r.x1, UInt64(count)) { data in
                 data.update(repeating: 0)
@@ -5234,7 +5265,8 @@ struct Filesystem {
         if case .channel(let index, _, _) = file.node {
             let status = Pipes.event(index, writing: writing)
             return Kqueue.Status(data: status.data, eof: status.eof,
-                                 ready: status.ready, revision: status.revision)
+                                 ready: status.ready, revision: status.revision,
+                                 detachedWriter: writing && status.eof && Pipes.socketInfo(index) == nil)
         }
         if let fifo = file.fifo {
             guard writing ? fifo.mode != 0 : fifo.mode != 1 else { return nil }
@@ -5352,6 +5384,13 @@ struct Filesystem {
         }
         guard ok else { return .error(14) }
         return interrupted ? .error(4) : .value(total)
+    }
+
+    func waitingOnPipe(_ r: UserFrame) -> Bool {
+        guard r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 else { return false }
+        if waitingFIFO != nil { return true }
+        guard case .channel(let i, _, _) = node(Int(Int32(truncatingIfNeeded: r.x0))) else { return false }
+        return Pipes.socketInfo(i) == nil
     }
 
     // Called only after EAGAIN, before exposing it to userspace. The
@@ -6060,7 +6099,9 @@ struct Filesystem {
                 case 0o010000 where r.x3 == 0: break
                 case 0o160000:
                     guard uid == 0 else { return .error(1) } // PRIV_VFS_MKNOD_WHT
-                case 0o020000, 0o060000: return .error(uid == 0 ? 45 : 1)
+                case 0o020000, 0o060000:
+                    guard uid == 0 else { return .error(1) } // PRIV_VFS_MKNOD_DEV
+                    guard r.x3 != UInt64.max else { return .error(22) }
                 default: return .error(22)
                 }
             }
@@ -6073,8 +6114,14 @@ struct Filesystem {
                 case .error(let error): return .error(error)
                 case .found(.temporary(let index)):
                     Table.withVolume {
-                        if r.x8 == 559 && mode & 0o170000 == 0o160000 { $0[index].isWhiteout = true }
-                        else { $0[index].isFIFO = true }
+                        let type = r.x8 == 559 ? mode & 0o170000 : 0o010000
+                        switch type {
+                        case 0o160000: $0[index].isWhiteout = true
+                        case 0o010000: $0[index].special = .fifo(nil, owner: 0)
+                        default:
+                            $0[index].special = .device(r.x3, type: UInt16(type))
+                            $0[index].attributes.mode |= mode & 0o7000
+                        }
                     }
                     return .value(0)
                 default: return .error(5)
@@ -6130,6 +6177,7 @@ struct Filesystem {
             switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, uid: uid,
                           changingName: true, beneath: flags & 0x2000 != 0) {
             case .missing: return .error(2)
+            case .error(16): return .error(21) // slash-only DELETE has no leaf
             case .error(let e): return .error(e == 22 && !directory ? 1 : e)
             case .found(let entry):
                 return remove(entry, directory: directory, pinned: pinned, uid: uid)

@@ -26,27 +26,36 @@ WAIT_VARIANTS = ("waitpid waitid wait3 wait4 wait6 waitpid_options waitid_option
                  "wait3_options wait4_options wait6_options")
 LIBC = {
     "getrusage": "getrusage_err getrusage_sig",
-    "getitimer": "getitimer_err setitimer_basic setitimer_err",
+    "getitimer": "getitimer_empty getitimer_err setitimer_basic setitimer_err setitimer_old",
     "setrlimit": "setrlimit_current setrlimit_err setrlimit_nofile_1",
     "mkfifo": "mkfifo_block mkfifo_err mkfifo_nonblock mkfifo_stat",
-    "getcontext": "getcontext_err setcontext_err",
+    "getcontext": "getcontext_err setcontext_err setcontext_link",
+    "ucontext": "ucontext_basic",
+    "swapcontext": "swapcontext_basic",
     "issetugid": "issetugid_egid issetugid_euid issetugid_rgid issetugid_ruid",
-    "kill": "kill_basic kill_err",
+    "kill": "kill_basic kill_err kill_perm kill_pgrp_neg kill_pgrp_zero",
+    "setuid": "setuid_real setuid_root",
     "nanosleep": "nanosleep_basic nanosleep_err",
     "sigaction": "sigaction_basic sigaction_noflags sigaction_resethand",
-    "sigqueue": "sigqueue_basic sigqueue_err",
-    "sigtimedwait": "sigtimedwait_all0timeout",
+    "sigqueue": "sigqueue_basic sigqueue_err sigqueue_rt",
+    "sigtimedwait": "sigtimedwait_all0timeout sigtimedwait_small_timeout sigtimedwait_NULL_timeout",
+    "wait": "wait6_invalid wait6_exited wait6_terminated wait6_stop_and_go wait6_stopgo_loop",
     "wait_noproc": "wait " + WAIT_VARIANTS,
     "wait_noproc_wnohang": WAIT_VARIANTS,
     "truncate": "ftruncate_basic truncate_basic",
     "umask": "umask_fork umask_open umask_previous",
-    "unlink": "unlink_basic unlink_fifo",
+    "mknod": "mknod_err mknod_exist",
+    "unlink": "unlink_basic unlink_err unlink_fifo",
     "write": "write_err write_pipe write_pos write_ret writev_iovmax",
     "getpid": "getpid_process getpid_thread",
     "gettimeofday": "gettimeofday_err gettimeofday_mono",
     "getsid": "getsid_current getsid_err getsid_process",
     "getgroups": "getgroups_err getgroups_getgid getgroups_setgid getgroups_zero",
     "clock_gettime": "clock_gettime_real",
+    "clock_nanosleep": "clock_nanosleep_remain",
+    "timer_create": ("timer_create_err timer_create_real timer_create_mono timer_create_real_expire "
+                     "timer_create_mono_expire timer_thread_create_real timer_thread_create_mono "
+                     "timer_thread_create_real_expire timer_thread_create_mono_expire"),
     "access": "access_fault access_inval access_notdir access_notexist access_text access_toolong",
     "dup": "dup2_basic dup2_err dup2_max dup2_mode dup3_err dup3_max dup3_mode dup_err dup_max dup_mode",
     "fsync": "fsync_err fsync_sync",
@@ -55,6 +64,9 @@ LIBC = {
     "pipe2": "pipe2_basic pipe2_consume pipe2_nonblock pipe2_cloexec pipe2_einval",
     "socketpair": "inet null_sv socketpair_basic socketpair_nonblock socketpair_cloexec socketpair_stream",
     "posix_fallocate": "ebadf",
+    "kevent": "kevent_zerotimer",
+    "pipe": "pipe_restart",
+    "select": "pselect_timeout pselect_sigmask",
     "stat": "stat_chflags stat_dir stat_err stat_mtime stat_perm stat_size stat_symlink",
     "poll": "poll_basic poll_err",
     "mprotect": "mprotect_access mprotect_err mprotect_write",
@@ -75,6 +87,7 @@ C063 = {
     "linkat": "linkat_fd linkat_fdcwd linkat_fdcwderr linkat_fderr linkat_fdlink1 linkat_fdlink2",
     "mkdirat": "mkdirat_fd mkdirat_fdcwd mkdirat_fdcwderr mkdirat_fderr",
     "mkfifoat": "mkfifoat_fd mkfifoat_fdcwd mkfifoat_fdcwderr mkfifoat_fderr mknodat_s_ififo",
+    "mknodat": "mknodat_fd mknodat_fdcwd mknodat_fdcwderr mknodat_fderr",
     "o_search": "o_search_root_flag1 o_search_root_flag2 o_search_notdir o_search_getdents",
     "openat": "openat_fd openat_fdcwd openat_fdcwderr openat_fderr1 openat_fderr2 openat_fderr3",
     "readlinkat": ("readlinkat_fd readlinkat_fdcwd readlinkat_fdcwderr "
@@ -89,30 +102,81 @@ C063 = {
 LIBTHR = {
     "pthread_kill": "simple",
     "atfork": "preinit_atfork basic_atfork multi_atfork",
-    "sigmask": "before_threads",
+    "sigmask": "upcalls_not_started before_threads respected_while_running incorrect_mask_bug",
+    "pthread_sigqueue": "pthread_sigqueue",
+    "pthread_tryjoin": "pthread_tryjoin",
+    "preempt": "preempt1",
+    "fork": "fork",
+    "fpu": "fpu",
+    "sleep": "sleep1",
+    "umtx_op": "batching",
     "siglongjmp": "siglongjmp1",
     "sigsuspend": "sigsuspend",
     "barrier": "barrier",
     "equal": "pthread_equal",
     "once": "once1 once2 once3",
-    "mutex": "mutex1 mutex2 mutex3 mutexattr1 mutexattr2",
+    "mutex": "mutex1 mutex2 mutex3 mutex4 mutexattr1 mutexattr2",
+    "timedmutex": "timedmutex1 timedmutex2 timedmutex3 timedmutex4",
+    "cond": ("signal_delay_wait signal_before_unlock signal_before_unlock_static_init "
+             "signal_wait_race cond_timedwait_race broadcast bogus_timedwaits destroy_busy "
+             "destroy_after_cancel destroy_after_signal condattr"),
+    "condwait": ("cond_wait_real cond_wait_mono cond_clockwait_real cond_clockwait_mono "
+                 "cond_klockwait_real cond_klockwait_mono"),
     "join": "pthread_join",
     "detach": "pthread_detach",
     "rwlock": "rwlock1 rwlock_static",
-    "sem": "unnamed",
+    "sem": "named unnamed before_start_no_threads before_start_one_thread",
 }
-CASES = {**LIBC, **C063, **LIBTHR}
+LIBRT = {
+    "rt_sem": ("basic child timedwait clockwait_monotonic_absolute clockwait_monotonic_relative "
+               "clockwait_absolute_intr_remaining clockwait_relative_intr_remaining"),
+}
+KERN = {
+    "kern_descrip": "dup2__simple dup2__ebadf_when_2nd_arg_out_of_range",
+    "getdirentries": ("getdirentries_ok getdirentries_ebadf getdirentries_efault "
+                      "getdirentries_einval getdirentries_enoent getdirentries_enotdir"),
+}
+# These sys/kern binaries ship under their bare names without a _test suffix.
+KERN_PROCESS = {
+    "basic_signal": "signal_test",
+    "kill_zombie": "kill_zombie",
+    "sigaltstack": "ss_onstack",
+    "waitpid_nohang": "waitpid_nohang",
+    "pdrfork": "einval rfspawn",
+    "pdwait": ("basic ebadf twice efault1 efault2 efault3 einval "
+               "pdwait_after_waitpid pdkill_after_pdwait"),
+    "procdesc": ("pdopenpid_basic pdopenpid_cloexec pdopenpid_einval pdopenpid_emfile "
+                 "pdopenpid_esrch pdopenpid_pdfork_then_open "
+                 "pdopenpid_fork_then_open pdopenpid_close_one_of_two pdopenpid_open_twice "
+                 "pdopenpid_pdwait_only_one pdopenpid_self pdopenpid_no_wakeup"),
+    "sigwait": ("test_sigtimedwait_timeout_eagain0 test_sigtimedwait_timeout_eagain1 "
+                "test_sigtimedwait_timeout_eagain2 test_sigtimedwait_timeout_eagain3 "
+                "test_sigtimedwait_large_timeout_eintr test_sigtimedwait_infinity "
+                "test_sigtimedwait_einval test_sigwait_eintr test_sigwaitinfo_eintr"),
+}
+PIPE = {
+    "pipe_kqueue": ("pipe_kqueue__write_end pipe_kqueue__closed_read_end "
+                    "pipe_kqueue__closed_read_end_register_before_close pipe_kqueue__closed_write_end "
+                    "pipe_kqueue__closed_write_end_register_before_close"),
+}
+GROUPS = (("lib/libc/sys", LIBC), ("lib/libc/c063", C063), ("lib/libthr", LIBTHR),
+          ("lib/librt", LIBRT), ("sys/kern", KERN), ("sys/kern", KERN_PROCESS),
+          ("sys/kern/pipe", PIPE))
+CASES = {name: cases for _, group in GROUPS for name, cases in group.items()}
+if len(CASES) != sum(len(group) for _, group in GROUPS):
+    raise ValueError("Two upstream test binaries share a guest name")
 
 
 def programs(cpu, directory):
     archive = directory / "tests.txz"
     reference.verify(archive, TESTS[cpu])
     requested = {}
-    for group, cases in (("libc/sys", LIBC), ("libc/c063", C063), ("libthr", LIBTHR)):
+    for group, cases in GROUPS:
+        suffix = "" if cases is KERN_PROCESS else "_test"
         for name in cases:
-            # Both libc and libthr ship a kill_test, each with its own guest name.
-            program = "kill" if name == "pthread_kill" else name
-            requested[f"./usr/tests/lib/{group}/{program}_test"] = name
+            # Keep distinct guest names for the two kill_test and sem_test binaries.
+            program = {"pthread_kill": "kill", "rt_sem": "sem"}.get(name, name)
+            requested[f"./usr/tests/{group}/{program}{suffix}"] = name
     found = {}
     with tarfile.open(archive, "r|xz") as tar:
         for member in tar:
@@ -130,7 +194,10 @@ def programs(cpu, directory):
     return found
 
 
-def driver(prefix):
+def driver(prefix, *, ufs=False):
+    # Only the reference UFS filesystem has this upstream known failure.
+    known = (['            getdirentries:getdirentries_einval:0:expected_failure:*'
+              '"incorrectly returns 0 instead of EINVAL on ufs:"*) xfail=$((xfail + 1)) ;;'] if ufs else [])
     lines = ["#!/bin/sh", "ulimit -c 0", "export __RUNNING_INSIDE_ATF_RUN=internal-yes-value",
              "failed=0 passed=0 xfail=0", "cd /tmp || exit 2",
              "run() {", '    prog="$1"; shift', '    for name do',
@@ -140,7 +207,8 @@ def driver(prefix):
              '        rc=$?', '        result=$(cat result)',
              '        echo "ATF $prog:$name $rc $result"',
              '        case "$prog:$name:$rc:$result" in',
-             '            mutex:mutexattr2:0:expected_failure:*"PR # 211802"*) xfail=1 ;;',
+             '            mutex:mutexattr2:0:expected_failure:*"PR # 211802"*) xfail=$((xfail + 1)) ;;',
+             *known,
              '            *:0:passed) passed=$((passed + 1)) ;;',
              '            *) failed=1 ;;',
              '        esac',
@@ -218,11 +286,11 @@ def stock(cpu, directory, args):
                 digest = hashlib.sha256(data).hexdigest()
                 script.append(f'test "$(sha256 -q atf-{name})" = {digest} || exit 2'.encode())
             script.extend([b"LD_LIBRARY_PATH=/tmp /bin/sh /tmp/cases.sh", b'echo "ATF-EXIT $?"', b"echo REFERENCE-DONE"])
-            add("cases.sh", driver("/tmp"))
+            add("cases.sh", driver("/tmp", ufs=True))
             add("run.sh", b"\n".join(script) + b"\n")
         argv = reference.command(cpu, qemu, firmware, disk, path, args.accel)
         log = reference.CACHE / f"atf-{cpu}.log"
-        data = reference.run(cpu, argv, log)
+        data = reference.run(cpu, argv, log, timeout=480)
         for line in data.splitlines():
             if line.startswith(b"ATF "):
                 print(line.decode(errors="replace"))
@@ -241,7 +309,7 @@ def main():
     directory = reference.BUILD if cpu == "arm64" else reference.BUILD / "x86_64"
     if args.mode == "run":
         guest = runpy.run_path(str(ROOT / "Tests/threads.py"))
-        guest["run"](rest, (("atf", None),))
+        guest["run"](rest, (("atf", None),), timeout=420)
         return
     if rest:
         parser.error(f"Unexpected arguments {rest}")

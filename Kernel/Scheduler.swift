@@ -7,9 +7,14 @@ struct Scheduler {
     private var trace = CallTrace()
     #endif
     private enum State {
-        case ready, io, waiting, suspended, timer(UInt64), zombie(UInt16)
+        case ready, io(ProcessInfo.PipeWait?), waiting, suspended, timer(UInt64), zombie(UInt16)
         case umtx, parked, semaphore(Int), signalWait, message
         case sysv(UInt64), mq(UInt64)
+
+        var pipeWait: ProcessInfo.PipeWait? {
+            if case .io(let reason) = self { return reason }
+            return nil
+        }
     }
 
     // Only the current register set is installed in Task. Other threads
@@ -167,6 +172,8 @@ struct Scheduler {
         var traced: Bool { traceMask != nil }
         var waitEventMask: UInt32 { stopped ? (traced ? 32 : 2) : 4 }
         var alarm = IntervalTimer()
+        var virtualAlarm = IntervalTimer()
+        var profileAlarm = IntervalTimer()
         var barrier = MemoryBarrier()
         var setID: UInt64 = 1
         // PROC_PDEATHSIG is not inherited across fork. Our exec path never
@@ -235,7 +242,8 @@ struct Scheduler {
                                     realGID: ids.realGID, savedGID: ids.savedGID, groups: groups,
                                     thread: .init(pid: process.pid, tid: tid, name: threadName,
                                                   priority: process.resources.normalPriority,
-                                                  runnable: status == .runnable || status == .running),
+                                                  runnable: status == .runnable || status == .running,
+                                                  pipeWait: state.pipeWait),
                                     threadCount: peers + 1, jid: process.jid, traced: traced)
             }
             // PROC and PID aggregate every thread. ALL and INC_THREAD
@@ -281,7 +289,7 @@ struct Scheduler {
                 let ready: Bool
                 if case .ready = t.state { ready = true } else { ready = false }
                 peers[i] = .init(pid: t.pid, tid: t.tid, name: t.name, priority: t.priority,
-                                 runnable: ready, usage: t.threadUsage.snapshot)
+                                 runnable: ready, pipeWait: t.state.pipeWait, usage: t.threadUsage.snapshot)
             }
         }
     }
@@ -606,7 +614,7 @@ struct Scheduler {
             t.state = .ready
             t.retry = true
         } else if signals.ready {
-            interrupt(&t)
+            interrupt(&t, restartIO: signals.restartsIO)
         }
     }
 
@@ -976,18 +984,24 @@ struct Scheduler {
             }
             if task.extended.deferredClear && !task.extended.clear() { task.process.signals.post(11) }
             if !task.retry {
-                switch task.process.signals.deliver(&task.frame, traced: task.traced) {
-                case .none: break
-                case .caught: task.caughtSignal()
-                case .action(let signal):
-                    if SignalState.stops(UInt64(signal)) || (task.traced && signal != 9) {
-                        task.stop(signal)
-                        if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
-                        notifyJobParent(task.process.ppid)
-                    } else {
-                        finish(&task, signal)
+                // FreeBSD installs every deliverable frame before userret.
+                // Each frame changes the mask for the next delivery. An
+                // unblocked higher signal can therefore run first, while
+                // another instance of the same number waits for sigreturn.
+                delivery: while true {
+                    switch task.process.signals.deliver(&task.frame, traced: task.traced) {
+                    case .none: break delivery
+                    case .caught: task.caughtSignal()
+                    case .action(let signal):
+                        if SignalState.stops(UInt64(signal)) || (task.traced && signal != 9) {
+                            task.stop(signal)
+                            if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
+                            notifyJobParent(task.process.ppid)
+                        } else {
+                            finish(&task, signal)
+                        }
+                        return
                     }
-                    return
                 }
                 let before = clock_ticks()
                 task.processUsage.system &+= before &- since
@@ -1074,7 +1088,7 @@ struct Scheduler {
                     let tid = task.tid
                     guard let rc = Network.lockService(r, tid: tid, now: clock_ticks(), timeout: &task.timeout) else {
                         task.retry = true
-                        task.state = .io
+                        task.state = .io(nil)
                         return
                     }
                     task.timeout = nil
@@ -1096,7 +1110,7 @@ struct Scheduler {
                 let before = task.sending?.sent ?? 0
                 guard let reply = task.process.fs.sendFile(r, pending: &task.sending) else {
                     if task.sending?.sent != before { wakeIO() }
-                    task.state = .io
+                    task.state = .io(nil)
                     task.retry = true
                     return
                 }
@@ -1107,7 +1121,7 @@ struct Scheduler {
                                      limit: task.process.resources.lockLimit, now: clock_ticks(), hz: SystemInfo.frequency)
                 if r.x8 == 316 || r.x8 == 317 { aio.service(limit: task.process.resources.lockLimit) }
                 guard let reply else {
-                    task.state = .io
+                    task.state = .io(nil)
                     task.retry = true
                     return
                 }
@@ -1432,10 +1446,19 @@ struct Scheduler {
                 }
                 if task.process.signals.timers.active != 0 { armed |= 1 << (task.process.pid - 1) }
             case 83, 86:
-                result = task.alarm.call(r, now: clock_ticks(), hz: SystemInfo.frequency)
-                let bit: UInt64 = 1 << (task.process.pid - 1)
-                if task.alarm.deadline != nil || task.process.signals.timers.active != 0 { armed |= bit }
-                else { armed &= ~bit }
+                let hz = SystemInfo.frequency
+                switch UInt32(truncatingIfNeeded: r.x0) {
+                case 0:
+                    result = task.alarm.call(r, now: clock_ticks(), hz: hz)
+                    let bit: UInt64 = 1 << (task.process.pid - 1)
+                    if task.alarm.deadline != nil || task.process.signals.timers.active != 0 { armed |= bit }
+                    else { armed &= ~bit }
+                case 1: result = task.virtualAlarm.call(r, now: task.processUsage.user, hz: hz)
+                case 2:
+                    let cpu = task.processUsage.user &+ task.processUsage.system
+                    result = task.profileAlarm.call(r, now: cpu, hz: hz)
+                default: result = .error(22)
+                }
             case 82, 207, 310:
                 result = groupCall(r, &task.process)
             case 165:
@@ -1460,7 +1483,7 @@ struct Scheduler {
                 }
                 if !retrying && r.x2 != 0 { wakeIO() }
                 guard let check else {
-                    task.state = .io
+                    task.state = .io(nil)
                     task.retry = true
                     return
                 }
@@ -1486,7 +1509,7 @@ struct Scheduler {
                                               now: clock_ticks(), hz: SystemInfo.frequency) else {
                     task.timeout = task.eventWait.pollEnd
                     if let due = task.process.fs.pollTimer { task.timeout = min(task.timeout ?? due, due) }
-                    task.state = .io
+                    task.state = .io(nil)
                     task.retry = true
                     return
                 }
@@ -1547,12 +1570,15 @@ struct Scheduler {
                     if let slot = task.timerRead ?? task.process.fs.timerSlot(r) {
                         if Filesystem.timerWait(slot, retain: task.timerRead == nil, deadline: &task.timeout) {
                             task.timerRead = slot
-                            task.state = .io
+                            task.state = .io(nil)
                             task.retry = true
                             return
                         }
                     } else if task.process.fs.shouldBlock(r) {
-                        task.state = .io
+                        // Capture the original wait channel before a peer
+                        // can close or replace the descriptor number.
+                        let pipe = task.process.fs.waitingOnPipe(r)
+                        task.state = .io(pipe ? (r.x8 == 3 || r.x8 == 120 ? .read : .write) : nil)
                         task.retry = true
                         return
                     }
@@ -1739,7 +1765,16 @@ struct Scheduler {
                 Filesystem.updateProcess(active, uid: task.process.credentials.realUID,
                                          gid: task.process.credentials.realGID, exited: exited)
             }
+            // CPU timers advance only with this process's charged ticks,
+            // across all of its threads. Never arm a wall-clock wakeup for
+            // a sleeping process. Post after restoring the slot so a signal
+            // can interrupt the syscall that just put the caller to sleep.
+            let user = task.processUsage.user
+            let virtual = task.virtualAlarm.expire(user)
+            let profile = task.profileAlarm.expire(user &+ task.processUsage.system)
             slots[active] = task
+            if virtual { post(26, to: active) } // SIGVTALRM
+            if profile { post(27, to: active) } // SIGPROF
             if jails.owners != 0 {
                 while let jid = jails.ownerExit() { terminateJail(jid) }
             }
@@ -2027,7 +2062,7 @@ extension Scheduler {
         t.timeout = 1
         clockFailure(&t)
         guard case .ready = t.state, t.timeout == nil else { return false }
-        t.state = .io
+        t.state = .io(nil)
         t.retry = true
         t.timeout = 1
         t.saved = SignalState.Mask(lo: 2)
@@ -2072,9 +2107,20 @@ extension Scheduler {
     // Scheduler operations cannot interleave with a guest CAS on one CPU.
     // The active task is never present in the parked peer table.
     private mutating func wake(_ pid: UInt64, _ key: UserMutex.Key, _ count: Int) -> Int {
-        guard peerBound > 0 else { return 0 }
         var found = 0
-        for i in 0..<peerBound where threads[i]?.pid == pid {
+        // Each process keeps one thread in its own slot. Include it for
+        // process-shared words even when no extra threads are allocated.
+        if key.shared {
+            for i in 0..<slots.count where i + 1 != pid {
+                guard case .umtx = slots[i]?.state, slots[i]?.umtx.key == key else { continue }
+                if found < count {
+                    slots[i]?.timeout = nil
+                    slots[i]?.state = .ready
+                }
+                found += 1
+            }
+        }
+        for i in 0..<peerBound where key.shared || threads[i]?.pid == pid {
             guard case .umtx = threads[i]?.state, threads[i]?.umtx.key == key else { continue }
             if found < count {
                 threads[i]?.timeout = nil
@@ -2227,7 +2273,7 @@ extension Scheduler {
 
     // A signal that races a wakeup must still interrupt a pending retry.
     // UMTX waiter accounting must finish in the owner's address space.
-    private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4) {
+    private static func interrupt(_ thread: inout Thread, errno: UInt64 = 4, restartIO: Bool = false) {
         // Delivery may run in the sender's VM. Preserve the original syscall
         // arguments and deadline until the sleeper can write its own rmtp.
         if errno == 4, case .timer(let deadline) = thread.state {
@@ -2282,6 +2328,17 @@ extension Scheduler {
             }
             if thread.umtx.key != nil {
                 thread.umtx.interrupt(errno)
+            } else if restartIO, thread.retry, thread.frame.x8 == 3 || thread.frame.x8 == 4 ||
+                          thread.frame.x8 == 120 || thread.frame.x8 == 121 {
+                // An I/O retry has transferred no bytes. Save the syscall
+                // instruction in the signal frame so sigreturn re-enters
+                // it with the original arguments after the handler runs.
+                #if arch(arm64)
+                thread.frame.pc -= 4 // svc
+                #else
+                thread.frame.pc -= 2 // syscall
+                #endif
+                thread.retry = false
             } else {
                 let direct = thread.frame.x8 == 244 || thread.frame.x8 == 429
                 let result: ResultCode = direct ? .value(errno) : .error(errno)

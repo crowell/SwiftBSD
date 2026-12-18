@@ -73,7 +73,7 @@ struct DeviceTreeTests {
 
         let parsed = DeviceTree.parse(tree.span)!
         precondition(parsed.ramBase == 0x1_00000000 && parsed.ramSize == 0x20000000)
-        precondition(parsed.uartBase == 0x09000000)
+        precondition(parsed.uartBase == 0x09000000 && !parsed.virtual)
         for n in 0..<tree.count {
             let prefix = Array(tree.prefix(n))
             precondition(DeviceTree.parse(prefix.span) == nil, "accepted truncation at \(n)")
@@ -107,7 +107,7 @@ struct DeviceTreeTests {
             blob += repeatElement(0xa5, count: (2 << 20) - blob.count)
             let machine = DeviceTree.parse(blob.span)!
             precondition(machine.ramBase == 0x40000000 && machine.ramSize == 0x20000000)
-            precondition(machine.uartBase == 0x09000000)
+            precondition(machine.uartBase == 0x09000000 && machine.virtual)
             print("QEMU virt device tree passed")
         }
     }

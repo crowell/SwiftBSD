@@ -199,16 +199,18 @@ enum Platform {
     #if arch(x86_64)
     static let machine: UInt16 = 62
     static let firmwareMemory = firmware_memory()
+    static var virtual: Bool { x86_tcg_features() != 0 }
     #else
     static let machine: UInt16 = 183
     // A lazy static initializer emits exclusive loads. HVF cannot execute
     // them before the MMU maps kernel data as normal memory. Parse once
-    // on the boot CPU and retain only the checked device tree RAM size.
-    nonisolated(unsafe) private static var detectedRAM: UInt64 = 0
-    static var firmwareMemory: UInt64 { unsafe detectedRAM }
+    // on the boot CPU and retain only validated firmware information.
+    nonisolated(unsafe) private static var detected: DeviceTree?
+    static var firmwareMemory: UInt64 { unsafe detected?.ramSize ?? 0 }
+    static var virtual: Bool { unsafe detected?.virtual == true }
     static func discover() -> DeviceTree? {
         let hardware = RAM.read(0x4000_0000, 2 << 20) { DeviceTree.parse($0) }
-        if let hardware { unsafe detectedRAM = hardware.ramSize }
+        unsafe detected = hardware
         return hardware
     }
 
@@ -1352,6 +1354,21 @@ enum UserSpace {
     }
     #endif
 
+    // Resolve a process-shared semaphore by tmpfs inode and byte offset.
+    // A private mapping, supervisor alias, disk cache or anonymous frame
+    // must never select another process's waiters by virtual address.
+    static func temporaryWord(_ va: UInt64) -> (index: Int, offset: UInt64)? {
+        guard va & 3 == 0, inTables(va, 4) else { return nil }
+        let backing = RAM.get(slot(va) + tableBytes)
+        let pa = backing & addressMask
+        guard backing & (external | 1) == (external | 1),
+              pa >= PackagePayload.base, pa < PackagePayload.end else { return nil }
+        let offset = Int(pa - PackagePayload.base)
+        let index = PackagePayload.index(at: offset)
+        guard index < DataVolume.fileCount, !DataVolume.slots.contains(index) else { return nil }
+        return (index, UInt64(offset - PackagePayload.offset(index)) + (va & mask))
+    }
+
     static func mapFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64, size: UInt64,
                         protection: UInt64, writable: Bool) -> Bool {
         let capacity: Int
@@ -1370,18 +1387,21 @@ enum UserSpace {
               protection <= 1 || (protection == 3 && writable),
               let limit = mappingLimit(address, length, replacing: false) else { return false }
         var va = address
-        // Prevent access to stale slot bytes after truncate or reuse.
-        // Never expose a writable partial page past EOF.
+        // A volatile slot is page-aligned, fully private to this inode,
+        // and never flushed. Clear the tail before exposing it, including
+        // after slot reuse. setSize clears any holes again on growth.
+        // Keep writable partial pages out of persistent snapshots.
         let rounded = limit - address
         let partial = rounded > size - offset
-        guard !partial || protection <= 1 else { return false }
+        let volatile = index < DataVolume.fileCount && !DataVolume.slots.contains(index)
+        guard !partial || volatile || protection <= 1 else { return false }
         let base = PackagePayload.base + UInt64(PackagePayload.offset(index)) + offset
         if partial { RAM.zero(base + size - offset, rounded - (size - offset)) }
         while va < limit {
             let pte = slot(va)
             bind(pte, base + (va - address), protection)
             let bits = RAM.get(pte + tableBytes) | external
-            let alias = writable && !partial ? bits : readProtected(bits)
+            let alias = writable && (!partial || volatile) ? bits : readProtected(bits)
             RAM.set(pte + tableBytes, alias)
             precondition(accountFile(alias, adding: true))
             va += page

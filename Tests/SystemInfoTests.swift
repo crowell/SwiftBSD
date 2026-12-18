@@ -8,7 +8,7 @@ struct UserFrame {
 }
 enum ResultCode: Equatable { case value(UInt64), error(UInt64) }
 
-enum Platform { static let firmwareMemory: UInt64 = 6 << 30 }
+enum Platform { static let virtual = false; static let firmwareMemory: UInt64 = 6 << 30 }
 
 private let counter = Mutex<UInt64>(50_000)
 private let canWait = Mutex(true)
@@ -89,7 +89,7 @@ struct SystemInfoTests {
             precondition(SystemInfo.call(r, uid: 1001) == .value(0))
             precondition(UserSpace.word(64) == 4 && UserSpace.word(128) == 0xffff_ffff_0000_0000)
         }
-        for (name, value) in [("user.localbase", "/usr/local\0"), ("vfs.root_mount_hold", "\0"),
+        for (name, value) in [("kern.vm_guest", "none\0"), ("user.localbase", "/usr/local\0"), ("vfs.root_mount_hold", "\0"),
                               ("kern.version", "FreeBSD 15.2-RELEASE (SwiftBSD)\0")] {
             precondition(SystemInfo.call(named(name)) == .value(0))
             precondition(UserSpace.read(128, UserSpace.word(64)) { $0.equals(value) } == true)

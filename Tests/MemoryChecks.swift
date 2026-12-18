@@ -122,6 +122,41 @@ enum MemoryChecks {
         data.clear(offset..<(offset + 8192))
     }
 
+    // libthr named semaphores occupy less than one page in tmpfs. Map
+    // the same word at distinct addresses and check both alias safety
+    // and that disk snapshots retain the stronger tail restriction.
+    private static func temporaryTail(initial: Int) {
+        let page: UInt64 = 4096
+        let va = AnonymousMemory.highStart
+        let alias = va + page
+        let index = DataVolume.slots.upperBound + 1
+        var data = PackagePayload()
+        let base = PackagePayload.offset(index)
+        data[base + 15] = 42
+        data[base + 16] = 43
+        data[base + 4095] = 44
+        data[base + 4096] = 45
+        guard !UserSpace.mapFile(DataVolume.fileCount, address: va, offset: 0, length: 16,
+                                 size: 16, protection: 3, writable: true),
+              UserSpace.mapFile(index, address: va, offset: 0, length: 16,
+                                size: 16, protection: 3, writable: true),
+              data[base + 15] == 42, data[base + 16] == 0, data[base + 4095] == 0,
+              data[base + 4096] == 45, UserSpace.fileBusy(index),
+              UserSpace.mapFile(index, address: alias, offset: 0, length: 16,
+                                size: 16, protection: 1, writable: false),
+              !UserSpace.change(alias, page, 3), !UserSpace.write(alias, 1, { $0[0] = 1 }),
+              UserSpace.write(va + 4, 1, { $0[0] = 0x33 }),
+              UserSpace.read(alias + 4, 1, { $0[0] }) == 0x33,
+              UserSpace.temporaryWord(va + 4)?.index == index,
+              UserSpace.temporaryWord(alias + 4)?.offset == 4,
+              UserSpace.temporaryWord(va + 1) == nil,
+              UserSpace.change(va, 2 * page, nil),
+              !UserSpace.fileBusy(index), UserSpace.temporaryWord(va) == nil,
+              UserSpace.availableFrames == initial
+        else { Console.failure("VM tmpfs shared tail") }
+        data.clear(base..<(base + 8192))
+    }
+
     // A mapped WAL index may move to an overlapping run while its
     // second block also has a read-only alias in a forked process.
     private static func mappedGrowth(initial: Int) {
@@ -420,6 +455,7 @@ enum MemoryChecks {
         residency(initial: initial)
         sharedObject(initial: initial)
         library(initial: initial)
+        temporaryTail(initial: initial)
         mappedGrowth(initial: initial)
         sparse(initial: initial)
         codeCache(initial: initial)

@@ -1576,7 +1576,8 @@ struct FSTests {
             child = parent
             child.onFork(empty: true)
             precondition(call(&child, 61, "/tmp/held") == .value(0))
-            precondition(call(&child, 137, "///") == .error(16))
+            precondition(call(&child, 137, "///") == .error(21))
+            precondition(call(&child, 10, "/") == .error(21))
             var peer = child
             peer.onFork()
             child.onExit()
@@ -1603,7 +1604,10 @@ struct FSTests {
         }
         let device = frame(559, 0xffff_ff9c, path(), 0o020600)
         precondition(fs.call(device, uid: 17) == .error(1))
-        precondition(fs.call(device) == .error(45))
+        precondition(fs.call(device) == .value(0))
+        precondition(fs.call(device) == .error(17))
+        precondition(fs.call(frame(5, path())) == .error(45))
+        precondition(fs.call(frame(10, path())) == .value(0))
         precondition(fs.call(frame(5, path())) == .error(2))
         precondition(fs.call(frame(132, path(), 0o600)) == .value(0))
         precondition(fs.call(frame(5, path(), 4), uid: 17) == .error(13))
@@ -1781,6 +1785,8 @@ struct FSTests {
         precondition(call(4, 6, 0, 8) == .error(14))
         precondition(call(4, 6, path("A"), 1) == .value(1))
         precondition(call(3, 5, 3000, 8) == .value(8) && word(3000, 8) == UserSpace.randomWord ^ 65)
+        precondition(call(3, 5, 3000, 4104) == .value(4104))
+        precondition(word(7096, 8) == UserSpace.randomWord)
         UserSpace.randomWord = 0
         precondition(call(3, 5, 3000, 1) == .error(5))
         precondition(call(3, 5, 0, 0) == .value(0))

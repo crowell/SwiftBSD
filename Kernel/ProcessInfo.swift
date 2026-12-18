@@ -31,12 +31,15 @@ struct ProcessInfo {
         }
     }
 
+    enum PipeWait { case read, write }
+
     struct Thread {
         let pid: UInt64
         let tid: UInt64
         let name: Command?
         let priority: UInt8 // relative to PRI_MIN_TIMESHARE
         let runnable: Bool
+        var pipeWait: PipeWait?
         var usage = Usage()
     }
     enum State: Equatable {
@@ -156,6 +159,17 @@ struct ProcessInfo {
             // ki_tdname holds 16 bytes plus NUL, the tail is in ki_moretdname.
             let name = thread.name ?? command
             for i in 0..<19 { put(i < 16 ? 394 + i : 502 + i - 16, UInt64(name[i]), 1) }
+            // ki_wmesg follows ki_tdname in the FreeBSD LP64 record.
+            if state == .sleeping, let reason = thread.pipeWait {
+                func message(_ label: String) {
+                    let name = label.utf8Span.span
+                    for i in 0..<name.count { put(411 + i, UInt64(name[i]), 1) }
+                }
+                switch reason {
+                case .read: message("piperd")
+                case .write: message("pipewr")
+                }
+            }
             for i in 0..<command.count where base + 447 + i < bytes.count {
                 bytes[base + 447 + i] = command[i]
             }

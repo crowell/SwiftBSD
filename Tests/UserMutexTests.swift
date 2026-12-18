@@ -6,7 +6,7 @@ struct UserFrame {
 }
 enum ResultCode: Equatable { case value(UInt64), error(UInt64) }
 
-enum Platform { static let firmwareMemory: UInt64 = 6 << 30 }
+enum Platform { static let virtual = false; static let firmwareMemory: UInt64 = 6 << 30 }
 
 private let counter = Mutex<UInt64>(50_000)
 func clock_ticks() -> UInt64 { counter.withLock { $0 } }

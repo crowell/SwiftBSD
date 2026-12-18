@@ -94,7 +94,7 @@ def verify_links(output):
             raise SystemExit(f"Missing or incomplete runtime linker trace for {path}")
 
 
-def run(argv, probes=THREADS, *, workers=0):
+def run(argv, probes=THREADS, *, workers=0, timeout=180):
     commands = [""]  # Accept /bin/sh at the single-user prompt.
     expected = [b"System halted"]
     extra = f" --threads{workers}" if workers else " enabled" if probes is FFCLOCK else ""
@@ -174,7 +174,7 @@ def run(argv, probes=THREADS, *, workers=0):
     script = ("\n".join(commands) + "\n").encode("ascii")
     output = bytearray()
     sent = login = False
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + timeout
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as guest:
         try:

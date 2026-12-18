@@ -1,12 +1,16 @@
 // Hold a full process table concurrently. All children must receive their
 // own alarm, including the highest bit of the kernel's pending timer mask.
 #include <sys/types.h>
+#include <sys/mman.h>
+#include <sys/umtx.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/user.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <semaphore.h>
+#include <time.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +80,43 @@ roundtrip(int stock)
     return 0;
 }
 
+// Verify a shared semaphore wakes through a different mapping, after
+// the inode has lost both its pathname and last open description.
+static int
+shared_sem(void)
+{
+    char name[] = "/tmp/sem-alias.XXXXXX";
+    size_t len = 2 * sizeof(sem_t);
+    int fd = mkstemp(name), status;
+    CHECK(fd >= 0 && unlink(name) == 0 && ftruncate(fd, len) == 0);
+    int prot = PROT_READ | PROT_WRITE, flags = MAP_SHARED | MAP_NOSYNC;
+    sem_t *a = mmap(NULL, len, prot, flags, fd, 0);
+    sem_t *b = mmap(NULL, len, prot, flags, fd, 0);
+    CHECK(a != MAP_FAILED && b != MAP_FAILED && a != b && close(fd) == 0);
+    CHECK(sem_init(a, 1, 0) == 0 && sem_init(a + 1, 1, 0) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        struct timespec end;
+        if (munmap(a, len) != 0 || clock_gettime(CLOCK_REALTIME, &end) != 0)
+            _exit(1);
+        end.tv_sec += 4;
+        _exit(sem_timedwait(b + 1, &end) == 0 ? 0 : 2);
+    }
+    CHECK(munmap(b, len) == 0);
+    for (int i = 0; i < 500 && !(a[1]._kern._count & USEM_HAS_WAITERS); i++)
+        usleep(1000);
+    CHECK(a[1]._kern._count & USEM_HAS_WAITERS);
+    CHECK(sem_post(a) == 0 && sem_post(a + 1) == 0);
+    // Posting the last waiter clears this bit before returning. A missed
+    // wake could otherwise go unnoticed when libc retries on timeout.
+    CHECK(!(a[1]._kern._count & USEM_HAS_WAITERS));
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    CHECK(sem_trywait(a) == 0 && sem_trywait(a + 1) == -1 && errno == EAGAIN);
+    CHECK(sem_destroy(a) == 0 && sem_destroy(a + 1) == 0 && munmap(a, len) == 0);
+    return 0;
+}
+
 int
 main(void)
 {
@@ -94,6 +135,7 @@ main(void)
     }
     CHECK(roundtrip(stock) == 0);
     CHECK(roundtrip(stock) == 0);
+    CHECK(shared_sem() == 0);
     puts("processes probe passed");
     return 0;
 }

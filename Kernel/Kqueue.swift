@@ -11,6 +11,7 @@ struct Kqueue {
         var eof = false
         var ready = false
         var revision: UInt64?
+        var detachedWriter = false
     }
     enum ProcessState { case live, exited(UInt16), missing, restricted }
     typealias ProcessProbe = (UInt64) -> ProcessState
@@ -66,6 +67,9 @@ struct Kqueue {
     }
     private var notes = InlineArray<64, Note?>(repeating: nil)
     private var cursor = 0
+    // Ready on registration precedes later wakeups, even when EV_RECEIPT
+    // returned only change acknowledgements in the registering call.
+    private var activated: UInt64 = 0
     private var id: UInt64 = 0
     private var owner: UInt64 = 0
 
@@ -108,6 +112,7 @@ struct Kqueue {
                 guard let event = pool.queues[index].notes[i]?.event,
                       event.ident == fd, event.filter == read || event.filter == write else { continue }
                 pool.queues[index].notes[i] = nil
+                pool.queues[index].activated &= ~(1 << i)
             }
         }
     }
@@ -194,6 +199,7 @@ struct Kqueue {
         if flags & Self.delete != 0 {
             guard let match else { return 2 }
             notes[match] = nil
+            activated &= ~(1 << match)
             return 0
         }
         let adding = flags & Self.add != 0
@@ -203,12 +209,15 @@ struct Kqueue {
         if adding {
             guard flags & 0x200 == 0 else { return 22 }
             note = Note(event: event)
-            note.event.flags &= Self.once | Self.clear | Self.dispatch | Self.add
+            note.event.flags &= Self.once | Self.clear | Self.dispatch | Self.receipt
             switch event.filter {
             case Self.read, Self.write:
                 guard event.ident < 0x8000_0000, let status = probe(Int(event.ident), event.filter == Self.write)
                 else { return 9 }
                 guard event.options == 0, flags & Self.clear == 0 || status.revision != nil else { return 45 }
+                if status.detachedWriter { return 32 } // EPIPE on a new write filter
+                if status.ready || status.eof { activated |= 1 << slot }
+                else { activated &= ~(1 << slot) }
             case Self.signal:
                 note.event.flags = (note.event.flags & ~Self.add) | Self.clear
                 note.event.data = notes[slot]?.event.data ?? 0
@@ -272,6 +281,7 @@ struct Kqueue {
                 note.reported = status.revision
             }
             if status.eof { event.flags |= 0x8000 }
+            if status.detachedWriter { event.flags |= once }
             event.data = status.data
         case signal:
             guard event.data != 0 else { return nil }
@@ -342,8 +352,18 @@ struct Kqueue {
         }
         wakeAt = wait.end
         let first = cursor
-        for offset in 0..<notes.count {
-            let i = (first + offset) % notes.count
+        let initial = activated
+        var offset = 0
+        while activated != 0 || offset < notes.count {
+            let i: Int
+            if activated != 0 {
+                i = activated.trailingZeroBitCount
+                activated &= activated - 1
+            } else {
+                i = (first + offset) % notes.count
+                offset += 1
+                if initial & (1 << i) != 0 { continue }
+            }
             guard var note = notes[i], note.enabled else { continue }
             if let event = Self.sample(&note, now, probe) {
                 guard event.store(r.x3 + n * 64) else { return .error(14) }

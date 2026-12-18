@@ -23,6 +23,7 @@ struct DeviceTree {
     let ramBase: UInt64
     let ramSize: UInt64
     let uartBase: UInt64
+    let virtual: Bool
 
     // Only direct children of the root use the physical address space.
     // Do not interpret register addresses behind a bus without translation.
@@ -55,6 +56,7 @@ struct DeviceTree {
         var propertiesAllowed = false
         var addressCells = false
         var sizeCells = false
+        var virtual = false
         var node = Node()
         var ram: Range<UInt64>?
         var uart: Range<UInt64>?
@@ -108,6 +110,11 @@ struct DeviceTree {
                     } else if bytes.matches("#size-cells\0", at: name, before: namesEnd) {
                         guard !sizeCells, length == 4, bytes.cell(value) == 2 else { return nil }
                         sizeCells = true
+                    } else if bytes.matches("compatible\0", at: name, before: namesEnd) {
+                        // This is QEMU virt's machine compatibility string.
+                        for i in value..<limit where i == value || bytes[i - 1] == 0 {
+                            if bytes.matches("linux,dummy-virt\0", at: i, before: limit) { virtual = true }
+                        }
                     }
                 } else if depth == 2 {
                     if bytes.matches("reg\0", at: name, before: namesEnd) {
@@ -133,7 +140,7 @@ struct DeviceTree {
                 guard cursor == end, depth == 0, let ram, let uart,
                       !ram.overlaps(uart) else { return nil }
                 return DeviceTree(ramBase: ram.lowerBound, ramSize: ram.upperBound - ram.lowerBound,
-                                  uartBase: uart.lowerBound)
+                                  uartBase: uart.lowerBound, virtual: virtual)
             default: return nil
             }
         }

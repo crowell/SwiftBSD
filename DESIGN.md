@@ -340,8 +340,10 @@ are routed to the matching controlling terminal and foreground process group.
 Kqueue supports descriptor, user, relative timer and process exit events.
 Exit notes capture a wait status before PID reuse and can also attach to
 a zombie. Reading a note leaves the child's wait status intact. Eventfd provides
-shared counter and semaphore modes. Interval timers currently support
-ITIMER_REAL. Alternate signal stacks and CPU contexts are per thread.
+shared counter and semaphore modes. ITIMER_REAL uses wall time. ITIMER_VIRTUAL
+and ITIMER_PROF advance at scheduler boundaries using accumulated process
+user time and total CPU time respectively. Alternate signal stacks and CPU
+contexts are per thread.
 Both libthr and the signal machinery run on one CPU.
 
 The resource limits below describe the ordinary profiles. Xfce has 256

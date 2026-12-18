@@ -15,8 +15,46 @@
     }                                                                  \
 } while (0)
 
-static volatile sig_atomic_t seen;
-static void tick(int sig) { if (sig == SIGALRM) ++seen; }
+static volatile sig_atomic_t seen, user_ticks, profile_ticks;
+static void
+tick(int sig)
+{
+    if (sig == SIGALRM) ++seen;
+    if (sig == SIGVTALRM) ++user_ticks;
+    if (sig == SIGPROF) ++profile_ticks;
+}
+
+static int
+cpu_timers(void)
+{
+    struct itimerval timer = { { 0, 25000 }, { 0, 120000 } }, old, off = {0};
+    struct sigaction sa = { .sa_handler = tick };
+    struct timespec start, now;
+    sigemptyset(&sa.sa_mask);
+    CHECK(sigaction(SIGVTALRM, &sa, NULL) == 0 && sigaction(SIGPROF, &sa, NULL) == 0);
+    CHECK(setitimer(ITIMER_VIRTUAL, &timer, &old) == 0 && !timerisset(&old.it_value));
+    CHECK(setitimer(ITIMER_PROF, &timer, &old) == 0 && !timerisset(&old.it_value));
+    // Sleeping longer than the initial interval must not consume CPU time.
+    CHECK(usleep(180000) == 0 && user_ticks == 0 && profile_ticks == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0)
+        _exit(getitimer(ITIMER_VIRTUAL, &old) || timerisset(&old.it_value) ||
+            getitimer(ITIMER_PROF, &old) || timerisset(&old.it_value));
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    do {
+        for (volatile unsigned i = 0; i < 65536; ++i) {}
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+        CHECK(now.tv_sec - start.tv_sec < 8);
+    } while (user_ticks < 2 || profile_ticks < 2);
+    CHECK(setitimer(ITIMER_VIRTUAL, &off, &old) == 0 && timerisset(&old.it_interval));
+    CHECK(getitimer(ITIMER_VIRTUAL, &old) == 0 && !timerisset(&old.it_value));
+    CHECK(setitimer(ITIMER_PROF, &off, &old) == 0 && timerisset(&old.it_interval));
+    CHECK(getitimer(ITIMER_PROF, &old) == 0 && !timerisset(&old.it_value));
+    return 0;
+}
 
 static int
 arm(void)
@@ -92,6 +130,7 @@ int main(void)
     CHECK(alarm(5) == 0);
     CHECK(alarm(0) > 0);
     CHECK(interrupted() == 0);
+    CHECK(cpu_timers() == 0);
     puts("alarm probe passed");
     return 0;
 }

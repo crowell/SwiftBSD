@@ -1,5 +1,6 @@
-// ITIMER_REAL belongs to the process, independent of the active libthr
-// thread. Its absolute deadline survives exec. Fork creates a disarmed timer.
+// Process interval timers use absolute deadlines in the selected clock:
+// wall ticks for REAL, user ticks for VIRTUAL, user + system ticks for PROF.
+// Exec preserves the timers. Fork creates a disarmed set.
 struct IntervalTimer {
     private(set) var deadline: UInt64?
     private var interval: UInt64 = 0
@@ -14,9 +15,10 @@ struct IntervalTimer {
 
     mutating func call(_ r: UserFrame, now: UInt64, hz: UInt64) -> ResultCode {
         let kind = r.x0 & 0xffff_ffff
-        guard kind <= 2 else { return .error(22) }
-        guard kind == 0 else { return .error(45) } // no CPU-time timers yet
         guard hz >= 1000 && hz <= 16_000_000_000 else { return .error(5) }
+        // kern_setitimer rounds nonzero CPU timers up to at least one
+        // profiling tick (1 ms). Do not shorten longer intervals.
+        let minimum = kind == 0 ? 0 : (hz + 999) / 1000
         let previous = interval
         let remaining = max(deadline ?? now, now) - now
         let out = r.x8 == 86 ? r.x1 : r.x2
@@ -29,9 +31,9 @@ struct IntervalTimer {
                 deadline = nil
                 interval = 0
             } else {
-                guard let period else { return .error(22) }
-                deadline = now + duration
-                interval = period
+                guard let period, minimum <= UInt64.max - now else { return .error(22) }
+                deadline = now + max(duration, minimum)
+                interval = period == 0 ? 0 : max(period, minimum)
             }
             if out == 0 { return .value(0) }
         }

@@ -498,6 +498,7 @@ struct SystemInfo {
         case maxProc = 0x10006, maxFiles = 0x10007, argMax = 0x10008, groups = 0x10012
         case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
+        case guest = 0x1040a
         case swapTotal = 0x20400, swapCount = 0x20401, swapInfo = 0x20402, firstSwap = 0x204020000
         case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
         case mac = 0x0400_0401, macVersion = 0x0400_0401_0400, macLabeled = 0x0400_0401_0401
@@ -576,6 +577,7 @@ struct SystemInfo {
         func withName<T>(_ body: (String) -> T) -> T {
             switch self {
             case .console: body("kern.console")
+            case .guest: body("kern.vm_guest")
             #if MAC_BIBA
             case .biba: body("security.mac.biba")
             case .bibaEnabled: body("security.mac.biba.enabled")
@@ -714,6 +716,7 @@ struct SystemInfo {
             if name.equals("security.mac.labeled") { return .macLabeled }
             if name.equals("kern.arandom") { return .random }
             if name.equals("kern.console") { return .console }
+            if name.equals("kern.vm_guest") { return .guest }
             if name.equals("kern.securelevel") { return .secureLevel }
             if Key.ostype.withName({ name.equals($0) }) { return .ostype }
             if Key.release.withName({ name.equals($0) }) { return .release }
@@ -944,6 +947,9 @@ struct SystemInfo {
             let result = reply(min(space, 256)) { complete = random(&$0) }
             return complete ? result : .error(5)
         case .console: return string("ttyu0,/ttyu0,")
+        case .guest:
+            if Platform.virtual { return string("generic") }
+            return string("none")
         #if FFCLOCK
         case .ffclock: return number(1)
         case .ffclockVersion: return number(2)

@@ -121,17 +121,19 @@ expectations.
 Run `make fetch-atf` once to verify both releases of FreeBSD's `tests.txz`
 against pinned checksums. Run `make check-atf` to boot both SwiftBSD
 package kernels and both GENERIC kernels and run selected unmodified
-libc and libthr ATF executables. Append `ACCEL=hvf` for Apple silicon and
+libc, libthr, librt and sys/kern ATF executables. Append `ACCEL=hvf` for Apple silicon and
 `REFERENCE_FLAGS=--fetch` to allow the first reference media download.
 The harness invokes the programs directly and checks each ATF result
-file and exit status. It reports the known FreeBSD PR 211802 expected
-failure separately. Skips and unexpected failures fail the suite. The
+file and exit status. It counts the known FreeBSD PR 211802 mutex
+failure separately. The GENERIC UFS run also recognizes the upstream
+getdirentries invalid-offset expected failure. SwiftBSD must pass that
+case. Skips and unexpected failures fail the suite. The
 complete Kyua suite is outside this selection.
 
 ## What the syscall tests cover
 
 `make check-native` requires all 414 slots to appear in the combined
-diagnostic guests, then boots stock FreeBSD with the 87 identical
+diagnostic guests, then boots stock FreeBSD with the 89 identical
 programs from the ABI, local IPC, SCTP and pthread volumes.
 
 `make check-reference` runs the ABI probes, the pthread workload and four
@@ -157,7 +159,7 @@ single probe can use many calls, and a successful return can still hide an
 untested error path.
 
 On December 17, `make observe-all` exercised all 414 native FreeBSD 15.2
-slots on both architectures. It combines the 81-program ABI image with
+slots on both architectures. It combines the 83-program ABI image with
 local IPC and SCTP boots, including the stock logging service. All programs
 must pass before a report is accepted. The gate measures entry coverage.
 It records the two indirect traps separately from their decoded operations
@@ -211,11 +213,11 @@ comparison. That test does not run Xfce.
 
 | Area | Exercised behavior and limits |
 | --- | --- |
-| Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Volatile mounts support extended attributes, POSIX.1e ACLs, hard links, FIFOs and handle-based links. Handles require root. Hard links require owner or root. Descriptor execution is limited to ELF files. Chroot confines pathname and interpreter lookup. |
+| Files and execution | Range copies, descriptor-relative paths, extended attributes, handle lookup and execution by descriptor. Volatile mounts support extended attributes, POSIX.1e ACLs, hard links, FIFOs, device node metadata and handle-based links. Device nodes created outside devfs return EOPNOTSUPP on open. Handles require root. Hard links require owner or root. Descriptor execution is limited to ELF files. Chroot confines pathname and interpreter lookup. |
 | Event queues | `EVFILT_SIGNAL` counts posted signals including ignored and blocked signals. `EVFILT_PROC` supports `NOTE_EXIT` with wait status, including children already in the zombie state. Fork tracking, exec and reap notifications remain unsupported. |
 | SCTP | Four system calls support IPv4 loopback one-to-many sockets, association discovery, record delivery and peeloff in network profiles. Limits include 12 associations, 10 streams and 16 shared 4 KiB records. No external SCTP packets, multihoming or partial reliability. The stock comparison loads `sctp.ko`. |
 | Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover legacy thread creation, atomic credential changes and timer profiling. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
-| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. System V supports eight segments and eight attachments per process. The package desktop supports 128 POSIX shared memory objects. Both kinds grow within the physical frame budget there. Other profiles limit each object to 8 MiB and support 16 POSIX objects. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
+| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. On package kernels, process-shared semaphores mapped through volatile files use inode generation and byte offset, including across different virtual addresses. System V supports eight segments and eight attachments per process. The package desktop supports 128 POSIX shared memory objects. Both kinds grow within the physical frame budget there. Other profiles limit each object to 8 MiB and support 16 POSIX objects. A mapped object cannot shrink. `SOCK_SEQPACKET` pairs support explicit record endings. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
 | Machine-specific operations | amd64 reads and sets per-thread FS and GS bases, including signal return and fork. ARM64 `sysarch(ARM64_GUARD_PAGE)` enforces branch targets on BTI-capable CPUs across fork and protection changes. SwiftBSD leaves the BTI auxiliary-vector bit clear. SVE state is unsupported and `ARM64_GET_SVE_VL` returns `EINVAL`. |
 | Cooperative tracing | Single-threaded children may opt in with `PT_TRACE_ME`. A parent can observe stops with waitpid and pdwait, query thread IDs and exec masks, continue or detach. Descriptor tracing requires `PD_PTRACE_CAP` and `CAP_PTRACE`. Attaching to running processes, memory or register access, stepping and signal injection remain unsupported. |
 | User tracing | A process can use `ktrace` to enable and clear its own `KTRFAC_USER` records. The `utrace` probe checks FreeBSD version 1 headers, thread IDs, exact payloads and error handling. Other facilities, inherited traces, tracing another process and clearing all users of a trace file remain unsupported. |

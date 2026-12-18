@@ -35,6 +35,26 @@ main(void)
     int dir = open(".", O_RDONLY | O_DIRECTORY);
     CHECK(dir >= 0 && signal(SIGPIPE, SIG_IGN) != SIG_ERR);
     umask(0027);
+    CHECK(mknodat(dir, "device", S_IFCHR | 0666, (dev_t)-1) == -1 && errno == EINVAL);
+    CHECK(mknodat(dir, "device", S_IFREG | 0666, 0) == -1 && errno == EINVAL);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0)
+        _exit(setuid(65534) || mknodat(dir, "device", S_IFCHR, (dev_t)-1) != -1 || errno != EPERM);
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    for (int i = 0; i < 2; ++i) {
+        mode_t type = i ? S_IFBLK : S_IFCHR;
+        dev_t number = 0x123456789abcULL + i;
+        CHECK(mknodat(dir, "device", type | 06777, number) == 0);
+        CHECK(mknod("device", type, 0) == -1 && errno == EEXIST);
+        CHECK(link("device", "alias") == 0 && unlink("device") == 0);
+        CHECK(open("alias", O_RDONLY | O_NONBLOCK) == -1 && errno == EOPNOTSUPP);
+        CHECK(truncate("alias", 1) == 0 && stat("alias", &st) == 0);
+        CHECK(st.st_mode == (type | 06750) && st.st_rdev == number && st.st_size == 0);
+        CHECK(unlink("alias") == 0);
+    }
+    CHECK(unlink("/") == -1 && errno == EISDIR);
+    CHECK(rmdir("/") == -1 && errno == EISDIR);
     CHECK(mkfifo("queue", 0666) == 0);
     CHECK(stat("queue", &st) == 0 && S_ISFIFO(st.st_mode) && (st.st_mode & 0777) == 0640);
     CHECK(mkfifoat(dir, "queue", 0600) == -1 && errno == EEXIST);

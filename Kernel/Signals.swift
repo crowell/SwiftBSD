@@ -182,6 +182,20 @@ struct SignalState {
         saved = nil
     }
 
+    private var nextSignal: UInt64 {
+        let lo = all.lo & ~block.lo
+        let forced = lo & Mask.unmaskable
+        let next = forced == 0 ? lo : forced
+        return UInt64(next != 0 ? next.trailingZeroBitCount + 1 :
+                      (all.hi & ~block.hi).trailingZeroBitCount + 65)
+    }
+
+    var restartsIO: Bool {
+        guard ready else { return false }
+        let action = actions[Int(nextSignal - 1)]
+        return action.handler > 1 && action.flags & 2 != 0 // SA_RESTART
+    }
+
     // Count a caught signal only after installing its user frame. A deferred
     // or ignored signal, trace stop or default action does not run a handler.
     enum Delivery { case none, caught, action(UInt16) }
@@ -201,10 +215,7 @@ struct SignalState {
                     return .none
                 }
             }
-            let forced = lo & Mask.unmaskable
-            let next = forced == 0 ? lo : forced
-            let signal = UInt64(next != 0 ? next.trailingZeroBitCount + 1 :
-                               (all.hi & ~block.hi).trailingZeroBitCount + 65)
+            let signal = nextSignal
             let notice = take(signal)
             // A cooperative trace stop consumes this delivery. The supported
             // PT_CONTINUE and PT_DETACH requests both suppress the signal.

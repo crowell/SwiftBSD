@@ -228,6 +228,7 @@ struct ProcessInfoTests {
                                        faults: 37, signals: 9, voluntary: 4, involuntary: 5)
         rows[16]!.children = .init(userUS: 3_750_000, systemUS: 750_000, faults: 23)
         peer!.usage = .init(userUS: 500, faults: 7, signals: 2)
+        peer!.pipeWait = .read
         precondition(query(1, 3) == .value(0) && UserSpace.word(32) == 1088)
         precondition(query(0) == .value(0) && UserSpace.word(32) == 5 * 1088)
         request.x2 = 64
@@ -237,6 +238,11 @@ struct ProcessInfoTests {
         precondition(UserSpace.word(64 + 1088 + 604) & 0xffff_ffff == 0x3d3d3d03)
         precondition(UserSpace.word(64 + 1088 + 388) & 255 == 3)
         precondition(UserSpace.word(64 + 1088 + 394) == 0x4847464544434241)
+        precondition(UserSpace.word(64 + 411) == 0)
+        precondition(UserSpace.word(64 + 1088 + 411) == 0x647265706970) // piperd
+        peer!.pipeWait = .write
+        precondition(query(17, 3) == .value(0))
+        precondition(UserSpace.word(64 + 1088 + 411) == 0x727765706970) // pipewr
         precondition(UserSpace.word(64 + 1088 + 502) & 0xffff_ffff == 0x535251)
         precondition(UserSpace.word(64 + 256) == 131072 && UserSpace.word(64 + 264) == 16)
         precondition(UserSpace.word(64 + 280) == 4 && UserSpace.word(64 + 288) == 1)

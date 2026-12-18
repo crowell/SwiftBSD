@@ -6,14 +6,17 @@ struct UserMutex {
     struct Key: Equatable {
         fileprivate let address: UInt64
         fileprivate let queue: Queue
+        private let generation: UInt64
+        var shared: Bool { generation != 0 }
         init(_ address: UInt64) { self.init(address, .word) }
-        fileprivate init(_ address: UInt64, _ queue: Queue) {
+        fileprivate init(_ address: UInt64, _ queue: Queue, generation: UInt64 = 0) {
             self.address = address
+            self.generation = generation
             self.queue = queue
         }
     }
 
-    // Return the number of blocked peers in this address space BEFORE
+    // Return the number of blocked peers for this key BEFORE
     // waking up to 'count' of them. A count of zero is a query.
     typealias Wake = (Key, Int) -> Int
     private(set) var key: Key?
@@ -150,7 +153,17 @@ struct UserMutex {
         guard let pair = Self.read(address, 8) else { return .error(14) }
         let legacy = op < 23 // _usem has a separate waiter flag
         if legacy && Self.read(address + 8) == nil { return .error(14) }
-        let token = Key(address, .semaphore)
+        var token = Key(address, .semaphore)
+        #if PACKAGES
+        // USYNC_PROCESS_SHARED on _usem2. A fresh generation prevents
+        // stale waits from matching a reused tmpfs slot after munmap.
+        if !legacy, (pair >> 32) & 1 != 0, let file = UserSpace.temporaryWord(address) {
+            guard UserSpace.accessible(address, 4, writing: true) else { return .error(14) }
+            let generation = Filesystem.temporaryGeneration(file.index)
+            guard generation != 0 else { return .error(12) }
+            token = Key(file.offset, .semaphore, generation: generation)
+        }
+        #endif
         let count = legacy ? pair >> 32 : pair & 0x7fff_ffff
         if op == 19 || op == 23 {
             // libc decrements the count itself, including after a wake.
