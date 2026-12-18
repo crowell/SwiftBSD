@@ -106,6 +106,28 @@ class DesktopTests(unittest.TestCase):
                 self.assertIn("virtio-mmio.force-legacy=true", cmd)
             self.assertIn("user,id=net0", command(args, Path("."), disk, interactive=True))
 
+    def test_amd64_controllers(self):
+        command = runpy.run_path(str(desktop_boot.ROOT / "Arch/uefi/smoke-packages.py"))["command"]
+        disk = Path("private.qcow2")
+        for name, device in (("ahci", "ide-hd,bus=ahci.0"), ("nvme", "nvme,addr=0x05")):
+            args = desktop_boot.options("amd64", None, "qemu", Path("fw"), disk, "tcg",
+                                        "qcow2", controller=name)
+            for interactive in (False, True):
+                with self.subTest(controller=name, interactive=interactive):
+                    cmd = command(args, Path("."), disk, interactive=interactive)
+                    self.assertIn(device + ",drive=storage,serial=IntelTestDisk,bootindex=1", cmd)
+                    self.assertEqual("ich9-ahci,id=ahci,addr=0x05" in cmd, name == "ahci")
+                    self.assertIn("if=none,id=storage,format=qcow2,file=private.qcow2", cmd)
+                    self.assertIn("virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0", cmd)
+                    self.assertNotIn("virtio-blk", " ".join(map(str, cmd)))
+            args.arm64 = True
+            with self.assertRaises(ValueError):
+                command(args, Path("."), disk)
+            args.arm64 = False
+            args.installed = None
+            with self.assertRaises(ValueError):
+                command(args, Path("."), disk)
+
 
 if __name__ == "__main__":
     unittest.main()

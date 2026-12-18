@@ -22,6 +22,11 @@ def command(args, work, disk=None, *, interactive=False, online=False, insert=Fa
         raise ValueError("QEMU drive paths cannot contain commas")
     single = getattr(args, "iso", False)
     installed = getattr(args, "installed", None)
+    controller = getattr(args, "controller", "virtio")
+    if controller not in ("virtio", "ahci", "nvme"):
+        raise ValueError("Unknown disk controller")
+    if controller != "virtio" and (args.arm64 or not installed):
+        raise ValueError("AHCI and NVMe require an installed amd64 desktop")
     if installed:
         boot = []
     elif not single:
@@ -43,7 +48,15 @@ def command(args, work, disk=None, *, interactive=False, online=False, insert=Fa
     serial = "SwiftBSD-data" if args.system else "SwiftBSD-pkg3"
     options = "bootindex=1" if single else "serial=" + serial
     if installed:
-        options = "serial=SwiftBSD-root,bootindex=1"
+        serial = "SwiftBSD-root" if controller == "virtio" else "IntelTestDisk"
+        options = f"serial={serial},bootindex=1"
+    if controller == "ahci":
+        # Keep the desktop's low RAM layout. The pc machine needs
+        # an explicit AHCI controller alongside its built-in IDE.
+        storage += ["-device", "ich9-ahci,id=ahci,addr=0x05"]
+        device = "ide-hd,bus=ahci.0"
+    elif controller == "nvme":
+        device = "nvme,addr=0x05"
     storage += ["-device", device + ",drive=storage," + options]
     display_mode = [] if interactive else ["-display", "none"]
     control = (["-serial", "stdio"] if args.system or interactive else
@@ -268,7 +281,15 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                 expected = {"ufs": b"UFS2", "zfs": b"ZFS"}
                 if not source or (args.fs and source[1] != expected[args.fs]):
                     raise RuntimeError("expected native UFS2/ZFS boot")
-                mount = (b"Mounted /dev/vtbd0p2 on / (ufs," if source[1] == b"UFS2" else
+                controller = getattr(args, "controller", "virtio")
+                driver, label = {"virtio": (b"vtbd", None), "ahci": (b"ada", b"AHCI SATA"),
+                                 "nvme": (b"nda", b"NVMe")}[controller]
+                if label:
+                    marker = label + b" boot controller "
+                    if marker not in console.log:
+                        raise RuntimeError(f"missing {controller} driver after EFI exit")
+                    print("PASS", next(line.decode() for line in console.log.splitlines() if marker in line))
+                mount = (b"Mounted /dev/" + driver + b"0p2 on / (ufs," if source[1] == b"UFS2" else
                          b"Mounted zroot/ROOT/default on / (zfs,")
                 if mount + b" read/write)" not in console.log:
                     raise RuntimeError("missing writable native root mount")

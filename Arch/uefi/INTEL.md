@@ -1,8 +1,9 @@
 # Intel AHCI and NVMe root disks
 
-The amd64 native login kernel has polled AHCI and NVMe block drivers for
-the disk selected by FreeBSD's EFI boot loader. Both drivers have been
-tested in QEMU on Q35. **Physical Intel PCs have not been verified.**
+The amd64 native login and Xfce kernels have polled AHCI and NVMe block
+drivers for the disk selected by FreeBSD's EFI boot loader. Tests use QEMU
+Q35 for the console and QEMU PC for Xfce. **Physical Intel PCs have not
+been verified.**
 Use a disposable test machine, back up your data and disconnect unrelated
 storage before testing. Installing erases the selected disk.
 
@@ -34,6 +35,47 @@ After booting again, run `cat /root/pc-storage-test`. The
 [filesystem limits](BSDINSTALL.md#persistence-tests-and-limits) still
 apply. AHCI and NVMe provide disk access only. Native network adapters,
 USB keyboard support after firmware exit and GPUs are separate concerns.
+
+## Installed Xfce in QEMU
+
+Use an [installed amd64 desktop disk](BSDINSTALL.md#amd64-under-qemu).
+Choose `--controller ahci` for ICH9 SATA or `--controller nvme` for NVMe.
+The default remains virtio. The desktop VM keeps its virtual framebuffer,
+virtio network adapter and 6 GiB RAM layout. This tests the disk drivers
+with the full desktop workload. Physical graphics and networking still
+require separate hardware support.
+
+The following test boots a private overlay twice. It checks the controller
+after EFI exit and the read/write root mount, opens Dillo and Xfce Terminal,
+installs packages from a local test repository and checks persistence.
+Use `--fs zfs` with a ZFS image.
+
+```sh
+python3 -B Tools/distribution/desktop_boot.py --arch amd64 \
+  --controller ahci --test --fs ufs SwiftBSD-amd64-ufs.raw
+```
+
+To verify persistence independently, run the same desktop workload on a
+private copy, then mount the resulting root in a stock FreeBSD VM. FreeBSD
+checks the home file, the SQLite package database and the installed
+executable. This test uses virtio for the FreeBSD verification step.
+
+```sh
+python3 -B Tests/installed_desktop.py --arch amd64 --fetch \
+  --controller nvme --fs zfs SwiftBSD-amd64-zfs.raw
+```
+
+To start Xfce with outbound IPv4 and **write directly to the named VM
+disk image**, omit the test flags. Shut down cleanly from Xfce Terminal
+with `/sbin/reboot -pq`.
+
+```sh
+python3 -B Tools/distribution/desktop_boot.py --arch amd64 \
+  --controller nvme SwiftBSD-amd64-ufs.raw
+```
+
+In the packaged desktop folder, pass the same controller option to the
+launcher, for example `"./Start amd64 UFS.command" --controller nvme`.
 
 ## How the kernel selects a disk
 

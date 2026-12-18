@@ -71,11 +71,15 @@ def main():
     parser.add_argument("--arch", choices=("arm64", "amd64"), required=True)
     parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
     parser.add_argument("--accel", choices=("hvf", "tcg"))
+    parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio",
+                        help="SwiftBSD disk controller (AHCI and NVMe are amd64 only)")
     parser.add_argument("--online", action="store_true", help="use quarterly instead of the offline test packages")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--links", action="store_true", help="check replacement, hardlinks, symlinks and chmod")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
+    if args.arch != "amd64" and args.controller != "virtio":
+        parser.error("AHCI and NVMe require --arch amd64")
     source = args.image.resolve(strict=True)
     fmt = boot.disk_format(source)
     runtime = boot.runtime(args.arch, firmware=os.getenv("QEMU_FIRMWARE"), accel=args.accel)
@@ -94,7 +98,8 @@ def main():
         if disk.samefile(source):
             raise ValueError("Expected independent disk copy")
         disk.chmod(0o600)
-        profile = desktop_boot.options(args.arch, args.fs, qemu, firmware, disk, accel, "raw")
+        profile = desktop_boot.options(args.arch, args.fs, qemu, firmware, disk, accel, "raw",
+                                       controller=args.controller)
         profile.test_online = args.online
         profile.inspect_disk = True
         profile.check_links = args.links
