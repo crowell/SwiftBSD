@@ -1,6 +1,6 @@
 import Foundation
 
-// Run only on the disposable, unpartitioned pool created by zfs_write.py.
+// Run only on the disposable, unpartitioned pools created by zfs_write.py.
 private final class Disk {
     private let file: FileHandle
     let sectors: UInt64 = 4 << 21
@@ -11,11 +11,11 @@ private final class Disk {
     var blank: UInt64?
     var flushes = 0
 
-    init() throws {
-        let url = URL(fileURLWithPath: "swiftwrite.img")
+    init(_ name: String = "swiftwrite.img") throws {
+        let url = URL(fileURLWithPath: name)
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         precondition(attrs[.type] as? FileAttributeType == .typeRegular)
-        file = try FileHandle(forUpdating: url)
+        file = name == "swiftwrite.img" ? try FileHandle(forUpdating: url) : try FileHandle(forReadingFrom: url)
         let length = try file.seekToEnd()
         precondition(length == sectors * 512)
     }
@@ -463,6 +463,60 @@ struct ZFSWriteTests {
         precondition(visits == 2)
     }
 
+    // Bytewise ZAP names and intent keys must preserve both canonical
+    // forms. Compare raw bytes even in the test since Swift Strings
+    // consider the first two names equal.
+    private static let folder = "/root/資料"
+    private static let names = ["café", "cafe\u{301}", "CAFÉ", String(repeating: "界", count: 85)]
+    private static func unicodeNames(_ disk: Disk) {
+        var pool = disk.open()!
+        let seed = "/root/源".utf8Span.span
+        let count = disk.written.count
+        let invalid: [[UInt8]] = [[0x80], [0xc0, 0xaf], [0xe2, 0x82], [0xed, 0xa0, 0x80],
+                                  [0xf4, 0x90, 0x80, 0x80], Array(names[3].utf8) + [0x61]]
+        for suffix in invalid {
+            let path = Array("/root/".utf8) + suffix
+            precondition(pool.create(path.span, mode: 0o644, uid: 0, gid: 0,
+                                     read: disk.read, write: disk.write, flush: disk.flush) == nil)
+            precondition(!pool.link(seed, to: path.span, read: disk.read, write: disk.write, flush: disk.flush))
+            precondition(!pool.rename(seed, to: path.span, read: disk.read, write: disk.write, flush: disk.flush))
+        }
+        precondition(pool.writable && disk.written.count == count)
+        precondition(pool.mkdir(folder.utf8Span.span, mode: 0o755, uid: 0, gid: 0,
+                                read: disk.read, write: disk.write, flush: disk.flush) != nil)
+        for name in names {
+            let path = folder + "/" + name
+            let file = pool.create(path.utf8Span.span, mode: 0o644, uid: 0, gid: 0, read: disk.read,
+                                   write: disk.write, flush: disk.flush)!
+            precondition(pool.write(file, offset: 0, from: name.utf8Span.span, read: disk.read,
+                                    write: disk.write, flush: disk.flush))
+        }
+        let moved = "/root/資料/移動".utf8Span.span
+        precondition(pool.rename(seed, to: moved, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.link(moved, to: "/root/資料/📚".utf8Span.span,
+                               read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.symlink("/root/資料/参照".utf8Span.span, target: "移動".utf8Span.span,
+                                  uid: 0, gid: 0, read: disk.read, write: disk.write, flush: disk.flush) != nil)
+    }
+
+    private static func verifyUnicode(_ disk: Disk, _ original: ZFS) {
+        var pool = original
+        precondition(pool.info("/root/源".utf8Span.span, read: disk.read) == nil)
+        let moved = pool.info("/root/資料/移動".utf8Span.span, read: disk.read)!
+        let alias = pool.info("/root/資料/📚".utf8Span.span, read: disk.read)!
+        precondition(moved.links == 2 && moved.object == alias.object)
+        precondition(disk.contents("/root/資料/📚", pool) == Array("seed\n".utf8))
+        for name in names {
+            precondition(disk.contents(folder + "/" + name, pool) == Array(name.utf8))
+        }
+        var entries = Set((names + ["移動", "📚", "参照"]).map { Array($0.utf8) })
+        precondition(pool.visit(in: folder.utf8Span.span, read: disk.read) { name, _ in
+            precondition(entries.remove((0..<name.count).map { name[$0] }) != nil)
+            return true
+        })
+        precondition(entries.isEmpty)
+    }
+
     // Reconstruct overlapping writes across 64-byte bitmap words,
     // 64 KiB index buckets and the final bytes of the caller's span.
     // Compare against a byte model both before and after stock replay.
@@ -505,11 +559,20 @@ struct ZFSWriteTests {
         let disk = try Disk()
         switch CommandLine.arguments[1] {
         case "write":
+            // Same geometry and no bootfs on any of the control pools.
+            // utf8only by itself leaves names bytewise comparable.
+            let supported = try Disk("utf8only.img")
+            precondition(supported.open() != nil)
+            for name in ["normalized.img", "insensitive.img"] {
+                let unsupported = try Disk(name)
+                precondition(unsupported.open() == nil)
+            }
             change(disk)
             move(disk)
             links(disk)
             hardLinks(disk)
             moveTree(disk)
+            unicodeNames(disk)
             large(disk)
         case "retire":
             // OpenZFS replay advanced the TXG, retired the original chain
@@ -545,6 +608,7 @@ struct ZFSWriteTests {
         verifyLinks(disk, pool)
         verifyHardLinks(disk, pool)
         verifyTree(disk, pool)
+        verifyUnicode(disk, pool)
         verifyLarge(disk, pool)
         print("Swift ZFS contents verified, txg", pool.txg)
     }

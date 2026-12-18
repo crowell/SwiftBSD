@@ -96,6 +96,13 @@ struct ZFS {
         let ds = ZFSPointer(dataset.raw.span, dataset.bonus + 128)
         guard let meta = ZFSNode.objectSet(ds, kind: 2, on: disk, read: read),
               let master = meta.object(1, on: disk, cache: &cache, read: read), master.type == 21,
+              // ZAP and pending log entries are compared byte for byte.
+              // OpenZFS defaults missing ZPL properties to case-sensitive,
+              // unnormalized names. A failed property read is an error.
+              let normalization = master.zap("normalization".utf8Span.span, on: disk, cache: &cache, read: read),
+              normalization.count == 0, (normalization.scalar ?? 0) == 0,
+              let sensitivity = master.zap("casesensitivity".utf8Span.span, on: disk, cache: &cache, read: read),
+              sensitivity.count == 0, (sensitivity.scalar ?? 0) == 0,
               let rootID = master.value("ROOT", on: disk, cache: &cache, read: read),
               let root = meta.object(rootID, on: disk, cache: &cache, read: read), root.type == 20,
               let saID = master.value("SA_ATTRS", on: disk, cache: &cache, read: read),
@@ -354,7 +361,6 @@ struct ZFS {
               let (parent, index, value) = entry(destination, read: read), value == nil,
               editableDirectory(parent, read: read) else { return false }
         let name = destination.extracting(index..<destination.count)
-        for i in 0..<name.count where name[i] >= 128 { return false }
         return intent.append(file.object, on: disk, at: parent, bytes: name, operation: .link,
                              read: read, write: write, flush: flush)
     }
@@ -391,7 +397,6 @@ struct ZFS {
               let (parent, index, value) = entry(path, read: read), value == nil,
               editableDirectory(parent, read: read), let object = unusedObject() else { return nil }
         let name = path.extracting(index..<path.count)
-        for i in 0..<name.count where name[i] >= 128 { return nil }
         let attrs = ZFSIntent.Creation(mode: mode | type, uid: uid, gid: gid, time: disk.timestamp)
         guard intent.append(object, on: disk, at: parent, bytes: name, operation: .create(attrs),
                             target: target, read: read,
@@ -442,7 +447,6 @@ struct ZFS {
             }
         }
         let target = destination.extracting(start..<destination.count)
-        for i in 0..<target.count where target[i] >= 128 { return false }
         return intent.append(from.object, on: disk, at: parent, bytes: source.extracting(index..<source.count),
                              operation: .rename(replacing: to?.object ?? 0, into: other, directory: from.directory),
                              target: target, read: read,

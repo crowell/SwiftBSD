@@ -128,7 +128,7 @@ extension ZFSNode {
         var buf = ZFSBuffer(repeating: 0)
         guard !key.isEmpty, key.count <= 255, load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
         if buf.span.zfs64(0) == 0x8000_0000_0000_0003 {
-            guard lastBlock == 0 else { return nil }
+            guard lastBlock == 0, buf.span.zfs64(16) == 0 else { return nil }
             if key.count < 50 {
                 for start in stride(from: 64, to: blockSize, by: 64) {
                     let name = start + 14
@@ -141,7 +141,7 @@ extension ZFSNode {
             return ZFSValue()
         }
         guard buf.span.zfs64(0) == 0x8000_0000_0000_0001,
-              buf.span.zfs64(8) == 0x2f52ab2ab, buf.span.zfs64(96) == 0,
+              buf.span.zfs64(8) == 0x2f52ab2ab, buf.span.zfs64(88) == 0, buf.span.zfs64(96) == 0,
               blockSize.nonzeroBitCount == 1 else { return nil }
         let first = buf.span.zfs64(16), count = buf.span.zfs64(24), shift = buf.span.zfs64(32)
         guard shift <= 28 else { return nil }
@@ -168,7 +168,7 @@ extension ZFSNode {
         var cache = ZFSCache()
         guard type == 20, load(0, on: disk, into: &table, cache: &cache, read: read) else { return false }
         if table.span.zfs64(0) == 0x8000_0000_0000_0003 {
-            guard lastBlock == 0 else { return false }
+            guard lastBlock == 0, table.span.zfs64(16) == 0 else { return false }
             for start in stride(from: 64, to: blockSize, by: 64) where table[start + 14] != 0 {
                 var end = start + 14
                 while end < start + 64 && table[end] != 0 { end += 1 }
@@ -178,7 +178,7 @@ extension ZFSNode {
             return true
         }
         guard table.span.zfs64(0) == 0x8000_0000_0000_0001,
-              table.span.zfs64(8) == 0x2f52ab2ab, table.span.zfs64(96) == 0,
+              table.span.zfs64(8) == 0x2f52ab2ab, table.span.zfs64(88) == 0, table.span.zfs64(96) == 0,
               blockSize.nonzeroBitCount == 1 else { return false }
         let first = table.span.zfs64(16), count = table.span.zfs64(24), shift = table.span.zfs64(32)
         let leaves = table.span.zfs64(64), entries = table.span.zfs64(72), salt = table.span.zfs64(80)

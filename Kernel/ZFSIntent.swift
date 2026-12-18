@@ -565,12 +565,17 @@ struct ZFSIntent {
         return block.span.extracting(0..<184).zfsEquals(expected.span.extracting(0..<184))
     }
 
-    private static func nameEnd(_ data: Span<UInt8>, start: Int, limit: Int) -> Int? {
+    // Decode runs both before an append reaches the device and during
+    // recovery. Require well-formed UTF-8 for every new directory entry.
+    // Existing raw names on utf8only=off pools may still be moved or
+    // removed. Symlink contents are uninterpreted path bytes.
+    private static func nameEnd(_ data: Span<UInt8>, start: Int, limit: Int, newName: Bool) -> Int? {
         var i = start
         while i < limit && data[i] != 0 && data[i] != 47 { i += 1 }
         guard i > start, i - start <= 255, i < limit, data[i] == 0 else { return nil }
         let name = data.extracting(start..<i)
         if name.zfsEquals(".".utf8Span.span) || name.zfsEquals("..".utf8Span.span) { return nil }
+        if newName, (try? UTF8Span(validating: name)) == nil { return nil }
         return i
     }
 
@@ -601,7 +606,8 @@ struct ZFSIntent {
                 event.object = b
             }
             let start = event.nameStart
-            guard let end = Self.nameEnd(data, start: start, limit: Int(used)) else { return nil }
+            guard let end = Self.nameEnd(data, start: start, limit: Int(used), newName: event.creation || kind == 7)
+                else { return nil }
             event.length = UInt64(end - start)
             event.nameHash = Self.key(data.extracting(start..<end))
             var last = end
@@ -613,7 +619,8 @@ struct ZFSIntent {
                 last = tail
             }
             if kind == 8 {
-                guard b > 0, b < 1 << 48, let tail = Self.nameEnd(data, start: end + 1, limit: Int(used))
+                guard b > 0, b < 1 << 48,
+                      let tail = Self.nameEnd(data, start: end + 1, limit: Int(used), newName: true)
                     else { return nil }
                 event.destination = b
                 event.targetLength = tail - (end + 1)

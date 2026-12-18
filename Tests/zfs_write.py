@@ -16,10 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = runpy.run_path(str(ROOT / "Tools/abi/reference.py"))
 WORK = ROOT / ".build/zfsrw"
 
-# All boots use installer snapshots and read-only tar payloads. vtbd2
-# is a new sparse *file* in a temporary directory owned by this test.
-CREATE = b"""set -eu
+# All boots use installer snapshots and read-only tar payloads. vtbd2-5
+# are new sparse files in a temporary directory owned by this test.
+CREATE = """set -eu
 kldload -n zfs
+zpool create -o cachefile=none -o ashift=12 -O normalization=formC -m none swiftnorm /dev/vtbd3
+zpool export swiftnorm
+zpool create -o cachefile=none -o ashift=12 -O casesensitivity=insensitive -m none swiftcase /dev/vtbd4
+zpool export swiftcase
+zpool create -o cachefile=none -o ashift=12 -O utf8only=on -m none swiftvalid /dev/vtbd5
+zpool export swiftvalid
 zpool create -o cachefile=none -o ashift=12 -O compression=lz4 -m none swiftwrite /dev/vtbd2
 zfs create swiftwrite/ROOT
 zfs create -o mountpoint=/tmp/test swiftwrite/ROOT/default
@@ -33,18 +39,19 @@ echo obsolete > /tmp/test/root/obsolete
 echo original > /tmp/test/root/protected
 mkdir /tmp/test/root/locked
 chflags schg /tmp/test/root/protected /tmp/test/root/locked
+echo seed > /tmp/test/root/源
 echo sample > /tmp/test/root/swiftbsd.txt
 fsync /tmp/test/root/swiftbsd.txt
 zpool export swiftwrite
 echo REFERENCE-DONE
-"""
+""".encode()
 
 digest = hashlib.sha256()
 chunk = bytes((i ^ (i >> 8) ^ (i >> 15)) & 255 for i in range(131072))
 for _ in range(2049):
     digest.update(chunk)
 
-CHECK = b"""set -eu
+CHECK = """set -eu
 kldload -n zfs
 zpool import -N swiftwrite
 zfs mount swiftwrite/ROOT/default
@@ -54,6 +61,13 @@ test "$(cat /tmp/test/root/created.txt)" = "SwiftBSD created twice"
 test "$(cat /tmp/test/root/swiftbsd.txt)" = "SwiftBSD ZFS"
 test "$(stat -f '%z %Lp' /tmp/test/root/created.txt)" = "23 644"
 test "$(stat -f '%z' /tmp/test/root/swiftbsd.txt)" = "13"
+test ! -e /tmp/test/root/源
+test "$(cat /tmp/test/root/資料/参照)" = seed
+test "$(readlink /tmp/test/root/資料/参照)" = 移動
+test "$(stat -f '%i %l' /tmp/test/root/資料/📚)" = "$(stat -f '%i' /tmp/test/root/資料/移動) 2"
+for name in café cafe\u0301 CAFÉ LONG_NAME; do
+    test "$(cat "/tmp/test/root/資料/$name")" = "$name"
+done
 test ! -e /tmp/test/root/obsolete
 test ! -e /tmp/test/root/first
 test ! -e /tmp/test/root/empty
@@ -86,7 +100,7 @@ zpool status swiftwrite
 zpool export swiftwrite
 zdb -e -bc swiftwrite
 echo REFERENCE-DONE
-""".replace(b"EXPECTED_SHA256", digest.hexdigest().encode())
+""".replace("LONG_NAME", "界" * 85).replace("EXPECTED_SHA256", digest.hexdigest()).encode()
 
 
 # Force a new log head on the mounted dataset before exporting. No
@@ -118,9 +132,11 @@ def main():
     with tempfile.TemporaryDirectory(dir=WORK) as temp:
         directory = Path(temp)
         media = REFERENCE["media"](args.cpu, args.fetch, directory)
-        disk = directory / "swiftwrite.img"
-        with disk.open("xb") as output:
-            output.truncate(4 << 30)
+        names = ("swiftwrite.img", "normalized.img", "insensitive.img", "utf8only.img")
+        disks = [directory / name for name in names]
+        for disk in disks:
+            with disk.open("xb") as output:
+                output.truncate(4 << 30)
         tool = directory / "test"
         subprocess.run([os.getenv("HOST_SWIFTC", "swiftc"), "-swift-version", "6", "-O",
                         "-strict-memory-safety", "-warnings-as-errors", "-parse-as-library",
@@ -136,7 +152,8 @@ def main():
                 tar.addfile(entry, io.BytesIO(data))
             argv = REFERENCE["command"](args.cpu, qemu, firmware, media, payload,
                                         args.accel, memory_mib=2048)
-            argv += ["-drive", f"file={disk},if=virtio,format=raw"]
+            for disk in disks if action == "create" else disks[:1]:
+                argv += ["-drive", f"file={disk},if=virtio,format=raw"]
             return REFERENCE["run"](args.cpu, argv, WORK / f"{args.cpu}-{action}.log")
 
         boot("create", CREATE)
