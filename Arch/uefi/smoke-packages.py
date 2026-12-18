@@ -12,7 +12,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "Tools" / "desktop"))
-from smoke import Console, Session, start_xorg
+from smoke import Console, Session, catalogue_check, start_xorg
 from session import prepare, launch, open_desktop_apps, visible, wait_for_focus, windows
 
 
@@ -21,7 +21,10 @@ def command(args, work, disk=None, *, interactive=False, online=False, insert=Fa
     if any("," in str(path) for path in (args.image, args.code, args.variables, work, disk)):
         raise ValueError("QEMU drive paths cannot contain commas")
     single = getattr(args, "iso", False)
-    if not single:
+    installed = getattr(args, "installed", None)
+    if installed:
+        boot = []
+    elif not single:
         profile = [] if args.system else ["--desktop", "--size-gib", "4"]
         subprocess.run([sys.executable, ROOT / "Tools/data-disk.py", *profile, disk], check=True)
         boot = ["-drive", f"if=none,id=boot,format=raw,readonly=on,file={args.image}",
@@ -35,14 +38,20 @@ def command(args, work, disk=None, *, interactive=False, online=False, insert=Fa
             boot += ["-device", "ide-cd,bus=ide.0,drive=cd,bootindex=0"]
     else:
         boot = []
-    storage = ["-drive", f"if=none,id=storage,format=raw,file={disk}"]
+    storage = ["-drive", f"if=none,id=storage,format={installed or 'raw'},file={disk}"]
     device = "virtio-blk-device" if args.arm64 else "virtio-blk-pci,disable-modern=on,addr=0x05"
     serial = "SwiftBSD-data" if args.system else "SwiftBSD-pkg3"
-    storage += ["-device", device + ",drive=storage," + ("bootindex=1" if single else "serial=" + serial)]
+    options = "bootindex=1" if single else "serial=" + serial
+    if installed:
+        options = "serial=SwiftBSD-root,bootindex=1"
+    storage += ["-device", device + ",drive=storage," + options]
     display_mode = [] if interactive else ["-display", "none"]
     control = (["-serial", "stdio"] if args.system or interactive else
                ["-qmp", "stdio", "-serial", "pipe:" + str(work / "uart")])
-    net = "user,id=net0" if interactive or online else "user,id=net0,restrict=on"
+    if interactive and installed:
+        control = ["-serial", "mon:stdio"]
+    allow = online or (interactive and not getattr(args, "offline", False))
+    net = "user,id=net0" if allow else "user,id=net0,restrict=on"
     if args.arm64:
         hvf = args.accel == "hvf"
         machine = "virt,gic-version=3,acpi=off" if hvf else "virt,gic-version=2,acpi=off"
@@ -166,21 +175,29 @@ def focus_terminal(console, work):
     wait_for_focus(console, window)
 
 
-def check_terminal(console, work, token):
+def check_terminal(console, work, token, *, install=False, online=False):
     focus_terminal(console, work)
     script = f"/tmp/boot-check-{token}"
     marker = f".boot-check-{token}"
+    package = ""
+    if install:
+        config = "" if online else "PKG_CONFIG_FILE=/packages/pkg.conf "
+        package = (f"{config}pkg install -y jq > /tmp/pkg-install.log 2>&1 || "
+                   f"{{ echo failed >{marker}; exit 1; }}")
     console.run(f"""cat >{script} <<'EOF'
 set -Ce
 test "$HOME" = /data/home
 test "$PWD" = "$HOME"
 test "$PKG_CONFIG_FILE" = /packages/online.conf
 pkg -vv | grep -q /usr/share/keys/pkg
+{package}
 echo {token} >{marker}
 EOF""", quiet=True)
     console.session.type("sh " + script + "\r")
-    console.run(f"i=0; while ! test -s /data/home/{marker} && test $i -lt 20; "
-                f'do i=$((i+1)); sleep 1; done; test "$(cat /data/home/{marker})" = {token}')
+    limit = 900 if online else 120 if install else 20
+    console.run(f"i=0; while ! test -s /data/home/{marker} && test $i -lt {limit}; "
+                f'do i=$((i+1)); sleep 1; done; test "$(cat /data/home/{marker})" = {token} '
+                '|| { tail /tmp/pkg-install.log; false; }')
     print("PASS keyboard command, Xfce home and quarterly pkg configuration", flush=True)
 
 
@@ -220,7 +237,9 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
             return fd
 
         # Only the installation boot needs outbound networking.
-        argv = command(args, work, disk, online=firefox and not reopen)
+        installed = getattr(args, "installed", None)
+        online = (firefox or getattr(args, "test_online", False)) and not reopen
+        argv = command(args, work, disk, online=online)
         if args.system:
             subprocess.run([sys.executable, ROOT / "Tests/boot.py", "--system", *argv], check=True)
             return
@@ -229,17 +248,29 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
-        if firefox:
+        if firefox or online:
             session.deadline = start + 2400
         console = Console(session, reader, sender, start)
         try:
-            if not console.until(b"login: ", timeout=100):
+            if not console.until(b"login: ", timeout=240 if installed else 100):
                 raise TimeoutError("firmware did not reach login")
             print(f"UEFI login after {time.monotonic() - start:.2f} s")
-            for line in (b"SwiftBSD: UEFI ARM64" if args.arm64 else b"SwiftBSD: UEFI x64", b"FreeBSD base mounted read-only",
+            for line in (b"SwiftBSD: UEFI ARM64" if args.arm64 else b"SwiftBSD: UEFI x64",
                          b"Mounted /data on virtio-blk", b"IPv4 online", b"Mounting late filesystems:"):
                 if line not in console.log:
                     raise RuntimeError(f"missing boot marker {line!r}")
+            if installed:
+                source = re.search(rb"SwiftBSD: loaded FreeBSD files from (UFS2|ZFS)", console.log)
+                expected = {"ufs": b"UFS2", "zfs": b"ZFS"}
+                if not source or (args.fs and source[1] != expected[args.fs]):
+                    raise RuntimeError("expected native UFS2/ZFS boot")
+                mount = (b"Mounted /dev/vtbd0p2 on / (ufs," if source[1] == b"UFS2" else
+                         b"Mounted zroot/ROOT/default on / (zfs,")
+                if mount not in console.log:
+                    raise RuntimeError("missing native root mount")
+                print("PASS", next(line.decode() for line in console.log.splitlines() if mount in line))
+            elif b"FreeBSD base mounted read-only" not in console.log:
+                raise RuntimeError("missing read-only base mount")
             if args.autostart:
                 # No input until the guest has started both GUI clients.
                 if b"SwiftBSD desktop ready" not in console.log and not console.until(
@@ -277,7 +308,13 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
             if args.autostart:
                 (work / "xfce-desktop.ppm").replace(args.image.with_suffix(".ppm"))
                 if token and not reopen:
-                    check_terminal(console, work, token)
+                    check_terminal(console, work, token, install=bool(installed), online=online)
+                if installed:
+                    if args.test_online:
+                        catalogue_check(console)
+                    console.run("cat /etc/hostname", b"\nswiftbsd-native\n")
+                    console.run("pkg info -e jq && pkg info -e oniguruma && pkg check -s -a")
+                    console.run("echo '[21,21]' | jq -M add", b"\n42\n")
             if firefox:
                 from smoke import install_firefox, verify_firefox
                 from session import check_firefox

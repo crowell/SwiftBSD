@@ -5,7 +5,9 @@
 .incbin ".build/x86_64/rescue"
 #endif
 .section .world,"a",@progbits
-#if defined(NATIVE_ROOT) && defined(FULL_BASE)
+#ifdef DESKTOP_MANIFEST
+.incbin DESKTOP_MANIFEST
+#elif defined(NATIVE_ROOT) && defined(FULL_BASE)
 .incbin ".build/x86_64/native-login.bin"
 #elif defined(NATIVE_ROOT)
 .incbin ".build/x86_64/native-world.bin"

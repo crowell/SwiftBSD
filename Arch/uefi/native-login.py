@@ -24,6 +24,12 @@ SKIP = (b"/usr/lib/debug/", b"/usr/lib/clang/", b"/usr/share/misc/magic",
         b"/usr/share/misc/pci_vendors")
 
 
+# The installed desktop needs the FreeBSD repository trust roots, TLS
+# certificates, locale data and iconv tables as well as its local packages.
+DESKTOP = (b"/usr/local/", b"/packages/", b"/usr/share/locale/", b"/usr/share/i18n/",
+           b"/usr/share/keys/", b"/usr/share/certs/", b"/usr/share/zoneinfo/")
+
+
 def selected(path, length):
     # Keep the base utilities, runtime libraries and rc files. Avoid other
     # datasets, development archives, toolchain libraries and large databases.
@@ -36,7 +42,9 @@ def selected(path, length):
             and length <= 8 << 20)
 
 
-def layout(image):
+def entries(image):
+    if len(image) < HEADER.size:
+        raise ValueError("truncated SBF1 image")
     magic, machine, size, count, table, strings = HEADER.unpack_from(image)
     if (magic != b"SBF1" or machine not in base["ARCHIVES"].values() or size != len(image)
             or not HEADER.size <= table < strings < size < base["LIMIT"]
@@ -50,11 +58,19 @@ def layout(image):
         path = image[offset:offset + length]
         records.append((path, row))
 
+    return machine, table, records
+
+
+def layout(image, *, desktop=False):
+    machine, table, records = entries(image)
+    # The desktop release adds a local hostname alias to /etc/hosts.
+    config = (*CONFIG, b"/etc/hosts") if desktop else CONFIG
     nodes = {}
     prefix = bytearray(HEADER.size)
     for index, (path, row) in enumerate(records):
         mode, start, length = row[2], row[10], row[12]
-        if stat.S_ISREG(mode) and not selected(path, length):
+        if stat.S_ISREG(mode) and not selected(path, length) and not (
+                desktop and path.startswith(DESKTOP)):
             continue
         name = b"." if path == b"/" else b"." + path
         if base["absolute"](name.decode("utf-8", "surrogateescape")) != path or path in nodes:
@@ -85,9 +101,9 @@ def layout(image):
         else:
             node.start = start
 
-    # Copy the three local settings and the original sysctl.conf. All other regular files, including
+    # Copy local settings and the release sysctl.conf. Other regular files, including
     # the install-time hostname marker, come from UFS2 or ZFS at boot.
-    for path in CONFIG:
+    for path in config:
         node = nodes.get(path)
         if node is None or not node.member.isfile() or node.size > base["SITE_LIMIT"]:
             raise ValueError(f"missing or invalid site config {path!r}")
@@ -104,7 +120,7 @@ def layout(image):
     prefix += bytes(-len(prefix) % 4096)
     cut = offset = len(prefix)
     for path, node in nodes.items():
-        if node.member.isfile() and path not in CONFIG:
+        if node.member.isfile() and path not in config:
             offset += -offset % 4096
             node.start = offset
             offset += node.size
@@ -125,13 +141,14 @@ def layout(image):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--desktop", action="store_true", help="include installed Xfce files and pkg")
     parser.add_argument("site", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.output.exists() and args.site.samefile(args.output):
         parser.error("input and output must be distinct")
     with args.site.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        result = layout(data)
+        result = layout(data, desktop=args.desktop)
     args.output.write_bytes(result)
 
 
