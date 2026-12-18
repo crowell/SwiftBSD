@@ -643,6 +643,9 @@ struct DataVolume {
             #else
             let parent = Int(record[1])
             #endif
+            // Bytes 6 and 7 were zero-filled in earlier snapshots.
+            let flags = UInt16(record[6]) | UInt16(record[7]) << 8
+            guard UInt64(flags) & ~TemporaryFile.userFlagMask == 0 else { return false }
             let mode = record.littleWord(at: 8)
             let uid = record.littleWord(at: 16)
             let gid = record.littleWord(at: 24)
@@ -726,6 +729,7 @@ struct DataVolume {
             files[i].isDirectory = record[2] == 1
             files[i].isSymlink = record[2] == 2
             files[i].attributes = FilePermissions(uid: uid, gid: gid, mode: mode)
+            files[i].userFlags = flags
             files[i].size = Int(size)
             #if PACKAGES
             func stamp(_ at: Int) -> FileTime {
@@ -1187,6 +1191,8 @@ struct DataVolume {
             directory[offset + 1] = item.parent == -4 ? 0 : UInt8(item.parent)
             #endif
             directory[offset + 2] = kind
+            directory[offset + 6] = UInt8(truncatingIfNeeded: item.userFlags)
+            directory[offset + 7] = UInt8(item.userFlags >> 8)
             for j in 0..<item.name.count { directory[offset + 64 + j] = item.name.bytes[j] }
             var record = directory.mutableSpan
             record.storeWord(item.attributes.mode, at: offset + 8)

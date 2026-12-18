@@ -149,6 +149,7 @@ struct PackageDiskTests {
         files[159].parent = 33
         files[159].size = size
         files[159].times.modified = FileTime(seconds: 71, nanos: 999999999)
+        files[159].userFlags = 0x8001
         for i in 0..<size { bytes[file + i] = UInt8(truncatingIfNeeded: i + i / 65536) }
         files[50].name = TemporaryFile.Name("alias".utf8Span.span)
         files[50].parent = 32
@@ -186,6 +187,7 @@ struct PackageDiskTests {
         bytes[link] = 0
         disk = DataVolume()
         precondition(disk.mount(&files, &bytes))
+        precondition(files[159].userFlags == 0x8001)
         precondition(files[159].times.modified.seconds == 71 && files[159].times.modified.nanos == 999999999)
         precondition(files[159].size == size && files[159].parent == 33)
         for i in 0..<size { precondition(bytes[file + i] == UInt8(truncatingIfNeeded: i + i / 65536)) }
@@ -212,6 +214,7 @@ struct PackageDiskTests {
         VirtioBlock.writes[tail]![2] ^= 1
         disk = DataVolume()
         precondition(disk.mount(&files, &bytes))
+        precondition(files[159].userFlags == 0x8001)
         precondition(files[159].times.modified.seconds == 71 && files[159].times.modified.nanos == 999999999)
         precondition(files[159].size == size && files[50].isSymlink)
         precondition(bytes[file + 65538] == 3 && bytes[(2 << 20) - 1] == 0xe5)

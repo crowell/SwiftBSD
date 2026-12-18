@@ -322,6 +322,10 @@ struct TemporaryFile {
     var isFIFO = false
     // A whiteout consumes a name slot, with no addressable file behind it.
     var isWhiteout = false
+    // Passive user flags only. Never report immutable, append-only or
+    // no-unlink without enforcing them on every mutation path.
+    static let userFlagMask: UInt64 = 0x8a81 // NODUMP, SYSTEM, OFFLINE, ARCHIVE, HIDDEN
+    var userFlags: UInt16 = 0
     var fifoQueue: Int?
     var fifoOwner: UInt32 = 0
     var name = Name()
@@ -1125,7 +1129,9 @@ struct Filesystem {
             }
             let info = metadata
             let attributes = permissions
-            let times = temporaryIndex.map { index in Table.withVolume { $0[index].times } }
+            let local = temporaryIndex.map { index in
+                Table.withVolume { ($0[index].times, $0[index].userFlags) }
+            }
             return UserSpace.write(address, 224) { data in // sys/sys/stat.h
                 data.update(repeating: 0)
                 if case .jail = self {
@@ -1141,7 +1147,8 @@ struct Filesystem {
                 data.put(28, info?.uid ?? attributes?.uid ?? owner, width: 4)
                 data.put(32, info?.gid ?? attributes?.gid ?? group, width: 4)
                 if device { data.put(40, inode) }  // st_rdev
-                if let times {
+                if let (times, flags) = local {
+                    data.put(132, UInt64(flags), width: 4) // st_flags
                     times.access.store(&data, at: 48)
                     times.modified.store(&data, at: 64)
                     times.changed.store(&data, at: 80)
@@ -5320,7 +5327,15 @@ struct Filesystem {
                 guard uid == 0 else { return .error(1) }
                 return value == 0 ? .value(0) : .error(22)
             }
-            return .error(entry.temporaryIndex == nil ? 30 : 45)
+            guard let i = entry.temporaryIndex, !entry.mountReadOnly else { return .error(30) }
+            #if PACKAGES
+            if entry.mount == 4 && Self.dataFailed { return .error(30) }
+            #endif
+            guard uid == 0 || entry.permissions?.uid == uid else { return .error(1) }
+            guard value & ~TemporaryFile.userFlagMask == 0 else { return .error(45) }
+            Table.edit(i) { $0[i].userFlags = UInt16(value) }
+            Table.access { $0.report(i, Inotify.attrib) }
+            return .value(0)
         }
 
         #if PACKAGES

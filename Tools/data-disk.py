@@ -124,6 +124,8 @@ def generation(disk, start, layout=DATA, *, copy_to=None):
                 parent |= record[5] << 16
             elif pooled and record[5]:
                 return 0
+        if struct.unpack_from("<H", record, 6)[0] & ~0x8a81:
+            return 0  # Unknown user file flags
         mode, uid, gid, size, crc = struct.unpack_from("<5Q", record, 8)
         if layout != DATA:
             n = record[3]
