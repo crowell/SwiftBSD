@@ -273,12 +273,114 @@ struct ZFSWriteTests {
         }
     }
 
+    private static let alias = "/root/dir/alias"
+    private static let target = "../created.txt"
+    private static func links(_ disk: Disk) {
+        var pool = disk.open()!
+        let temp = "/root/dir/intermediate".utf8Span.span
+        let initial = disk.written.count
+        for bad in ["", "x\0y", String(repeating: "a", count: 1024)] {
+            precondition(pool.symlink(temp, target: bad.utf8Span.span, uid: 0, gid: 0,
+                                      read: disk.read, write: disk.write, flush: disk.flush) == nil)
+        }
+        precondition(pool.setattr("/root/protected".utf8Span.span, mode: 0o644, uid: 0, gid: 0,
+                                  read: disk.read, write: disk.write, flush: disk.flush) == nil)
+        precondition(pool.setattr(path.utf8Span.span, mode: 0o4644, uid: 0, gid: 0,
+                                  read: disk.read, write: disk.write, flush: disk.flush) == nil)
+        precondition(disk.written.count == initial)
+        for i in 0...1 {
+            let link = pool.symlink(temp, target: target.utf8Span.span, uid: 0, gid: 0,
+                                    read: disk.read, write: disk.write, flush: disk.flush)!
+            precondition(link.symlink && Int(link.size) == target.utf8.count)
+            if i == 0 {
+                precondition(pool.unlink(temp, read: disk.read, write: disk.write, flush: disk.flush))
+            } else {
+                precondition(pool.rename(temp, to: alias.utf8Span.span, read: disk.read,
+                                         write: disk.write, flush: disk.flush))
+            }
+        }
+        precondition(pool.setattr("/root/dir".utf8Span.span, mode: 0o1770, uid: 0, gid: 8,
+                                  read: disk.read, write: disk.write, flush: disk.flush)?.mode == 0o041770)
+        for mode: UInt64 in [0o600, 0o750] {
+            let attrs = pool.setattr(path.utf8Span.span, mode: mode, uid: 38, gid: 44,
+                                     read: disk.read, write: disk.write, flush: disk.flush)!
+            precondition(attrs.mode == (0o100000 | mode) && attrs.uid == 38 && attrs.gid == 44)
+        }
+        precondition(pool.setattr("/root/dir/file".utf8Span.span, mode: 0o640, uid: 11, gid: 22,
+                                  read: disk.read, write: disk.write, flush: disk.flush) != nil)
+    }
+
+    private static func verifyLinks(_ disk: Disk, _ original: ZFS) {
+        var pool = original
+        let link = pool.info(alias.utf8Span.span, read: disk.read)!
+        precondition(link.symlink && Int(link.size) == target.utf8.count)
+        var contents = [UInt8](repeating: 0, count: 1024)
+        var bytes = contents.mutableSpan
+        precondition(pool.readLink(link, into: &bytes, read: disk.read) == target.utf8.count)
+        precondition(bytes.span.extracting(0..<target.utf8.count).zfsEquals(target.utf8Span.span))
+        let dir = pool.info("/root/dir".utf8Span.span, read: disk.read)!
+        precondition(dir.mode == 0o041770 && dir.uid == 0 && dir.gid == 8 && dir.size == 4)
+        let attrs = pool.info(path.utf8Span.span, read: disk.read)!
+        precondition(attrs.mode == 0o100750 && attrs.uid == 38 && attrs.gid == 44)
+        let file = pool.info("/root/dir/file".utf8Span.span, read: disk.read)!
+        precondition(file.mode == 0o100640 && file.uid == 11 && file.gid == 22)
+    }
+
+    private static let source = "/root/hard"
+    private static let destination = "/root/linked"
+    private static func hardLinks(_ disk: Disk) {
+        var pool = disk.open()!
+        let scratch = "/root/scratch".utf8Span.span
+        let file = pool.create(scratch, mode: 0o600, uid: 0, gid: 0,
+                               read: disk.read, write: disk.write, flush: disk.flush)!
+        precondition(pool.write(file, offset: 0, from: "linked".utf8Span.span, read: disk.read,
+                                write: disk.write, flush: disk.flush))
+        let temp = "/root/another".utf8Span.span
+        let name = source.utf8Span.span
+        let final = destination.utf8Span.span
+        precondition(!pool.link("/root/dir".utf8Span.span, to: temp, read: disk.read,
+                                write: disk.write, flush: disk.flush))
+        precondition(!pool.link(scratch, to: scratch, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.link(scratch, to: temp, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.link(scratch, to: name, read: disk.read, write: disk.write, flush: disk.flush))
+        pool = disk.open()!
+        precondition(pool.info(name, read: disk.read)?.links == 3)
+        precondition(!pool.write(file, offset: 0, from: "oops".utf8Span.span, read: disk.read,
+                                 write: disk.write, flush: disk.flush))
+        precondition(pool.unlink(scratch, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.rename(temp, to: final, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.link(path.utf8Span.span, to: temp, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.rename(final, to: temp, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.rename(temp, to: final, read: disk.read, write: disk.write, flush: disk.flush))
+        precondition(pool.info(path.utf8Span.span, read: disk.read)?.links == 1)
+    }
+
+    private static func verifyHardLinks(_ disk: Disk, _ original: ZFS) {
+        var pool = original
+        let file = pool.info(source.utf8Span.span, read: disk.read)!
+        let alias = pool.info(destination.utf8Span.span, read: disk.read)!
+        precondition(file.links == 2 && alias.links == 2 && alias.object == file.object)
+        precondition(disk.contents(source, pool) == Array("linked".utf8))
+        precondition(disk.contents(destination, pool) == Array("linked".utf8))
+        var count = 0
+        precondition(pool.visit(in: "/root".utf8Span.span, read: disk.read) { name, attrs in
+            if attrs.object == file.object {
+                precondition(name.zfsEquals("linked".utf8Span.span) || name.zfsEquals("hard".utf8Span.span))
+                count += 1
+            }
+            return true
+        })
+        precondition(count == 2)
+    }
+
     static func main() throws {
         let disk = try Disk()
         switch CommandLine.arguments[1] {
         case "write":
             change(disk)
             move(disk)
+            links(disk)
+            hardLinks(disk)
             large(disk)
         case "retire":
             // OpenZFS replay advanced the TXG, retired the original chain
@@ -309,6 +411,8 @@ struct ZFSWriteTests {
             let path = "/root/name-\(i)"
             precondition(disk.contents(path, pool) == Array(path.utf8))
         }
+        verifyLinks(disk, pool)
+        verifyHardLinks(disk, pool)
         verifyLarge(disk, pool)
         print("Swift ZFS contents verified, txg", pool.txg)
     }

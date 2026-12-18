@@ -30,11 +30,13 @@ struct ZFSIntent {
     }
 
     enum Operation {
-        case data, create(Creation), remove(directory: Bool), rename(replacing: UInt64)
+        case data, create(Creation), remove(directory: Bool), link, rename(replacing: UInt64)
+        case setattr(mode: UInt64, uid: UInt64, gid: UInt64)
     }
 
     private struct Record {
         // For namespace operations, offset identifies the directory.
+        // For SETATTR, offset holds permissions and length packs the two IDs.
         var kind: UInt64 = 0
         var object: UInt64 = 0
         var offset: UInt64 = 0
@@ -53,7 +55,7 @@ struct ZFSIntent {
         var bySource: UInt32 = 0
         var byTarget: UInt32 = 0
         var byRange: UInt32 = 0
-        var creation: Bool { kind == 1 || kind == 2 }
+        var creation: Bool { kind == 1 || kind == 2 || kind == 4 }
         var removal: Bool { kind == 5 || kind == 6 }
         var nameStart: Int { creation ? 288 : removal ? 224 : 232 }
         var targetStart: Int { nameStart + Int(length) + 1 }
@@ -210,6 +212,11 @@ struct ZFSIntent {
             if op.creation { highestCreated = max(highestCreated, op.object) }
             op.byObject = objects[id]
             objects[id] = link
+            if op.kind == 11 {
+                records.append(op, at: count)
+                count += 1
+                return
+            }
             let parent = Self.bucket(op.offset)
             op.byParent = parents[parent]
             parents[parent] = link
@@ -548,10 +555,24 @@ struct ZFSIntent {
         guard used >= 232, data.zfs64(192) == used - 184, data.zfs64(200) == txg,
               data.zfs64(208) == UInt64(index + 1), data.zfs64(216) > 0 else { return nil }
         let a = data.zfs64(216), b = data.zfs64(224), n = data.zfs64(232)
-        if kind == 1 || kind == 2 || kind == 5 || kind == 6 || kind == 8 {
+        if kind == 11 {
+            // FreeBSD AT_MODE | AT_UID | AT_GID. No fuid domains,
+            // timestamps or optional extended attribute payload.
+            let uid = data.zfs64(240), gid = data.zfs64(248)
+            guard used == 296, b == 0x0e, n <= 0o1777, uid < UInt32.max, gid < UInt32.max,
+                  data.extracting(256..<296).zfsZero else { return nil }
+            return Record(kind: kind, object: a, offset: n, length: uid | (gid << 32))
+        }
+        if kind == 1 || kind == 2 || kind == 4 || kind == 5 || kind == 6 || kind == 7 || kind == 8 {
             var event = Record(kind: kind, offset: a)
+            if kind == 7 {
+                guard b > 1, b < 1 << 48 else { return nil }
+                event.object = b
+            }
             if event.creation {
-                guard b > 1, b < 1 << 48, n & ~0o777 == (kind == 1 ? 0o100000 : 0o040000),
+                let type: UInt64 = kind == 1 ? 0o100000 : kind == 2 ? 0o040000 : 0o120000
+                guard b > 1, b < 1 << 48, n & ~0o1777 == type,
+                      data.zfs64(240) < UInt32.max, data.zfs64(248) < UInt32.max,
                       data.zfs64(256) == txg, data.zfs64(272) == 0, data.zfs64(280) == 0 else { return nil }
                 event.object = b
             }
@@ -560,6 +581,13 @@ struct ZFSIntent {
             event.length = UInt64(end - start)
             event.nameHash = Self.key(data.extracting(start..<end))
             var last = end
+            if kind == 4 {
+                var tail = end + 1
+                while tail < Int(used) && data[tail] != 0 { tail += 1 }
+                event.targetLength = tail - (end + 1)
+                guard event.targetLength > 0 && event.targetLength < 1024 else { return nil }
+                last = tail
+            }
             if kind == 8 {
                 guard a == b, let tail = Self.nameEnd(data, start: end + 1, limit: Int(used))
                     else { return nil }
@@ -599,6 +627,21 @@ struct ZFSIntent {
         let n = UInt64(bytes.count)
         var block = ZILBlock(repeating: 0)
         switch operation {
+        case let .setattr(mode, uid, gid):
+            block.put(136, 296)
+            block.put(184, 11)
+            block.put(216, object)
+            block.put(224, 0x0e)
+            block.put(232, mode)
+            block.put(240, uid)
+            block.put(248, gid)
+        case .link:
+            guard n > 0 && n <= 255 else { return false }
+            block.put(136, 232 + ((n + 8) & ~7))
+            block.put(184, 7)
+            block.put(216, offset)
+            block.put(224, object)
+            for i in 0..<bytes.count { block[232 + i] = bytes[i] }
         case .rename:
             guard n > 0 && n <= 255 && !target.isEmpty && target.count <= 255 else { return false }
             block.put(136, 232 + ((n + UInt64(target.count) + 9) & ~7))
@@ -615,8 +658,18 @@ struct ZFSIntent {
             for i in 0..<bytes.count { block[224 + i] = bytes[i] }
         case let .create(create):
             guard n > 0 && n <= 255 else { return false }
-            block.put(136, 288 + ((n + 8) & ~7))
-            block.put(184, create.mode & 0o040000 != 0 ? 2 : 1)
+            if create.mode & 0o170000 == 0o120000 {
+                guard !target.isEmpty, target.count < 1024 else { return false }
+                for i in 0..<target.count {
+                    if target[i] == 0 { return false }
+                    block[289 + bytes.count + i] = target[i]
+                }
+                block.put(136, 288 + ((n + UInt64(target.count) + 9) & ~7))
+                block.put(184, 4)
+            } else {
+                block.put(136, 288 + ((n + 8) & ~7))
+                block.put(184, create.mode & 0o040000 != 0 ? 2 : 1)
+            }
             block.put(216, offset)
             block.put(224, object)
             block.put(232, create.mode)
@@ -722,30 +775,56 @@ struct ZFSIntent {
 
     func created(_ object: UInt64) -> Bool { creation(object) != 0 }
 
-    func removed(_ object: UInt64) -> Bool {
+    func ownership(_ object: UInt64) -> (mode: UInt64, uid: UInt64, gid: UInt64)? {
         var i = objects[Self.bucket(object)]
         while i != 0 {
             let op = records[i]
-            if op.removal && op.object == object { return true }
+            if op.object == object && op.kind == 11 {
+                return (op.offset, op.length & 0xffff_ffff, op.length >> 32)
+            }
+            i = op.byObject
+        }
+        return nil
+    }
+
+    func linkSize(_ object: UInt64) -> UInt64 {
+        let i = creation(object)
+        return i == 0 ? 0 : UInt64(records[i].targetLength)
+    }
+
+    func readLink(_ object: UInt64, into output: inout MutableSpan<UInt8>, read: ZFSRead) -> Int? {
+        let i = creation(object)
+        guard i != 0 else { return nil }
+        let op = records[i]
+        let index = Int(i) - 1
+        var block = ZILBlock(repeating: 0)
+        guard op.kind == 4, load(index, into: &block, read: read), valid(index, block: &block) else { return nil }
+        let length = min(output.count, op.targetLength)
+        for j in 0..<length { output[j] = block[op.targetStart + j] }
+        return length
+    }
+
+    // Track object references separately from directory names. Removing
+    // or renaming one hard link must not hide aliases of the same object.
+    func links(_ object: UInt64, base: UInt64) -> UInt64 {
+        var delta = 0
+        var i = objects[Self.bucket(object)]
+        while i != 0 {
+            let op = records[i]
+            if op.object == object {
+                if op.removal { delta -= 1 }
+                if op.kind == 7 { delta += 1 }
+            }
             i = op.byObject
         }
         i = replacements[Self.bucket(object)]
         while i != 0 {
             let op = records[i]
-            if op.replaced == object { return true }
+            if op.replaced == object { delta -= 1 }
             i = op.byReplacement
         }
-        return false
-    }
-
-    func moved(_ object: UInt64, after link: UInt32 = 0) -> Bool {
-        var i = objects[Self.bucket(object)]
-        while i > link {
-            let op = records[i]
-            if op.kind == 8 && op.object == object { return true }
-            i = op.byObject
-        }
-        return false
+        if delta > 0 { return base + min(.max - base, UInt64(delta)) }
+        return base - min(base, UInt64(-delta))
     }
 
     func directoryCounts(_ object: UInt64, size: UInt64, links: UInt64) -> (UInt64, UInt64) {
@@ -756,7 +835,7 @@ struct ZFSIntent {
             i = op.byParent
             if op.offset != object { continue }
             switch op.kind {
-            case 1: entries += 1
+            case 1, 4, 7: entries += 1
             case 2: entries += 1; directories += 1
             case 5: entries -= 1
             case 6: entries -= 1; directories -= 1
@@ -792,13 +871,13 @@ struct ZFSIntent {
         return .added(object, Self.attrs(block.span))
     }
 
-    func find(_ parent: UInt64, name: Span<UInt8>, read: ZFSRead) -> Entry? {
+    func find(_ parent: UInt64, name: Span<UInt8>, after: UInt32 = 0, read: ZFSRead) -> Entry? {
         if parents[Self.bucket(parent)] == 0 { return .base }
         let hash = Self.key(name)
         let key = Self.bucket(hash ^ parent)
         var a = sources[key], b = targets[key]
         var block = ZILBlock(repeating: 0)
-        while a != 0 || b != 0 {
+        while a > after || b > after {
             let link = max(a, b)
             let op = records[link]
             if link == a { a = op.bySource }
@@ -810,6 +889,7 @@ struct ZFSIntent {
             let index = Int(link) - 1
             guard load(index, into: &block, read: read), valid(index, block: &block) else { return nil }
             if source && name.zfsEquals(block.span.extracting(op.nameStart..<(op.nameStart + name.count))) {
+                if op.kind == 7 { return original(op.object, read: read) }
                 return op.creation ? .added(op.object, Self.attrs(block.span)) : .missing
             }
             if target && name.zfsEquals(block.span.extracting(op.targetStart..<(op.targetStart + name.count))) {
@@ -826,16 +906,18 @@ struct ZFSIntent {
             let link = i
             let op = records[link]
             i = op.byParent
-            if op.offset != parent || (!op.creation && op.kind != 8) { continue }
-            if removed(op.object) || moved(op.object, after: link) { continue }
+            if op.offset != parent || (!op.creation && op.kind != 7 && op.kind != 8) { continue }
             let index = Int(link) - 1
             guard load(index, into: &block, read: read), valid(index, block: &block) else { return false }
+            let start = op.kind == 8 ? op.targetStart : op.nameStart
+            let length = op.kind == 8 ? op.targetLength : Int(op.length)
+            let name = block.span.extracting(start..<(start + length))
+            guard let newer = find(parent, name: name, after: link, read: read) else { return false }
+            guard case .base = newer else { continue }
             if op.creation {
-                let name = block.span.extracting(288..<(288 + Int(op.length)))
                 if !body(name, op.object, Self.attrs(block.span)) { break }
             } else {
                 guard case let .added(_, attrs) = original(op.object, read: read) else { return false }
-                let name = block.span.extracting(op.targetStart..<(op.targetStart + op.targetLength))
                 if !body(name, op.object, attrs) { break }
             }
         }

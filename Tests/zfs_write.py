@@ -59,6 +59,16 @@ test ! -e /tmp/test/root/empty
 test "$(cat /tmp/test/root/second)" = staged
 test "$(cat /tmp/test/root/third)" = first
 test "$(cat /tmp/test/root/dir/file)" = replacement
+test "$(cat /tmp/test/root/hard)" = linked
+test "$(stat -f '%i %l' /tmp/test/root/hard)" = "$(stat -f '%i' /tmp/test/root/linked) 2"
+test ! -e /tmp/test/root/scratch
+test ! -e /tmp/test/root/another
+test "$(readlink /tmp/test/root/dir/alias)" = "../created.txt"
+test "$(cat /tmp/test/root/dir/alias)" = "SwiftBSD created twice"
+test ! -L /tmp/test/root/dir/intermediate
+test "$(stat -f '%Mp%Lp %u %g' /tmp/test/root/dir)" = "1770 0 8"
+test "$(stat -f '%Lp %u %g' /tmp/test/root/dir/file)" = "640 11 22"
+test "$(stat -f '%Lp %u %g' /tmp/test/root/swiftbsd.txt)" = "750 38 44"
 for i in $(jot 40 0); do
     test "$(cat /tmp/test/root/name-$i)" = "/root/name-$i"
 done
