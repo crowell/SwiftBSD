@@ -11,48 +11,51 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "Tools" / "desktop"))
 from smoke import Console, Session, start_xorg
-from session import prepare, launch, open_desktop_apps
+from session import prepare, launch, open_desktop_apps, visible, windows
 
 
-def command(args, work):
-    disk = work / "data.raw"
-    if any("," in str(path) for path in (args.image, args.code, args.variables, work)):
+def command(args, work, disk=None, *, interactive=False):
+    disk = disk or work / "data.raw"
+    if any("," in str(path) for path in (args.image, args.code, args.variables, work, disk)):
         raise ValueError("QEMU drive paths cannot contain commas")
     profile = [] if args.system else ["--desktop", "--size-gib", "4"]
     subprocess.run([sys.executable, ROOT / "Tools/data-disk.py", *profile, disk], check=True)
+    display_mode = [] if interactive else ["-display", "none"]
+    control = (["-serial", "stdio"] if args.system or interactive else
+               ["-qmp", "stdio", "-serial", "pipe:" + str(work / "uart")])
+    net = "user,id=net0" if interactive else "user,id=net0,restrict=on"
     if args.arm64:
         hvf = args.accel == "hvf"
         machine = "virt,gic-version=3,acpi=off" if hvf else "virt,gic-version=2,acpi=off"
         serial = "SwiftBSD-data" if args.system else "SwiftBSD-pkg3"
-        control = ["-serial", "stdio"] if args.system else ["-qmp", "stdio", "-serial", "pipe:" + str(work / "uart")]
         display = [] if args.system else ["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
                                           "-device", "ramfb"]
         return [args.qemu, "-machine", machine, "-nodefaults", "-cpu", "host" if hvf else "max",
                 "-accel", args.accel, "-m", "3G" if args.system else "7G", "-smp", "1",
-                "-display", "none", "-monitor", "none", *control, "-no-reboot",
+                *display_mode, "-monitor", "none", *control, "-no-reboot",
                 "-bios", args.code, "-global", "virtio-mmio.force-legacy=true",
                 "-drive", f"if=none,id=boot,format=raw,readonly=on,file={args.image}",
                 "-device", "virtio-blk-pci,drive=boot,bootindex=1",
                 "-drive", f"if=none,id=storage,format=raw,file={disk}",
                 "-device", f"virtio-blk-device,drive=storage,serial={serial}",
-                "-netdev", "user,id=net0,restrict=on", "-device", "virtio-net-device,netdev=net0",
+                "-netdev", net, "-device", "virtio-net-device,netdev=net0",
                 "-device", "virtio-rng-device", *display]
     return [args.qemu, "-machine", "pc,max-ram-below-4g=3G", "-nodefaults", "-cpu", "max,-avx,-fsgsbase",
-            "-accel", "tcg", "-m", "6G", "-smp", "1", "-display", "none", "-monitor", "none",
-            "-qmp", "stdio", "-serial", "pipe:" + str(work / "uart"), "-no-reboot",
+            "-accel", "tcg", "-m", "6G", "-smp", "1", *display_mode, "-monitor", "none",
+            *control, "-no-reboot",
             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={args.code}",
             "-drive", f"if=pflash,unit=1,format={args.format},snapshot=on,file={args.variables}",
             "-drive", f"if=none,id=boot,format=raw,readonly=on,file={args.image}",
             "-device", "virtio-blk-pci,drive=boot,bootindex=1,addr=0x07",
             "-drive", f"if=none,id=storage,format=raw,file={disk}",
             "-device", "virtio-blk-pci,disable-modern=on,addr=0x05,drive=storage,serial=SwiftBSD-pkg3",
-            "-netdev", "user,id=net0,restrict=on",
+            "-netdev", net,
             "-device", "virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0", "-device", "ramfb"]
 
 
-def smoke(args):
+def smoke(args, disk=None, *, token=None, reopen=False):
     with ExitStack() as stack:
-        work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT / ".build/uefi")))
+        work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=args.image.parent)))
 
         def fifo(name):
             path = work / name
@@ -61,7 +64,7 @@ def smoke(args):
             stack.callback(os.close, fd)
             return fd
 
-        argv = command(args, work)
+        argv = command(args, work, disk)
         if args.system:
             subprocess.run([sys.executable, ROOT / "Tests/boot.py", "--system", *argv], check=True)
             return
@@ -79,17 +82,36 @@ def smoke(args):
                          b"Mounted /data on virtio-blk", b"IPv4 online", b"Mounting late filesystems:"):
                 if line not in console.log:
                     raise RuntimeError(f"missing boot marker {line!r}")
+            if args.autostart:
+                # No input until the guest has started both GUI clients.
+                if b"SwiftBSD desktop ready" not in console.log and not console.until(
+                        b"SwiftBSD desktop ready", timeout=180):
+                    raise TimeoutError("rc.local did not start the desktop")
+                print(f"Guest started Xfce before serial login in {time.monotonic() - start:.2f} s")
             console.send("root")
             console.until(b"root@swiftbsd:~ # ")
             console.run("test -s /var/run/os-release && test -s /etc/motd && test -s /var/msgs/bounds")
-            console.run("echo swiftbsd-ok >/data/test && sync && cat /data/test", b"\nswiftbsd-ok\n")
+            if disk is None:
+                console.run("echo swiftbsd-ok >/data/test && sync && cat /data/test", b"\nswiftbsd-ok\n")
+            elif token:
+                marker = f"/data/home/.boot-check-{token}"
+                if reopen:
+                    console.run(f'test "$(cat {marker})" = {token} && rm {marker}')
+                else:
+                    console.run(f"(set -C; echo {token} >{marker}) && sync")
             console.run("/usr/local/bin/pkg -v")
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
             console.send("export PATH=/usr/local/bin:/usr/local/libexec:/bin:/usr/bin:/sbin:/usr/sbin")
-            prepare(console, persistent=True)
-            start_xorg(console)
-            launch(console, work)
-            open_desktop_apps(console, work)
+            if args.autostart:
+                console.send("export DISPLAY=:1")
+                windows(console, work, visible, "session")
+            else:
+                prepare(console, persistent=True)
+                start_xorg(console)
+                launch(console, work)
+            open_desktop_apps(console, work, running=args.autostart)
+            if args.autostart:
+                (work / "xfce-desktop.ppm").replace(args.image.with_suffix(".ppm"))
             console.run("sync")
             console.send("/sbin/reboot -pq")
             console.until(b"System halted")
@@ -104,6 +126,7 @@ def smoke(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm64", action="store_true")
+    parser.add_argument("--autostart", action="store_true")
     parser.add_argument("--system", action="store_true", help="ARM64 headless system media")
     parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--qemu", required=True)

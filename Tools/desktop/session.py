@@ -2,6 +2,26 @@
 import re
 import time
 
+XORG_CONFIG = """Section "ServerFlags"
+Option "AutoAddDevices" "false"
+Option "InputThread" "false"
+EndSection
+Section "InputDevice"
+Identifier "Mouse0"
+Driver "mouse"
+Option "Protocol" "SysMouse"
+Option "Device" "/dev/sysmouse"
+Option "AccelerationProfile" "-1"
+Option "CorePointer"
+EndSection
+Section "InputDevice"
+Identifier "Keyboard0"
+Driver "kbd"
+Option "CoreKeyboard"
+Option "XkbLayout" "us"
+EndSection
+"""
+
 
 def prepare(c, *, persistent=False):
     # Recreate the panel's transient menu and runtime directory on every
@@ -424,12 +444,13 @@ def apps_painted(frame):
     return line.count(b"\0\0\0") > 2000 and len(set(line)) > 12
 
 
-def open_desktop_apps(c, directory, interactive=False):
-    # Use normal guest X clients. No synthetic keystrokes into a live session.
-    c.send("dillo -g 750x550+0+38 file:///usr/local/share/swiftbsd/index.html &")
+def open_desktop_apps(c, directory, interactive=False, *, running=False):
+    # Standalone boot media launch both clients inside rc.local.
     home = b'"Dillo: SwiftBSD Desktop": ("dillo" "Dillo")'
-    windows(c, directory, lambda tree: home in tree, "Dillo start page")
-    c.send("xfce4-terminal --disable-server --geometry=60x14+445+405 &")
+    if not running:
+        c.send("dillo -g 750x550+0+38 file:///usr/local/share/swiftbsd/index.html &")
+        windows(c, directory, lambda tree: home in tree, "Dillo start page")
+        c.send("xfce4-terminal --disable-server --geometry=60x14+445+405 &")
     windows(c, directory, lambda tree: home in tree and b'"Xfce4-terminal")' in tree,
             "Dillo and Xfce Terminal together")
     for _ in range(40):

@@ -237,26 +237,8 @@ def input_events(console, directory, before):
 
 
 def start_xorg(console):
-    console.send("""cat >/tmp/xorg.conf <<EOF
-Section "ServerFlags"
-Option "AutoAddDevices" "false"
-Option "InputThread" "false"
-EndSection
-Section "InputDevice"
-Identifier "Mouse0"
-Driver "mouse"
-Option "Protocol" "SysMouse"
-Option "Device" "/dev/sysmouse"
-Option "AccelerationProfile" "-1"
-Option "CorePointer"
-EndSection
-Section "InputDevice"
-Identifier "Keyboard0"
-Driver "kbd"
-Option "CoreKeyboard"
-Option "XkbLayout" "us"
-EndSection
-EOF""")
+    from session import XORG_CONFIG
+    console.send("cat >/tmp/xorg.conf <<EOF\n" + XORG_CONFIG + "EOF")
     console.send("export DISPLAY=:1")
     console.send("/usr/local/libexec/Xorg :1 -dumbSched -config /tmp/xorg.conf -nolock -noreset -nolisten tcp "
                  "-logfile /tmp/Xorg.log -verbose 3 &")

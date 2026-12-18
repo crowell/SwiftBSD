@@ -1,5 +1,13 @@
 # From the repository root: make -f Arch/uefi/Makefile run
+# Distinct directories keep the embedded BASE_BYTES tied to its image.
+ifeq ($(AUTOSTART),1)
+OUT := .build/uefi/standalone
+PACKAGE_VOLUME := xfce-boot.img
+SESSION := --autostart
+else
 OUT := .build/uefi
+PACKAGE_VOLUME := xfce-pkg.img
+endif
 APP := EFI/BOOT/BOOTX64.EFI
 SWIFTBIN := $(if $(wildcard .tools/swift/usr/bin/clang),.tools/swift/usr/bin/,)
 CLANG ?= $(SWIFTBIN)clang
@@ -13,7 +21,7 @@ QEMU_X86 ?= $(if $(shell command -v qemu-system-x86_64),qemu-system-x86_64,$(OUT
 TARGET := -target x86_64-pc-windows-msvc
 BASE := .build/x86_64/base.img
 SITE := .build/x86_64/site.img
-XPKG := .build/xfce/amd64/xfce-pkg.img
+XPKG := .build/xfce/amd64/$(PACKAGE_VOLUME)
 VOLUMES := $(BASE) $(SITE) $(XPKG)
 RAM := 1G
 CPU := max,-avx,-fsgsbase
@@ -26,13 +34,13 @@ world-image: $(OUT)/Full.img
 .PHONY: packages-image
 packages-image: $(OUT)/XfcePackages.img
 
-DESKTOP_INPUTS := Tools/desktop/stage.py Tools/desktop/repository.py Tools/desktop/panel.sh \
+DESKTOP_INPUTS := $(if $(SESSION),Tools/desktop/start-session.sh Tools/desktop/session.py) Tools/desktop/stage.py Tools/desktop/repository.py Tools/desktop/panel.sh \
     Tools/packages.py Tools/desktop/quarterly.py \
     Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf
 
 $(XPKG): $(DESKTOP_INPUTS)
 	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/rescue
-	python3 Tools/desktop/stage.py x86_64 --xfce --packages --image $(STAGE_FLAGS)
+	python3 Tools/desktop/stage.py x86_64 --xfce --packages --image $(SESSION) $(STAGE_FLAGS)
 
 $(OUT):
 	mkdir -p $@
@@ -118,7 +126,7 @@ run shell smoke single-user smoke-init world smoke-world multi-user smoke-login 
 
 .PHONY: smoke-packages
 smoke-packages: $(OUT)/XfcePackages.img $(filter $(OUT)/utm-qemu,$(QEMU_X86))
-	python3 -Bu Arch/uefi/smoke-packages.py --qemu "$(QEMU_X86)" --image "$<" \
+	python3 -Bu Arch/uefi/smoke-packages.py $(SESSION) --qemu "$(QEMU_X86)" --image "$<" \
 	    --code "$(OVMF_CODE)" --variables "$(OVMF_VARS)" --format "$(OVMF_VARS_FORMAT)"
 
 # ARM64 boots through EDK2 with no kernel or filesystem injected by QEMU.
@@ -130,7 +138,7 @@ ARM_APP := EFI/BOOT/BOOTAA64.EFI
 ARM_TARGET := -target aarch64-pc-windows-msvc
 ARM_XFCE := $(OUT)/XfcePackagesARM64$(ARM_SUFFIX)
 ARM_SYSTEM := $(OUT)/SystemARM64$(ARM_SUFFIX)
-ARM_XPKG := .build/xfce/aarch64/xfce-pkg.img
+ARM_XPKG := .build/xfce/aarch64/$(PACKAGE_VOLUME)
 ARM_SITE := .build/site.img
 ARM_VOLUMES := $(ARM_XPKG) $(ARM_SITE)
 
@@ -140,7 +148,7 @@ system-arm64-image: $(ARM_SYSTEM).img
 
 $(ARM_XPKG): $(DESKTOP_INPUTS)
 	$(MAKE) .build/rescue
-	python3 Tools/desktop/stage.py arm64 --xfce --packages --image $(STAGE_FLAGS)
+	python3 Tools/desktop/stage.py arm64 --xfce --packages --image $(SESSION) $(STAGE_FLAGS)
 
 .build/xfce-packages$(ARM_SUFFIX).elf .build/system$(ARM_SUFFIX).elf $(ARM_SITE) .build/utm-qemu: refresh
 	$(MAKE) $@
@@ -177,5 +185,5 @@ smoke-packages-arm64: $(ARM_XFCE).img
 smoke-system-arm64: $(ARM_SYSTEM).img
 smoke-system-arm64: TEST_PROFILE = --system
 smoke-packages-arm64 smoke-system-arm64: $(filter .build/utm-qemu,$(QEMU_ARM))
-	python3 -Bu Arch/uefi/smoke-packages.py --arm64 --accel "$(ACCEL)" --qemu "$(QEMU_ARM)" \
+	python3 -Bu Arch/uefi/smoke-packages.py $(SESSION) --arm64 --accel "$(ACCEL)" --qemu "$(QEMU_ARM)" \
 	    --image "$(filter %.img,$^)" --code "$(ARM_CODE)" $(TEST_PROFILE)

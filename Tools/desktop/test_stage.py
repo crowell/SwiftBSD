@@ -112,8 +112,32 @@ class Probe(unittest.TestCase):
         identifier = nodes[b"/etc/machine-id"]
         self.assertRegex(data[identifier.start:identifier.start + identifier.size], rb"^[0-9a-f]{32}\n$")
         self.assertIn(b"/usr/local/etc/swiftbsd-panel.sh", nodes)
+        self.assertNotIn(b"/etc/rc.local", nodes)
         with self.assertRaises(ValueError):
             stage.desktop_config(nodes, output)
+
+    def test_standalone_desktop(self):
+        from session import XORG_CONFIG
+        output = io.BytesIO()
+        nodes = {}
+        for path in (b"/usr", b"/etc"):
+            item = tarfile.TarInfo("." + path.decode())
+            item.type = tarfile.DIRTYPE
+            nodes[path] = stage.BASE["Node"](item)
+        stage.desktop_config(nodes, output, autostart=True)
+
+        def contents(path):
+            node = nodes[path]
+            self.assertEqual(node.start % 4096, 0)
+            return output.getvalue()[node.start:node.start + node.size]
+
+        script = b"/usr/local/etc/swiftbsd-session.sh"
+        self.assertIn(script, contents(b"/etc/rc.local"))
+        self.assertIn(b"xfce4-session", contents(script))
+        self.assertIn(b"/data/home", contents(script))
+        self.assertIn(b"pkg install", contents(b"/usr/local/share/swiftbsd/index.html"))
+        self.assertEqual(XORG_CONFIG.encode(), contents(b"/usr/local/etc/X11/swiftbsd.conf"))
+
 
     def test_cached_images(self):
         tested = 0

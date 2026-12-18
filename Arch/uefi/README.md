@@ -107,6 +107,22 @@ device tree. The immutable boot disk is on virtio PCI. The kernel uses
 legacy virtio MMIO for the writable data disk and network adapter. The
 tests create fresh data files and boot without direct kernel injection.
 
+## Start Xfce from the guest
+
+Set `AUTOSTART=1` for a separate image in `.build/uefi/standalone/`.
+FreeBSD's `rc.local` starts Xorg, Xfce, Dillo and Xfce Terminal as root.
+The tests wait for both windows before sending any input on the serial
+console, then check the X window tree, screen contents and disk writes.
+
+```sh
+make -f Arch/uefi/Makefile smoke-packages AUTOSTART=1
+make -f Arch/uefi/Makefile smoke-packages-arm64 ACCEL=hvf AUTOSTART=1
+```
+
+Use `ACCEL=tcg` for emulated ARM64. The [installer](../../Tools/distribution/README.md)
+provides a persistent data disk and a graphical launcher. Run
+`sync && /sbin/reboot -pq` in the guest before closing QEMU.
+
 ## Physical Intel machines
 
 Only QEMU with OVMF has been tested. The unsigned application needs

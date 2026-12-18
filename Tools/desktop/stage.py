@@ -113,7 +113,7 @@ def append_member(nodes, output, archive, item, machine, desktop=False):
     output.write(payload)
 
 
-def desktop_config(nodes, output):
+def desktop_config(nodes, output, autostart=False):
     # Guest-only settings for an ephemeral, single-user workstation.
     # FreeBSD pkg normally populates its MIME database with an install-time
     # trigger. Keep only the essential image formats used by GTK here.
@@ -160,6 +160,28 @@ def desktop_config(nodes, output):
             b"MIME-Magic\0\n[80:image/png]\n>0=\0\4\x89PNG\n[80:image/jpeg]\n>0=\0\3\xff\xd8\xff\n"
             b"[80:image/gif]\n>0=\0\4GIF8\n[80:image/svg+xml]\n>0=\0\4<svg+200\n"),
     }
+    if autostart:
+        files["/usr/local/share/swiftbsd/index.html"] = (
+            b'<!doctype html><html><head><title>SwiftBSD Desktop</title><style>'
+            b'body {background:#f1f6fa; color:#152f45; font:16px sans-serif; margin:40px;}'
+            b'h1 {color:white; background:#144763; padding:26px;}'
+            b'h2 {color:#156b74;} code {font-weight:bold;}</style></head><body>'
+            b'<h1>Welcome to SwiftBSD</h1>'
+            b'<p>FreeBSD 15.2 userland and Xfce on an Embedded Swift kernel.</p>'
+            b'<h2>Install a package</h2>'
+            b'<p>In Terminal, run <code>pkg install neovim</code> or '
+            b'<code>pkg install firefox</code>. The FreeBSD quarterly mirror needs Internet access.</p>'
+            b'<h2>Keep your work</h2>'
+            b'<p>Your home directory and packages live on the data disk. To shut down, run '
+            b'<code>sync &amp;&amp; /sbin/reboot -pq</code>.</p>'
+            b'<p>This preview runs as root. Use trusted code and test data.</p>'
+            b'<a href="about.html">About this browser</a> &nbsp; '
+            b'<a href="https://docs.freebsd.org/en/books/handbook/">FreeBSD Handbook</a></body></html>')
+        from session import XORG_CONFIG
+        files["/usr/local/etc/X11/swiftbsd.conf"] = XORG_CONFIG.encode("ascii")
+        files["/usr/local/etc/swiftbsd-session.sh"] = Path(__file__).with_name("start-session.sh").read_bytes()
+        files["/etc/rc.local"] = (b"/bin/sh /usr/local/etc/swiftbsd-session.sh "
+                                  b"</dev/null >/tmp/swiftbsd-session.log 2>&1 &\n")
     for filename, data in files.items():
         path = filename.encode("ascii")
         if path in nodes or len(data) > 65536:
@@ -174,7 +196,7 @@ def desktop_config(nodes, output):
         output.write(data)
 
 
-def image(abi, directory, rows, output, desktop=False, packages=None):
+def image(abi, directory, rows, output, desktop=False, packages=None, autostart=False):
     machine, release = MACHINES[abi]
     with release.open("rb") as source:
         digest = hashlib.sha256()
@@ -197,7 +219,7 @@ def image(abi, directory, rows, output, desktop=False, packages=None):
         # files are additions to the pinned release, never replacements.
         config = BASE["site_files"](PROJECT / "Config", release, directory / "xfce.img")
         BASE["add_site"](nodes, output, config)
-        desktop_config(nodes, output)
+        desktop_config(nodes, output, autostart)
         for name in ("xfdesktop", "xfsettingsd", "xfce4-appfinder", "Thunar", "thunar",
                      "iceauth", "glib-compile-schemas", "gdk-pixbuf-query-loaders", "dbus-send", "gdbus",
                      "xwininfo", "xprop", "mousepad", "xfce4-terminal", "dillo", "dpid", "dpidc", "xfce4-settings-manager", "fc-match", "gsettings"):
@@ -227,7 +249,10 @@ def main():
     parser.add_argument("--xfce", action="store_true", help="stage a complete set of Xfce session components")
     parser.add_argument("--packages", action="store_true", help="add a pkg-static repository to Xfce")
     parser.add_argument("--include", action="append", default=[], help="include another verified FreeBSD package")
+    parser.add_argument("--autostart", action="store_true", help="launch Xfce from guest rc.local in a separate image")
     args = parser.parse_args()
+    if args.autostart and not args.packages:
+        parser.error("--autostart requires --packages --xfce --image")
     if (args.packages and not (args.xfce and args.image)) or (args.include and not args.packages):
         parser.error("--packages requires --xfce --image, --include requires --packages")
     abi = repository.ABI[args.arch]
@@ -238,12 +263,12 @@ def main():
     chosen = repository.stage(directory, abi, plan=not args.image, offline=args.offline,
                               expected=args.catalog_sha256, desktop=args.xfce)
     if args.image:
-        destination = directory / ("xfce-pkg.img" if args.packages else "xfce.img" if args.xfce else "probe.img")
+        destination = directory / ("xfce-boot.img" if args.autostart else "xfce-pkg.img" if args.packages else "xfce.img" if args.xfce else "probe.img")
         with tempfile.TemporaryDirectory(dir=directory) as work:
             pending = Path(work) / "probe.img"
             with pending.open("wb") as output:
                 count, size = image(abi, directory, chosen, output, args.xfce,
-                                    (args.include, not args.offline) if args.packages else None)
+                                    (args.include, not args.offline) if args.packages else None, args.autostart)
             pending.replace(destination)
         print(f"{destination} contains {count} entries, {size} bytes")
 
