@@ -36,9 +36,14 @@ enum NativeFiles {
         return unsafe pool?.writable ?? true
     }
 
-    static var zfsUsage: (blocks: UInt64, free: UInt64)? {
-        guard let total = unsafe pool?.totalBytes, let used = unsafe pool?.usedBytes else { return nil }
-        return (total / 512, (total - min(used, total)) / 512)
+    static var zfsUsage: (blocks: UInt64, free: UInt64, available: UInt64)? {
+        guard let total = unsafe pool?.totalBytes, let used = unsafe pool?.usedBytes,
+              let remaining = unsafe pool?.remainingTransactions else { return nil }
+        let free = total - min(used, total)
+        // f_bfree reports physical space. f_bavail must also respect the
+        // current writer's log budget. Small changes cost a record each.
+        let budget = UInt64(remaining) * UInt64(ZFS.maxWriteSize)
+        return (total / 512, free / 512, writable ? min(free, budget) / 512 : 0)
     }
 
     static var ufsUsage: (block: UInt64, blocks: UInt64, free: UInt64, files: UInt64, available: UInt64)? {
@@ -55,7 +60,7 @@ enum NativeFiles {
         }
         if layout.zfs {
             unsafe pool = ZFS.open(sectors: disk.sectors, runtime: true, read: VirtioBlock.readRoot)
-            guard unsafe pool?.identity == BootIdentity.zfs else {
+            guard unsafe pool?.identity == BootIdentity.zfs, VirtioBlock.attachRoot() != nil else {
                 unsafe pool = nil
                 VirtioBlock.disconnect()
                 return false
@@ -67,8 +72,12 @@ enum NativeFiles {
                 VirtioBlock.disconnect()
                 return false
             }
+            // The extra superblock read for writable() may have lost
+            // the device. Publish neither a mount nor a stale transport.
+            let canWrite = fs.writable()
+            guard VirtioBlock.attachRoot() != nil else { return false }
             unsafe ufs = fs
-            unsafe readWrite = fs.writable()
+            unsafe readWrite = canWrite
             Console.write("Mounted ")
             switch VirtioBlock.transport {
             case .virtio: Console.write("/dev/vtbd0p2")

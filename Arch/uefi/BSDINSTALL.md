@@ -267,7 +267,10 @@ python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-ar
   changes on every cold boot. Capacity depends on pool layout, available
   space, the boot index and runtime memory. One record holds at most
   7,816 data bytes. Larger writes use multiple records. Metadata also
-  consumes records. Check available records with `--status` below.
+  consumes records. The available space shown by `df` accounts for the
+  remaining log as well as pool space. It is an upper bound for sequential
+  data. A series of small changes will use the log faster. Check the
+  record count with `--status` below.
   SwiftBSD does not yet implement general OpenZFS transaction groups or
   in-kernel log recycling. Renew the log offline before it fills.
 * The tested devices are QEMU virtio-blk on both CPUs and Q35 AHCI SATA

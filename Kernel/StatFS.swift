@@ -37,14 +37,14 @@ enum Mounts {
         // Type numbers are the low byte of FreeBSD's fnv_32_str(vfc_name).
         func volume(_ type: UInt64, _ kind: String, _ source: String, _ path: String,
                     flags: UInt64, block: UInt64, blocks: UInt64, free: UInt64,
-                    files: UInt64, available: UInt64) {
+                    files: UInt64, available: UInt64, writableBlocks: UInt64? = nil) {
             word(0, type << 32 | 0x20140518) // f_version and f_type
             word(8, flags)
             word(16, block)
             word(24, min(block, 4096))
             word(32, blocks)
             word(40, free)
-            word(48, free)
+            word(48, writableBlocks ?? free)
             word(56, files)
             word(64, available)
             word(184, 255) // f_namemax, f_owner = root
@@ -62,7 +62,8 @@ enum Mounts {
                     let usage = NativeFiles.zfsUsage
                     volume(Filesystem.rootType, "zfs", "zroot/ROOT/default", "/",
                            flags: flags, block: 512, blocks: usage?.blocks ?? layout.sectors,
-                           free: usage?.free ?? 0, files: rootFiles, available: 0)
+                           free: usage?.free ?? 0, files: rootFiles, available: 0,
+                           writableBlocks: usage?.available ?? 0)
                 } else {
                     func ufs(_ path: String) {
                         let usage = NativeFiles.ufsUsage
