@@ -3,6 +3,46 @@
 // These checks use the guest's real leaf tables, physical frames and MMU.
 enum MemoryChecks {
     #if XFCE && PACKAGES
+    private static func residency(initial: Int) {
+        let base = AnonymousMemory.highStart
+        let page: UInt64 = 4096
+        let vector = base + 6 * page
+        func check(_ expected: UInt8) -> Bool {
+            guard case .value(0) = UserSpace.queryMapping(base, 6 * page, flags: 0, vector: vector) else { return false }
+            return UserSpace.read(vector, 6) { bytes in
+                for i in 0..<6 where bytes[i] != (expected >> i) & 1 { return false }
+                return true
+            } == true
+        }
+        guard UserSpace.populate(base, 4 * page, 3),
+              UserSpace.populate(base + 4 * page, page, 1),
+              UserSpace.populate(base + 5 * page, page, 0),
+              UserSpace.populate(vector, page, 3), check(0),
+              UserSpace.accessible(base, page, writing: true), check(0),
+              UserSpace.read(base, 1, { $0[0] }) == 0, check(1),
+              UserSpace.write(base + page, 1, { $0[0] = 9 }), check(3),
+              UserSpace.change(base, 3 * page, 0), check(3),
+              !UserSpace.faultZeroRead(base + 2 * page),
+              UserSpace.change(base, 3 * page, 3), check(3),
+              UserSpace.clone(into: 1) else { Console.failure("VM demand zero setup") }
+        UserSpace.activate(1)
+        guard check(3), UserSpace.faultZeroRead(base + 2 * page), check(7),
+              !UserSpace.faultZeroRead(base + 2 * page),
+              !UserSpace.splitWrite(base + 4 * page),
+              UserSpace.faultZeroRead(base + 4 * page), check(23),
+              !UserSpace.write(base + 4 * page, 1, { _ in })
+        else { Console.failure("VM child zero faults") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard check(3) else { Console.failure("VM demand zero parent") }
+        UserSpace.lockAll(unlocking: false)
+        guard check(31), UserSpace.lockedBytes == 6 * page else { Console.failure("VM zero wiring") }
+        UserSpace.lockAll(unlocking: true)
+        guard case .value(0) = UserSpace.advise(base, 5 * page, behavior: 5), check(0),
+              UserSpace.change(base, 7 * page, nil), UserSpace.availableFrames == initial
+        else { Console.failure("VM demand zero cleanup") }
+    }
+
     private static func sharedObject(initial: Int) {
         var pages = UserSpace.SharedPages()
         let base = AnonymousMemory.highStart
@@ -373,6 +413,7 @@ enum MemoryChecks {
         swap(base: AnonymousMemory.highStart, initial: initial)
         text(base: AnonymousMemory.highStart, initial: initial)
         #if PACKAGES
+        residency(initial: initial)
         sharedObject(initial: initial)
         library(initial: initial)
         mappedGrowth(initial: initial)

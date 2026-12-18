@@ -359,8 +359,10 @@ enum UserSpace {
         pa | 5 | (prot & 2) | (prot & 4 == 0 ? nx : 0)
     }
 
+    private static let user: UInt64 = 4
+
     private static func permits(_ pte: UInt64, writing: Bool) -> Bool {
-        pte & 5 == 5 && (!writing || pte & 2 != 0)
+        (pte & 5 == 5 || pendingZero(pte)) && (!writing || pte & 2 != 0)
     }
     #else
     private static let pxn: UInt64 = 1 << 53
@@ -430,7 +432,7 @@ enum UserSpace {
     }
 
     private static func permits(_ pte: UInt64, writing: Bool) -> Bool {
-        pte & (user | 3) == user | 3 && (!writing || pte & readOnly == 0)
+        (pte & (user | 3) == user | 3 || pendingZero(pte)) && (!writing || pte & readOnly == 0)
     }
     #endif
 
@@ -1001,6 +1003,28 @@ enum UserSpace {
     private static let heap: UInt64 = 0
     #endif
 
+    // Private anonymous mappings reserve a frame up front, but no page
+    // is resident until the first load, store, kernel copy or mlock. A
+    // supervisor-only, read-only zero page traps either EL0/ring 3 access.
+    // copyOnWrite retains logical write permission. PROT_NONE and guards
+    // are invalid descriptors and cannot be mistaken for these leaves.
+    private static func pendingZero(_ bits: UInt64) -> Bool {
+        #if XFCE && PACKAGES
+        bits & (addressMask | user | 1) == zeroPage | 1
+        #else
+        false
+        #endif
+    }
+
+    private static func zeroEntry(_ prot: UInt64, _ backing: UInt64) -> UInt64 {
+        precondition(prot == 1 || prot == 3)
+        let bits = entry(zeroPage, 1) | (prot == 3 ? copyOnWrite : 0)
+        #if XFCE && PACKAGES
+        if backing & (anonymous | heap) == anonymous { return bits & ~user }
+        #endif
+        return bits
+    }
+
     private static func bind(_ slot: UInt64, _ pa: UInt64, _ prot: UInt64, inherit: UInt64 = 0) {
         #if arch(x86_64)
         let bits = nx | 3
@@ -1013,7 +1037,7 @@ enum UserSpace {
         precondition(!permanent || (pa == zeroPage ? prot != 5 : (prot == 1 || prot == 5)))
         let readOnlyAlias = permanent || (prot == 5 && policy & anonymous != 0)
         RAM.set(slot + tableBytes, readOnlyAlias ? readProtected(backing) : backing)
-        if pa == zeroPage && prot == 3 { RAM.set(slot, entry(pa, 1) | copyOnWrite) }
+        if pa == zeroPage && prot != 0 { RAM.set(slot, zeroEntry(prot, backing)) }
         else { RAM.set(slot, mappedEntry(slot, pa, prot)) }
     }
 
@@ -1720,6 +1744,27 @@ enum UserSpace {
     }
     #endif
 
+    #if XFCE && PACKAGES
+    static func faultZeroRead(_ address: UInt64) -> Bool {
+        guard inTables(address, 1) else { return false }
+        let leaf = slot(address)
+        let bits = RAM.get(leaf)
+        guard pendingZero(bits) else { return false }
+        if bits & copyOnWrite != 0 { return splitWrite(address) }
+        let old = RAM.get(leaf + tableBytes)
+        precondition(old & addressMask == zeroPage && old & anonymous != 0)
+        unsafe frames.releaseZero()
+        let pa = acquire()
+        RAM.zero(pa, page)
+        RAM.set(leaf, 0)
+        RAM.set(leaf + tableBytes, 0)
+        flush_page(address, alias + address)
+        bind(leaf, pa, 1, inherit: old)
+        flush_page(address, alias + address)
+        return true
+    }
+    #endif
+
     // Retry a store only for a present, logically writable COW page.
     static func splitWrite(_ address: UInt64) -> Bool {
         guard inTables(address, 1) else { return false }
@@ -2207,7 +2252,12 @@ enum UserSpace {
                 reserve(address, limit, marker: uncommitted)
                 return true
             }
-            if pages >= 16 && prot != 5 { mapZero(address, limit, prot, tag: anonymous) }
+            #if XFCE && PACKAGES
+            let lazyZero = prot != 5
+            #else
+            let lazyZero = pages >= 16 && prot != 5
+            #endif
+            if lazyZero { mapZero(address, limit, prot, tag: anonymous) }
             else { map(address, limit, prot, tag: anonymous) }
             flush_tlb()
             if prot == 5 { sync_code() }
@@ -2239,10 +2289,12 @@ enum UserSpace {
         guard let vector, start < limit else { return .value(0) }
         guard write(vector, (limit - start) / page, { bytes in
             for i in 0..<bytes.count {
-                // Only unbacked reservations are nonresident. Setting
-                // PROT_NONE on a committed page preserves its contents.
-                let bits = RAM.get(slot(start + UInt64(i) * page))
-                bytes[i] = bits == UserPage.guardEntry || bits == uncommitted ? 0 : 1
+                // A PROT_NONE transition preserves a populated page, but
+                // must not make an untouched demand-zero page resident.
+                let leaf = slot(start + UInt64(i) * page)
+                let bits = RAM.get(leaf)
+                let hiddenZero = bits == UserPage.inaccessible && RAM.get(leaf + tableBytes) & addressMask == zeroPage
+                bytes[i] = bits == UserPage.guardEntry || bits == uncommitted || pendingZero(bits) || hiddenZero ? 0 : 1
             }
         }) else { return .error(14) }
         return .value(0)
@@ -2250,8 +2302,8 @@ enum UserSpace {
 
     // The user leaf has its own software bit 58, independent of the
     // supervisor alias's anonymous tag. Removing a mapping drops its lock,
-    // including on exec and shmdt. All backing stores are resident. Wiring
-    // also resolves writable COW now, before returning to user mode.
+    // including on exec and shmdt. Wiring resolves pending reads and
+    // writable COW now, before returning to user mode.
     private static let wired: UInt64 = 1 << 58
 
     static var lockedBytes: UInt64 {
@@ -2280,6 +2332,9 @@ enum UserSpace {
 
     private static func wire(_ va: UInt64) {
         let leaf = slot(va)
+        #if XFCE && PACKAGES
+        if pendingZero(RAM.get(leaf)), !faultZeroRead(va) { preconditionFailure() }
+        #endif
         if RAM.get(leaf) & copyOnWrite != 0 {
             // splitWrite consumes the existing reservation, never new quota.
             guard splitWrite(va) else { preconditionFailure() }
@@ -2548,7 +2603,10 @@ enum UserSpace {
                     let backing = RAM.get(slot(va) + tableBytes)
                     let pa = backing & addressMask
                     let locked = RAM.get(slot(va)) & wired != 0
-                    if prot == 3 && backing & external == 0 {
+                    if pa == zeroPage && (prot == 1 || prot == 3) {
+                        RAM.set(slot(va) + tableBytes, backing & ~UserPage.executable)
+                        RAM.set(slot(va), zeroEntry(prot, backing))
+                    } else if prot == 3 && backing & external == 0 {
                         // A read-only mapping may have been shared at fork.
                         // Restore both writable views immediately if exclusive.
                         if needsPrivateCopy(pa) {
@@ -2556,7 +2614,7 @@ enum UserSpace {
                             RAM.copy(from: pa, to: fresh, count: page)
                             if sealed(pa) { unsafe frames.release(frameIndex(pa)) }
                             bind(slot(va), fresh, prot, inherit: backing)
-                        } else if unsafe pa == zeroPage || (!onSwap(pa) && frames.shared(frameIndex(pa))) {
+                        } else if unsafe !onSwap(pa) && frames.shared(frameIndex(pa)) {
                             RAM.set(slot(va) + tableBytes, backing & ~UserPage.executable)
                             RAM.set(slot(va), entry(pa, 1) | copyOnWrite)
                         } else {
@@ -2590,7 +2648,7 @@ enum UserSpace {
         #endif
     }
 
-    static func accessible(_ va: UInt64, _ count: UInt64, writing: Bool = false) -> Bool {
+    static func accessible(_ va: UInt64, _ count: UInt64, writing: Bool = false, reading: Bool = false) -> Bool {
         guard inTables(va, count) else { return false }
         var current = va
         while current < va + count {
@@ -2599,6 +2657,9 @@ enum UserSpace {
             #endif
             let pte = RAM.get(slot(current))
             if !permits(pte, writing: writing && pte & copyOnWrite == 0 && codeTag(pte) == 0) { return false }
+            #if XFCE && PACKAGES
+            if reading && pendingZero(pte) && !faultZeroRead(current) { return false }
+            #endif
             current = (current & ~mask) + page
         }
         return true
@@ -2644,7 +2705,7 @@ enum UserSpace {
     }
 
     static func read<T>(_ va: UInt64, _ count: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
-        guard accessible(va, count) else { return nil }
+        guard accessible(va, count, reading: true) else { return nil }
         return RAM.read(alias + va, Int(count), body)
     }
 

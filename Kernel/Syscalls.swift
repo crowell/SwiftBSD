@@ -568,6 +568,14 @@ struct Process {
             // a stage-1 table walk or an abort with invalid FAR.
             let writeFault = (esr >> 26) & 0x3f == 0x24 && esr & 0x7ff == 0x4f
             #endif
+            #if XFCE && PACKAGES
+            #if arch(x86_64)
+            let readFault = esr == 0x8000_0000_0000_050e
+            #else
+            let readFault = (esr >> 26) & 0x3f == 0x24 && esr & 0x7ff == 0xf
+            #endif
+            if readFault && UserSpace.faultZeroRead(r.far) { return .retry }
+            #endif
             if writeFault && UserSpace.splitWrite(r.far) { return .retry }
             #if XFCE && PACKAGES
             #if arch(x86_64)
