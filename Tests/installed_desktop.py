@@ -15,7 +15,7 @@ from installed_root import ROOT, SCRUB, UFS, ZFS, boot, installer
 import desktop_boot
 
 
-def reference(args, disk, work, runtime, token):
+def reference(args, disk, work, runtime, token, *, after_checkpoint=False):
     # Do not run the installed payload in the reference VM. Require the
     # home marker, database and program to be ordinary files on p2.
     script = "set -eu\ntest ! -c /dev/vtbd2p3\n"
@@ -51,6 +51,7 @@ test "$(stat -f %d /mnt/usr/local/bin/libdeflate-gzip)" = "$(stat -f %d /mnt)"
 echo VERIFIED-FIREFOX
 """
     if args.links:
+        extra = " post" if after_checkpoint else ""
         script += f"""
 d=/mnt/data/home/test-{token}
 grep -q {token} /mnt/usr/local/share/swiftbsd/index.html
@@ -60,14 +61,31 @@ test "$(stat -f %i "$d/second")" = "$(stat -f %i "$d/value")"
 test "$(stat -f %l "$d/value")" = 2
 test "$(stat -f %Lp "$d/value")" = 640
 test "$(readlink "$d/link")" = value
-printf '%s\\nmore\\n' {token} | cmp - "$d/link"
+printf '%s\\n' {token} more{extra} | cmp - "$d/link"
 test ! -e "$d/old"
 test "$(cat "$d/moved")" = old
 test "$(cat "$d/b")" = first
 test "$(cat "$d/c")" = next
 echo VERIFIED-LINKS
 """
+    if args.checkpoint:
+        # Replay retires the previous chain. Ask stock OpenZFS to
+        # allocate another log head before exporting the boot dataset.
+        if args.online:
+            script += """test "$(stat -f '%z' /mnt/data/pkgdb/repos/FreeBSD-ports/db)" -gt 16777216
+"""
+        script += """
+tmp="$(mktemp /mnt/root/.log.XXXXXX)"
+echo checkpoint >"$tmp"
+fsync "$tmp"
+rm "$tmp"
+"""
     script += "umount /mnt\n" if args.fs == "ufs" else SCRUB
+    if args.checkpoint:
+        script += """
+zdb -e -bc zroot >/tmp/verify 2>&1 || { cat /tmp/verify; exit 1; }
+grep -F 'No leaks (block sum matches space maps exactly)' /tmp/verify || { cat /tmp/verify; exit 1; }
+"""
     script += "echo VERIFIED-NATIVE-DESKTOP\necho REFERENCE-DONE\n"
     payload = work / "verify.tar"
     with tarfile.open(payload, "x") as archive:
@@ -76,7 +94,8 @@ echo VERIFIED-LINKS
     media = installer.reference.media(args.arch, args.fetch, work)
     cmd = installer.reference.command(args.arch, qemu, firmware, media, payload, accel, memory_mib=3072)
     cmd += ["-drive", f"file={disk},if=virtio,format=raw"]
-    log = ROOT / ".build/installed-root" / f"desktop-{args.arch}-{args.fs}-{token}.log"
+    suffix = "-post" if after_checkpoint else ""
+    log = ROOT / ".build/installed-root" / f"desktop-{args.arch}-{args.fs}-{token}{suffix}.log"
     log.parent.mkdir(exist_ok=True, parents=True)
     print(f"Checking native files under FreeBSD, log in {log}", flush=True)
     data = installer.reference.run(args.arch, cmd, log, timeout=600)
@@ -99,8 +118,12 @@ def main():
     parser.add_argument("--firefox", action="store_true",
                         help="also install Firefox online, open it after reboot and check its disk files")
     parser.add_argument("--links", action="store_true", help="check replacement, hardlinks, symlinks and chmod")
+    parser.add_argument("--checkpoint", action="store_true",
+                        help="reboot after stock ZFS replay, append through a hardlink and verify a second replay")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
+    if args.checkpoint and (args.fs != "zfs" or not args.links):
+        parser.error("--checkpoint requires --fs zfs --links")
     if (args.firefox or args.editors) and not args.online:
         parser.error("--firefox and --editors require --online")
     if args.arch != "amd64" and args.controller != "virtio":
@@ -132,6 +155,13 @@ def main():
         smoke(profile, disk, token=token, firefox=args.firefox)
         smoke(profile, disk, token=token, reopen=True, firefox=args.firefox)
         reference(args, disk, work, runtime, token)
+        if args.checkpoint:
+            profile.post_checkpoint = True
+            smoke(profile, disk, token=token, reopen=True, firefox=args.firefox)
+            post = work / "post"
+            post.mkdir()
+            reference(args, disk, post, runtime, token, after_checkpoint=True)
+            print("PASS committed ZFS hardlink append, two FreeBSD replays, scrubs and space maps")
 
 
 if __name__ == "__main__":

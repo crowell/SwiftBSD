@@ -366,6 +366,9 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                                     f'test "$(stat -f %l {home}/second)" = 2 && '
                                     f'test "$(readlink {home}/link)" = value && cat {home}/link',
                                     f"\n{token}\nmore\n".encode())
+                        if getattr(args, "post_checkpoint", False):
+                            console.run(f"echo post >>{home}/second && sync && cat {home}/value",
+                                        f"\n{token}\nmore\npost\n".encode())
             if getattr(args, "check_editors", False):
                 from smoke import editors, check_editors
                 if reopen:
