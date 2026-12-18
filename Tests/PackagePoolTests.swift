@@ -63,6 +63,16 @@ struct PackagePoolTests {
             let bytes = UserSpace.memory
             return bytes.span.littleWord(at: 528)
         }
+        func directory(_ name: String, _ expected: [String]) {
+            precondition(call(5, path(name)) == .value(3))
+            for item in [".", ".."] + expected {
+                // Read one entry per call to exercise offset resumption.
+                precondition(call(554, 3, 512, 32) == .value(32))
+                precondition(UserSpace.memory[536..<(537 + item.utf8.count)].elementsEqual(Array(item.utf8) + [0]))
+            }
+            precondition(call(554, 3, 512, 32) == .value(0))
+            precondition(call(6, 3) == .value(0))
+        }
         if CommandLine.arguments.last == "--mapped-growth" {
             // SQLite maps its WAL index in 32 KiB regions. A third region
             // must grow beyond the first cache block even if its neighbour
@@ -123,6 +133,7 @@ struct PackagePoolTests {
             // The host generated a completely full table, with an alias
             // in slot 32 targeting the final inode under parent 131070.
             precondition(links("/data") == 3 && links("/data/dir") == 2)
+            directory("/data/dir", ["file"])
             precondition(call(5, path("/data/link"), 2) == .value(3))
             precondition(call(5, path("/data/dir/file")) == .value(4))
             precondition(call(5, path("/data/extra"), 0x202, 0o600) == .error(28))
@@ -157,6 +168,8 @@ struct PackagePoolTests {
                 precondition(disk.resize(131071, 1, &files, bytes) == nil)
                 precondition(bytes[PackagePayload.offset(files[131071].backing(131071))] == 78)
             }
+            precondition(call(6, 3) == .value(0))
+            directory("/data/dir", [])
             print("Full v7 directory, 17-bit parent, hard link promotion and bounded fsync passed")
             return
         }
@@ -170,7 +183,9 @@ struct PackagePoolTests {
         precondition(links("/data") == 6 && links("/data/repo") == 3)
         precondition(call(128, path("/data/a"), path("/data/repo/b", 128)) == .value(0))
         precondition(links("/data") == 5 && links("/data/repo") == 3)
+        directory("/data/repo", ["b"])
         precondition(call(137, path("/data/repo/b")) == .value(0))
+        directory("/data/repo", [])
         precondition(links("/data/repo") == 2)
         for i in 0..<128 {
             precondition(call(136, path("/tmp/d\(i)"), 0o755) == .value(0))

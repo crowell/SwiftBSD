@@ -577,15 +577,7 @@ struct Filesystem {
                     return more
                 }
                 #if PACKAGES && XFCE
-                if more, let parent = mergedParent {
-                    for i in Table.access({ $0.disk.active }) {
-                        let item = Table.withVolume { volume -> (TemporaryFile.Name, Node)? in
-                            guard volume[i].parent == parent && volume[i].name.count > 0 else { return nil }
-                            return (volume[i].name, volume[i].isDirectory ? .dir(.scratch(i)) : .temporary(i))
-                        }
-                        if let (name, node) = item, !body(name.bytes.span.extracting(0..<name.count), node) { return }
-                    }
-                }
+                if more, let parent = mergedParent { Table.visitDisk(parent, body) }
                 #endif
                 return
             }
@@ -638,6 +630,9 @@ struct Filesystem {
                 _ = entry("test", .binary)
             case .tmp, .run, .log, .msgs, .varTmp, .data, .scratch:
                 guard let parentIndex = temporaryParent else { return }
+                #if PACKAGES && XFCE
+                if Table.onDisk(parentIndex) { Table.visitDisk(parentIndex, body); return }
+                #endif
                 var entries = Table.access { $0.inodes(disk: Table.onDisk(parentIndex)) }
                 while let i = entries.next() {
                     // End the borrow before calling the visitor. For
@@ -1658,6 +1653,53 @@ struct Filesystem {
             return volume[i].isDirectory ? .dir(.scratch(i)) : .temporary(i)
         }
 
+        // One 64-word bitset per parent bucket. Each bit covers 32
+        // consecutive slots in the 131072-slot table. Collisions and old
+        // bits left behind by renames can only trigger extra checks. The
+        // inode's parent and live name are authoritative, and scanning in
+        // slot order preserves directory offsets for small read buffers.
+        private var children = InlineArray<8192, UInt64>(repeating: 0)
+
+        private static func childIndex(_ parent: Int) -> Int {
+            Int((UInt32(truncatingIfNeeded: parent) &* 2654435769) >> 25) * 64
+        }
+
+        private func nextChild(_ parent: Int, after start: Int) -> Int? {
+            let bucket = Self.childIndex(parent)
+            let end = disk.active.upperBound
+            var cursor = start
+            while cursor < end {
+                let word = cursor / 2048
+                let candidates = children[bucket + word] & (UInt64.max << (cursor / 32 % 64))
+                if candidates == 0 { cursor = (word + 1) * 2048; continue }
+                let first = word * 2048 + candidates.trailingZeroBitCount * 32
+                if first >= end { return nil }
+                let limit = min(end, first + 32)
+                for i in max(first, cursor)..<limit {
+                    if volume[i].parent == parent && volume[i].name.count > 0 && !volume[i].mountedRoot {
+                        return i
+                    }
+                }
+                cursor = limit
+            }
+            return nil
+        }
+
+        static func visitDisk(_ parent: Int, _ body: (Span<UInt8>, Node) -> Bool) {
+            var cursor = DataVolume.firstSlot
+            while true {
+                // End the borrow before the visitor queries child metadata.
+                let entry = access { table -> (TemporaryFile.Name, Node)? in
+                    guard let i = table.nextChild(parent, after: cursor) else { return nil }
+                    cursor = i + 1
+                    let file = table.volume[i]
+                    return (file.name, file.isDirectory ? .dir(.scratch(i)) : .temporary(i))
+                }
+                guard let (name, node) = entry, body(name.bytes.span.extracting(0..<name.count), node)
+                else { return }
+            }
+        }
+
         // Keep directory link counts with the live index. Mount rebuilds
         // both from the validated names, including children before parents.
         private(set) var dataDirectories = 0
@@ -1670,6 +1712,7 @@ struct Filesystem {
 
         mutating func insertName(_ i: Int) {
             names.insert(i, volume.span)
+            children[Self.childIndex(volume[i].parent) + i / 2048] |= 1 << (i / 32 % 64)
             countDirectory(i, 1)
             // Leave unnamed but still open or mapped slots to reusable().
             while firstVacant < DataVolume.slots.upperBound && volume[firstVacant].name.count != 0 {
