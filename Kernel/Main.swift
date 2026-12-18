@@ -1,3 +1,9 @@
+#if XFCE && SINGLE_USER
+// The desktop has one scheduler for the entire lifetime of /sbin/init.
+// Keep its thread and process tables off the boot stack.
+private nonisolated(unsafe) var desktopScheduler = Scheduler()
+#endif
+
 private func launch(_ path: StaticString, _ arg: StaticString?, _ second: StaticString?,
                     _ bytes: Span<UInt8>, environment: inout KernelEnvironment,
                     timerOnline: Bool, asInit: Bool = false) {
@@ -11,8 +17,12 @@ private func launch(_ path: StaticString, _ arg: StaticString?, _ second: Static
     var process = Process(path: path, asInit: asInit)
     process.memory = executable.memory
     process.resources.timerOnline = timerOnline
+    #if XFCE && SINGLE_USER
+    let status = unsafe desktopScheduler.run(process, pc: executable.start, stack: sp, environment: &environment)
+    #else
     var scheduler = Scheduler()
     let status = scheduler.run(process, pc: executable.start, stack: sp, environment: &environment)
+    #endif
     Console.write("exit="); Console.hex(status); Console.write("\n")
     guard status == 0 else { Console.failure("user program returned an error") }
 }

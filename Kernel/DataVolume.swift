@@ -49,7 +49,8 @@ struct DataVolume {
     private static let diskMagic = "SBSDBNK7"
     private var store = PackageStore()
     private typealias Directory = InlineArray<65536, UInt8>
-    static var slots: Range<Int> { 32..<(32 + records) }
+    static let firstSlot = 32
+    static var slots: Range<Int> { firstSlot..<(firstSlot + records) }
     private static let identity = "SwiftBSD Data v3"
     private static let magic = "SBSDBNK6"
     private static let pooledMagic = "SBSDBNK5"
@@ -815,7 +816,9 @@ struct DataVolume {
         return body(block.span.extracting(first..<end))
     }
 
-    func readRun(_ i: Int, size: Int, at offset: Int, into output: inout MutableSpan<UInt8>) -> Bool {
+    // Use an inout borrow through copyout. A by-value capture here may
+    // copy the entire file cache metadata into the kernel stack.
+    mutating func readRun(_ i: Int, size: Int, at offset: Int, into output: inout MutableSpan<UInt8>) -> Bool {
         guard offset >= 0, output.count <= size - offset else { return false }
         var block = Block(repeating: 0)
         var done = 0

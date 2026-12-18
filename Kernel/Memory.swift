@@ -66,9 +66,13 @@ private enum RAM {
 // the DMA area in the dedicated desktop page-table layout.
 @safe
 struct PackageInodes {
-    private let buffer: UnsafeMutableBufferPointer<TemporaryFile>
+    // Defer geometry-dependent initialization until the table is in BSS.
+    // Constructing the surrounding filesystem table as a temporary would
+    // otherwise consume the entire kernel stack on the first filesystem call.
+    private var buffer = unsafe UnsafeMutableBufferPointer<TemporaryFile>(start: nil, count: 0)
     var count: Int { unsafe buffer.count }
-    init(repeating file: TemporaryFile) {
+    mutating func initialize() {
+        precondition(count == 0)
         #if arch(x86_64)
         let legacy: UInt64 = 0x1460_0000
         #else
@@ -80,7 +84,7 @@ struct PackageInodes {
         let n = DataVolume.fileCount
         precondition(n * MemoryLayout<TemporaryFile>.stride <= end - start)
         let p = unsafe UnsafeMutablePointer<TemporaryFile>(bitPattern: UInt(start))!
-        unsafe p.initialize(repeating: file, count: n)
+        unsafe p.initialize(repeating: TemporaryFile(), count: n)
         unsafe buffer = UnsafeMutableBufferPointer(start: p, count: n)
     }
     var span: View { View(storage: self) }

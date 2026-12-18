@@ -1568,7 +1568,11 @@ struct Filesystem {
         private var runtimeMounted = false
         private var logMounted = false
         private var varTmpMounted = false
+        #if PACKAGES && XFCE && hasFeature(Embedded)
+        var volume = Volume()
+        #else
         var volume = Volume(repeating: TemporaryFile())
+        #endif
         var nextHandle: UInt64 = 0
         var notify = Inotify()
         var semaphores = Ksem()
@@ -1652,7 +1656,7 @@ struct Filesystem {
 
         #if PACKAGES && XFCE
         var names = DataVolume.NameIndex()
-        private(set) var firstVacant = DataVolume.slots.lowerBound
+        private(set) var firstVacant = DataVolume.firstSlot
 
         mutating func diskChild(_ parent: Int, _ name: Span<UInt8>) -> Node? {
             guard let i = names.lookup(parent, name, volume.span) else { return nil }
@@ -1830,7 +1834,10 @@ struct Filesystem {
         // no global actors, so isolate the one shared borrow here.
         static func access<T>(_ body: (inout Table) -> T) -> T {
             #if hasFeature(Embedded)
-            unsafe body(&shared)
+            #if PACKAGES && XFCE
+            if unsafe shared.volume.count == 0 { unsafe shared.volume.initialize() }
+            #endif
+            return unsafe body(&shared)
             #else
             body(&shared)
             #endif
