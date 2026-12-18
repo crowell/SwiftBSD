@@ -65,6 +65,11 @@ main(void)
     CHECK(exterrctl(EXTERRCTL_DISABLE, 0, NULL) == -1 && errno == EINVAL);
     CHECK(exterrctl(EXTERRCTL_ENABLE, 0, NULL) == -1 && errno == EFAULT);
     CHECK(exterrctl(EXTERRCTL_ENABLE, 0, &main_record) == 0);
+    // Misaligned MAP_FIXED takes precedence over a bad file descriptor.
+    CHECK(mmap((void *)0x1003, 4096, PROT_READ, MAP_FIXED | MAP_PRIVATE,
+        -1, 1) == MAP_FAILED && errno == EINVAL);
+    CHECK(main_record.error == EINVAL && main_record.cat == EXTERR_CAT_MMAP);
+    CHECK(main_record.p1 == 0x1002 && main_record.p2 == 4096);
     invalid_mapping();
     CHECK(main_record.ver == UEXTERROR_VER && main_record.error == ENOTSUP);
     CHECK(main_record.cat == EXTERR_CAT_MMAP && main_record.src_line != 0);

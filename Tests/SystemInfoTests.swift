@@ -83,7 +83,7 @@ struct SystemInfoTests {
             UserSpace.put(64, 96)
             return UserFrame(x0: 256, x1: n, x2: 128, x3: 64, x8: 570)
         }
-        for name in ["security.jail.jailed", "security.jail.vnet", "hw.bus.devctl_queue"] {
+        for name in ["security.bsd.map_at_zero", "security.jail.jailed", "security.jail.vnet", "hw.bus.devctl_queue"] {
             let r = named(name)
             UserSpace.put(128, .max)
             precondition(SystemInfo.call(r, uid: 1001) == .value(0))

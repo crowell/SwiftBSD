@@ -25,6 +25,13 @@ TESTS = {
 WAIT_VARIANTS = ("waitpid waitid wait3 wait4 wait6 waitpid_options waitid_options "
                  "wait3_options wait4_options wait6_options")
 LIBC = {
+    "errno": "errno_basic",
+    "cpuset": "newset transient",
+    "mlock": "mlock_clip mlock_limits munlock_unlocked",
+    "mmap": "mmap_err mmap_prot_2 mmap_prot_3 mmap_truncate mmap_va0",
+    "msync": "msync_err",
+    "connect": "connect_foreign_family",
+    "sendfile": "s_negative_not_descriptor s_negative_not_socket_file_descriptor",
     "chroot": "chroot_basic chroot_err",
     "getlogin": "getlogin_same getlogin_r_err setlogin_err setlogin_basic",
     "bind": "bind_foreign_family",
@@ -154,6 +161,11 @@ LIBRT = {
                "clockwait_absolute_intr_remaining clockwait_relative_intr_remaining"),
 }
 FILE = {
+    "closefrom": ("closerange_basic closerange_CLOEXEC closerange_CLOFORK closefrom_negative_one "
+                  "closefrom_zero closefrom_simple closefrom_zero_twice closefrom_in_holes closefrom_with_holes"),
+    "fcntlflags": "read_only_null read_write_null write_only_null exec_only_sh fioasync_dev_null",
+    "fspacectl": ("aligned_dealloc aligned_dealloc_eof aligned_dealloc_offmax "
+                  "unaligned_dealloc unaligned_dealloc_eof unaligned_dealloc_offmax"),
     # path_ioctl also requires /dev/mem. The native opath probe
     # checks the descriptor and device restrictions using /dev/null.
     "path": ("path_access path_aio path_capsicum path_capsicum_empty path_directory "
@@ -161,6 +173,9 @@ FILE = {
              "path_io path_lock path_pipe_fstatat path_rights path_unix path_unlinked"),
 }
 KERN = {
+    "resolve_beneath": ("faccessat_beneath fchmodat_beneath unlinkat_rmdir_beneath utimensat_beneath "
+                        "linkat_beneath getfhat_beneath unlinkat_beneath funlinkat_beneath "
+                        "funlinkat_rmdir_beneath chflagsat_beneath fchownat_beneath"),
     "inotify": ("inotify_capsicum inotify_coalesce inotify_mask_create inotify_devfs "
                 "inotify_queue_overflow inotify_event_access_file inotify_event_access_dir "
                 "inotify_event_attrib inotify_event_close_nowrite inotify_event_close_write "
@@ -226,6 +241,7 @@ if len(CASES) != sum(len(group) for _, group in GROUPS):
 # mkdir_perm and unlink_perm require a writable root. The native chroot
 # probe checks both in a disposable tree on the writable test volume.
 UNPRIVILEGED = {
+    "fcntlflags": "creat_directory_permissions",
     "path": "path_directory_not_root path_empty_not_root",
     "access": "access_access",
     "chroot": "chroot_perm",

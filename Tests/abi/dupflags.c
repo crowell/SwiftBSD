@@ -1,5 +1,6 @@
 // FreeBSD 15.2 libc dup3 and the direct F_DUP3FD command it wraps.
 #include <sys/capsicum.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -30,6 +31,16 @@ main(int argc, char **argv)
     DENY(dup3(fd, fd, O_CLOEXEC), EINVAL);
     DENY(dup3(-1, dst, O_CLOEXEC), EBADF);
     CHECK(write(dst, "x", 1) == 1 && fcntl(dst, F_GETFD) == 0);
+
+    int async = 1;
+    DENY(ioctl(dst, FIOASYNC, &async), EINVAL);
+    async = 0;
+    CHECK(ioctl(dst, FIOASYNC, &async) == 0);
+    CHECK(close_range(dst, dst, CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_CLOFORK) == 0);
+    CHECK(fcntl(dst, F_GETFD) == both && fcntl(fd, F_GETFD) == 0);
+    CHECK(close_range(dst, dst, CLOSE_RANGE_CLOFORK) == 0 && fcntl(dst, F_GETFD) == both);
+    CHECK(close_range(~0U, ~0U, 0) == 0);
+    DENY(close_range(dst, dst, 1), EINVAL);
 
     // Unlike dup3(), fixed fcntl accepts equal descriptors and ORs flags.
     CHECK(fcntl(fd, F_DUP2FD_CLOEXEC, fd) == fd);

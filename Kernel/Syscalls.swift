@@ -286,16 +286,22 @@ struct Process {
             return .value(va)
         }
         #endif
-        if let object = fs.sharedMemory(fd) {
-            let type = options & 0x00ff_ffff
-            guard type == 1 || type == 2 else { return .error(22) }
+        let type = options & 0x00ff_ffff
+        let sharedAnonymous = type == 0x1001
+        if sharedAnonymous && (fd != 0xffff_ffff || r.x5 != 0) { return .error(22) }
+        let object = fs.sharedMemory(fd)
+        if sharedAnonymous || object != nil {
+            guard sharedAnonymous || type == 1 || type == 2 else { return .error(22) }
             guard prot == 0 || prot == 1 || prot == 3 else { return .error(13) }
             guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
                                            flags: 0x1002 | (options & 0xff00_0000), descriptor: .max, offset: 0)
             else { return .error(memory.error) }
             let result = PosixSHM.access {
-                $0.map(object.index, writable: object.writable, at: va, offset: r.x5,
-                       size: r.x1, prot: prot, shared: type == 1)
+                if let object {
+                    return $0.map(object.index, writable: object.writable, at: va, offset: r.x5,
+                                  size: r.x1, prot: prot, shared: type == 1)
+                }
+                return $0.anonymous(at: va, size: r.x1, prot: prot)
             }
             if case .value = result {
                 self.memory.mapped(r.x1)

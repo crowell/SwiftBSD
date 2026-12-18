@@ -164,6 +164,26 @@ main(void)
     CHECK(ftruncate(fd, 2 * page) == -1 && errno == EPERM);
     CHECK(mmap(NULL, page, rw, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EACCES);
     CHECK(close(fd) == 0);
+    // No descriptor owns this mapping. Pages survive a child's partial
+    // unmap and are reclaimed when the final alias disappears.
+    p = mmap(NULL, 2 * page, rw, MAP_ANON | MAP_SHARED, -1, 0);
+    CHECK(p != MAP_FAILED && p[0] == 0 && p[page] == 0);
+    p[0] = 37;
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(p[0] == 37 && munmap(p, page) == 0);
+        p[page] = 53;
+        _exit(0);
+    }
+    reap(child);
+    CHECK(p[0] == 37 && p[page] == 53 && munmap(p, 2 * page) == 0);
+    for (int i = 0; i < 160; ++i) {
+        p = mmap(NULL, page, rw, MAP_ANON | MAP_SHARED, -1, 0);
+        CHECK(p != MAP_FAILED && p[0] == 0);
+        p[0] = 81;
+        CHECK(munmap(p, page) == 0);
+    }
     puts("posixshm probe passed");
     return 0;
 }

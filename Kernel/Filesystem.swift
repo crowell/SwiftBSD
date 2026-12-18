@@ -6343,9 +6343,14 @@ struct Filesystem {
         case 575: // close_range
             let first = Int(UInt32(truncatingIfNeeded: r.x0))
             let last = Int(UInt32(truncatingIfNeeded: r.x1))
-            guard first <= last, r.x2 == 0 || r.x2 == 4 else { return .error(22) }
-            for i in 0..<descriptors.count where i >= first && i <= last {
-                if r.x2 == 4 { descriptors[i]?.closeOnExec = true } else { close(i) }
+            let flags = UInt32(truncatingIfNeeded: r.x2)
+            guard first <= last, flags & ~12 == 0 else { return .error(22) }
+            let end = min(last + 1, descriptors.count)
+            guard first < end else { return .value(0) }
+            for i in first..<end {
+                if flags == 0 { close(i); continue }
+                if flags & 4 != 0 { descriptors[i]?.closeOnExec = true }
+                if flags & 8 != 0 { descriptors[i]?.closeOnFork = true }
             }
             return .value(0)
         case 530, 531: // posix_fallocate, posix_fadvise
@@ -6519,6 +6524,12 @@ struct Filesystem {
                         $0.put(0, file.node == .console ? 4 : 0, width: 4)
                     } ? .value(0) : .error(14)
                 }
+                if r.x1 == 0x8004_667d && file.node == .null { // FIOASYNC
+                    guard let enabled = UserSpace.read(r.x2, 4, { $0[0] | $0[1] | $0[2] | $0[3] != 0 })
+                    else { return .error(14) }
+                    // /dev/null never dispatches SIGIO. Clearing is a no-op.
+                    return enabled ? .error(22) : .value(0)
+                }
                 if r.x1 == 0x8004_667e { // FIONBIO
                     guard let enabled = UserSpace.read(r.x2, 4, { $0[0] | $0[1] | $0[2] | $0[3] != 0 })
                     else { return .error(14) }
@@ -6557,8 +6568,10 @@ struct Filesystem {
                     return .value(0)
                 case 3: return .value(UInt64(file.flags)) // F_GETFL
                 case 4: // F_SETFL: O_NONBLOCK, O_APPEND
-                    guard arg >= 0 && arg <= 15 else { return .error(22) }
-                    Table.access { $0.files[handle.slot]?.flags = (file.flags & 0x40003) | (UInt32(arg) & 12) }
+                    // Permit a F_GETFL round trip on O_SEARCH/O_EXEC.
+                    // F_SETFL never changes the access mode.
+                    guard arg & ~0x4000f == 0 else { return .error(22) }
+                    Table.access { $0.files[handle.slot]?.flags = (file.flags & ~12) | (UInt32(arg) & 12) }
                     return .value(0)
                 case 19, 20:
                     guard case .shm(let i) = file.node else { return .error(22) }

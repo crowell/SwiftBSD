@@ -536,6 +536,7 @@ struct SystemInfo {
         case acceptSource = 0x0004_0002_0000_000d
         case arpProxy = 0x0004_0012_0400_0400
         #endif
+        case mapAtZero = 0x0400_0402_0400
         case jailed = 0x0400_0400_0400, jailVnet = 0x0400_0400_0401
         // libjail discovers parameter types via CTL_SYSCTL_NAME2OID
         // and CTL_SYSCTL_OIDFMT, then reads the size of string fields.
@@ -648,6 +649,7 @@ struct SystemInfo {
             case .acceptSource: body("net.inet.ip.accept_sourceroute")
             case .arpProxy: body("net.link.ether.inet.proxyall")
             #endif
+            case .mapAtZero: body("security.bsd.map_at_zero")
             case .jailed: body("security.jail.jailed")
             case .jailVnet: body("security.jail.vnet")
             case .jailID: body("security.jail.param.jid")
@@ -701,6 +703,7 @@ struct SystemInfo {
             if Key.inet.withName({ name.equals($0) }) { return .inet }
             #endif
             if Key.devctlQueue.withName({ name.equals($0) }) { return .devctlQueue }
+            if Key.mapAtZero.withName({ name.equals($0) }) { return .mapAtZero }
             if Key.jailed.withName({ name.equals($0) }) { return .jailed }
             if Key.jailVnet.withName({ name.equals($0) }) { return .jailVnet }
             if name.count > 20 && name.extracting(0..<20).equals("security.jail.param.") {
@@ -808,7 +811,7 @@ struct SystemInfo {
             #endif
             case .exterrStrings, .cpuSetSize, .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
                  .smpMaxID, .smpMaxCPUs, .smpActive, .smpCPUs, .smpThreads, .smpCores,
-                 .pidMax, .osreldate, .maxProc, .maxFiles,
+                 .mapAtZero, .pidMax, .osreldate, .maxProc, .maxFiles,
                  .msgmni, .msgmnb, .msgtql, .msgmax, .msgssz, .msgseg,
                  .inotifyEvents, .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
             default: body(3, "A")
@@ -982,6 +985,7 @@ struct SystemInfo {
             #else
             return number(0)
             #endif
+        case .mapAtZero: return number(0) // User mappings always exclude page zero.
         case .jailed: return number(jailHost.isEmpty ? 0 : 1)
         case .jailName, .jailHostname: return string("256")
         case .jailPath: return string("1024")

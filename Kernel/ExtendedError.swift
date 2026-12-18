@@ -32,7 +32,7 @@ struct ExtendedError {
     private enum Detail {
         case unknownBits(UInt64)
         case protection(UInt64, UInt64)
-        case zeroLength
+        case zeroLength, misalignedFixed(UInt64)
         case negativeRead, negativeWrite
 
         var code: UInt64 {
@@ -56,6 +56,8 @@ struct ExtendedError {
             case .protection(let prot, let maximum):
                 set(1, 205, "prot %#jx is not subset of max_prot %#jx", prot, maximum)
             case .zeroLength: set(1, 239, "mapping with zero length")
+            case .misalignedFixed(let address):
+                set(1, 322, "fixed mapping at %#jx not page aligned %#jx", address, 4096)
             // sys/kern/sys_generic.c, kern_preadv and kern_pwritev.
             case .negativeRead: set(6, 337, "neg offset")
             case .negativeWrite: set(6, 539, "neg offset")
@@ -70,7 +72,14 @@ struct ExtendedError {
         }
         let prot = bits & 7, maxProt = bits >> 16
         if maxProt != 0 && maxProt & prot != prot { return .protection(prot, maxProt) }
-        return r.x1 == 0 ? .zeroLength : nil
+        if r.x1 == 0 { return .zeroLength }
+        // FreeBSD checks MAP_FIXED alignment before looking up the fd.
+        // The requested address and offset must have equal page offsets.
+        if r.x3 & 0x10 != 0 {
+            let address = r.x0 &- (r.x5 & 4095)
+            if address & 4095 != 0 { return .misalignedFixed(address) }
+        }
+        return nil
     }
 
     static func mappingError(_ r: UserFrame) -> UInt64? { mapping(r)?.code }

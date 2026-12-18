@@ -252,6 +252,19 @@ struct PosixSHM {
         return pages[i].withChunk(at: offset, count: n) { Pipes.sendFile(endpoint, $0) } ?? .error(5)
     }
 
+    // MAP_ANON | MAP_SHARED has no name or fd. Reuse the frame owner
+    // table to retain aliases across fork and free on the last unmap.
+    mutating func anonymous(at va: UInt64, size: UInt64, prot: UInt64) -> ResultCode {
+        guard size <= FrameAllocator.sharedLimit else { return .error(12) }
+        for i in 0..<objects.count where objects[i] == nil {
+            objects[i] = Object(name: Name(), inode: 0, flags: 0, attributes: .init(), times: .init(), seals: 1)
+            defer { close(i) }
+            if case .error(let e) = truncate(i, length: size) { return .error(e) }
+            return map(i, writable: true, at: va, offset: 0, size: size, prot: prot, shared: true)
+        }
+        return .error(12)
+    }
+
     mutating func map(_ i: Int, writable: Bool, at va: UInt64, offset: UInt64,
                       size: UInt64, prot: UInt64, shared: Bool) -> ResultCode {
         let ceiling = writable && objects[i]!.seals & 8 == 0
