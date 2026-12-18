@@ -54,7 +54,7 @@ def disk_format(path):
     return "raw"
 
 
-def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False):
+def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, network=False, writable=False):
     disk = Path(disk).expanduser().resolve(strict=True)
     firmware = Path(firmware).resolve()
     if "," in str(disk) or "," in str(firmware):
@@ -63,7 +63,9 @@ def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False):
     arm = arch == "arm64"
     cmd = [qemu, "-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot",
            "-serial", "mon:stdio" if interactive else "stdio", "-m", "3G" if arm else "2560M",
-           "-smp", "1", "-nic", "none", "-accel", accel]
+           "-smp", "1", "-accel", accel]
+    if not network:
+        cmd += ["-nic", "none"]
     if arm:
         gic = 3 if accel == "hvf" else 2
         cmd += ["-machine", f"virt,gic-version={gic},acpi=off", "-cpu", "host" if accel == "hvf" else "max",
@@ -73,7 +75,15 @@ def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False):
         cmd += ["-machine", "q35", "-cpu", "max,-avx,-fsgsbase",
                 "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/edk2-x86_64-code.fd",
                 "-drive", f"if=pflash,format=raw,snapshot=on,file={firmware}/edk2-i386-vars.fd"]
-    cmd += ["-drive", f"file={disk},format={fmt},if=virtio,readonly=on"]
+    if network:
+        net = "virtio-net-device" if arm else "virtio-net-pci,disable-modern=on,addr=0x06"
+        cmd += ["-netdev", "user,id=net0", "-device", net + ",netdev=net0"]
+    if writable:
+        block = "virtio-blk-device" if arm else "virtio-blk-pci,disable-modern=on,addr=0x05"
+        cmd += ["-drive", f"file={disk},format={fmt},if=none,id=root",
+                "-device", block + ",drive=root,serial=SwiftBSD-root,bootindex=1"]
+    else:
+        cmd += ["-drive", f"file={disk},format={fmt},if=virtio,readonly=on"]
     return cmd
 
 
@@ -82,13 +92,18 @@ def main():
     parser.add_argument("--arch", required=True, choices=("amd64", "arm64"))
     parser.add_argument("image", type=Path, help="installed SwiftBSD image")
     parser.add_argument("--accel", choices=("hvf", "tcg"), help="match the installed ARM64 kernel")
+    parser.add_argument("--network", action="store_true", help="enable QEMU outbound IPv4 with no port forwards")
+    parser.add_argument("--writable", action="store_true", help="attach an installed SwiftBSD disk for persistent writes")
     parser.add_argument("--qemu", help="path to the QEMU system emulator")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"),
                         help="directory containing QEMU's edk2-*.fd files")
     args = parser.parse_args()
     qemu, firmware, accel = runtime(args.arch, args.qemu, args.firmware, args.accel)
-    cmd = boot_command(args.arch, qemu, firmware, args.image, accel, interactive=True)
-    print("Starting SwiftBSD with a read-only disk and no network. Press Ctrl-A then X to quit.",
+    cmd = boot_command(args.arch, qemu, firmware, args.image, accel, interactive=True,
+                       network=args.network, writable=args.writable)
+    mode = "writable" if args.writable else "read-only"
+    net = "outbound IPv4" if args.network else "no network"
+    print(f"Starting SwiftBSD with a {mode} disk and {net}. Press Ctrl-A then X to quit.",
           file=sys.stderr, flush=True)
     return subprocess.run(cmd).returncode
 
