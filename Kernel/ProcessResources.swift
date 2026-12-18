@@ -51,7 +51,26 @@ struct ProcessResources {
         }) else { stopProfiling(); return }
     }
 
-    private var timesharePriority: UInt8 = 84
+    // Keep the FreeBSD rtprio representation in each saved thread. A
+    // smaller native priority is more urgent, the reverse of sched_param.
+    struct Priority {
+        enum Kind: UInt8 {
+            case roundRobin = 2, normal = 3, fifo = 10
+            var policy: UInt32 {
+                switch self {
+                case .fifo: 1 // SCHED_FIFO
+                case .normal: 2 // SCHED_OTHER
+                case .roundRobin: 3 // SCHED_RR
+                }
+            }
+        }
+        var kind: Kind = .normal
+        var value: UInt8 = 83
+        var realtime: Bool { kind != .normal }
+        var posix: UInt8 { (realtime ? 31 : 167) - value }
+        var rank: UInt8 { (realtime ? 8 : 56) + value }
+    }
+    var scheduling = Priority()
     private(set) var nice: Int32 = 0
     private(set) var loginClass = InlineArray<33, UInt8>(repeating: 0) // MAXLOGNAME
     private var classLength = 0
@@ -66,21 +85,14 @@ struct ProcessResources {
     var descriptorLimit: Int { Int(descriptors.current) }
     // Scale the syscall budget by 0.5...1.5, independently of nice. The
     // midpoint preserves the default budget and timer preemption still wins.
-    var sliceBudget: Int { (32 - Int(nice)) * (84 + Int(timesharePriority)) / 168 }
-
-    // The active thread's RTP_PRIO_NORMAL value uses the opposite direction
-    // to POSIX sched_priority. Scheduler switches it with the register set.
-    var normalPriority: UInt8 {
-        get { 167 - timesharePriority }
-        set { timesharePriority = 167 - newValue }
-    }
+    var sliceBudget: Int { (32 - Int(nice)) * (84 + Int(scheduling.posix)) / 168 }
 
     // FreeBSD 15.2 sys/priority.h and kern/ksched.c. SCHED_OTHER spans
     // PRI_MIN_TIMESHARE...PRI_MAX_TIMESHARE (56...223) in reverse order.
     private static func maximumPriority(_ policy: UInt32) -> UInt8? {
         switch policy {
         case 2: return 167
-        case 1, 3: return 31 // FIFO and RR have ABI ranges, but cannot be enabled
+        case 1, 3: return 31
         default: return nil
         }
     }
@@ -102,17 +114,18 @@ struct ProcessResources {
         switch r.x8 {
         case 327, 329: // sched_setparam, sched_setscheduler
             if r.x8 == 329 && uid != 0 { return .error(1) }
-            let policy: UInt32 = r.x8 == 327 ? 2 : UInt32(truncatingIfNeeded: r.x1)
+            let policy = r.x8 == 327 ? scheduling.kind.policy : UInt32(truncatingIfNeeded: r.x1)
             guard let maximum = Self.maximumPriority(policy), requested <= maximum else { return .error(22) }
-            guard policy == 2 else { return .error(45) }
-            timesharePriority = UInt8(requested)
+            guard policy == 2 || timerOnline else { return .error(45) }
+            let kind: Priority.Kind = policy == 2 ? .normal : (policy == 1 ? .fifo : .roundRobin)
+            scheduling = Priority(kind: kind, value: maximum - UInt8(requested))
             return .value(0)
         case 328: // sched_getparam
             return UserSpace.write(r.x1, 4) { bytes in
                 bytes.update(repeating: 0)
-                bytes[0] = timesharePriority
+                bytes[0] = scheduling.posix
             } ? .value(0) : .error(14)
-        case 330: return .value(2) // sched_getscheduler, SCHED_OTHER
+        case 330: return .value(UInt64(scheduling.kind.policy)) // sched_getscheduler
         default: // sched_rr_get_interval returns the system quantum for any policy.
             guard timerOnline else { return .error(45) }
             return UserSpace.write(r.x1, 16) { bytes in

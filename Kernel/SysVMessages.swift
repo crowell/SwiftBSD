@@ -2,7 +2,7 @@
 // process lifetime. Only the single-CPU scheduler changes these tables. Use
 // FreeBSD 15.2's default limits and account for whole eight-byte segments.
 struct SysVMessages {
-    private static let maxBytes: UInt64 = 2048
+    private static let maxBytes = MessageCapacity.perQueue
     private static let nowait: UInt64 = 0o4000
     private static let noError: UInt64 = 0o10000
 
@@ -76,9 +76,9 @@ struct SysVMessages {
         var occupied: Int { (length + 7) & ~7 }
     }
 
-    private var queues = InlineArray<40, Queue>(repeating: Queue())
-    private var messages = InlineArray<40, Message>(repeating: Message())
-    private var payload = InlineArray<16384, UInt8>(repeating: 0)
+    private var queues = MessageQueueSlots<Queue>(repeating: Queue())
+    private var messages = MessageSlots<Message>(repeating: Message())
+    private var payload = MessageBytes(repeating: 0)
     private var count = 0
     private var used = 0
 

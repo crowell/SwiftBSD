@@ -7,6 +7,7 @@
 #include <sys/thr.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -70,6 +71,24 @@ main(void)
     CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(mask), &mask) == -1 && errno == EDEADLK);
     CPU_SET(1, &mask);
     CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(mask), &mask) == -1 && errno == EINVAL);
+    // ATF's sched_affinity fixture assumes kern.smp.maxcpus > 1. Also
+    // cover the single-CPU configuration with an oversized mask.
+    cpuset_t wide[2];
+    memset(wide, 0, sizeof(wide));
+    CPU_SET(0, &wide[0]);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(wide), wide) == 0);
+    CPU_SET(1, &wide[0]);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(wide), wide) == -1 && errno == EINVAL);
+    CHECK(sched_setaffinity(0, sizeof(wide), wide) == 0);
+    CPU_CLR(1, &wide[0]);
+    CPU_SET(0, &wide[1]);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(wide), wide) == -1 && errno == EINVAL);
+    memset(wide, 0xff, sizeof(wide));
+    CHECK(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(wide), wide) == 0);
+    CHECK(CPU_COUNT(&wide[0]) == 1 && CPU_ISSET(0, &wide[0]) && CPU_COUNT(&wide[1]) == 0);
+    CHECK(sched_getcpu() == 0);
+    CPU_ZERO(&wide[0]);
+    CHECK(sched_setaffinity(0, sizeof(wide), wide) == -1 && errno == EINVAL);
     CHECK(cpuset_getdomain(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(domains), &domains, &policy) == 0);
     CHECK(DOMAINSET_COUNT(&domains) == 1 && DOMAINSET_ISSET(0, &domains));
     CHECK(cpuset_setdomain(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(domains), &domains, 0) == -1 && errno == EINVAL);

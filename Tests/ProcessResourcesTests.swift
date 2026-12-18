@@ -102,6 +102,22 @@ struct ProcessResourcesTests {
         precondition(call(328, 0, address) == .value(0) && UserSpace.word(address) == 167)
         precondition(call(334, 0, address) == .error(45)) // no timer online
         resources.timerOnline = true
+        for policy in [UInt64(1), 3] {
+            request(31)
+            precondition(call(329, 0, policy, address) == .value(0))
+            precondition(call(330, 0) == .value(policy))
+            precondition(resources.scheduling.kind.rawValue == (policy == 1 ? 10 : 2))
+            precondition(resources.scheduling.value == 0 && resources.scheduling.rank == 8)
+            request(32)
+            precondition(call(327, 0, address) == .error(22))
+            precondition(call(328, 0, address) == .value(0) && UserSpace.word(address) == 31)
+            request(0)
+            precondition(call(327, 0, address) == .value(0))
+            precondition(call(330, 0) == .value(policy))
+            precondition(resources.scheduling.value == 31 && resources.scheduling.rank == 39)
+        }
+        precondition(call(329, 0, 2, address) == .value(0))
+        precondition(resources.scheduling.kind == .normal && resources.scheduling.rank == 223)
         precondition(call(334, .max, address) == .error(3))
         precondition(call(334, 2, 241) == .error(14))
         precondition(call(334, 0, 240) == .value(0))

@@ -5,7 +5,8 @@ enum ThreadStart {
         UserSpace.write(address, 8) { $0.storeWord(tid, at: 0) }
     }
 
-    static func prepare(_ r: UserFrame, tid: UInt64, uid: UInt64, frame: inout UserFrame) -> ResultCode {
+    static func prepare(_ r: UserFrame, tid: UInt64, uid: UInt64, frame: inout UserFrame,
+                        scheduling: inout ProcessResources.Priority, timerOnline: Bool) -> ResultCode {
         if r.x8 == 430 { // thr_create(ucontext_t *, long *, int)
             guard UInt32(truncatingIfNeeded: r.x2) == 0 else { return .error(45) }
             // As in kern_thr.c, copy the parent first, then set only the
@@ -40,10 +41,13 @@ enum ThreadStart {
             switch rtp.0 {
             // FreeBSD kern_thr.c ignores rtp.prio when both parent and
             // child are timesharing. Scheduler inherits the caller's value.
-            case 3: break
+            case 3:
+                if scheduling.realtime { scheduling = .init(value: 0) }
             case 2, 10: // RTP_PRIO_REALTIME, RTP_PRIO_FIFO
                 guard uid == 0 else { return .error(1) }
-                return .error(rtp.1 > 31 ? 22 : 45)
+                guard rtp.1 <= 31 else { return .error(22) }
+                guard timerOnline else { return .error(45) }
+                scheduling = .init(kind: rtp.0 == 2 ? .roundRobin : .fifo, value: UInt8(rtp.1))
             default: return .error(22)
             }
         }

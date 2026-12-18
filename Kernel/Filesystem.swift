@@ -2564,6 +2564,7 @@ struct Filesystem {
     }
 
     var pollTimer: UInt64?
+    var pollConsole = false
     // RLIMIT_NOFILE counts descriptors including aliases. The UID limits
     // count allocations, once per open description even across fork and dup.
     var openCount: UInt64 {
@@ -5365,6 +5366,7 @@ struct Filesystem {
         case .console:
             var ready = events & 4 // synchronous output
             if events & 0x41 != 0 {
+                pollConsole = true
                 switch line.prepare(nonblocking: true) {
                 case nil: ready |= events & 0x41
                 case 4: return nil

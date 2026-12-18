@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import runpy
 import shutil
-import subprocess
 import tarfile
 import tempfile
 
@@ -25,8 +24,14 @@ TESTS = {
 WAIT_VARIANTS = ("waitpid waitid wait3 wait4 wait6 waitpid_options waitid_options "
                  "wait3_options wait4_options wait6_options")
 LIBC = {
-    "chroot": "",
-    "getlogin": "",
+    "chroot": "chroot_basic chroot_err",
+    "getlogin": "getlogin_same getlogin_r_err setlogin_err setlogin_basic",
+    "bind": "bind_foreign_family",
+    "getsockname": "getsockname_unix",
+    "msgget": "msgget_excl msgget_exit msgget_init msgget_mode msgget_limit",
+    "msgctl": "msgctl_err msgctl_perm msgctl_pid msgctl_set msgctl_time",
+    "msgrcv": "msgrcv_basic msgrcv_block msgrcv_err msgrcv_mtype msgrcv_nonblock msgrcv_truncate",
+    "msgsnd": "msgsnd_block msgsnd_count msgsnd_err msgsnd_nonblock msgsnd_perm",
     "getrusage": "getrusage_err getrusage_sig",
     "getitimer": "getitimer_empty getitimer_err setitimer_basic setitimer_err setitimer_old",
     "setrlimit": "setrlimit_current setrlimit_err setrlimit_nofile_1",
@@ -129,7 +134,21 @@ LIBTHR = {
     "rwlock": "rwlock1 rwlock_static",
     "sem": "named unnamed before_start_no_threads before_start_one_thread",
 }
+LIBTHR_SHELL = {
+    "atexit": "atexit",
+    "cancel": "register_while_disabled",
+    "exit": "main_thread",
+    "resolv": "resolv",
+}
+# Keep ATF's srcdir helpers next to the shell programs under their original names.
+HELPERS = ("h_atexit", "h_cancel", "h_exit", "h_resolv", "d_mach")
+LIBTHR_DSO = {
+    "dlopen": "dlopen dlopen_mutex dlopen_mutex_libc dlopen_mutex_libpthread",
+    "main_pthread_create": "main_pthread_create_main main_pthread_create_dso",
+}
 LIBRT = {
+    "sched": ("sched_getparam sched_priority sched_setscheduler_1 sched_setscheduler_2 "
+              "sched_setscheduler_3 sched_setscheduler_4 sched_rr_get_interval_1 sched_rr_get_interval_2"),
     "rt_sem": ("basic child timedwait clockwait_monotonic_absolute clockwait_monotonic_relative "
                "clockwait_absolute_intr_remaining clockwait_relative_intr_remaining"),
 }
@@ -156,6 +175,9 @@ KERN_PROCESS = {
         "timerfd_root__clock_change_notification timerfd_root__advance_time_no_cancel"
     ),
     "basic_signal": "signal_test",
+    "pdeathsig": "arg_validation fork_no_inherit exec_inherit signal_delivered",
+    "exterr_test": "gettext_extended gettext_noextended gettext_noextended_after_extended",
+    "sys_getrandom": "getrandom_count getrandom_fault getrandom_randomness",
     "kill_zombie": "kill_zombie",
     "sigaltstack": "ss_onstack",
     "waitpid_nohang": "waitpid_nohang",
@@ -165,7 +187,8 @@ KERN_PROCESS = {
     "procdesc": ("pdopenpid_basic pdopenpid_cloexec pdopenpid_einval pdopenpid_emfile "
                  "pdopenpid_esrch pdopenpid_pdfork_then_open "
                  "pdopenpid_fork_then_open pdopenpid_close_one_of_two pdopenpid_open_twice "
-                 "pdopenpid_pdwait_only_one pdopenpid_self pdopenpid_no_wakeup"),
+                 "pdopenpid_pdwait_only_one pdopenpid_self pdopenpid_no_wakeup pdopenpid_exiting "
+                 "poll_exit_wakeup poll_close_race"),
     "sigwait": ("test_sigtimedwait_timeout_eagain0 test_sigtimedwait_timeout_eagain1 "
                 "test_sigtimedwait_timeout_eagain2 test_sigtimedwait_timeout_eagain3 "
                 "test_sigtimedwait_large_timeout_eintr test_sigtimedwait_infinity "
@@ -177,6 +200,7 @@ PIPE = {
                     "pipe_kqueue__closed_write_end_register_before_close"),
 }
 GROUPS = (("lib/libc/sys", LIBC), ("lib/libc/c063", C063), ("lib/libthr", LIBTHR),
+          ("lib/libthr", LIBTHR_SHELL), ("lib/libthr/dlopen", LIBTHR_DSO),
           ("lib/librt", LIBRT), ("sys/kern", KERN), ("sys/kern", KERN_PROCESS),
           ("sys/kern/pipe", PIPE))
 CASES = {name: cases for _, group in GROUPS for name, cases in group.items()}
@@ -205,13 +229,15 @@ UNPRIVILEGED = {
 def programs(cpu, directory):
     archive = directory / "tests.txz"
     reference.verify(archive, TESTS[cpu])
-    requested = {}
+    requested = {"./usr/tests/sys/kern/pdeathsig_helper": "pdeathsig_helper"}
     for group, cases in GROUPS:
         suffix = "" if cases is KERN_PROCESS else "_test"
         for name in cases:
             # Keep distinct guest names for the two kill_test and sem_test binaries.
             program = {"pthread_kill": "kill", "rt_sem": "sem"}.get(name, name)
             requested[f"./usr/tests/{group}/{program}{suffix}"] = name
+    for name in HELPERS:
+        requested[f"./usr/tests/lib/libthr/{name}"] = name
     found = {}
     with tarfile.open(archive, "r|xz") as tar:
         for member in tar:
@@ -221,7 +247,11 @@ def programs(cpu, directory):
             if not member.isfile() or not 0 < member.size < 4 << 20:
                 raise ValueError(f"Expected an ATF program at {member.name}")
             data = tar.extractfile(member).read()
-            if data[:4] != b"\x7fELF" or int.from_bytes(data[18:20], "little") != reference.RELEASE[cpu][2]:
+            if name in LIBTHR_SHELL:
+                if not data.startswith(b"#! /usr/libexec/atf-sh\n"):
+                    raise ValueError(f"Unexpected ATF interpreter for {member.name}")
+            elif name != "d_mach" and (data[:4] != b"\x7fELF" or
+                                       int.from_bytes(data[18:20], "little") != reference.RELEASE[cpu][2]):
                 raise ValueError(f"Wrong architecture for {member.name}")
             found[name] = data
     if requested:
@@ -229,11 +259,21 @@ def programs(cpu, directory):
     return found
 
 
+def filename(name):
+    return name if name in HELPERS or name == "pdeathsig_helper" else f"atf-{name}"
+
+
 def driver(prefix, *, ufs=False):
     # Only the reference UFS filesystem has this upstream known failure.
     known = (['            getdirentries:getdirentries_einval:0:expected_failure:*'
               '"incorrectly returns 0 instead of EINVAL on ufs:"*) xfail=$((xfail + 1)) ;;'] if ufs else [])
-    lines = ["#!/bin/sh", "ulimit -c 0", "export __RUNNING_INSIDE_ATF_RUN=internal-yes-value",
+    config = ["ATFSH=/usr/libexec/atf-sh"]
+    if ufs:
+        # The mini-memstick lacks /usr/tests. Resolve only this absolute
+        # dlopen pathname to the same DSO from the verified base archive.
+        config = ["ATFSH=/tmp/atf-sh", "export ATF_PKGDATADIR=/tmp ATF_LIBEXECDIR=/tmp",
+                  "export LD_LIBMAP=/usr/tests/lib/libthr/dlopen//h_pthread_dlopen.so=/tmp/h_pthread_dlopen.so.1"]
+    lines = ["#!/bin/sh", *config, "ulimit -c 0", "export __RUNNING_INSIDE_ATF_RUN=internal-yes-value",
              "failed=0 passed=0 xfail=0", "cd /tmp || exit 2",
              "run() {", '    user="$1"; prog="$2"; shift 2', '    for name do',
              '        echo "BEGIN $prog:$name"',
@@ -244,6 +284,8 @@ def driver(prefix, *, ufs=False):
              '            if [ "$name" = truncate_err ]; then src="-s /tmp"; fi',
              '            chroot -u 65534 -g 65534 -G 65534 / /bin/sh -c '
              f"""'cd /tmp/work && exec "$@"' sh {prefix}/atf-"$prog" $src -r result "$name" """,
+             '        elif [ "$user" = shell ]; then',
+             f'            "$ATFSH" {prefix}/atf-"$prog" -r result "$name"',
              '        else',
              f'            {prefix}/atf-"$prog" -r result "$name"',
              '        fi',
@@ -254,6 +296,10 @@ def driver(prefix, *, ufs=False):
              *known,
              '            *:0:passed) passed=$((passed + 1)) ;;',
              '            *) failed=1 ;;',
+             '        esac',
+             '        case "$prog:$name" in',
+             '            msgget:msgget_limit) ;;',
+             f'            msg*) {prefix}/atf-"$prog" "${{name}}:cleanup" || exit 2 ;;',
              '        esac',
              '        cd .. && rm -rf work || exit 2',
              '    done', '}']
@@ -266,7 +312,8 @@ def driver(prefix, *, ufs=False):
     for user, group in (("root", CASES), ("nobody", UNPRIVILEGED)):
         for name, cases in group.items():
             if cases:
-                lines.append(f"run {user} {name} {cases}")
+                mode = "shell" if name in LIBTHR_SHELL else user
+                lines.append(f"run {mode} {name} {cases}")
                 count += len(cases.split())
     lines += ['echo "ATF $passed passed, $xfail expected failure, failure flag $failed"',
               f'[ "$failed" = 0 ] && [ "$((passed + xfail))" = {count} ] || exit 1',
@@ -290,7 +337,7 @@ def build(cpu, directory):
             nodes = base["payloads"](source, output)
             base["add_site"](nodes, output, site)
             for name, data in binaries.items():
-                entry = tarfile.TarInfo(f"./usr/bin/atf-{name}")
+                entry = tarfile.TarInfo(f"./usr/bin/{filename(name)}")
                 entry.mode = 0o755
                 path = base["absolute"](entry.name)
                 if path in nodes:
@@ -314,15 +361,26 @@ def stock(cpu, directory, args):
         disk = reference.media(cpu, args.fetch, work)
         path = work / "atf.tar"
         # The mini-memstick omits the private ATF runtime. Use the exact
-        # release library in the Swift guest's base system, on /tmp only.
+        # release runtime from the Swift guest's base system, on /tmp only.
         base = runpy.run_path(str(ROOT / "Tools/pack-base.py"))
         source = directory / "base.txz"
         reference.verify(source, next(h for h, m in base["ARCHIVES"].items()
                                      if m == reference.RELEASE[cpu][2]))
-        library = "libprivateatf-c.so.1"
-        runtime = subprocess.check_output(["tar", "xOf", source, "./usr/lib/" + library])
-        if runtime[:4] != b"\x7fELF":
-            raise ValueError("Invalid ATF runtime")
+        needed = {"./usr/lib/libprivateatf-c.so.1", "./usr/lib/libprivateatf-c++.so.2",
+                  "./lib/libc++.so.1", "./lib/libcxxrt.so.1", "./lib/libgcc_s.so.1",
+                  "./usr/libexec/atf-sh", "./usr/libexec/atf-check", "./usr/share/atf/libatf-sh.subr",
+                  "./usr/tests/lib/libthr/dlopen/h_pthread_dlopen.so.1"}
+        runtime = {}
+        with tarfile.open(source, "r|xz") as tar:
+            for entry in tar:
+                if entry.name not in needed:
+                    continue
+                if not entry.isfile() or not 0 < entry.size < 4 << 20:
+                    raise ValueError(f"Invalid ATF runtime file {entry.name}")
+                runtime[Path(entry.name).name] = tar.extractfile(entry).read()
+                needed.remove(entry.name)
+        if needed:
+            raise ValueError(f"Missing ATF runtime files {needed}")
         # newfs creates the mount root mode 0755. Tests dropping to
         # nobody need the standard sticky, writable /tmp permissions.
         script = [b"cd /tmp && chmod 1777 /tmp || exit 2"]
@@ -331,12 +389,11 @@ def stock(cpu, directory, args):
                 entry = tarfile.TarInfo(name)
                 entry.size, entry.mode = len(data), 0o755
                 archive.addfile(entry, io.BytesIO(data))
-            add(library, runtime)
-            script.append(f'test "$(sha256 -q {library})" = {hashlib.sha256(runtime).hexdigest()} || exit 2'.encode())
-            for name, data in binaries.items():
-                add(f"atf-{name}", data)
+            runtime.update((filename(name), data) for name, data in binaries.items())
+            for name, data in runtime.items():
+                add(name, data)
                 digest = hashlib.sha256(data).hexdigest()
-                script.append(f'test "$(sha256 -q atf-{name})" = {digest} || exit 2'.encode())
+                script.append(f'test "$(sha256 -q {name})" = {digest} || exit 2'.encode())
             script.extend([b"LD_LIBRARY_PATH=/tmp /bin/sh /tmp/cases.sh", b'echo "ATF-EXIT $?"', b"echo REFERENCE-DONE"])
             add("cases.sh", driver("/tmp", ufs=True))
             add("run.sh", b"\n".join(script) + b"\n")

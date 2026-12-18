@@ -135,6 +135,18 @@ explicit_normal(void *unused)
     return unused;
 }
 
+static void *
+explicit_fifo(void *unused)
+{
+    struct rtprio priority;
+    struct sched_param sched;
+    CHECK(rtprio_thread(RTP_LOOKUP, 0, &priority) == 0);
+    CHECK(priority.type == RTP_PRIO_FIFO && priority.prio == 20);
+    CHECK(sched_getscheduler(0) == SCHED_FIFO);
+    CHECK(sched_getparam(0, &sched) == 0 && sched.sched_priority == 11);
+    return unused;
+}
+
 static void
 thread_arguments(void)
 {
@@ -154,10 +166,9 @@ thread_arguments(void)
     CHECK(thr_new(&param, 80) == -1 && errno == EFAULT);
     CHECK(thr_new(&param, 78) == -1 && errno == EINVAL);
     value.type = RTP_PRIO_FIFO;
-    // GENERIC allows root to request FIFO. Force EFAULT before creating a
-    // new thread there. SwiftBSD rejects the scheduling policy first.
+    // Root may request FIFO. Force EFAULT before creating the new thread.
     param.child_tid = (long *)1;
-    int denied = geteuid() != 0 ? EPERM : getenv("STOCK_FREEBSD_TEST") ? EFAULT : EOPNOTSUPP;
+    int denied = geteuid() != 0 ? EPERM : EFAULT;
     CHECK(thr_new(&param, 78) == -1 && errno == denied);
     CHECK(rtprio_thread(RTP_LOOKUP, 0, &original) == 0);
     value = (struct rtprio){ RTP_PRIO_NORMAL, 39 };
@@ -166,8 +177,16 @@ thread_arguments(void)
     CHECK(pthread_attr_setschedpolicy(&attr, SCHED_OTHER) == 0);
     CHECK(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
     CHECK(pthread_create(&thread, &attr, explicit_normal, NULL) == 0);
-    CHECK(pthread_attr_destroy(&attr) == 0);
     CHECK(pthread_join(thread, NULL) == 0);
+    if (geteuid() == 0) {
+        struct sched_param sched = { .sched_priority = 11 };
+        CHECK(pthread_attr_setschedpolicy(&attr, SCHED_FIFO) == 0);
+        CHECK(pthread_attr_setschedparam(&attr, &sched) == 0);
+        CHECK(pthread_create(&thread, &attr, explicit_fifo, NULL) == 0);
+        CHECK(pthread_join(thread, NULL) == 0);
+        CHECK(sched_getscheduler(0) == SCHED_OTHER);
+    }
+    CHECK(pthread_attr_destroy(&attr) == 0);
     CHECK(rtprio_thread(RTP_SET, 0, &original) == 0);
     CHECK(thr_self(&tid) == 0 && thr_wake(tid) == 0);
     CHECK(thr_suspend(&negative) == -1 && errno == EINVAL);

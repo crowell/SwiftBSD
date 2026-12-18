@@ -173,7 +173,9 @@ struct Process {
     var pid: UInt64
     var session: UInt64 = 0
     var group: UInt64 = 0
-    private var login = false
+    // A process inherits its session login on fork and copies it into
+    // a new session on setsid. The scheduler broadcasts setlogin changes.
+    var loginName = InlineArray<33, UInt8>(repeating: 0)
     private(set) var credentials: Credentials
     var uid: UInt64 { credentials.uid }
     var resources = ProcessResources()
@@ -471,13 +473,17 @@ struct Process {
             return .value(pid)
         case 50:
             guard uid == 0 else { return .error(1) }
-            guard UserSpace.string(r.x0, { $0.equals("root") }) == true else { return .error(22) }
-            login = true
-            return .value(0)
-        case 49 where login:
-            guard r.x1 >= 5 else { return .error(34) }
-            return UserSpace.write(r.x0, 5) {
-                $0[0] = 114; $0[1] = 111; $0[2] = 111; $0[3] = 116; $0[4] = 0
+            return UserSpace.string(r.x0, limit: UInt64(loginName.count), tooLong: ResultCode.error(22)) { name in
+                loginName = .init(repeating: 0)
+                for i in 0..<name.count { loginName[i] = name[i] }
+                return .value(0)
+            } ?? .error(14)
+        case 49:
+            var length = 1
+            while length < loginName.count && loginName[length - 1] != 0 { length += 1 }
+            guard UInt32(truncatingIfNeeded: r.x1) >= length else { return .error(34) }
+            return UserSpace.write(r.x0, UInt64(length)) { data in
+                for i in 0..<length { data[i] = loginName[i] }
             } ? .value(0) : .error(14)
         case 21, 22, 378: return fs.mountCall(r, uid: uid)
         case 54: return .error(25)     // ENOTTY
@@ -531,10 +537,14 @@ struct Process {
             guard r.x2 == 3, UserSpace.inheritZero(r.x0, r.x1) else { return .error(22) }
             return .value(0)
         case 563: // getrandom
-            guard r.x2 == 0 else { return .error(22) }
+            // GRND_RANDOM is ignored. Like FreeBSD, treat GRND_INSECURE
+            // as NONBLOCK and never substitute unseeded bytes.
+            let flags = UInt32(truncatingIfNeeded: r.x2)
+            guard flags & ~7 == 0, r.x1 <= Int.max else { return .error(22) }
+            if r.x1 == 0 { return .value(0) }
             var complete = true
             let ok = UserSpace.write(r.x0, r.x1) { complete = SystemInfo.random(&$0) }
-            if !complete { return .error(5) }
+            if !complete { return .error(flags & 5 == 0 ? 5 : 35) }
             return ok ? .value(r.x1) : .error(14)
         default: return .error(78)  // ENOSYS
         }

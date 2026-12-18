@@ -20,6 +20,17 @@ typealias PeerSlots<Element> = InlineArray<64, Element>
 typealias ThreadWaitSlots<Element> = InlineArray<96, Element>
 #endif
 
+// Keep the IPC sysctls tied to the actual kernel pool sizes.
+typealias MessageQueueSlots<Element> = InlineArray<40, Element>
+typealias MessageSlots<Element> = InlineArray<40, Element>
+typealias MessageBytes = InlineArray<16384, UInt8>
+enum MessageCapacity {
+    static let queues = UInt64(MessageQueueSlots<UInt8>(repeating: 0).count)
+    static let messages = UInt64(MessageSlots<UInt8>(repeating: 0).count)
+    static let bytes = UInt64(MemoryLayout<MessageBytes>.size)
+    static let perQueue: UInt64 = 2048
+}
+
 enum DescriptorCapacity {
     static let perProcess = DescriptorSlots<UInt8>(repeating: 0).count
     static let system = OpenFileSlots<UInt8>(repeating: 0).count

@@ -426,6 +426,13 @@ struct SystemInfoTests {
             query.x5 = 8
             precondition(SystemInfo.call(query) == .error(1))
         }
+        let exterr = Array("kern.features.exterr_strings".utf8)
+        r.x1 = UInt64(exterr.count)
+        precondition(UserSpace.write(32, r.x1) { b in
+            for i in exterr.indices { b[i] = exterr[i] }
+        })
+        precondition(SystemInfo.call(r) == .value(0))
+        precondition(UserSpace.word(128) & 0xffff_ffff == 1)
         let pidName = Array("kern.pid_max".utf8)
         r.x1 = UInt64(pidName.count)
         precondition(UserSpace.write(32, r.x1) { b in

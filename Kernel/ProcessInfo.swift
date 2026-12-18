@@ -31,15 +31,16 @@ struct ProcessInfo {
         }
     }
 
-    enum PipeWait { case read, write }
+    enum IOWaitReason { case read, write, select(console: Bool) }
 
     struct Thread {
         let pid: UInt64
         let tid: UInt64
         let name: Command?
-        let priority: UInt8 // relative to PRI_MIN_TIMESHARE
+        let priority: UInt8 // relative to the minimum for this class
+        var priorityClass: UInt8 = 3
         let runnable: Bool
-        var pipeWait: PipeWait?
+        var ioWait: IOWaitReason?
         var usage = Usage()
     }
     enum State: Equatable {
@@ -69,6 +70,7 @@ struct ProcessInfo {
         let traced: Bool
         fileprivate let command: Command
         fileprivate let nice: Int32
+        fileprivate let loginName: InlineArray<18, UInt8>
         fileprivate let loginClass: InlineArray<18, UInt8>
         fileprivate let realUID, savedUID, realGID, savedGID: UInt64
         fileprivate let groups: InlineArray<16, UInt32>
@@ -160,7 +162,7 @@ struct ProcessInfo {
             let name = thread.name ?? command
             for i in 0..<19 { put(i < 16 ? 394 + i : 502 + i - 16, UInt64(name[i]), 1) }
             // ki_wmesg follows ki_tdname in the FreeBSD LP64 record.
-            if state == .sleeping, let reason = thread.pipeWait {
+            if state == .sleeping, let reason = thread.ioWait {
                 func message(_ label: String) {
                     let name = label.utf8Span.span
                     for i in 0..<name.count { put(411 + i, UInt64(name[i]), 1) }
@@ -168,7 +170,11 @@ struct ProcessInfo {
                 switch reason {
                 case .read: message("piperd")
                 case .write: message("pipewr")
+                case .select: message("select")
                 }
+            }
+            for i in 0..<loginName.count where base + 420 + i < bytes.count {
+                bytes[base + 420 + i] = loginName[i]
             }
             for i in 0..<command.count where base + 447 + i < bytes.count {
                 bytes[base + 447 + i] = command[i]
@@ -185,8 +191,9 @@ struct ProcessInfo {
             put(592, running?.jid == jid ? 0 : jid)
             put(596, UInt64(threadCount))
             put(600, thread.tid)
-            put(604, 3, 1) // PRI_TIMESHARE
-            for i in 605...607 { put(i, 56 + UInt64(thread.priority), 1) }
+            put(604, UInt64(thread.priorityClass), 1)
+            let base: UInt64 = thread.priorityClass == 3 ? 56 : 8
+            for i in 605...607 { put(i, base + UInt64(thread.priority), 1) }
             thread.usage.encode { put(608 + $0, $1, 8) }
             // FreeBSD fills only the two child timevals in ki_rusage_ch.
             children.encode { if $0 < 32 { put(752 + $0, $1, 8) } }
@@ -273,10 +280,14 @@ struct ProcessInfo {
     }
 
     func record(pid: UInt64, ppid: UInt64, uid: UInt64, group: UInt64, session: UInt64,
-                tty: Terminal? = nil, state: State, nice: Int32 = 0, loginClass: Span<UInt8> = .init(),
+                loginName: Span<UInt8> = .init(), tty: Terminal? = nil,
+                state: State, nice: Int32 = 0, loginClass: Span<UInt8> = .init(),
                 realUID: UInt64? = nil, savedUID: UInt64? = nil, gid: UInt64? = nil,
                 realGID: UInt64? = nil, savedGID: UInt64? = nil, groups: Span<UInt32> = .init(),
                 thread: Thread? = nil, threadCount: Int = 1, jid: UInt64 = 0, traced: Bool = false) -> Record {
+        // ki_login has a smaller ABI buffer than the session's MAXLOGNAME.
+        var sessionName = InlineArray<18, UInt8>(repeating: 0)
+        for i in 0..<min(loginName.count, sessionName.count - 1) { sessionName[i] = loginName[i] }
         var login = InlineArray<18, UInt8>(repeating: 0)
         for i in 0..<min(loginClass.count, login.count - 1) {
             if loginClass[i] == 0 { break }
@@ -291,7 +302,7 @@ struct ProcessInfo {
         let active = thread ?? Thread(pid: pid, tid: 100000 + pid, name: nil, priority: 83, runnable: true)
         return Record(pid: pid, ppid: ppid, uid: uid, jid: jid, group: group, session: session,
                       tty: tty, state: state, thread: active, threadCount: threadCount, traced: traced,
-                      command: name, nice: nice, loginClass: login,
+                      command: name, nice: nice, loginName: sessionName, loginClass: login,
                       realUID: realUID ?? uid, savedUID: savedUID ?? uid,
                       realGID: realGID ?? effective, savedGID: savedGID ?? effective,
                       groups: ids, groupCount: 1 + copied, groupOverflow: copied < groups.count)

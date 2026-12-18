@@ -1,4 +1,5 @@
-// Single CPU, round-robin scheduling. A task runs in its own address space
+// Single CPU with round-robin timesharing and a priority-ordered real-time queue.
+// A task runs in its own address space
 // until a timer interrupt, blocking call, exit, yield or syscall budget.
 // Keep the suspended frame in supervisor RAM. Retrying a blocked call never
 // re-enters user mode or depends on the instruction that issued the trap.
@@ -7,11 +8,11 @@ struct Scheduler {
     private var trace = CallTrace()
     #endif
     private enum State {
-        case ready, io(ProcessInfo.PipeWait?), waiting, suspended, timer(UInt64), zombie(UInt16)
+        case ready, io(ProcessInfo.IOWaitReason?), waiting, suspended, timer(UInt64), zombie(UInt16)
         case umtx, parked, semaphore(Int), signalWait, message
         case sysv(UInt64), mq(UInt64)
 
-        var pipeWait: ProcessInfo.PipeWait? {
+        var ioWait: ProcessInfo.IOWaitReason? {
             if case .io(let reason) = self { return reason }
             return nil
         }
@@ -39,7 +40,8 @@ struct Scheduler {
         var umtx = UserMutex()
         var wakePending = false
         var name: ProcessInfo.Command?
-        var priority: UInt8 = 83
+        var priority = ProcessResources.Priority()
+        var realtimeOrder: UInt64 = 0
         var messageWait: SysVMessages.Wait?
         var waitingSignals: SignalState.Mask?
         var extended = ExtendedError()
@@ -74,6 +76,7 @@ struct Scheduler {
         var threadName: ProcessInfo.Command?
         var tid: UInt64 { threadID ?? (100000 + process.pid) }
         var cursor = 0
+        var realtimeOrder: UInt64 = 0
         var processWait: Filesystem.ProcessHold?
         var timerRead: Int?
         var sending: SendFile?
@@ -98,7 +101,7 @@ struct Scheduler {
                        processWait: processWait, timerRead: timerRead, sending: sending,
                        waitingFIFO: process.fs.waitingFIFO,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
-                       name: threadName, priority: process.resources.normalPriority,
+                       name: threadName, priority: process.resources.scheduling, realtimeOrder: realtimeOrder,
                        messageWait: messageWait,
                        waitingSignals: waitingSignals, extended: extended, interruptedSleep: interruptedSleep,
                        domainPolicy: domainPolicy, threadUsage: threadUsage)
@@ -106,7 +109,8 @@ struct Scheduler {
             set {
                 threadID = newValue.tid
                 threadName = newValue.name
-                process.resources.normalPriority = newValue.priority
+                process.resources.scheduling = newValue.priority
+                realtimeOrder = newValue.realtimeOrder
                 frame = newValue.frame
                 state = newValue.state
                 retry = newValue.retry
@@ -235,15 +239,16 @@ struct Scheduler {
             let ids = process.credentials
             var row = ids.groups.withSupplementary { groups in
                 process.info.record(pid: process.pid, ppid: process.ppid, uid: process.uid,
-                                    group: process.group, session: process.session,
+                                    group: process.group, session: process.session, loginName: process.loginName.span,
                                     tty: process.fs.controllingTTY, state: stopped ? .stopped : status,
                                     nice: process.resources.nice, loginClass: process.resources.loginClass.span,
                                     realUID: ids.realUID, savedUID: ids.savedUID, gid: ids.groups.effective,
                                     realGID: ids.realGID, savedGID: ids.savedGID, groups: groups,
                                     thread: .init(pid: process.pid, tid: tid, name: threadName,
-                                                  priority: process.resources.normalPriority,
+                                                  priority: process.resources.scheduling.value,
+                                                  priorityClass: process.resources.scheduling.kind.rawValue,
                                                   runnable: status == .runnable || status == .running,
-                                                  pipeWait: state.pipeWait),
+                                                  ioWait: state.ioWait),
                                     threadCount: peers + 1, jid: process.jid, traced: traced)
             }
             // PROC and PID aggregate every thread. ALL and INC_THREAD
@@ -288,8 +293,9 @@ struct Scheduler {
                 guard let t = threads.span[i] else { continue }
                 let ready: Bool
                 if case .ready = t.state { ready = true } else { ready = false }
-                peers[i] = .init(pid: t.pid, tid: t.tid, name: t.name, priority: t.priority,
-                                 runnable: ready, pipeWait: t.state.pipeWait, usage: t.threadUsage.snapshot)
+                peers[i] = .init(pid: t.pid, tid: t.tid, name: t.name, priority: t.priority.value,
+                                 priorityClass: t.priority.kind.rawValue,
+                                 runnable: ready, ioWait: t.state.ioWait, usage: t.threadUsage.snapshot)
             }
         }
     }
@@ -1016,6 +1022,7 @@ struct Scheduler {
                 case .indirect(let number): trace.indirect(number)
                 #endif
                 case .preempt:
+                    if task.process.resources.scheduling.kind == .roundRobin { task.realtimeOrder = 0 }
                     task.process.resources.sample(task.frame.pc)
                     if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }
                     return
@@ -1505,11 +1512,12 @@ struct Scheduler {
                 // its own deadline. Keep the original timeout across retries.
                 task.process.fs.pollTimer = nil
                 if !retrying { task.eventWait.pollEnd = nil }
+                task.process.fs.pollConsole = false
                 guard let check = IOWait.scan(r, fs: &task.process.fs, deadline: &task.eventWait.pollEnd,
                                               now: clock_ticks(), hz: SystemInfo.frequency) else {
                     task.timeout = task.eventWait.pollEnd
                     if let due = task.process.fs.pollTimer { task.timeout = min(task.timeout ?? due, due) }
-                    task.state = .io(nil)
+                    task.state = .io(.select(console: task.process.fs.pollConsole))
                     task.retry = true
                     return
                 }
@@ -1536,6 +1544,7 @@ struct Scheduler {
                 }
                 result = error == 0 || r.x8 == 244 ? .value(error) : .error(error)
             case 321, 331: // yield, sched_yield
+                task.realtimeOrder = 0
                 yielded = true
                 let reply = ResultCode.value(0)
                 #if ABI_OBSERVE
@@ -1548,6 +1557,12 @@ struct Scheduler {
                     result = Filesystem.timerRead(slot, r)
                 } else {
                     result = task.process.dispatch(r)
+                }
+                if r.x8 == 50, case .value = result {
+                    // The current slot is out of the table during dispatch.
+                    for i in 0..<slots.count where slots[i]?.process.session == task.process.session {
+                        slots[i]?.process.loginName = task.process.loginName
+                    }
                 }
                 if r.x8 == 416, case .value = result, r.x1 != 0, peerBound > 0,
                    task.process.signals.ignored(r.x0) {
@@ -1607,8 +1622,81 @@ struct Scheduler {
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif
             task.complete(result, r)
+            if r.x8 == 327 || r.x8 == 329, case .value = result {
+                task.realtimeOrder = 0
+                if task.process.resources.scheduling.realtime { hasRealtime = true }
+                if hasRealtime { return }
+            }
             if task.lendingVM { yielded = true; return }
         }
+    }
+
+    // Only pay for the real-time scan while at least one such thread
+    // exists. A rank wins over every lower priority, including timeshare.
+    // Equal ranks keep FIFO order across syscall budgets and preemption.
+    // Yield, blocking and an RR timer tick return a thread to the tail.
+    private var hasRealtime = false
+    private var nextOrder: UInt64 = 0
+    private var roundRobinTicket: UInt64 = 0
+    private var roundRobinStart: UInt64 = 0
+    private mutating func realtime(_ now: UInt64, _ earliest: inout UInt64?,
+                                   _ inputReady: inout Bool?) -> Int? {
+        var bestRank = UInt8.max
+        var oldest = UInt64.max
+        var chosen: Int?
+        var peer: Int?
+        var order = nextOrder
+        func consider(_ rank: UInt8, _ ticket: inout UInt64, slot: Int, other: Int?) {
+            if ticket == 0 {
+                order &+= 1
+                ticket = order
+            }
+            if rank < bestRank || (rank == bestRank && ticket < oldest) {
+                bestRank = rank
+                oldest = ticket
+                chosen = slot
+                peer = other
+            }
+        }
+        hasRealtime = false
+        for i in 0..<slots.count where slots[i]?.process.resources.scheduling.realtime == true {
+            if case .zombie = slots[i]?.state { continue }
+            hasRealtime = true
+            guard !slots[i]!.stopped, !slots[i]!.lendingVM else { continue }
+            var current = slots[i]!.thread
+            Self.expire(&current, now, &earliest, &inputReady)
+            if case .ready = current.state {
+                consider(current.priority.rank, &current.realtimeOrder, slot: i, other: nil)
+            } else {
+                current.realtimeOrder = 0
+            }
+            slots[i]!.thread = current
+        }
+        // next() already expired the parked peers, even in sleeping processes.
+        for j in 0..<peerBound where threads[j]?.priority.realtime == true {
+            hasRealtime = true
+            let i = Int(threads[j]!.pid) - 1
+            guard slots[i]?.stopped == false, slots[i]?.lendingVM == false else { continue }
+            if case .ready = threads[j]!.state {
+                let rank = threads[j]!.priority.rank
+                consider(rank, &threads[j]!.realtimeOrder, slot: i, other: j)
+            } else {
+                threads[j]!.realtimeOrder = 0
+            }
+        }
+        nextOrder = order
+        if let i = chosen {
+            if let j = peer {
+                let previous = slots[i]!.thread
+                slots[i]!.thread = threads[j]!
+                threads[j] = previous
+            }
+            if roundRobinTicket != oldest {
+                roundRobinTicket = oldest
+                roundRobinStart = now
+            }
+        }
+        return chosen
     }
 
     private mutating func next(after previous: Int) -> Int {
@@ -1651,6 +1739,16 @@ struct Scheduler {
                     Self.expire(&threads[j]!, now, &earliest, &inputReady)
                 }
             }
+            if hasRealtime {
+                // A system call cancels the one-shot hardware timer. A
+                // syscall-heavy RR thread must still rotate after 10 ms.
+                if slots[previous]?.process.resources.scheduling.kind == .roundRobin,
+                   slots[previous]?.realtimeOrder == roundRobinTicket,
+                   now &- roundRobinStart >= SystemInfo.frequency / 100 {
+                    slots[previous]?.realtimeOrder = 0
+                }
+                if let i = realtime(now, &earliest, &inputReady) { return i }
+            }
             for distance in 1...slots.count {
                 let i = (previous + distance) % slots.count
                 guard let state = slots[i]?.state, slots[i]?.stopped == false,
@@ -1660,8 +1758,8 @@ struct Scheduler {
                 if slots[i]!.peers == 0 {
                     switch state {
                     case .ready: return i
-                    case .io:
-                        if Self.ioReady(now, slots[i]!.timeout, &earliest, &inputReady) {
+                    case .io(let reason):
+                        if Self.ioReady(now, slots[i]!.timeout, &earliest, &inputReady, reason) {
                             slots[i]!.state = .ready
                             return i
                         }
@@ -1986,9 +2084,16 @@ extension Scheduler {
     }
 
     private static func ioReady(_ now: UInt64, _ deadline: UInt64?, _ earliest: inout UInt64?,
-                                _ inputReady: inout Bool?) -> Bool {
+                                _ inputReady: inout Bool?, _ reason: ProcessInfo.IOWaitReason?) -> Bool {
+        // Keep periodic device servicing for network and graphics, but
+        // queued console commands must not spin unrelated pollers or pipes.
         if inputReady == nil { inputReady = TerminalDevice.ready() != 0 }
-        if inputReady == true { return true }
+        if inputReady == true {
+            switch reason {
+            case nil, .select(console: true): return true
+            default: break
+            }
+        }
         guard let deadline else { return false }
         if deadline <= now { return true }
         earliest = min(earliest ?? deadline, deadline)
@@ -2006,8 +2111,8 @@ extension Scheduler {
         case .sysv(let version):
             if Filesystem.systemV({ $0.revision }) != version { thread.state = .ready }
             return
-        case .io:
-            if ioReady(now, thread.timeout, &earliest, &inputReady) { thread.state = .ready }
+        case .io(let reason):
+            if ioReady(now, thread.timeout, &earliest, &inputReady, reason) { thread.state = .ready }
             return
         case .timer(let end): deadline = end
         case .umtx, .parked, .semaphore, .signalWait:
@@ -2092,13 +2197,16 @@ extension Scheduler {
         for i in 0..<threads.count where threads[i] == nil {
             let id = nextID
             var frame = UserFrame()
-            let result = ThreadStart.prepare(task.frame, tid: id, uid: task.process.uid, frame: &frame)
+            var priority = task.process.resources.scheduling
+            let result = ThreadStart.prepare(task.frame, tid: id, uid: task.process.uid, frame: &frame,
+                                             scheduling: &priority, timerOnline: task.process.resources.timerOnline)
             guard case .value = result else { return result }
+            if priority.realtime { hasRealtime = true }
             nextID += 1
             task.peers += 1
             peerBound = max(peerBound, i + 1)
             threads[i] = Thread(pid: task.process.pid, tid: id, frame: frame, mask: task.process.signals.block,
-                                priority: task.process.resources.normalPriority, domainPolicy: task.domainPolicy)
+                                priority: priority, domainPolicy: task.domainPolicy)
             return .value(0)
         }
         return .error(35)
@@ -2184,17 +2292,17 @@ extension Scheduler {
         }
         switch r.x0 & 0xffff_ffff {
         case 0: // RTP_LOOKUP. Processes share a single visibility domain.
-            var priority = own ? task.process.resources.normalPriority : slots[index]!.process.resources.normalPriority
+            var priority = own ? task.process.resources.scheduling : slots[index]!.process.resources.scheduling
             if let peer { priority = threads[peer]!.priority }
             if all {
                 for i in 0..<peerBound where threads[i]?.pid == pid {
-                    priority = min(priority, threads[i]!.priority)
+                    if threads[i]!.priority.rank < priority.rank { priority = threads[i]!.priority }
                 }
             }
             return UserSpace.write(r.x2, 4) { bytes in
-                bytes[0] = 3 // RTP_PRIO_NORMAL
+                bytes[0] = priority.kind.rawValue
                 bytes[1] = 0
-                bytes[2] = priority
+                bytes[2] = priority.value
                 bytes[3] = 0
             } ? .value(0) : .error(14)
         case 1:
@@ -2206,24 +2314,35 @@ extension Scheduler {
             guard let request = UserSpace.read(r.x2, 4, { bytes in
                 (UInt16(bytes[0]) | UInt16(bytes[1]) << 8, UInt16(bytes[2]) | UInt16(bytes[3]) << 8)
             }) else { return .error(14) }
-            switch request.0 & ~8 { // PRI_BASE strips the FIFO bit
-            case 2, 4:
+            let kind: ProcessResources.Priority.Kind
+            switch request.0 {
+            case 2, 10, 4:
                 guard uid == 0 else { return .error(1) }
-                return .error(request.1 > 31 ? 22 : 45) // no realtime or idle policies
+                guard request.1 <= 31 else { return .error(22) }
+                guard request.0 != 4, task.process.resources.timerOnline else { return .error(45) }
+                kind = request.0 == 2 ? .roundRobin : .fifo
+                hasRealtime = true
             case 3:
-                guard request.0 == 3, request.1 <= 167 else { return .error(22) }
+                guard request.1 <= 167 else { return .error(22) }
+                kind = .normal
             default: return .error(22)
             }
-            let value = UInt8(request.1)
+            let value = ProcessResources.Priority(kind: kind, value: UInt8(request.1))
             if let peer {
                 threads[peer]?.priority = value
+                threads[peer]?.realtimeOrder = 0
             } else if own {
-                task.process.resources.normalPriority = value
+                task.process.resources.scheduling = value
+                task.realtimeOrder = 0
             } else {
-                slots[index]?.process.resources.normalPriority = value
+                slots[index]?.process.resources.scheduling = value
+                slots[index]?.realtimeOrder = 0
             }
             if all {
-                for i in 0..<peerBound where threads[i]?.pid == pid { threads[i]?.priority = value }
+                for i in 0..<peerBound where threads[i]?.pid == pid {
+                    threads[i]?.priority = value
+                    threads[i]?.realtimeOrder = 0
+                }
             }
             return .value(0)
         default: return .error(22)

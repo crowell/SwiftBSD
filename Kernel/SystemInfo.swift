@@ -508,6 +508,10 @@ struct SystemInfo {
         case ifoff = 0x0400_0401_0402
         case ifoffEnabled = 0x0400_0401_0402_0400, ifoffLoop = 0x0400_0401_0402_0401
         case ifoffOther = 0x0400_0401_0402_0402, ifoffBPF = 0x0400_0401_0402_0403
+        case exterrStrings = 0x0001_0405_0402
+        case msgmni = 0x0001_001e_0400, msgmnb = 0x0001_001e_0401
+        case msgtql = 0x0001_001e_0402, msgmax = 0x0001_001e_0403
+        case msgssz = 0x0001_001e_0404, msgseg = 0x0001_001e_0405
         case cpuSetSize = 0x0001_0407_0400, cpuSetMinimum = 0x0001_0407_0401
         #if FFCLOCK
         case ffclock = 0x0001_0405_0401, ffclockVersion = 0x0001_0408_0400_0400
@@ -608,6 +612,7 @@ struct SystemInfo {
             case .devname: body("kern.devname")
             case .pidMax: body("kern.pid_max")
             case .machine: body("hw.machine")
+            case .exterrStrings: body("kern.features.exterr_strings")
             case .cpuSetSize: body("kern.sched.cpusetsize")
             case .cpuSetMinimum: body("kern.sched.cpusetsizemin")
             case .physMem: body("hw.physmem")
@@ -660,6 +665,12 @@ struct SystemInfo {
             case .pagesize: body("hw.pagesize")
             case .arch: body("hw.machine_arch")
             case .maxProc: body("kern.maxproc")
+            case .msgmni: body("kern.ipc.msgmni")
+            case .msgmnb: body("kern.ipc.msgmnb")
+            case .msgtql: body("kern.ipc.msgtql")
+            case .msgmax: body("kern.ipc.msgmax")
+            case .msgssz: body("kern.ipc.msgssz")
+            case .msgseg: body("kern.ipc.msgseg")
             case .maxFiles: body("kern.maxfiles")
             case .argMax: body("kern.argmax")
             case .groups: body("kern.ngroups")
@@ -734,6 +745,7 @@ struct SystemInfo {
             if Key.devname.withName({ name.equals($0) }) { return .devname }
             if Key.pidMax.withName({ name.equals($0) }) { return .pidMax }
             if Key.machine.withName({ name.equals($0) }) { return .machine }
+            if Key.exterrStrings.withName({ name.equals($0) }) { return .exterrStrings }
             if Key.cpuSetSize.withName({ name.equals($0) }) { return .cpuSetSize }
             if Key.cpuSetMinimum.withName({ name.equals($0) }) { return .cpuSetMinimum }
             if Key.physMem.withName({ name.equals($0) }) { return .physMem }
@@ -747,6 +759,12 @@ struct SystemInfo {
             if Key.ncpu.withName({ name.equals($0) }) { return .ncpu }
             if Key.pagesize.withName({ name.equals($0) }) { return .pagesize }
             if Key.arch.withName({ name.equals($0) }) { return .arch }
+            if name.equals("kern.ipc.msgmni") { return .msgmni }
+            if name.equals("kern.ipc.msgmnb") { return .msgmnb }
+            if name.equals("kern.ipc.msgtql") { return .msgtql }
+            if name.equals("kern.ipc.msgmax") { return .msgmax }
+            if name.equals("kern.ipc.msgssz") { return .msgssz }
+            if name.equals("kern.ipc.msgseg") { return .msgseg }
             if Key.maxProc.withName({ name.equals($0) }) { return .maxProc }
             if Key.maxFiles.withName({ name.equals($0) }) { return .maxFiles }
             if Key.argMax.withName({ name.equals($0) }) { return .argMax }
@@ -785,9 +803,10 @@ struct SystemInfo {
             #if FFCLOCK
             case .ffclock, .ffclockVersion: body(2, "I")
             #endif
-            case .cpuSetSize, .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
+            case .exterrStrings, .cpuSetSize, .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
                  .smpMaxID, .smpMaxCPUs, .smpActive, .smpCPUs, .smpThreads, .smpCores,
                  .pidMax, .osreldate, .maxProc, .maxFiles,
+                 .msgmni, .msgmnb, .msgtql, .msgmax, .msgssz, .msgseg,
                  .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
             default: body(3, "A")
             }
@@ -981,6 +1000,12 @@ struct SystemInfo {
         case .maxFD: return number(UInt64(DescriptorCapacity.perProcess))
         case .maxProc, .maxUserProc: return number(UserSpace.pidMax)
         case .maxFiles: return number(UInt64(DescriptorCapacity.system))
+        case .msgmni: return number(MessageCapacity.queues)
+        case .msgmnb: return number(MessageCapacity.perQueue)
+        case .msgtql: return number(MessageCapacity.messages)
+        case .msgmax: return number(MessageCapacity.bytes)
+        case .msgssz: return number(8)
+        case .msgseg: return number(MessageCapacity.bytes / 8)
         // _SC_PHYS_PAGES is the total number of managed frames across
         // processes, independent of current use and reserved boot memory.
         // FreeBSD physmem is the managed page count, independent of how
@@ -1019,6 +1044,7 @@ struct SystemInfo {
             }
         // FreeBSD 15.2 GENERIC uses a 1024-bit cpuset_t. CPU 0 fits
         // in a one-byte mask, the size libthr requests for affinity.
+        case .exterrStrings: return number(1) // ExtendedError stores the format alongside its arguments.
         case .cpuSetSize: return number(128)
         case .smpMaxID, .smpActive: return number(0)
         case .cpuSetMinimum, .ncpu, .smpMaxCPUs, .smpCPUs, .smpThreads, .smpCores: return number(1)
