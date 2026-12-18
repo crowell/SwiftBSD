@@ -180,8 +180,8 @@ power_off:
     call x86_tcg_features
     test %eax, %eax
     jz 1f
-    // Only the known PIIX4 / ICH9 PM controllers with PMBASE 0x600.
-    // Even under TCG the firmware may assign a different base.
+    // Only known PIIX4 / ICH9 controllers under QEMU TCG, using
+    // the SeaBIOS or OVMF port assignments checked below.
     mov $0x80000b00, %edi        // 00:01.3
     call read_pm_config
     cmp $0x71138086, %eax
@@ -191,7 +191,11 @@ power_off:
     test $1, %al
     jz 1f
     sub $0x40, %edi
-    jmp 3f
+    call read_pm_config
+    cmp $0xb001, %eax            // OVMF on i440fx with PIIX4
+    jne 3f
+    mov $0xb004, %dx
+    jmp 4f
 2:
     mov $0x8000f800, %edi        // 00:1f.0
     call read_pm_config
@@ -202,11 +206,11 @@ power_off:
     test $0x80, %al
     jz 1f
     sub $4, %edi
-3:  call read_pm_config
-    cmp $0x601, %eax             // PMBASE at 0x40, bit 0 indicates I/O
+    call read_pm_config
+3:  cmp $0x601, %eax             // PMBASE at 0x40, bit 0 indicates I/O
     jne 1f
     mov $0x604, %dx              // ACPI PM1_CNT, S5
-    mov $0x2000, %ax
+4:  mov $0x2000, %ax
     outw %ax, %dx
 1:  hlt                         // Physical PC: halt
     jmp 1b

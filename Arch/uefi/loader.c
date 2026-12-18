@@ -46,7 +46,14 @@ extern int com1_present(void);
 extern int entropy_available(void);
 extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry, uint64_t ram);
 
-enum { base = 0x10000000, limit = 0x28000000, pages = (limit - base) / 4096 };
+#ifdef XFCE_PACKAGES
+// Match the EFI layout in Kernel/Memory.swift. Leave the firmware and
+// ACPI allocations near the top of low RAM untouched.
+#define LOW_LIMIT 0x90000000U
+#else
+#define LOW_LIMIT 0x28000000U
+#endif
+enum { base = 0x10000000, pages = (LOW_LIMIT - base) / 4096 };
 static uint64_t *const root = (uint64_t *)0x16000000;
 
 // Identity-map the low GiB and, if distinct, the GiB containing enter_kernel.
@@ -82,7 +89,15 @@ static int reserve(BootServices *bs, uint64_t address, size_t count) {
 
 #ifdef FULL_BASE
 // The preloaded SBF1 image is outside both the kernel arena and the PE.
-enum { volume = 0x40000000, volume_pages = (1 << 30) / 4096 };
+#ifdef XFCE_PACKAGES
+// The volume lies inside [base, LOW_LIMIT). Reserve two high GiB of frames
+// followed by the 752 MiB cache in a single allocation above the PCI gap.
+enum { volume = 0x48000000, extra_pages = (2048 + 752) * 256 };
+static const uint64_t extra_address = 4ULL << 30;
+_Static_assert(volume + (1U << 30) <= LOW_LIMIT, "volume exceeds low reservation");
+#else
+enum { volume = 0x40000000, extra_address = volume, extra_pages = (1 << 30) / 4096 };
+#endif
 _Static_assert(BASE_BYTES >= 24 && BASE_BYTES < (1 << 30), "invalid base image size");
 
 typedef struct {
@@ -186,17 +201,26 @@ Status efi_main(void *image, SystemTable *system) {
         return unsupported(system, L"SwiftBSD: enable CPU RDRAND support for FreeBSD user programs.\r\n");
     }
 
-    if (!reserve(bs, base, pages))
+    if (!reserve(bs, base, pages)) {
+#ifdef XFCE_PACKAGES
+        return unsupported(system, L"SwiftBSD: need free RAM from 256 to 2304 MiB.\r\n");
+#else
         return unsupported(system, L"SwiftBSD: need free RAM from 256 to 640 MiB.\r\n");
+#endif
+    }
 #ifdef FULL_BASE
-    if (!reserve(bs, volume, volume_pages)) {
+    if (!reserve(bs, extra_address, extra_pages)) {
         bs->release(base, pages);
+#ifdef XFCE_PACKAGES
+        return unsupported(system, L"SwiftBSD: need free RAM from 4096 to 6896 MiB.\r\n");
+#else
         return unsupported(system, L"SwiftBSD: need free RAM from 1 to 2 GiB for BASE.IMG.\r\n");
+#endif
     }
     if (out) out->print(out, L"SwiftBSD: loading BASE.IMG\r\n");
     const uint16_t *error = load_base(image, bs);
     if (error) {
-        bs->release(volume, volume_pages);
+        bs->release(extra_address, extra_pages);
         bs->release(base, pages);
         return unsupported(system, error);
     }
@@ -219,7 +243,7 @@ Status efi_main(void *image, SystemTable *system) {
         if (status != 0) {
             if (!retry) {
 #ifdef FULL_BASE
-                bs->release(volume, volume_pages);
+                bs->release(extra_address, extra_pages);
 #endif
                 bs->release(base, pages);
                 return status;

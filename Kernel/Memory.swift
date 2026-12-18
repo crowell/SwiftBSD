@@ -114,7 +114,11 @@ struct PackagePayload {
     #if XFCE
     // The desktop's file cache is disjoint from the image, both
     // physical frame banks and the supervisor aliases.
-    #if arch(x86_64)
+    #if arch(x86_64) && UEFI_PACKAGES
+    // OVMF owns memory just below the PCI hole. The EFI loader reserves
+    // the file cache above two high frame banks instead.
+    static let base: UInt64 = 6 << 30
+    #elseif arch(x86_64)
     static let base: UInt64 = 0x9000_0000
     #else
     static let base: UInt64 = 0xc000_0000
@@ -295,11 +299,15 @@ enum UserSpace {
         RAM.zero(aliasDirectory, page)
         #if PACKAGES && XFCE
         precondition(pool == AnonymousMemory.highStart && poolEnd == Platform.imageStart)
-        precondition(tables + tableBytes * 2 * pidMax <= PackagePayload.base && PackagePayload.end <= 0xc000_0000)
+        precondition(tables + tableBytes * 2 * pidMax <= 0x9000_0000)
         let storage = scratch + 4 * page
         let lowFrames = scratch + 5 * page
         let upperFrames = scratch + 6 * page
+        #if UEFI_PACKAGES
+        let banks: UInt64 = 2
+        #else
         let banks = RAM.get(0x5000)
+        #endif
         unsafe frames.configure(upperGiB: banks)
         precondition(upperFrames + banks * page <= sparseDirectory)
         RAM.zero(storage, (2 + banks) * page)
@@ -313,7 +321,21 @@ enum UserSpace {
         }
         RAM.set(low + 2 * 8, storage | 3 | nx)
         RAM.set(low + 7 * 8, lowFrames | 3 | nx)
-        for i in (tables / block)..<(PackagePayload.end / block) {
+        #if UEFI_PACKAGES
+        let lowEnd: UInt64 = 0x9000_0000
+        let cache = upperFrames + banks * page
+        precondition(cache + page <= sparseDirectory && upperPool + (banks << 30) == PackagePayload.base)
+        precondition(PackagePayload.end <= 7 << 30)
+        RAM.zero(cache, page)
+        RAM.set(low + 6 * 8, cache | 3 | nx)
+        for i in (PackagePayload.base / block)..<(PackagePayload.end / block) {
+            RAM.set(cache + 8 * (i & 511), i * block | nx | 0x83)
+        }
+        #else
+        let lowEnd = PackagePayload.end
+        precondition(PackagePayload.base == 0x9000_0000 && lowEnd <= 0xc000_0000)
+        #endif
+        for i in (tables / block)..<(lowEnd / block) {
             RAM.set(storage + 8 * (i & 511), i * block | nx | 0x83)
         }
         // The first 640 MiB of frames need the alternate supervisor

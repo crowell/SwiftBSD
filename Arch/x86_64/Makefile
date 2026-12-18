@@ -165,8 +165,10 @@ $(OUT)/xfce.o: PROFILE = $(X11_FLAGS) -DXFCE
 $(OUT)/xfce-gaps.o: PROFILE = $(XFCE_SYSTEM_FLAGS) -DABI_GAPS
 $(OUT)/XfcePackages.elf: $(DEVICE_OBJS) $(OUT)/xfce-packages.o $(OUT)/display.o
 $(OUT)/xfce-packages.o: PROFILE = $(XFCE_SYSTEM_FLAGS) -DPACKAGES
+$(OUT)/XfcePackagesEFI.elf: $(DEVICE_OBJS) $(OUT)/xfce-packages-efi.o $(OUT)/display.o
+$(OUT)/xfce-packages-efi.o: PROFILE = $(XFCE_SYSTEM_FLAGS) -DPACKAGES -DUEFI_PACKAGES
 $(OUT)/xfce-system.o: PROFILE = $(XFCE_SYSTEM_FLAGS)
-$(OUT)/xfce-packages.o $(OUT)/xfce-gaps.o $(OUT)/xfce-system.o $(OUT)/xfce.o $(OUT)/x11.o $(OUT)/net.o $(OUT)/system.o $(OUT)/packages.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
+$(OUT)/xfce-packages-efi.o $(OUT)/xfce-packages.o $(OUT)/xfce-gaps.o $(OUT)/xfce-system.o $(OUT)/xfce.o $(OUT)/x11.o $(OUT)/net.o $(OUT)/system.o $(OUT)/packages.o $(OUT)/desktop.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile Tools/devices.mk | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) $(PROFILE) $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 $(OUT)/Xfce.elf: $(DEVICE_OBJS) $(OUT)/xfce.o $(OUT)/display.o
 $(OUT)/X11.elf: $(DEVICE_OBJS) $(OUT)/x11.o $(OUT)/display.o

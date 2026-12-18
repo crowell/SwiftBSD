@@ -13,6 +13,8 @@ QEMU_X86 ?= $(if $(shell command -v qemu-system-x86_64),qemu-system-x86_64,$(OUT
 TARGET := -target x86_64-pc-windows-msvc
 BASE := .build/x86_64/base.img
 SITE := .build/x86_64/site.img
+XPKG := .build/xfce/amd64/xfce-pkg.img
+VOLUMES := $(BASE) $(SITE) $(XPKG)
 RAM := 1G
 CPU := max,-avx,-fsgsbase
 
@@ -21,11 +23,17 @@ CPU := max,-avx,-fsgsbase
 all: $(OUT)/esp/$(APP)
 image: $(OUT)/SwiftBSD.img
 world-image: $(OUT)/Full.img
+.PHONY: packages-image
+packages-image: $(OUT)/XfcePackages.img
+
+$(XPKG): Tools/desktop/stage.py Tools/desktop/repository.py Tools/desktop/panel.sh Tools/packages.py Tools/desktop/quarterly.py Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf
+	$(MAKE) -f Arch/x86_64/Makefile .build/x86_64/rescue
+	python3 Tools/desktop/stage.py x86_64 --xfce --packages --image $(STAGE_FLAGS)
 
 $(OUT):
 	mkdir -p $@
 
-.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf .build/x86_64/Full.elf .build/x86_64/Multi.elf .build/x86_64/System.elf .build/x86_64/Desktop.elf $(BASE) $(SITE): refresh
+.build/x86_64/SwiftBSD.elf .build/x86_64/Shell.elf .build/x86_64/Init.elf .build/x86_64/Full.elf .build/x86_64/Multi.elf .build/x86_64/System.elf .build/x86_64/Desktop.elf .build/x86_64/XfcePackagesEFI.elf $(BASE) $(SITE): refresh
 	$(MAKE) -f Arch/x86_64/Makefile $@
 
 $(OUT)/esp.bin: .build/x86_64/SwiftBSD.elf
@@ -35,32 +43,38 @@ $(OUT)/Full.bin: .build/x86_64/Full.elf
 $(OUT)/Multi.bin: .build/x86_64/Multi.elf
 $(OUT)/System.bin: .build/x86_64/System.elf
 $(OUT)/Desktop.bin: .build/x86_64/Desktop.elf
-$(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin $(OUT)/Full.bin $(OUT)/Multi.bin $(OUT)/System.bin $(OUT)/Desktop.bin: | $(OUT)
+$(OUT)/XfcePackages.bin: .build/x86_64/XfcePackagesEFI.elf
+$(OUT)/esp.bin $(OUT)/SwiftBSD.bin $(OUT)/SingleUser.bin $(OUT)/Full.bin $(OUT)/Multi.bin $(OUT)/System.bin $(OUT)/Desktop.bin $(OUT)/XfcePackages.bin: | $(OUT)
 	$(OBJCOPY) -O binary $< $@
 
 $(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/x86_64/preflight.inc Arch/uefi/Makefile
 	$(CLANG) $(TARGET) -DPAYLOAD='"$(OUT)/$*.bin"' -c $< -o $@
 
-$(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj $(OUT)/System.loader.obj $(OUT)/Desktop.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(filter $(BASE) $(SITE),$^))))
+$(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj $(OUT)/System.loader.obj $(OUT)/Desktop.loader.obj $(OUT)/XfcePackages.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(filter $(VOLUMES),$^))))
+$(OUT)/XfcePackages.loader.obj: LOADER_FLAGS += -DXFCE_PACKAGES
+$(OUT)/XfcePackages.loader.obj: $(XPKG)
 $(OUT)/Full.loader.obj: $(BASE)
 $(OUT)/Multi.loader.obj $(OUT)/System.loader.obj $(OUT)/Desktop.loader.obj: $(SITE)
 $(OUT)/%.loader.obj: Arch/uefi/loader.c Arch/uefi/Makefile | $(OUT)
 	$(CLANG) $(TARGET) $(LOADER_FLAGS) -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
 	    -Wall -Wextra -Werror -c $< -o $@
 
+# lld-link defaults to 5 GiB, inside the UEFI desktop frame pool.
+$(OUT)/XfcePackages/$(APP): EFI_FLAGS = /base:0x08000000
 $(OUT)/%/$(APP): $(OUT)/%.loader.obj $(OUT)/%.obj
 	mkdir -p $(dir $@)
 	$(LLD_LINK) /machine:x64 /nodefaultlib /subsystem:efi_application \
-	    /entry:efi_main /dynamicbase /timestamp:0 /out:$@ $^
+	    /entry:efi_main $(EFI_FLAGS) /dynamicbase /timestamp:0 /out:$@ $^
 
 $(OUT)/utm-qemu: Tools/utm-qemu.c | $(OUT)
 	clang -Wall -Wextra -Werror $< -F$(UTM)/Frameworks -Wl,-rpath,$(UTM)/Frameworks \
 	    -framework qemu-x86_64-softmmu -o $@
 
+$(OUT)/XfcePackages.img: $(XPKG)
 $(OUT)/Full.img: $(BASE)
 $(OUT)/Multi.img $(OUT)/System.img $(OUT)/Desktop.img: $(SITE)
 $(OUT)/%.img: $(OUT)/%/$(APP) Arch/uefi/pack.py
-	python3 Arch/uefi/pack.py $< $@ $(filter $(BASE) $(SITE),$^)
+	python3 Arch/uefi/pack.py $< $@ $(filter $(VOLUMES),$^)
 
 .PRECIOUS: $(OUT)/%/$(APP)
 run: $(OUT)/esp.img
@@ -97,3 +111,8 @@ run shell smoke single-user smoke-init world smoke-world multi-user smoke-login 
 	    -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
 	    -drive if=pflash,unit=1,format=$(OVMF_VARS_FORMAT),snapshot=on,file=$(OVMF_VARS) \
 	    -drive if=virtio,format=raw,readonly=on,file=$(filter %.img,$^)
+
+.PHONY: smoke-packages
+smoke-packages: $(OUT)/XfcePackages.img $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+	python3 -Bu Arch/uefi/smoke-packages.py --qemu "$(QEMU_X86)" --image "$<" \
+	    --code "$(OVMF_CODE)" --variables "$(OVMF_VARS)" --format "$(OVMF_VARS_FORMAT)"

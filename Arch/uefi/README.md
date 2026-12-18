@@ -51,9 +51,36 @@ fails, the loader reports it before leaving firmware.
 At the single-user prompt, press Return for `/bin/sh`. Use
 `/sbin/reboot -pq` to shut down the emulated system.
 
+## Xfce package disk in QEMU
+
+Build a single GPT boot disk containing the EFI application, the Swift
+kernel, the FreeBSD base and Xfce. Run the smoke test with a new disposable
+4 GiB data disk. Both commands use the same release and package verification
+as the BIOS desktop. Add `STAGE_FLAGS=--offline` to require cached packages.
+
+```sh
+make -f Arch/uefi/Makefile packages-image
+make -f Arch/uefi/Makefile smoke-packages
+```
+
+The boot image is `.build/uefi/XfcePackages.img`. Its FAT32 partition
+contains `EFI/BOOT/BOOTX64.EFI` and `BASE.IMG`. The test boots the read-only
+image through OVMF, waits for FreeBSD rc and login, verifies a write to
+`/data`, starts stock Xorg and Xfce, checks Dillo and Xfce Terminal with a
+running shell and powers off. No QEMU kernel or memory loader is used.
+
+This profile needs the i440fx machine (`pc,max-ram-below-4g=3G`) with 6 GiB
+of RAM. The loader reserves physical memory from 256 to 2304 MiB and from
+4096 to 6896 MiB, with exclusive upper bounds. The upper range holds two
+GiB of guest frames and 752 MiB for package storage. Keeping the storage
+above the PCI gap leaves OVMF's low memory allocations untouched. The
+test attaches the boot disk at PCI slot 7, the writable virtio data disk
+at slot 5 and the network adapter at slot 6. Firmware variables use a
+temporary overlay.
+
 ## Physical Intel machines
 
-Only QEMU Q35 with OVMF has been tested. The unsigned application needs
+Only QEMU with OVMF has been tested. The unsigned application needs
 x64 UEFI firmware that permits unsigned images, four-level paging, NX,
 and a free contiguous physical range from 256 MiB through 640 MiB exclusive.
 The loader reserves that range before writing it and exits boot services
