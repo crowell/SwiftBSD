@@ -179,6 +179,12 @@ class InstallTests(unittest.TestCase):
 
     def trial(self, after, *, desktop=False, gib=None):
         expected = (gib if gib is not None else (20 if desktop else 4)) << 30
+        if desktop:
+            # Use the synthetic boot manifest even on a host with built disks.
+            from test_desktop_payload import image
+            source = self.root / ".build/xfce/amd64/xfce-boot.img"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(image(machine=62))
         args = Namespace(arch="amd64", fs="ufs", app=self.app, output=self.output, qemu="qemu",
                          fetch=False, accel="tcg", firmware=self.root, test=not desktop, login=False,
                          desktop=desktop, disk_gib=gib)
@@ -209,6 +215,7 @@ class InstallTests(unittest.TestCase):
             return b"SWIFTBSD-PAYLOAD-OK\nSWIFTBSD-INSTALL-OK\n"
 
         with patch.object(launcher.shutil, "which", return_value="qemu"), \
+                patch("desktop_payload.ROOT", self.root), \
                 patch.object(installer, "base_archive", return_value=(self.base, "0" * 64)), \
                 patch.object(installer.reference, "CACHE", self.root), \
                 patch.object(installer.reference, "media", return_value=self.base), \
