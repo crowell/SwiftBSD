@@ -1,6 +1,7 @@
 """Boot a read-only EFI system disk and start FreeBSD Xorg and Xfce."""
 from contextlib import ExitStack
 import argparse
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +12,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "Tools" / "desktop"))
 from smoke import Console, Session, start_xorg
-from session import prepare, launch, open_desktop_apps, visible, windows
+from session import prepare, launch, open_desktop_apps, visible, wait_for_focus, windows
 
 
 def command(args, work, disk=None, *, interactive=False):
@@ -51,6 +52,30 @@ def command(args, work, disk=None, *, interactive=False):
             "-device", "virtio-blk-pci,disable-modern=on,addr=0x05,drive=storage,serial=SwiftBSD-pkg3",
             "-netdev", net,
             "-device", "virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0", "-device", "ramfb"]
+
+
+def check_terminal(console, work, token):
+    # The automatic session has its own login environment. A pkg invocation
+    # from the serial shell cannot verify what an Xfce user will see.
+    pattern = rb'(0x[0-9a-f]+) "Terminal": \("xfce4-terminal" "Xfce4-terminal"\)'
+    tree = windows(console, work, lambda tree: re.search(pattern, tree), "desktop terminal")
+    window = re.search(pattern, tree).group(1)
+    console.session.click(727, 685)
+    wait_for_focus(console, window)
+    script = f"/tmp/boot-check-{token}"
+    marker = f".boot-check-{token}"
+    console.run(f"""cat >{script} <<'EOF'
+set -Ce
+test "$HOME" = /data/home
+test "$PWD" = "$HOME"
+test "$PKG_CONFIG_FILE" = /packages/online.conf
+pkg -vv | grep -q /usr/share/keys/pkg
+echo {token} >{marker}
+EOF""", quiet=True)
+    console.session.type("sh " + script + "\r")
+    console.run(f"i=0; while ! test -s /data/home/{marker} && test $i -lt 20; "
+                f'do i=$((i+1)); sleep 1; done; test "$(cat /data/home/{marker})" = {token}')
+    print("PASS keyboard command, Xfce home and quarterly pkg configuration", flush=True)
 
 
 def smoke(args, disk=None, *, token=None, reopen=False):
@@ -93,12 +118,9 @@ def smoke(args, disk=None, *, token=None, reopen=False):
             console.run("test -s /var/run/os-release && test -s /etc/motd && test -s /var/msgs/bounds")
             if disk is None:
                 console.run("echo swiftbsd-ok >/data/test && sync && cat /data/test", b"\nswiftbsd-ok\n")
-            elif token:
+            elif token and reopen:
                 marker = f"/data/home/.boot-check-{token}"
-                if reopen:
-                    console.run(f'test "$(cat {marker})" = {token} && rm {marker}')
-                else:
-                    console.run(f"(set -C; echo {token} >{marker}) && sync")
+                console.run(f'test "$(cat {marker})" = {token} && rm {marker}')
             console.run("/usr/local/bin/pkg -v")
             console.send("export LD_LIBRARY_PATH=/usr/local/lib")
             console.send("export PATH=/usr/local/bin:/usr/local/libexec:/bin:/usr/bin:/sbin:/usr/sbin")
@@ -112,6 +134,8 @@ def smoke(args, disk=None, *, token=None, reopen=False):
             open_desktop_apps(console, work, running=args.autostart)
             if args.autostart:
                 (work / "xfce-desktop.ppm").replace(args.image.with_suffix(".ppm"))
+                if token and not reopen:
+                    check_terminal(console, work, token)
             console.run("sync")
             console.send("/sbin/reboot -pq")
             console.until(b"System halted")
