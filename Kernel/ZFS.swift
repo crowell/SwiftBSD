@@ -127,14 +127,7 @@ struct ZFS {
                     modeID: UInt16(truncatingIfNeeded: mode), sizeID: UInt16(truncatingIfNeeded: size))
     }
 
-    // Validate the FreeBSD SA layout before using fixed field offsets.
-    private mutating func attributes(_ node: ZFSNode, object: UInt64, read: ZFSRead) -> ZFSFile? {
-        let base = node.bonus
-        guard node.type == 19 || node.type == 20, node.raw[4] == 44, node.bonusSize >= 24,
-              node.raw.span.zfs32(base) == 0x2f505a else { return nil }
-        let info = node.raw.span.zfs16(base + 4)
-        let header = (info >> 10) * 8
-        guard header >= 8, header + 128 <= node.bonusSize else { return nil }
+    private mutating func saLayout(_ info: Int, read: ZFSRead) -> ZFSValue? {
         var number = max(1, info & 1023)
         var digits = InlineArray<4, UInt8>(repeating: 0)
         var start = 4
@@ -143,7 +136,18 @@ struct ZFS {
             digits[start] = UInt8(number % 10) + 48
             number /= 10
         } while number != 0
-        guard let layout = layouts.zap(digits.span.extracting(start..<4), on: disk, cache: &cache, read: read),
+        return layouts.zap(digits.span.extracting(start..<4), on: disk, cache: &cache, read: read)
+    }
+
+    // Validate the FreeBSD SA layout before using fixed field offsets.
+    private mutating func attributes(_ node: ZFSNode, object: UInt64, read: ZFSRead) -> ZFSFile? {
+        let base = node.bonus
+        guard node.type == 19 || node.type == 20, node.raw[4] == 44, node.bonusSize >= 24,
+              node.raw.span.zfs32(base) == 0x2f505a else { return nil }
+        let info = node.raw.span.zfs16(base + 4)
+        let header = (info >> 10) * 8
+        guard header >= 8, header + 128 <= node.bonusSize else { return nil }
+        guard let layout = saLayout(info, read: read),
               layout.count >= 12, layout.attributes[0] == modeID, layout.attributes[1] == sizeID,
               layout.attributes[2] == 4, layout.attributes[3] == 12, layout.attributes[4] == 13,
               layout.attributes[5] == 7, layout.attributes[6] == 11,
@@ -158,7 +162,7 @@ struct ZFS {
         file.flags = node.raw.span.zfs64(fields + 48)
         guard file.directory ? node.type == 20 : node.type == 19 else { return nil }
         // Inline symlink targets after an optional project ID and ACL.
-        // Keep unsupported/spilled links visible but do not follow them.
+        // A long target may instead occupy the SA spill block.
         if file.symlink, header >= 16 {
             let i = layout.attributes[12] == 21 ? 13 : 12
             let acl = node.raw.span.zfs16(base + 6)
@@ -449,10 +453,27 @@ struct ZFS {
             return intent.readLink(file.object, into: &bytes, read: read)
         }
         guard let node = meta.object(file.object, on: disk, cache: &cache, read: read),
-              let current = attributes(node, object: file.object, read: read), current.linkOffset != 0,
-              current.generation == file.generation else { return nil }
+              let current = attributes(node, object: file.object, read: read), current.symlink,
+              current.generation == file.generation, current.size > 0, current.size < 1024 else { return nil }
         let n = min(bytes.count, Int(current.size))
-        for i in 0..<n { bytes[i] = node.raw[current.linkOffset + i] }
+        if current.linkOffset != 0 {
+            for i in 0..<n { bytes[i] = node.raw[current.linkOffset + i] }
+            return n
+        }
+        // DNODE_FLAG_SPILL_BLKPTR reserves the final 128 bytes of this
+        // fixed-size dnode. Verify a DMU_OT_SA block with a layout that
+        // stores ZPL_SYMLINK alone and matches the znode's exact length.
+        guard node.raw[7] & 4 != 0 else { return nil }
+        let pointer = ZFSPointer(node.raw.span, 384)
+        var spill = ZFSBuffer(repeating: 0)
+        guard pointer.logical >= Int(current.size) + 8,
+              disk.fetch(pointer, type: 44, level: 0, into: &spill, read: read),
+              spill.span.zfs32(0) == 0x2f505a,
+              spill.span.zfs16(6) == Int(current.size) else { return nil }
+        let info = spill.span.zfs16(4)
+        guard info >> 10 == 1, let layout = saLayout(info, read: read),
+              layout.count == 1, layout.attributes[0] == 17 else { return nil }
+        for i in 0..<n { bytes[i] = spill[8 + i] }
         return n
     }
 

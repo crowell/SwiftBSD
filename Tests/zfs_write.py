@@ -70,6 +70,7 @@ test ! -e /tmp/test/root/cross
 test "$(cat /tmp/test/root/envelope/static/inner)" = static
 test "$(cat /tmp/test/root/envelope/child/leaf)" = moved
 test "$(stat -f '%l' /tmp/test/root/envelope)" = 4
+test "$(stat -f '%z' /tmp/test/root/long)" = 1023
 test "$(readlink /tmp/test/root/dir/alias)" = "../created.txt"
 test "$(cat /tmp/test/root/dir/alias)" = "SwiftBSD created twice"
 test ! -L /tmp/test/root/dir/intermediate

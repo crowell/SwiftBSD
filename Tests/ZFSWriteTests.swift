@@ -275,6 +275,7 @@ struct ZFSWriteTests {
 
     private static let alias = "/root/dir/alias"
     private static let target = "../created.txt"
+    private static let longTarget = String(repeating: "x", count: 1023)
     private static func links(_ disk: Disk) {
         var pool = disk.open()!
         let temp = "/root/dir/intermediate".utf8Span.span
@@ -288,6 +289,8 @@ struct ZFSWriteTests {
         precondition(pool.setattr(path.utf8Span.span, mode: 0o4644, uid: 0, gid: 0,
                                   read: disk.read, write: disk.write, flush: disk.flush) == nil)
         precondition(disk.written.count == initial)
+        precondition(pool.symlink("/root/long".utf8Span.span, target: longTarget.utf8Span.span,
+                                  uid: 0, gid: 0, read: disk.read, write: disk.write, flush: disk.flush) != nil)
         for i in 0...1 {
             let link = pool.symlink(temp, target: target.utf8Span.span, uid: 0, gid: 0,
                                     read: disk.read, write: disk.write, flush: disk.flush)!
@@ -318,6 +321,13 @@ struct ZFSWriteTests {
         var bytes = contents.mutableSpan
         precondition(pool.readLink(link, into: &bytes, read: disk.read) == target.utf8.count)
         precondition(bytes.span.extracting(0..<target.utf8.count).zfsEquals(target.utf8Span.span))
+        let long = pool.info("/root/long".utf8Span.span, read: disk.read)!
+        precondition(long.symlink && long.size == 1023)
+        precondition(pool.readLink(long, into: &bytes, read: disk.read) == 1023)
+        precondition(bytes.span.extracting(0..<1023).zfsEquals(longTarget.utf8Span.span))
+        var short = bytes._mutatingExtracting(0..<7)
+        precondition(pool.readLink(long, into: &short, read: disk.read) == 7)
+        precondition(short.span.zfsEquals("xxxxxxx".utf8Span.span))
         let dir = pool.info("/root/dir".utf8Span.span, read: disk.read)!
         precondition(dir.mode == 0o041770 && dir.uid == 0 && dir.gid == 8 && dir.size == 4)
         let attrs = pool.info(path.utf8Span.span, read: disk.read)!
