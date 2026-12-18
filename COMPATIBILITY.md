@@ -125,18 +125,23 @@ libc, libthr, librt, libutil, sys/file, sys/posixshm and sys/kern ATF
 executables. Append `ACCEL=hvf` for Apple silicon and
 `REFERENCE_FLAGS=--fetch` to allow the first reference media download.
 The harness invokes the programs directly and checks each ATF result
-file and exit status. It counts the known FreeBSD PR 211802 mutex
-failure separately. The GENERIC UFS run also recognizes the upstream
+file and exit status. It checks the exact cases and reasons for the
+upstream expected failures in both mutex programs (PR 211802), both
+sendfile byte-count copyouts (PR 232210) and regular-file creation via
+mknod. The GENERIC UFS run also recognizes the upstream
 getdirentries invalid-offset expected failure. SwiftBSD must pass that
 case. Skips and unexpected failures fail the suite.
 
-On both architectures, the 739-case run had 738 passes and one
-expected failure on SwiftBSD. GENERIC had 737 passes and the two
+On both architectures, the 778-case run had 773 passes and five
+expected failures on SwiftBSD. GENERIC had 772 passes and the six
 expected failures above. The enrolled programs listed 886 cases on
 ARM64 and 887 on amd64. Other FreeBSD test programs are outside this
 inventory.
 
-The harness runs permission cases under UID and GID 65534. It stages
+The harness configures both loopback addresses on the reference
+guests. Neither guest needs a network adapter. It runs permission cases
+under UID and GID 65534, with a writable, root-owned test tree inside a
+chroot for mkdir and unlink. It stages
 the release ATF shell runtime and pthread test helpers on the disposable
 reference volume. For the dynamic loading tests, the reference loader
 maps the missing absolute helper path to the same library extracted from
@@ -241,7 +246,8 @@ comparison. That test does not run Xfce.
 | Event queues | `EVFILT_SIGNAL` counts posted signals including ignored and blocked signals. `EVFILT_PROC` supports `NOTE_EXIT` with wait status, including children already in the zombie state. Fork tracking, exec and reap notifications remain unsupported. |
 | SCTP | Four system calls support IPv4 loopback one-to-many sockets, association discovery, record delivery and peeloff in network profiles. Limits include 12 associations, 10 streams and 16 shared 4 KiB records. No external SCTP packets, multihoming or partial reliability. The stock comparison loads `sctp.ko`. |
 | Processes and signals | Thread-directed notifications, timed signal waits, process descriptors, fork, exit and resource accounting. The probes also cover orphan adoption, nested reaper signaling and subtree ID retention, session login names, process file and working directory reports, legacy thread creation, atomic credential changes and timer profiling. FIFO and round-robin scheduling require timer preemption. Some socket and event details in file reports remain unavailable. The system runs one CPU. `RFSPAWN` suspends all parent threads until child exit or exec. Nested loans and general `RFMEM` remain unsupported. |
-| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. On package kernels, process-shared semaphores mapped through volatile files use inode generation and byte offset, including across different virtual addresses. System V supports eight segments and eight attachments per process. Shared anonymous mappings survive fork and partial unmap. They use the POSIX shared memory pool and support read and write access without a fixed address. The package desktop supports 128 POSIX shared memory objects. Both kinds grow within the physical frame budget there. Other profiles limit each object to 8 MiB and support 16 POSIX objects. A mapped object cannot shrink. Named local `SOCK_SEQPACKET` sockets and pairs support explicit record endings and `MSG_WAITALL`. Local stream and sequenced packet buffers can grow to 32 KiB. Local stream sendfile supports regular files and POSIX shared memory. TCP sendfile remains unsupported. |
+| IPC | System V messages, semaphore operations and undo, shared pages across fork, POSIX semaphores and message queues. On package kernels, process-shared semaphores mapped through volatile files use inode generation and byte offset, including across different virtual addresses. System V supports eight segments and eight attachments per process. Shared anonymous mappings survive fork and partial unmap. They use the POSIX shared memory pool and support read and write access without a fixed address. The package desktop supports 128 POSIX shared memory objects. Both kinds grow within the physical frame budget there. Other profiles limit each object to 8 MiB and support 16 POSIX objects. A mapped object cannot shrink. Named local `SOCK_SEQPACKET` sockets and pairs support explicit record endings and `MSG_WAITALL`. Local stream and sequenced packet buffers can grow to 32 KiB. Local stream and TCP sendfile accept regular files and POSIX shared memory. |
+| Internet sockets | IPv4 TCP and UDP, plus isolated IPv6 loopback for TCP and UDP. Loopback datagrams up to 9,216 bytes support `MSG_TRUNC` and `MSG_PEEK`. Ethernet UDP payloads remain limited to 1,472 bytes. IPv6 routing and IPv4-mapped IPv6 sockets are unavailable. |
 | Machine-specific operations | amd64 reads and sets per-thread FS and GS bases, including signal return and fork. ARM64 `sysarch(ARM64_GUARD_PAGE)` enforces branch targets on BTI-capable CPUs across fork and protection changes. SwiftBSD leaves the BTI auxiliary-vector bit clear. SVE state is unsupported and `ARM64_GET_SVE_VL` returns `EINVAL`. |
 | Cooperative tracing | Single-threaded children may opt in with `PT_TRACE_ME`. A parent can observe stops with waitpid and pdwait, query thread IDs and exec masks, continue or detach. Descriptor tracing requires `PD_PTRACE_CAP` and `CAP_PTRACE`. Attaching to running processes, memory or register access, stepping and signal injection remain unsupported. |
 | User tracing | A process can use `ktrace` to enable and clear its own `KTRFAC_USER` records. The `utrace` probe checks FreeBSD version 1 headers, thread IDs, exact payloads and error handling. Other facilities, inherited traces, tracing another process and clearing all users of a trace file remain unsupported. |

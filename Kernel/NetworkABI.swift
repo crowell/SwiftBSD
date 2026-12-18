@@ -1,7 +1,7 @@
 #if NETWORK
 extension NetworkStack {
-    private func occupied(_ port: UInt64, proto: UInt8) -> Bool {
-        for i in 0..<sockets.count where sockets[i].proto == proto && sockets[i].local.port == port {
+    private func occupied(_ port: UInt64, proto: UInt8, ipv6: Bool) -> Bool {
+        for i in 0..<sockets.count where sockets[i].proto == proto && sockets[i].ipv6 == ipv6 && sockets[i].local.port == port {
             return true
         }
         return false
@@ -9,6 +9,7 @@ extension NetworkStack {
 
     mutating func bind(_ index: Int, _ local: NetworkAddress) -> UInt64? {
         let proto = sockets[index].proto
+        let ipv6 = sockets[index].ipv6
         guard sockets[index].local == NetworkAddress() else { return 22 }
         guard local.ip == 0 || local.local else { return 49 }
         var port = local.port
@@ -16,19 +17,23 @@ extension NetworkStack {
             port = 0
         } else if port != 0 {
             guard port >= 1024 || sockets[index].owner == 0 else { return 13 }
-            for i in 0..<sockets.count where sockets[i].proto == proto && sockets[i].local.port == port {
+            for i in 0..<sockets.count where sockets[i].proto == proto && sockets[i].ipv6 == ipv6 && sockets[i].local.port == port {
                 let ip = sockets[i].local.ip
                 if ip != 0 && local.ip != 0 && ip != local.ip { continue }
                 guard sockets[index].reusePort, sockets[i].reusePort,
                       sockets[index].owner == sockets[i].owner else { return 48 }
             }
         } else {
+            let range = sockets[index].portRange
+            guard range != 2 || sockets[index].owner == 0 else { return 13 }
+            let first: UInt64 = range == 2 ? 600 : range == 1 ? 49152 : 10000
+            let last: UInt64 = range == 2 ? 1023 : 65535
             let random = cpu_random()
             guard random != 0 else { return 5 }
             // At most sockets.count - 1 candidates can already be in use.
             for attempt in 0..<sockets.count {
-                port = 49152 + ((random &+ UInt64(attempt)) & 16383)
-                if !occupied(port, proto: proto) { break }
+                port = first + ((random &+ UInt64(attempt)) % (last - first + 1))
+                if !occupied(port, proto: proto, ipv6: ipv6) { break }
             }
         }
         sockets[index].local = NetworkAddress(ip: local.ip, port: port)
@@ -51,7 +56,7 @@ extension NetworkStack {
             }
         }
         var address = NetworkAddress()
-        if let error = NetworkAddress.load(r.x1, length: r.x2, into: &address) { return .error(error) }
+        if let error = NetworkAddress.load(r.x1, length: r.x2, into: &address, ipv6: sockets[index].ipv6) { return .error(error) }
         if !driver.online && address.ip != NetworkAddress.loopback {
             guard r.x8 == 104 && address.ip == 0 else { return .error(50) }
         }
@@ -101,8 +106,25 @@ extension NetworkStack {
                 return .error(sockets[index].error)
             }
             guard !sockets[index].writeClosed else { return .error(32) }
+            if sockets[index].sendingFile { return .error(35) }
             if sockets[index].tcp == .loopback { return writeLocal(index, io: io) }
-            return sockets[index].send(io)
+            var target = sockets[index].peer
+            if io.name != 0 {
+                guard target.ip == 0 else { return .error(56) }
+                if let reason = NetworkAddress.load(io.name, length: io.nameLength, into: &target,
+                                                    ipv6: sockets[index].ipv6) { return .error(reason) }
+            }
+            // A UDP datagram on lo0 can exceed the Ethernet MTU. Small
+            // online IPv4 packets retain the queued driver path. Observe
+            // its backpressure before allowing a large packet past it.
+            if sockets[index].proto == 17 {
+                if !driver.online && target.ip != NetworkAddress.loopback { return .error(50) }
+                if target.ip == NetworkAddress.loopback &&
+                   (!driver.online || sockets[index].ipv6 || io.size > 1472) {
+                    return sendLoopbackUDP(index, io: io, target: target)
+                }
+            }
+            return sockets[index].send(io, to: target)
         case 30, 541:
             return accept(r, index: index)
         case 106:
@@ -110,7 +132,7 @@ extension NetworkStack {
         case 31, 32:
             let address = r.x8 == 31 ? sockets[index].peer : sockets[index].local
             if r.x8 == 31 && address.ip == 0 { return .error(57) }
-            return address.store(r.x1, length: r.x2) ? .value(0) : .error(14)
+            return address.store(r.x1, length: r.x2, ipv6: sockets[index].ipv6) ? .value(0) : .error(14)
         case 98, 104:
             return connect(r, index: index, nonblocking: nonblocking)
         case 105, 118:
@@ -148,15 +170,8 @@ extension NetworkStack {
 }
 
 private extension NetworkSocket {
-    mutating func send(_ io: NetworkIO) -> ResultCode {
+    mutating func send(_ io: NetworkIO, to target: NetworkAddress) -> ResultCode {
         if proto == 6 && !stream { return .error(57) }
-        var target = peer
-        if io.name != 0 {
-            guard peer.ip == 0 else { return .error(56) }
-            if let reason = NetworkAddress.load(io.name, length: io.nameLength, into: &target) {
-                return .error(reason)
-            }
-        }
         guard target.unicast, proto == 1 || target.port != 0 else { return .error(39) }
         guard MACInterface.allows(loop: target.local) else { return .error(1) }
         let source = target.ip == NetworkAddress.loopback ? NetworkAddress.loopback : NetworkAddress.guest
@@ -184,7 +199,8 @@ private extension NetworkSocket {
     mutating func receive(_ r: UserFrame) -> ResultCode {
         var io = NetworkIO()
         if let reason = io.load(r, receiving: true) { return .error(reason) }
-        guard io.flags & ~0x82 == 0 else { return .error(45) } // PEEK, DONTWAIT
+        let allowed: UInt64 = proto == 17 ? 0x92 : 0x82 // PEEK, TRUNC (UDP), DONTWAIT
+        guard io.flags & ~allowed == 0 else { return .error(45) }
         if proto == 6 && io.size == 0 { return .value(0) }
         if !readable {
             if error != 0 { defer { error = 0 }; return .error(error) }
@@ -194,8 +210,9 @@ private extension NetworkSocket {
         }
         let n = min(available, Int(io.size))
         guard io.copyOut(&self, length: n) else { return .error(14) }
+        let reported = io.flags & 0x10 != 0 ? available : n
         if io.flags & 2 == 0 { consume(n) }
-        return .value(UInt64(n))
+        return .value(UInt64(reported))
     }
 }
 #endif

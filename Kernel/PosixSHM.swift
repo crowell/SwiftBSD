@@ -246,10 +246,10 @@ struct PosixSHM {
     }
 
     #if hasFeature(Embedded)
-    func sendFile(_ i: Int, at offset: Int, count: Int, endpoint: Int) -> ResultCode {
+    func sendFile(_ i: Int, at offset: Int, count: Int, endpoint: SendFile.Target) -> ResultCode {
         let n = min(count, objects[i]!.length - offset)
         guard n > 0 else { return .value(0) }
-        return pages[i].withChunk(at: offset, count: n) { Pipes.sendFile(endpoint, $0) } ?? .error(5)
+        return pages[i].withChunk(at: offset, count: n) { endpoint.send($0) } ?? .error(5)
     }
 
     // MAP_ANON | MAP_SHARED has no name or fd. Reuse the frame owner

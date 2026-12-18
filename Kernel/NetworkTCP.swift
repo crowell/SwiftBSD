@@ -27,6 +27,16 @@ extension NetworkSocket {
             (!options.noPush || writeClosed || buffered >= maximumPayload || buffered >= window)
     }
 
+    mutating func writeTCP(_ bytes: Span<UInt8>) -> ResultCode {
+        let n = min(bytes.count, sendSpace)
+        guard n > 0 else { return .error(35) }
+        let start = Self.header + buffered
+        for i in 0..<n { following.bytes[start + i] = bytes[i] }
+        following.count = start + n
+        flushTCP()
+        return .value(UInt64(n))
+    }
+
     mutating func writeTCP(_ io: NetworkIO) -> ResultCode {
         if io.size == 0 { return .value(0) }
         let n = min(Int(io.size), sendSpace)

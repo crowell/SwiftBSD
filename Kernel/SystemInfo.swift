@@ -535,6 +535,7 @@ struct SystemInfo {
         case forward = 0x0004_0002_0000_0001
         case sourceRoute = 0x0004_0002_0000_0008
         case acceptSource = 0x0004_0002_0000_000d
+        case portFirst = 0x0004_0002_0000_0400, portLast
         case arpProxy = 0x0004_0012_0400_0400
         #endif
         case mapAtZero = 0x0400_0402_0400
@@ -650,6 +651,8 @@ struct SystemInfo {
             case .forward: body("net.inet.ip.forwarding")
             case .sourceRoute: body("net.inet.ip.sourceroute")
             case .acceptSource: body("net.inet.ip.accept_sourceroute")
+            case .portFirst: body("net.inet.ip.portrange.first")
+            case .portLast: body("net.inet.ip.portrange.last")
             case .arpProxy: body("net.link.ether.inet.proxyall")
             #endif
             case .mapAtZero: body("security.bsd.map_at_zero")
@@ -702,6 +705,8 @@ struct SystemInfo {
             if Key.forward.withName({ name.equals($0) }) { return .forward }
             if Key.sourceRoute.withName({ name.equals($0) }) { return .sourceRoute }
             if Key.acceptSource.withName({ name.equals($0) }) { return .acceptSource }
+            if Key.portFirst.withName({ name.equals($0) }) { return .portFirst }
+            if Key.portLast.withName({ name.equals($0) }) { return .portLast }
             if Key.arpProxy.withName({ name.equals($0) }) { return .arpProxy }
             if Key.inet.withName({ name.equals($0) }) { return .inet }
             #endif
@@ -809,7 +814,7 @@ struct SystemInfo {
             #if NETWORK
             case .inet, .fibs, .currentFib, .tcpLog, .udpLog, .tcpExtensions, .tcpKeepalive,
                  .dropSynFin, .broadcastEcho, .dropRedirect, .logRedirect, .forward,
-                 .sourceRoute, .acceptSource, .arpProxy: body(2, "I")
+                 .sourceRoute, .acceptSource, .portFirst, .portLast, .arpProxy: body(2, "I")
             #endif
             #if FFCLOCK
             case .ffclock, .ffclockVersion: body(2, "I")
@@ -1002,6 +1007,8 @@ struct SystemInfo {
         #if NETWORK
         case .inet, .fibs: return number(1)
         case .currentFib: return number(0)
+        case .portFirst: return number(10000)
+        case .portLast: return number(65535)
         case .tcpLog, .udpLog, .tcpExtensions, .tcpKeepalive, .broadcastEcho, .dropSynFin,
              .dropRedirect, .logRedirect, .forward, .sourceRoute, .acceptSource, .arpProxy:
             return number(key.fixedSetting ?? 0)

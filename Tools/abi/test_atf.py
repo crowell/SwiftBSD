@@ -16,6 +16,8 @@ class AtfTests(unittest.TestCase):
                          "o_search:o_search_nord", "timerfd:timerfd__many_timers"} <= self.names)
         self.lines = {name: f"ATF {name} 0 passed" for name in self.names}
         self.lines["mutex:mutexattr2"] = "ATF mutex:mutexattr2 0 expected_failure: PR # 211802"
+        self.lines["mknod:mknod_stat"] = ("ATF mknod:mknod_stat 0 expected_failure: "
+                                           "mknod does not allow S_IFREG: detail")
         self.ufs = ("ATF getdirentries:getdirentries_einval 0 expected_failure: "
                     "incorrectly returns 0 instead of EINVAL on ufs: detail")
 
@@ -65,6 +67,21 @@ class AtfTests(unittest.TestCase):
                         listing.replace(b"ident: c", b"ident: d")):
                 with self.assertRaises(ValueError):
                     atf.inventory(bad)
+
+    def test_expected_failure_reasons(self):
+        for name, reason in atf.KNOWN_FAILURES.items():
+            with self.subTest(name=name):
+                self.lines[name] = f"ATF {name} 0 expected_failure: {reason} detail"
+                self.assertEqual(atf.results(self.output())[name], "expected_failure")
+                self.lines[name] = f"ATF {name} 0 expected_failure: unrelated"
+                with self.assertRaisesRegex(ValueError, "Unexpected ATF result"):
+                    atf.results(self.output())
+                self.lines[name] = f"ATF {name} 0 passed"
+
+    def test_mknod_requires_the_upstream_reason(self):
+        self.lines["mknod:mknod_stat"] = "ATF mknod:mknod_stat 0 expected_failure: device node error"
+        with self.assertRaisesRegex(ValueError, "Unexpected ATF result"):
+            atf.results(self.output())
 
     def test_driver(self):
         for ufs in (True, False):

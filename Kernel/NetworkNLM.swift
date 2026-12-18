@@ -264,7 +264,7 @@ extension NetworkStack {
     }
 
     private var hasRPCBind: Bool {
-        for i in 0..<sockets.count where sockets[i].proto == 17 {
+        for i in 0..<sockets.count where sockets[i].proto == 17 && !sockets[i].ipv6 {
             let local = sockets[i].local
             if local.port == 111 && (local.ip == 0 || local.ip == NetworkAddress.loopback) { return true }
         }

@@ -436,6 +436,7 @@ struct Process {
         }
         if let result = resources.call(r, pid: pid, uid: uid) {
             fs.descriptorLimit = resources.descriptorLimit
+            fs.fileSize.bytes = resources.fileSizeLimit
             return result
         }
         if let result = signals.call(r) { return result }
@@ -453,7 +454,10 @@ struct Process {
                 return fs.call(request, uid: uid) ?? .error(78)
             }
         }
-        if let result = fs.call(r, uid: uid, mayYield: true) { return result }
+        if let result = fs.call(r, uid: uid, mayYield: true) {
+            if fs.fileSize.takeSignal() { signals.post(25) } // SIGXFSZ
+            return result
+        }
         if let result = Mounts.call(r, fs: fs, uid: uid) { return result }
         if let result = SystemInfo.call(r, uid: uid) { return result }
         switch r.x8 {

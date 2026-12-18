@@ -11,6 +11,8 @@ struct ProcessResources {
     }
 
     private var processes = Limit(ProcessCapacity.count)
+    private var fileSize = Limit(UInt64(Int64.max))
+    var fileSizeLimit: UInt64 { fileSize.current }
     private var locked = Limit(ProcessResources.ceiling(6)!)
     var lockLimit: UInt64 { locked.current }
     #if arch(x86_64)
@@ -172,20 +174,18 @@ struct ProcessResources {
     // limit unless there is an enforcement point for it.
     private static func ceiling(_ resource: UInt64) -> UInt64? {
         switch resource {
-        case 0: return UInt64(Int64.max) // no CPU-time cap
+        // Filesystem capacity is independent of the process write limit.
+        case 0, 1: return UInt64(Int64.max)
         #if XFCE
         #if PACKAGES
-        case 1: return UInt64(DataVolume.maxFileSize)
         case 5, 6: return UInt64(FrameAllocator.capacity) << 12
         case 10:
             return AnonymousMemory.upperBound + (AnonymousMemory.extendedEnd - AnonymousMemory.sparseStart)
         #else
-        case 1: return 131072
         case 5, 6, 10: return 256 << 20
         #endif
         case 15: return 384 * 16384
         #else
-        case 1: return 65536            // largest writable /tmp file
         case 5, 6, 10: return 128 << 20    // resident and virtual address space
         case 15: return 8 * 16384       // pipe queues
         #endif
@@ -203,7 +203,14 @@ struct ProcessResources {
     private mutating func limit(_ r: UserFrame, uid: UInt64) -> ResultCode {
         let key = r.x0 & 0xffff_ffff
         guard let ceiling = Self.ceiling(key) else { return .error(22) }
-        let old = key == 6 ? locked : key == 7 ? processes : key == 8 ? descriptors : Limit(ceiling)
+        let old: Limit
+        switch key {
+        case 1: old = fileSize
+        case 6: old = locked
+        case 7: old = processes
+        case 8: old = descriptors
+        default: old = Limit(ceiling)
+        }
         if r.x8 == 194 {
             return UserSpace.write(r.x1, 16) { bytes in
                 bytes.storeWord(old.current, at: 0)
@@ -221,6 +228,7 @@ struct ProcessResources {
         var next = Limit(max(floor, min(maximum, ceiling)))
         next.current = max(floor, min(current, next.maximum))
         switch key {
+        case 1: fileSize = next
         case 6: locked = next
         case 7: processes = next
         case 8: descriptors = next

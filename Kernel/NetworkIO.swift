@@ -16,7 +16,22 @@ extension MutableSpan where Element == UInt8 {
 }
 
 extension NetworkAddress {
-    static func load(_ address: UInt64, length: UInt64, into result: inout NetworkAddress) -> UInt64? {
+    // The IPv6 namespace is loopback only. Keep :: and ::1 distinct,
+    // and never send an IPv6 destination to the IPv4 wire driver.
+    static func load(_ address: UInt64, length: UInt64, into result: inout NetworkAddress,
+                     ipv6: Bool = false) -> UInt64? {
+        if ipv6 {
+            guard length & 0xffff_ffff == 28 else { return 22 }
+            guard let code = UserSpace.read(address, 28, { bytes -> UInt64 in
+                guard bytes[1] == 28 else { return 47 }
+                guard bytes.field(8, 8) == 0, bytes.field(16, 7) == 0,
+                      bytes[23] <= 1, bytes.field(24) == 0 else { return 51 }
+                result = NetworkAddress(ip: bytes[23] == 1 ? loopback : 0,
+                                        port: UInt64(UInt16(bytes.field(2, 2)).byteSwapped))
+                return 0
+            }) else { return 14 }
+            return code == 0 ? nil : code
+        }
         guard length & 0xffff_ffff == 16 else { return 22 }
         guard let portAndIP = UserSpace.read(address, 16, { bytes -> NetworkAddress? in
             guard bytes[1] == 2 else { return nil }
@@ -28,15 +43,24 @@ extension NetworkAddress {
         return nil
     }
 
-    func store(_ address: UInt64, length: UInt64, fullLength: Bool = false) -> Bool {
+    func store(_ address: UInt64, length: UInt64, fullLength: Bool = false, ipv6: Bool = false) -> Bool {
         guard let size = UserSpace.read(length, 4, { $0.field(0) }) else { return false }
-        let n = min(16, size)
+        let capacity: UInt64 = ipv6 ? 28 : 16
+        let n = min(capacity, size)
         let copied = n == 0 || UserSpace.write(address, n) { bytes in
+            if ipv6 {
+                let bits = UInt64(0x1c1c) | (UInt64(UInt16(port).byteSwapped) << 16)
+                bytes.field(0, bits, min(4, bytes.count))
+                if bytes.count > 4 {
+                    for i in 4..<bytes.count { bytes[i] = i == 23 && ip == Self.loopback ? 1 : 0 }
+                }
+                return
+            }
             let bits = UInt64(0x0210) | (UInt64(UInt16(port).byteSwapped) << 16)
                 | (UInt64(UInt32(ip).byteSwapped) << 32)
             bytes.field(0, bits, bytes.count)
         }
-        return copied && UserSpace.write(length, 4) { $0.field(0, fullLength ? 16 : n) }
+        return copied && UserSpace.write(length, 4) { $0.field(0, fullLength ? capacity : n) }
     }
 }
 
@@ -124,7 +148,7 @@ struct NetworkIO {
         }
         let message = socket.messages[socket.first]
         let source = socket.proto == 6 ? socket.peer : message.source
-        if name != 0 && !source.store(name, length: nameLength) { return false }
+        if name != 0 && !source.store(name, length: nameLength, ipv6: socket.ipv6) { return false }
         guard header != 0 else { return true }
 
         var resultFlags: UInt64 = socket.proto != 6 && length < message.size ? 0x10 : 0 // MSG_TRUNC
@@ -159,6 +183,12 @@ extension NetworkSocket {
             guard r.x4 & 0xffff_ffff == 4 else { return .error(22) }
             guard let value = UserSpace.read(r.x3, 4, { $0.field(0) }) else { return .error(14) }
             switch (level, name) {
+            case (41, 27) where ipv6: // IPV6_V6ONLY
+                guard local.port == 0 else { return .error(22) }
+                guard value != 0 else { return .error(42) } // no IPv4-mapped sockets
+            case (0, 19) where !ipv6, (41, 14) where ipv6: // IP_PORTRANGE, IPV6_PORTRANGE
+                guard value <= 2 else { return .error(22) }
+                portRange = value
             case (0, 4):
                 guard value > 0 && value <= 255 else { return .error(22) }
                 ttl = UInt8(value)
@@ -187,6 +217,8 @@ extension NetworkSocket {
         }
         let value: UInt64
         switch (level, name) {
+        case (41, 27) where ipv6: value = 1
+        case (0, 19) where !ipv6, (41, 14) where ipv6: value = portRange
         case (0, 4): value = UInt64(ttl)
         case (6, 1) where proto == 6: value = options.noDelay ? 4 : 0 // TF_NODELAY
         case (6, 4) where proto == 6: value = options.noPush ? 0x1000 : 0 // TF_NOPUSH
@@ -202,14 +234,14 @@ extension NetworkSocket {
         case (0xffff, 0x400): value = timestamp ? 1 : 0
         case (0xffff, 0x800): value = noSignal ? 0x800 : 0
         case (0xffff, 0x1001) where tcp == .loopback: value = UInt64(bytes.count)
-        case (0xffff, 0x1001): value = proto == 6 ? 2920 : proto == 17 ? 1472 : 1480
+        case (0xffff, 0x1001): value = proto == 6 ? 2920 : proto == 17 ? 9216 : 1480
         case (0xffff, 0x1002): value = UInt64(bytes.count)
         case (0xffff, 0x1007): value = error
         case (0xffff, 0x1008) where proto == 132: value = sctpPeeled ? 1 : 5
         case (0xffff, 0x1008): value = proto == 6 ? 1 : proto == 17 ? 2 : 3
         case (0xffff, 0x1016): value = UInt64(proto)
         case (0xffff, 0x1017): value = monotonic ? 3 : 0
-        case (0xffff, 0x1019): value = 2
+        case (0xffff, 0x1019): value = ipv6 ? 28 : 2
         default: return .error(42)
         }
         guard let size = UserSpace.read(r.x4, 4, { $0.field(0) }) else { return .error(14) }

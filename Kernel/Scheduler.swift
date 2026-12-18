@@ -1790,8 +1790,12 @@ struct Scheduler {
                     if r.x1 == 0x8004_667e { wakeIO() } // FIONBIO
                     if r.x1 == 0x8008_7467 { terminalEvents(&task) }
                     if (0x802c_7414...0x802c_7416).contains(r.x1) { wakeIO() }
-                case 105 where r.x1 & 0xffff_ffff == 0xffff && r.x2 & 0xffff_ffff == 0x1002:
-                    wakeIO() // SO_RCVBUF may unblock a waiting local sender.
+                case 105:
+                    let level = r.x1 & 0xffff_ffff, option = r.x2 & 0xffff_ffff
+                    // SO_RCVBUF can unblock a sender. Clearing TCP_NOPUSH
+                    // can make a partial segment visible to a reader.
+                    if case .value = result,
+                       (level == 0xffff && option == 0x1002) || (level == 6 && option == 4) { wakeIO() }
                 case 4, 6, 56, 90, 92, 121, 575:
                     terminalEvents(&task)
                     wakeIO()

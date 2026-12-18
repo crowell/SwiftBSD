@@ -616,7 +616,16 @@ smoke-nosignal: .build/net.elf .build/nosignal.img $(QEMU_DEP)
 	python3 Tests/threads.py run-nosignal $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) $(ARM_NET)
 smoke-nosignal-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-nosignal
-check-nosignal: smoke-nosignal smoke-nosignal-x86_64
+# The package TCP ring can accept a header larger than a single copy.
+.PHONY: smoke-nosignal-packages smoke-nosignal-packages-x86_64
+ifeq ($(ACCEL),hvf)
+smoke-nosignal-packages: ARM_MACHINE = -machine virt,gic-version=3 -cpu host -accel hvf
+endif
+smoke-nosignal-packages: .build/xfce-packages$(ARM_ACCEL_SUFFIX).elf .build/nosignal.img $(QEMU_DEP)
+	python3 Tests/threads.py run-nosignal $(subst 2G,4G,$(ARM_DEVICES)) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device
+smoke-nosignal-packages-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-nosignal-packages
+check-nosignal: smoke-nosignal smoke-nosignal-x86_64 smoke-nosignal-packages smoke-nosignal-packages-x86_64
 	python3 -B Tools/abi/reference.py arm64 --image .build/nosignal.img $(REFERENCE_FLAGS)
 	python3 -B Tools/abi/reference.py amd64 --image .build/x86_64/nosignal.img $(REFERENCE_FLAGS)
 

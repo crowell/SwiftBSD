@@ -23,16 +23,20 @@ enum Network {
     static let interfaceMTU: UInt32 = 1500
 
     static func initialize() -> Bool { access { $0.driver.start() } }
-    static func service() -> Bool {
+    static var timestamp: UInt64? {
         let hz = SystemInfo.frequency
-        guard hz >= 1000, hz <= 16_000_000_000 else { return false }
+        guard hz >= 1000, hz <= 16_000_000_000 else { return nil }
         let ticks = SystemInfo.monotonicTicks
-        let now = (ticks / hz) &* 1_000_000_000 &+ (ticks % hz) * 1_000_000_000 / hz
+        return (ticks / hz) &* 1_000_000_000 &+ (ticks % hz) * 1_000_000_000 / hz
+    }
+
+    static func service() -> Bool {
+        guard let now = timestamp else { return false }
         return access { $0.service(now: now) }
     }
 
-    static func open(type: UInt64, protocolNumber: UInt64, uid: UInt64) -> ResultCode {
-        access { $0.open(type: type, protocolNumber: protocolNumber, uid: uid) }
+    static func open(type: UInt64, protocolNumber: UInt64, uid: UInt64, ipv6: Bool) -> ResultCode {
+        access { $0.open(type: type, protocolNumber: protocolNumber, uid: uid, ipv6: ipv6) }
     }
 
     // FreeBSD nfsuserd uses a privileged kernel UDP client restricted
@@ -45,6 +49,28 @@ enum Network {
 
     @discardableResult
     static func stopLockService(_ tid: UInt64) -> Bool { access { $0.stopNLM(tid) } }
+
+    static func sendFileError(_ index: Int) -> UInt64? {
+        access { stack in
+            if stack.sockets[index].proto != 6 { return 22 }
+            if !stack.sockets[index].stream { return 57 }
+            return nil
+        }
+    }
+
+    static func claimWriter(_ index: Int) -> Bool {
+        access { stack in
+            guard !stack.sockets[index].sendingFile else { return false }
+            stack.sockets[index].sendingFile = true
+            return true
+        }
+    }
+
+    static func releaseWriter(_ index: Int) { access { $0.sockets[index].sendingFile = false } }
+
+    static func sendFile(_ index: Int, _ bytes: Span<UInt8>) -> ResultCode {
+        access { $0.sendFile(index, bytes) }
+    }
 
     static func release(_ index: Int) { access { $0.release(index) } }
     static func suppressesSignal(_ index: Int) -> Bool { access { $0.sockets[index].noSignal } }
@@ -87,25 +113,19 @@ struct NetworkStack {
     private var neighbors = InlineArray<8, Neighbor>(repeating: Neighbor())
     private var cursor = 0
 
-    // Dillo's file service uses TCP on 127.0.0.1 even on the isolated
-    // desktop. It never needs an emulated network card or a host listener.
-    #if XFCE && !MULTIUSER
-    private static let offlineTCP = true
-    #else
-    private static let offlineTCP = false
-    #endif
-
     func available(_ index: Int) -> Bool {
-        if driver.online { return true }
-        guard Self.offlineTCP, sockets[index].proto == 6 else { return false }
+        if driver.online || sockets[index].proto == 17 { return true }
+        guard sockets[index].proto == 6 else { return false }
         switch sockets[index].tcp {
         case .idle, .listening, .loopback, .failed: return true
         default: return false
         }
     }
 
-    mutating func open(type: UInt64, protocolNumber proto: UInt64, uid: UInt64) -> ResultCode {
-        guard driver.online || (Self.offlineTCP && type == 1) || (type == 5 && proto == 132)
+    mutating func open(type: UInt64, protocolNumber proto: UInt64, uid: UInt64,
+                       ipv6: Bool = false) -> ResultCode {
+        guard !ipv6 || type == 1 || type == 2 else { return .error(47) }
+        guard driver.online || type == 1 || type == 2 || (type == 5 && proto == 132)
         else { return .error(50) }
         let protocolID: UInt8
         switch type {
@@ -118,6 +138,7 @@ struct NetworkStack {
         default: return .error(43)
         }
         guard let i = allocate(protocolID, uid: uid) else { return .error(55) }
+        sockets[i].ipv6 = ipv6
         return .value(UInt64(i))
     }
 
@@ -198,6 +219,26 @@ struct NetworkStack {
         return nil
     }
 
+    // One receiver per unicast UDP packet. Connected peers take
+    // precedence over unconnected sockets, then specific local binds.
+    func udpReceiver(_ target: NetworkAddress, from source: NetworkAddress, ipv6: Bool) -> Int? {
+        var best: Int?
+        var rank = -1
+        var candidates = active
+        while candidates != 0 {
+            let i = candidates.trailingZeroBitCount
+            candidates &= candidates &- 1
+            guard sockets[i].proto == 17, sockets[i].ipv6 == ipv6 else { continue }
+            let local = sockets[i].local
+            let peer = sockets[i].peer
+            guard local.port != 0, local.port == target.port,
+                  local.ip == 0 || local.ip == target.ip, peer.ip == 0 || peer == source else { continue }
+            let score = (peer.ip == 0 ? 0 : 2) + (local.ip == 0 ? 0 : 1)
+            if score > rank { best = i; rank = score }
+        }
+        return best
+    }
+
     private mutating func deliver(_ packet: inout NetworkFrame, now: UInt64, loop: Bool = false) {
         guard let start = packet.validateIPv4() else { return }
         let proto = packet.bytes[23]
@@ -218,30 +259,28 @@ struct NetworkStack {
             }
             return
         }
-        // Deliver unicast UDP to one matching socket. Connected and
-        // specifically bound sockets take priority over wildcards.
-        var udp: Int?
-        var rank = -1
+        if proto == 17 {
+            let target = NetworkAddress(ip: destination, port: packet.get(start + 2))
+            if let udp = udpReceiver(target, from: source, ipv6: false) {
+                sockets[udp].enqueue(packet, from: start + 8, source: source, now: now)
+            }
+            return
+        }
         var candidates = active
         while candidates != 0 {
             let i = candidates.trailingZeroBitCount
             candidates &= candidates &- 1
-            guard sockets[i].proto == proto else { continue }
+            guard sockets[i].proto == proto, !sockets[i].ipv6 else { continue }
             let local = sockets[i].local
             let peer = sockets[i].peer
             if local.ip != 0 && local.ip != destination { continue }
             if peer.ip != 0 && peer != source { continue }
             if proto == 1 {
                 sockets[i].enqueue(packet, from: 14, source: source, now: now)
-            } else if local.port != 0 && local.port == packet.get(start + 2) {
-                if proto == 6 { sockets[i].receiveTCP(packet, at: start) }
-                else {
-                    let score = (peer.ip == 0 ? 0 : 2) + (local.ip == 0 ? 0 : 1)
-                    if score > rank { udp = i; rank = score }
-                }
+            } else if proto == 6 && local.port != 0 && local.port == packet.get(start + 2) {
+                sockets[i].receiveTCP(packet, at: start)
             }
         }
-        if let udp { sockets[udp].enqueue(packet, from: start + 8, source: source, now: now) }
     }
 
     // Return true when a waiter should recheck its socket. The work per

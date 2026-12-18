@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -31,8 +32,13 @@ LIBC = {
     "mlock": "mlock_clip mlock_limits munlock_unlocked",
     "mmap": "mmap_loan mmap_err mmap_prot_1 mmap_prot_2 mmap_prot_3 mmap_truncate mmap_va0",
     "msync": "msync_err msync_async msync_sync msync_invalidate",
-    "connect": "connect_foreign_family",
-    "sendfile": "s_negative_not_descriptor s_negative_not_socket_file_descriptor",
+    "connect": "connect_foreign_family connect_low_port",
+    "sendfile": "s_negative_not_descriptor s_negative_not_socket_file_descriptor " + " ".join(
+        f"{case}_{version}" for case in (
+            "fd_negative_bad_fd", "fd_positive_file", "fd_positive_shm", "flags",
+            "hdtr_negative_bad_pointers", "hdtr_positive", "offset_negative_value_less_than_zero",
+            "s_negative_not_connected_socket", "s_negative_udp_socket", "sbytes_negative",
+            "sbytes_positive") for version in ("v4", "v6")),
     "chroot": "chroot_basic chroot_err",
     "getlogin": "getlogin_same getlogin_r_err setlogin_err setlogin_basic",
     "bind": "bind_foreign_family",
@@ -41,9 +47,9 @@ LIBC = {
     "msgctl": "msgctl_err msgctl_perm msgctl_pid msgctl_set msgctl_time",
     "msgrcv": "msgrcv_basic msgrcv_block msgrcv_err msgrcv_mtype msgrcv_nonblock msgrcv_truncate",
     "msgsnd": "msgsnd_block msgsnd_count msgsnd_err msgsnd_nonblock msgsnd_perm",
-    "getrusage": "getrusage_err getrusage_sig",
+    "getrusage": "getrusage_err getrusage_sig getrusage_utime_back",
     "getitimer": "getitimer_empty getitimer_err setitimer_basic setitimer_err setitimer_old",
-    "setrlimit": "setrlimit_current setrlimit_err setrlimit_nofile_1",
+    "setrlimit": "setrlimit_basic setrlimit_current setrlimit_err setrlimit_fsize setrlimit_nofile_1 setrlimit_nofile_2",
     "mkfifo": "mkfifo_block mkfifo_err mkfifo_nonblock mkfifo_stat",
     "getcontext": "getcontext_err setcontext_err setcontext_link",
     "ucontext": "ucontext_basic",
@@ -60,7 +66,7 @@ LIBC = {
     "wait_noproc_wnohang": WAIT_VARIANTS,
     "truncate": "ftruncate_basic truncate_basic",
     "umask": "umask_fork umask_open umask_previous",
-    "mknod": "mknod_err mknod_exist",
+    "mknod": "mknod_err mknod_exist mknod_stat",
     "unlink": "unlink_basic unlink_err unlink_fifo",
     "write": "write_err write_pipe write_pos write_ret writev_iovmax",
     "getpid": "getpid_process getpid_thread",
@@ -83,7 +89,7 @@ LIBC = {
     "kevent": "kevent_zerotimer",
     "pipe": "pipe_restart",
     "select": "pselect_timeout pselect_sigmask",
-    "stat": "stat_chflags stat_dir stat_err stat_mtime stat_perm stat_size stat_symlink",
+    "stat": "stat_chflags stat_dir stat_err stat_mtime stat_perm stat_size stat_symlink stat_socket",
     "poll": "poll_basic poll_err",
     "mprotect": "mprotect_access mprotect_err mprotect_write",
     "mincore": "mincore_err mincore_resid",
@@ -167,7 +173,8 @@ LIBTHR = {
     "equal": "pthread_equal",
     "once": "once1 once2 once3",
     "mutex": "mutex1 mutex2 mutex3 mutex4 mutexattr1 mutexattr2",
-    "timedmutex": "timedmutex1 timedmutex2 timedmutex3 timedmutex4",
+    "timedmutex": ("timedmutex1 timedmutex2 timedmutex3 timedmutex4 "
+                   "mutex1 mutex2 mutex3 mutex4 mutexattr1 mutexattr2"),
     "cond": ("signal_delay_wait signal_before_unlock signal_before_unlock_static_init "
              "signal_wait_race cond_timedwait_race broadcast bogus_timedwaits destroy_busy "
              "destroy_after_cancel destroy_after_signal condattr"),
@@ -247,7 +254,7 @@ KERN_PROCESS = {
     "reaper": ("reaper_wait_child_first reaper_wait_grandchild_first reaper_sigchld_child_first "
                "reaper_sigchld_grandchild_first reaper_status reaper_getpids reaper_kill_badsig "
                "reaper_kill_sigzero reaper_kill_empty reaper_kill_normal reaper_kill_subtree reaper_pdfork"),
-    "socket_msg_trunc": "recv_trunc_afunix_dgram",
+    "socket_msg_trunc": "recv_trunc_afunix_dgram recv_trunc_afinet_udp recv_trunc_afinet6_udp",
     "unix_dgram": "selfgetpeername",
     "unix_stream": (
         "getpeereid connected_writability unconnected_writability peershutdown_readability "
@@ -314,8 +321,6 @@ if len(CASES) != sum(len(group) for _, group in GROUPS):
 
 
 # Respect the require.user metadata when invoking ATF without Kyua.
-# mkdir_perm and unlink_perm require a writable root. The native chroot
-# probe checks both in a disposable tree on the writable test volume.
 UNPRIVILEGED = {
     "nice": "nice_err",
     "posix_spawn": "posix_spawnp_eacces",
@@ -327,6 +332,8 @@ UNPRIVILEGED = {
     "link": "link_perm",
     "mkfifo": "mkfifo_perm",
     "mknod": "mknod_perm",
+    "mkdir": "mkdir_perm",
+    "unlink": "unlink_perm",
     "setrlimit": "setrlimit_nproc setrlimit_perm",
     "setuid": "setuid_perm",
     "truncate": "ftruncate_err truncate_err",
@@ -384,7 +391,20 @@ def case_names():
     return set(names)
 
 
+# Keep the guest exit status and host result parser in agreement. An
+# expected failure in another case or with another reason is a failure.
+KNOWN_FAILURES = {
+    "mutex:mutexattr2": "PR # 211802",
+    "timedmutex:mutexattr2": "PR # 211802",
+    "mknod:mknod_stat": "mknod does not allow S_IFREG:",
+    "sendfile:sbytes_negative_v4": "bug 232210: EFAULT assert fails because copyout(9) call is not checked:",
+    "sendfile:sbytes_negative_v6": "bug 232210: EFAULT assert fails because copyout(9) call is not checked:",
+}
+UFS_FAILURES = {"getdirentries:getdirentries_einval": "incorrectly returns 0 instead of EINVAL on ufs:"}
+
+
 def results(data, *, ufs=False):
+    known = KNOWN_FAILURES | UFS_FAILURES if ufs else KNOWN_FAILURES
     # Check the host manifest independently of the runner baked into the
     # guest. An old image can otherwise satisfy its own older total.
     expected = case_names()
@@ -402,10 +422,7 @@ def results(data, *, ufs=False):
             raise ValueError(f"Failed ATF program {line}")
         if outcome == "passed":
             found[name] = outcome
-        elif (outcome.startswith("expected_failure: ") and
-              ((name == "mutex:mutexattr2" and "PR # 211802" in outcome) or
-               (ufs and name == "getdirentries:getdirentries_einval" and
-                "incorrectly returns 0 instead of EINVAL on ufs:" in outcome))):
+        elif outcome.startswith("expected_failure: ") and name in known and known[name] in outcome:
             found[name] = "expected_failure"
         else:
             raise ValueError(f"Unexpected ATF result {line}")
@@ -435,9 +452,9 @@ def compare():
         values = {key: run[name] for key, run in runs.items()}
         if set(values.values()) == {"passed"}:
             continue
-        if name == "mutex:mutexattr2" and set(values.values()) == {"expected_failure"}:
+        if name in KNOWN_FAILURES and set(values.values()) == {"expected_failure"}:
             continue
-        if name == "getdirentries:getdirentries_einval" and all(
+        if name in UFS_FAILURES and all(
                 result == ("expected_failure" if kernel == "freebsd" else "passed")
                 for (_, kernel), result in values.items()):
             continue
@@ -452,21 +469,37 @@ def filename(name):
 
 
 def driver(prefix, *, ufs=False):
-    # Only the reference UFS filesystem has this upstream known failure.
-    known = (['            getdirentries:getdirentries_einval:0:expected_failure:*'
-              '"incorrectly returns 0 instead of EINVAL on ufs:"*) xfail=$((xfail + 1)) ;;'] if ufs else [])
+    failures = KNOWN_FAILURES | UFS_FAILURES if ufs else KNOWN_FAILURES
+    known = [f"            {name}:0:expected_failure:*{shlex.quote(reason)}*) xfail=$((xfail + 1)) ;;"
+             for name, reason in failures.items()]
     config = ["ATFSH=/usr/libexec/atf-sh"]
     if ufs:
         # The mini-memstick lacks /usr/tests. Resolve only this absolute
         # dlopen pathname to the same DSO from the verified base archive.
         config = ["ATFSH=/tmp/atf-sh", "export ATF_PKGDATADIR=/tmp ATF_LIBEXECDIR=/tmp",
                   "export LD_LIBMAP=/usr/tests/lib/libthr/dlopen//h_pthread_dlopen.so=/tmp/h_pthread_dlopen.so.1"]
+    # Both boot media have read-only roots. Put permission cases in a
+    # root-owned chroot where mkdir below /usr tests EACCES, not EROFS.
+    if ufs:
+        config += ["box=/tmp/permroot",
+                   "mkdir -m 755 $box $box/lib $box/libexec $box/etc $box/usr || exit 2",
+                   "mkdir -m 700 $box/root && touch $box/root/.profile || exit 2",
+                   "cp /libexec/ld-elf.so.1 $box/libexec || exit 2",
+                   "cp /lib/libc.so.7 /lib/libsys.so.7 /tmp/libprivateatf-c.so.1 $box/lib || exit 2",
+                   "cp /tmp/atf-mkdir /tmp/atf-unlink $box || exit 2"]
+    else:
+        config += ["box=/permroot", "mount -t tmpfs -o mode=0755 tmpfs $box/usr || exit 2"]
     lines = ["#!/bin/sh", *config, "ulimit -c 0", "export __RUNNING_INSIDE_ATF_RUN=internal-yes-value",
              "failed=0 passed=0 xfail=0", "cd /tmp || exit 2",
              "run() {", '    user="$1"; prog="$2"; shift 2', '    for name do',
              '        echo "BEGIN $prog:$name"',
              '        mkdir work && cd work || exit 2',
-             '        if [ "$user" = nobody ]; then',
+             '        resultfile=result',
+             '        if [ "$name" = mkdir_perm ] || [ "$name" = unlink_perm ]; then',
+             '            resultfile=$box/usr/result',
+             '            : > "$resultfile" && chown 65534:65534 "$resultfile" || exit 2',
+             '            chroot -u 65534 -g 65534 -G 65534 "$box" /atf-"$prog" -r /usr/result "$name"',
+             '        elif [ "$user" = nobody ]; then',
              '            chown 65534:65534 . || exit 2',
              '            src=""',
              '            if [ "$name" = truncate_err ]; then src="-s /tmp"; fi',
@@ -479,19 +512,18 @@ def driver(prefix, *, ufs=False):
              '        else',
              f'            {prefix}/atf-"$prog" -r result "$name"',
              '        fi',
-             '        rc=$?', '        result=$(cat result)',
+             '        rc=$?', '        result=$(cat "$resultfile")',
              # t_spawn_fileactions writes its payload without a trailing newline.
              '        echo',
              '        echo "ATF $prog:$name $rc $result"',
              '        case "$prog:$name:$rc:$result" in',
-             '            mutex:mutexattr2:0:expected_failure:*"PR # 211802"*) xfail=$((xfail + 1)) ;;',
              *known,
              '            *:0:passed) passed=$((passed + 1)) ;;',
              '            *) failed=1 ;;',
              '        esac',
              '        case "$prog:$name" in',
              '            msgget:msgget_limit) ;;',
-             f'            msg*) {prefix}/atf-"$prog" "${{name}}:cleanup" || exit 2 ;;',
+             f'            msg*|setrlimit:setrlimit_fsize) {prefix}/atf-"$prog" "${{name}}:cleanup" || exit 2 ;;',
              # FreeBSD 15.2 posixshm_test has no cleanup hooks. It uses
              # /$TMPDIR/tmp.XXXXXX%d in the shared memory namespace.
              # Deleting the working directory leaves these names live.
@@ -555,6 +587,24 @@ def build(cpu, directory):
                 output.write(bytes(-output.tell() % 4096))
                 nodes[path] = base["Node"](entry, output.tell(), len(data))
                 output.write(data)
+            # Keep the interpreter and libraries on the immutable image.
+            # Only /usr inside the test chroot gets a writable tmpfs.
+            box = b"/permroot"
+            if box in nodes:
+                raise ValueError("Permission fixture collides with base image")
+            for child in (b"", b"/lib", b"/libexec", b"/usr", b"/etc", b"/root"):
+                entry = tarfile.TarInfo("." + (box + child).decode("ascii"))
+                entry.type = tarfile.DIRTYPE
+                entry.mode = 0o700 if child == b"/root" else 0o755
+                nodes[box + child] = base["Node"](entry)
+            nodes[box + b"/root/.profile"] = base["Node"](tarfile.TarInfo("./permroot/root/.profile"))
+            for source in (b"/lib/libc.so.7", b"/lib/libsys.so.7", b"/libexec/ld-elf.so.1",
+                           b"/usr/lib/libprivateatf-c.so.1", b"/usr/bin/atf-mkdir", b"/usr/bin/atf-unlink"):
+                target = box + source.removeprefix(b"/usr/bin").removeprefix(b"/usr")
+                entry = tarfile.TarInfo("." + target.decode("ascii"))
+                entry.type = tarfile.LNKTYPE
+                entry.linkname = "." + source.decode("ascii")
+                nodes[target] = base["Node"](entry)
             base["finish"](machine, nodes, output)
         temp.replace(image)
 
@@ -637,7 +687,8 @@ def stock(cpu, directory, args):
             raise ValueError(f"Missing ATF runtime files {needed}")
         # newfs creates the mount root mode 0755. Tests dropping to
         # nobody need the standard sticky, writable /tmp permissions.
-        script = [b"cd /tmp && chmod 1777 /tmp || exit 2"]
+        script = [b"cd /tmp && chmod 1777 /tmp || exit 2",
+                  b"ifconfig lo0 127.0.0.1 up || exit 2", b"ifconfig lo0 inet6 ::1/128 alias || exit 2"]
         with tarfile.open(path, mode="w", format=tarfile.USTAR_FORMAT) as archive:
             def add(name, data):
                 entry = tarfile.TarInfo(name)

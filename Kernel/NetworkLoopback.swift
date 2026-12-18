@@ -1,8 +1,44 @@
 #if NETWORK
-// TCP loopback short-circuits the wire. Only an explicit 127.0.0.1 dial
+// TCP loopback short-circuits the wire. Only a dial to 127.0.0.1 or ::1
 // can allocate a child. Nothing from the receive queue can reach a listener.
 // A pending child owns a slot until accepted or the listener is closed.
 extension NetworkStack {
+    private func canQueueDatagram(_ index: Int, _ size: Int) -> Bool {
+        !sockets[index].readClosed && sockets[index].queued < sockets[index].messages.count &&
+            size <= sockets[index].bytes.count - sockets[index].used
+    }
+
+    mutating func sendLoopbackUDP(_ index: Int, io: borrowing NetworkIO, target: NetworkAddress) -> ResultCode {
+        guard target.port != 0 else { return .error(39) }
+        guard MACInterface.allows(loop: true) else { return .error(1) }
+        guard sockets[index].local.ip == 0 || sockets[index].local.ip == target.ip else { return .error(49) }
+        guard io.size <= 9216 else { return .error(40) }
+        guard sockets[index].writable else { return .error(35) }
+        let source = NetworkAddress(ip: target.ip, port: sockets[index].local.port)
+        let recipient = udpReceiver(target, from: source, ipv6: sockets[index].ipv6)
+        let length = Int(io.size)
+        let receiver = recipient.flatMap { canQueueDatagram($0, length) ? $0 : nil }
+        // Even a dropped datagram must validate the entire input. Publish
+        // only after every iovec succeeds, including on a self-send.
+        var offset = 0
+        for i in 0..<io.count where io.vectors[i].size != 0 {
+            let vector = io.vectors[i]
+            guard UserSpace.read(vector.address, vector.size, { bytes -> Void in
+                if let receiver { sockets[receiver].appendBytes(bytes, offset: offset) }
+            }) != nil else { return .error(14) }
+            offset += Int(vector.size)
+        }
+        if let receiver {
+            let tail = (sockets[receiver].first + sockets[receiver].queued) % sockets[receiver].messages.count
+            sockets[receiver].messages[tail] = NetworkSocket.Datagram(
+                source: source, size: length, timestamp: Network.timestamp ?? 0, arrived: SystemInfo.realtime)
+            sockets[receiver].used += length
+            sockets[receiver].queued += 1
+        }
+        return .value(io.size)
+    }
+
+
     mutating func listen(_ index: Int, backlog: Int32) -> ResultCode {
         guard sockets[index].proto == 6 else { return .error(45) }
         guard sockets[index].tcp == .idle || sockets[index].tcp == .listening else { return .error(22) }
@@ -24,7 +60,7 @@ extension NetworkStack {
         let source = NetworkAddress(ip: NetworkAddress.loopback, port: sockets[client].local.port)
         guard source != address else { return .error(48) }
         var ready: Int?
-        for i in 0..<sockets.count where sockets[i].proto == 6 {
+        for i in 0..<sockets.count where sockets[i].proto == 6 && sockets[i].ipv6 == sockets[client].ipv6 {
             if sockets[i].local == source && sockets[i].peer == address { return .error(48) }
             if sockets[i].tcp == .listening && sockets[i].local == address &&
                sockets[i].pendingCount < sockets[i].backlog { ready = i }
@@ -37,6 +73,7 @@ extension NetworkStack {
         let reuse = sockets[listener].reusePort
         let position = sockets[listener].pendingCount
 
+        sockets[child].ipv6 = sockets[listener].ipv6
         sockets[child].noSignal = noSignal
         sockets[child].options = options
         sockets[child].reusePort = reuse
@@ -53,7 +90,7 @@ extension NetworkStack {
         let count = sockets[index].pendingCount
         guard count > 0 else { return .error(35) }
         let child = sockets[index].pending[0]
-        if r.x1 != 0 && !sockets[child].peer.store(r.x1, length: r.x2, fullLength: true) {
+        if r.x1 != 0 && !sockets[child].peer.store(r.x1, length: r.x2, fullLength: true, ipv6: sockets[child].ipv6) {
             return .error(14)
         }
         for i in 1..<count {
@@ -90,6 +127,26 @@ extension NetworkStack {
             let free = sockets[index].bytes.count - sockets[index].used
             sockets[peer].window = free
         }
+    }
+
+    mutating func sendFile(_ index: Int, _ bytes: Span<UInt8>) -> ResultCode {
+        guard available(index) else { return .error(50) }
+        if sockets[index].error != 0 {
+            defer { sockets[index].error = 0 }
+            return .error(sockets[index].error)
+        }
+        guard sockets[index].stream, !sockets[index].writeClosed else { return .error(32) }
+        guard MACInterface.allows(loop: sockets[index].tcp == .loopback) else { return .error(1) }
+        guard !bytes.isEmpty else { return .value(0) }
+        if sockets[index].tcp == .connected { return sockets[index].writeTCP(bytes) }
+        guard let peer = sockets[index].loopPeer else { return .error(32) }
+        let count = min(bytes.count, sockets[peer].bytes.count - sockets[peer].used)
+        guard count > 0 else { return .error(35) }
+        let noPush = sockets[index].options.noPush
+        sockets[peer].appendBytes(bytes.extracting(0..<count), offset: 0)
+        sockets[peer].publish(count, noPush: noPush)
+        updateLocalWindow(peer)
+        return .value(UInt64(count))
     }
 
     mutating func writeLocal(_ index: Int, io: NetworkIO) -> ResultCode {
@@ -129,13 +186,17 @@ private extension NetworkSocket {
             }) != nil else { return .error(14) }
             copied += length
         }
+        publish(copied, noPush: noPush)
+        return .value(UInt64(copied))
+    }
+
+    mutating func publish(_ copied: Int, noPush: Bool) {
         if !readClosed {
             used += copied
             // Full segments can be delivered even while TCP_NOPUSH is set.
             // Never hide the entire receive window from the peer.
             withheld = noPush && used < bytes.count ? (withheld + copied) % maximumPayload : 0
         }
-        return .value(UInt64(copied))
     }
 }
 #endif

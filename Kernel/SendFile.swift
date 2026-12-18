@@ -5,12 +5,58 @@
 struct SendFile {
     let input: Int
     let output: Int
-    let endpoint: Int
+    let endpoint: Target
     let vectors: Int?
     var position: Int
     var remaining: Int
     var sent: UInt64 = 0
     var ownsWriter = false
+
+    // Targets refer to pinned open descriptions. Retaining the output
+    // keeps its ring and writer lock alive while this syscall is asleep.
+    enum Target {
+        case pipe(Int)
+        #if NETWORK
+        case tcp(Int)
+        #endif
+
+        func claim() -> Bool {
+            switch self {
+            case .pipe(let i): return Pipes.claimWriter(i)
+            #if NETWORK
+            case .tcp(let i): return Network.claimWriter(i)
+            #endif
+            }
+        }
+
+        func release() {
+            switch self {
+            case .pipe(let i): Pipes.releaseWriter(i)
+            #if NETWORK
+            case .tcp(let i): Network.releaseWriter(i)
+            #endif
+            }
+        }
+
+        func send(_ bytes: Span<UInt8>) -> ResultCode {
+            switch self {
+            case .pipe(let i): return Pipes.sendFile(i, bytes)
+            #if NETWORK
+            case .tcp(let i): return Network.sendFile(i, bytes)
+            #endif
+            }
+        }
+
+        func write(_ address: UInt64, _ size: UInt64) -> ResultCode {
+            switch self {
+            case .pipe(let i): return Pipes.write(i, address, size, file: true)
+            #if NETWORK
+            case .tcp(let i):
+                return UserSpace.read(address, min(16384, size), { Network.sendFile(i, $0) }) ?? .error(14)
+            #endif
+            }
+        }
+    }
 
     struct Vector {
         var address: UInt64 = 0
@@ -60,18 +106,20 @@ struct SendFile {
             return ok ? nil : 22
         }
 
-        mutating func send(to endpoint: Int, trailers: Bool, sent: inout UInt64) -> UInt64? {
+        mutating func send(to endpoint: Target, trailers: Bool, sent: inout UInt64) -> UInt64? {
             let limit = trailers ? end : split
             while cursor < limit {
                 let v = entries[cursor]
-                switch Pipes.write(endpoint, v.address, v.size, file: true) {
+                switch endpoint.write(v.address, v.size) {
                 case .error(let e): return e
                 case .value(let n):
                     sent += n
                     if n == v.size { cursor += 1 }
                     else {
+                        guard n != 0 else { return 35 }
                         entries[cursor] = Vector(address: v.address + n, size: v.size - n)
-                        return 35
+                        // A bounded copy may leave room in the peer ring.
+                        // Wait only when the next write actually blocks.
                     }
                 }
             }

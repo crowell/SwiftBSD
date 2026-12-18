@@ -10,6 +10,9 @@ struct NetworkSocket {
     }
 
     var proto: UInt8 = 0
+    var ipv6 = false
+    var portRange: UInt64 = 0
+    var sendingFile = false
     var owner: UInt64 = 0
     var reusePort = false
     var noSignal = false
@@ -72,7 +75,7 @@ struct NetworkSocket {
     var available: Int { proto == 6 ? used - withheld : queued == 0 ? 0 : messages[first].size }
     var readable: Bool { proto == 6 ? available != 0 : queued != 0 }
     var writable: Bool {
-        if writeClosed { return false }
+        if writeClosed || sendingFile { return false }
         if proto != 6 { return outgoing.count == 0 }
         return tcp == .loopback ? window > 0 : tcp == .connected && sendSpace > 0
     }

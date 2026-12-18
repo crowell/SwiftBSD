@@ -81,10 +81,11 @@ struct NetworkTests {
         timeout()
         interfacePolicy()
         loopback()
+        isolatedLoopback()
         #if INTERFACES
         InterfacesTests.run()
         #endif
-        print("IPv4, ICMP, UDP, TCP, local SCTP and FreeBSD socket tests passed")
+        print("IPv4, IPv6 loopback, ICMP, UDP, TCP, local SCTP and FreeBSD socket tests passed")
     }
 
     static func capacity() {
@@ -229,7 +230,10 @@ struct NetworkTests {
         func call(_ i: Int, _ frame: UserFrame) -> ResultCode {
             net.call(frame, index: i, nonblocking: false)
         }
-        precondition(net.open(type: 2, protocolNumber: 0, uid: 0) == .error(50))
+        precondition(net.open(type: 2, protocolNumber: 0, uid: 0) == .value(0))
+        UserSpace.put(16, 0x0202_000a_3500_0210)
+        precondition(call(0, UserFrame(x1: 64, x2: 8, x4: 16, x5: 16, x8: 133)) == .error(50))
+        net.release(0)
         precondition(net.driver.start())
         precondition(net.open(type: 3, protocolNumber: 1, uid: 1) == .error(1))
         precondition(net.open(type: 2, protocolNumber: 17, uid: 0) == .value(0))
@@ -255,7 +259,15 @@ struct NetworkTests {
         read.x3 = 0
         precondition(call(0, read) == .value(3) && call(0, read) == .error(35))
         send.x2 = 1473
+        precondition(call(1, send) == .value(1473))
+        read.x3 = 0x12
+        precondition(call(0, read) == .value(1473) && net.sockets[0].available == 1473)
+        read.x3 = 0x10
+        precondition(call(0, read) == .value(1473) && !net.sockets[0].readable)
+        read.x3 = 0
+        put(16, 0x0202_000a_3500_0210)
         precondition(call(1, send) == .error(40))
+        put(16, 0x0100_007f_3500_0210)
         send.x2 = .max
         precondition(call(1, send) == .error(22))
         send.x2 = 0
@@ -624,6 +636,59 @@ struct NetworkTests {
         precondition(net.service(now: 3) && net.sockets[0].available == 1)
     }
 
+    static func isolatedLoopback() {
+        var net = NetworkStack()
+        func call(_ index: Int, _ frame: UserFrame) -> ResultCode {
+            net.call(frame, index: index, nonblocking: true)
+        }
+        for i in 0..<3 {
+            precondition(net.open(type: 2, protocolNumber: 0, uid: 1, ipv6: i > 0) == .value(UInt64(i)))
+        }
+        let put = UserSpace.put
+        // Bind the same port in each namespace. Only ::1 receives the message.
+        put(16, 0x0100_007f_394a_0210)
+        put(32, 0x394a_1c1c)
+        put(40, 0)
+        put(48, 1 << 56)
+        put(56, 0)
+        precondition(call(0, UserFrame(x1: 16, x2: 16, x8: 104)) == .value(0))
+        precondition(call(1, UserFrame(x1: 32, x2: 28, x8: 104)) == .value(0))
+        put(64, 0xabc)
+        let send = UserFrame(x1: 64, x2: 8, x4: 32, x5: 28, x8: 133)
+        put(40, 1)
+        precondition(call(2, send) == .error(51))
+        put(40, 0)
+        MACInterface.active = MACInterface(loopback: 0)
+        precondition(call(2, send) == .error(1))
+        MACInterface.active = nil
+        var bad = send
+        bad.x1 = 4095
+        precondition(call(2, bad) == .error(14) && !net.sockets[1].readable)
+        precondition(call(2, send) == .value(8) && !net.sockets[0].readable)
+        precondition(call(1, UserFrame(x3: 0x12, x8: 29)) == .value(8))
+        // Truncated recvmsg copies exactly the iovec length, returns the
+        // original length, reports MSG_TRUNC and supplies sockaddr_in6.
+        put(80, 160)
+        put(88, 28)
+        put(96, 128)
+        put(104, 1)
+        put(112, 0)
+        put(120, 0)
+        put(128, 144)
+        put(136, 2)
+        put(144, .max)
+        precondition(call(1, UserFrame(x1: 80, x2: 0x10, x8: 27)) == .value(8))
+        precondition(UserSpace.get(144, 4) == 0xffff_0abc && UserSpace.get(124, 4) == 0x10)
+        precondition(UserSpace.get(160, 2) == 0x1c1c && UserSpace.get(176) == 1 << 56)
+        precondition(UserSpace.get(162, 2) == UInt16(net.sockets[2].local.port).byteSwapped)
+        precondition(!net.sockets[1].readable && net.driver.output.isEmpty)
+        // Unprivileged sockets cannot implicitly select a reserved port.
+        precondition(net.open(type: 1, protocolNumber: 6, uid: 1) == .value(3))
+        put(192, 2)
+        precondition(call(3, UserFrame(x1: 0, x2: 19, x3: 192, x4: 4, x8: 105)) == .value(0))
+        precondition(call(3, UserFrame(x1: 16, x2: 16, x8: 98)) == .error(13))
+    }
+
     static func loopback() {
         var net = NetworkStack()
         precondition(net.driver.start())
@@ -693,6 +758,15 @@ struct NetworkTests {
         precondition(call(second, read) == .error(54)) // unaccepted child reset
         net.release(second)
 
+        let payload = [UInt8](repeating: 0x7b, count: 256)
+        MACInterface.active = MACInterface(loopback: 0)
+        precondition(net.sendFile(first, payload.span) == .error(1))
+        MACInterface.active = nil
+        precondition(net.sendFile(first, payload.span) == .value(256))
+        precondition(call(child, read) == .value(256))
+        precondition(net.sendFile(first, payload.span) == .value(256))
+        precondition(call(child, read) == .value(256))
+
         // Closing the listener leaves the accepted stream alive.
         UserSpace.put(100, 512)
         UserSpace.put(108, 8)
@@ -703,6 +777,7 @@ struct NetworkTests {
         let blocks = net.sockets[child].bytes.count / 2048
         for _ in 0..<blocks { precondition(call(first, write) == .value(2048)) }
         precondition(net.sockets[first].poll(4) == 0 && call(first, write) == .error(35))
+        precondition(net.sendFile(first, payload.span) == .error(35))
         precondition(call(child, read) == .value(2048) && net.sockets[first].poll(4) == 4)
         precondition(call(first, write) == .value(2048)) // wrap into freed space
         precondition(call(first, UserFrame(x1: 1, x8: 134)) == .value(0))

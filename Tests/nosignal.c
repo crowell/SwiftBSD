@@ -3,6 +3,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/uio.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -32,6 +35,36 @@ static int
 tcp(int fd, int option, int value)
 {
     return setsockopt(fd, IPPROTO_TCP, option, &value, sizeof(value));
+}
+
+// No concurrent reader. A short internal copy must keep advancing when
+// the TCP window has room for the rest of the header and the payload.
+static int
+send_header(int client, int peer)
+{
+    static unsigned char header[20 * 1024], received[sizeof(header) + 1];
+    size_t length = get(peer, SOL_SOCKET, SO_RCVBUF) >= (int)sizeof(received) ?
+        sizeof(header) : 12 * 1024;
+    for (size_t i = 0; i < length; ++i)
+        header[i] = (unsigned char)(i * 53u);
+    int fd = open("/tmp/sendfile-header", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0 && unlink("/tmp/sendfile-header") == 0);
+    CHECK(write(fd, "!", 1) == 1);
+    struct iovec iov = {.iov_base = header, .iov_len = length};
+    struct sf_hdtr vectors = {.headers = &iov, .hdr_cnt = 1};
+    off_t sent = -1;
+    int flags = fcntl(client, F_GETFL);
+    CHECK(flags >= 0 && fcntl(client, F_SETFL, flags | O_NONBLOCK) == 0);
+    CHECK(sendfile(fd, client, 0, 1, &vectors, &sent, 0) == 0);
+    CHECK(sent == (off_t)length + 1 && close(fd) == 0);
+    CHECK(fcntl(client, F_SETFL, flags) == 0);
+    for (size_t done = 0; done < length + 1; ) {
+        ssize_t n = read(peer, received + done, length + 1 - done);
+        CHECK(n > 0);
+        done += (size_t)n;
+    }
+    CHECK(memcmp(header, received, length) == 0 && received[length] == '!');
+    return 0;
 }
 
 static volatile sig_atomic_t pipes;
@@ -79,6 +112,7 @@ main(void)
     CHECK(peer >= 0 && option(peer) == SO_NOSIGPIPE && option(client) == 0);
     // FreeBSD returns the actual flags for these TCP options.
     CHECK(get(peer, IPPROTO_TCP, TCP_NODELAY) == 4);
+    CHECK(send_header(client, peer) == 0);
     CHECK(get(peer, IPPROTO_TCP, TCP_NOPUSH) == 0x1000);
     CHECK(get(peer, IPPROTO_TCP, TCP_KEEPIDLE) == 15);
     CHECK(get(peer, IPPROTO_TCP, TCP_KEEPINTVL) == 7);

@@ -2491,6 +2491,27 @@ struct Filesystem {
 
     var groups = GroupSet(0)
     var descriptorLimit = DescriptorCapacity.perProcess
+
+    // FreeBSD vn_rlimit_fsizex clips a crossing write. Only a nonempty
+    // write starting at or beyond the process limit generates SIGXFSZ.
+    // Keep the signal distinct from EFBIG due to filesystem capacity.
+    struct FileSizeLimit {
+        var bytes = UInt64(Int64.max)
+        private var exceeded = false
+
+        mutating func permits(_ size: UInt64) -> Bool {
+            if size <= bytes { return true }
+            exceeded = true
+            return false
+        }
+
+        mutating func takeSignal() -> Bool {
+            defer { exceeded = false }
+            return exceeded
+        }
+    }
+    var fileSize = FileSizeLimit()
+
     private var descriptors = DescriptorSlots<Descriptor?>(repeating: nil)
     private var mask: UInt64 = 0o022
     private var cwd: Directory = .root
@@ -3732,7 +3753,8 @@ struct Filesystem {
             case .error(let error): return .error(error)
             case .missing(let dir, let name, let whiteout):
                 #if PACKAGES
-                if target.isEmpty { return .error(22) }
+                // Only the persistent format requires a nonempty target.
+                if target.isEmpty, let parent = dir.temporaryParent, Table.onDisk(parent) { return .error(22) }
                 #else
                 if let parent = dir.temporaryParent, Table.onDisk(parent) {
                     return .error(45) // Data v1 stores only regular files and directories.
@@ -4429,21 +4451,21 @@ struct Filesystem {
     }
 
     private static func writeBytes(_ node: Node, _ address: UInt64, _ count: UInt64,
-                                   _ position: Int, uid: UInt64) -> ResultCode {
+                                   _ position: Int, uid: UInt64, limit: inout FileSizeLimit,
+                                   first: Bool) -> ResultCode {
         if case .shm(let i) = node {
             return PosixSHM.access { $0.transfer(i, at: position, address: address, count: count, writing: true) }
         }
         guard case .temporary(let index) = node else { return .error(9) }
-        return writeBytes(index, address, count, position, uid: uid)
-    }
-
-    private static func writeBytes(_ index: Int, _ address: UInt64,
-                                   _ count: UInt64, _ position: Int, uid: UInt64) -> ResultCode {
         if count == 0 { return .value(0) }
         guard count <= Int.max else { return .error(22) }
         let capacity = Table.capacity(index)
         guard position < capacity else { return .error(27) }
-        let length = min(count, UInt64(capacity - position))
+        // At an iovec boundary, earlier vectors may already have filled
+        // the allowance. Return the partial write without signaling.
+        if !first && UInt64(position) >= limit.bytes { return .value(0) }
+        guard limit.permits(UInt64(position) + 1) else { return .error(27) }
+        let length = min(count, min(UInt64(capacity - position), limit.bytes - UInt64(position)))
         return UserSpace.read(address, length) { data in
             Table.write(index, data, at: position, uid: uid)
         } ?? .error(14)
@@ -4468,6 +4490,8 @@ struct Filesystem {
     static func releaseAIO(_ slot: Int) { Table.release(slot) }
 
     static func performAIO(_ job: borrowing AsyncIO.Request) -> ResultCode {
+        // FreeBSD aio_process_rw uses the AIO daemon's limits.
+        var limit = FileSizeLimit()
         let slot = job.slot
         guard var file = Table.file(slot) else { return .error(9) }
         if job.operation & 8 != 0 { // LIO_SYNC or LIO_DSYNC
@@ -4486,7 +4510,8 @@ struct Filesystem {
             let v = job.vectors[i]
             let result: ResultCode
             if writing {
-                result = writeBytes(file.node, v.address, v.length, file.offset, uid: UInt64(file.chargeUID))
+                result = writeBytes(file.node, v.address, v.length, file.offset, uid: UInt64(file.chargeUID),
+                                    limit: &limit, first: total == 0)
             } else {
                 result = read(file, into: v.address, count: v.length)
             }
@@ -4505,12 +4530,13 @@ struct Filesystem {
         return .value(total)
     }
 
-    private static func write(_ file: File, _ r: UserFrame) -> (ResultCode, Int) {
+    private static func write(_ file: File, _ r: UserFrame, limit: inout FileSizeLimit) -> (ResultCode, Int) {
         // FreeBSD vn_write applies IO_APPEND even to pwrite[v]. A
         // positioned write still leaves the open description offset alone.
         let start = file.flags & 8 != 0 ? Int(file.node.size) : file.offset
         func transfer(_ address: UInt64, _ count: UInt64, _ position: Int) -> ResultCode {
-            writeBytes(file.node, address, count, position, uid: UInt64(file.chargeUID))
+            writeBytes(file.node, address, count, position, uid: UInt64(file.chargeUID),
+                       limit: &limit, first: position == start)
         }
         let result = r.x8 == 121 || r.x8 == 290
             ? vectors(r, start: start, transfer) : transfer(r.x1, r.x2, start)
@@ -5773,7 +5799,7 @@ struct Filesystem {
 
     // FreeBSD copy_file_range(2). A non-NULL off_t pointer replaces
     // only that side's shared open-file offset for this operation.
-    private func copyRange(_ r: UserFrame, input: Int, uid: UInt64) -> ResultCode {
+    private mutating func copyRange(_ r: UserFrame, input: Int, uid: UInt64) -> ResultCode {
         func offset(_ address: UInt64) -> UInt64? {
             address == 0 ? 0 : UserSpace.read(address, 8) { Self.fileWord($0, 0) }
         }
@@ -5807,7 +5833,8 @@ struct Filesystem {
             if limit > 0 && from < size {
                 let capacity = UInt64(Table.capacity(index))
                 guard to < capacity else { return .error(27) }
-                copied = min(limit, min(size - from, capacity - to))
+                guard fileSize.permits(to + 1) else { return .error(27) }
+                copied = min(min(limit, size - from), min(capacity - to, fileSize.bytes - to))
                 if let e = Self.copyBytes(reader.node, at: Int(from), to: index,
                                           offset: Int(to), length: Int(copied), uid: uid) { return .error(e) }
                 #if STORAGE
@@ -5851,7 +5878,7 @@ struct Filesystem {
         return nil
     }
 
-    private func fileAdvice(_ fd: Int, _ r: UserFrame, uid: UInt64) -> ResultCode {
+    private mutating func fileAdvice(_ fd: Int, _ r: UserFrame, uid: UInt64) -> ResultCode {
         let allocating = r.x8 == 530
         let offset = r.x1, length = r.x2
         guard offset <= Int.max, length <= Int.max else { return .error(22) }
@@ -5878,6 +5905,7 @@ struct Filesystem {
         }
         guard case .temporary(let index) = file.node else { return .error(30) }
         if offset + length <= file.node.size { return .value(0) }
+        guard fileSize.permits(offset + length) else { return .error(27) }
         return Table.resize(index, offset + length, uid: uid)
     }
 
@@ -6147,8 +6175,9 @@ struct Filesystem {
                 return .value(UInt64(available))
             }
             #endif
-            guard family == 2 else { return .error(47) }
-            let opened = Network.open(type: type & ~0x7000_0000, protocolNumber: r.x2 & 0xffff_ffff, uid: uid)
+            guard family == 2 || family == 28 else { return .error(47) }
+            let opened = Network.open(type: type & ~0x7000_0000, protocolNumber: r.x2 & 0xffff_ffff,
+                                      uid: uid, ipv6: family == 28)
             guard case .value(let index) = opened else { return opened }
             install(.inet(Int(index), uid: UInt32(truncatingIfNeeded: uid), gid: UInt32(truncatingIfNeeded: groups.effective)),
                     flags: flags, at: available, slot: slot)
@@ -6222,6 +6251,10 @@ struct Filesystem {
         case 583: return newQueue(r.x0 & 0xffff_ffff, uid: uid)
         case 135: return socketpair(r, uid: uid)
         case 542: return pair(r.x0, flags: UInt32(truncatingIfNeeded: r.x1), uid: uid, socket: false)
+        case 30, 98, 104, 106, 541:
+            // Internet sockets and named local endpoints were handled above.
+            guard let entry = node(fd) else { return .error(9) }
+            return .error(entry.mode & 0o170000 == 0o140000 ? 45 : 38)
         case 27, 28, 29, 31, 32, 105, 118, 133, 134:
             guard let entry = node(fd) else { return .error(9) }
             guard case .channel(let i, _, _) = entry, let socket = Pipes.socketInfo(i) else { return .error(38) }
@@ -6425,6 +6458,9 @@ struct Filesystem {
                 if Table.withVolume({ $0[index].socket }) { return .error(22) }
                 #endif
                 if let e = entry.access(2, uid: uid, groups: groups, checkText: true) { return .error(e) }
+                if r.x1 <= Int.max && entry.mode & 0o170000 == 0o100000 && !fileSize.permits(r.x1) {
+                    return .error(27)
+                }
                 return Table.resize(index, r.x1, uid: uid)
             }
         case 56: return revoke(r.x0, uid: uid)
@@ -6594,7 +6630,7 @@ struct Filesystem {
                     guard r.x3 <= Int.max else { return .error(22) }
                     target.offset = Int(r.x3)
                 }
-                let (result, next) = Self.write(target, r)
+                let (result, next) = Self.write(target, r, limit: &fileSize)
                 #if STORAGE
                 guard Table.access({ $0.commitPending() }) else { return .error(5) }
                 #endif
@@ -6612,6 +6648,9 @@ struct Filesystem {
                     return PosixSHM.access { $0.truncate(i, length: r.x1) }
                 }
                 guard let i = file.node.temporaryIndex, file.flags & 3 != 0 else { return .error(22) }
+                if r.x1 <= Int.max && file.node.mode & 0o170000 == 0o100000 && !fileSize.permits(r.x1) {
+                    return .error(27)
+                }
                 return Table.resize(i, r.x1, uid: uid)
             case 120, 289, 475: // readv, preadv, pread
                 guard file.flags & 3 != 1 else { return .error(9) }
@@ -7074,7 +7113,7 @@ extension Filesystem {
 
     static func releaseSendFile(_ job: SendFile, report address: UInt64 = 0) {
         reportSent(address, job.sent)
-        if job.ownsWriter { Pipes.releaseWriter(job.endpoint) }
+        if job.ownsWriter { job.endpoint.release() }
         if let i = job.vectors { Table.access { $0.sendVectors[i].active = false } }
         Table.release(job.input)
         Table.release(job.output)
@@ -7093,20 +7132,22 @@ extension Filesystem {
         let out = Int(Int32(truncatingIfNeeded: r.x1))
         guard out >= 0, out < descriptors.count, let output = descriptors[out],
               let socket = Table.file(output.slot) else { return reject(9) }
-        let endpoint: Int
+        let endpoint: SendFile.Target
         switch socket.node {
         case .channel(let i, _, _):
             guard let info = Pipes.socketInfo(i) else { return reject(38) }
             if info.seqpacket || info.datagram { return reject(22) }
-            endpoint = i
+            endpoint = .pipe(i)
         #if NETWORK && LOCAL_SOCKETS
         case .local(let i, _, _):
             guard let e = Table.access({ $0.local.endpoint(i) }) else { return reject(57) }
             if Pipes.socketInfo(e)?.seqpacket == true { return reject(22) }
-            endpoint = e
+            endpoint = .pipe(e)
         #endif
         #if NETWORK
-        case .inet: return reject(45)
+        case .inet(let i, _, _):
+            if let error = Network.sendFileError(i) { return reject(error) }
+            endpoint = .tcp(i)
         #if INTERFACES
         case .control: return reject(22)
         #endif
@@ -7138,10 +7179,11 @@ extension Filesystem {
     // current extent every time and never extend the original request.
     private static func advance(_ job: inout SendFile, file: Node) -> UInt64? {
         if !job.ownsWriter {
-            guard Pipes.claimWriter(job.endpoint) else { return 35 }
+            guard job.endpoint.claim() else { return 35 }
             job.ownsWriter = true
         }
-        if job.remaining > 0, let error = Pipes.sendFileWait(job.endpoint, need: job.remaining) {
+        if job.remaining > 0, case .pipe(let i) = job.endpoint,
+           let error = Pipes.sendFileWait(i, need: job.remaining) {
             return error
         }
         if let i = job.vectors, let e = Table.access({
@@ -7155,7 +7197,7 @@ extension Filesystem {
                 }
             } else {
                 result = file.window(at: job.position, count: job.remaining) {
-                    Pipes.sendFile(job.endpoint, $0)
+                    job.endpoint.send($0)
                 }
             }
             switch result {
