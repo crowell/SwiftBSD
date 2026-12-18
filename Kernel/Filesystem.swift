@@ -637,6 +637,11 @@ struct Filesystem {
                     #endif
                 }
                 #endif
+                #if NETWORK && LOCAL_SOCKETS
+                // syslogd's legacy path is a devfs symlink, never a
+                // second socket. Follow it through ordinary name lookup.
+                guard entry("log", .logLink) else { return }
+                #endif
                 guard entry("md1", .memoryDisk), entry("console", .console), entry("null", .null), entry("random", .random),
                       entry("tty", .tty), entry("ttyu0", .console), entry("urandom", .random) else { return }
                 _ = entry("zero", .zero)
@@ -696,6 +701,7 @@ struct Filesystem {
         #endif
         #if NETWORK && LOCAL_SOCKETS
         case local(Int, uid: UInt32, gid: UInt32)
+        case logLink
         #endif
         case channel(Int, uid: UInt32, gid: UInt32)
         case jail(UInt64, privileged: Bool) // incarnation and opener privilege
@@ -725,6 +731,9 @@ struct Filesystem {
         var isSymlink: Bool {
             switch self {
             case .base, .temporary: mode & 0o170000 == 0o120000
+            #if NETWORK && LOCAL_SOCKETS
+            case .logLink: true
+            #endif
             default: false
             }
         }
@@ -778,6 +787,7 @@ struct Filesystem {
             #endif
             #if NETWORK && LOCAL_SOCKETS
             case .local(let index, _, _): UInt64(320 + index)
+            case .logLink: 43
             #endif
             case .pty(let i, let master): UInt64((master ? 72 : 64) + i)
             case .kqueue(let i): UInt64(1024 + i)
@@ -830,6 +840,7 @@ struct Filesystem {
             #endif
             #if NETWORK && LOCAL_SOCKETS
             case .local: 5
+            case .logLink: 2
             #endif
             case .channel, .jail, .process, .mq, .shm, .kqueue, .ksem, .event, .timer, .notify: 5
             default: 1
@@ -890,6 +901,7 @@ struct Filesystem {
             #endif
             #if NETWORK && LOCAL_SOCKETS
             case .local: 0o140666
+            case .logLink: 0o120777
             #endif
             case .pty: 0o020600
             case .kqueue, .timer: 0
@@ -997,6 +1009,9 @@ struct Filesystem {
             case .base(let i): return BaseImage.contents(i, body)
             case .binary: return Platform.withRescue(body)
             case .motd: return body(Filesystem.motd.utf8Span.span)
+            #if NETWORK && LOCAL_SOCKETS
+            case .logLink: return body("/var/run/log".utf8Span.span)
+            #endif
             case .world(let index, _): return World.withEntry(index) { _, data in body(data) }
             default: return nil
             }

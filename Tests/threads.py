@@ -97,15 +97,17 @@ def run(argv, probes=THREADS, *, workers=0):
         marker = f"pthread{workers}" if workers else name
         expected.extend([f"{marker} probe passed".encode(), f"{name}-status=0".encode()])
     if probes is IPC:
-        # FreeBSD syslogd configures its local sockets, obtains the log
-        # descriptor via Casper and routes logger's message through kqueue.
-        # -ss disables Internet sockets. All files are on the guest tmpfs.
-        commands.extend(["echo '*.* /tmp/syslog.out' > /tmp/syslog.conf", "touch /tmp/syslog.out",
-                         "/usr/sbin/syslogd -ss -f /tmp/syslog.conf", "echo syslogd-status=$?",
-                         "/usr/bin/logger -t swift-ipc local-datagram-check",
-                         "for i in 1 2 3 4 5; do grep -q 'swift-ipc.*local-datagram-check' /tmp/syslog.out && break; sleep 1; done",
-                         "grep -q 'swift-ipc.*local-datagram-check' /tmp/syslog.out", "echo log-read-status=$?"])
-        expected.extend([b"syslogd-status=0", b"log-read-status=0"])
+        # Run the release rc scripts and Casper's full descriptor transfer.
+        # This profile has no NIC and stores /var/log on guest tmpfs.
+        commands.extend(["/etc/rc.d/newsyslog onestart", "echo newsyslog-status=$?",
+                         "flags=-ss /etc/rc.d/syslogd onestart", "echo syslogd-status=$?",
+                         "test -L /dev/log && test -S /dev/log", "echo dev-log-status=$?",
+                         "/usr/bin/logger -p user.notice -t swift-ipc local-datagram-check",
+                         "for i in 1 2 3 4 5; do grep -q 'swift-ipc.*local-datagram-check' /var/log/messages && break; sleep 1; done",
+                         "grep -q 'swift-ipc.*local-datagram-check' /var/log/messages", "echo log-read-status=$?",
+                         "/etc/rc.d/syslogd onestop", "echo syslogd-stop=$?"])
+        expected.extend([b"newsyslog-status=0", b"syslogd-status=0", b"dev-log-status=0",
+                         b"log-read-status=0", b"syslogd-stop=0"])
     # Exercise real PT_INTERP placement for the six largest release ELF
     # layouts. Trace library resolution without starting any RPC services.
     if probes is ABI:

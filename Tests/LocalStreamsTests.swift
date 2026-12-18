@@ -263,6 +263,10 @@ struct LocalStreamsTests {
             let r = UserFrame(x0: a, x1: b, x2: c, x3: d, x4: e, x5: f, x8: n)
             return fs.localCall(r, uid: uid, pid: 40) ?? fs.call(r, uid: uid)
         }
+        let alias = Array("/dev/log".utf8) + [0]
+        UserSpace.memory.replaceSubrange(64..<(64 + alias.count), with: alias)
+        precondition(call(58, 64, 256, 100) == .value(12))
+        precondition(UserSpace.memory[256..<268].elementsEqual("/var/run/log".utf8))
         let path = Array("/tmp/dgram".utf8)
         let length = UInt64(2 + path.count)
         put(64, length | 0x100, 2)
