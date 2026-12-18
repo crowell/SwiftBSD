@@ -12,6 +12,45 @@ enum { pages = 6 << 18 };
 enum { pages = 2 << 18 };
 #endif
 
+// Some EDK2 builds use 0x44000000..0x47ffffff for boot services.
+// It becomes the kernel's page table arena only after ExitBootServices.
+// Reserve both sides individually and put GetMemoryMap in the high part.
+enum {
+    tables = 0x44000000, scratch = 0x48000000, map_size = 1 << 20,
+    low_pages = (tables - 0x40000000) >> 12,
+    high_pages = pages - ((scratch - 0x40000000) >> 12)
+};
+
+static void release_ram(BootServices *bs) {
+    bs->release(scratch, high_pages);
+    bs->release(start, low_pages);
+}
+
+static int reclaimable(const uint8_t *map, size_t size, size_t stride) {
+    typedef struct {
+        uint32_t type, pad;
+        uint64_t first, virtual_start, count, attributes;
+    } Descriptor;
+    if (size > map_size || stride < sizeof(Descriptor) ||
+        stride % _Alignof(Descriptor) || size % stride) return 0;
+    // EDK2 lists RAM in physical order. Require gap-free coverage by
+    // boot services code/data or conventional write-back RAM. Never
+    // reclaim runtime, ACPI, MMIO or reserved pages.
+    uint64_t next = tables;
+    for (size_t i = 0; i < size; i += stride) {
+        const Descriptor *d = (const Descriptor *)(map + i);
+        if (d->first >= scratch) continue;
+        if ((d->first & 4095) || d->count > (UINT64_MAX - d->first) >> 12) return 0;
+        uint64_t end = d->first + (d->count << 12);
+        if (end <= tables) continue;
+        if (d->first != next || end > scratch ||
+            (d->type != 3 && d->type != 4 && d->type != 7) ||
+            !(d->attributes & 8) || (d->attributes >> 63)) return 0;
+        next = end;
+    }
+    return next == scratch;
+}
+
 static uint32_t big32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
 }
@@ -34,7 +73,7 @@ Status efi_main(void *image, SystemTable *system) {
     BootServices *bs = system->boot;
     uint64_t level;
     __asm__ volatile("mrs %0, CurrentEL" : "=r"(level));
-    if (level != 4 || !kernel.size || kernel.size > 0x44000000 - entry)
+    if (level != 4 || !kernel.size || kernel.size > tables - entry)
         return unsupported(system, L"SwiftBSD: need EL1 and a kernel fitting below the page tables.\r\n");
     const uint8_t *dtb = device_tree(system);
     if (!dtb || big32(dtb) != 0xd00dfeed)
@@ -42,13 +81,17 @@ Status efi_main(void *image, SystemTable *system) {
     size_t length = big32(dtb + 4);
     if (length < 40 || length > entry - start)
         return unsupported(system, L"SwiftBSD: invalid EFI device tree size.\r\n");
-    if (!reserve(bs, start, pages))
-        return unsupported(system, L"SwiftBSD: kernel RAM overlaps firmware. Check guest RAM size.\r\n");
+    if (!reserve(bs, start, low_pages))
+        return unsupported(system, L"SwiftBSD: kernel RAM overlaps firmware.\r\n");
+    if (!reserve(bs, scratch, high_pages)) {
+        bs->release(start, low_pages);
+        return unsupported(system, L"SwiftBSD: high RAM unavailable. Check guest RAM size.\r\n");
+    }
 
     if (system->console) system->console->print(system->console, L"SwiftBSD: loading BASE.IMG\r\n");
     const uint16_t *error = load_base(image, bs, (uint8_t *)volume, 183);
     if (error) {
-        bs->release(start, pages);
+        release_ram(bs);
         return unsupported(system, error);
     }
     for (size_t i = 0; i < length; ++i) ((uint8_t *)start)[i] = dtb[i];
@@ -58,15 +101,14 @@ Status efi_main(void *image, SystemTable *system) {
     // Use the reserved scratch region above the kernel. Only GetMemoryMap
     // and ExitBootServices are valid after the first exit attempt.
     for (unsigned retry = 0; retry < 3; ++retry) {
-        size_t size = 1 << 20, key, stride;
+        size_t size = map_size, key, stride;
         uint32_t version;
-        Status status = bs->memory_map(&size, (void *)0x47000000, &key, &stride, &version);
-        if (status) {
-            if (!retry) {
-                bs->release(start, pages);
-                return status;
-            }
-            break;
+        Status status = bs->memory_map(&size, (void *)scratch, &key, &stride, &version);
+        if (status || !reclaimable((const uint8_t *)scratch, size, stride)) {
+            if (retry) break;
+            release_ram(bs);
+            if (status) return status;
+            return unsupported(system, L"SwiftBSD: page table RAM unavailable.\r\n");
         }
         status = bs->exit_boot_services(image, key);
         if (!status) enter_arm64(entry + kernel.size, volume + BASE_BYTES);

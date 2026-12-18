@@ -102,7 +102,11 @@ Override `ARM_CODE` to point at another `edk2-aarch64-code.fd` file.
 Use `STAGE_FLAGS=--offline` with a complete local package cache.
 
 The system profile takes 3 GiB of RAM and the desktop 7 GiB. The top
-GiB stays available for firmware. QEMU uses `acpi=off` to publish the
+GiB stays available for firmware. Some EDK2 builds also keep boot
+services in the 64 MiB page table arena at 0x44000000. The loader reserves
+the RAM on either side, verifies that the final EFI map permits reclaiming
+the arena and leaves it untouched until boot services have exited.
+QEMU uses `acpi=off` to publish the
 device tree. The immutable boot disk is on virtio PCI. The kernel uses
 legacy virtio MMIO for the writable data disk and network adapter. The
 tests create fresh data files and boot without direct kernel injection.

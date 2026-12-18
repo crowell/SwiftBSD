@@ -32,6 +32,17 @@ enter_arm64:
     tlbi vmalle1
     dsb sy
     isb
+    // Some firmware leaves an unmapped stack guard in the reclaimed
+    // region. Use physical addresses after disabling translation. Clean
+    // and invalidate retired tables and scratch before the kernel reuses
+    // their pages with caching off.
+    mov x4, #0x44000000
+    mov x5, #0x48100000
+3:  dc civac, x4
+    add x4, x4, x3
+    cmp x4, x5
+    b.lo 3b
+    dsb sy
     movz x0, #0x4020, lsl #16
     br x0
 
