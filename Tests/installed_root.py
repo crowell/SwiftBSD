@@ -108,14 +108,25 @@ def swiftbsd(command, log, args, token, *, cold):
             else:
                 check(f"cat {existing}", token)
                 check(f"cat {created}", f"first\n{token}")
+            if args.indirect:
+                # Sixteen 64 KiB writes cross the direct-pointer range even
+                # at the largest UFS2 block size. Place nonzero markers at
+                # both ends, and verify the complete gap from FreeBSD.
+                large = f"/root/bulk-{token}"
+                if not cold:
+                    check(f"/rescue/dd if=/dev/zero of={large} bs=65536 count=16 2>/dev/null && echo filled",
+                          "filled")
+                    check(f"/rescue/dd if={existing} of={large} conv=notrunc 2>/dev/null && "
+                          f"echo {token} >> {large} && echo marked", "marked")
+                check(f"/rescue/dd if={large} bs=65536 skip=16 2>/dev/null", token)
             if args.directories:
                 folder = f"/root/dir-{token}"
                 if not cold:
                     check(f"/rescue/mkdir {folder} && echo created", "created")
                     check(f"(cd {folder} && echo old > draft && /rescue/mv draft final && cat final)", "old")
                     check(f"(cd {folder} && echo {token} > draft && /rescue/mv -f draft final && cat final)", token)
-                    check(f"(cd {folder} && echo gone > extra && /rescue/rm extra && echo removed)", "removed")
                     check(f"(cd {folder} && /rescue/mkdir empty && /rescue/rmdir empty && echo removed)", "removed")
+                    check(f"(cd {folder} && echo gone > extra && /rescue/rm extra && echo removed)", "removed")
                 check(f"cat {folder}/final", token)
                 for leaf in ("draft", "extra", "empty"):
                     check(f"test ! -e {folder}/{leaf} && echo absent", "absent")
@@ -140,6 +151,8 @@ cmp /tmp/existing /mnt/root/swiftbsd.txt
 cmp /tmp/created /mnt/root/test-{token}
 cmp /tmp/second /mnt/root/test-{token}-cold
 """
+    if args.indirect:
+        script += f"cmp /tmp/bulk /mnt/root/bulk-{token}\n"
     if args.directories:
         script += f"""
 cmp /tmp/existing /mnt/root/dir-{token}/final
@@ -154,6 +167,9 @@ for leaf in draft extra empty; do test ! -e "/mnt/root/dir-{token}/$leaf"; done
         installer.add(archive, "existing", f"{token}\n".encode("ascii"))
         installer.add(archive, "created", f"first\n{token}\n".encode("ascii"))
         installer.add(archive, "second", b"again\n")
+        if args.indirect:
+            marker = f"{token}\n".encode("ascii")
+            installer.add(archive, "bulk", marker.ljust(1 << 20, b"\0") + marker)
     qemu, firmware, accel = runtime
     cmd = installer.reference.command(args.arch, qemu, firmware, media, payload, accel, memory_mib=3072)
     cmd += ["-drive", f"file={disk},if=virtio,format=raw"]
@@ -169,13 +185,13 @@ def main():
     parser.add_argument("--arch", choices=("arm64", "amd64"), required=True)
     parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
     parser.add_argument("--accel", choices=("hvf", "tcg"))
+    parser.add_argument("--indirect", action="store_true",
+                        help="write and verify a 1 MiB file crossing the UFS2 direct block limit")
     parser.add_argument("--directories", action="store_true",
-                        help="exercise UFS mkdir, rmdir, unlink, rename and replacement")
+                        help="exercise native directory operations and verify their contents after reboot")
     parser.add_argument("--fetch", action="store_true", help="fetch pinned FreeBSD media if missing")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
-    if args.directories and args.fs != "ufs":
-        parser.error("--directories requires --fs ufs")
     image = args.image.expanduser().resolve(strict=True)
     if boot.disk_format(image) != "raw":
         raise ValueError("Expected a raw GPT disk from bsdinstall")
