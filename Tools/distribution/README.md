@@ -130,8 +130,9 @@ grow it during migration. Shrinking a disk is unsupported.
 A newer system image may include directories previously created by
 packages. When the owner, group and mode match and no file flags are set,
 the guest merges those directories under `/usr/local` on first mount.
-It preserves the package files. Conflicting names, file types or permissions
-can prevent a snapshot from mounting. Check the new installation with
+It preserves the package files. If the latest intact snapshot conflicts
+with the base image, the kernel leaves the disk offline to protect that
+snapshot. Check the new installation with
 `--test` before relying on it.
 
 The original installation stays in place. Start the new installation

@@ -350,7 +350,9 @@ struct DataVolume {
             let candidate = left ? first : second
             let start: UInt64 = left ? 1 : Self.secondBank
             for i in Self.slots { files[i] = TemporaryFile() }
-            if candidate.generation > 0, load(start, candidate.checksum, candidate.records, &files, &bytes) {
+            var incompatible = false
+            if candidate.generation > 0,
+               load(start, candidate.checksum, candidate.records, &files, &bytes, &incompatible) {
                 #if PACKAGES && XFCE
                 for i in Self.slots where files[i].name.count != 0 {
                     end = i + 1
@@ -364,6 +366,9 @@ struct DataVolume {
                 generation = candidate.generation
                 return true
             }
+            // A valid newer snapshot may be incompatible with this base.
+            // Never mount the older one and overwrite the newer data on sync.
+            if incompatible { break }
             #if PACKAGES && XFCE
             // A bad checksum can reject a bank after its block locations
             // were decoded. The fallback may have a shorter directory.
@@ -675,7 +680,7 @@ struct DataVolume {
     #endif
 
     private mutating func load(_ start: UInt64, _ checksum: UInt64, _ records: Int, _ files: inout Files,
-                             _ bytes: inout Payload) -> Bool {
+                             _ bytes: inout Payload, _ incompatible: inout Bool) -> Bool {
         var directory = Directory(repeating: 0)
         #if PACKAGES && XFCE
         let legacy = checksum >> 32 == 0
@@ -690,7 +695,7 @@ struct DataVolume {
         // must not determine the kernel stack required by mount or sync.
         var directoryCRC: UInt64 = 0
         #if PACKAGES
-        var merging = false
+        var merging = false, unresolved = false
         #endif
         var block = Block(repeating: 0)
         for i in Self.slots.lowerBound..<(Self.slots.lowerBound + count) {
@@ -752,12 +757,12 @@ struct DataVolume {
             #if PACKAGES
             let pathLength = Int(record[3])
             if pathLength > 0 {
-                guard parent == 0, pathLength <= 128,
-                      let ref = Self.restoreParent(record.extracting(384..<(384 + pathLength)),
-                                              child: record.extracting(64..<(64 + length)),
-                                              kind: record[2], merging: &merging) else { return false }
+                guard parent == 0, pathLength <= 128 else { return false }
+                let ref = Self.restoreParent(record.extracting(384..<(384 + pathLength)),
+                                             child: record.extracting(64..<(64 + length)),
+                                             kind: record[2], merging: &merging)
                 #if XFCE
-                if Self.accountParent(ref) {
+                if let ref, Self.accountParent(ref) {
                     let leaf = name.bytes.span.extracting(0..<length)
                     if !leaf.equals("shells") {
                         guard let account = Account(leaf, temporary: false) ?? Account(leaf, temporary: true),
@@ -765,7 +770,14 @@ struct DataVolume {
                     }
                 }
                 #endif
-                parentIndex = ref
+                if let ref { parentIndex = ref }
+                else {
+                    // Defer rejection until all CRCs have been checked.
+                    // This temporary index is outside the base and unique
+                    // per record. It never reaches the mounted namespace.
+                    unresolved = true
+                    parentIndex = -7 - BaseImage.count - i
+                }
             } else {
                 guard parent == 0 || Self.slots.contains(parent) else { return false }
                 parentIndex = parent == 0 ? -4 : parent
@@ -870,17 +882,21 @@ struct DataVolume {
             var remaining = Self.slots.count
             while parent != -4 {
                 #if PACKAGES
-                if parent <= -7 { break } // resolved and validated above
+                if parent <= -7 { break } // base overlay, checked separately
                 #endif
                 guard remaining > 0, Self.slots.contains(parent), files[parent].isDirectory else { return false }
                 remaining -= 1
                 parent = files[parent].parent
             }
         }
-        #if PACKAGES && XFCE
-        if merging {
-            return Self.coalesceDirectories(&files, &seen, Self.firstSlot..<(Self.firstSlot + count))
+        #if PACKAGES
+        incompatible = unresolved
+        #if XFCE
+        if !unresolved && merging {
+            incompatible = !Self.coalesceDirectories(&files, &seen, Self.firstSlot..<(Self.firstSlot + count))
         }
+        #endif
+        if incompatible { return false }
         #endif
         return true
     }

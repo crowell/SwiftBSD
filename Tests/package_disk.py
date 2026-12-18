@@ -156,6 +156,13 @@ def test_directory_upgrade(root, pool):
     after = image("after.img", "/bin", "/usr/local/share/licenses", "/usr/local/share/licenses/pkg")
     path = Path(root, "upgrade.raw")
     tool(path, "--desktop", "--size-gib", "4")
+    # Leave an intact, older bank available. Incompatibility must refuse
+    # to mount instead of serving stale data that can overwrite the latest.
+    with path.open("r+b") as disk:
+        disk.seek(512)
+        previous = disk.read(4 * 512)
+        disk.seek((2 << 30) + 512)
+        disk.write(previous)
     for case in ("merge", "mode", "uid", "gid", "flags", "file", "nested-file",
                  "duplicate", "duplicate-dir"):
         table = bytearray(5 * 512)
@@ -184,7 +191,7 @@ def test_directory_upgrade(root, pool):
         entry(35, b"pkg", top, case != "nested-file", flags=0x8000 if case == "flags" else 0)
         entry(36, b"licenses", b"/usr/local/share", case != "file",
               uid=42 if case == "uid" else 0, gid=42 if case == "gid" else 0)
-        header = struct.pack("<8sQQ", b"SBSDBNK7", 1, 5 << 32 | zlib.crc32(table))
+        header = struct.pack("<8sQQ", b"SBSDBNK7", 2, 5 << 32 | zlib.crc32(table))
         with path.open("r+b") as disk:
             disk.seek(512)
             disk.write((header + struct.pack("<Q", zlib.crc32(header))).ljust(512, b"\0"))
