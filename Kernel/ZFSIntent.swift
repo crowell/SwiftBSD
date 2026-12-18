@@ -9,7 +9,12 @@ private typealias ZILBlock = InlineArray<8192, UInt8>
 
 extension Span where Element == UInt8 {
     var zfsZero: Bool {
-        for i in 0..<count where self[i] != 0 { return false }
+        var i = 0
+        while i <= count - 16 {
+            if bytes.load(fromByteOffset: i, as: UInt128.self) != 0 { return false }
+            i += 16
+        }
+        for j in i..<count where self[j] != 0 { return false }
         return true
     }
 }
@@ -744,6 +749,7 @@ struct ZFSIntent {
     // SQLite file's full history or fetch superseded log blocks.
     func overlay(_ object: UInt64, offset: UInt64, count n: Int, into bytes: inout MutableSpan<UInt8>,
                  read: ZFSRead) -> Bool {
+        guard n >= 0, n <= bytes.count, offset <= UInt64(Int64.max) - UInt64(n) else { return false }
         if sizes[Self.bucket(object)] == 0 { return true }
         let end = offset + UInt64(n)
         var block = ZILBlock(repeating: 0)
@@ -767,18 +773,37 @@ struct ZFSIntent {
                 let high = op.kind == 10 ? limit : min(limit, op.offset + op.length)
                 if low >= high { continue }
                 var verified = false
-                for pos in low..<high {
-                    let i = Int(pos - start)
-                    let mask = UInt64(1) << (i & 63)
-                    if covered[i / 64] & mask != 0 { continue }
+                var pos = low
+                while pos < high {
+                    let i = Int(pos - start), bit = i & 63
+                    let width = min(64 - bit, Int(high - pos))
+                    let mask = (UInt64.max >> (64 - width)) << bit
+                    let needed = mask & ~covered[i / 64]
+                    defer { pos += UInt64(width) }
+                    if needed == 0 { continue }
                     if !verified {
                         let index = Int(link) - 1
                         guard load(index, into: &block, read: read), valid(index, block: &block) else { return false }
                         verified = true
                     }
-                    bytes[Int(pos - offset)] = op.kind == 10 ? 0 : block[376 + Int(pos - op.offset)]
+                    let dst = Int(pos - offset)
+                    // Consume a complete, uncovered bitmap word in one
+                    // pass. Keep unaligned edges and overlapping writes
+                    // on the checked per-byte path.
+                    if needed == .max {
+                        var raw = bytes.mutableBytes
+                        for j in stride(from: 0, to: 64, by: 16) {
+                            let value: UInt128 = op.kind == 10 ? 0 :
+                                block.span.bytes.load(fromByteOffset: 376 + Int(pos - op.offset) + j, as: UInt128.self)
+                            raw.storeBytes(of: value, toByteOffset: dst + j, as: UInt128.self)
+                        }
+                    } else {
+                        for j in 0..<width where needed & (1 << (bit + j)) != 0 {
+                            bytes[dst + j] = op.kind == 10 ? 0 : block[376 + Int(pos - op.offset) + j]
+                        }
+                    }
                     covered[i / 64] |= mask
-                    remaining -= 1
+                    remaining -= needed.nonzeroBitCount
                 }
             }
             start = limit

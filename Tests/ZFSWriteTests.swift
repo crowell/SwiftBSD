@@ -463,6 +463,44 @@ struct ZFSWriteTests {
         precondition(visits == 2)
     }
 
+    // Reconstruct overlapping writes across 64-byte bitmap words,
+    // 64 KiB index buckets and the final bytes of the caller's span.
+    // Compare against a byte model both before and after stock replay.
+    private static func overlaps(_ disk: Disk, write: Bool) {
+        var pool = disk.open()!
+        let name = "/root/overlap".utf8Span.span
+        if write {
+            precondition(pool.create(name, mode: 0o600, uid: 0, gid: 0, read: disk.read,
+                                     write: disk.write, flush: disk.flush) != nil)
+        }
+        let file = pool.info(name, read: disk.read)!
+        var expected = pattern()
+        if write {
+            precondition(pool.write(file, offset: 0, from: expected.span, read: disk.read,
+                                    write: disk.write, flush: disk.flush))
+            precondition(pool.truncate(file, size: 65523, read: disk.read, write: disk.write, flush: disk.flush))
+        }
+        for i in 65523..<expected.count { expected[i] = 0 }
+        for (i, offset) in [131071, 65535, 5, 64, 65465, 129, 63, 31, 65536, 65470, 6].enumerated() {
+            let length = [1, 7816, 5322, 64, 513, 65, 201, 17, 171, 33, 1][i]
+            let data = [UInt8](repeating: UInt8(220 + i), count: length)
+            if write {
+                precondition(pool.write(file, offset: UInt64(offset), from: data.span, read: disk.read,
+                                        write: disk.write, flush: disk.flush))
+            }
+            expected.replaceSubrange(offset..<(offset + length), with: data)
+        }
+        if write { pool = disk.open()! }
+        for offset in [0, 1, 7, 63, 64, 65457, 65535, 65536, 131071] {
+            let size = expected.count - offset
+            var output = [UInt8](repeating: 0xfe, count: size + 14)
+            var bytes = output.mutableSpan._consumingExtracting(7..<(size + 14))
+            precondition(pool.read(file, offset: UInt64(offset), into: &bytes, read: disk.read) == size)
+            precondition(output[7..<(size + 7)].elementsEqual(expected.dropFirst(offset)))
+            precondition(output.prefix(7).allSatisfy { $0 == 0xfe } && output.suffix(7).allSatisfy { $0 == 0xfe })
+        }
+    }
+
     static func main() throws {
         let disk = try Disk()
         switch CommandLine.arguments[1] {
@@ -487,6 +525,7 @@ struct ZFSWriteTests {
         case "verify": break
         default: preconditionFailure()
         }
+        overlaps(disk, write: CommandLine.arguments[1] == "write")
         let pool = disk.open()!
         if CommandLine.arguments[1] != "write" {
             precondition(disk.contents("/root/generation", pool) == Array("next".utf8))

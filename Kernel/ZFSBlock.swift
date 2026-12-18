@@ -15,7 +15,13 @@ extension Span where Element == UInt8 {
     }
     func zfsEquals(_ other: Span<UInt8>) -> Bool {
         guard count == other.count else { return false }
-        for i in 0..<count where self[i] != other[i] { return false }
+        var i = 0
+        while i <= count - 16 {
+            if bytes.load(fromByteOffset: i, as: UInt128.self) !=
+                other.bytes.load(fromByteOffset: i, as: UInt128.self) { return false }
+            i += 16
+        }
+        for j in i..<count where self[j] != other[j] { return false }
         return true
     }
 }

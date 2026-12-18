@@ -69,6 +69,24 @@ struct ZFSTests {
         precondition(!ZFSBlock.checksum(7, data.span, fletcher.span))
     }
 
+    private static func spanChecks() {
+        let blank = [UInt8](repeating: 0, count: 80)
+        for start in 0..<16 {
+            for n in [0, 1, 15, 16, 17, 31, 32, 33, 64] {
+                let reference = blank.span.extracting(0..<n)
+                let range = start..<(start + n)
+                precondition(reference.zfsEquals(blank.span.extracting(range)))
+                precondition(blank.span.extracting(range).zfsZero)
+                for i in range {
+                    var changed = blank
+                    changed[i] = 1
+                    precondition(!reference.zfsEquals(changed.span.extracting(range)))
+                    precondition(!changed.span.extracting(range).zfsZero)
+                }
+            }
+        }
+    }
+
     private static func spaceMaps() {
         func region(_ bytes: [UInt8], allocated: UInt64) -> UInt64? {
             ZFSIntent.unusedRegion(bytes.span, msShift: 25, ashift: 12, allocated: allocated)
@@ -236,6 +254,7 @@ struct ZFSTests {
 
     static func main() throws {
         checksums()
+        spanChecks()
         compression()
         spaceMaps()
         bounds()
