@@ -53,7 +53,11 @@ struct PackagePool {
         // can run between the memmove and the page table update.
         let mapped = files[index].pinned(index)
         bytes.move(start, to: destination, size: mapped ? (size + 4095) & ~4095 : size)
-        if mapped { UserSpace.moveFileViews(from: start, to: destination, blocks: n) }
+        // A closed mapping can still have pending writes at the old
+        // block address. Keep these attached to the inode during compaction.
+        if n != 0 && (mapped || DataVolume.slots.contains(index)) {
+            UserSpace.moveFileViews(from: start, to: destination, blocks: n)
+        }
         files[index].extent = destination
     }
 

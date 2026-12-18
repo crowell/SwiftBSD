@@ -826,10 +826,52 @@ struct PackagePoolTests {
         print("Expanded v7 sparse directory growth, mapped changes and trimming passed")
     }
 
+    // Force a persistent block from offset 3 into the gap at 0. The
+    // writable view has already closed. A cold mount must see its write.
+    private static func movedDirty() {
+        checkVolume { disk, files, bytes in
+            let block = DataVolume.slotBytes
+            let first = DataVolume.fileCount
+            for i in 0...1 {
+                files[i].name = TemporaryFile.Name("temp".utf8Span.span)
+                files[i].largeTemporary = true
+            }
+            precondition(disk.pool.resize(0, block * 3, &files, bytes) == nil)
+            files[0].size = block * 3
+            files[35].name = TemporaryFile.Name("map".utf8Span.span)
+            files[35].parent = -4
+            precondition(disk.resize(35, 4096, &files, bytes) == nil)
+            files[35].size = 4096
+            let index = files[35].backing(35)
+            precondition(index == first + 3)
+            bytes[DataVolume.offset(index)] = 71
+            for _ in 0..<2 {
+                disk.changed(35)
+                precondition(disk.commit(files, bytes))
+            }
+            precondition(disk.pool.resize(1, 3 * block, &files, bytes) == nil)
+            files[1].size = 3 * block
+            disk.pool.discardTemporary(0, &files)
+            bytes[DataVolume.offset(index)] = 72
+            UserSpace.modified = index
+            precondition(disk.pool.resize(2, 28 * block, &files, bytes) == nil)
+            files[2].largeTemporary = true
+            files[2].size = 28 * block
+            precondition(files[35].backing(35) == first)
+            disk.collectMappings()
+            precondition(disk.dirty && disk.commit(files, bytes))
+            checkVolume { cold, entries, data in
+                precondition(cold.resize(35, 4096, &entries, data) == nil)
+                precondition(data[DataVolume.offset(entries[35].backing(35))] == 72)
+            }
+        }
+    }
+
     static func main() throws {
         let path = URL(fileURLWithPath: CommandLine.arguments[1])
         VirtioBlock.fixture = try Data(contentsOf: path, options: .alwaysMapped)
-        if CommandLine.arguments.last == "--directory-upgrade" { try directoryUpgrade() }
+        if CommandLine.arguments.last == "--dirty-move" { movedDirty() }
+        else if CommandLine.arguments.last == "--directory-upgrade" { try directoryUpgrade() }
         else if CommandLine.arguments.last == "--mirror" { coldMirror() }
         else if CommandLine.arguments.last == "--tail" { directoryTail() }
         else if CommandLine.arguments.last == "--stream" { streaming() }

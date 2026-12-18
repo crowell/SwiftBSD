@@ -196,6 +196,11 @@ enum MemoryChecks {
         guard UserSpace.read(va, 1, { $0[0] }) == 0x34,
               UserSpace.change(va, 2 * block + 4096, nil), UserSpace.availableFrames == initial
         else { Console.failure("VM mapped growth cleanup") }
+        // Compaction must carry pending writes even after the final
+        // view has closed, including a move to overlapping blocks.
+        UserSpace.moveFileViews(from: first + 1, to: first, blocks: 2)
+        guard UserSpace.needsFileSync(index), UserSpace.needsFileSync(index + 1)
+        else { Console.failure("VM relocated dirty blocks") }
         for i in index...(index + 2) {
             _ = UserSpace.needsFileSync(i)
             guard !UserSpace.fileBusy(i), !UserSpace.needsFileSync(i)

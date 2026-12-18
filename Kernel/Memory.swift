@@ -1332,9 +1332,18 @@ enum UserSpace {
         let end = start + UInt64(blocks * DataVolume.slotBytes)
         let target = PackagePayload.base + UInt64(DataVolume.offset(DataVolume.fileCount + destination))
         var remaining = 0
-        for i in first..<(first + blocks) {
-            unsafe remaining += views.pages[viewIndex(DataVolume.fileCount + i)]
+        // Dirty state survives the last munmap until the next sync.
+        // Transfer it in memmove order in case the two runs overlap.
+        for j in 0..<blocks {
+            let offset = destination > first ? blocks - 1 - j : j
+            let old = viewIndex(DataVolume.fileCount + first + offset)
+            let fresh = viewIndex(DataVolume.fileCount + destination + offset)
+            unsafe remaining += views.pages[old]
+            let changed = unsafe views.modified[old]
+            unsafe views.modified[old] = false
+            unsafe views.modified[fresh] = changed
         }
+        guard remaining != 0 else { return }
         for process in 0..<pidMax {
             let table = base(Int(process))
             for i in 0..<pageCount(table) {

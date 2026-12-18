@@ -27,8 +27,7 @@ extension UserSpace {
     static func moveFileViews(from: Int, to: Int, blocks: Int) {
         let first = DataVolume.fileCount + from
         let old = first..<(first + blocks)
-        guard let index = pinned, old.contains(index) else { preconditionFailure() }
-        pinned = index + to - from
+        if let index = pinned, old.contains(index) { pinned = index + to - from }
         if let dirty = modified, old.contains(dirty) { modified = dirty + to - from }
     }
     #endif
