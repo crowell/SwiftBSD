@@ -571,6 +571,9 @@ struct DataVolume {
     }
 
     static func localParent(_ index: Int, merging: Bool = false) -> Int? {
+        #if NATIVE_DISK
+        if NativeFiles.owns(index) { return nil }
+        #endif
         let allowed = BaseImage.path(index) { path in
             if merging && (path.equals("/etc") || path.equals("/var") ||
                            path.equals("/var/cache") || path.equals("/var/db") || path.equals("/var/spool")) { return true }

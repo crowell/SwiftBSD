@@ -788,7 +788,7 @@ test: test-zfs
 .build/native-login-guest.o: Arch/guest.S .build/native-login.bin
 	$(CLANG) -target aarch64-none-none-elf -DNATIVE_ROOT -DFULL_BASE -c $< -o $@
 .build/native-login.o: $(KERNEL) Arch/platform.h Makefile | .build
-	$(SWIFTC) $(SWIFTFLAGS) -DVIRTIO -DNETWORK -DINTERFACES -DSINGLE_USER -DFULL_BASE -DMULTIUSER -DNATIVE_ROOT -DNATIVE_ZFS $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+	$(SWIFTC) $(SWIFTFLAGS) -DVIRTIO -DNETWORK -DINTERFACES -DSINGLE_USER -DFULL_BASE -DMULTIUSER -DNATIVE_ROOT -DNATIVE_ZFS -DNATIVE_DISK $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 .build/native-login.elf: .build/time.o
 .build/native-login-hvf.elf: .build/time-hvf.o
 .build/native-login.elf .build/native-login-hvf.elf: .build/native-login.o .build/native-login-guest.o .build/virtio.o $(filter-out .build/time.o .build/guest.o,$(OBJS)) Arch/kernel.ld

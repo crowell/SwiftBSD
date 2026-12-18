@@ -95,21 +95,30 @@ enum BaseImage {
     static var count: Int { Platform.withBase { Header($0)?.count ?? 0 } }
 
     static func stat(_ index: Int) -> Metadata? {
-        Platform.withBase { image in
+        #if NATIVE_DISK
+        if NativeFiles.owns(index) { return NativeFiles.stat(index) }
+        #endif
+        return Platform.withBase { image in
             guard let header = Header(image) else { return nil }
             return Entry(image, header, index)?.metadata
         }
     }
 
     static func path<T>(_ index: Int, _ body: (Span<UInt8>) -> T) -> T? {
-        Platform.withBase { image in
+        #if NATIVE_DISK
+        if NativeFiles.owns(index) { return NativeFiles.path(index, body) }
+        #endif
+        return Platform.withBase { image in
             guard let header = Header(image), let entry = Entry(image, header, index) else { return nil }
             return body(image.extracting(entry.path))
         }
     }
 
     static func contents<T>(_ index: Int, _ body: (Span<UInt8>) -> T) -> T? {
-        Platform.withBase { image in
+        #if NATIVE_DISK
+        if NativeFiles.owns(index) { return NativeFiles.contents(index, body) }
+        #endif
+        return Platform.withBase { image in
             guard let header = Header(image), let entry = Entry(image, header, index),
                   !entry.directory else { return nil }
             return body(image.extracting(entry.payload))

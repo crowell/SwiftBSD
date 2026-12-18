@@ -52,6 +52,23 @@ enum Mounts {
         }
         switch id {
         case 1:
+            #if NATIVE_DISK
+            if NativeFiles.active, let layout = VirtioBlock.attachRoot() {
+                let flags: UInt64 = NativeFiles.writable ? 0x5008 : 0x5009
+                if layout.zfs {
+                    volume(Filesystem.rootType, "zfs", "zroot/ROOT/default", "/",
+                           flags: flags, block: 512, blocks: layout.sectors, free: 0, files: rootFiles, available: 0)
+                } else if let usage = NativeFiles.ufsUsage {
+                    volume(Filesystem.rootType, "ufs", "/dev/vtbd0p2", "/",
+                           flags: flags, block: usage.block, blocks: usage.blocks, free: usage.free,
+                           files: usage.files, available: usage.available)
+                } else {
+                    volume(Filesystem.rootType, "ufs", "/dev/vtbd0p2", "/",
+                           flags: flags, block: 512, blocks: layout.sectors, free: 0, files: rootFiles, available: 0)
+                }
+                return
+            }
+            #endif
             let full = BaseImage.active
             let bytes = full ? Platform.withBase { $0.count } :
                 Platform.withWorld { $0.count } + Platform.withRescue { $0.count }
@@ -82,7 +99,12 @@ enum Mounts {
                 let blocks = usage.capacity
                 let unused = free
                 #endif
-                volume(143, "swiftbsd", "/dev/vtbd0", "/data", flags: Filesystem.dataFailed ? flags | 1 : flags,
+                #if NATIVE_DISK
+                let source = "/dev/vtbd0p3"
+                #else
+                let source = "/dev/vtbd0"
+                #endif
+                volume(143, "swiftbsd", source, "/data", flags: Filesystem.dataFailed ? flags | 1 : flags,
                        block: UInt64(usage.slotBytes), blocks: UInt64(blocks), free: unused,
                        files: UInt64(usage.capacity + 1), available: free)
                 return

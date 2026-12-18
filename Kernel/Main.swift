@@ -55,9 +55,14 @@ func kernelMain() {
     #endif
     #if FULL_BASE
     guard BaseImage.active else { Console.failure("missing or invalid base image") }
+    #if !NATIVE_DISK
     Console.write("FreeBSD base mounted read-only\n")
     #endif
+    #endif
     SystemInfo.start()
+    #if NATIVE_DISK
+    if !NativeFiles.start() { Console.write("FreeBSD base mounted read-only\n") }
+    #endif
     #if STORAGE
     if Filesystem.mountData() { Console.write("Mounted /data on virtio-blk\n") }
     else { Console.write("Data disk unavailable or invalid, /data offline\n") }

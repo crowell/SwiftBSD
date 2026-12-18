@@ -357,6 +357,6 @@ $(OUT)/native-login.bin: $(OUT)/site.img Arch/uefi/native-login.py
 $(OUT)/native-login-guest.o: $(ARCH)/guest.S $(OUT)/native-login.bin
 	$(CLANG) -target x86_64-none-none-elf -DNATIVE_ROOT -DFULL_BASE -c $< -o $@
 $(OUT)/native-login.o: $(KERNEL) Arch/platform.h $(ARCH)/Makefile | $(OUT)
-	$(SWIFTC) $(SWIFTFLAGS) -DVIRTIO -DNETWORK -DINTERFACES -DSINGLE_USER -DFULL_BASE -DMULTIUSER -DNATIVE_ROOT -DNATIVE_ZFS $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+	$(SWIFTC) $(SWIFTFLAGS) -DVIRTIO -DNETWORK -DINTERFACES -DSINGLE_USER -DFULL_BASE -DMULTIUSER -DNATIVE_ROOT -DNATIVE_ZFS -DNATIVE_DISK $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 $(OUT)/NativeLogin.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/native-login-guest.o $(OUT)/virtio.o $(OUT)/native-login.o $(ARCH)/kernel.ld
 	$(LD_LLD) -T $(ARCH)/kernel.ld -u swiftbsd_boot_files --gc-sections -o $@ $(filter %.o,$^)

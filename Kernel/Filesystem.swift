@@ -619,6 +619,9 @@ struct Filesystem {
                 }
                 #endif
                 if let i = BaseImage.lookup(index, name) { return imageChild(name, index: i) }
+                #if NATIVE_DISK
+                if let i = NativeFiles.lookup(index, name) { return imageChild(name, index: i) }
+                #endif
                 return nil
             }
             #if PACKAGES && XFCE
@@ -658,7 +661,23 @@ struct Filesystem {
                     return more
                 }
                 #if PACKAGES && XFCE
-                if more, let parent = mergedParent { Table.visitDisk(parent, body) }
+                if more, let parent = mergedParent {
+                    Table.visitDisk(parent) { name, node in
+                        more = body(name, node)
+                        return more
+                    }
+                }
+                #endif
+                #if NATIVE_DISK
+                if more {
+                    NativeFiles.visit(index) { name, child in
+                        #if PACKAGES && XFCE
+                        if let overlay, Table.access({ $0.diskChild(overlay, name) }) != nil { return true }
+                        #endif
+                        guard let node = imageChild(name, index: child) else { return false }
+                        return body(name, node)
+                    }
+                }
                 #endif
                 return
             }
@@ -1053,7 +1072,14 @@ struct Filesystem {
             if requested & 2 != 0 && mount == 4 && Filesystem.dataFailed { return 30 }
             #endif
             if let info = metadata {
-                if requested & 2 != 0 && mount != 4 { return 30 } // EROFS
+                if requested & 2 != 0 && mount != 4 {
+                    #if NATIVE_DISK
+                    guard let i = baseIndex, NativeFiles.editable(i, directory: directory != nil)
+                    else { return 30 }
+                    #else
+                    return 30 // EROFS
+                    #endif
+                }
                 let file = FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode)
                 return file.access(requested, user: uid, groups: groups, directory: directory != nil)
             }
@@ -3185,7 +3211,11 @@ struct Filesystem {
     // struct fid (20). A release image remains immutable for this boot.
     // The public generation rejects stale handles after a new mount. It
     // confers no authority: every consumer independently requires root.
+    #if NATIVE_DISK
+    static var rootType: UInt64 { NativeFiles.active ? (NativeFiles.zfs ? 222 : 53) : 143 }
+    #else
     static let rootType: UInt64 = 143
+    #endif
     private static let handleGeneration = cpu_random()
     private static let tmpFSID: UInt64 = 135 << 32 | 3 // matches statfs
 
@@ -3704,6 +3734,24 @@ struct Filesystem {
         let parent: Int
         if let writable = dir.writableParent { parent = writable }
         else {
+            #if NATIVE_DISK
+            if regular, whiteout == nil, let base = dir.baseIndex, NativeFiles.writable {
+                let leaf = name.bytes.span.extracting(0..<name.count)
+                #if PACKAGES && XFCE
+                let packageState = dir.mergedParent.map { DataVolume.accountParent($0) } == true &&
+                    DataVolume.Account(leaf, temporary: true) != nil
+                #else
+                let packageState = false
+                #endif
+                if !packageState {
+                    if let e = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(e) }
+                    guard uid < UInt32.max && groups.effective < UInt32.max else { return .error(22) }
+                    guard let index = NativeFiles.create(base, leaf, mode: mode & ~mask & 0o777,
+                                                         uid: uid, gid: groups.effective) else { return .error(5) }
+                    return .found(.base(index))
+                }
+            }
+            #endif
             #if PACKAGES && XFCE
             guard let candidate = dir.mergedParent else { return .error(30) }
             let leaf = name.bytes.span.extracting(0..<name.count)
@@ -4318,6 +4366,16 @@ struct Filesystem {
         }
         guard entry.size != 0 else { return 8 } // ENOEXEC
         if let error = entry.access(1, uid: uid, groups: groups) { return error }
+        #if NATIVE_DISK
+        if case .base(let i) = entry, NativeFiles.owns(i) {
+            return Table.access { table in
+                for slot in 0..<table.files.count {
+                    if let file = table.files[slot], file.node == entry && file.flags & 3 != 0 { return 26 }
+                }
+                return nil
+            }
+        }
+        #endif
         #if PACKAGES
         if case .temporary(let i) = entry {
             // Closing a writable descriptor need not release the shared
@@ -4575,6 +4633,10 @@ struct Filesystem {
             }
             if flags & 0x400 != 0, case .error(let e) = Table.resize(i, 0) { return .error(e) }
         }
+        #if NATIVE_DISK
+        if flags & 0x400 != 0, case .base(let i) = entry, NativeFiles.owns(i),
+           entry.size != 0, !NativeFiles.truncate(i, size: 0) { return .error(5) }
+        #endif
         #if STORAGE
         // A failed create or truncate must not consume a descriptor.
         guard Table.access({ $0.commitPending() }) else { return .error(5) }
@@ -4596,6 +4658,20 @@ struct Filesystem {
         if case .shm(let i) = node {
             return PosixSHM.access { $0.transfer(i, at: position, address: address, count: count, writing: true) }
         }
+        #if NATIVE_DISK
+        if case .base(let i) = node, NativeFiles.owns(i) {
+            if count == 0 { return .value(0) }
+            guard count <= Int.max, position >= 0 else { return .error(22) }
+            let offset = UInt64(position)
+            if !first && offset >= limit.bytes { return .value(0) }
+            guard limit.permits(offset + 1) else { return .error(27) }
+            let length = min(count, limit.bytes - offset)
+            return UserSpace.read(address, length) { bytes in
+                guard let n = NativeFiles.write(i, offset: offset, from: bytes) else { return .error(5) }
+                return .value(UInt64(n))
+            } ?? .error(14)
+        }
+        #endif
         guard case .temporary(let index) = node else { return .error(9) }
         if count == 0 { return .value(0) }
         guard count <= Int.max else { return .error(22) }
@@ -4738,6 +4814,18 @@ struct Filesystem {
             return PosixSHM.access { $0.transfer(i, at: file.offset, address: address, count: count, writing: false) }
         }
         guard count <= Int.max else { return .error(22) }
+        #if NATIVE_DISK
+        if case .base(let i) = file.node, NativeFiles.owns(i) {
+            let n = min(Int(count), max(0, Int(file.node.size) - file.offset))
+            if n == 0 { return .value(0) }
+            var result: Int?
+            guard UserSpace.write(address, UInt64(n), { output in
+                result = NativeFiles.read(i, offset: UInt64(file.offset), into: &output)
+            }) else { return .error(14) }
+            guard let result else { return .error(5) }
+            return .value(UInt64(result))
+        }
+        #endif
         func copy(_ source: Span<UInt8>) -> ResultCode {
             let n = min(Int(count), max(0, source.count - file.offset))
             if n == 0 { return .value(0) }
@@ -6685,6 +6773,14 @@ struct Filesystem {
             case .error(let e): return .error(e)
             case .found(let entry):
                 if entry.directory != nil { return .error(21) }
+                #if NATIVE_DISK
+                if case .base(let i) = entry, NativeFiles.owns(i) {
+                    if let e = entry.access(2, uid: uid, groups: groups, checkText: true) { return .error(e) }
+                    guard r.x1 <= Int.max else { return .error(22) }
+                    guard fileSize.permits(r.x1) else { return .error(27) }
+                    return NativeFiles.truncate(i, size: r.x1) ? .value(0) : .error(5)
+                }
+                #endif
                 guard let index = entry.temporaryIndex else { return .error(30) }
                 #if NETWORK && LOCAL_SOCKETS
                 if Table.withVolume({ $0[index].socket }) { return .error(22) }
@@ -6866,6 +6962,9 @@ struct Filesystem {
                 if !positioned { Table.access { $0.files[handle.slot]?.offset = next } }
                 return result
             case 95, 550: // fsync, fdatasync
+                #if NATIVE_DISK
+                if file.node.mount == 1 && NativeFiles.active && !VirtioBlock.flushRoot() { return .error(5) }
+                #endif
                 // Persistent snapshots include data and metadata together.
                 #if STORAGE
                 if file.node.mount == 4 && !Self.sync() { return .error(5) }
@@ -6876,6 +6975,13 @@ struct Filesystem {
                     guard file.flags & 3 == 2 else { return .error(22) }
                     return PosixSHM.access { $0.truncate(i, length: r.x1) }
                 }
+                #if NATIVE_DISK
+                if case .base(let i) = file.node, NativeFiles.owns(i) {
+                    guard file.flags & 3 != 0 && r.x1 <= Int.max else { return .error(22) }
+                    guard fileSize.permits(r.x1) else { return .error(27) }
+                    return NativeFiles.truncate(i, size: r.x1) ? .value(0) : .error(5)
+                }
+                #endif
                 guard let i = file.node.temporaryIndex, file.flags & 3 != 0 else { return .error(22) }
                 if r.x1 <= Int.max && file.node.mode & 0o170000 == 0o100000 && !fileSize.permits(r.x1) {
                     return .error(27)
@@ -7648,6 +7754,9 @@ extension Filesystem {
             guard node.mount == 1, let info = BaseImage.stat(index) else { return .error(45) }
             var empty = true
             BaseImage.visit(index) { _, _ in empty = false; return false }
+            #if NATIVE_DISK
+            if empty { NativeFiles.visit(index) { _, _ in empty = false; return false } }
+            #endif
             guard empty else { return .error(45) }
             var first = path.count
             while first > 0 {

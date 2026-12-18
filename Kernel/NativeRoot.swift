@@ -68,6 +68,12 @@ public func bootFiles(_ context: UInt64, _ sectors: UInt64, _ transfer: ReadBloc
             let size = bytes.count
             return ufs.read(file, offset: 0, into: &bytes) == size
         }
+        #if NATIVE_DISK
+        if result == 0 {
+            unsafe BootIdentity.sectors = sectors
+            unsafe BootIdentity.fsid = ufs.fsid
+        }
+        #endif
         return result == 0 ? 10 : result
     }
     #if NATIVE_ZFS
@@ -75,6 +81,12 @@ public func bootFiles(_ context: UInt64, _ sectors: UInt64, _ transfer: ReadBloc
         let result = populate { path, bytes in
             pool.readExact(path, into: &bytes, read: { disk.read($0, into: &$1) })
         }
+        #if NATIVE_DISK
+        if result == 0 {
+            unsafe BootIdentity.sectors = sectors
+            unsafe BootIdentity.zfs = pool.identity
+        }
+        #endif
         return result == 0 ? 11 : result
     }
     #endif
