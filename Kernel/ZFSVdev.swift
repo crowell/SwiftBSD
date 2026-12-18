@@ -1,5 +1,5 @@
-// Read-only, single-disk OpenZFS vdev. All sectors are 512 bytes and
-// relative to the partition. Only these routines issue disk requests.
+// Single-disk OpenZFS vdev. All sectors are 512 bytes and
+// relative to the partition. ZFSIntent handles intent log sectors.
 typealias ZFSRead = (UInt64, inout MutableSpan<UInt8>) -> Bool
 typealias ZFSBuffer = InlineArray<131072, UInt8>
 
@@ -70,12 +70,15 @@ struct ZFSPointer {
 
 struct ZFSVdev {
     let poolGUID: UInt64
-    private let diskGUID: UInt64
-    private let ashift: Int
-    private let allocationSectors: UInt64
+    let diskGUID: UInt64
+    let ashift: Int
+    let allocationSectors: UInt64
+    let msArray, msShift: UInt64
+    private let exported: Bool
+    private(set) var clean = false
     private let configTXG: UInt64
     private(set) var txg: UInt64 = 0
-    private var timestamp: UInt64 = 0
+    private(set) var timestamp: UInt64 = 0
     private(set) var root: ZFSPointer?
 
     private init?(_ label: Span<UInt8>, sectors: UInt64) {
@@ -104,6 +107,9 @@ struct ZFSVdev {
         ashift = Int(shift)
         allocationSectors = size / 512
         configTXG = tx
+        exported = state == 1
+        msArray = ZFSConfig.number(vdev, "metaslab_array") ?? 0
+        msShift = ZFSConfig.number(vdev, "metaslab_shift") ?? 0
     }
 
     // Read at most a single ZFS record, in transfers small enough for
@@ -125,6 +131,7 @@ struct ZFSVdev {
         let size = sectors & ~511
         guard size > 9216, size <= UInt64.max / 512 else { return nil }
         var selected: Self?
+        var agreeing = 0
         var block = ZFSBuffer(repeating: 0)
         for index in 0..<4 {
             let base = index < 2 ? UInt64(index * 512) : size - UInt64((4 - index) * 512)
@@ -153,11 +160,25 @@ struct ZFSVdev {
                 candidate.timestamp = time
                 candidate.root = ZFSPointer(ub, 40)
             }
+            // Reject write access unless all four exported labels agree
+            // on both the allocator geometry and the current MOS.
+            if candidate.exported, candidate.txg > 0 {
+                if let old = selected, old.txg == candidate.txg,
+                   old.allocationSectors == candidate.allocationSectors,
+                   old.msArray == candidate.msArray, old.msShift == candidate.msShift,
+                   old.configTXG == candidate.configTXG,
+                   let a = old.root, let b = candidate.root, a.raw.span.zfsEquals(b.raw.span) {
+                    agreeing += 1
+                } else {
+                    agreeing = 1
+                }
+            }
             if candidate.txg > (selected?.txg ?? 0) ||
                (candidate.txg == selected?.txg && candidate.timestamp > (selected?.timestamp ?? 0)) {
                 selected = candidate
             }
         }
+        selected?.clean = agreeing == 4
         return selected
     }
 

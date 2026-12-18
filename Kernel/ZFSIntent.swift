@@ -1,0 +1,325 @@
+// A bounded OpenZFS ZIL writer for an exclusively owned, exported pool.
+// Never change an existing record or a committed DMU block. The header
+// points to a 4 KiB log block already allocated by OpenZFS. We link it
+// once to an 8 KiB-per-record chain, with a zero tail. OpenZFS claims
+// allocations born after the uberblock TXG when it imports the pool.
+// SwiftBSD validates the chain on every open and overlays its operations
+// until OpenZFS commits them. There is no allocator or log recycling here.
+private typealias ZILBlock = InlineArray<8192, UInt8>
+
+extension Span where Element == UInt8 {
+    var zfsZero: Bool {
+        for i in 0..<count where self[i] != 0 { return false }
+        return true
+    }
+}
+
+private extension InlineArray where Element == UInt8 {
+    mutating func put(_ offset: Int, _ value: UInt64) {
+        for i in 0..<8 { self[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+}
+
+struct ZFSIntent {
+    struct Creation {
+        let mode, uid, gid, time: UInt64
+    }
+
+    private struct Record {
+        // For TX_CREATE, offset identifies the containing directory.
+        var kind: UInt64 = 0
+        var object: UInt64 = 0
+        var offset: UInt64 = 0
+        var length: UInt64 = 0
+    }
+
+    private var enabled = false
+    private var headed = false
+    private var head: UInt64 = 0
+    private var start: UInt64 = 0
+    private var guid0: UInt64 = 0
+    private var guid1: UInt64 = 0
+    private var dataset: UInt64 = 0
+    private var sequence: UInt64 = 0
+    private var txg: UInt64 = 0
+    private var records = InlineArray<1024, Record>(repeating: Record())
+    private var count = 0
+    var writable: Bool { enabled && count < records.count }
+
+    // In the log spacemap each double-word extent uses 512-byte units
+    // relative to its vdev. Reject any touch of our candidate metaslab,
+    // even a free, and any unrecognized or incomplete encoding.
+    private static func below(_ first: UInt64, log: ZFSNode, on disk: ZFSVdev,
+                              cache: inout ZFSCache, read: ZFSRead) -> Bool {
+        guard log.type == 8, log.raw[4] == 7, log.bonusSize >= 24,
+              log.blockSize > 0, log.lastBlock == 0 else { return false }
+        let length = log.raw.span.zfs64(log.bonus + 8)
+        var block = ZFSBuffer(repeating: 0)
+        guard length <= UInt64(log.blockSize), length % 8 == 0,
+              log.load(0, on: disk, into: &block, cache: &cache, read: read) else { return false }
+        var i = 0
+        while i < Int(length) {
+            let word = block.span.zfs64(i)
+            i += 8
+            if word >> 62 == 2 { continue } // SM_DEBUG
+            guard word >> 62 == 3, word & 0xff_ffff == 0, i < Int(length) else { return false }
+            let start = block.span.zfs64(i) & 0x7fff_ffff_ffff_ffff
+            let size = ((word >> 24) & 0xf_ffff_ffff) + 1
+            guard start < first, size <= first - start else { return false }
+            i += 8
+        }
+        return true
+    }
+
+    // A zero entry in the metaslab array means no persistent space map.
+    // Check the log spacemap ZAP as well, or there could still be
+    // outstanding allocation records. Use only a complete final metaslab.
+    private static func pristine(_ mos: ZFSNode, on disk: ZFSVdev, cache: inout ZFSCache,
+                                 read: ZFSRead) -> UInt64? {
+        var buf = ZFSBuffer(repeating: 0)
+        guard (24...34).contains(disk.msShift), disk.msArray > 0,
+              let directory = mos.object(1, on: disk, cache: &cache, read: read),
+              let id = directory.value("com.delphix:log_spacemap_zap", on: disk, cache: &cache, read: read),
+              let zap = mos.object(id, on: disk, cache: &cache, read: read),
+              zap.type == 196, zap.lastBlock == 0,
+              zap.load(0, on: disk, into: &buf, cache: &cache, read: read),
+              buf.span.zfs64(0) == 0x8000_0000_0000_0003,
+              zap.blockSize <= 4096,
+              let maps = mos.object(disk.msArray, on: disk, cache: &cache, read: read),
+              maps.type == 2, maps.lastBlock == 0,
+              maps.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
+        let shift = disk.msShift - 9
+        let slabs = disk.allocationSectors >> shift
+        guard slabs >= 2, slabs <= UInt64(maps.blockSize / 8),
+              buf.span.zfs64(Int(slabs - 1) * 8) == 0 else { return nil }
+        let first = (slabs - 1) << shift
+        guard zap.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return nil }
+        for i in stride(from: 64, to: zap.blockSize, by: 64) where buf[i + 14] != 0 {
+            guard let log = mos.object(buf.span.zfs64(i), on: disk, cache: &cache, read: read),
+                  below(first, log: log, on: disk, cache: &cache, read: read) else { return nil }
+        }
+        return first
+    }
+
+    mutating func open(_ root: ZFSPointer, dataset id: UInt64, mos: ZFSNode,
+                       on disk: ZFSVdev, cache: inout ZFSCache, read: ZFSRead) -> Bool {
+        var objectSet = ZFSBuffer(repeating: 0)
+        guard disk.fetch(root, type: 11, level: 0, into: &objectSet, read: read) else { return false }
+        let bp = objectSet.span.extracting(528..<656)
+        // Only single-DVA, little-endian, uncompressed ZILOG2 log heads.
+        guard bp.zfs64(0) == 8, bp.zfs64(48) == 0x8009_0902_0007_0007,
+              bp.extracting(16..<48).zfsZero, bp.extracting(56..<80).zfsZero,
+              bp.zfs64(80) > 0, bp.zfs64(80) <= disk.txg, bp.zfs64(88) == 0,
+              bp.zfs64(112) == id, bp.zfs64(120) > 0, bp.zfs64(120) < UInt64.max - 2048,
+              disk.txg < UInt64.max, disk.allocationSectors >= 8, disk.ashift <= 12,
+              bp.zfs64(8) <= disk.allocationSectors - 8, bp.zfs64(8) % 8 == 0,
+              objectSet.span.extracting(512..<528).zfsZero,
+              objectSet.span.extracting(656..<704).zfsZero else { return true }
+        head = bp.zfs64(8)
+        guid0 = bp.zfs64(96)
+        guid1 = bp.zfs64(104)
+        dataset = id
+        sequence = bp.zfs64(120)
+        txg = disk.txg + 1
+        var buf = ZILBlock(repeating: 0)
+        guard load(-1, into: &buf, read: read) else { return false }
+        let empty = buf.span.zfsZero
+        // OpenZFS can reuse an old block with a different chain verifier.
+        // Do not write to it or attempt replay of a foreign log.
+        if !empty && (buf.span.zfs64(104) != guid0 || buf.span.zfs64(112) != guid1) { return true }
+        guard let first = Self.pristine(mos, on: disk, cache: &cache, read: read),
+              head + 8 <= first else { return empty }
+        start = first
+        enabled = disk.clean
+        if empty { return true }
+        guard valid(-1, block: &buf), buf.span.zfs64(136) == 184 else { return false }
+        headed = true
+        while count <= records.count {
+            guard load(count, into: &buf, read: read) else { return false }
+            if buf.span.zfsZero { return true }
+            guard count < records.count, valid(count, block: &buf),
+                  let event = decode(count, buf.span) else { return false }
+            records[count] = event
+            count += 1
+        }
+        return false
+    }
+
+    // Index -1 is the existing head. Every other offset is derived from
+    // validated pool geometry, never from an uncommitted next-block DVA.
+    private func sector(_ index: Int) -> UInt64 {
+        8192 + (index < 0 ? head : start + UInt64(index) * 16)
+    }
+
+    private func load(_ index: Int, into buf: inout ZILBlock, read: ZFSRead) -> Bool {
+        var bytes = buf.mutableSpan._consumingExtracting(0..<(index < 0 ? 4096 : 8192))
+        return read(sector(index), &bytes)
+    }
+
+    private func verifier(_ index: Int, at offset: Int, in buf: inout ZILBlock) {
+        buf.put(offset, guid0)
+        buf.put(offset + 8, guid1)
+        buf.put(offset + 16, dataset)
+        buf.put(offset + 24, sequence + UInt64(index + 1))
+    }
+
+    private func link(_ index: Int, into buf: inout ZILBlock) {
+        buf.put(8, 16)
+        buf.put(16, sector(index + 1) - 8192)
+        buf.put(56, 0x8009_0902_000f_000f)
+        buf.put(88, txg)
+        verifier(index + 1, at: 104, in: &buf)
+        buf.put(144, 0x0210_da7a_b10c_7a11)
+    }
+
+    // zio_checksum.c rounds zc_nused up to ZIL_MIN_BLKSZ and substitutes
+    // the current block's verifier for zec_cksum before Fletcher-4.
+    private func seal(_ index: Int, block: inout ZILBlock) {
+        verifier(index, at: 152, in: &block)
+        let size = block.span.zfs64(136) <= 4096 ? 4096 : 8192
+        let (a, b, c, d) = ZFSBlock.fletcher4(block.span.extracting(0..<size))
+        block.put(152, a)
+        block.put(160, b)
+        block.put(168, c)
+        block.put(176, d)
+    }
+
+    private func valid(_ index: Int, block: inout ZILBlock) -> Bool {
+        let used = block.span.zfs64(136)
+        guard used >= 184, used <= (index < 0 ? 4096 : 8192),
+              block.span.extracting(Int(used)..<8192).zfsZero else { return false }
+        var expected = ZILBlock(repeating: 0)
+        link(index, into: &expected)
+        expected.put(136, used)
+        for i in 152..<184 { expected[i] = block[i] }
+        seal(index, block: &block)
+        return block.span.extracting(0..<184).zfsEquals(expected.span.extracting(0..<184))
+    }
+
+    private func decode(_ index: Int, _ data: Span<UInt8>) -> Record? {
+        let used = data.zfs64(136), kind = data.zfs64(184)
+        guard used >= 240, data.zfs64(192) == used - 184, data.zfs64(200) == txg,
+              data.zfs64(208) == UInt64(index + 1), data.zfs64(216) > 0 else { return nil }
+        let a = data.zfs64(216), b = data.zfs64(224), n = data.zfs64(232)
+        if kind == 1 {
+            guard used > 288, used <= 544, b > 0, n & ~0o777 == 0o100000,
+                  data.zfs64(256) == txg, data.zfs64(272) == 0, data.zfs64(280) == 0 else { return nil }
+            var end = 288
+            while end < Int(used) && data[end] != 0 && data[end] != 47 { end += 1 }
+            guard end > 288, end < Int(used), data.extracting(end..<Int(used)).zfsZero else { return nil }
+            return Record(kind: kind, object: b, offset: a, length: UInt64(end - 288))
+        }
+        guard b <= UInt64(Int64.max) else { return nil }
+        if kind == 9 {
+            guard n > 0, n <= 4096, n <= UInt64(Int64.max) - b,
+                  used == 376 + ((n + 7) & ~7), data.extracting(240..<376).zfsZero else { return nil }
+        } else if kind != 10 || used != 240 || n != 0 { return nil }
+        return Record(kind: kind, object: a, offset: b, length: n)
+    }
+
+    // Append only to the checked blank tail and leave a blank successor.
+    // After any uncertain result disable writes until a fresh open.
+    private func commit(_ index: Int, block: inout ZILBlock, read: ZFSRead,
+                        write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+        link(index, into: &block)
+        seal(index, block: &block)
+        var buf = ZILBlock(repeating: 0)
+        return load(index + 1, into: &buf, read: read) && buf.span.zfsZero &&
+               load(index, into: &buf, read: read) && buf.span.zfsZero &&
+               write(sector(index), block.span.extracting(0..<(index < 0 ? 4096 : 8192))) && flush() &&
+               load(index, into: &buf, read: read) && buf.span.zfsEquals(block.span)
+    }
+
+    mutating func append(_ object: UInt64, at offset: UInt64, bytes: Span<UInt8>, create: Creation? = nil,
+                         read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+        guard writable, object > 0, bytes.count <= 4096 else { return false }
+        let n = UInt64(bytes.count)
+        var block = ZILBlock(repeating: 0)
+        if let create {
+            guard n > 0 && n <= 255 else { return false }
+            block.put(136, 288 + ((n + 8) & ~7))
+            block.put(184, 1)
+            block.put(216, offset)
+            block.put(224, object)
+            block.put(232, create.mode)
+            block.put(240, create.uid)
+            block.put(248, create.gid)
+            block.put(256, txg)
+            block.put(264, create.time)
+            for i in 0..<bytes.count { block[288 + i] = bytes[i] }
+        } else {
+            block.put(136, n == 0 ? 240 : 376 + ((n + 7) & ~7))
+            block.put(184, n == 0 ? 10 : 9)
+            block.put(216, object)
+            block.put(224, offset)
+            block.put(232, n)
+            for i in 0..<bytes.count { block[376 + i] = bytes[i] }
+        }
+        block.put(192, block.span.zfs64(136) - 184)
+        block.put(200, txg)
+        block.put(208, UInt64(count + 1))
+        guard let event = decode(count, block.span) else { return false }
+        enabled = false
+        if !headed {
+            var first = ZILBlock(repeating: 0)
+            first.put(136, 184)
+            guard commit(-1, block: &first, read: read, write: write, flush: flush) else { return false }
+            headed = true
+        }
+        guard commit(count, block: &block, read: read, write: write, flush: flush) else { return false }
+        records[count] = event
+        count += 1
+        enabled = true
+        return true
+    }
+
+    func size(_ object: UInt64, base: UInt64) -> UInt64 {
+        var current = base
+        for i in 0..<count where records[i].object == object {
+            let op = records[i]
+            if op.kind == 10 { current = op.offset }
+            if op.kind == 9 { current = max(current, op.offset + op.length) }
+        }
+        return current
+    }
+
+    func overlay(_ object: UInt64, offset: UInt64, count n: Int, into bytes: inout MutableSpan<UInt8>,
+                 read: ZFSRead) -> Bool {
+        let end = offset + UInt64(n)
+        var block = ZILBlock(repeating: 0)
+        for i in 0..<count where records[i].object == object {
+            let op = records[i]
+            let low = max(offset, op.offset)
+            if low >= end { continue }
+            if op.kind == 10 {
+                for j in Int(low - offset)..<n { bytes[j] = 0 }
+            } else if op.kind == 9 {
+                let high = min(end, op.offset + op.length)
+                if high <= low { continue }
+                guard load(i, into: &block, read: read), valid(i, block: &block) else { return false }
+                for j in 0..<Int(high - low) {
+                    bytes[Int(low - offset) + j] = block[376 + Int(low - op.offset) + j]
+                }
+            }
+        }
+        return true
+    }
+
+    func created(_ object: UInt64) -> Bool {
+        for i in 0..<count where records[i].object == object && records[i].kind == 1 { return true }
+        return false
+    }
+
+    func visit(_ parent: UInt64, read: ZFSRead, _ body: (Span<UInt8>, UInt64, Creation) -> Bool) -> Bool {
+        var block = ZILBlock(repeating: 0)
+        for i in 0..<count where records[i].kind == 1 && records[i].offset == parent {
+            guard load(i, into: &block, read: read), valid(i, block: &block) else { return false }
+            let info = Creation(mode: block.span.zfs64(232), uid: block.span.zfs64(240),
+                                gid: block.span.zfs64(248), time: block.span.zfs64(264))
+            if !body(block.span.extracting(288..<(288 + Int(records[i].length))), records[i].object, info) {
+                break
+            }
+        }
+        return true
+    }
+}

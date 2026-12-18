@@ -96,6 +96,12 @@ enum ZFSBlock {
     static func checksum(_ kind: UInt8, _ bytes: Span<UInt8>, _ expected: Span<UInt8>) -> Bool {
         if kind == 8 { return sha256(bytes, matches: expected) }
         guard kind == 7, expected.count == 32, bytes.count % 4 == 0 else { return false }
+        let (a, b, c, d) = fletcher4(bytes)
+        return a == expected.zfs64(0) && b == expected.zfs64(8) &&
+               c == expected.zfs64(16) && d == expected.zfs64(24)
+    }
+
+    static func fletcher4(_ bytes: Span<UInt8>) -> (UInt64, UInt64, UInt64, UInt64) {
         var a: UInt64 = 0, b: UInt64 = 0, c: UInt64 = 0, d: UInt64 = 0
         for i in stride(from: 0, to: bytes.count, by: 4) {
             a &+= UInt64(bytes.zfs32(i))
@@ -103,8 +109,7 @@ enum ZFSBlock {
             c &+= b
             d &+= c
         }
-        return a == expected.zfs64(0) && b == expected.zfs64(8) &&
-               c == expected.zfs64(16) && d == expected.zfs64(24)
+        return (a, b, c, d)
     }
 
     private static func length(_ base: Int, _ input: Span<UInt8>, _ i: inout Int) -> Int? {
