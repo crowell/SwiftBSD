@@ -135,20 +135,23 @@ enum Mounts {
             address = r.x0
         default: return nil
         }
-        let usage = fs.temporaryUsage
+        // Directory walks call fstatfs for each open. Skip the mutable
+        // inode scans unless the result includes that particular mount.
+        let empty = (used: 0, capacity: 0, slotBytes: 0)
+        let usage = first != 4 && first + records > 3 ? fs.temporaryUsage : empty
         #if STORAGE
-        let disk = fs.dataUsage
+        let disk = first <= 4 && first + records > 4 && fixed >= 4 ? fs.dataUsage : empty
         #endif
         guard UserSpace.write(address, records * recordSize, { bytes in
             bytes.update(repeating: 0)
             for i in 0..<records {
+                let ordinal = first + i
+                let id = r.x8 == 557 && ordinal > fixed ? Filesystem.mountNumber(ordinal - fixed - 1) : ordinal
                 #if STORAGE
-                let current = first + i == 4 ? disk : usage
+                let current = id == 4 ? disk : usage
                 #else
                 let current = usage
                 #endif
-                let ordinal = first + i
-                let id = r.x8 == 557 && ordinal > fixed ? Filesystem.mountNumber(ordinal - fixed - 1) : ordinal
                 encode(id, usage: current, into: &bytes, at: Int(i * recordSize))
             }
         }) else { return .error(14) }

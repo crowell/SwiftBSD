@@ -27,7 +27,12 @@ struct Filesystem {
         guard uid == 0 else { return .error(1) }
         return handle == 1 ? .value(1) : .error(70)
     }
-    var temporaryUsage = (used: 2, capacity: 32, slotBytes: 65536)
+    var expectUsage = false
+    var used = 2
+    var temporaryUsage: (used: Int, capacity: Int, slotBytes: Int) {
+        precondition(expectUsage)
+        return (used, 32, 65536)
+    }
     func mountID(path: UInt64, uid: UInt64) -> ResultCode {
         if path == 0 { return .error(14) }
         if path == 4 && uid != 0 { return .error(13) }
@@ -82,6 +87,7 @@ struct StatFSTests {
         precondition(call(557, 8, 2343, 1) == .value(0))
         precondition(call(557, 8, 4687, 2) == .value(1))
         precondition(word(dev) == 0xaaaa_aaaa_aaaa_aaaa)
+        fs.expectUsage = true
         precondition(call(557, 8, 7032, 1) == .value(3))
         precondition(word(tmp + 2344) == 0xaaaa_aaaa_aaaa_aaaa)
         precondition(word(root) == (143 << 32 | 0x20140518))
@@ -100,9 +106,10 @@ struct StatFSTests {
         precondition(word(tmp + 16) == 65536 && word(tmp + 32) == 32)
         precondition(word(tmp + 40) == 30 && word(tmp + 48) == 30)
         precondition(word(tmp + 56) == 33 && word(tmp + 64) == 30)
-        fs.temporaryUsage.used = 32
+        fs.used = 32
         precondition(call(555, 3, 8) == .value(0))
         precondition(word(root + 40) == 0 && word(root + 64) == 0)
+        fs.expectUsage = false
         precondition(call(556, 1, 8) == .value(0) && text(root + 1320) == "/dev")
         precondition(call(555, 4, 8) == .error(13))
         precondition(call(555, 5, 8) == .error(2))
@@ -112,6 +119,7 @@ struct StatFSTests {
         precondition(call(556, 1, .max) == .error(14))
         precondition(call(557, 8, 7032, 3) == .error(22))
         precondition(call(557, 8, .max, 1) == .error(22))
+        fs.expectUsage = true
         precondition(call(557, 2000, 7032, 1) == .error(14))
         print("FreeBSD statfs tests passed")
     }

@@ -152,6 +152,7 @@ def test_large(root, pool):
                 subprocess.run([pool, path, "--mapped-growth"], check=True)
                 subprocess.run([pool, path, "--stream"], check=True)
                 subprocess.run([pool, path, "--tail"], check=True)
+                subprocess.run([pool, path, "--mirror"], check=True)
             test_hardlinks(path, b"SBSDBNK7", 131040, pool)
         if gib == 64:
             test_pool(path, b"SBSDBNK7", 131040)

@@ -116,8 +116,30 @@ struct DataVolume {
         parts[(index - Self.slots.lowerBound) / 128].banks = 0
     }
 
+    // Package queries can ask for fstatfs thousands of times while
+    // traversing an unchanged volume. Count inodes and blocks together.
+    // Open or mapped unlinked files can lose their last reference without
+    // changing the directory, so do not cache while any remain charged.
+    private var totals: (files: Int, blocks: Int)?
+
+    mutating func usage(_ files: FileView) -> (files: Int, blocks: Int) {
+        if let totals { return totals }
+        var count = 0, blocks = 0
+        var stable = true
+        for i in active {
+            let entry = files[i]
+            if entry.reusable(i) { continue }
+            if entry.links == 0 { stable = false }
+            count += 1
+            blocks += PackagePool.count(entry.size)
+        }
+        if stable { totals = (count, blocks) }
+        return (count, blocks)
+    }
+
     mutating func changed(_ index: Int) {
         precondition(Self.slots.contains(index))
+        totals = nil
         if Self.expanded { invalidateDirectory(index) }
         end = max(end, index + 1)
         dirty = true
@@ -214,9 +236,31 @@ struct DataVolume {
         return table
     }()
 
+    #if PACKAGES && XFCE
+    // Slicing-by-four for the IEEE CRC32 used by every v7 payload.
+    // Each table applies one further zero byte to the previous remainder.
+    private static let slices: InlineArray<768, UInt32> = {
+        var result = InlineArray<768, UInt32>(repeating: 0)
+        for i in 0..<768 {
+            let r = i < 256 ? table[i] : result[i - 256]
+            result[i] = (r >> 8) ^ table[Int(r & 255)]
+        }
+        return result
+    }()
+    #endif
+
     private static func crc(_ data: Span<UInt8>, after checksum: UInt64 = 0) -> UInt64 {
         var n = ~UInt32(checksum)
-        for i in 0..<data.count { n = (n >> 8) ^ table[Int((n ^ UInt32(data[i])) & 255)] }
+        var offset = 0
+        #if PACKAGES && XFCE
+        while data.count - offset >= 4 {
+            let word = n ^ UInt32(littleEndian: data.bytes.load(fromByteOffset: offset, as: UInt32.self))
+            n = slices[512 + Int(word & 255)] ^ slices[256 + Int((word >> 8) & 255)] ^
+                slices[Int((word >> 16) & 255)] ^ table[Int(word >> 24)]
+            offset += 4
+        }
+        #endif
+        for i in offset..<data.count { n = (n >> 8) ^ table[Int((n ^ UInt32(data[i])) & 255)] }
         return UInt64(~n)
     }
 
@@ -285,6 +329,9 @@ struct DataVolume {
                     end = i + 1
                     if files[i].extent >= 0 { pool.claim(i, files[i].run) }
                 }
+                #endif
+                #if PACKAGES && XFCE
+                totals = nil
                 #endif
                 bank = start
                 generation = candidate.generation
@@ -361,7 +408,13 @@ struct DataVolume {
     // silently redirect writes.
     static func same(_ a: Span<UInt8>, _ b: Span<UInt8>) -> Bool {
         guard a.count == b.count else { return false }
-        for i in 0..<a.count where a[i] != b[i] { return false }
+        var offset = 0
+        while a.count - offset >= 8 {
+            if a.bytes.load(fromByteOffset: offset, as: UInt64.self) !=
+                b.bytes.load(fromByteOffset: offset, as: UInt64.self) { return false }
+            offset += 8
+        }
+        for i in offset..<a.count where a[i] != b[i] { return false }
         return true
     }
 
@@ -758,6 +811,16 @@ struct DataVolume {
         return true
     }
 
+    // A cold mount has no trusted mirror bits. Read the inactive block
+    // before rewriting it and reuse it only after a complete comparison,
+    // including the sector padding. Never trust a stale directory or CRC.
+    private static func mirror(_ sector: UInt64, _ source: Span<UInt8>) -> Bool {
+        var existing = Block(repeating: 0)
+        var part = existing.mutableSpan._consumingExtracting(0..<source.count)
+        guard VirtioBlock.read(sector, into: &part) else { return false }
+        return same(part.span, source) || VirtioBlock.write(sector, from: source)
+    }
+
     // Refill the cache or copy an unchanged nonresident file across banks.
     // Always validate the complete payload before publishing the new copy.
     private mutating func transfer(_ i: Int, _ size: Int, caching first: Int,
@@ -780,7 +843,10 @@ struct DataVolume {
                 pool.blocks[first + n].checksum = sum
                 pool.blocks[first + n].banks = place.mirrored ? 3 : bank == 1 ? 1 : 2
             } else {
-                guard VirtioBlock.write(Self.location(start, Int(place.planned) + n), from: part.span) else { return false }
+                let target = Self.location(start, Int(place.planned) + n)
+                if place.first == place.planned {
+                    guard Self.mirror(target, part.span) else { return false }
+                } else if !VirtioBlock.write(target, from: part.span) { return false }
             }
         }
         if start != 0 { store.saved[i].mirrored = place.first == place.planned }

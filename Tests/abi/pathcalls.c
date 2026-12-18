@@ -52,6 +52,34 @@ main(void)
     CHECK(a >= 0 && b >= 0 && sub >= 0);
 
     CHECK(symlinkat("../a", sub, "link") == 0);
+
+    // FreeBSD cp -Rn opens its destination with O_SEARCH and confines
+    // lookups and creates beneath it. A link can stay within the original
+    // destination, but must not escape a more restrictive dirfd.
+    int dest = open(root, O_DIRECTORY | O_SEARCH);
+    struct stat st;
+    CHECK(dest >= 0);
+    CHECK(fstatat(dest, "sub", &st, AT_RESOLVE_BENEATH | AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISDIR(st.st_mode));
+    int copy = openat(dest, "sub/copy", O_CREAT | O_TRUNC | O_WRONLY | O_RESOLVE_BENEATH, 0600);
+    CHECK(copy >= 0 && write(copy, "ok", 2) == 2 && close(copy) == 0);
+    CHECK(fstatat(dest, "sub/copy", &st, AT_RESOLVE_BENEATH) == 0 && st.st_size == 2);
+    CHECK(faccessat(dest, "sub/copy", R_OK, AT_RESOLVE_BENEATH) == 0);
+    CHECK(fchmodat(dest, "sub/copy", 0644, AT_RESOLVE_BENEATH) == 0);
+    CHECK(fstatat(dest, "sub/link", &st, AT_RESOLVE_BENEATH) == 0 && S_ISREG(st.st_mode));
+    CHECK(fstatat(sub, "link", &st, AT_RESOLVE_BENEATH | AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISLNK(st.st_mode));
+    CHECK(fstatat(sub, "link", &st, AT_RESOLVE_BENEATH) == -1 && errno == ENOTCAPABLE);
+    CHECK(faccessat(sub, "../a", R_OK, AT_RESOLVE_BENEATH) == -1 && errno == ENOTCAPABLE);
+    CHECK(fchmodat(sub, "../a", 0644, AT_RESOLVE_BENEATH) == -1 && errno == ENOTCAPABLE);
+    CHECK(openat(sub, "link", O_WRONLY | O_TRUNC | O_RESOLVE_BENEATH) == -1 &&
+        errno == ENOTCAPABLE);
+    CHECK(openat(dest, root, O_DIRECTORY | O_RESOLVE_BENEATH) == -1 && errno == ENOTCAPABLE);
+    CHECK(symlinkat("/tmp/pathcalls/a", sub, "absolute") == 0);
+    CHECK(openat(dest, "sub/absolute", O_RDONLY | O_RESOLVE_BENEATH) == -1 &&
+        errno == ENOTCAPABLE);
+    CHECK(unlinkat(dest, "sub/absolute", AT_RESOLVE_BENEATH) == 0);
+    CHECK(unlinkat(dest, "sub/copy", AT_RESOLVE_BENEATH) == 0 && close(dest) == 0);
     CHECK(syscall(SYS___realpathat, sub, "./link", buf, sizeof(buf), 0) == 0);
     CHECK(strcmp(buf, "/tmp/pathcalls/a") == 0);
     CHECK(syscall(SYS___realpathat, dir, "a", buf, (size_t)1, 0) == -1 && errno == EINVAL);

@@ -181,6 +181,21 @@ struct PackagePoolTests {
         precondition(links("/tmp") == 129 && fs.temporaryUsage.used == 127)
         precondition(fs.dataUsage.used == 3 && fs.dataUsage.capacity == 131040)
 
+        // Statfs counts unlinked files until the last descriptor and
+        // mapping disappear. Neither release needs a metadata change.
+        precondition(Filesystem.usedBlocks == 0)
+        precondition(call(5, path("/data/count"), 0x202, 0o600) == .value(3))
+        precondition(fs.dataUsage.used == 4 && Filesystem.usedBlocks == 0)
+        precondition(call(476, 3, 256, 1, 65536) == .value(1))
+        precondition(fs.dataUsage.used == 4 && Filesystem.usedBlocks == 2)
+        UserSpace.pinned = fs.packageFile(3)!.index
+        precondition(call(10, path("/data/count")) == .value(0))
+        precondition(fs.dataUsage.used == 4 && Filesystem.usedBlocks == 2)
+        precondition(call(6, 3) == .value(0))
+        precondition(fs.dataUsage.used == 4 && Filesystem.usedBlocks == 2)
+        UserSpace.pinned = nil
+        precondition(fs.dataUsage.used == 3 && Filesystem.usedBlocks == 0)
+
         // A file stays resident while mapped. Require more than twice
         // the entire cache, with a different marker in each short tail.
         let end = UInt64(7 * DataVolume.slotBytes + 13)
@@ -475,6 +490,45 @@ struct PackagePoolTests {
         print("v7 direct I/O, append, truncate, cold restore and CRC fallback passed")
     }
 
+    private static func coldMirror() {
+        let size = DataVolume.slotBytes + 1
+        checkVolume { disk, files, bytes in
+            files[35].name = TemporaryFile.Name("two".utf8Span.span)
+            files[35].parent = -4
+            precondition(disk.resize(35, size, &files, bytes) == nil)
+            files[35].size = size
+            let base = DataVolume.offset(files[35].backing(35))
+            bytes[base] = 0x21
+            bytes[base + size - 1] = 0x22
+            for _ in 0..<2 {
+                disk.changed(35)
+                precondition(disk.commit(files, bytes))
+            }
+        }
+        // Both banks now have the same payload. A cold commit still
+        // publishes a directory and two headers but no payload sectors.
+        checkVolume { disk, files, bytes in
+            disk.changed(35)
+            VirtioBlock.transferred = 0
+            precondition(disk.commit(files, bytes))
+            precondition(VirtioBlock.transferred == 6 * 512)
+        }
+        // Alter one byte of the inactive bank. The directory and CRCs
+        // still match, so only a byte comparison detects this damage.
+        let directory = VirtioBlock.writes[2]!
+        let first = directory.span.littleWord(at: 3 * 512 + 48)
+        let tail = 2 + UInt64(DataVolume.records) + (first + 1) * 128
+        VirtioBlock.writes[tail]![0] ^= 1
+        checkVolume { disk, files, bytes in
+            disk.changed(35)
+            VirtioBlock.transferred = 0
+            precondition(disk.commit(files, bytes))
+            precondition(VirtioBlock.transferred == 7 * 512)
+            precondition(VirtioBlock.writes[tail]![0] == 0x22)
+        }
+        print("Expanded v7 cold mirror reuse and damaged sector repair passed")
+    }
+
     private static func directoryTail() {
         checkVolume { disk, files, bytes in
             // The first chunk changes length across a sparse gap. On
@@ -541,7 +595,8 @@ struct PackagePoolTests {
     static func main() throws {
         let path = URL(fileURLWithPath: CommandLine.arguments[1])
         VirtioBlock.fixture = try Data(contentsOf: path, options: .alwaysMapped)
-        if CommandLine.arguments.last == "--tail" { directoryTail() }
+        if CommandLine.arguments.last == "--mirror" { coldMirror() }
+        else if CommandLine.arguments.last == "--tail" { directoryTail() }
         else if CommandLine.arguments.last == "--stream" { streaming() }
         else if DataVolume.expanded { expanded() }
         else { legacy() }

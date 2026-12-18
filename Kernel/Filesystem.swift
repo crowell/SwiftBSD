@@ -2822,13 +2822,7 @@ struct Filesystem {
 
     #if PACKAGES && XFCE
     static var usedBlocks: Int {
-        Table.access { table in
-            var used = 0
-            for i in table.disk.active where !table.volume[i].reusable(i) {
-                used += PackagePool.count(table.volume[i].size)
-            }
-            return used
-        }
+        Table.access { $0.disk.usage($0.volume.span).blocks }
     }
     #endif
     #endif
@@ -2896,15 +2890,17 @@ struct Filesystem {
 
     private func usage(disk: Bool) -> (used: Int, capacity: Int, slotBytes: Int) {
         Table.access { table in
+            #if PACKAGES && XFCE
+            if disk {
+                return (table.disk.usage(table.volume.span).files, DataVolume.records, Table.diskCapacity)
+            }
+            #endif
             var used = 0, count = 0
             var entries = table.inodes(disk: disk)
             while let i = entries.next() {
                 count += 1
                 if !table.volume[i].reusable(i) { used += 1 }
             }
-            #if PACKAGES && XFCE
-            if disk { count = DataVolume.records }
-            #endif
             return (used, count, disk ? Table.diskCapacity : Table.volatileCapacity)
         }
     }
@@ -3696,11 +3692,13 @@ struct Filesystem {
         if let slot = waitingFIFO { return finishFIFO(slot, flags: flags) }
         if case .handle = source {
             guard uid == 0 else { return .error(1) }
-            guard flags & 0x200 == 0 else { return .error(22) } // O_CREAT
+            guard flags & 0x0080_0200 == 0 else { return .error(22) } // O_CREAT or path lookup flags
         }
         // O_NONBLOCK, O_NOFOLLOW, O_CREAT, O_TRUNC, O_EXCL, O_APPEND,
         // O_NOCTTY, O_DIRECTORY, O_CLOEXEC, O_VERIFY, O_SHLOCK and O_EXLOCK.
-        guard flags & 3 != 3, flags & ~0x0836_8f3f == 0 else { return .error(22) }
+        // FreeBSD cp -R confines every destination open to the original
+        // dirfd. O_RESOLVE_BENEATH applies to lookup, not the open file.
+        guard flags & 3 != 3, flags & ~0x08b6_8f3f == 0 else { return .error(22) }
         let search = flags & 0x40000 != 0
         if search && (flags & 0x20000 == 0 || flags & 0x603 != 0) { return .error(22) }
         var free: Int?
@@ -3714,7 +3712,8 @@ struct Filesystem {
             let follow = flags & 0x100 == 0 && flags & 0xa00 != 0xa00
             var sourceFD: Int?
             resolved = UserSpace.string(path, limit: 1024, tooLong: Lookup.error(63)) { name in
-                resolve(name, at: fd, uid: uid, follow: follow, alias: { sourceFD = $0; return true })
+                resolve(name, at: fd, uid: uid, follow: follow, beneath: flags & 0x0080_0000 != 0,
+                        alias: { sourceFD = $0; return true })
             } ?? .error(14)
             if let sourceFD {
                 guard let handle = descriptors[sourceFD], let original = Table.file(handle.slot),
@@ -4919,10 +4918,10 @@ struct Filesystem {
             entry = opened
         } else {
             let flags = at ? UInt32(truncatingIfNeeded: r.x8 == 491 ? r.x4 : r.x3) : 0
-            guard flags & ~0x4200 == 0 else { return .error(22) }
+            guard flags & ~0x6200 == 0 else { return .error(22) }
             let follow = flags & 0x200 == 0 && r.x8 != 254 && r.x8 != 274 && r.x8 != 391
             switch lookup(at ? r.x1 : r.x0, at: at ? fd : -100, allowEmpty: flags & 0x4000 != 0,
-                          uid: uid, follow: follow) {
+                          uid: uid, follow: follow, beneath: flags & 0x2000 != 0) {
             case .missing: return .error(2)
             case .error(let error): return .error(error)
             case .found(let found): entry = found
@@ -5607,7 +5606,7 @@ struct Filesystem {
         case 12, 13, 33, 58, 61, 376, 489, 500, 552, 590: // chdir, chroot, access, readlink and *at
             let at = r.x8 == 489 || r.x8 == 500 || r.x8 == 552
             let flags = r.x8 == 489 || r.x8 == 552 ? UInt32(truncatingIfNeeded: r.x3) : 0
-            let allowed: UInt32 = r.x8 == 489 ? 0x4300 : 0x4200
+            let allowed: UInt32 = r.x8 == 489 ? 0x6300 : 0x6200
             guard flags & ~allowed == 0 else { return .error(22) }
             let result: Lookup
             if r.x8 == 13 || r.x8 == 590 {
@@ -5617,7 +5616,7 @@ struct Filesystem {
             } else {
                 let follow = r.x8 != 58 && r.x8 != 500 && flags & 0x200 == 0
                 result = lookup(at ? r.x1 : r.x0, at: at ? fd : -100, allowEmpty: flags & 0x4000 != 0,
-                                uid: uid, follow: follow)
+                                uid: uid, follow: follow, beneath: flags & 0x2000 != 0)
             }
             switch result {
             case .missing: return .error(2)
