@@ -3,7 +3,14 @@
 extern int cpu_supported(void);
 extern int com1_present(void);
 extern int entropy_available(void);
-extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry, uint64_t ram);
+// Copied into the reservation just past the bootstrap page tables. No
+// pointers into firmware data survive ExitBootServices. See Memory.swift.
+typedef struct {
+    uint64_t flags, framebuffer, width, height, stride;
+} BootConsole;
+enum { SERIAL = 1, KEYBOARD = 2, RGB = 4 };
+extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry, uint64_t ram,
+                                   const BootConsole *console);
 
 #ifdef XFCE_PACKAGES
 // Match the EFI layout in Kernel/Memory.swift. Leave the firmware and
@@ -14,6 +21,61 @@ extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry, uint64_t ram);
 #endif
 enum { base = 0x10000000, pages = (LOW_LIMIT - base) / 4096 };
 static uint64_t *const root = (uint64_t *)0x16000000;
+
+#ifndef SERIAL_ONLY
+// Use the active GOP mode without switching the firmware console. Some
+// firmwares put GOP on the display controller, others on ConsoleOutHandle.
+typedef struct {
+    uint32_t version, width, height, format, masks[4], stride;
+} GraphicsInfo;
+typedef struct {
+    uint32_t maximum, current;
+    GraphicsInfo *info;
+    size_t info_bytes;
+    uint64_t framebuffer, bytes;
+} GraphicsMode;
+typedef struct {
+    void *query_mode, *set_mode, *blt;
+    GraphicsMode *mode;
+} Graphics;
+static const Guid gop = {0x9042a9de, 0x23dc, 0x4a38, {0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a}};
+
+static int display(BootServices *bs, void *handle, BootConsole *console) {
+    void *protocol;
+    if (!handle || bs->handle_protocol(handle, &gop, &protocol) || !protocol) return 0;
+    GraphicsMode *mode = ((Graphics *)protocol)->mode;
+    if (!mode || !mode->info || mode->info_bytes < sizeof(GraphicsInfo)) return 0;
+    GraphicsInfo *info = mode->info;
+    // Direct, packed RGBX or BGRX only. Bound the whole visible surface,
+    // including line padding, to the kernel's 64 MiB supervisor window.
+    if (info->format > 1 || info->width < 640 || info->height < 384 ||
+        info->stride < info->width || info->stride > 16384) return 0;
+    uint64_t bytes = (uint64_t)info->stride * info->height * 4;
+    uint64_t fb = mode->framebuffer;
+    if (bytes > mode->bytes || bytes > (64 << 20) || (fb & 4095) ||
+        fb < LOW_LIMIT || fb > (1ULL << 48) - bytes) return 0;
+#ifdef FULL_BASE
+    if (fb < (2ULL << 30) && fb + bytes > (1ULL << 30)) return 0;
+#endif
+    if (!info->format) console->flags |= RGB;
+    console->framebuffer = fb;
+    console->width = info->width;
+    console->height = info->height;
+    console->stride = info->stride;
+    return 1;
+}
+
+static void find_display(SystemTable *system, BootConsole *console) {
+    BootServices *bs = system->boot;
+    if (display(bs, system->output_handle, console)) return;
+    size_t count;
+    void **handles;
+    if (bs->locate_handles(2, &gop, NULL, &count, &handles) || !handles) return;
+    for (size_t i = 0; i < count; ++i)
+        if (display(bs, handles[i], console)) break;
+    bs->free_pool(handles);
+}
+#endif
 
 // Identity-map the low GiB and, if distinct, the GiB containing enter_kernel.
 // Firmware can relocate the EFI image above 4 GiB on a large machine.
@@ -71,11 +133,23 @@ Status efi_main(void *image, SystemTable *system) {
         return unsupported(system, L"SwiftBSD: need x64 with NX, 4-level paging, kernel <= 64 MiB.\r\n");
     }
 
-    // Report missing boot prerequisites while firmware can still display
-    // the cause on screen. A USB serial adapter is not a guest COM1 port.
-    if (!com1_present()) {
+    BootConsole console = {0};
+    if (com1_present()) console.flags |= SERIAL;
+#ifdef SERIAL_ONLY
+    if (!(console.flags & SERIAL))
         return unsupported(system, L"SwiftBSD: enable a 16550-compatible COM1 at 0x3f8 (115200 8N1).\r\n");
+#else
+    find_display(system, &console);
+    if (console.framebuffer) {
+        // An unconnected i8042 port conventionally reads all ones. This
+        // does not establish that a keyboard is physically connected.
+        uint8_t status;
+        __asm__ volatile("inb $0x64, %0" : "=a"(status));
+        if (status != 0xff) console.flags |= KEYBOARD;
     }
+    if (!(console.flags & (SERIAL | KEYBOARD)))
+        return unsupported(system, L"SwiftBSD: need RGB/BGR GOP and a PS/2 keyboard, or COM1 at 0x3f8.\r\n");
+#endif
     if (!entropy_available()) {
         return unsupported(system, L"SwiftBSD: enable CPU RDRAND support for FreeBSD user programs.\r\n");
     }
@@ -111,6 +185,8 @@ Status efi_main(void *image, SystemTable *system) {
     map_gib(0);
     uint64_t high = (uintptr_t)enter_kernel & ~0x3fffffffULL;
     if (high) map_gib(high);
+    BootConsole *handoff = (BootConsole *)(root + 5 * 512);
+    *handoff = console;
 
     if (out) out->print(out, L"SwiftBSD: UEFI x64\r\n");
     // Use reserved scratch space so no allocation invalidates the map key.
@@ -132,7 +208,7 @@ Status efi_main(void *image, SystemTable *system) {
         uint64_t ram = memory_bytes((void *)0x17000000, size, stride);
         if (!ram) break;
         status = bs->exit_boot_services(image, key);
-        if (status == 0) enter_kernel((uintptr_t)root, base, ram);
+        if (status == 0) enter_kernel((uintptr_t)root, base, ram, handoff);
         if (status != invalid_key) break;
     }
     // Firmware may already be partially shut down. Do not call it again.

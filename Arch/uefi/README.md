@@ -167,30 +167,42 @@ or `--arch amd64 --uefi tcg --cron --test`.
 
 ## Physical Intel machines
 
-Only QEMU with OVMF has been tested. The unsigned application needs
-x64 UEFI firmware that permits unsigned images, four-level paging, NX,
-and a free contiguous physical range from 256 MiB through 640 MiB exclusive.
-The loader reserves that range before writing it and exits boot services
-before replacing firmware page tables. The kernel expects RDRAND for entropy.
+These instructions have been tested in QEMU with OVMF. A physical PC
+still needs validation. Use x64 UEFI firmware that permits unsigned
+applications, four-level paging, NX and a working RDRAND instruction.
+The compact shell needs free RAM from 256 MiB through 640 MiB exclusive.
+The full login image also reserves 1 GiB through 2 GiB exclusive for
+`BASE.IMG`. The loader reserves these ranges before writing to them.
 
-Both loaders check for a working RDRAND instruction and a 16550-compatible
-COM1 UART at I/O port 0x3f8. On failure the UEFI loader reports the missing
-requirement to the firmware console before exiting. The BIOS loader prints
-a diagnostic on the boot display and halts.
+The UEFI text images support either of these consoles.
 
-Connect the serial console at 115200 baud, 8N1. The UART probe checks the
-scratch register and cannot confirm that a cable or terminal is connected.
-A USB serial adapter on the target PC cannot replace COM1. There is no
-display or USB keyboard driver after handoff. The kernel runs on a single
-CPU with volatile storage. Physical power-off is unsupported. Outside
-supported QEMU TCG configurations, scheduling is cooperative. Short,
-bounded TSC polling intervals allow the scheduler to wait for deadlines
-if the counter is calibrated and advancing. This consumes CPU while idle.
+* For a local screen and keyboard, use an active UEFI Graphics Output
+  Protocol (GOP) mode and a firmware-initialized PS/2 keyboard. The kernel
+  draws an 80×24 console into the existing framebuffer after boot services
+  end. It accepts packed 32-bit RGBX or BGRX, at least 640×384 pixels,
+  with a 4 KiB-aligned base and at most 64 MiB including line padding.
+  The keyboard controller must provide translated scan set 1. The keymap
+  is US English. There is no USB keyboard driver. Firmware USB legacy
+  support works only if it continues PS/2 emulation after handoff.
+* For serial, connect a 16550-compatible COM1 at I/O port `0x3f8` at
+  115200 baud, 8N1. A USB serial adapter on the target cannot replace
+  COM1. With both consoles available, output goes to both and input is
+  accepted from either. The BIOS loader and the separate UEFI graphical
+  desktop profiles still require COM1.
 
-`make check-intel` uses an emulated Broadwell CPU with the hypervisor bit
-hidden. It verifies a full login, a sleep spanning multiple polling intervals,
-and a halted CPU with interrupts masked. A private QEMU monitor checks the
-final CPU state. This exercises the fallback path under emulation.
+Firmware reports missing prerequisites before handoff. The probes can
+detect controller ports but cannot verify a keyboard or serial cable is
+connected. The kernel runs on one CPU. Physical power-off is unsupported.
+Outside supported QEMU TCG configurations scheduling is cooperative.
+Bounded TSC polling handles deadlines while the calibrated counter
+advances. This consumes CPU while idle.
+
+`make -f Arch/uefi/Makefile check-intel-console` boots the compact shell
+and full login image with no COM1, sends PS/2 keystrokes and checks the
+visible glyphs in QEMU screen captures. `make check-intel` exercises
+serial login, a sleep spanning multiple polling intervals and a ring 0
+halt with interrupts masked. Both tests emulate a Broadwell CPU with
+the hypervisor bit hidden.
 
 ## Console login image
 

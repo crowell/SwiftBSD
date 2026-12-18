@@ -1,4 +1,4 @@
-#if GRAPHICS
+#if GRAPHICS || (arch(x86_64) && hasFeature(Embedded))
 // Bounded VT100 subset for a single 80x24 FreeBSD console. No sequence
 // may allocate, move outside the grid or alter desktop state.
 struct DisplayTerminal {

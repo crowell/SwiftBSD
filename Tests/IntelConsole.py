@@ -1,0 +1,120 @@
+"""Exercise a physical-style UEFI console through QMP, with COM1 absent.
+
+Example: python3 -B Tests/IntelConsole.py .build/uefi/SwiftBSD.img
+Use --login for Multi.img. No serial stream or guest memory is inspected.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+from Display import Session
+
+
+def glyphs():
+    font = Path(__file__).resolve().parents[1] / "Kernel" / "DisplayFont.swift"
+    words = re.findall(r"0x([0-9A-Fa-f]{16})", font.read_text())
+    if len(words) != 190:
+        raise ValueError("expected two Spleen words per printable ASCII character")
+    return {f"{int(words[i] + words[i+1], 16):0128b}".encode(): chr(i // 2 + 32)
+            for i in range(0, len(words), 2)}
+
+
+class Console(Session):
+    alphabet = glyphs()
+
+    def screen(self):
+        self.send("screendump", filename=str(self.shot))
+        header, size, maximum, data = self.shot.read_bytes().split(b"\n", 3)
+        width, height = map(int, size.split())
+        if (header, maximum, len(data)) != (b"P6", b"255", width * height * 3):
+            raise RuntimeError("invalid QEMU screendump")
+        scale = min(width // 640, height // 384)
+        if not scale:
+            return ""
+        # Sample the green component once per logical pixel. Black is
+        # background for both BGR and RGB modes. Compare exact glyphs.
+        step = 3 * scale
+        start = (width * ((height - 384 * scale) // 2) + (width - 640 * scale) // 2) * 3 + 1
+        rows = []
+        for _ in range(24):
+            band = []
+            for _ in range(16):
+                line = data[start:start + step * 640:step]
+                band.append(line.translate(b"0" + b"1" * 255))
+                start += step * width
+            rows.append("".join(self.alphabet.get(b"".join(line[x:x + 8] for line in band), "?")
+                                for x in range(0, 640, 8)).rstrip())
+        return "\n".join(rows)
+
+    def expect(self, marker, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            screen = self.screen()
+            if "FAIL " in screen:
+                raise RuntimeError(screen)
+            if marker in screen:
+                print("Screen showed", repr(marker), flush=True)
+                return
+            time.sleep(0.25)
+        raise TimeoutError(f"Waiting for {marker!r}\n{screen}")
+
+    def exercise(self, login, capture):
+        if login:
+            self.expect("login:", 600)
+            self.type("root\r")
+            self.expect("root@swiftbsd:~ #", 30)
+        else:
+            self.expect("FreeBSD shell", 90)
+            self.expect("$ ", 10)
+        self.type("/usr/bin/uname -sr\r")
+        self.expect("FreeBSD 15.2-RELEASE", 15)
+        self.type("echo checkx")
+        self.key("backspace")
+        self.type("ed\r")
+        self.expect("\nchecked\n", 10)
+        if capture:
+            capture.write_bytes(self.shot.read_bytes())
+        if login:
+            self.type("/sbin/reboot -pq\r")
+            self.expect("System halted", 60)
+        else:
+            self.type("exit 0\r")
+            self.expect("exit 0\nexit=0x0", 10)
+
+
+def main():
+    firmware = "/Applications/UTM.app/Contents/Resources/qemu"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--login", action="store_true")
+    parser.add_argument("--capture", type=Path)
+    parser.add_argument("--qemu", default=os.getenv("QEMU_X86", "qemu-system-x86_64"))
+    parser.add_argument("--code", default=os.getenv("OVMF_CODE", firmware + "/edk2-x86_64-code.fd"))
+    parser.add_argument("--variables", default=os.getenv("OVMF_VARS", firmware + "/edk2-i386-vars.fd"))
+    parser.add_argument("--format", default=os.getenv("OVMF_VARS_FORMAT"))
+    args = parser.parse_args()
+    fmt = args.format or ("qcow2" if args.variables.startswith(firmware) else "raw")
+    cpu = "Broadwell-noTSX,-hypervisor,-avx,-fsgsbase,-pcid,-tsc-deadline,-invpcid"
+    argv = [args.qemu, "-machine", "q35", "-nodefaults", "-cpu", cpu, "-accel", "tcg",
+            "-m", "2560M" if args.login else "1G", "-smp", "1", "-display", "none",
+            "-device", "VGA", "-serial", "none", "-monitor", "none", "-qmp", "stdio",
+            "-nic", "none", "-no-reboot",
+            "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=" + args.code,
+            "-drive", f"if=pflash,unit=1,format={fmt},snapshot=on,file={args.variables}",
+            "-drive", f"if=virtio,format=raw,readonly=on,file={args.image}"]
+    with tempfile.TemporaryDirectory() as tmp:
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
+            try:
+                Console(guest, Path(tmp), None).exercise(args.login, args.capture)
+            finally:
+                if guest.poll() is None:
+                    guest.kill()
+    print("PASS UEFI GOP, PS/2 keyboard and shell without COM1")
+
+
+if __name__ == "__main__":
+    main()

@@ -77,6 +77,7 @@ $(OUT)/%.obj: Arch/uefi/entry.S $(OUT)/%.bin Arch/x86_64/preflight.inc Arch/uefi
 
 $(OUT)/Full.loader.obj $(OUT)/Multi.loader.obj $(OUT)/System.loader.obj $(OUT)/Desktop.loader.obj $(OUT)/XfcePackages.loader.obj: LOADER_FLAGS = -DFULL_BASE -DBASE_BYTES=$$(($$(wc -c < $(filter $(VOLUMES),$^))))
 $(OUT)/XfcePackages.loader.obj: LOADER_FLAGS += -DXFCE_PACKAGES
+$(OUT)/Desktop.loader.obj $(OUT)/XfcePackages.loader.obj: LOADER_FLAGS += -DSERIAL_ONLY
 $(OUT)/XfcePackages.loader.obj: $(XPKG)
 $(OUT)/Full.loader.obj: $(BASE)
 $(OUT)/Multi.loader.obj $(OUT)/System.loader.obj $(OUT)/Desktop.loader.obj: $(SITE)
@@ -231,3 +232,8 @@ smoke-iso-arm64: $(ARM_ISO).iso $(filter .build/utm-qemu,$(QEMU_ARM))
 	python3 -Bu Arch/uefi/smoke-packages.py $(SMOKE_FLAGS) --iso --arm64 --accel "$(ACCEL)" --qemu "$(QEMU_ARM)" \
 	    --image "$(filter %.iso,$^)" --code "$(ARM_CODE)"
 endif
+
+.PHONY: check-intel-console
+check-intel-console: $(OUT)/SwiftBSD.img $(OUT)/Multi.img $(filter $(OUT)/utm-qemu,$(QEMU_X86))
+	python3 -B Tests/IntelConsole.py --qemu "$(QEMU_X86)" --code "$(OVMF_CODE)" --variables "$(OVMF_VARS)" --format "$(OVMF_VARS_FORMAT)" $(OUT)/SwiftBSD.img
+	python3 -B Tests/IntelConsole.py --qemu "$(QEMU_X86)" --code "$(OVMF_CODE)" --variables "$(OVMF_VARS)" --format "$(OVMF_VARS_FORMAT)" --login $(OUT)/Multi.img

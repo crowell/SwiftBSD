@@ -5,6 +5,7 @@ _start:
     cli
     cld
     movq %rdi, boot_ram(%rip)   // Both loaders supply the firmware byte count.
+    movq %rsi, boot_console(%rip)
     xor %ebp, %ebp
     mov $stack_top, %esp
     mov $bss_start, %edi
@@ -16,6 +17,11 @@ _start:
     ldmxcsr mxcsr_default(%rip)
 
     // COM1: 115200 baud, 8N1, FIFO enabled, polling only.
+    test %rsi, %rsi
+    jz 1f                         // BIOS boot already verified COM1.
+    testb $1, (%rsi)
+    jz 2f
+1:  movb $1, serial_present(%rip)
     mov $0x3f9, %dx
     outb %al, %dx
     mov $0x3fb, %dx
@@ -36,7 +42,7 @@ _start:
     mov $0x3fc, %dx
     mov $3, %al
     outb %al, %dx
-    // The final kernel page tables make this guard read-only.
+2:  // The final kernel page tables make this guard read-only.
     call cpu_random
     test %rax, %rax
     jz no_entropy
@@ -56,6 +62,8 @@ no_entropy:
 .data
 .balign 8
 boot_ram: .quad 0
+boot_console: .quad 0
+serial_present: .byte 0
 
 .text
 .global firmware_memory
@@ -63,8 +71,32 @@ firmware_memory:
     movq boot_ram(%rip), %rax
     ret
 
+.global firmware_console
+firmware_console:
+    movq boot_console(%rip), %rax
+    ret
+
+// Poll a firmware-initialized i8042. Return -1 if no keyboard byte
+// is available. Drain mouse data and bytes with timeout/parity errors.
+.global x86_keyboard_poll
+x86_keyboard_poll:
+    inb $0x64, %al
+    cmp $0xff, %al
+    je 1f
+    test $1, %al
+    jz 1f
+    test $0xe0, %al
+    inb $0x60, %al
+    jnz 1f
+    movzbl %al, %eax
+    ret
+1:  mov $-1, %eax
+    ret
+
 .global uart_write, uart_read
 uart_write:
+    cmpb $0, serial_present(%rip)
+    je 2f
     mov $0x3fd, %dx
 1:  inb %dx, %al
     test $0x20, %al
@@ -72,7 +104,7 @@ uart_write:
     mov $0x3f8, %dx
     mov %dil, %al
     outb %al, %dx
-    ret
+2:  ret
 uart_read:
     mov $0x3fd, %dx
 1:  inb %dx, %al
@@ -327,7 +359,10 @@ world_size:
 .text
 .global uart_ready
 uart_ready:
+    xor %eax, %eax
+    cmpb $0, serial_present(%rip)
+    je 1f
     mov $0x3fd, %dx
     inb %dx, %al
     and $1, %eax
-    ret
+1:  ret

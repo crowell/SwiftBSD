@@ -375,7 +375,36 @@ enum UserSpace {
         #if XFCE && PACKAGES
         setupSparse()
         #endif
+        #if !GRAPHICS && !XFCE
+        // BootConsole is in the loader's low-memory reservation. Map only
+        // the visible GOP pages in the first 64 MiB of the APIC directory.
+        // As with the LAPIC, all levels are supervisor-only, NX and the
+        // leaves select uncached memory with PCD + PWT.
+        let console = firmware_console()
+        let framebuffer = console == 0 ? 0 : RAM.get(console + 8)
+        if framebuffer != 0 {
+            let bytes = RAM.get(console + 24) * RAM.get(console + 32) * 4
+            let pages = (bytes + mask) / page
+            let first = scratch + 4 * page
+            precondition(bytes <= 64 << 20 && first + 32 * page <= current)
+            precondition(IntelConsole.window == 3 << 30 && framebuffer & mask == 0)
+            for i in 0..<((pages + 511) / 512) {
+                let leaf = first + i * page
+                RAM.zero(leaf, page)
+                RAM.set(directory + i * 8, leaf | nx | 3)
+            }
+            for i in 0..<pages {
+                RAM.set(first + i * 8, (framebuffer + i * page) | nx | 0x1b)
+            }
+        }
+        #endif
         enable_mmu(root)
+        #if !GRAPHICS && !XFCE
+        if framebuffer != 0 {
+            IntelConsole.start(width: Int(RAM.get(console + 16)), height: Int(RAM.get(console + 24)),
+                               stride: Int(RAM.get(console + 32)), flags: RAM.get(console))
+        }
+        #endif
         initializeTables()
         initialize_user()
     }

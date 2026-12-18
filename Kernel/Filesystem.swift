@@ -10,6 +10,8 @@ extension MutableSpan where Element == UInt8 {
 
 #if GRAPHICS
 typealias TerminalDevice = Display
+#elseif arch(x86_64) && hasFeature(Embedded)
+typealias TerminalDevice = IntelConsole
 #else
 enum TerminalDevice {
     static func read() -> UInt8 { uart_read() }

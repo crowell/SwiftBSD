@@ -345,6 +345,7 @@ setup_paging:
 .code64
 long_mode:
     movq ram_bytes(%rip), %rdi
+    xorl %esi, %esi              // BIOS requires COM1, no GOP handoff.
     movl $0x10000000, %eax
     jmp *%rax
 

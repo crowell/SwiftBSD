@@ -35,6 +35,8 @@ unsigned char uart_read(void);
 #ifdef __x86_64__
 void initialize_user(void);
 word firmware_memory(void);
+word firmware_console(void);
+int x86_keyboard_poll(void);
 #endif
 word world_address(void);
 word world_size(void);

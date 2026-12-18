@@ -1,4 +1,4 @@
-#if GRAPHICS
+#if GRAPHICS || (arch(x86_64) && hasFeature(Embedded))
 // Printable ASCII from Spleen 8x16 2.2.0, distributed with FreeBSD.
 // https://www.cambus.net/    SPDX-License-Identifier: BSD-2-Clause
 /*

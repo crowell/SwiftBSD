@@ -1,3 +1,8 @@
+// The BIOS smoke test links no address-space or framebuffer code.
+enum IntelConsole {
+    static func write(_ byte: UInt8) { uart_write(byte) }
+}
+
 // Independent smoke test for the loader and serial port, without a guest.
 @_cdecl("kernel_main")
 func bootTest() {

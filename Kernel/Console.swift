@@ -1,9 +1,17 @@
 enum Console {
+    private static func put(_ byte: UInt8) {
+        #if arch(x86_64) && !GRAPHICS
+        IntelConsole.write(byte)
+        #else
+        uart_write(byte)
+        #endif
+    }
+
     static func write(_ message: StaticString) {
         message.withUTF8Buffer { bytes in
             // StaticString guarantees these bytes for the duration of the call.
             let text = unsafe bytes.span
-            for i in 0..<text.count { uart_write(text[i]) }
+            for i in 0..<text.count { put(text[i]) }
         }
     }
 
@@ -13,7 +21,7 @@ enum Console {
         while shift > 0, value >> shift == 0 { shift -= 4 }
         while shift >= 0 {
             let digit = UInt8(value >> shift & 15)
-            uart_write(digit < 10 ? 48 + digit : 87 + digit)
+            put(digit < 10 ? 48 + digit : 87 + digit)
             shift -= 4
         }
     }
