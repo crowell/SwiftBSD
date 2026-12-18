@@ -19,7 +19,8 @@ BIBA = (("biba", "Tests/biba.c"),)
 NLM = (("nlm", "Tests/nlm.c"),)
 RCTL = (("rctl", "Tests/rctl.c"),)
 THREADS = (("pthread", "Tests/threads.c"),)
-IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"), ("socketat", "Tests/socketat.c"))
+IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"), ("socketat", "Tests/socketat.c"),
+       ("socketpaths", "Tests/socketpaths.c"))
 ABI = tuple((p.stem, str(p)) for p in sorted(Path(__file__).with_name("abi").glob("*.c")))
 
 

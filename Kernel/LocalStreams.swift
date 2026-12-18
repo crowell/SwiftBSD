@@ -417,6 +417,10 @@ struct LocalStreams {
             streams[index].endpoint = clientEnd
             streams[index].remote = local
             streams[index].peer = server
+            // solisten_clone snapshots SO_NOSIGPIPE when the child
+            // enters the listen queue, before accept can change flags.
+            let noSignal = streams[i].noSignal
+            streams[child].noSignal = noSignal
             streams[child].endpoint = serverEnd
             streams[child].local = local
             streams[child].remote = remote
@@ -502,8 +506,8 @@ struct LocalStreams {
         let value: UInt64
         var credentials: LocalPeer?
         switch (level, option) {
-        case (0xffff, 0x0002): value = streams[index].listener == nil ? 0 : 1
-        case (0xffff, 0x0800): value = streams[index].noSignal ? 1 : 0
+        case (0xffff, 0x0002): value = streams[index].listener == nil ? 0 : option
+        case (0xffff, 0x0800): value = streams[index].noSignal ? option : 0
         case (0xffff, 0x4), (0xffff, 0x200): value = streams[index].reuse & option
         case (0xffff, 0x1001), (0xffff, 0x1002):
             value = streams[index].datagram ? LocalDatagrams.access { $0.limit(index, send: option == 0x1001) }
@@ -531,8 +535,12 @@ struct LocalStreams {
         switch r.x8 {
         case 105, 118: return option(index, r)
         case 31, 32:
-            if r.x8 == 31 && streams[index].endpoint == nil {
-                guard streams[index].datagram, LocalDatagrams.access({ $0.connected(index) }) else { return .error(57) }
+            if r.x8 == 31 {
+                if let endpoint = streams[index].endpoint {
+                    guard Pipes.socketInfo(endpoint)?.connected == true else { return .error(57) }
+                } else {
+                    guard streams[index].datagram, LocalDatagrams.access({ $0.connected(index) }) else { return .error(57) }
+                }
             }
             let name = r.x8 == 31 ? streams[index].remote : streams[index].local
             return name.store(r.x1, length: r.x2, fullSize: true) ? .value(0) : .error(14)

@@ -223,8 +223,13 @@ After `make check-abi`, rerun a subset on one stock kernel with
 
 ```sh
 python3 -B Tools/abi/reference.py amd64 --only notify ksem
-python3 -B Tools/abi/reference.py arm64 --also .build/ipc.img --only socketat
+python3 -B Tools/abi/reference.py arm64 --image .build/ipc.img --only socketat socketpaths
 ```
+
+The [socket path probe](../../Tests/socketpaths.c) runs in the IPC suite with
+AF_LOCAL enabled. It compares listener and accepted socket flags, short
+address buffers, directory-relative names, peer close and SIGPIPE behavior
+after a half-close. Run `make check-ipc` for both SwiftBSD guests.
 
 A full run rejects a volume with missing or unexpected test names. Use
 `--only` for an explicit subset. Rebuild the volume after editing a probe

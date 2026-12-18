@@ -496,7 +496,7 @@ check-reference: test-umtx smoke-abi smoke-threads smoke-ipc
 # Run IPC tests on the local-socket kernel without package downloads,
 # graphical devices, networking or persistent storage.
 .PHONY: smoke-ipc smoke-ipc-x86_64 check-ipc
-.build/ipc.img: Tests/threads.py Tests/rights.c Tests/pty.c Tests/socketat.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+.build/ipc.img: Tests/threads.py Tests/rights.c Tests/pty.c Tests/socketat.c Tests/socketpaths.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
 	python3 Tests/threads.py build-ipc $(CLANG) .build/base.txz $@
 smoke-ipc: .build/xfce.elf .build/ipc.img $(QEMU_DEP)
 	python3 Tests/threads.py run-ipc $(ARM_DEVICES) -kernel $< $(ARM_VOLUME) -nic none -device virtio-rng-device
