@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the Swift UFS2 reader on FreeBSD installer media and fresh newfs volumes."""
+"""Exercise the Swift UFS2 reader and writer on FreeBSD installer media and fresh newfs volumes."""
 
 import argparse
 import io
@@ -19,7 +19,9 @@ CACHE = REFERENCE["CACHE"]
 # Only the three temporary blank images are attached as writable devices.
 SCRIPT = b"""set -eu
 volume() {
-    newfs -O 2 -b "$2" -f "$(($2 / 8))" "/dev/$1"
+    journal=
+    if [ "$2" = 32768 ]; then journal=-j; fi
+    newfs -O 2 $journal -b "$2" -f "$(($2 / 8))" "/dev/$1"
     mount "/dev/$1" /mnt
     mkdir /mnt/dir
     cp /tmp/sample /mnt/dir/data
@@ -28,12 +30,45 @@ volume() {
     ln -s /dir /mnt/abs
     dd if=/tmp/sample of=/mnt/sparse bs=4096 count=1 seek=1024
     umount /mnt
+    tunefs -L SwiftBSD_RW "/dev/$1"
 }
 volume vtbd2 4096
 volume vtbd3 32768
 volume vtbd4 65536
 echo REFERENCE-DONE
 """
+
+
+CHECK = b"""set -eu
+for dev in vtbd2 vtbd3 vtbd4; do
+    fsck_ufs -fn "/dev/$dev" > /tmp/check 2>&1 || { cat /tmp/check; exit 1; }
+    cat /tmp/check
+    # fsck -n sometimes exits successfully despite a declined repair.
+    awk '
+        /^\\*\\* / { if ($3 == "5") complete++; next }
+        /^[0-9]+ files, [0-9]+ used, [0-9]+ free / { summary++; next }
+        NF { unexpected++ }
+        END { exit !(complete == 1 && summary == 1 && !unexpected) }
+    ' /tmp/check
+    mount -o ro "/dev/$dev" /mnt
+    test "$(cat /mnt/dir/persist)" = 'written by SwiftBSD'
+    test "$(stat -f '%u %g %Lp %m' /mnt/dir/persist)" = '41 42 640 1700000000'
+    test -f /mnt/dir/item-63
+    cmp /tmp/expected /mnt/dir/data
+    cmp /tmp/expected /mnt/hard
+    cmp /tmp/expected /mnt/link
+    umount /mnt
+done
+echo REFERENCE-DONE
+"""
+
+
+def bundle(path, script, filename, sample):
+    with tarfile.open(path, "x") as tar:
+        for name, data in (("run.sh", script), (filename, sample)):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
 
 
 def main():
@@ -53,11 +88,7 @@ def main():
         media = REFERENCE["media"](args.cpu, args.fetch, work)
         archive = work / "payload.tar"
         sample = bytes(range(251)) * 10001  # reaches double indirection with 4 KiB blocks
-        with tarfile.open(archive, "w") as tar:
-            for name, data in (("run.sh", SCRIPT), ("sample", sample)):
-                entry = tarfile.TarInfo(name)
-                entry.size = len(data)
-                tar.addfile(entry, io.BytesIO(data))
+        bundle(archive, SCRIPT, "sample", sample)
         argv = REFERENCE["command"](args.cpu, qemu, firmware, media, archive, args.accel)
         volumes = [work / f"ufs-{size}.img" for size in (4096, 32768, 65536)]
         for volume in volumes:
@@ -65,7 +96,20 @@ def main():
                 out.truncate(64 << 20)
             argv.extend(["-drive", f"file={volume},if=virtio,format=raw"])
         REFERENCE["run"](args.cpu, argv, CACHE / f"ufs-{args.cpu}.log")
-        subprocess.run([ROOT / ".build/test-UFS2", media, "--newfs", *volumes], check=True)
+        test = ROOT / ".build/test-UFS2"
+        subprocess.run([test, media, "--newfs", *volumes], check=True)
+        for volume in volumes:
+            subprocess.run([test, "--write-newfs", volume], check=True)
+        marker = b"changed across an indirect block"
+        offset = 524 * 4096 - 3
+        expected = sample[:offset] + marker + sample[offset + len(marker):]
+        verify = work / "check.tar"
+        bundle(verify, CHECK, "expected", expected)
+        argv = REFERENCE["command"](args.cpu, qemu, firmware, media, verify, args.accel)
+        for volume in volumes:
+            argv.extend(["-drive", f"file={volume}.swift,if=virtio,format=raw,snapshot=on"])
+        REFERENCE["run"](args.cpu, argv, CACHE / f"ufs-check-{args.cpu}.log")
+        print(f"FreeBSD {args.cpu} fsck_ufs and cold mount verified all three edited disks")
 
 
 if __name__ == "__main__":

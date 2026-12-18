@@ -1,6 +1,18 @@
 import Foundation
 
-private final class Disk: UFSBlockDevice {
+private final class Disk: UFSWritableDevice {
+    var writes = 0
+    var failFlush = false
+    func flush() -> Bool { !failFlush }
+    func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
+        precondition(bytes.count >= 512 && bytes.count <= 65536 && bytes.count % 512 == 0)
+        precondition(sector < sectors && UInt64(bytes.count / 512) <= sectors - sector)
+        writes += 1
+        let start = Int(sector) * 512
+        for i in 0..<bytes.count { data[start + i] = bytes[i] }
+        return true
+    }
+
     var data: Data
     var failure: UInt64?
     var reads = 0
@@ -285,6 +297,80 @@ struct UFS2Tests {
         print("FreeBSD newfs UFS2, block size \(size), hard links, symlinks and sparse read passed")
     }
 
+    // The VM test is the only caller that publishes edited images.
+    // Always use fresh siblings of the original private newfs fixtures.
+    private static func writes(_ path: String) throws {
+        let url = URL(fileURLWithPath: path)
+        let original = try Data(contentsOf: url)
+        let disk = Disk(original)
+        let fs = UFS2(disk)!
+        precondition(fs.writable())
+        let now: UInt64 = 1_700_000_000
+        let home = fs.lookup("/dir".utf8Span.span)!
+        let big = fs.lookup("/hard".utf8Span.span)!
+        let sparse = fs.lookup("/sparse".utf8Span.span)!
+        func create(_ name: String) -> UFSInode? {
+            fs.create(home, name.utf8Span.span, mode: 0o640, uid: 41, gid: 42, now: now)
+        }
+        for name in ["", ".", "..", "bad/name", "bad\0name", "data", String(repeating: "a", count: 256)] {
+            precondition(create(name) == nil)
+        }
+        let marker = "changed across an indirect block"
+        precondition(!fs.truncate(big, size: 0, now: now))
+        precondition(fs.write(sparse, offset: 0, from: marker.utf8Span.span, now: now) == nil)
+        precondition(fs.write(big, offset: .max, from: marker.utf8Span.span, now: now) == nil)
+        precondition(disk.writes == 0)
+        // Corrupting the inode group's check-hash must reject mutation.
+        let cg = sb + 12
+        let cgFragment = (0..<4).reduce(0) { $0 | Int(original[cg + $1]) << ($1 * 8) }
+        let ipg = (0..<4).reduce(0) { $0 | Int(original[sb + 184 + $1]) << ($1 * 8) }
+        let fpg = (0..<4).reduce(0) { $0 | Int(original[sb + 188 + $1]) << ($1 * 8) }
+        let bad = (cgFragment + Int(home.inode) / ipg * fpg) * Int(fs.fragmentSize) + 132
+        disk.data[bad] ^= 1
+        precondition(create("fail") == nil && disk.writes == 0)
+        disk.data[bad] ^= 1
+        // Crossing from the first to second indirect page on the 4 KiB
+        // case also exercises the partial-sector read/modify/write path.
+        let offset: UInt64 = 524 * 4096 - 3
+        precondition(fs.write(big, offset: offset, from: marker.utf8Span.span, now: now) == marker.utf8.count)
+        let file = create("persist")!
+        precondition(create("persist") == nil)
+        precondition(fs.write(file, offset: 1, from: "abc".utf8Span.span, now: now) == 3)
+        precondition(fs.write(file, offset: fs.blockSize * 2 + 9,
+                              from: "tail".utf8Span.span, now: now) == 4)
+        let expanded = fs.stat(file.inode)!
+        let contents = read(fs, expanded, 0, Int(expanded.size))!
+        precondition(contents.prefix(4).elementsEqual([0, 97, 98, 99]))
+        precondition(contents.dropFirst(4).dropLast(4).allSatisfy { $0 == 0 })
+        precondition(contents.suffix(4).elementsEqual("tail".utf8))
+        precondition(fs.truncate(file, size: 2, now: now))
+        precondition(fs.truncate(file, size: 4, now: now))
+        precondition(read(fs, fs.stat(file.inode)!, 0, 4) == [0, 97, 0, 0])
+        precondition(fs.truncate(file, size: 0, now: now))
+        precondition(fs.stat(file.inode)?.blocks == 0)
+        precondition(fs.replace(file, from: "written by SwiftBSD\n".utf8Span.span, now: now))
+        // Force additional directory sectors, crossing fragments with the
+        // smallest block geometry.
+        for i in 0..<64 { precondition(create("item-\(i)") != nil) }
+        let next = UFS2(disk)!
+        precondition(next.writable() && fs.fsid == next.fsid)
+        let persisted = next.lookup("/dir/persist".utf8Span.span)!
+        precondition(persisted.uid == 41 && persisted.gid == 42 && persisted.mode == 0o100640)
+        precondition(persisted.mtime == now && persisted.inode == file.inode)
+        precondition(read(next, persisted, 0, 512) == Array("written by SwiftBSD\n".utf8))
+        let hard = next.lookup("/link".utf8Span.span)!
+        precondition(read(next, hard, Int(offset), marker.utf8.count) == Array(marker.utf8))
+        precondition(next.lookup("/dir/item-63".utf8Span.span)?.size == 0)
+        try disk.data.write(to: url.appendingPathExtension("swift"), options: .withoutOverwriting)
+        // A failed barrier immediately after marking the filesystem dirty
+        // leaves it read-only. Do not publish this second image.
+        disk.failFlush = true
+        precondition(!fs.truncate(file, size: 0, now: now))
+        let count = disk.writes
+        precondition(!fs.writable() && !UFS2(disk)!.writable() && create("refuse") == nil && disk.writes == count)
+        print("UFS2 writes, block size \(fs.blockSize), cold reads and failure guards passed")
+    }
+
     static func main() throws {
         let image = fixture()
         reads(image)
@@ -292,7 +378,9 @@ struct UFS2Tests {
         partitions(image)
         var args = CommandLine.arguments.dropFirst()
         while let path = args.popFirst() {
-            if path == "--newfs" {
+            if path == "--write-newfs" {
+                try writes(args.removeFirst())
+            } else if path == "--newfs" {
                 precondition(args.count == 3)
                 for size: UInt64 in [4096, 32768, 65536] { try newfs(args.removeFirst(), size: size) }
             } else {

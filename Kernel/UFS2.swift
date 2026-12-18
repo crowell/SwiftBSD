@@ -1,8 +1,13 @@
-// Read-only FreeBSD UFS2. Device addresses are 512-byte sectors. Filesystem
+// FreeBSD UFS2. Device addresses are 512-byte sectors. Filesystem
 // pointers count fragments relative to the start of the selected partition.
 protocol UFSBlockDevice {
     var sectors: UInt64 { get }
     func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool
+}
+
+protocol UFSWritableDevice: UFSBlockDevice {
+    func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool
+    func flush() -> Bool
 }
 
 private typealias UFSSector = InlineArray<512, UInt8>
@@ -31,7 +36,7 @@ private extension Span where Element == UInt8 {
 }
 
 struct UFSInode {
-    let inode, mode, links, uid, gid, size, blocks, mtime: UInt64
+    let inode, mode, links, uid, gid, size, blocks, mtime, generation: UInt64
     var directory: Bool { mode & 0o170000 == 0o040000 }
     var regular: Bool { mode & 0o170000 == 0o100000 }
     var symlink: Bool { mode & 0o170000 == 0o120000 }
@@ -49,6 +54,7 @@ struct UFSInode {
         size = bytes.ufs64(16)
         blocks = bytes.ufs64(24)
         mtime = bytes.ufs64(40)
+        generation = bytes.ufs32(80)
         guard links > 0, mode & 0o170000 != 0,
               !directory || (size >= 512 && size <= 0x7fffffff && size % 512 == 0),
               !symlink || (size > 0 && size < 1024) else { return nil }
@@ -58,7 +64,7 @@ struct UFSInode {
 
 struct UFS2<Device: UFSBlockDevice> {
     private let device: Device
-    let start, blockSize, fragmentSize, fragments: UInt64
+    let start, blockSize, fragmentSize, fragments, fsid: UInt64
     private let groups, inodesPerGroup, fragmentsPerGroup: UInt64
     private let backup, inodes, data, summary, summaryEnd: UInt64
     private let checkInodes: Bool
@@ -91,6 +97,7 @@ struct UFS2<Device: UFSBlockDevice> {
             }
             guard UInt64(crc) == bytes.ufs32(1304) else { return nil }
         }
+        fsid = bytes.ufs64(144)
         checkInodes = checks & 4 != 0
         blockSize = bytes.ufs32(48)
         fragmentSize = bytes.ufs32(52)
@@ -418,5 +425,599 @@ extension UFS2 {
         }
         guard UInt64(~checksum) == bytes.ufs32(88), length > 0 else { return nil }
         return Self(device, start: start, sectors: length)
+    }
+}
+
+// Mutation is opt-in. The boot reader does not have a write capability.
+// Operations require an exclusively held volume and a serialized caller.
+private extension MutableSpan where Element == UInt8 {
+    mutating func putUFS(_ value: UInt64, _ offset: Int, _ width: Int = 4) {
+        for i in 0..<width { self[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+
+    mutating func adjustUFS(_ offset: Int, _ change: Int, _ width: Int = 4) -> Bool {
+        let old = width == 4 ? span.ufs32(offset) : span.ufs64(offset)
+        guard old <= (width == 4 ? UInt64(Int32.max) : UInt64(Int64.max)),
+              change >= 0 ? UInt64(change) <= UInt64(width == 4 ? Int(Int32.max) : Int.max) - old
+                          : UInt64(-change) <= old else { return false }
+        putUFS(UInt64(Int(old) + change), offset, width)
+        return true
+    }
+
+    mutating func setUFSBit(_ offset: Int, _ bit: Int, _ on: Bool) {
+        let mask: UInt8 = 1 << (bit & 7)
+        if on { self[offset + bit / 8] |= mask } else { self[offset + bit / 8] &= ~mask }
+    }
+
+    // Maximal free fragment runs in a partially allocated filesystem block.
+    mutating func accountFragments(_ mask: Int, frag: Int, change: Int) -> Bool {
+        var run = 0
+        for i in 0...frag {
+            if mask & (1 << i) != 0 {
+                run += 1
+            } else if run != 0 {
+                if run < frag && !adjustUFS(52 + 4 * run, change) { return false }
+                run = 0
+            }
+        }
+        return true
+    }
+
+    // ffs_clusteracct. The final bucket also counts longer clusters.
+    mutating func accountCluster(_ block: Int, limit: Int, freeing: Bool) -> Bool {
+        if limit == 0 { return true }
+        let index = Int(span.ufs32(108)), sums = Int(span.ufs32(104))
+        let total = Int(span.ufs32(112))
+        guard block < total, span.ufsBit(index, block) != freeing else { return false }
+        var before = 0, after = 0
+        while before < limit && before < block && span.ufsBit(index, block - 1 - before) { before += 1 }
+        while after < limit && block + 1 + after < total && span.ufsBit(index, block + 1 + after) { after += 1 }
+        let change = freeing ? 1 : -1
+        guard adjustUFS(sums + min(limit, before + 1 + after) * 4, change),
+              before == 0 || adjustUFS(sums + before * 4, -change),
+              after == 0 || adjustUFS(sums + after * 4, -change) else { return false }
+        setUFSBit(index, block, freeing)
+        return true
+    }
+}
+
+private extension Span where Element == UInt8 {
+    func ufsBit(_ offset: Int, _ bit: Int) -> Bool {
+        self[offset + bit / 8] & (1 << (bit & 7)) != 0
+    }
+}
+
+// One checked cylinder group at a time, plus its summary entry and the
+// primary superblock. Keep workspace bounded even on a multi-TiB disk.
+private struct UFSChange {
+    var sb = InlineArray<8192, UInt8>(repeating: 0)
+    var group = InlineArray<65536, UInt8>(repeating: 0)
+    var counts = UFSSector(repeating: 0)
+    var current: UInt64?
+    var started = false
+    var modified = false
+    var superSize: Int { Int(sb.span.ufs32(104)) }
+    var cgSize: Int { Int(sb.span.ufs32(160)) }
+    var clusters: Int { Int(sb.span.ufs32(1316)) }
+
+    mutating func adjust(_ offset: Int, _ delta: Int) -> Bool {
+        modified = true
+        var cg = group.mutableSpan
+        var superblock = sb.mutableSpan
+        return cg.adjustUFS(24 + offset * 4, delta) && superblock.adjustUFS(1008 + offset * 8, delta, 8)
+    }
+
+    // Zero denotes allocated, one denotes free. Each change may cross
+    // at most one full-block / partial-block accounting boundary.
+    mutating func mark(_ local: Int, count: Int, frag: Int, freeing: Bool) -> Bool {
+        let block = local / frag
+        let shift = (block * frag) & 7
+        let index = Int(group.span.ufs32(96)) + (block * frag) / 8
+        let full = (1 << frag) - 1
+        let old = (Int(group[index]) >> shift) & full
+        let mask = ((1 << count) - 1) << (local % frag)
+        guard mask <= full, old & mask == (freeing ? 0 : mask) else { return false }
+        let next = old ^ mask
+        let freeDelta = (next == full ? 0 : next.nonzeroBitCount) - (old == full ? 0 : old.nonzeroBitCount)
+        if (old == full || next == full) && !adjust(1, next == full ? 1 : -1) { return false }
+        guard adjust(3, freeDelta) else { return false }
+        let limit = clusters
+        var cg = group.mutableSpan
+        guard cg.accountFragments(old, frag: frag, change: -1),
+              cg.accountFragments(next, frag: frag, change: 1) else { return false }
+        if (old == full || next == full) && !cg.accountCluster(block, limit: limit, freeing: next == full) {
+            return false
+        }
+        cg[index] ^= UInt8(mask << shift)
+        return true
+    }
+}
+
+extension UFS2 where Device: UFSWritableDevice {
+    // Reject a dirty volume, unsupported mount features, snapshots,
+    // pending frees, stale device identity and non-installer filesystems.
+    private func loadSuper(_ edit: inout UFSChange) -> Bool {
+        var target = edit.sb.mutableSpan
+        guard device.read(start + 128, into: &target) else { return false }
+        let p = edit.sb.span
+        let size = edit.superSize
+        let label = "SwiftBSD_RW\0".utf8Span.span
+        for i in 0..<label.count where p[680 + i] != label[i] { return false }
+        guard p[209] == 1, p.ufs32(1312) & ~0x68a == 0, p.ufs32(1312) & 0x200 != 0,
+              p.ufs32(1308) == 7, checkInodes, p.ufs64(144) == fsid, fsid != 0,
+              p.ufs32(1372) == 0x19540119, p.ufs64(1000) == 65536,
+              size >= 1536, size <= 8192, size % 512 == 0,
+              p.ufs32(48) == blockSize, p.ufs32(52) == fragmentSize, p.ufs32(56) == blockSize / fragmentSize,
+              p.ufs32(44) == groups, p.ufs32(184) == inodesPerGroup,
+              p.ufs32(188) == fragmentsPerGroup, p.ufs64(1080) == fragments,
+              p.ufs32(8) == backup, p.ufs32(12) == inodes - blockSize / fragmentSize,
+              p.ufs32(16) == inodes, p.ufs32(20) == data,
+              p.ufs64(1096) == summary, summary == data, summaryEnd <= fragmentsPerGroup,
+              p.ufs32(160) >= fragmentSize, p.ufs32(160) <= blockSize, p.ufs32(160) % fragmentSize == 0,
+              edit.clusters <= 64, p.ufs64(864) == 0, p.ufs64(1104) == 0, p.ufs32(1112) == 0,
+              p.ufs32(1216) == 0,
+              UInt64(p.extracting(0..<size).ufsCRC(zero: 1304)) == p.ufs32(1304) else { return false }
+        for i in 0..<20 where p.ufs32(1116 + 4 * i) != 0 { return false }
+        return true
+    }
+
+    func writable() -> Bool {
+        var edit = UFSChange()
+        return loadSuper(&edit)
+    }
+
+    // All writes are bracketed by durable fs_clean transitions. An
+    // interrupted operation requires foreground fsck, including on SUJ
+    // volumes. We never append records to or replay the FreeBSD journal.
+    private func setDirty(_ edit: inout UFSChange, _ dirty: Bool) -> Bool {
+        let size = edit.superSize
+        var sb = edit.sb.mutableSpan
+        sb[209] = dirty ? 0 : 1
+        sb[1312] ^= 4 // FS_NEEDSFSCK
+        let check = sb.span.extracting(0..<size).ufsCRC(zero: 1304)
+        sb.putUFS(UInt64(check), 1304)
+        guard device.write(start + 128, from: sb.span.extracting(0..<size)), device.flush() else { return false }
+        edit.started = dirty
+        return true
+    }
+
+    private func begin(_ edit: inout UFSChange) -> Bool {
+        edit.started || setDirty(&edit, true)
+    }
+
+    private func cgAddress(_ n: UInt64) -> UInt64 {
+        start + (n * fragmentsPerGroup + inodes - blockSize / fragmentSize) * (fragmentSize / 512)
+    }
+
+    private func countAddress(_ n: UInt64) -> UInt64 {
+        start + summary * (fragmentSize / 512) + n / 32
+    }
+
+    private func saveGroup(_ edit: inout UFSChange) -> Bool {
+        guard edit.modified else { return true }
+        guard let n = edit.current, begin(&edit) else { return false }
+        let size = edit.cgSize
+        let check = edit.group.span.extracting(0..<size).ufsCRC(zero: 132)
+        var cg = edit.group.mutableSpan
+        cg.putUFS(UInt64(check), 132)
+        for i in 0..<16 { edit.counts[Int(n % 32) * 16 + i] = cg[24 + i] }
+        guard device.write(cgAddress(n), from: cg.span.extracting(0..<size)),
+              device.write(countAddress(n), from: edit.counts.span) else { return false }
+        edit.modified = false
+        return true
+    }
+
+    private func finish(_ edit: inout UFSChange, now: UInt64) -> Bool {
+        guard saveGroup(&edit), edit.started, device.flush() else { return false }
+        var sb = edit.sb.mutableSpan
+        sb.putUFS(now, 1072, 8)
+        return setDirty(&edit, false)
+    }
+
+    private func loadGroup(_ n: UInt64, _ edit: inout UFSChange) -> Bool {
+        if edit.current == n { return true }
+        guard n < groups, saveGroup(&edit) else { return false }
+        let size = edit.cgSize
+        var target = edit.group.mutableSpan._consumingExtracting(0..<size)
+        var counts = edit.counts.mutableSpan
+        guard device.read(cgAddress(n), into: &target), device.read(countAddress(n), into: &counts) else { return false }
+        let cg = edit.group.span.extracting(0..<size)
+        let used = cg.ufs32(92), free = cg.ufs32(96)
+        let sum = cg.ufs32(104), cmap = cg.ufs32(108), clusters = cg.ufs32(112)
+        let end = cg.ufs32(100)
+        let nfrag = min(fragmentsPerGroup, fragments - n * fragmentsPerGroup)
+        guard cg.ufs32(4) == 0x090255, cg.ufs32(12) == n, cg.ufs32(20) == nfrag,
+              cg.ufs32(116) == inodesPerGroup, cg.ufs32(120) <= inodesPerGroup,
+              cg.ufs32(124) == 0, UInt64(cg.ufsCRC(zero: 132)) == cg.ufs32(132),
+              end <= UInt64(size), used >= 168, free >= used + (inodesPerGroup + 7) / 8,
+              free + (nfrag + 7) / 8 <= end else { return false }
+        if edit.clusters != 0 {
+            guard sum + 4 >= free + (nfrag + 7) / 8,
+                  cmap >= sum + UInt64(edit.clusters + 1) * 4,
+                  clusters == nfrag / (blockSize / fragmentSize),
+                  cmap + (clusters + 7) / 8 <= end else { return false }
+        }
+        for i in 0..<16 where edit.counts[Int(n % 32) * 16 + i] != cg[24 + i] { return false }
+        edit.current = n
+        return true
+    }
+
+    private func inodeSector(_ inode: UInt64) -> UInt64 {
+        start + (inode / inodesPerGroup * fragmentsPerGroup + inodes) * (fragmentSize / 512)
+            + inode % inodesPerGroup / 2
+    }
+
+    private func loadInode(_ file: UFSInode, _ storage: inout UFSSector,
+                           _ edit: inout UFSChange) -> UFSInode? {
+        guard file.inode >= 2, file.inode < groups * inodesPerGroup,
+              loadGroup(file.inode / inodesPerGroup, &edit),
+              edit.group.span.ufsBit(Int(edit.group.span.ufs32(92)), Int(file.inode % inodesPerGroup)) else { return nil }
+        var dst = storage.mutableSpan
+        guard device.read(inodeSector(file.inode), into: &dst) else { return nil }
+        let slot = Int(file.inode % 2) * 256
+        let data = storage.span.extracting(slot..<(slot + 256))
+        guard let actual = UFSInode(file.inode, data, check: true), actual.generation == file.generation,
+              actual.mode == file.mode, data.ufs32(84) == 0, data.ufs32(88) == 0,
+              data.ufs32(92) == 0 else { return nil }
+        return actual
+    }
+
+    // Read the sector again so updating one inode cannot revert a
+    // neighboring inode just created in the same operation.
+    private func saveInode(_ number: UInt64, _ image: Span<UInt8>, now: UInt64) -> Bool {
+        var block = UFSSector(repeating: 0)
+        var dst = block.mutableSpan
+        guard device.read(inodeSector(number), into: &dst) else { return false }
+        let slot = Int(number % 2) * 256
+        var data = block.mutableSpan._consumingExtracting(slot..<(slot + 256))
+        for i in 0..<256 { data[i] = image[i] }
+        data.putUFS(now, 40, 8)
+        data.putUFS(now, 48, 8)
+        data.putUFS(0, 64)
+        data.putUFS(0, 72)
+        data.putUFS(data.span.ufs64(232) &+ 1, 232, 8)
+        data.putUFS(UInt64(data.span.ufsCRC(zero: 244)), 244)
+        return device.write(inodeSector(number), from: block.span)
+    }
+
+    private func allocated(_ ptr: UInt64, _ length: UInt64, _ edit: inout UFSChange) -> Bool {
+        guard sector(ptr, length: length) != nil, loadGroup(ptr / fragmentsPerGroup, &edit) else { return false }
+        let free = Int(edit.group.span.ufs32(96))
+        let start = Int(ptr % fragmentsPerGroup)
+        for i in 0..<Int((length + fragmentSize - 1) / fragmentSize) where edit.group.span.ufsBit(free, start + i) {
+            return false
+        }
+        return true
+    }
+
+    // Allocate direct extents from one group per transaction. Keeping
+    // the bitmap private until allocation succeeds avoids leaked blocks
+    // on ENOSPC. Allocation never straddles a filesystem block boundary.
+    private func reserve(_ count: Int, in n: UInt64, hint: inout Int, _ edit: inout UFSChange) -> UInt64? {
+        let frag = Int(blockSize / fragmentSize)
+        let end = Int(edit.group.span.ufs32(20))
+        let map = Int(edit.group.span.ufs32(96))
+        var p = max(hint, Int(n == 0 ? summaryEnd : data))
+        while p + count <= end {
+            if p % frag + count > frag { p += frag - p % frag; continue }
+            var i = 0
+            while i < count && edit.group.span.ufsBit(map, p + i) { i += 1 }
+            if i == count {
+                let address = n * fragmentsPerGroup + UInt64(p)
+                guard sector(address, length: UInt64(count) * fragmentSize) != nil,
+                      edit.mark(p, count: count, frag: frag, freeing: false) else { return nil }
+                hint = p + count
+                return address
+            }
+            p += i + 1
+        }
+        return nil
+    }
+
+    private func release(_ pointer: UInt64, _ count: Int, _ edit: inout UFSChange) -> Bool {
+        guard pointer > 0, count > 0, sector(pointer, length: UInt64(count) * fragmentSize) != nil,
+              loadGroup(pointer / fragmentsPerGroup, &edit) else { return false }
+        return edit.mark(Int(pointer % fragmentsPerGroup), count: count,
+                         frag: Int(blockSize / fragmentSize), freeing: true)
+    }
+
+    private func extent(_ size: UInt64, _ block: Int) -> Int {
+        let begin = UInt64(block) * blockSize
+        guard size > begin else { return 0 }
+        return Int((min(blockSize, size - begin) + fragmentSize - 1) / fragmentSize)
+    }
+
+    // Resize files representable by direct pointers. Preserve unaffected
+    // blocks. Relocate a growing partial tail before publishing its new
+    // pointer, zero the gap, and release retired fragments only after the
+    // updated inode has reached stable storage.
+    private func resize(_ file: UFSInode, _ size: UInt64, _ image: inout MutableSpan<UInt8>,
+                        _ edit: inout UFSChange) -> Bool {
+        guard file.size <= 12 * blockSize, size <= 12 * blockSize else { return false }
+        var needed = 0, held = 0
+        for i in 0..<12 {
+            let old = extent(file.size, i), new = extent(size, i)
+            let ptr = file.addresses[i]
+            if ptr != 0 {
+                guard old > 0, allocated(ptr, UInt64(old) * fragmentSize, &edit) else { return false }
+                for k in 0..<i where file.addresses[k] != 0 {
+                    let previous = file.addresses[k]
+                    guard previous + UInt64(extent(file.size, k)) <= ptr || ptr + UInt64(old) <= previous else { return false }
+                }
+                held += old
+            }
+            if new > 0 && (old < new || ptr == 0) { needed += 1 }
+        }
+        guard UInt64(held) == file.blocks / (fragmentSize / 512), file.blocks % (fragmentSize / 512) == 0,
+              file.addresses[12] == 0, file.addresses[13] == 0, file.addresses[14] == 0 else { return false }
+        if needed > 0 {
+            var found = false
+            for delta in 0..<groups {
+                let n = (file.inode / inodesPerGroup + delta) % groups
+                guard loadGroup(n, &edit) else { return false }
+                if edit.group.span.ufs32(28) >= UInt64(needed) {
+                    var hint = 0
+                    for i in 0..<12 {
+                        let old = extent(file.size, i), new = extent(size, i)
+                        if new > 0 && (old < new || file.addresses[i] == 0) {
+                            guard let ptr = reserve(new, in: n, hint: &hint, &edit) else { return false }
+                            image.putUFS(ptr, 112 + i * 8, 8)
+                        }
+                    }
+                    found = true
+                    break
+                }
+            }
+            guard found else { return false }
+        }
+        guard begin(&edit) else { return false }
+        var buffer = InlineArray<65536, UInt8>(repeating: 0)
+        for i in 0..<12 {
+            let n = extent(size, i)
+            guard n > 0 else { image.putUFS(0, 112 + i * 8, 8); continue }
+            let pointer = image.span.ufs64(112 + i * 8)
+            let base = UInt64(i) * blockSize
+            let count = UInt64(n) * fragmentSize
+            if pointer == file.addresses[i] && base + count <= min(file.size, size) { continue }
+            guard let dst = sector(pointer, length: count) else { return false }
+            var buf = buffer.mutableSpan._consumingExtracting(0..<Int(count))
+            buf.update(repeating: 0)
+            if file.addresses[i] != 0 {
+                let previous = min(count, UInt64(extent(file.size, i)) * fragmentSize)
+                guard let src = sector(file.addresses[i], length: previous) else { return false }
+                var old = buf._mutatingExtracting(0..<Int(previous))
+                guard device.read(src, into: &old) else { return false }
+                let keep = Int(min(min(file.size, size) - base, previous))
+                for j in keep..<Int(previous) { buf[j] = 0 }
+            }
+            guard device.write(dst, from: buf.span) else { return false }
+        }
+        image.putUFS(size, 16, 8)
+        image.putUFS(((size + fragmentSize - 1) / fragmentSize) * (fragmentSize / 512), 24, 8)
+        return true
+    }
+
+    private func retire(_ file: UFSInode, _ image: Span<UInt8>, _ edit: inout UFSChange) -> Bool {
+        let size = image.ufs64(16)
+        if size == file.size { return true }
+        guard device.flush() else { return false }
+        for i in 0..<12 where file.addresses[i] != 0 {
+            let old = extent(file.size, i)
+            let kept = file.addresses[i] == image.ufs64(112 + i * 8) ? extent(size, i) : 0
+            if kept < old && !release(file.addresses[i] + UInt64(kept), old - kept, &edit) { return false }
+        }
+        return true
+    }
+
+    // A range entirely within an existing allocated file may also span
+    // indirect blocks. Preflight every touched block before writing any.
+    private func store(_ file: UFSInode, _ offset: UInt64, _ bytes: Span<UInt8>,
+                       _ edit: inout UFSChange) -> Bool {
+        if bytes.isEmpty { return true }
+        let end = offset + UInt64(bytes.count)
+        guard end <= file.size else { return false }
+        var cache = Indirect()
+        for i in (offset / blockSize)...((end - 1) / blockSize) {
+            guard let addr = fileSector(file, block: i, cache: &cache), addr > start,
+                  allocated((addr - start) / (fragmentSize / 512),
+                            i < 12 ? min(blockSize, file.size - i * blockSize) : blockSize, &edit) else { return false }
+        }
+        guard begin(&edit) else { return false }
+        var bounce = UFSSector(repeating: 0)
+        var pos = 0
+        while pos < bytes.count {
+            let location = offset + UInt64(pos)
+            let inside = location % blockSize
+            guard let base = fileSector(file, block: location / blockSize, cache: &cache), base != 0 else { return false }
+            let addr = base + inside / 512
+            let skip = Int(inside % 512)
+            let remaining = min(bytes.count - pos, Int(blockSize - inside))
+            if skip == 0 && remaining >= 512 {
+                let n = remaining & ~511
+                guard device.write(addr, from: bytes.extracting(pos..<(pos + n))) else { return false }
+                pos += n
+            } else {
+                let n = min(remaining, 512 - skip)
+                var dst = bounce.mutableSpan
+                guard device.read(addr, into: &dst) else { return false }
+                for i in 0..<n { bounce[skip + i] = bytes[pos + i] }
+                guard device.write(addr, from: bounce.span) else { return false }
+                pos += n
+            }
+        }
+        return true
+    }
+
+    private func update(_ handle: UFSInode, offset: UInt64, bytes: Span<UInt8>,
+                        length: UInt64?, now: UInt64) -> Bool {
+        var edit = UFSChange()
+        var block = UFSSector(repeating: 0)
+        guard handle.regular, offset <= UInt64.max - UInt64(bytes.count), loadSuper(&edit),
+              let file = loadInode(handle, &block, &edit) else { return false }
+        if bytes.isEmpty && length == nil { return true }
+        let size = length ?? max(offset + UInt64(bytes.count), file.size)
+        let slot = Int(file.inode % 2) * 256
+        var data = block.mutableSpan._consumingExtracting(slot..<(slot + 256))
+        if size != file.size {
+            guard resize(file, size, &data, &edit) else { return false }
+        } else if bytes.isEmpty { return true }
+        guard let proposed = UFSInode(file.inode, data.span, check: false),
+              store(proposed, offset, bytes, &edit), saveGroup(&edit),
+              saveInode(file.inode, data.span, now: now), retire(file, data.span, &edit) else { return false }
+        return finish(&edit, now: now)
+    }
+
+    func write(_ file: UFSInode, offset: UInt64, from bytes: Span<UInt8>, now: UInt64) -> Int? {
+        update(file, offset: offset, bytes: bytes, length: nil, now: now) ? bytes.count : nil
+    }
+
+    func truncate(_ file: UFSInode, size: UInt64, now: UInt64) -> Bool {
+        update(file, offset: 0, bytes: Span(), length: size, now: now)
+    }
+
+    func replace(_ file: UFSInode, from bytes: Span<UInt8>, now: UInt64) -> Bool {
+        update(file, offset: 0, bytes: bytes, length: UInt64(bytes.count), now: now)
+    }
+}
+
+extension UFS2 where Device: UFSWritableDevice {
+    private struct Slot {
+        var sector: UInt64 = 0
+        var link = 0
+        var start = 0
+        var end = 0
+    }
+
+    private func valid(_ name: Span<UInt8>) -> Bool {
+        guard !name.isEmpty, name.count <= 255 else { return false }
+        if name[0] == 46 && (name.count == 1 || (name.count == 2 && name[1] == 46)) { return false }
+        for i in 0..<name.count where name[i] == 0 || name[i] == 47 { return false }
+        return true
+    }
+
+    // Validate all records and reject duplicates before changing the
+    // directory. A zero sector means none of its records have enough slack.
+    private func insertion(_ parent: UFSInode, _ name: Span<UInt8>) -> Slot? {
+        var slot = Slot()
+        let need = (name.count + 12) & ~3
+        var block = UFSSector(repeating: 0)
+        var cache = Indirect()
+        for i in 0..<(parent.size / 512) {
+            guard let base = fileSector(parent, block: i / (blockSize / 512), cache: &cache),
+                  base != 0 else { return nil }
+            let addr = base + i % (blockSize / 512)
+            var dst = block.mutableSpan
+            guard device.read(addr, into: &dst) else { return nil }
+            let p = block.span
+            var off = 0
+            while off < 512 {
+                guard off <= 500 else { return nil }
+                let end = off + Int(p.ufs16(off + 4))
+                guard end >= off + 12, end <= 512, end % 4 == 0 else { return nil }
+                var available = off
+                let inode = p.ufs32(off)
+                if inode != 0 {
+                    let length = Int(p[off + 7])
+                    guard inode >= 2, inode < groups * inodesPerGroup, length != 0, off + 8 + length < end,
+                          p[off + 8 + length] == 0 else { return nil }
+                    var same = length == name.count
+                    for j in 0..<length {
+                        let byte = p[off + 8 + j]
+                        guard byte != 0 && byte != 47 else { return nil }
+                        if same && byte != name[j] { same = false }
+                    }
+                    guard !same else { return nil }
+                    available += (length + 12) & ~3
+                }
+                if slot.sector == 0 && end - available >= need {
+                    slot = Slot(sector: addr, link: off, start: available, end: end)
+                }
+                off = end
+            }
+        }
+        return slot
+    }
+
+    // Use only slots in inode blocks initialized by FreeBSD. Each new
+    // generation invalidates stale handles when a deleted slot is reused.
+    private func claim(_ parent: UFSInode, _ edit: inout UFSChange) -> UInt64? {
+        for delta in 0..<groups {
+            let n = (parent.inode / inodesPerGroup + delta) % groups
+            guard loadGroup(n, &edit) else { return nil }
+            let initialized = Int(edit.group.span.ufs32(120))
+            let map = Int(edit.group.span.ufs32(92))
+            if edit.group.span.ufs32(32) == 0 { continue }
+            for i in 0..<initialized where !edit.group.span.ufsBit(map, i) {
+                let number = n * inodesPerGroup + UInt64(i)
+                guard number > 2, edit.adjust(2, -1) else { return nil }
+                var cg = edit.group.mutableSpan
+                cg.setUFSBit(map, i, true)
+                return number
+            }
+        }
+        return nil
+    }
+
+    private func appendSlot(_ parent: UFSInode, _ image: inout MutableSpan<UInt8>,
+                            _ edit: inout UFSChange, now: UInt64) -> Slot? {
+        let size = parent.size + 512
+        guard resize(parent, size, &image, &edit),
+              let next = UFSInode(parent.inode, image.span, check: false) else { return nil }
+        var cache = Indirect()
+        guard let base = fileSector(next, block: parent.size / blockSize, cache: &cache), base != 0 else { return nil }
+        let addr = base + parent.size % blockSize / 512
+        var empty = UFSSector(repeating: 0)
+        empty[5] = 2 // d_reclen = DIRBLKSIZ
+        guard device.write(addr, from: empty.span), saveGroup(&edit), device.flush(),
+              saveInode(parent.inode, image.span, now: now), retire(parent, image.span, &edit),
+              finish(&edit, now: now), loadSuper(&edit) else { return nil }
+        edit.current = nil
+        return Slot(sector: addr, link: 0, start: 0, end: 512)
+    }
+
+    func create(_ directory: UFSInode, _ name: Span<UInt8>, mode: UInt64,
+                uid: UInt64, gid: UInt64, now: UInt64) -> UFSInode? {
+        guard valid(name), directory.directory, uid <= UInt32.max, gid <= UInt32.max,
+              mode & ~0o777 == 0 || mode & ~0o777 == 0o100000 else { return nil }
+        var edit = UFSChange()
+        var inode = UFSSector(repeating: 0)
+        guard loadSuper(&edit), let parent = loadInode(directory, &inode, &edit),
+              var slot = insertion(parent, name) else { return nil }
+        let index = Int(parent.inode % 2) * 256
+        var image = inode.mutableSpan._consumingExtracting(index..<(index + 256))
+        if slot.sector == 0 {
+            guard let extra = appendSlot(parent, &image, &edit, now: now) else { return nil }
+            slot = extra
+        }
+        guard allocated((slot.sector - start) / (fragmentSize / 512), 512, &edit),
+              let number = claim(parent, &edit) else { return nil }
+        var block = UFSSector(repeating: 0)
+        var dst = block.mutableSpan
+        guard device.read(inodeSector(number), into: &dst) else { return nil }
+        let pos = Int(number % 2) * 256
+        guard block.span.ufs16(pos) == 0 else { return nil }
+        let generation = max(1, (block.span.ufs32(pos + 80) + 1) & 0xffff_ffff)
+        var fresh = InlineArray<256, UInt8>(repeating: 0)
+        var child = fresh.mutableSpan
+        child.putUFS(0o100000 | mode, 0, 2)
+        child.putUFS(1, 2, 2)
+        child.putUFS(uid, 4)
+        child.putUFS(gid, 8)
+        child.putUFS(now, 32, 8)
+        child.putUFS(now, 56, 8)
+        child.putUFS(generation, 80)
+        var dir = block.mutableSpan
+        guard device.read(slot.sector, into: &dir) else { return nil }
+        if slot.link != slot.start { dir.putUFS(UInt64(slot.start - slot.link), slot.link + 4, 2) }
+        dir.putUFS(number, slot.start)
+        dir.putUFS(UInt64(slot.end - slot.start), slot.start + 4, 2)
+        dir[slot.start + 6] = 8 // DT_REG
+        dir[slot.start + 7] = UInt8(name.count)
+        for i in 0..<name.count { dir[slot.start + 8 + i] = name[i] }
+        for i in (slot.start + 8 + name.count)..<slot.end { dir[i] = 0 }
+        guard saveGroup(&edit), saveInode(number, fresh.span, now: now), device.flush(),
+              device.write(slot.sector, from: dir.span), saveInode(parent.inode, image.span, now: now),
+              finish(&edit, now: now) else { return nil }
+        return stat(number)
     }
 }
