@@ -9,8 +9,8 @@ separate tests. A name missing from a walk can still support direct lookup.
 
 | Guest pair | vCPUs | FreeBSD | SwiftBSD | Match | Missing | Wrong type | Untyped pair | Extra |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| amd64 | 1 | 8740 | 175 | 175 | 8565 | 0 | 0 | 0 |
-| arm64 | 1 | 8108 | 174 | 174 | 7934 | 0 | 0 | 0 |
+| amd64 | 1 | 8740 | 277 | 277 | 8463 | 0 | 0 | 0 |
+| arm64 | 1 | 8108 | 274 | 274 | 7834 | 0 | 0 | 0 |
 
 ## Matches by class and prefix
 
@@ -21,39 +21,38 @@ Node and leaf counts use the FreeBSD type.
 | Class or prefix | amd64 | arm64 |
 | --- | ---: | ---: |
 | Devices | 0 / 581 | 0 / 317 |
-| Leaves | 147 / 7140 | 146 / 6605 |
-| Leaves outside UMA and dev | 147 / 2543 | 146 / 2258 |
-| Nodes | 28 / 1600 | 28 / 1503 |
+| Leaves | 215 / 7140 | 212 / 6605 |
+| Leaves outside UMA and dev | 215 / 2543 | 212 / 2258 |
+| Nodes | 62 / 1600 | 62 / 1503 |
 | UMA zones | 0 / 5183 | 0 / 5144 |
 | `compat` | 0 / 20 | 0 / 16 |
 | `debug` | 0 / 317 | 0 / 292 |
 | `dev` | 0 / 581 | 0 / 317 |
-| `hw` | 15 / 489 | 14 / 328 |
-| `kern` | 79 / 825 | 79 / 745 |
-| `machdep` | 0 / 63 | 0 / 14 |
+| `hw` | 19 / 489 | 17 / 328 |
+| `kern` | 129 / 825 | 129 / 745 |
+| `machdep` | 4 / 63 | 3 / 14 |
 | `net` | 5 / 578 | 5 / 565 |
-| `p1003_1b` | 0 / 26 | 0 / 26 |
-| `security` | 25 / 116 | 25 / 116 |
+| `p1003_1b` | 26 / 26 | 26 / 26 |
+| `security` | 28 / 116 | 28 / 116 |
 | `sys` | 0 / 4 | 0 / 4 |
 | `user` | 22 / 22 | 22 / 22 |
 | `vfs` | 6 / 301 | 6 / 301 |
-| `vm` | 23 / 5398 | 23 / 5362 |
+| `vm` | 38 / 5398 | 38 / 5362 |
 
 ## Gaps to investigate first
 
 The optional direct `-it` probes returned these names on FreeBSD only.
 
-- **amd64** `hw.clockrate`, `kern.boot_id`, `kern.domainname`, `kern.features.inet6`, `kern.hostid`, `kern.hostuuid`, `kern.ipc.somaxconn`, `security.bsd.see_other_uids`, `vm.vmtotal`
-- **arm64** `kern.boot_id`, `kern.domainname`, `kern.features.inet6`, `kern.hostid`, `kern.hostuuid`, `kern.ipc.somaxconn`, `security.bsd.see_other_uids`, `vm.vmtotal`
+- **amd64** `kern.features.inet6`
+- **arm64** `kern.features.inet6`
 
 Selected leaves missing from both SwiftBSD walks follow.
 
-- **POSIX limits** `p1003_1b.pagesize`, `p1003_1b.sem_value_max`, `p1003_1b.aio_max`
-- **Process tools** `kern.proc.all`, `kern.sched.topology_spec`, `hw.intrcnt`, `hw.intrnames`
-- **IPC limits** `kern.ipc.maxsockets`, `kern.ipc.semmni`, `kern.ipc.semmsl`, `kern.ipc.maxpipekva`
+- **Process tools** `kern.sched.topology_spec`, `hw.intrcnt`, `hw.intrnames`
+- **IPC limits** `kern.ipc.maxsockets`, `kern.ipc.maxpipekva`
 - **Network stack** `net.inet.ip.forwarding`, `net.inet.tcp.sendspace`, `net.inet.tcp.recvspace`
-- **Process visibility** `security.bsd.see_other_gids`, `security.bsd.see_jail_proc`, `security.jail.list`
-- **VM accounting** `vm.stats.vm.v_cow_faults`, `vm.stats.vm.v_forks`, `vm.stats.vm.v_zfod`
+- **Process visibility** `security.jail.list`
+- **VM accounting** `vm.stats.vm.v_cow_faults`, `vm.stats.vm.v_zfod`
 
 ## Reproduction and provenance
 
@@ -68,6 +67,6 @@ type counts. `sysctl-missing.tsv`, `sysctl-different_type.tsv`,
 The following SHA-256 digests identify each binary and comparison TSV.
 
 - **amd64** `/sbin/sysctl` `12c67d86572e8e259983be6f3af0d60efc715f36e1a162aed33bb907f5984316`
-- **amd64** comparison `e9f1788a6c584caca2a10886db9767b63145dbc3c6764ad9f2bc9c48ae376a49`
+- **amd64** comparison `a73788273c6964f7a6eccb3f458d161d3d9ed707ea5f57ed2c68c3ba393267e8`
 - **arm64** `/sbin/sysctl` `b82a2ee755f600f70dc5019b4699808f7f262be43a68e909be3bc70d15ff9051`
-- **arm64** comparison `2787d422d104250e8fbd3d2e1beaabeaac009035f6fe5184bb53081acf48d2a6`
+- **arm64** comparison `db6534e2045554e862a55bb99d9d7a80dbab9b7b78af6357ff5c666007b2b092`

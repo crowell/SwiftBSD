@@ -518,6 +518,7 @@ struct SystemInfo {
         case procUid
         case procRuid
         case procProc
+        case procVector
         case procRgid
         case procGid
         case procPathname
@@ -531,7 +532,11 @@ struct SystemInfo {
         case procRgidTd
         case procGidTd
         case procFiledesc
+        case procGroups
+        case procStrings
+        case procUmask
         case procCwd
+        case procNfds
         case posixVersion
         case groups
         case jobControl
@@ -622,6 +627,13 @@ struct SystemInfo {
         case threadLimit
         case nodeKernTimecounter
         case counterName
+        case counterChoice
+        case nodeCounters
+        case nodeClock
+        case counterHz
+        case counterNow
+        case counterMask
+        case counterQuality
         case supportedArch
         case openFiles
         case disks
@@ -719,7 +731,19 @@ struct SystemInfo {
         case availPages
         case nodeHwBus
         case devctlQueue
+        case busInfo
+        case busDevices
+        case busRman
         case pageSizes
+        #if arch(x86_64)
+        case cpuMHz
+        #endif
+        case nodeMachdep
+        #if arch(x86_64)
+        case tscFrequency
+        #endif
+        case wallClockLocal
+        case timeZoneAdjustment
         case nodeUser
         case userCsPath
         case userBcBaseMax
@@ -741,6 +765,7 @@ struct SystemInfo {
         case userPosix2Upe
         case userStreamMax
         case userTznameMax
+        case localBase
         case nodePosix
         case rtAsynchronousIo
         case rtMappedFiles
@@ -767,7 +792,6 @@ struct SystemInfo {
         case rtSemValueMax
         case rtSigqueueMax
         case rtTimerMax
-        case localBase
         case nodeSecurity
         case nodeSecurityJail
         case jailed
@@ -829,6 +853,7 @@ struct SystemInfo {
             case .procUid: body(0x001_00e_005, "kern.proc.uid", "Process table")
             case .procRuid: body(0x001_00e_006, "kern.proc.ruid", "Process table")
             case .procProc: body(0x001_00e_008, "kern.proc.proc", "Process table")
+            case .procVector: body(0x001_00e_009, "kern.proc.sv_name", "Process syscall vector name (ABI type)")
             case .procRgid: body(0x001_00e_00a, "kern.proc.rgid", "Process table")
             case .procGid: body(0x001_00e_00b, "kern.proc.gid", "Process table")
             case .procPathname: body(0x001_00e_00c, "kern.proc.pathname", "Process executable path")
@@ -842,7 +867,11 @@ struct SystemInfo {
             case .procRgidTd: body(0x001_00e_01a, "kern.proc.rgid_td", "Process table")
             case .procGidTd: body(0x001_00e_01b, "kern.proc.gid_td", "Process table")
             case .procFiledesc: body(0x001_00e_021, "kern.proc.filedesc", "Open file descriptors")
+            case .procGroups: body(0x001_00e_022, "kern.proc.groups", "Process groups")
+            case .procStrings: body(0x001_00e_026, "kern.proc.ps_strings", "Process ps_strings location")
+            case .procUmask: body(0x001_00e_027, "kern.proc.umask", "Process umask")
             case .procCwd: body(0x001_00e_02a, "kern.proc.cwd", "Process current working directory")
+            case .procNfds: body(0x001_00e_02b, "kern.proc.nfds", "Number of open file descriptors")
             case .posixVersion: body(0x001_011, "kern.posix1version", "POSIX version")
             case .groups: body(0x001_012, "kern.ngroups", "Maximum supplementary groups per process")
             case .jobControl: body(0x001_013, "kern.job_control", "Job control supported")
@@ -933,6 +962,21 @@ struct SystemInfo {
             case .threadLimit: body(0x001_442_400, "kern.threads.max_threads_per_proc", "Upper bound on threads in a single process")
             case .nodeKernTimecounter: body(0x001_443, "kern.timecounter", "System time counters")
             case .counterName: body(0x001_443_400, "kern.timecounter.hardware", "Active time counter")
+            case .counterChoice: body(0x001_443_401, "kern.timecounter.choice", "Available time counters and their quality")
+            case .nodeCounters: body(0x001_443_402, "kern.timecounter.tc", "Time counters")
+            #if arch(x86_64)
+            case .nodeClock: body(0x001_443_402_400, "kern.timecounter.tc.TSC", "Active time counter")
+            case .counterHz: body(0x001_443_402_400_400, "kern.timecounter.tc.TSC.frequency", "Counter frequency in Hz")
+            case .counterNow: body(0x001_443_402_400_401, "kern.timecounter.tc.TSC.counter", "Current low 32 bits of counter")
+            case .counterMask: body(0x001_443_402_400_402, "kern.timecounter.tc.TSC.mask", "Counter bit mask")
+            case .counterQuality: body(0x001_443_402_400_403, "kern.timecounter.tc.TSC.quality", "Counter selection priority")
+            #else
+            case .nodeClock: body(0x001_443_402_400, "kern.timecounter.tc.ARM MPCore Timecounter", "Active time counter")
+            case .counterHz: body(0x001_443_402_400_400, "kern.timecounter.tc.ARM MPCore Timecounter.frequency", "Counter frequency in Hz")
+            case .counterNow: body(0x001_443_402_400_401, "kern.timecounter.tc.ARM MPCore Timecounter.counter", "Current low 32 bits of counter")
+            case .counterMask: body(0x001_443_402_400_402, "kern.timecounter.tc.ARM MPCore Timecounter.mask", "Counter bit mask")
+            case .counterQuality: body(0x001_443_402_400_403, "kern.timecounter.tc.ARM MPCore Timecounter.quality", "Counter selection priority")
+            #endif
             case .supportedArch: body(0x001_444, "kern.supported_archs", "Supported executable architectures")
             case .openFiles: body(0x001_445, "kern.openfiles", "Allocated open file descriptions")
             case .disks: body(0x001_446, "kern.disks", "Attached block device names")
@@ -1030,7 +1074,19 @@ struct SystemInfo {
             case .availPages: body(0x006_400, "hw.availpages", "Managed physical pages")
             case .nodeHwBus: body(0x006_401, "hw.bus", "hw.bus settings")
             case .devctlQueue: body(0x006_401_400, "hw.bus.devctl_queue", "Device notification queue length")
+            case .busInfo: body(0x006_401_401, "hw.bus.info", "Bus-related data")
+            case .busDevices: body(0x006_401_402, "hw.bus.devices", "System device tree")
+            case .busRman: body(0x006_401_403, "hw.bus.rman", "Kernel resource managers")
             case .pageSizes: body(0x006_410, "hw.pagesizes", "Supported virtual memory page sizes in bytes")
+            #if arch(x86_64)
+            case .cpuMHz: body(0x006_411, "hw.clockrate", "CPU instruction clock rate")
+            #endif
+            case .nodeMachdep: body(0x007, "machdep", "Machine-dependent settings")
+            #if arch(x86_64)
+            case .tscFrequency: body(0x007_400, "machdep.tsc_freq", "Time stamp counter frequency in Hz")
+            #endif
+            case .wallClockLocal: body(0x007_401, "machdep.wall_cmos_clock", "RTC stores local time")
+            case .timeZoneAdjustment: body(0x007_402, "machdep.adjkerntz", "Local time offset applied to the RTC")
             case .nodeUser: body(0x008, "user", "User environment limits")
             case .userCsPath: body(0x008_001, "user.cs_path", "Standard utility search path")
             case .userBcBaseMax: body(0x008_002, "user.bc_base_max", "Maximum input and output base for bc")
@@ -1052,6 +1108,7 @@ struct SystemInfo {
             case .userPosix2Upe: body(0x008_012, "user.posix2_upe", "User portability utilities support")
             case .userStreamMax: body(0x008_013, "user.stream_max", "Minimum supported open stream limit")
             case .userTznameMax: body(0x008_014, "user.tzname_max", "Maximum time zone name length")
+            case .localBase: body(0x008_015, "user.localbase", "Local software prefix")
             case .nodePosix: body(0x009, "p1003_1b", "POSIX real-time features and limits")
             case .rtAsynchronousIo: body(0x009_001, "p1003_1b.asynchronous_io", "Asynchronous I/O")
             case .rtMappedFiles: body(0x009_002, "p1003_1b.mapped_files", "Memory mapped files")
@@ -1078,7 +1135,6 @@ struct SystemInfo {
             case .rtSemValueMax: body(0x009_017, "p1003_1b.sem_value_max", "Maximum POSIX semaphore value")
             case .rtSigqueueMax: body(0x009_018, "p1003_1b.sigqueue_max", "Queued signal limit")
             case .rtTimerMax: body(0x009_019, "p1003_1b.timer_max", "Timer slots including interval timers")
-            case .localBase: body(0x008_015, "user.localbase", "Local software prefix")
             case .nodeSecurity: body(0x400, "security", "Security policies")
             case .nodeSecurityJail: body(0x400_400, "security.jail", "Jail settings")
             case .jailed: body(0x400_400_400, "security.jail.jailed", "Running in a jail")
@@ -1132,7 +1188,7 @@ struct SystemInfo {
             #endif
             case .nodeKernSmp: true
             case .nodeKernThreads: true
-            case .nodeKernTimecounter: true
+            case .nodeKernTimecounter, .nodeCounters, .nodeClock, .nodeMachdep: true
             case .nodeVm: true
             case .nodeVmStats: true
             case .nodeVmStatsVm, .nodeVmStatsSys: true
@@ -1250,14 +1306,53 @@ struct SystemInfo {
             return nil
         }
 
+        // Keep NAME2OID and __sysctlbyname independent of registry
+        // order. Build the index once, without a freestanding heap. A
+        // hash match still requires an exact byte-for-byte name match.
+        private struct NameIndex: Sendable {
+            private var slots = InlineArray<1024, UInt16>(repeating: 0)
+
+            private static func hash(_ text: Span<UInt8>) -> Int {
+                var value: UInt32 = 2166136261
+                for i in 0..<text.count { value = (value ^ UInt32(text[i])) &* 16777619 }
+                return Int(value)
+            }
+
+            init() {
+                // Keep spare buckets even if the catalog outgrows the
+                // index. Remaining entries use the same exact comparison.
+                let mask = slots.count - 1
+                for i in 0..<min(Key.count, slots.count / 2) {
+                    guard let key = Key(rawValue: i) else { break }
+                    var bucket = key.withInfo { _, name, _ in Self.hash(name.utf8Span.span) } & mask
+                    while slots[bucket] != 0 { bucket = (bucket + 1) & mask }
+                    slots[bucket] = UInt16(i + 1)
+                }
+            }
+
+            func find(_ text: Span<UInt8>) -> Key? {
+                let mask = slots.count - 1
+                var bucket = Self.hash(text) & mask
+                while slots[bucket] != 0 {
+                    if let key = Key(rawValue: Int(slots[bucket]) - 1),
+                       key.withInfo({ _, name, _ in text.equals(name) }) { return key }
+                    bucket = (bucket + 1) & mask
+                }
+                var i = slots.count / 2
+                while i < Key.count {
+                    if let key = Key(rawValue: i), key.withInfo({ _, name, _ in text.equals(name) }) { return key }
+                    i += 1
+                }
+                return nil
+            }
+        }
+
+        private static let names = NameIndex()
+
         static func named(_ name: Span<UInt8>) -> Key? {
             // FreeBSD accepts one trailing dot on a subtree name.
             let length = name.count > 0 && name[name.count - 1] == 46 ? name.count - 1 : name.count
-            let text = name.extracting(0..<length)
-            for i in 0..<count {
-                if let key = Key(rawValue: i), key.withInfo({ _, name, _ in text.equals(name) }) { return key }
-            }
-            return nil
+            return names.find(name.extracting(0..<length))
         }
 
         func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
@@ -1270,10 +1365,16 @@ struct SystemInfo {
             case .osRevision, .posixVersion, .jobControl, .savedIDs, .iovMax, .hz,
                  .stackProt, .maxThreads: body(2, "I")
             case .psStrings, .userStack, .maxStackSize, .userMem: body(8, "LU")
-            case .model: body(3, "A")
+            case .model, .counterChoice: body(3, "A")
+            case .counterHz: body(9, "QU")
+            case .counterMask, .counterNow: body(6, "IU")
+            case .counterQuality, .wallClockLocal, .timeZoneAdjustment: body(2, "I")
+            case .busInfo: body(5, "S,u_businfo")
+            case .busDevices, .busRman: body(1, "N")
             case .pageSizes: body(5, "S,pagesizes")
             #if arch(x86_64)
-            case .floatingPoint: body(2, "I")
+            case .floatingPoint, .cpuMHz: body(2, "I")
+            case .tscFrequency: body(9, "QU")
             #endif
             case .mac, .ifoff, .swapInfo: body(1, "N")
             case .firstSwap: body(5, "S,xswdev")
@@ -1290,7 +1391,8 @@ struct SystemInfo {
             case .procPid, .procPgrp, .procSid, .procTty, .procUid, .procRuid,
                  .procProc, .procRgid, .procGid, .procPathname, .procPidTd, .procPgrpTd,
                  .procSidTd, .procTtyTd, .procUidTd, .procRuidTd, .procProcTd, .procRgidTd,
-                 .procGidTd, .procFiledesc, .procCwd: body(1, "N")
+                 .procGidTd, .procFiledesc, .procCwd, .procGroups, .procVector,
+                 .procStrings, .procUmask, .procNfds: body(1, "N")
             case .vmTotal: body(5, "S,vmtotal")
             case .loadavg: body(5, "S,loadavg")
             case .swapCount, .dmmax, .lastPID, .fscale: body(2, "I")
@@ -1387,6 +1489,11 @@ struct SystemInfo {
                     }
                 }
                 translate = count == 2 && prefix == 3 << 32 // CTL_SYSCTL_NAME2OID
+                // libdevinfo appends the generation and record indices.
+                // Only handler nodes accept these extra MIB components.
+                if count > 3, prefix == (0x401 << 32 | 6),
+                   let bus = Key.indexed(mib.extracting(0..<12)),
+                   bus == .busDevices || bus == .busRman { return bus }
                 return Key.indexed(mib)
             }) else { return .error(14) }
             key = result
@@ -1467,6 +1574,10 @@ struct SystemInfo {
                     if !bytes.isEmpty { bytes[0] = kind }
                     if bytes.count >= 4 {
                         switch key {
+                        case .procNfds:
+                            bytes[1] = 0x80
+                            bytes[2] = 4
+                            bytes[3] = 0x80
                         case .hostID, .domainname, .hostUUID, .bootID:
                             bytes[1] = 0x80
                             bytes[2] = 4
@@ -1488,7 +1599,8 @@ struct SystemInfo {
         case .procAll, .procPid, .procPgrp, .procSid, .procTty, .procUid,
              .procRuid, .procProc, .procRgid, .procGid, .procPathname, .procPidTd,
              .procPgrpTd, .procSidTd, .procTtyTd, .procUidTd, .procRuidTd, .procProcTd,
-             .procRgidTd, .procGidTd, .procFiledesc, .procCwd: return .error(22)
+             .procRgidTd, .procGidTd, .procFiledesc, .procCwd, .procGroups,
+             .procVector, .procStrings, .procUmask, .procNfds: return .error(22)
         case .nodeKernIpc: return .error(21)
         case .nodeKernFeatures: return .error(21)
         case .nodeKernRacct: return .error(21)
@@ -1499,7 +1611,7 @@ struct SystemInfo {
         #endif
         case .nodeKernSmp: return .error(21)
         case .nodeKernThreads: return .error(21)
-        case .nodeKernTimecounter: return .error(21)
+        case .nodeKernTimecounter, .nodeCounters, .nodeClock, .nodeMachdep: return .error(21)
         case .nodeVm: return .error(21)
         case .nodeVmStats: return .error(21)
         case .nodeVmStatsVm, .nodeVmStatsSys: return .error(21)
@@ -1521,6 +1633,9 @@ struct SystemInfo {
         #endif
         case .nodeHw: return .error(21)
         case .nodeHwBus: return .error(21)
+        case .busInfo: return number(BusDevices.info, 8)
+        case .busDevices, .busRman:
+            return BusDevices.query(r, resources: key == .busRman, reply: reply)
         case .nodeUser, .nodePosix: return .error(21)
         // Match the FreeBSD POSIX option registry. Options without a
         // registered version read zero even when libc supplies a constant.
@@ -1597,11 +1712,22 @@ struct SystemInfo {
             }
             #endif
             return string("")
+        // Firmware clocks are read as UTC, with no local time correction.
+        case .wallClockLocal, .timeZoneAdjustment: return number(0)
+        case .counterHz: return number(frequency, 8)
+        case .counterMask: return number(0xffff_ffff)
+        case .counterNow: return number(clock_ticks())
         case .threadLimit: return number(UInt64(PeerSlots<UInt8>(repeating: 0).count + 1))
         #if arch(x86_64)
+        case .tscFrequency: return number(frequency, 8)
+        case .cpuMHz: return number((frequency + 5_000) / 1_000_000)
+        case .counterChoice: return string("TSC(800)")
+        case .counterQuality: return number(800)
         case .counterName: return string("TSC")
         case .supportedArch: return string("amd64")
         #else
+        case .counterChoice: return string("ARM MPCore Timecounter(1000)")
+        case .counterQuality: return number(1000)
         case .counterName: return string("ARM MPCore Timecounter")
         case .supportedArch: return string("arm64")
         #endif

@@ -71,7 +71,7 @@ test: .build/test-KernelModules .build/test-ProcessInfo-XFCE
 .build/test-InitialStack: Kernel/ELF.swift
 .build/test-SystemInfo: SAFE += -DNETWORK
 .build/test-SystemInfo: Kernel/FrameAllocator.swift
-.build/test-SystemInfo .build/test-UserMutex: Kernel/TopMemory.swift Kernel/CPUAccounting.swift
+.build/test-SystemInfo .build/test-UserMutex: Kernel/TopMemory.swift Kernel/CPUAccounting.swift Kernel/BusDevices.swift
 .build/test-TopMemory: Kernel/FrameAllocator.swift Kernel/ProcessSlots.swift
 test: .build/test-TopMemory .build/test-CPUAccounting
 .build/test-ELF: Kernel/MemoryUsage.swift Kernel/Executable.swift Kernel/World.swift Kernel/InitialStack.swift
