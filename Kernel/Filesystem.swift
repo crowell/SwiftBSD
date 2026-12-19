@@ -92,7 +92,10 @@ private struct SerialLine {
         return nil
     }
 
-    mutating func read(_ address: UInt64, _ count: UInt64, nonblocking: Bool) -> ResultCode {
+    mutating func read(_ address: UInt64, _ count: UInt64, nonblocking: Bool,
+                       continuing: Bool = false) -> ResultCode {
+        // Do not start a second line just because a readv has free vectors.
+        if continuing && !ready { return .value(0) }
         if count == 0 { return .value(0) }
         guard count <= Int.max else { return .error(22) }
         if let error = prepare(nonblocking: nonblocking) { return .error(error) }
@@ -6146,6 +6149,14 @@ struct Filesystem {
             guard let transport, Table.access({ $0.local.mayPass(socket, over: transport) }) else { return .error(45) }
         #endif
         case .motd, .binary, .world, .temporary, .base, .null, .zero, .ksem, .timer, .process, .mq, .shm: break
+        // A terminal belongs to its open file description. Transfer the
+        // retained slot and its rights, never reopen the recipient's tty.
+        case .pty:
+            guard transport != nil else { return .error(45) }
+        case .console:
+            // Do not export the bootstrap console's read-only input.
+            // Output-only sends are attenuated in localIO.
+            guard transport != nil, file.flags & 3 == 2 else { return .error(45) }
         case .channel(let i, _, _) where Pipes.socketInfo(i) == nil: break
         default: return .error(45)
         }
@@ -6422,8 +6433,8 @@ struct Filesystem {
         #endif
         case .notify: return r.x8 == 3
         case .event: return r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121
-        case .pty: return r.x8 == 3 || r.x8 == 4 || r.x8 == 121
-        case .console: return r.x8 == 3
+        case .pty: return r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121
+        case .console: return r.x8 == 3 || r.x8 == 120
         case .channel:
             if r.x8 == 29 || r.x8 == 133 { return r.x3 & 0x80 == 0 } // MSG_DONTWAIT
             if r.x8 == 27 || r.x8 == 28 { return r.x2 & 0x80 == 0 }
@@ -7511,6 +7522,22 @@ struct Filesystem {
                 return Table.resize(i, r.x1, uid: uid)
             case 120, 289, 475: // readv, preadv, pread
                 guard file.flags & 3 != 1 else { return .error(9) }
+                if r.x8 == 120, file.node == .console {
+                    let nonblocking = mayYield || file.flags & 4 != 0
+                    return Self.vectors(r, start: 0) { address, length, offset in
+                        line.read(address, length, nonblocking: nonblocking, continuing: offset != 0)
+                    }
+                }
+                if r.x8 == 120, case .pty(let i, let master) = file.node {
+                    return Pseudoterminal.withPair(i) { terminal in
+                        var end = false
+                        return Self.vectors(r, start: 0) { address, length, offset in
+                            if end { return .value(0) }
+                            return terminal.read(master: master, address: address, length: length,
+                                                 offset: offset, end: &end)
+                        }
+                    }
+                }
                 if r.x8 == 120, case .channel(let i, _, _) = file.node { return Self.channelIO(i, r) }
                 guard !file.stream else { return .error(r.x8 == 120 ? 45 : 29) }
                 guard r.x8 == 120 || r.x3 <= Int.max else { return .error(22) }

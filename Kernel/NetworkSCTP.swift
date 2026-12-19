@@ -81,7 +81,7 @@ struct LocalSCTP {
         mutating func copyIn(_ io: borrowing NetworkIO) -> Bool {
             var n = 0
             for i in 0..<io.count {
-                let vector = io.vectors.span[i]
+                let vector = io.vectors[i]
                 if vector.size == 0 { continue }
                 guard UserSpace.read(vector.address, vector.size, { data -> Void in
                     for j in 0..<data.count { bytes[n + j] = data[j] }
@@ -96,7 +96,7 @@ struct LocalSCTP {
         func copyOut(_ io: borrowing NetworkIO, length: Int) -> Bool {
             var n = 0
             for i in 0..<io.count where n < length {
-                let vector = io.vectors.span[i]
+                let vector = io.vectors[i]
                 let count = min(length - n, Int(vector.size))
                 if count == 0 { continue }
                 guard UserSpace.write(vector.address, UInt64(count), { data in

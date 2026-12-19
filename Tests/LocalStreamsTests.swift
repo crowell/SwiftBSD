@@ -402,8 +402,26 @@ struct LocalStreamsTests {
         put(800, 0x1122_3344)
         put(808, 0x5566_7788)
         put(832, 800); put(840, 4); put(848, 808); put(856, 4)
-        precondition(call(120, 4, 832, 17) == .error(22))
-        precondition(call(121, 6, 832, 17) == .error(22))
+        // Cover the first overflow vector, tmux's launch message and
+        // UIO_MAXIOV. Each vector contributes one distinct byte.
+        let scratch = UserSpace.memory.count
+        UserSpace.memory += [UInt8](repeating: 0, count: 1024 * 16)
+        for count in [17, 73, 1024] {
+            for i in 0..<count {
+                put(4096 + i, UInt64(i), 1)
+                put(scratch + 16 * i, UInt64(4096 + i))
+                put(scratch + 16 * i + 8, 1)
+            }
+            let n = UInt64(count)
+            precondition(call(121, 6, UInt64(scratch), n) == .value(n))
+            for i in 0..<count { put(scratch + 16 * i, UInt64(6144 + i)) }
+            precondition(call(120, 4, UInt64(scratch), n) == .value(n))
+            precondition(UserSpace.memory[4096..<(4096 + count)].elementsEqual(
+                         UserSpace.memory[6144..<(6144 + count)]))
+        }
+        UserSpace.memory.removeSubrange(scratch...)
+        precondition(call(120, 4, 832, 1025) == .error(22))
+        precondition(call(121, 6, 832, 1025) == .error(22))
         precondition(call(121, 6, 832, 2) == .value(8) && fs.readiness(4, 1) == 1)
         precondition(call(29, 4, 912, 8, 2) == .value(8) && UserSpace.word(912) == 0x5566_7788_1122_3344)
         put(832, 928); put(848, 8191)

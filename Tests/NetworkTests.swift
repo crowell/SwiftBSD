@@ -380,7 +380,7 @@ struct NetworkTests {
         precondition(call(2, option) == .value(0))
         let message = UserFrame(x1: 200, x8: 27)
         put(216, 300)
-        put(224, 17)
+        put(224, 1025)
         precondition(call(2, message) == .error(40))
         put(224, 2)
         put(232, 400)

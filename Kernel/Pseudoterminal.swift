@@ -202,6 +202,14 @@ struct Pseudoterminal {
     }
 
     mutating func read(master: Bool, address: UInt64, length: UInt64) -> ResultCode {
+        var end = false
+        return read(master: master, address: address, length: length, offset: 0, end: &end)
+    }
+
+    // One readv is one terminal read. Even when the boundary falls between
+    // vectors, include TIOCPKT once and consume at most one canonical line.
+    mutating func read(master: Bool, address: UInt64, length: UInt64,
+                       offset: Int, end: inout Bool) -> ResultCode {
         if length == 0 { return .value(0) }
         guard length <= Int.max else { return .error(22) }
         var size = min(Int(length), available(master))
@@ -211,12 +219,17 @@ struct Pseudoterminal {
                 ? .value(0) : .error(35)
         }
         if master {
-            if packet { size = min(size, Int(length) - 1) }
-            guard output.take(address, size, packet: packet) else { return .error(14) }
-            return .value(UInt64(size) + (packet ? 1 : 0))
+            let prefix = packet && offset == 0
+            if prefix { size = min(size, Int(length) - 1) }
+            guard output.take(address, size, packet: prefix) else { return .error(14) }
+            return .value(UInt64(size) + (prefix ? 1 : 0))
         }
         if canonical {
-            for i in 0..<size where endOfLine(input.peek(i)) { size = i + 1; break }
+            for i in 0..<size where endOfLine(input.peek(i)) {
+                size = i + 1
+                end = true
+                break
+            }
         }
         guard input.take(address, size, packet: false) else { return .error(14) }
         complete -= size

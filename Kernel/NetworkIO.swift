@@ -71,7 +71,27 @@ struct NetworkIO {
         var address: UInt64 = 0
         var size: UInt64 = 0
     }
-    private(set) var vectors = InlineArray<16, Vector>(repeating: Vector())
+
+    // Keep short transfers inline. The BSP delivers one syscall at a time
+    // after joining user CPUs, and no I/O snapshot survives a retry. Reuse
+    // the overflow area so UIO_MAXIOV doesn't cost 16 KiB per stack copy.
+    struct Vectors {
+        private var first = InlineArray<16, Vector>(repeating: Vector())
+        nonisolated(unsafe) private static var extra = InlineArray<1008, Vector>(repeating: Vector())
+        var count: Int { 1024 }
+
+        subscript(_ i: Int) -> Vector {
+            get {
+                if i < first.count { return first[i] }
+                return unsafe Self.extra[i - first.count]
+            }
+            set {
+                if i < first.count { first[i] = newValue }
+                else { unsafe Self.extra[i - first.count] = newValue }
+            }
+        }
+    }
+    private(set) var vectors = Vectors()
     private(set) var count = 0
     private(set) var size: UInt64 = 0
     private(set) var flags: UInt64 = 0
