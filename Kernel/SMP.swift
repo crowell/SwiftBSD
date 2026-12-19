@@ -16,7 +16,7 @@ enum SMP {
         var usage = CPUAccounting.Window(at: clock_ticks())
         var pending: UInt64?
         var retryFault = false
-        // Two consecutive private clock_getres calls can enter a bounded
+        // Two consecutive private monotonic clock calls can enter a bounded
         // CPU0-only batch. An isolated query does not slow the next syscall.
         var clockBurst: UInt8 = 0
     }

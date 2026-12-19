@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -384,6 +385,61 @@ clock_burst_transitions(void)
     puts("clock-burst fork/COW/EFAULT transitions verified");
 }
 
+#if defined(__aarch64__)
+static volatile sig_atomic_t time_signal_seen;
+
+static void
+time_signal(int signal)
+{
+    (void)signal;
+    time_signal_seen = 1;
+}
+
+static void
+time_burst_transitions(void)
+{
+    uint64_t before[4], after[4];
+    size_t size = sizeof(before);
+    int private_counter = sysctlbyname("kern.swiftbsd.smp_fastcalls", before, &size, NULL, 0) == 0;
+    CHECK((private_counter && size == sizeof(uint64_t) * cpus) ||
+        (!private_counter && errno == ENOENT));
+    struct timespec result;
+    for (int i = 0; i < 64; i++) CHECK(clock_gettime(CLOCK_MONOTONIC, &result) == 0);
+    result.tv_sec = 0x5a5a5a5a;
+    result.tv_nsec = 0x5a5a5a5a;
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &result) == 0);
+        CHECK(valid_time(9, &result));
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(result.tv_sec == 0x5a5a5a5a && result.tv_nsec == 0x5a5a5a5a);
+    for (int i = 0; i < 32; i++) CHECK((int)syscall(SYS_clock_gettime,
+        CLOCK_MONOTONIC, &result) == 0 && valid_time(10, &result));
+    errno = 0;
+    CHECK((int)syscall(SYS_clock_gettime, CLOCK_MONOTONIC,
+        (struct timespec *)(uintptr_t)1) == -1 && errno == EFAULT);
+    struct sigaction action, old;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = time_signal;
+    CHECK(sigemptyset(&action.sa_mask) == 0);
+    CHECK(sigaction(SIGUSR1, &action, &old) == 0);
+    CHECK(kill(getpid(), SIGUSR1) == 0 && time_signal_seen == 1);
+    for (int i = 0; i < 32; i++) CHECK(clock_gettime(CLOCK_MONOTONIC, &result) == 0);
+    CHECK(sigaction(SIGUSR1, &old, NULL) == 0);
+    if (private_counter) {
+        size = sizeof(after);
+        CHECK(sysctlbyname("kern.swiftbsd.smp_fastcalls", after, &size, NULL, 0) == 0);
+        CHECK(size == sizeof(uint64_t) * cpus);
+        if (cpus > 1) CHECK(after[0] >= before[0] + 100);
+    }
+    puts("monotonic-burst fork/COW/EFAULT/signal transitions verified");
+}
+#endif
+
 int
 main(void)
 {
@@ -396,6 +452,9 @@ main(void)
     CHECK(sysctlnametomib("kern.cp_time", total_mib, &len) == 0 && len == 2);
     printf("syscall SMP cpus=%d\n", cpus);
     clock_burst_transitions();
+    #if defined(__aarch64__)
+    time_burst_transitions();
+    #endif
     for (int mode = 0; mode <= (
 #if defined(__aarch64__)
         10

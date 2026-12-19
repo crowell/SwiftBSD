@@ -33,6 +33,8 @@ def report(log, cpus, arch, require_fast=False, require_shared=False):
         raise ValueError(f"incomplete syscall SMP result in {log}")
     if text.count("clock-burst fork/COW/EFAULT transitions verified") != 1:
         raise ValueError(f"clock-burst transition check did not complete in {log}")
+    if arch == "arm64" and text.count("monotonic-burst fork/COW/EFAULT/signal transitions verified") != 1:
+        raise ValueError(f"monotonic clock-burst transition check did not complete in {log}")
     case_workers = sum(n for n in (1, 2, 4) if n <= cpus)
     cases = (6 if arch == "arm64" else 4) * case_workers
     partial = text.count("missing-page-partial=1")
@@ -116,6 +118,9 @@ def report(log, cpus, arch, require_fast=False, require_shared=False):
             if require_fast and variant.startswith("res-") and count == 1 and cpus > 1 and \
                     values[0] * 4 < (calls // count) * 3:
                 raise ValueError(f"single-worker clock_getres did not batch on CPU0 in {log}")
+            if require_fast and variant.startswith("time-") and count == 1 and cpus > 1 and \
+                    values[0] * 4 < (calls // count) * 3:
+                raise ValueError(f"single-worker clock_gettime did not batch on CPU0 in {log}")
             print(f"{log.name}: per-core fastcalls {values}", flush=True)
         elif require_fast:
             raise ValueError(f"missing per-core fast-call counts in {log}")

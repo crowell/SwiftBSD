@@ -284,7 +284,11 @@ pinned CPUs, checking ordered results, EINVAL, EFAULT, private COW pages,
 cross-page writes, and file-backed shared mappings against stock FreeBSD.
 FreeBSD libc may answer the direct call through vDSO, so the indirect raw
 syscall is the kernel-path timing comparison. Invalid-pointer errno probes
-also use the raw syscall because a vDSO store can fault in user mode.
+also use the raw syscall because a vDSO store can fault in user mode. On a
+multi-CPU ARM64 guest, repeated successful private monotonic queries may
+enter the same bounded CPU0 batch as clock resolution; the probe checks this
+through fork, COW, EFAULT and signal delivery and requires fast calls from
+single-process direct and indirect loops.
 
 ```sh
 python3 -B Tools/abi/smp_syscalls.py --arch arm64 --cpus 1 4 --require-fast --fetch

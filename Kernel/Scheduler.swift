@@ -2486,7 +2486,12 @@ struct Scheduler {
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif
             task.complete(result, r)
-            if r.x8 == 234 && r.x0 & 0xffff_ffff == 4 && r.x1 != 0,
+            #if arch(arm64)
+            let clockBurstCall = r.x8 == 234 || r.x8 == 232
+            #else
+            let clockBurstCall = r.x8 == 234
+            #endif
+            if clockBurstCall && r.x0 & 0xffff_ffff == 4 && r.x1 != 0,
                case .value(0) = result, !task.traced, task.traceMask == nil,
                task.peers == 0, !hasRealtime, !task.lendingVM, task.borrowedVM == nil,
                UserSpace.workerCanWriteTimespec(activeSlot, stackBytes: task.process.memory.stack,
