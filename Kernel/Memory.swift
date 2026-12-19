@@ -3234,6 +3234,146 @@ enum UserSpace {
         }
     }
 
+    // The caller holds the only live translation lease for this VM and
+    // prevents new leases. The pool ticket protects ownership, never a
+    // TLB invalidation, zero fill, page table walk or user access.
+    static func privateMap(_ vm: Int, _ address: UInt64, _ count: UInt64, _ prot: UInt64) -> Bool {
+        guard leaves == base(vm), let limit = mappingLimit(address, count, replacing: false)
+        else { return false }
+        let n = Int((limit - address) / page)
+        #if !XFCE || !PACKAGES
+        if n < 16 {
+            var pages = InlineArray<16, UInt64>(repeating: 0)
+            guard SMP.framePool({
+                guard unsafe frames.free >= n else { return false }
+                for i in 0..<n { pages[i] = acquire() }
+                return true
+            }) else { return false }
+            for i in 0..<n {
+                RAM.zero(pages[i], page)
+                bind(slot(address + UInt64(i) * page), pages[i], prot, inherit: anonymous)
+            }
+            flush_tlb()
+            return true
+        }
+        #endif
+        guard SMP.framePool({
+            guard unsafe frames.free >= n else { return false }
+            unsafe frames.reserveZero(n)
+            return true
+        }) else { return false }
+        SMP.started(.translations)
+        var va = address
+        while va < limit {
+            bind(slot(va), zeroPage, prot, inherit: anonymous)
+            va += page
+        }
+        flush_tlb()
+        SMP.finished(.translations)
+        return true
+    }
+
+    static func privateFault(_ vm: Int, _ address: UInt64) -> Bool {
+        guard address >= AnonymousMemory.lowerBound, address < AnonymousMemory.upperBound,
+              leaves == base(vm), inTables(address, 1) else { return false }
+        let leaf = slot(address), bits = RAM.get(leaf), backing = RAM.get(leaf + tableBytes)
+        guard bits & (copyOnWrite | wired | sharedReadOnly) == copyOnWrite, codeTag(bits) == 0,
+              backing & (addressMask | anonymous | heap | external | UserPage.executable | 1) ==
+                zeroPage | anonymous | 1, permits(bits, writing: false) || pendingZero(bits)
+        else { return false }
+        let pa = SMP.framePool {
+            unsafe frames.releaseZero()
+            return acquire()
+        }
+        RAM.zero(pa, page)
+        RAM.set(leaf, 0)
+        RAM.set(leaf + tableBytes, 0)
+        flush_page(address, alias + address)
+        bind(leaf, pa, 3, inherit: backing)
+        flush_page(address, alias + address)
+        return true
+    }
+
+    static func privateChange(_ vm: Int, _ address: UInt64, _ count: UInt64, _ prot: UInt64?) -> Bool {
+        guard address >= AnonymousMemory.lowerBound, address & mask == 0,
+              address < AnonymousMemory.upperBound, count <= AnonymousMemory.upperBound - address,
+              leaves == base(vm), inTables(address, count) else { return false }
+        let limit = (address + count + mask) & ~mask
+        #if XFCE || NATIVE_DISK
+        if address < AnonymousMemory.highStart && limit > trampoline { return false }
+        #endif
+        // A fork can share a currently read-only page. Its alias alone
+        // cannot prove that a later promotion to read/write is safe.
+        var batch = InlineArray<32, Int>(repeating: -1)
+        var va = address
+        while va < limit {
+            var n = 0
+            while va < limit && n < batch.count {
+                let leaf = slot(va), bits = RAM.get(leaf)
+                let backing = RAM.get(leaf + tableBytes), pa = backing & addressMask
+                guard bits != 0, bits != uncommitted, bits != UserPage.guardEntry,
+                      bits & (sharedReadOnly | wired) == 0, codeTag(bits) == 0,
+                      backing & (anonymous | heap | external | UserPage.executable | 1) == anonymous | 1
+                else { return false }
+                if pa != zeroPage {
+                    guard inPool(pa), bits & copyOnWrite == 0, backing != readProtected(backing)
+                    else { return false }
+                    batch[n] = frameIndex(pa)
+                    n += 1
+                }
+                va += page
+            }
+            if n > 0 && !SMP.framePool({
+                for i in 0..<n where unsafe !frames.exclusiveWritable(batch[i]) { return false }
+                return true
+            }) { return false }
+        }
+        // Nothing below this point can fail. Break both mappings before
+        // handing a frame back to another CPU. Keep the PA in an invalid PTE.
+        SMP.started(.translations)
+        va = address
+        while va < limit {
+            let leaf = slot(va)
+            RAM.set(leaf, UserPage.inaccessible)
+            if prot == nil {
+                RAM.set(leaf + tableBytes, RAM.get(leaf + tableBytes) & ~UInt64(1))
+                #if arch(arm64)
+                clearGuard(leaf)
+                #endif
+            }
+            va += page
+        }
+        flush_tlb()
+        SMP.finished(.translations)
+        va = address
+        while va < limit {
+            var n = 0
+            while va < limit && n < batch.count {
+                let leaf = slot(va), backing = RAM.get(leaf + tableBytes), pa = backing & addressMask
+                if let prot {
+                    RAM.set(leaf, pa == zeroPage && prot != 0 ?
+                        zeroEntry(prot, backing) : mappedEntry(leaf, pa, prot))
+                } else {
+                    RAM.set(leaf, 0)
+                    RAM.set(leaf + tableBytes, 0)
+                    batch[n] = pa == zeroPage ? -1 : frameIndex(pa)
+                    n += 1
+                }
+                va += page
+            }
+            if n > 0 {
+                SMP.framePool {
+                    for i in 0..<n {
+                        if batch[i] < 0 { unsafe frames.releaseZero() }
+                        else { unsafe frames.release(batch[i]) }
+                    }
+                }
+            }
+        }
+        if prot != nil { flush_tlb() }
+        return true
+    }
+
     static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) -> Bool {
         installMapping(address, count, prot, nil, replacing: false)
     }

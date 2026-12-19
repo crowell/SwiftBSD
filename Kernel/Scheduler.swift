@@ -1798,10 +1798,14 @@ struct Scheduler {
         unsafe SystemInfo.accounting.user(job.ticks, on: Int(cpu), nice: task.process.resources.nice > 0)
         unsafe SystemInfo.accounting.system(job.systemTicks, on: Int(cpu))
         for i in 0..<job.transfers.count where job.transfers[i] != 0 {
-            let number = Int(SMP.FileCall.calls[i].rawValue)
+            let number = Int(SMP.LiveCall.calls[i].rawValue)
             unsafe TopMemory.events.dispatched[Int(cpu)][number] &+= job.transfers[i]
             unsafe TopMemory.events.syscalls &+= job.transfers[i]
         }
+        task.threadUsage.faults &+= job.privateFaults
+        task.processUsage.faults &+= job.privateFaults
+        unsafe TopMemory.events.faults &+= job.privateFaults
+        unsafe TopMemory.events.traps &+= job.privateFaults
         unsafe TopMemory.events.syscalls &+= job.fastCalls
         unsafe TopMemory.events.smpFastCalls[Int(cpu)] &+= job.fastCalls
     }
@@ -2982,21 +2986,43 @@ struct Scheduler {
 
     // This is a live lookup under a shared grant. The thread executing this
     // trap may no longer be the selected thread in the process slot.
-    static func concurrentIO(_ address: UInt64, identity: SMP.Identity, vm: Int, cpu: Int,
-                             frame: UserFrame) -> UInt64? {
-        guard SMP.borrowDirectory() else { return nil }
-        defer { SMP.returnDirectory() }
+    private static func liveEntry(_ address: UInt64, identity: SMP.Identity, vm: Int) -> Directory.Entry? {
         let runtime = unsafe UnsafePointer<Runtime>(bitPattern: UInt(address))!.pointee
         guard let entry = unsafe runtime.scheduler.pointee.slots[vm],
               entry.generation == identity.process, !entry.task.traced,
               !entry.task.stopped, !entry.task.lendingVM, entry.task.borrowedVM == nil,
               entry.task.process.jid == 0, !(unsafe runtime.queues.pointee[vm].pending)
         else { return nil }
+        return entry
+    }
+
+    static func privateFault(_ runtime: UInt64, identity: SMP.Identity, vm: Int, cpu: Int,
+                             address: UInt64) -> UInt64? {
+        guard SMP.borrowDirectory() else { return nil }
+        defer { SMP.returnDirectory() }
+        guard liveEntry(runtime, identity: identity, vm: vm) != nil,
+              SMP.activeCPUs(vm) == 1 << cpu, UserSpace.privateFault(vm, address) else { return nil }
+        return SMP.changedPrivateVM(vm)
+    }
+
+    static func concurrentIO(_ address: UInt64, identity: SMP.Identity, vm: Int, cpu: Int,
+                             frame: UserFrame, version: inout UInt64) -> ResultCode? {
+        guard SMP.borrowDirectory() else { return nil }
+        defer { SMP.returnDirectory() }
+        guard let entry = liveEntry(address, identity: identity, vm: vm) else { return nil }
         if entry.task.process.fs.capabilityMode || entry.task.process.fs.hasLimits,
            entry.task.process.fs.capabilityDenial(frame, pid: entry.task.process.pid) != nil { return nil }
+        if frame.x8 == 477 || frame.x8 == 73 || frame.x8 == 74 {
+            // The reader grant freezes admission. No sibling can enter the
+            // VM until after both aliases and the generation are published.
+            guard SMP.activeCPUs(vm) == 1 << cpu,
+                  let result = entry.task.process.privateMapping(vm, frame) else { return nil }
+            version = SMP.changedPrivateVM(vm)
+            return .value(result)
+        }
         guard !ThreadHandle.observesRegularFile() else { return nil }
         return entry.task.process.fs.concurrentIO(frame, cpu: cpu, vm: vm,
-                                                   allowChannels: !ThreadHandle.hasWaiters)
+                                                   allowChannels: !ThreadHandle.hasWaiters).map { .value($0) }
     }
 
     private mutating func parallel(_ queues: inout ProcessSlots<AsyncIO>,

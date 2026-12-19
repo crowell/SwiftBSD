@@ -93,14 +93,45 @@ extension SMP {
     // A separate ticket protects open descriptions and inode metadata.
     // Never take the directory writer ticket from this scope. Do not hold
     // the metadata ticket across copyin, copyout or a wait for another inode.
-    private static let next = Atomic<UInt>(0)
-    private static let serving = Atomic<UInt>(0)
+    struct Ticket: ~Copyable, Sendable {
+        private let next = Atomic<UInt>(0)
+        private let serving = Atomic<UInt>(0)
 
-    static func metadata<T>(_ body: () -> T) -> T {
-        let ticket = next.wrappingAdd(1, ordering: .relaxed).oldValue
-        while serving.load(ordering: .acquiring) != ticket { smp_relax() }
-        defer { serving.store(ticket &+ 1, ordering: .releasing) }
-        return body()
+        borrowing func callAsFunction<T>(_ body: () -> T) -> T {
+            let ticket = next.wrappingAdd(1, ordering: .relaxed).oldValue
+            while serving.load(ordering: .acquiring) != ticket { smp_relax() }
+            defer { serving.store(ticket &+ 1, ordering: .releasing) }
+            return body()
+        }
+    }
+
+    static let metadata = Ticket()
+    static let framePool = Ticket()
+
+    // Count work inside the unlocked portions of operations. One nibble per
+    // class suffices for four CPUs. Diagnostic flags are sticky until reboot.
+    private static let active = Atomic<UInt>(0)
+    private static let overlap = Atomic<UInt>(0)
+    static var observedOverlap: UInt64 { UInt64(overlap.load(ordering: .relaxed)) }
+
+    enum Work: UInt {
+        case translations = 1, diskRead = 16, diskWrite = 256
+    }
+
+    static func started(_ work: Work) {
+        let n = active.wrappingAdd(work.rawValue, ordering: .acquiringAndReleasing).oldValue
+        var flags: UInt = 0
+        if n & (15 * work.rawValue) != 0 {
+            flags = work == .translations ? 1 : work == .diskRead ? 2 : 4
+        }
+        if work == .translations ? n >= 16 : n & 15 != 0 { flags |= 8 }
+        if flags != 0 && overlap.load(ordering: .relaxed) & flags != flags {
+            _ = overlap.bitwiseOr(flags, ordering: .relaxed)
+        }
+    }
+
+    static func finished(_ work: Work) {
+        _ = active.wrappingSubtract(work.rawValue, ordering: .releasing)
     }
 
     // The metadata ticket serializes both transitions. A conflicting

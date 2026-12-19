@@ -49,6 +49,15 @@ extension SMP {
 
     static func version(_ slot: Int) -> UInt64 { unsafe versions[slot] }
 
+    // With admission frozen, the last translation lease also owns the
+    // VM. Serialize the version array across distinct, independent VMs.
+    static func changedPrivateVM(_ vm: Int) -> UInt64 {
+        framePool {
+            unsafe versions[vm] &+= 1
+            return unsafe versions[vm]
+        }
+    }
+
     static func reserveUser(_ cpu: Int, _ identity: Identity, vm: Int) {
         requireWriter()
         let value = token(identity, vm: vm)

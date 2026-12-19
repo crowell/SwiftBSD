@@ -1,5 +1,5 @@
 // Set bits denote frames with no owners. Keep
-// all ownership metadata outside user memory and modify it on one CPU.
+// ownership updates under the directory writer or the frame pool ticket.
 struct FrameAllocator {
     #if (XFCE && PACKAGES) || NATIVE_DISK
     static var sharedLimit: UInt64 { UInt64(capacity) * 4096 }
@@ -78,10 +78,10 @@ struct FrameAllocator {
     }
     var wireUpperBound: UInt64 = 0
 
-    mutating func reserveZero() {
-        precondition(free > 0)
-        deferred += 1
-        free -= 1
+    mutating func reserveZero(_ count: Int = 1) {
+        precondition(count > 0 && count <= free)
+        deferred += count
+        free -= count
     }
 
     mutating func releaseZero() {

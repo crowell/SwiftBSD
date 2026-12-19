@@ -157,6 +157,15 @@ main(int argc, char **argv)
         if (!verify)
             for (enum phase phase = protect; phase <= mixed; phase++) run(n, phase);
     }
+#ifndef ALLOW_SERIAL_BASELINE
+    if (!verify && argc == 2 && cpus > 1) {
+        unsigned overlap = 0;
+        len = sizeof(overlap);
+        CHECK(sysctlbyname("kern.swiftbsd.smp_overlap", &overlap, &len, NULL, 0) == 0);
+        printf("native-smp overlap=%u\n", overlap);
+        CHECK(len == sizeof(overlap) && (overlap & 1) != 0);
+    }
+#endif
     puts("Native SMP passed");
     return 0;
 }

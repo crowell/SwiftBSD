@@ -642,6 +642,7 @@ struct SystemInfo {
         case nodeKernSwiftBSD
         case smpFastCalls
         case smpDispatch
+        case smpOverlap
         case nodeVm
         case vmTotal
         case loadavg
@@ -987,6 +988,7 @@ struct SystemInfo {
             case .bootID: body(0x001_447, "kern.boot_id", "Random boot ID")
             case .nodeKernSwiftBSD: body(0x001_ff0, "kern.swiftbsd", "SwiftBSD diagnostics")
             case .smpFastCalls: body(0x001_ff0_400, "kern.swiftbsd.smp_fastcalls", "Per-CPU syscalls handled in worker batches")
+            case .smpOverlap: body(0x001_ff0_402, "kern.swiftbsd.smp_overlap", "Overlapping VM edits, reads, writes and mixed work")
             case .smpDispatch: body(0x001_ff0_401, "kern.swiftbsd.smp_dispatch", "Ordinary syscall entries by CPU and syscall number")
             case .nodeVm: body(0x002, "vm", "Virtual memory")
             case .vmTotal: body(0x002_001, "vm.vmtotal", "Virtual memory totals and scheduler queues")
@@ -1430,7 +1432,7 @@ struct SystemInfo {
             case .ffclock, .ffclockVersion: body(2, "I")
             #endif
             case .capMode, .capRights, .exterrStrings, .cpuSetSize, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
-                 .smpMaxID, .smpMaxCPUs, .smpActive, .smpCPUs, .smpThreads, .smpCores,
+                 .smpMaxID, .smpMaxCPUs, .smpOverlap, .smpActive, .smpCPUs, .smpThreads, .smpCores,
                  .mapAtZero, .pidMax, .osreldate, .maxProc, .maxFiles,
                  .msgmni, .msgmnb, .msgtql, .msgmax, .msgssz, .msgseg,
                  .inotifyEvents, .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
@@ -2054,6 +2056,12 @@ struct SystemInfo {
         case .cpuSetSize: return number(128)
         case .cpuSetMinimum, .smpThreads: return number(1)
         case .smpMaxCPUs: return number(4) // compiled worker slots including the boot CPU
+        case .smpOverlap:
+            #if hasFeature(Embedded)
+            return number(SMP.observedOverlap)
+            #else
+            return number(0)
+            #endif
         case .smpFastCalls, .smpDispatch:
             #if hasFeature(Embedded)
             let cpus = Int(SMP.userCount)

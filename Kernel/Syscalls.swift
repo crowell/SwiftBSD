@@ -228,6 +228,37 @@ struct Process {
         } ?? .error(14)
     }
 
+    #if hasFeature(Embedded)
+    // Keep complex placements, file mappings and resource changes in
+    // installMap. A failed probe must not advance the placement cursor.
+    mutating func privateMapping(_ vm: Int, _ r: UserFrame) -> UInt64? {
+        guard r.x1 > 0 && r.x1 <= 4 << 20 else { return nil }
+        let prot: UInt64 = r.x2 == 2 ? 3 : r.x2
+        if r.x8 == 477 {
+            let flags = r.x3 & 0xffff_ffff
+            guard !wireFuture, flags == 0x1002 || flags == 0x1000,
+                  prot == 1 || prot == 3, r.x4 & 0xffff_ffff == 0xffff_ffff,
+                  r.x5 == 0, ExtendedError.mappingError(r) == nil else { return nil }
+            #if XFCE && PACKAGES
+            if r.x0 >= AnonymousMemory.extendedStart || (r.x0 == 0 && r.x1 >= 1 << 20) { return nil }
+            #endif
+            var cursor = anon
+            guard let va = cursor.allocate(hint: r.x0, length: r.x1, protection: prot,
+                                           flags: flags, descriptor: .max, offset: 0),
+                  UserSpace.privateMap(vm, va, r.x1, prot) else { return nil }
+            anon = cursor
+            memory.mapped(r.x1)
+            return va
+        }
+        guard r.x8 == 73 || prot == 0 || prot == 1 || prot == 3,
+              UserSpace.privateChange(vm, r.x0, r.x1, r.x8 == 73 ? nil : prot) else { return nil }
+        if r.x8 == 73 {
+            for _ in 0..<((r.x1 + 4095) / 4096) { memory.unmapped(resident: true) }
+        }
+        return 0
+    }
+    #endif
+
     private mutating func mmap(_ r: UserFrame) -> ResultCode {
         if let error = ExtendedError.mappingError(r) { return .error(error) }
         if wireFuture && !UserSpace.canWire(r.x1, limit: resources.lockLimit) { return .error(12) }

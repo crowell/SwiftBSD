@@ -84,10 +84,11 @@ private func probeCPU(_ cpu: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> U
 }
 
 extension SMP {
-    // Keep the descriptor dispatch set and counter layout together.
-    enum FileCall: UInt64 {
+    // Keep the shared dispatch set and counter layout together.
+    enum LiveCall: UInt64 {
         case read = 3, write = 4, pread = 475, pwrite = 476
         case seek = 478, stat = 551, flags = 92
+        case map = 477, unmap = 73, protect = 74
 
         var index: Int {
             switch self {
@@ -98,9 +99,14 @@ extension SMP {
             case .seek: 4
             case .stat: 5
             case .flags: 6
+            case .map: 7
+            case .unmap: 8
+            case .protect: 9
             }
         }
-        static let calls: InlineArray<7, FileCall> = [.read, .write, .pread, .pwrite, .seek, .stat, .flags]
+        static let calls: InlineArray<10, LiveCall> = [
+            .read, .write, .pread, .pwrite, .seek, .stat, .flags, .map, .unmap, .protect
+        ]
     }
 
     struct Job {
@@ -153,7 +159,8 @@ extension SMP {
         var ticks: UInt64 = 0
         var systemTicks: UInt64 = 0
         var runtime: UInt64 = 0
-        var transfers = InlineArray<7, UInt64>(repeating: 0)
+        var privateFaults: UInt64 = 0
+        var transfers = InlineArray<10, UInt64>(repeating: 0)
         var ioCalls: UInt64 = 0
         var fastCalls: UInt64 = 0
         var trapCPU: UInt8 = .max
@@ -227,7 +234,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
     // and signal delivery. The count and time bounds limit a tight loop.
     while true {
         let entered = clock_ticks()
-        let retry = unsafe job.pointee.fastCalls != 0 || job.pointee.ioCalls != 0
+        let retry = unsafe job.pointee.privateFaults != 0 || job.pointee.fastCalls != 0 || job.pointee.ioCalls != 0
         let exit = unsafe SMP.enterUser(&job.pointee.frame, on: cpu, retry: retry)
         let trapped = clock_ticks()
         #if SINGLE_USER && !MULTIUSER
@@ -248,7 +255,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         let entry = unsafe job.pointee.frame.x8
         let number = entry == 0 || entry == 198
             ? unsafe job.pointee.frame.x0 : entry
-        let fastCalls = unsafe job.pointee.fastCalls + job.pointee.ioCalls
+        let fastCalls = unsafe job.pointee.fastCalls + job.pointee.ioCalls + job.pointee.privateFaults
         let budget = unsafe job.pointee.batchTicks
         // A queued directory writer conservatively invalidates mutable
         // snapshots. Check after the trap, before copying any bytes. A
@@ -273,24 +280,42 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
            unsafe job.pointee.copyoutSlot >= 0,
            unsafe fastSequentialRead(job, entry, number) { continue }
         #endif
-        if syscall && fastCalls < 1023 && withinBudget, let call = SMP.FileCall(rawValue: number),
+        #if arch(x86_64)
+        let writeFault = exit == 0x8000_0000_0000_070e
+        // Indirect mmap needs an additional argument on the user stack.
+        let directArgs = number != 477 || entry == number
+        #else
+        let writeFault = exit >> 26 == 0x24 && exit & 0x7ff == 0x4f
+        let directArgs = true
+        #endif
+        if writeFault && fastCalls < 1023 && withinBudget, unsafe job.pointee.runtime != 0,
+           let version = unsafe Scheduler.privateFault(job.pointee.runtime, identity: job.pointee.identity!,
+               vm: job.pointee.vmSlot, cpu: Int(cpu), address: job.pointee.frame.far) {
+            unsafe job.pointee.privateFaults &+= 1
+            unsafe job.pointee.version = version
+            continue
+        }
+        if syscall && directArgs && fastCalls < 1023 && withinBudget, let call = SMP.LiveCall(rawValue: number),
            unsafe job.pointee.runtime != 0 {
             var frame = unsafe job.pointee.frame
             if entry != number {
-                // All these ABIs have at most four arguments. Keep the
-                // original trap intact if full dispatch needs to retry.
+                // Keep the original trap intact if full dispatch needs to retry.
                 frame.x8 = number
                 frame.x0 = frame.x1
                 frame.x1 = frame.x2
                 frame.x2 = frame.x3
                 frame.x3 = frame.x4
+                #if arch(arm64)
+                frame.x4 = frame.x5
+                frame.x5 = frame.x6
+                #endif
             }
-            if let value = unsafe Scheduler.concurrentIO(job.pointee.runtime, identity: job.pointee.identity!,
-                                                         vm: job.pointee.vmSlot, cpu: Int(cpu), frame: frame) {
+            if let result = unsafe Scheduler.concurrentIO(job.pointee.runtime, identity: job.pointee.identity!,
+                        vm: job.pointee.vmSlot, cpu: Int(cpu), frame: frame, version: &job.pointee.version) {
                 unsafe job.pointee.transfers[call.index] &+= 1
                 unsafe job.pointee.ioCalls &+= 1
                 unsafe job.pointee.frame.x8 = number
-                unsafe ResultCode.value(value).apply(to: &job.pointee.frame)
+                unsafe result.apply(to: &job.pointee.frame)
                 continue
             }
         }
