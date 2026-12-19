@@ -245,14 +245,35 @@ close and reuse, cancellation, interrupted writes and rearmed timers.
 Rebuild the SMP images after changing either C file. Keep the acceleration
 mode and CPU count the same when comparing kernels.
 
+The mutable test overwrites and rereads an independent file per CPU.
+On multiple CPUs under HVF, the test requires overlapping data transfers
+on different CPUs and inodes, excluding lock waits. A separate test checks
+every record written through aliases with a shared file offset. The rings
+test sends and verifies 3,073-byte messages on independent pipes. Compare
+the [step 3 results](../../Docs/SMP.md#step-3-measurements) using the same
+guest binaries on FreeBSD tmpfs or the default UFS memory disk.
+
 ```sh
+make check-smp-hvf SMP_CPUS=4
+python3 -B Tools/abi/smp_reference.py --arch arm64 --cpus 4 --accel hvf --tmpfs --fetch
 make check-smp SMP_CPUS=4
 python3 -B Tools/abi/smp_reference.py --arch arm64 --cpus 4 --accel tcg --fetch
 python3 -B Tools/abi/smp_reference.py --arch amd64 --cpus 4 --fetch
 ```
 
 Use 1 through 4 CPUs. Omit `--fetch` with cached release media. Logs go
-to `.build/reference/smp-<arch>-<cpus>.log`.
+to `.build/reference/smp-<arch>-<cpus>.log` with a `-tmpfs` suffix before
+`.log` for tmpfs runs.
+
+The [parallel build check](smp_build.py) boots the SwiftBSD desktop kernel
+with FreeBSD base userland and a fresh disposable package disk. It runs
+FreeBSD make and Clang, links and executes a program, then changes one
+source and checks the exit status after rebuilding.
+
+```sh
+make .build/smp.img .build/xfce-packages-hvf.elf
+python3 -B Tools/abi/smp_build.py --accel hvf --cpus 4
+```
 
 The optional [process SMP check](smp_processes.py) uses the same single-user
 kernels and pinned archives. It builds [one probe](../../Tests/smp-processes.c)
@@ -325,7 +346,7 @@ The [realtime SMP probe](smp_wallclock.py) compares raw `gettimeofday` and
 optional timezone output, invalid pointers, `CLOCK_SECOND`, unpinned workers,
 per-core fast-call counts, overlapping execution and agreement with the
 guest's wall clock. Each CPU takes a private snapshot of the guest's time
-mapping under Giant. A subsequent Giant ticket invalidates the snapshot
+mapping in exclusive dispatch. A new directory writer invalidates the snapshot
 so a clock adjustment forces ordinary dispatch.
 `--require-fast` verifies that repeated raw calls execute on secondary CPUs
 and that the one-CPU realtime fallback stays within four times the same
@@ -346,10 +367,10 @@ reuse and COW fallback. The SwiftBSD AP path is limited to a regular file
 in the immutable boot image and a resident private destination of at most
 256 bytes. A separate [installed UFS probe](../../Tests/native_pread.py)
 checks an entire native regular file of at most 256 bytes copied into the
-worker job while the caller owns Giant. Its output must be a resident
+worker job during exclusive dispatch. Its output must be a resident
 private page. Mutable mappings, capped descriptors, ZFS and larger
 native files use ordinary dispatch on the calling CPU. Native writes and
-package extraction still serialize under Giant.
+package file growth still use exclusive dispatch.
 Build a private native-login EFI app, install a fresh UFS disk with
 `Tools/distribution/bsdinstall.py`, then run the installed-root probe with
 `--core-only --arch arm64 --fs ufs --accel hvf --cpus 4 --app APP DISK`
@@ -377,7 +398,7 @@ The [fstat SMP probe](smp_fstat.py) compares the exact 224-byte FreeBSD
 rights reduction, invalid and COW destinations, descriptor reuse and exec.
 It compares complete stat bytes after chmod and truncate on `/root` when
 writable, falling back to `/tmp` on read-only installer media.
-SwiftBSD checks a private snapshot against Giant's next ticket and may
+SwiftBSD checks a private snapshot against the directory writer generation and may
 copy it only into resident private pages. Special nodes use ordinary dispatch. The
 runner checks worker overlap and per-core fast-call counts. Use disposable
 base images and stock FreeBSD guests, with equal CPU count and acceleration

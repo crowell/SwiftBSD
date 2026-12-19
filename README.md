@@ -39,13 +39,14 @@ wait
 
 Each CPU schedules threads and handles ordinary syscalls locally. The
 scheduler respects affinity, prefers the previous CPU at equal load and
-steals eligible work. A CPU can finish a file syscall while another stays
-in user mode. Giant still serializes ordinary handlers. Editing a mapping
-also waits for active users of the affected address space. A single busy
-thread can still occupy just one CPU. Blocked pipe calls resume on their
-original CPU, including when a secondary wakes CPU 0 from timed idle.
-See the [SMP results](Docs/SMP.md#2g-measurements) for file latency
-and pipe round trips against stock FreeBSD.
+steals eligible work. Independent mutable files in memory and ready pipes
+can transfer data concurrently on different CPUs. Descriptor queries and
+seeks can also run under shared access to the process directory. Changes
+to mappings, scheduling, native disk I/O and other exclusive operations
+still serialize. Blocked pipe calls resume on their original CPU, including
+when a secondary wakes CPU 0 from timed idle. One busy thread uses at most
+one CPU at a time. See the [SMP results](Docs/SMP.md#step-3-measurements)
+for the overlap check, coverage limits and comparisons with FreeBSD.
 
 ARM64 uses PSCI on QEMU virt.
 amd64 currently requires QEMU TCG with firmware CPU discovery and working

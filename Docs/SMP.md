@@ -20,10 +20,11 @@ kernel concurrency.
 
 Each online user CPU selects work, enters user mode and handles its own
 traps. [Step 2G](#2g-blocking-and-wakeups) adds directed wakeups and
-retained I/O continuations to the independent scheduler. Ordinary handlers
-still take Giant. The [2F tests](#2f-independent-scheduling) measure
-progress during another CPU's user interval. Concurrent execution of
-ordinary handlers is the next milestone.
+retained I/O continuations to the independent scheduler.
+[Step 3](#step-3-measurements) removes Giant. Different CPUs can run live
+file and pipe transfers concurrently. A shared directory lock still
+serializes operations that need exclusive access. References to Giant in
+the 2A through 2G sections describe the earlier implementation.
 
 ## FreeBSD 15.2 reference
 
@@ -294,6 +295,124 @@ ownership and narrower locks, then require overlapping handler intervals
 outside lock waits on different CPUs. Validate with pkg, parallel builds and
 desktop responsiveness after that gate. A single runnable thread cannot
 consume four CPUs at once. Keep benchmark images disposable.
+
+## Step 3 measurements
+
+### What runs concurrently
+
+[ConcurrentIO.swift](../Kernel/ConcurrentIO.swift) replaces the assembly
+mutex with a phase-fair reader/writer lock on the live process directory.
+A CPU handling a trap retains its VM lease and acquires a read grant.
+[Scheduler.swift](../Kernel/Scheduler.swift) checks the process generation,
+execution state and access restrictions. The grant keeps the descriptor
+table, mappings and underlying objects alive. Writers queue in order and
+admit waiting readers together on release. Before waiting on a VM lease, a
+writer cancels queued readers so they can drop their leases and retry.
+[MemoryChecks.swift](../Tests/MemoryChecks.swift) exercises both handoff
+and cancellation with every secondary queued.
+
+* [Filesystem.swift](../Kernel/Filesystem.swift) handles eligible `read`,
+  `write`, `pread` and `pwrite` calls on mutable in-memory files. A short
+  metadata lock protects lookup, claims and completion. Each transfer
+  owns one inode. The caller checks the whole user buffer and copies the
+  bytes without holding the metadata lock. Separate inodes can make
+  progress together. Aliases of one open description share its real offset.
+* `lseek`, `fstat` and `fcntl` queries for `F_GETFD` and `F_GETFL` use
+  live metadata under the same protocol. Metadata updates serialize.
+* [Pipe.swift](../Kernel/Pipe.swift) claims both ends of one pair for
+  eligible ready pipe and stream transfers. Other pairs can transfer
+  simultaneously. If waiters are present, the normal wakeup path takes over.
+* A conflict, fault, shared or copy-on-write page, watched file or
+  blocking operation returns to exclusive dispatch before committing a
+  prefix. Scheduling, descriptor creation and teardown, VM changes,
+  native UFS/ZFS I/O, package extent growth and device operations still
+  take the writer grant. A writer excludes all these readers. The small
+  storage profile without package support uses exclusive I/O throughout.
+
+### ARM64 HVF results
+
+Compared 2G (`3a212ca`), step 3 (`f4e3d6e`) and stock FreeBSD
+15.2-RELEASE GENERIC on the same host. Each boot used QEMU virt, GICv3,
+host CPU, HVF, 2 GiB of RAM and the same [SMP](../Tests/smp.c) and
+[pthread](../Tests/threads.c) binaries. SwiftBSD results are medians
+from seven alternating pairs of boots per CPU count. GENERIC results
+are medians of three boots per CPU count with tmpfs mounted on /tmp.
+Boot devices, VM implementations and filesystem semantics differ.
+These small warm-memory tests do not predict disk or installation speed.
+
+Each CPU runs 128 iterations on its own file, varying the starting offset
+by 0 to 30 bytes, overwriting through the end of the 48 KiB file, then
+reading and comparing the full file. The pipe test runs 128 checked
+3,073-byte write/read pairs per CPU, including ring wraparound. Elapsed
+time spans the first start through the last finish. Lower is better.
+Four CPUs do four times the work of one.
+
+| Workload | CPUs | 2G µs | Step 3 µs | GENERIC µs |
+|---|---:|---:|---:|---:|
+| Mutable files | 1 | 1,775 | 440 | 3,254 |
+| Mutable files | 2 | 4,320 | 610 | 3,256 |
+| Mutable files | 4 | 9,165 | 679 | 4,001 |
+| Independent pipes | 1 | 292 | 126 | 226 |
+| Independent pipes | 2 | 1,574 | 161 | 226 |
+| Independent pipes | 4 | 3,338 | 315 | 269 |
+
+With four workers, file throughput was 13.5× the 2G result. Faster bulk
+copies contributed even at one CPU. Holding the new kernel constant,
+four CPUs delivered 2.59× the file throughput and 1.60× the pipe throughput
+of one CPU. The single-user HVF test requires intersecting intervals from
+two CPUs copying distinct mutable inodes. It timestamps after reservation
+and before requesting the completion lock. It also verifies 40 distinct
+257-byte records per worker written through duplicated descriptors,
+including the final shared offset. Stock FreeBSD checks the same data.
+The optional UFS memory disk on GENERIC measured 4,120 µs for files and
+293 µs for pipes at four CPUs across three boots.
+
+The file loop uses a single pinned caller for 64 iterations of open,
+8 KiB write, seek, read, close and byte comparison. The pipe round trip
+uses 128 one-byte exchanges between CPU 0 and the last CPU. Values are
+medians of per-boot mean latencies, in microseconds.
+
+| Operation | CPUs | 2G µs | Step 3 µs | GENERIC µs |
+|---|---:|---:|---:|---:|
+| File loop on CPU 0 | 1 | 4.63 | 2.95 | 1.43 |
+| File loop on CPU 0 | 4 | 8.96 | 5.16 | 1.73 |
+| File loop on CPU 3 | 4 | 16.05 | 10.16 | 1.68 |
+| Pipe round trip | 1 | 5.84 | 5.95 | 0.85 |
+| Pipe round trip | 4 | 16.07 | 5.86 | 13.43 |
+
+Small file operations remain slower on secondary CPUs. Single-CPU pipe
+round trips rose by 0.11 µs. The timings include scheduling, checks and
+user code, and measure neither lock wait time nor syscall cost in isolation.
+
+The independent process benchmark on the four-CPU guest at `b8aee8e`
+took 150.6 ms with one unpinned worker and 40.8 ms with four. GENERIC
+took 166.6 and 44.3 ms. Both reached mask 0xf. Aggregate child user time
+divided by wall time reached 3.92 and 3.94 respectively.
+
+### Reproduction and desktop checks
+
+```sh
+for n in 1 2 4; do
+    make check-smp-hvf SMP_CPUS="$n" || exit 1
+    python3 -B Tools/abi/smp_reference.py --arch arm64 --accel hvf --cpus "$n" --tmpfs --fetch || exit 1
+done
+python3 -B Tools/abi/smp_processes.py --arch arm64 --accel hvf --cpus 1 2 4
+make .build/xfce-packages-hvf.elf
+python3 -B Tools/abi/smp_build.py --accel hvf --cpus 4
+python3 -B Tools/desktop/smoke.py arm64 --packages --apps --cpus 4 --accel hvf --kernel .build/xfce-packages-hvf.elf
+```
+
+To measure 2G, use its kernel with the step 3 guest image and omit the
+new overlap assertion from the host harness. The same C checks apply.
+
+The small single-user kernel has four pipe pairs and lacks enough mapping
+space for the release LLVM library. The parallel build check boots the
+desktop package kernel with the base image and a temporary disk, then uses
+/data for executable output. FreeBSD make and Clang compiled, linked, ran
+and incrementally rebuilt the test at one, two and four CPUs. In a separate
+four-CPU desktop smoke run, Xfce appeared in 10.10 s and Dillo and Terminal
+were both open at 12.54 s. The guest installed tree and jq from the local
+test repository and verified the package disk after a cold boot.
 
 ## 2G measurements
 
