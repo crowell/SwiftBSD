@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Upgrade a powered-off SwiftBSD amd64 console disk to a new file.
+
+Start with a trusted raw or standalone qcow2 disk from the 51b3d85 installer.
+Power off the VM completely before copying. Never use a suspended guest.
+Build with make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1, then run
+
+  python3 -B Tools/distribution/upgrade_console.py --fs zfs disk.raw --output new.qcow2
+
+Keep a copy of each EFI binary to supply as --previous-app on the next run.
+The offline verification boot requires the original console login settings.
+Keep the original image for rollback. This tool does not edit a VM bundle.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+if __package__:
+    from . import boot_installed as images, bsdinstall as installer, utm
+else:
+    import boot_installed as images
+    import bsdinstall as installer
+    import utm
+
+
+BUILD = Path(__file__).resolve().parents[2] / ".build"
+APP = BUILD / "uefi/NativeLogin/EFI/BOOT/BOOTX64.EFI"
+MANIFEST = BUILD / "x86_64/native-login.bin"
+# amd64 FreeBSD 15.2 console installer built at SwiftBSD 51b3d85.
+RELEASE_EFI = "1a7c7c251a0a97e625d803680f3d1dc1536a8f4ebe9999dbb9f18afb55693d16"
+RELEASE_MANIFEST = "926a1e1ff9a676671156c74e56ef8b4e70a32dc36dde3a956c17d4efdc2933c2"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def kernel(path, manifest):
+    data = installer.application(images.source(path), "amd64")
+    if digest(manifest) != RELEASE_MANIFEST or data.count(manifest) != 1:
+        raise ValueError("Expected the installed amd64 console release's exact native login manifest")
+    return data
+
+
+UFS_CHECK = r"""
+fsck_ufs -fn /dev/vtbd2p2 >/tmp/check 2>&1 || { cat /tmp/check; exit 1; }
+cat /tmp/check
+# fsck -n can return success after declining a repair.
+awk '
+    /^\*\* / { if ($3 == "5") complete++; next }
+    /^[0-9]+ files, [0-9]+ used, [0-9]+ free / { summary++; next }
+    NF { unexpected++ }
+    END { exit !(complete == 1 && summary == 1 && !unexpected) }
+' /tmp/check
+"""
+ZFS_MOUNT = """
+kldload -n zfs
+zpool import -N -R /mnt zroot
+test "$(zpool get -H -o value bootfs zroot)" = zroot/ROOT/default
+zfs mount zroot/ROOT/default
+"""
+ZFS_FINISH = """
+zpool scrub -w zroot
+zpool status zroot >/tmp/status
+cat /tmp/status
+grep -q 'state: ONLINE' /tmp/status
+grep -q 'scan: scrub repaired 0B .* with 0 errors' /tmp/status
+grep -q 'errors: No known data errors' /tmp/status
+# Allocate a blank ZIL head for the Swift writer after stock replay.
+probe="$(mktemp /mnt/.swiftbsd-log.XXXXXX)"
+echo renew > "$probe"
+fsync "$probe"
+rm "$probe"
+zpool export zroot
+zdb -e -bc zroot
+"""
+
+
+def payload(path, fs, size, previous, app):
+    mount = ZFS_MOUNT if fs == "zfs" else UFS_CHECK + "mount -o nosuid,noexec /dev/vtbd2p2 /mnt"
+    finish = ZFS_FINISH if fs == "zfs" else "umount /mnt\n" + UFS_CHECK
+    script = f"""set -eu
+test "$(diskinfo /dev/vtbd2 | awk '{{print $3}}')" = "{size}"
+{mount}
+test -d /mnt/boot
+test ! -L /mnt/boot
+cd /mnt/boot
+test -f loader.efi
+test ! -L loader.efi
+if [ "$(sha256 -q loader.efi)" != "{previous}" ]; then
+    echo "Unexpected existing loader. For an upgraded disk supply its exact --previous-app."
+    exit 1
+fi
+test -f loader.freebsd.efi
+test ! loader.efi -ef loader.freebsd.efi
+tmp="$(mktemp .loader.XXXXXX)"
+cp /tmp/new.efi "$tmp"
+chmod 644 "$tmp"
+test "$(sha256 -q "$tmp")" = "{digest(app)}"
+fsync "$tmp"
+mv -f "$tmp" loader.efi
+cmp /tmp/new.efi loader.efi
+cd /
+sync
+{finish}
+echo SWIFTBSD-UPGRADE-OK
+echo REFERENCE-DONE
+"""
+    with tarfile.open(path, "x") as archive:
+        installer.add(archive, "run.sh", script.encode("ascii"))
+        installer.add(archive, "new.efi", app)
+
+
+def replace(args, disk, work, previous, app):
+    ref = installer.reference
+    cpu = args.helper_arch
+    qemu, firmware, accel = images.runtime(cpu, firmware=os.getenv("QEMU_FIRMWARE"), accel=args.accel)
+    ref.CACHE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ref.CACHE) as tmp:
+        media = ref.media(cpu, args.fetch, Path(tmp))
+    bundle, log = work / "payload.tar", work / "helper.log"
+    payload(bundle, args.fs, disk.stat().st_size, previous, app)
+    cmd = ref.command(cpu, qemu, firmware, media, bundle, accel, memory_mib=3072)
+    cmd += ["-drive", f"file={disk},format=raw,if=virtio"]
+    print(f"Checking and updating a private copy with FreeBSD 15.2 {cpu} ({accel})", flush=True)
+    try:
+        output = ref.run(cpu, cmd, log, volume_mib=128, timeout=600)
+        if b"SWIFTBSD-UPGRADE-OK" not in output.splitlines():
+            raise RuntimeError("FreeBSD did not confirm the replacement")
+        if args.fs == "zfs" and b"No leaks (block sum matches space maps exactly)" not in output:
+            raise RuntimeError("ZFS space map verification failed")
+    except RuntimeError as error:
+        if log.is_file():
+            print(log.read_bytes()[-1024:].decode("utf-8", "replace"), file=sys.stderr)
+        raise RuntimeError("FreeBSD could not verify the upgrade. No image was published.") from error
+
+
+def upgrade(args):
+    src = images.source(args.image)
+    src_fmt, dst_fmt = images.image_format(src), images.image_format(args.output)
+    folder = args.output.expanduser().parent.resolve()
+    if any(p.suffix.lower() == ".utm" for p in (folder, *folder.parents)):
+        raise ValueError("Choose an output outside any VM bundle")
+    dest = installer.destination(args.output)
+    manifest = images.source(args.manifest).read_bytes()
+    app = kernel(args.app, manifest)
+    previous = digest(kernel(args.previous_app, manifest)) if args.previous_app else RELEASE_EFI
+    if previous == digest(app):
+        raise ValueError("The requested kernel is identical to the prior one")
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".console-upgrade-") as temp:
+        work = Path(temp)
+        private = work / ("source." + src_fmt)
+        original = images.stage(src, private, guard=utm.require_idle)
+        images.standalone(private, src_fmt)
+        disk = private
+        if src_fmt == "qcow2":
+            disk = work / "disk.raw"
+            subprocess.run(["qemu-img", "check", "-q", "-f", "qcow2", private], check=True)
+            subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", private, disk], check=True)
+            images.standalone(disk, "raw")
+        replace(args, disk, work, previous, app)
+        ready = disk
+        if dst_fmt == "qcow2":
+            ready = work / "new.qcow2"
+            subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2", disk, ready], check=True)
+            images.standalone(ready, "qcow2")
+            subprocess.run(["qemu-img", "check", "-q", "-f", "qcow2", ready], check=True)
+            subprocess.run(["qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", disk, ready], check=True)
+        print("Checking amd64 EFI handoff, writable root, login and shutdown in a snapshot", flush=True)
+        qemu, firmware, accel = images.runtime("amd64", firmware=os.getenv("QEMU_FIRMWARE"))
+        installer.boot("amd64", args.fs, qemu, firmware, ready, accel, login=True)
+        if images.fingerprint(src.lstat()) != original:
+            raise ValueError("The input changed during the upgrade. Shut down the VM and retry.")
+        ready.chmod(0o600)
+        with ready.open("rb") as file:
+            os.fsync(file.fileno())
+        os.link(ready, dest)  # atomic publication only if still absent
+    print(f"Verified {dest} with loader SHA-256 {digest(app)}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--output", type=Path, required=True, help="new .raw or .qcow2 image")
+    parser.add_argument("--fs", required=True, choices=("ufs", "zfs"))
+    parser.add_argument("--app", type=Path, default=APP)
+    parser.add_argument("--previous-app", type=Path, help="prior trusted EFI if already upgraded")
+    parser.add_argument("--manifest", type=Path, default=MANIFEST)
+    parser.add_argument("--helper-arch", choices=("arm64", "amd64"),
+                        default="arm64" if platform.machine() in ("arm64", "aarch64") else "amd64")
+    parser.add_argument("--accel", choices=("auto", "tcg", "hvf"), default="auto", help="FreeBSD helper only")
+    parser.add_argument("--fetch", action="store_true", help="download missing pinned FreeBSD helper media")
+    upgrade(parser.parse_args())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

@@ -1,0 +1,112 @@
+"""Offline checks for the amd64 console copy-and-upgrade workflow."""
+from argparse import Namespace
+from contextlib import redirect_stdout
+import io
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import upgrade_console as tool
+else:
+    import upgrade_console as tool
+
+
+class UpgradeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.disk = self.root / "old.raw"
+        self.data = bytes(510) + b"\x55\xaaEFI PART" + bytes(512)
+        self.disk.write_bytes(self.data)
+        self.output = self.root / "new.raw"
+        self.args = Namespace(image=self.disk, fs="ufs", output=self.output,
+                              app=self.root / "app.efi", manifest=self.root / "manifest",
+                              previous_app=None)
+        self.args.manifest.write_bytes(b"manifest")
+        self.args.app.write_bytes(b"new manifest")
+
+    def test_require_exact_single_release_manifest(self):
+        with patch.object(tool, "RELEASE_MANIFEST", tool.digest(b"manifest")), \
+                patch.object(tool.installer, "application", side_effect=lambda path, arch: path.read_bytes()):
+            self.assertEqual(tool.kernel(self.args.app, b"manifest"), b"new manifest")
+            for data, manifest in ((b"none", b"manifest"), (b"manifest manifest", b"manifest"),
+                                   (b"other", b"other")):
+                self.args.app.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    tool.kernel(self.args.app, manifest)
+
+    def test_helper_checks_prior_loader_before_replacing_and_exports_cleanly(self):
+        for fs in ("ufs", "zfs"):
+            path = self.root / (fs + ".tar")
+            tool.payload(path, fs, 1024, tool.RELEASE_EFI, b"new loader")
+            with tarfile.open(path) as archive:
+                self.assertEqual(archive.extractfile("new.efi").read(), b"new loader")
+                script = archive.extractfile("run.sh").read().decode()
+            move = script.index('mv -f "$tmp" loader.efi')
+            for token in (tool.RELEASE_EFI, 'test ! -L loader.efi', tool.digest(b"new loader"), 'fsync "$tmp"'):
+                self.assertLess(script.index(token), move)
+            self.assertNotIn("zpool import -f", script)
+            self.assertNotIn("/boot/efi/", script)
+            finish = "zpool export zroot" if fs == "zfs" else "umount /mnt"
+            self.assertLess(move, script.index(finish))
+            self.assertLess(script.index(finish), script.index("REFERENCE-DONE"))
+            if fs == "ufs":
+                self.assertEqual(script.count("fsck_ufs -fn"), 2)
+
+    def test_refuse_existing_or_unsafe_paths(self):
+        link = self.root / "link.raw"
+        link.symlink_to(self.root / "missing")
+        for output in (self.disk, link, self.root / "test.utm/Data/disk.raw", self.root / "new.img"):
+            self.args.output = output
+            with self.assertRaises((ValueError, FileExistsError)):
+                tool.upgrade(self.args)
+        self.assertEqual(self.disk.read_bytes(), self.data)
+        self.assertTrue(link.is_symlink())
+
+    def run_upgrade(self, *, race=False, fail=False):
+        def replace(args, disk, work, previous, app):
+            self.assertEqual(previous, tool.RELEASE_EFI)
+            self.assertEqual(disk.parent, work)
+            self.assertFalse(disk.samefile(self.disk))
+            self.assertEqual(disk.read_bytes(), self.data)
+            disk.write_bytes(b"updated")
+
+        def verify(cpu, fs, qemu, firmware, disk, accel, login):
+            self.assertEqual((cpu, fs, login), ("amd64", "ufs", True))
+            self.assertFalse(self.output.exists())
+            self.assertEqual(disk.read_bytes(), b"updated")
+            if race:
+                self.output.write_bytes(b"other writer")
+            if fail:
+                raise RuntimeError("unclean halt")
+
+        with patch.object(tool, "kernel", return_value=b"new"), \
+                patch.object(tool.utm, "require_idle") as idle, \
+                patch.object(tool.images, "runtime", return_value=("qemu", "firmware", "tcg")), \
+                patch.object(tool, "replace", side_effect=replace), \
+                patch.object(tool.installer, "boot", side_effect=verify), redirect_stdout(io.StringIO()):
+            tool.upgrade(self.args)
+            self.assertEqual(idle.call_count, 2)
+
+    def test_publish_only_after_success(self):
+        self.run_upgrade()
+        self.assertEqual(self.output.read_bytes(), b"updated")
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.disk.read_bytes(), self.data)
+
+    def test_failed_boot_and_racing_destinations(self):
+        with self.assertRaises(RuntimeError):
+            self.run_upgrade(fail=True)
+        self.assertFalse(self.output.exists())
+        with self.assertRaises(FileExistsError):
+            self.run_upgrade(race=True)
+        self.assertEqual(self.output.read_bytes(), b"other writer")
+        self.assertEqual(self.disk.read_bytes(), self.data)
+
+
+if __name__ == "__main__":
+    unittest.main()
