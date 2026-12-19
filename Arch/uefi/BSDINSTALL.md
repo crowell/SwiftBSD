@@ -199,7 +199,7 @@ tool does not detect the installed CPU or convert an amd64 guest. Allow
 space for a temporary copy and the new VM. The original stays unchanged.
 
 Open `SwiftBSD-HVF.utm` in UTM and press Play. Leave the CD drive empty.
-The QEMU backend uses Apple Hypervisor, four virtual CPUs, 3 GiB of RAM,
+The QEMU backend uses Apple Hypervisor, four virtual CPUs, 4.5 GiB of RAM,
 a VirtIO disk, USB input and a graphical console. The optional `--network`
 uses outbound QEMU NAT without forwarded ports. The UTM Network pane
 stays empty. Do not add a second adapter.

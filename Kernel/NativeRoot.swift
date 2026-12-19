@@ -95,12 +95,8 @@ public func bootFiles(_ context: UInt64, _ sectors: UInt64, _ transfer: ReadBloc
                       _ highFrames: UInt64) -> UInt64 {
     #if NATIVE_DISK && !XFCE
     guard extraFrames <= 262144, extraFrames % 32768 == 0 else { return 1 }
-    #if arch(x86_64)
     guard highFrames <= 524288 - extraFrames, highFrames % 32768 == 0 else { return 1 }
     unsafe BootIdentity.highFrames = highFrames
-    #else
-    guard highFrames == 0 else { return 1 }
-    #endif
     unsafe BootIdentity.extraFrames = extraFrames
     unsafe BootIdentity.usbBar = usbBar
     unsafe BootIdentity.usbSelector = usbSelector

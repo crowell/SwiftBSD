@@ -153,8 +153,9 @@ struct SystemInfoTests {
             let key = named(name)
             UserSpace.put(8, 3 << 32)
             let request = UserFrame(x0: 8, x1: 2, x2: 16, x3: 64, x4: key.x0, x5: key.x1, x8: 202)
-            precondition(SystemInfo.call(request) == .value(0) && UserSpace.word(64) == 16)
-            var write = UserFrame(x0: 16, x1: 4, x2: 128, x3: 64, x4: 80, x5: 4, x8: 202)
+            let depth: UInt64 = name == "net.link.ether.inet.proxyall" ? 5 : 4
+            precondition(SystemInfo.call(request) == .value(0) && UserSpace.word(64) == depth * 4)
+            var write = UserFrame(x0: 16, x1: depth, x2: 128, x3: 64, x4: 80, x5: 4, x8: 202)
             UserSpace.put(80, setting)
             UserSpace.put(128, 0)
             precondition(SystemInfo.call(write) == .value(0) && UserSpace.word(128) == setting)
@@ -340,6 +341,73 @@ struct SystemInfoTests {
         precondition(SystemInfo.readPCClock(1_000_000, sample: { 0 }, counter: { 0 }) == nil)
     }
 
+    private static func sysctlTree() {
+        func call(_ mib: [UInt32], space: UInt64 = 1024, input: String? = nil,
+                  expect: ResultCode = .value(0)) -> [UInt8] {
+            for (i, value) in mib.enumerated() { UserSpace.put(128 + UInt64(i * 4), UInt64(value)) }
+            let name = Array((input ?? "").utf8)
+            if input != nil {
+                precondition(UserSpace.write(256, UInt64(name.count)) { bytes in
+                    for i in name.indices { bytes[i] = name[i] }
+                })
+            }
+            UserSpace.put(64, space)
+            let r = UserFrame(x0: 128, x1: UInt64(mib.count), x2: 1024, x3: 64,
+                              x4: input == nil ? 0 : 256, x5: UInt64(name.count), x8: 202)
+            precondition(SystemInfo.sysctl(r, uid: 1001) == expect)
+            return UserSpace.read(1024, UserSpace.word(64)) { bytes in (0..<bytes.count).map { bytes[$0] } }!
+        }
+        func path(_ bytes: [UInt8]) -> [UInt32] {
+            precondition(bytes.count % 4 == 0)
+            return stride(from: 0, to: bytes.count, by: 4).map { i in
+                precondition(bytes[i + 2] == 0 && bytes[i + 3] == 0)
+                return UInt32(bytes[i]) | UInt32(bytes[i + 1]) << 8
+            }
+        }
+        func resolve(_ name: String) -> [UInt32] { path(call([0, 3], input: name)) }
+        precondition(resolve("kern") == [1] && resolve("hw.") == [6])
+        precondition(path(call([0, 2, 1])) == [1, 1])
+        precondition(path(call([0, 7, 1])) == [1, 1])
+        precondition(path(call([0, 2, 1, 1, 999])) == [1, 2])
+        precondition(path(call([0, 2, 1, 0x7fff_ffff])).first == 2)
+        precondition(path(call([0, 7, 1, 0x7fff_ffff])) == [2])
+        precondition(call([0, 7, 1], space: 3, expect: .error(12)) == [1, 0, 0])
+        _ = call([0, 7, 0x7fff_ffff], expect: .error(2))
+        _ = call([0, 2, 1], input: "bad", expect: .error(1))
+        _ = call([0, 3], input: "hw.missing", expect: .error(2))
+        _ = call([0, 3], input: "security.mac.ifoff", expect: .error(2))
+        _ = call([0, 6, 1, 1], expect: .error(2))
+        _ = call([1, 30], expect: .error(21))
+        let page = resolve("vm.stats.vm.v_page_size")
+        precondition(page.count == 4 && call(page) == [0, 16, 0, 0])
+        precondition(call([0, 4] + page)[0] == 6)
+        precondition(call([0, 5] + page).last == 0)
+        precondition(call([6, 2]).last == 0 && call([6, 6]).count == 8)
+        precondition(resolve("kern.clockrate") == [1, 12])
+        precondition(call(resolve("kern.hz")) == [100, 0, 0, 0])
+        precondition(call(resolve("kern.iov_max")) == [0, 4, 0, 0])
+        // Walk the complete inventory, round-tripping all numeric paths,
+        // including interior nodes and five-component jail names.
+        var cursor: [UInt32] = []
+        var seen = Set<String>()
+        while true {
+            let entry = path(call([0, 7] + cursor))
+            precondition(cursor.lexicographicallyPrecedes(entry))
+            let text = call([0, 1] + entry)
+            precondition(text.last == 0)
+            let name = String(decoding: text.dropLast(), as: UTF8.self)
+            precondition(seen.insert(name).inserted && resolve(name) == entry, name)
+            precondition(call([0, 4] + entry).count >= 5)
+            precondition(call([0, 5] + entry).last == 0)
+            if name == "security.bsd.map_at_zero" { break }
+            cursor = entry
+        }
+        precondition(seen.count > 160 && seen.contains("vm.stats.vm"))
+        precondition(seen.contains("security.jail.param.host.hostname"))
+        precondition(!seen.contains("security.mac.ifoff") && !seen.contains("vm.swap_info.0"))
+    }
+
+
     static func main() {
         rtcStartup()
         precondition(SystemInfo.unixSeconds(0x0219_7001_0100_0000) == 0)
@@ -501,6 +569,7 @@ struct SystemInfoTests {
         startupQueries()
         wallTime(&generator)
         networkTime()
+        sysctlTree()
         print("System information and clock tests passed")
     }
 }

@@ -143,7 +143,7 @@ class UTMTests(unittest.TestCase):
         self.assertEqual(cfg["System"]["Architecture"], "aarch64")
         self.assertEqual(cfg["System"]["Target"], "virt")
         self.assertEqual(cfg["System"]["CPUCount"], 4)
-        self.assertEqual(cfg["System"]["MemorySize"], 3072)
+        self.assertEqual(cfg["System"]["MemorySize"], 4608)
         self.assertTrue(cfg["QEMU"]["Hypervisor"])
         self.assertTrue(cfg["QEMU"]["UEFIBoot"])
         self.assertEqual(cfg["QEMU"]["MachinePropertyOverride"], "gic-version=3,acpi=off")

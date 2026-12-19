@@ -7,6 +7,25 @@ typedef struct {
     word vectors[64];
 } UserFrame;
 
+// Read-only CPU identification for hw.model. Keep the register access
+// here and decode the returned words in Swift on the boot CPU.
+#ifdef __x86_64__
+typedef struct { unsigned int a, b, c, d; } CPUWords;
+static inline CPUWords cpu_extended_leaf(unsigned int leaf) {
+    CPUWords out;
+    __asm__ volatile("cpuid"
+        : "=a"(out.a), "=b"(out.b), "=c"(out.c), "=d"(out.d)
+        : "0"(leaf), "2"(0));
+    return out;
+}
+#elif defined(__aarch64__)
+static inline unsigned int cpu_midr(void) {
+    word value;
+    __asm__ volatile("mrs %0, midr_el1" : "=r"(value));
+    return (unsigned int)value;
+}
+#endif
+
 void uart_write(unsigned char byte);
 void power_off(void) __attribute__((noreturn));
 void enable_mmu(word table);

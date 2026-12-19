@@ -106,7 +106,7 @@ def configuration(arch, name):
 def installed_arm64_configuration(name, *, network=False):
     """NativeLogin ARM64 HVF, with the same USB and disk layout as boot_installed."""
     config = configuration("arm64", name)
-    config["System"].update(MemorySize=3072, CPUCount=4)
+    config["System"].update(MemorySize=4608, CPUCount=4)
     config["Drive"] = [config["Drive"][1]]
     config["Input"]["UsbBusSupport"] = "3.0"
     # UTM supplies the keyboard, mouse and tablet on its NEC xHCI bus.

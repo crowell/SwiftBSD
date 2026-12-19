@@ -492,71 +492,521 @@ struct SystemInfo {
         return wait(deadline) == 0 ? 45 : 0
     }
 
-    // Pack each supported MIB component into 16 bits, most significant
-    // component first. OID_AUTO identifiers are local to this kernel.
-    private enum Key: UInt64 {
-        case ostype = 0x10001, release = 0x10002, version = 0x10004, hostname = 0x1000a
-        case boottime = 0x10015, osreldate = 0x10018, ident = 0x10400, build = 0x10401
-        case maxProc = 0x10006, maxFiles = 0x10007, argMax = 0x10008, groups = 0x10012
-        case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
-        case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
-        case guest = 0x1040a
-        case ccpu = 0x1040b, fscale, cpuTime, cpuTimes, lastPID
-        case clockrate = 0x1000c, loadavg = 0x20002, bufspace = 0x30402
-        case swapMax = 0x20404, dmmax
-        case active = 0x0002_0406_0400_0400, inactive, wired, free, total, laundry
-        case swapPagesIn = 0x0002_0406_0400_0406, swapPagesOut
-        case maxUserWired = 0x20403
-        case swapTotal = 0x20400, swapCount = 0x20401, swapInfo = 0x20402, firstSwap = 0x204020000
-        case inotifyEvents = 0x0003_0401_0400
-        case availPages = 0x60400, rootMountHold = 0x30400, localBase = 0x80015
-        case mac = 0x0400_0401, macVersion = 0x0400_0401_0400, macLabeled = 0x0400_0401_0401
-        #if MAC_BIBA
-        case biba = 0x0400_0401_0403, bibaEnabled = 0x0400_0401_0403_0400
-        #endif
-        case ifoff = 0x0400_0401_0402
-        case ifoffEnabled = 0x0400_0401_0402_0400, ifoffLoop = 0x0400_0401_0402_0401
-        case ifoffOther = 0x0400_0401_0402_0402, ifoffBPF = 0x0400_0401_0402_0403
-        case exterrStrings = 0x0001_0405_0402
-        case capMode = 0x0001_0405_0403, capRights = 0x0001_0405_0404
-        case msgmni = 0x0001_001e_0400, msgmnb = 0x0001_001e_0401
-        case msgtql = 0x0001_001e_0402, msgmax = 0x0001_001e_0403
-        case msgssz = 0x0001_001e_0404, msgseg = 0x0001_001e_0405
-        case cpuSetSize = 0x0001_0407_0400, cpuSetMinimum = 0x0001_0407_0401
-        #if FFCLOCK
-        case ffclock = 0x0001_0405_0401, ffclockVersion = 0x0001_0408_0400_0400
-        #endif
-        case racct = 0x0001_0406_0400
-        case devctlQueue = 0x0006_0401_0400
-        case localSendSpace = 0x0004_0001_0001_0400, localReceiveSpace
+    // Keep keys in numeric MIB order for binary lookup and successor
+    // walks. OID_AUTO numbers are private to this kernel. Three hex
+    // digits per component fit five levels in a word. Components on
+    // the wire are always full FreeBSD ints.
+    private enum Key: Int {
+        case nodeKern
+        case ostype
+        case release
+        case osRevision
+        case version
+        case maxProc
+        case maxFiles
+        case argMax
+        case secureLevel
+        case hostname
+        case clockrate
+        case posixVersion
+        case groups
+        case jobControl
+        case savedIDs
+        case boottime
+        case osreldate
+        case bootfile
+        case maxFD
+        case maxUserProc
+        case nodeKernIpc
+        case msgmni
+        case msgmnb
+        case msgtql
+        case msgmax
+        case msgssz
+        case msgseg
+        case shmMax
+        case shmMin
+        case shmCount
+        case shmAttachments
+        case shmAll
+        case maxSockbuf
+        case psStrings
+        case userStack
+        case iovMax
+        case random
+        case ident
+        case build
+        case pidMax
+        case devname
+        case console
+        case nodeKernFeatures
         #if NETWORK
-        case inet = 0x0001_0405_0400
-        case fibs = 0x0004_0400
-        case currentFib = 0x0004_0401
-        case tcpLog = 0x0004_0002_0006_0400
-        case udpLog = 0x0004_0002_0011_0400
-        case tcpExtensions = 0x0004_0002_0006_0401
-        case tcpKeepalive = 0x0004_0002_0006_0402
-        case dropSynFin = 0x0004_0002_0006_0403
-        case broadcastEcho = 0x0004_0002_0001_0400
-        case dropRedirect = 0x0004_0002_0001_0401
-        case logRedirect = 0x0004_0002_0001_0402
-        case forward = 0x0004_0002_0000_0001
-        case sourceRoute = 0x0004_0002_0000_0008
-        case acceptSource = 0x0004_0002_0000_000d
-        case portFirst = 0x0004_0002_0000_0400, portLast
-        case arpProxy = 0x0004_0012_0400_0400
+        case inet
         #endif
-        case mapAtZero = 0x0400_0402_0400
-        case jailed = 0x0400_0400_0400, jailVnet = 0x0400_0400_0401
-        // libjail discovers parameter types via CTL_SYSCTL_NAME2OID
-        // and CTL_SYSCTL_OIDFMT, then reads the size of string fields.
-        case jailID = 0x0400_0400_0402_0001, jailName, jailPath, jailHostname
-        case jailPersist, jailDying, jailParent, jailChildren, jailChildLimit
-        case jailIPv4, jailIPv6
-        case machine = 0x60001, ncpu = 0x60003, pagesize = 0x60007, arch = 0x6000b
-        case physMem = 0x60005, realMem = 0x6000c
-        case smpMaxID = 0x0001_0409_0400, smpMaxCPUs, smpActive, smpCPUs, smpThreads, smpCores
+        #if FFCLOCK
+        case ffclock
+        #endif
+        case exterrStrings
+        case capMode
+        case capRights
+        case sysVShm
+        case sysVSem
+        case sysVMsg
+        case nodeKernRacct
+        case racct
+        case nodeKernSched
+        case cpuSetSize
+        case cpuSetMinimum
+        case schedName
+        case schedAvailable
+        #if FFCLOCK
+        case nodeKernSysclock
+        case nodeKernSysclockFfclock
+        case ffclockVersion
+        #endif
+        case nodeKernSmp
+        case smpMaxID
+        case smpMaxCPUs
+        case smpActive
+        case smpCPUs
+        case smpThreads
+        case smpCores
+        case guest
+        case ccpu
+        case fscale
+        case cpuTime
+        case cpuTimes
+        case lastPID
+        case hz
+        case stackProt
+        case maxThreads
+        case maxStackSize
+        case nodeKernThreads
+        case threadLimit
+        case nodeKernTimecounter
+        case counterName
+        case supportedArch
+        case openFiles
+        case disks
+        case nodeVm
+        case loadavg
+        case swapTotal
+        case swapCount
+        case swapInfo
+        case firstSwap
+        case maxUserWired
+        case swapMax
+        case dmmax
+        case nodeVmStats
+        case nodeVmStatsVm
+        case active
+        case inactive
+        case wired
+        case free
+        case total
+        case laundry
+        case swapPagesIn
+        case swapPagesOut
+        case pageBytes
+        case pageCache
+        case userWire
+        case swapReserved
+        case domains
+        case nodeVfs
+        case rootMountHold
+        case nodeVfsInotify
+        case inotifyEvents
+        case bufspace
+        case userMount
+        case nodeNet
+        case nodeNetLocal
+        case nodeNetLocalStream
+        case localSendSpace
+        case localReceiveSpace
+        #if NETWORK
+        case nodeNetInet
+        case nodeNetInetIp
+        case forward
+        case sourceRoute
+        case acceptSource
+        case nodeNetInetIpPortrange
+        case portFirst
+        case portLast
+        case nodeNetInetIcmp
+        case broadcastEcho
+        case dropRedirect
+        case logRedirect
+        case nodeNetInetTcp
+        case tcpLog
+        case tcpExtensions
+        case tcpKeepalive
+        case dropSynFin
+        case nodeNetInetUdp
+        case udpLog
+        case nodeNetLink
+        case nodeNetLinkEther
+        case nodeNetLinkEtherInet
+        case arpProxy
+        case fibs
+        case currentFib
+        #endif
+        case nodeHw
+        case machine
+        case model
+        case ncpu
+        case byteOrder
+        case physMem
+        case userMem
+        case pagesize
+        #if arch(x86_64)
+        case floatingPoint
+        #endif
+        case arch
+        case realMem
+        case availPages
+        case nodeHwBus
+        case devctlQueue
+        case pageSizes
+        case nodeUser
+        case userCsPath
+        case userBcBaseMax
+        case userBcDimMax
+        case userBcScaleMax
+        case userBcStringMax
+        case userCollWeightsMax
+        case userExprNestMax
+        case userLineMax
+        case userReDupMax
+        case userPosix2Version
+        case userPosix2CBind
+        case userPosix2CDev
+        case userPosix2CharTerm
+        case userPosix2FortDev
+        case userPosix2FortRun
+        case userPosix2Localedef
+        case userPosix2SwDev
+        case userPosix2Upe
+        case userStreamMax
+        case userTznameMax
+        case localBase
+        case nodeSecurity
+        case nodeSecurityJail
+        case jailed
+        case jailVnet
+        case nodeSecurityJailParam
+        case jailID
+        case jailName
+        case jailPath
+        case nodeSecurityJailParamHost
+        case jailHostname
+        case jailPersist
+        case jailDying
+        case jailParent
+        case nodeSecurityJailParamChildren
+        case jailChildren
+        case jailChildLimit
+        case nodeSecurityJailParamIp4
+        case jailIPv4
+        case nodeSecurityJailParamIp6
+        case jailIPv6
+        case mac
+        case macVersion
+        case macLabeled
+        case ifoff
+        case ifoffEnabled
+        case ifoffLoop
+        case ifoffOther
+        case ifoffBPF
+        #if MAC_BIBA
+        case biba
+        case bibaEnabled
+        #endif
+        case nodeSecurityBsd
+        case mapAtZero
+
+        func withInfo<T>(_ body: (UInt64, String, String) -> T) -> T {
+            switch self {
+            case .nodeKern: body(0x001, "kern", "Kernel configuration and statistics")
+            case .ostype: body(0x001_001, "kern.ostype", "Operating system type")
+            case .release: body(0x001_002, "kern.osrelease", "Operating system release")
+            case .osRevision: body(0x001_003, "kern.osrevision", "Operating system revision")
+            case .version: body(0x001_004, "kern.version", "Kernel version")
+            case .maxProc: body(0x001_006, "kern.maxproc", "Maximum number of processes")
+            case .maxFiles: body(0x001_007, "kern.maxfiles", "System-wide open file limit")
+            case .argMax: body(0x001_008, "kern.argmax", "Maximum argument bytes for exec")
+            case .secureLevel: body(0x001_009, "kern.securelevel", "System security level")
+            case .hostname: body(0x001_00a, "kern.hostname", "System host name")
+            case .clockrate: body(0x001_00c, "kern.clockrate", "System and statistics clock rates")
+            case .posixVersion: body(0x001_011, "kern.posix1version", "POSIX version")
+            case .groups: body(0x001_012, "kern.ngroups", "Maximum supplementary groups per process")
+            case .jobControl: body(0x001_013, "kern.job_control", "Job control supported")
+            case .savedIDs: body(0x001_014, "kern.saved_ids", "Saved user and group IDs supported")
+            case .boottime: body(0x001_015, "kern.boottime", "System boot time")
+            case .osreldate: body(0x001_018, "kern.osreldate", "Kernel version number")
+            case .bootfile: body(0x001_01a, "kern.bootfile", "Path of the booted kernel")
+            case .maxFD: body(0x001_01b, "kern.maxfilesperproc", "Open file limit per process")
+            case .maxUserProc: body(0x001_01c, "kern.maxprocperuid", "Process limit per user")
+            case .nodeKernIpc: body(0x001_01e, "kern.ipc", "Interprocess communication")
+            case .msgmni: body(0x001_01e_400, "kern.ipc.msgmni", "System V message queue limit")
+            case .msgmnb: body(0x001_01e_401, "kern.ipc.msgmnb", "Maximum bytes per queue")
+            case .msgtql: body(0x001_01e_402, "kern.ipc.msgtql", "System V message count limit")
+            case .msgmax: body(0x001_01e_403, "kern.ipc.msgmax", "Maximum message size in bytes")
+            case .msgssz: body(0x001_01e_404, "kern.ipc.msgssz", "Message segment size in bytes")
+            case .msgseg: body(0x001_01e_405, "kern.ipc.msgseg", "Number of message segments")
+            case .shmMax: body(0x001_01e_406, "kern.ipc.shmmax", "Maximum shared memory segment size in bytes")
+            case .shmMin: body(0x001_01e_407, "kern.ipc.shmmin", "Minimum shared memory segment size in bytes")
+            case .shmCount: body(0x001_01e_408, "kern.ipc.shmmni", "Maximum number of shared memory segments")
+            case .shmAttachments: body(0x001_01e_409, "kern.ipc.shmseg", "Shared memory attachments per process")
+            case .shmAll: body(0x001_01e_40a, "kern.ipc.shmall", "Shared memory page limit")
+            case .maxSockbuf: body(0x001_01e_40b, "kern.ipc.maxsockbuf", "Maximum local socket buffer size")
+            case .psStrings: body(0x001_020, "kern.ps_strings", "Address of process argument information")
+            case .userStack: body(0x001_021, "kern.usrstack", "Top of initial user stack")
+            case .iovMax: body(0x001_023, "kern.iov_max", "Maximum I/O vectors per call")
+            case .random: body(0x001_025, "kern.arandom", "Random bytes")
+            case .ident: body(0x001_400, "kern.ident", "Kernel identifier")
+            case .build: body(0x001_401, "kern.build_id", "Kernel build identifier")
+            case .pidMax: body(0x001_402, "kern.pid_max", "Largest process ID")
+            case .devname: body(0x001_403, "kern.devname", "Device name for a device number")
+            case .console: body(0x001_404, "kern.console", "Active and available console devices")
+            case .nodeKernFeatures: body(0x001_405, "kern.features", "Kernel features")
+            #if NETWORK
+            case .inet: body(0x001_405_400, "kern.features.inet", "IPv4 supported")
+            #endif
+            #if FFCLOCK
+            case .ffclock: body(0x001_405_401, "kern.features.ffclock", "Feed-forward clock support")
+            #endif
+            case .exterrStrings: body(0x001_405_402, "kern.features.exterr_strings", "Extended error strings supported")
+            case .capMode: body(0x001_405_403, "kern.features.security_capability_mode", "Capability mode supported")
+            case .capRights: body(0x001_405_404, "kern.features.security_capabilities", "Capability rights supported")
+            case .sysVShm: body(0x001_405_405, "kern.features.sysv_shm", "System V shared memory support")
+            case .sysVSem: body(0x001_405_406, "kern.features.sysv_sem", "System V semaphore support")
+            case .sysVMsg: body(0x001_405_407, "kern.features.sysv_msg", "System V message queue support")
+            case .nodeKernRacct: body(0x001_406, "kern.racct", "kern.racct settings")
+            case .racct: body(0x001_406_400, "kern.racct.enable", "Resource accounting enabled")
+            case .nodeKernSched: body(0x001_407, "kern.sched", "Scheduler settings")
+            case .cpuSetSize: body(0x001_407_400, "kern.sched.cpusetsize", "Size of a CPU set in bytes")
+            case .cpuSetMinimum: body(0x001_407_401, "kern.sched.cpusetsizemin", "Minimum CPU mask size in bytes")
+            case .schedName: body(0x001_407_402, "kern.sched.name", "Scheduler name")
+            case .schedAvailable: body(0x001_407_403, "kern.sched.available", "Available kernel schedulers")
+            #if FFCLOCK
+            case .nodeKernSysclock: body(0x001_408, "kern.sysclock", "kern.sysclock settings")
+            case .nodeKernSysclockFfclock: body(0x001_408_400, "kern.sysclock.ffclock", "kern.sysclock.ffclock settings")
+            case .ffclockVersion: body(0x001_408_400_400, "kern.sysclock.ffclock.version", "Feed-forward clock version")
+            #endif
+            case .nodeKernSmp: body(0x001_409, "kern.smp", "Multiprocessor configuration")
+            case .smpMaxID: body(0x001_409_400, "kern.smp.maxid", "Highest CPU ID")
+            case .smpMaxCPUs: body(0x001_409_401, "kern.smp.maxcpus", "Maximum supported CPU count")
+            case .smpActive: body(0x001_409_402, "kern.smp.active", "Multiple CPUs active")
+            case .smpCPUs: body(0x001_409_403, "kern.smp.cpus", "Number of online CPUs")
+            case .smpThreads: body(0x001_409_404, "kern.smp.threads_per_core", "Threads per virtual core")
+            case .smpCores: body(0x001_409_405, "kern.smp.cores", "Number of virtual cores")
+            case .guest: body(0x001_40a, "kern.vm_guest", "Virtual machine environment")
+            case .ccpu: body(0x001_40b, "kern.ccpu", "CPU usage decay constant")
+            case .fscale: body(0x001_40c, "kern.fscale", "Fixed point scale factor")
+            case .cpuTime: body(0x001_40d, "kern.cp_time", "Aggregate CPU time by state in statistics ticks")
+            case .cpuTimes: body(0x001_40e, "kern.cp_times", "Per-CPU time by state in statistics ticks")
+            case .lastPID: body(0x001_40f, "kern.lastpid", "Most recently allocated process ID")
+            case .hz: body(0x001_420, "kern.hz", "System timer frequency in Hz")
+            case .stackProt: body(0x001_421, "kern.stackprot", "Default stack protection flags")
+            case .maxThreads: body(0x001_422, "kern.maxthread", "System thread limit")
+            case .maxStackSize: body(0x001_423, "kern.maxssiz", "Maximum process stack size in bytes")
+            case .nodeKernThreads: body(0x001_442, "kern.threads", "Thread limits")
+            case .threadLimit: body(0x001_442_400, "kern.threads.max_threads_per_proc", "Upper bound on threads in a single process")
+            case .nodeKernTimecounter: body(0x001_443, "kern.timecounter", "System time counters")
+            case .counterName: body(0x001_443_400, "kern.timecounter.hardware", "Active time counter")
+            case .supportedArch: body(0x001_444, "kern.supported_archs", "Supported executable architectures")
+            case .openFiles: body(0x001_445, "kern.openfiles", "Allocated open file descriptions")
+            case .disks: body(0x001_446, "kern.disks", "Attached block device names")
+            case .nodeVm: body(0x002, "vm", "Virtual memory")
+            case .loadavg: body(0x002_002, "vm.loadavg", "Load averages over 1, 5 and 15 minutes")
+            case .swapTotal: body(0x002_400, "vm.swap_total", "Configured swap space in bytes")
+            case .swapCount: body(0x002_401, "vm.nswapdev", "Number of swap devices")
+            case .swapInfo: body(0x002_402, "vm.swap_info", "Swap device information by index")
+            case .firstSwap: body(0x002_402_000, "vm.swap_info.0", "First swap device")
+            case .maxUserWired: body(0x002_403, "vm.max_user_wired", "User wiring limit in pages")
+            case .swapMax: body(0x002_404, "vm.swap_maxpages", "Maximum usable swap pages")
+            case .dmmax: body(0x002_405, "vm.dmmax", "Swap allocation block size in pages")
+            case .nodeVmStats: body(0x002_406, "vm.stats", "Virtual memory statistics")
+            case .nodeVmStatsVm: body(0x002_406_400, "vm.stats.vm", "Virtual memory counters")
+            case .active: body(0x002_406_400_400, "vm.stats.vm.v_active_count", "Active pages")
+            case .inactive: body(0x002_406_400_401, "vm.stats.vm.v_inactive_count", "Inactive pages")
+            case .wired: body(0x002_406_400_402, "vm.stats.vm.v_wire_count", "Wired pages")
+            case .free: body(0x002_406_400_403, "vm.stats.vm.v_free_count", "Free pages")
+            case .total: body(0x002_406_400_404, "vm.stats.vm.v_page_count", "Managed physical pages")
+            case .laundry: body(0x002_406_400_405, "vm.stats.vm.v_laundry_count", "Pages waiting for cleaning")
+            case .swapPagesIn: body(0x002_406_400_406, "vm.stats.vm.v_swappgsin", "Pages read from swap")
+            case .swapPagesOut: body(0x002_406_400_407, "vm.stats.vm.v_swappgsout", "Pages written to swap")
+            case .pageBytes: body(0x002_406_400_408, "vm.stats.vm.v_page_size", "Bytes per virtual memory page")
+            case .pageCache: body(0x002_406_400_409, "vm.stats.vm.v_cache_count", "Pages in the legacy cache queue")
+            case .userWire: body(0x002_406_400_40a, "vm.stats.vm.v_user_wire_count", "User-wired pages")
+            case .swapReserved: body(0x002_407, "vm.swap_reserved", "Bytes reserved for swap backing")
+            case .domains: body(0x002_408, "vm.ndomains", "Number of memory domains")
+            case .nodeVfs: body(0x003, "vfs", "File systems")
+            case .rootMountHold: body(0x003_400, "vfs.root_mount_hold", "Outstanding root mount holds")
+            case .nodeVfsInotify: body(0x003_401, "vfs.inotify", "vfs.inotify settings")
+            case .inotifyEvents: body(0x003_401_400, "vfs.inotify.max_queued_events", "Maximum queued events per inotify instance")
+            case .bufspace: body(0x003_402, "vfs.bufspace", "Bytes in filesystem buffers")
+            case .userMount: body(0x003_403, "vfs.usermount", "Allow unprivileged mounts")
+            case .nodeNet: body(0x004, "net", "Networking")
+            case .nodeNetLocal: body(0x004_001, "net.local", "net.local settings")
+            case .nodeNetLocalStream: body(0x004_001_001, "net.local.stream", "net.local.stream settings")
+            case .localSendSpace: body(0x004_001_001_400, "net.local.stream.sendspace", "Local stream send buffer size")
+            case .localReceiveSpace: body(0x004_001_001_401, "net.local.stream.recvspace", "Local stream receive buffer size")
+            #if NETWORK
+            case .nodeNetInet: body(0x004_002, "net.inet", "net.inet settings")
+            case .nodeNetInetIp: body(0x004_002_000, "net.inet.ip", "net.inet.ip settings")
+            case .forward: body(0x004_002_000_001, "net.inet.ip.forwarding", "IPv4 forwarding enabled")
+            case .sourceRoute: body(0x004_002_000_008, "net.inet.ip.sourceroute", "Forward source-routed packets")
+            case .acceptSource: body(0x004_002_000_00d, "net.inet.ip.accept_sourceroute", "Accept source-routed packets")
+            case .nodeNetInetIpPortrange: body(0x004_002_000_400, "net.inet.ip.portrange", "net.inet.ip.portrange settings")
+            case .portFirst: body(0x004_002_000_400_400, "net.inet.ip.portrange.first", "First ephemeral port")
+            case .portLast: body(0x004_002_000_400_401, "net.inet.ip.portrange.last", "Last ephemeral port")
+            case .nodeNetInetIcmp: body(0x004_002_001, "net.inet.icmp", "net.inet.icmp settings")
+            case .broadcastEcho: body(0x004_002_001_400, "net.inet.icmp.bmcastecho", "Answer broadcast echo requests")
+            case .dropRedirect: body(0x004_002_001_401, "net.inet.icmp.drop_redirect", "Discard ICMP redirects")
+            case .logRedirect: body(0x004_002_001_402, "net.inet.icmp.log_redirect", "Log ICMP redirects")
+            case .nodeNetInetTcp: body(0x004_002_006, "net.inet.tcp", "net.inet.tcp settings")
+            case .tcpLog: body(0x004_002_006_400, "net.inet.tcp.log_in_vain", "Log TCP connections to closed ports")
+            case .tcpExtensions: body(0x004_002_006_401, "net.inet.tcp.rfc1323", "TCP window scaling and timestamps enabled")
+            case .tcpKeepalive: body(0x004_002_006_402, "net.inet.tcp.always_keepalive", "TCP keepalive enabled by default")
+            case .dropSynFin: body(0x004_002_006_403, "net.inet.tcp.drop_synfin", "Drop TCP packets with SYN and FIN set")
+            case .nodeNetInetUdp: body(0x004_002_011, "net.inet.udp", "net.inet.udp settings")
+            case .udpLog: body(0x004_002_011_400, "net.inet.udp.log_in_vain", "Log UDP datagrams to closed ports")
+            case .nodeNetLink: body(0x004_012, "net.link", "net.link settings")
+            case .nodeNetLinkEther: body(0x004_012_400, "net.link.ether", "net.link.ether settings")
+            case .nodeNetLinkEtherInet: body(0x004_012_400_400, "net.link.ether.inet", "net.link.ether.inet settings")
+            case .arpProxy: body(0x004_012_400_400_400, "net.link.ether.inet.proxyall", "Proxy ARP enabled on all interfaces")
+            case .fibs: body(0x004_400, "net.fibs", "Number of routing tables")
+            case .currentFib: body(0x004_401, "net.my_fibnum", "Current routing table number")
+            #endif
+            case .nodeHw: body(0x006, "hw", "Hardware information")
+            case .machine: body(0x006_001, "hw.machine", "Machine class")
+            case .model: body(0x006_002, "hw.model", "Processor model")
+            case .ncpu: body(0x006_003, "hw.ncpu", "Number of CPUs available to user threads")
+            case .byteOrder: body(0x006_004, "hw.byteorder", "Machine byte order")
+            case .physMem: body(0x006_005, "hw.physmem", "Managed physical memory in bytes")
+            case .userMem: body(0x006_006, "hw.usermem", "Non-wired physical memory in bytes")
+            case .pagesize: body(0x006_007, "hw.pagesize", "Page size in bytes")
+            #if arch(x86_64)
+            case .floatingPoint: body(0x006_00a, "hw.floatingpoint", "Hardware floating point supported")
+            #endif
+            case .arch: body(0x006_00b, "hw.machine_arch", "Machine architecture")
+            case .realMem: body(0x006_00c, "hw.realmem", "Firmware-reported memory in bytes")
+            case .availPages: body(0x006_400, "hw.availpages", "Managed physical pages")
+            case .nodeHwBus: body(0x006_401, "hw.bus", "hw.bus settings")
+            case .devctlQueue: body(0x006_401_400, "hw.bus.devctl_queue", "Device notification queue length")
+            case .pageSizes: body(0x006_410, "hw.pagesizes", "Supported virtual memory page sizes in bytes")
+            case .nodeUser: body(0x008, "user", "User environment limits")
+            case .userCsPath: body(0x008_001, "user.cs_path", "Standard utility search path")
+            case .userBcBaseMax: body(0x008_002, "user.bc_base_max", "Maximum input and output base for bc")
+            case .userBcDimMax: body(0x008_003, "user.bc_dim_max", "Largest array supported by bc")
+            case .userBcScaleMax: body(0x008_004, "user.bc_scale_max", "Maximum scale for bc")
+            case .userBcStringMax: body(0x008_005, "user.bc_string_max", "Maximum string length for bc")
+            case .userCollWeightsMax: body(0x008_006, "user.coll_weights_max", "Maximum collation weights per locale entry")
+            case .userExprNestMax: body(0x008_007, "user.expr_nest_max", "Maximum expression nesting depth")
+            case .userLineMax: body(0x008_008, "user.line_max", "Maximum text utility input line length")
+            case .userReDupMax: body(0x008_009, "user.re_dup_max", "Maximum repetition count in regular expressions")
+            case .userPosix2Version: body(0x008_00a, "user.posix2_version", "POSIX.2 version")
+            case .userPosix2CBind: body(0x008_00b, "user.posix2_c_bind", "C language bindings support")
+            case .userPosix2CDev: body(0x008_00c, "user.posix2_c_dev", "C development utilities support")
+            case .userPosix2CharTerm: body(0x008_00d, "user.posix2_char_term", "Character terminal support")
+            case .userPosix2FortDev: body(0x008_00e, "user.posix2_fort_dev", "Fortran development support")
+            case .userPosix2FortRun: body(0x008_00f, "user.posix2_fort_run", "Fortran runtime support")
+            case .userPosix2Localedef: body(0x008_010, "user.posix2_localedef", "Locale creation support")
+            case .userPosix2SwDev: body(0x008_011, "user.posix2_sw_dev", "Software development utilities support")
+            case .userPosix2Upe: body(0x008_012, "user.posix2_upe", "User portability utilities support")
+            case .userStreamMax: body(0x008_013, "user.stream_max", "Minimum supported open stream limit")
+            case .userTznameMax: body(0x008_014, "user.tzname_max", "Maximum time zone name length")
+            case .localBase: body(0x008_015, "user.localbase", "Local software prefix")
+            case .nodeSecurity: body(0x400, "security", "Security policies")
+            case .nodeSecurityJail: body(0x400_400, "security.jail", "Jail settings")
+            case .jailed: body(0x400_400_400, "security.jail.jailed", "Running in a jail")
+            case .jailVnet: body(0x400_400_401, "security.jail.vnet", "Private network stack for this jail")
+            case .nodeSecurityJailParam: body(0x400_400_402, "security.jail.param", "Supported jail parameters")
+            case .jailID: body(0x400_400_402_001, "security.jail.param.jid", "Jail identifier")
+            case .jailName: body(0x400_400_402_002, "security.jail.param.name", "Jail name")
+            case .jailPath: body(0x400_400_402_003, "security.jail.param.path", "Jail root path")
+            case .nodeSecurityJailParamHost: body(0x400_400_402_004, "security.jail.param.host", "security.jail.param.host settings")
+            case .jailHostname: body(0x400_400_402_004_001, "security.jail.param.host.hostname", "Jail host name")
+            case .jailPersist: body(0x400_400_402_005, "security.jail.param.persist", "Keep jail after its last process exits")
+            case .jailDying: body(0x400_400_402_006, "security.jail.param.dying", "Jail pending removal")
+            case .jailParent: body(0x400_400_402_007, "security.jail.param.parent", "Parent jail identifier")
+            case .nodeSecurityJailParamChildren: body(0x400_400_402_008, "security.jail.param.children", "security.jail.param.children settings")
+            case .jailChildren: body(0x400_400_402_008_001, "security.jail.param.children.cur", "Number of child jails")
+            case .jailChildLimit: body(0x400_400_402_008_002, "security.jail.param.children.max", "Maximum number of child jails")
+            case .nodeSecurityJailParamIp4: body(0x400_400_402_00a, "security.jail.param.ip4", "security.jail.param.ip4 settings")
+            case .jailIPv4: body(0x400_400_402_00a_001, "security.jail.param.ip4.addr", "Jail IPv4 addresses")
+            case .nodeSecurityJailParamIp6: body(0x400_400_402_00b, "security.jail.param.ip6", "security.jail.param.ip6 settings")
+            case .jailIPv6: body(0x400_400_402_00b_001, "security.jail.param.ip6.addr", "Jail IPv6 addresses")
+            case .mac: body(0x400_401, "security.mac", "Mandatory access control")
+            case .macVersion: body(0x400_401_400, "security.mac.version", "MAC framework version")
+            case .macLabeled: body(0x400_401_401, "security.mac.labeled", "Labeled object classes")
+            case .ifoff: body(0x400_401_402, "security.mac.ifoff", "MAC interface policy")
+            case .ifoffEnabled: body(0x400_401_402_400, "security.mac.ifoff.enabled", "Interface policy enabled")
+            case .ifoffLoop: body(0x400_401_402_401, "security.mac.ifoff.lo_enabled", "Permit loopback traffic")
+            case .ifoffOther: body(0x400_401_402_402, "security.mac.ifoff.other_enabled", "Permit non-loopback traffic")
+            case .ifoffBPF: body(0x400_401_402_403, "security.mac.ifoff.bpfrecv_enabled", "Permit packet filter reception")
+            #if MAC_BIBA
+            case .biba: body(0x400_401_403, "security.mac.biba", "Biba integrity policy")
+            case .bibaEnabled: body(0x400_401_403_400, "security.mac.biba.enabled", "Biba policy enabled")
+            #endif
+            case .nodeSecurityBsd: body(0x400_402, "security.bsd", "security.bsd settings")
+            case .mapAtZero: body(0x400_402_400, "security.bsd.map_at_zero", "Allow user mappings at address zero")
+            }
+        }
+
+        var directory: Bool {
+            switch self {
+            case .nodeKern: true
+            case .nodeKernIpc: true
+            case .nodeKernFeatures: true
+            case .nodeKernRacct: true
+            case .nodeKernSched: true
+            #if FFCLOCK
+            case .nodeKernSysclock: true
+            case .nodeKernSysclockFfclock: true
+            #endif
+            case .nodeKernSmp: true
+            case .nodeKernThreads: true
+            case .nodeKernTimecounter: true
+            case .nodeVm: true
+            case .nodeVmStats: true
+            case .nodeVmStatsVm: true
+            case .nodeVfs: true
+            case .nodeVfsInotify: true
+            case .nodeNet: true
+            case .nodeNetLocal: true
+            case .nodeNetLocalStream: true
+            #if NETWORK
+            case .nodeNetInet: true
+            case .nodeNetInetIp: true
+            case .nodeNetInetIpPortrange: true
+            case .nodeNetInetIcmp: true
+            case .nodeNetInetTcp: true
+            case .nodeNetInetUdp: true
+            case .nodeNetLink: true
+            case .nodeNetLinkEther: true
+            case .nodeNetLinkEtherInet: true
+            #endif
+            case .nodeHw: true
+            case .nodeHwBus: true
+            case .nodeUser: true
+            case .nodeSecurity: true
+            case .nodeSecurityJail: true
+            case .nodeSecurityJailParam: true
+            case .nodeSecurityJailParamHost: true
+            case .nodeSecurityJailParamChildren: true
+            case .nodeSecurityJailParamIp4: true
+            case .nodeSecurityJailParamIp6: true
+            case .mac: true
+            case .ifoff: true
+            #if MAC_BIBA
+            case .biba: true
+            #endif
+            case .nodeSecurityBsd: true
+            default: false
+            }
+        }
 
         var ifoffSetting: Bool {
             switch self {
@@ -579,274 +1029,87 @@ struct SystemInfo {
             }
         }
 
-        static func indexed(_ mib: Span<UInt8>) -> Key? {
-            guard mib.count == 8 || mib.count == 12 || mib.count == 16 else { return nil }
-            var id: UInt64 = 0
-            for i in 0..<(mib.count / 4) {
-                let p = i * 4
-                guard mib[p + 2] == 0, mib[p + 3] == 0 else { return nil }
-                id = (id << 16) | (UInt64(mib[p + 1]) << 8) | UInt64(mib[p])
-                if id == 0 { return nil } // no leading CTL_SYSCTL in a leaf
+        // Compare the signed, 32-bit components supplied by libc without
+        // truncating them to our internal OIDs. A strict prefix precedes
+        // its descendants, including a child numbered zero.
+        private func compare(_ mib: Span<UInt8>) -> Int {
+            let path = withInfo { path, _, _ in path }
+            let count = Self.depth(path)
+            for i in 0..<min(count, mib.count / 4) {
+                let field = (path >> (12 * (count - 1 - i))) & 0xfff
+                let j = i * 4
+                let low = UInt32(mib[j]) | UInt32(mib[j + 1]) << 8
+                let high = UInt32(mib[j + 2]) | UInt32(mib[j + 3]) << 8
+                let cursor = Int32(bitPattern: low | high << 16)
+                if cursor < 0 || field > UInt64(cursor) { return 1 }
+                if field < UInt64(cursor) { return -1 }
             }
-            return Key(rawValue: id)
+            return count - mib.count / 4
         }
 
-        func withName<T>(_ body: (String) -> T) -> T {
-            switch self {
-            case .console: body("kern.console")
-            case .localSendSpace: body("net.local.stream.sendspace")
-            case .localReceiveSpace: body("net.local.stream.recvspace")
-            case .ccpu: body("kern.ccpu")
-            case .fscale: body("kern.fscale")
-            case .cpuTime: body("kern.cp_time")
-            case .cpuTimes: body("kern.cp_times")
-            case .lastPID: body("kern.lastpid")
-            case .clockrate: body("kern.clockrate")
-            case .loadavg: body("vm.loadavg")
-            case .bufspace: body("vfs.bufspace")
-            case .swapMax: body("vm.swap_maxpages")
-            case .dmmax: body("vm.dmmax")
-            case .active: body("vm.stats.vm.v_active_count")
-            case .inactive: body("vm.stats.vm.v_inactive_count")
-            case .wired: body("vm.stats.vm.v_wire_count")
-            case .free: body("vm.stats.vm.v_free_count")
-            case .total: body("vm.stats.vm.v_page_count")
-            case .laundry: body("vm.stats.vm.v_laundry_count")
-            case .swapPagesIn: body("vm.stats.vm.v_swappgsin")
-            case .swapPagesOut: body("vm.stats.vm.v_swappgsout")
-            case .guest: body("kern.vm_guest")
-            #if MAC_BIBA
-            case .biba: body("security.mac.biba")
-            case .bibaEnabled: body("security.mac.biba.enabled")
-            #endif
-            case .ifoff: body("security.mac.ifoff")
-            case .ifoffEnabled: body("security.mac.ifoff.enabled")
-            case .ifoffLoop: body("security.mac.ifoff.lo_enabled")
-            case .ifoffOther: body("security.mac.ifoff.other_enabled")
-            case .ifoffBPF: body("security.mac.ifoff.bpfrecv_enabled")
-            case .mac: body("security.mac")
-            case .macVersion: body("security.mac.version")
-            case .macLabeled: body("security.mac.labeled")
-            case .random: body("kern.arandom")
-            case .secureLevel: body("kern.securelevel")
-            case .ostype: body("kern.ostype")
-            case .release: body("kern.osrelease")
-            case .version: body("kern.version")
-            case .hostname: body("kern.hostname")
-            case .boottime: body("kern.boottime")
-            case .osreldate: body("kern.osreldate")
-            case .ident: body("kern.ident")
-            case .build: body("kern.build_id")
-            #if FFCLOCK
-            case .ffclock: body("kern.features.ffclock")
-            case .ffclockVersion: body("kern.sysclock.ffclock.version")
-            #endif
-            case .racct: body("kern.racct.enable")
-            case .devname: body("kern.devname")
-            case .pidMax: body("kern.pid_max")
-            case .machine: body("hw.machine")
-            case .capMode: body("kern.features.security_capability_mode")
-            case .capRights: body("kern.features.security_capabilities")
-            case .exterrStrings: body("kern.features.exterr_strings")
-            case .cpuSetSize: body("kern.sched.cpusetsize")
-            case .cpuSetMinimum: body("kern.sched.cpusetsizemin")
-            case .physMem: body("hw.physmem")
-            case .realMem: body("hw.realmem")
-            case .smpMaxID: body("kern.smp.maxid")
-            case .smpMaxCPUs: body("kern.smp.maxcpus")
-            case .smpActive: body("kern.smp.active")
-            case .smpCPUs: body("kern.smp.cpus")
-            case .smpThreads: body("kern.smp.threads_per_core")
-            case .smpCores: body("kern.smp.cores")
-            case .ncpu: body("hw.ncpu")
-            case .maxUserWired: body("vm.max_user_wired")
-            case .swapTotal: body("vm.swap_total")
-            case .swapCount: body("vm.nswapdev")
-            case .swapInfo: body("vm.swap_info")
-            case .firstSwap: body("vm.swap_info.0")
-            case .availPages: body("hw.availpages")
-            case .devctlQueue: body("hw.bus.devctl_queue")
-            #if NETWORK
-            case .inet: body("kern.features.inet")
-            case .fibs: body("net.fibs")
-            case .currentFib: body("net.my_fibnum")
-            case .tcpLog: body("net.inet.tcp.log_in_vain")
-            case .udpLog: body("net.inet.udp.log_in_vain")
-            case .tcpExtensions: body("net.inet.tcp.rfc1323")
-            case .tcpKeepalive: body("net.inet.tcp.always_keepalive")
-            case .dropSynFin: body("net.inet.tcp.drop_synfin")
-            case .broadcastEcho: body("net.inet.icmp.bmcastecho")
-            case .dropRedirect: body("net.inet.icmp.drop_redirect")
-            case .logRedirect: body("net.inet.icmp.log_redirect")
-            case .forward: body("net.inet.ip.forwarding")
-            case .sourceRoute: body("net.inet.ip.sourceroute")
-            case .acceptSource: body("net.inet.ip.accept_sourceroute")
-            case .portFirst: body("net.inet.ip.portrange.first")
-            case .portLast: body("net.inet.ip.portrange.last")
-            case .arpProxy: body("net.link.ether.inet.proxyall")
-            #endif
-            case .mapAtZero: body("security.bsd.map_at_zero")
-            case .jailed: body("security.jail.jailed")
-            case .jailVnet: body("security.jail.vnet")
-            case .jailID: body("security.jail.param.jid")
-            case .jailName: body("security.jail.param.name")
-            case .jailPath: body("security.jail.param.path")
-            case .jailHostname: body("security.jail.param.host.hostname")
-            case .jailPersist: body("security.jail.param.persist")
-            case .jailDying: body("security.jail.param.dying")
-            case .jailParent: body("security.jail.param.parent")
-            case .jailChildren: body("security.jail.param.children.cur")
-            case .jailChildLimit: body("security.jail.param.children.max")
-            case .jailIPv4: body("security.jail.param.ip4.addr")
-            case .jailIPv6: body("security.jail.param.ip6.addr")
-            case .inotifyEvents: body("vfs.inotify.max_queued_events")
-            case .rootMountHold: body("vfs.root_mount_hold")
-            case .localBase: body("user.localbase")
-            case .pagesize: body("hw.pagesize")
-            case .arch: body("hw.machine_arch")
-            case .maxProc: body("kern.maxproc")
-            case .msgmni: body("kern.ipc.msgmni")
-            case .msgmnb: body("kern.ipc.msgmnb")
-            case .msgtql: body("kern.ipc.msgtql")
-            case .msgmax: body("kern.ipc.msgmax")
-            case .msgssz: body("kern.ipc.msgssz")
-            case .msgseg: body("kern.ipc.msgseg")
-            case .maxFiles: body("kern.maxfiles")
-            case .argMax: body("kern.argmax")
-            case .groups: body("kern.ngroups")
-            case .maxFD: body("kern.maxfilesperproc")
-            case .maxUserProc: body("kern.maxprocperuid")
-            case .byteOrder: body("hw.byteorder")
+        static func depth(_ path: UInt64) -> Int {
+            (64 - path.leadingZeroBitCount + 11) / 12
+        }
+
+        // No heap-backed CaseIterable array in the freestanding kernel.
+        private static let count: Int = {
+            var n = 0
+            while Key(rawValue: n) != nil { n += 1 }
+            return n
+        }()
+
+        var available: Bool {
+            if self == .ifoff || ifoffSetting { return MACInterface.active != nil }
+            return true
+        }
+
+        // NEXT walks readable leaves, NEXTNOSKIP also walks directories.
+        // A numeric suffix on swap_info is a handler argument, not a
+        // registered child. Keep it addressable but out of both walks.
+        static func indexed(_ mib: Span<UInt8>, next: Bool = false, nodes: Bool = false) -> Key? {
+            var lo = 0, hi = count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                guard let key = Key(rawValue: mid) else { return nil }
+                let order = key.compare(mib)
+                if order < 0 || (next && order == 0) { lo = mid + 1 }
+                else { hi = mid }
             }
+            if !next {
+                guard let key = Key(rawValue: lo), key.compare(mib) == 0 else { return nil }
+                return key
+            }
+            while let key = Key(rawValue: lo) {
+                if key.available && key != .firstSwap && (nodes || !key.directory) { return key }
+                lo += 1
+            }
+            return nil
         }
 
         static func named(_ name: Span<UInt8>) -> Key? {
-            if Key.localSendSpace.withName({ name.equals($0) }) { return .localSendSpace }
-            if Key.localReceiveSpace.withName({ name.equals($0) }) { return .localReceiveSpace }
-            #if NETWORK
-            if Key.fibs.withName({ name.equals($0) }) { return .fibs }
-            if Key.currentFib.withName({ name.equals($0) }) { return .currentFib }
-            if Key.tcpLog.withName({ name.equals($0) }) { return .tcpLog }
-            if Key.udpLog.withName({ name.equals($0) }) { return .udpLog }
-            if Key.tcpExtensions.withName({ name.equals($0) }) { return .tcpExtensions }
-            if Key.tcpKeepalive.withName({ name.equals($0) }) { return .tcpKeepalive }
-            if Key.dropSynFin.withName({ name.equals($0) }) { return .dropSynFin }
-            if Key.broadcastEcho.withName({ name.equals($0) }) { return .broadcastEcho }
-            if Key.dropRedirect.withName({ name.equals($0) }) { return .dropRedirect }
-            if Key.logRedirect.withName({ name.equals($0) }) { return .logRedirect }
-            if Key.forward.withName({ name.equals($0) }) { return .forward }
-            if Key.sourceRoute.withName({ name.equals($0) }) { return .sourceRoute }
-            if Key.acceptSource.withName({ name.equals($0) }) { return .acceptSource }
-            if Key.portFirst.withName({ name.equals($0) }) { return .portFirst }
-            if Key.portLast.withName({ name.equals($0) }) { return .portLast }
-            if Key.arpProxy.withName({ name.equals($0) }) { return .arpProxy }
-            if Key.inet.withName({ name.equals($0) }) { return .inet }
-            #endif
-            if Key.devctlQueue.withName({ name.equals($0) }) { return .devctlQueue }
-            if Key.mapAtZero.withName({ name.equals($0) }) { return .mapAtZero }
-            if Key.jailed.withName({ name.equals($0) }) { return .jailed }
-            if Key.jailVnet.withName({ name.equals($0) }) { return .jailVnet }
-            if name.count > 20 && name.extracting(0..<20).equals("security.jail.param.") {
-                for id in Key.jailID.rawValue...Key.jailIPv6.rawValue {
-                    if let key = Key(rawValue: id), key.withName({ name.equals($0) }) { return key }
-                }
+            // FreeBSD accepts one trailing dot on a subtree name.
+            let length = name.count > 0 && name[name.count - 1] == 46 ? name.count - 1 : name.count
+            let text = name.extracting(0..<length)
+            for i in 0..<count {
+                if let key = Key(rawValue: i), key.withInfo({ _, name, _ in text.equals(name) }) { return key }
             }
-            if Key.inotifyEvents.withName({ name.equals($0) }) { return .inotifyEvents }
-            if Key.rootMountHold.withName({ name.equals($0) }) { return .rootMountHold }
-            if Key.localBase.withName({ name.equals($0) }) { return .localBase }
-            if name.equals("vm.max_user_wired") { return .maxUserWired }
-            if Key.ccpu.withName({ name.equals($0) }) { return .ccpu }
-            if Key.fscale.withName({ name.equals($0) }) { return .fscale }
-            if Key.cpuTime.withName({ name.equals($0) }) { return .cpuTime }
-            if Key.cpuTimes.withName({ name.equals($0) }) { return .cpuTimes }
-            if Key.lastPID.withName({ name.equals($0) }) { return .lastPID }
-            if Key.clockrate.withName({ name.equals($0) }) { return .clockrate }
-            if Key.loadavg.withName({ name.equals($0) }) { return .loadavg }
-            if Key.bufspace.withName({ name.equals($0) }) { return .bufspace }
-            if Key.swapMax.withName({ name.equals($0) }) { return .swapMax }
-            if Key.dmmax.withName({ name.equals($0) }) { return .dmmax }
-            if Key.active.withName({ name.equals($0) }) { return .active }
-            if Key.inactive.withName({ name.equals($0) }) { return .inactive }
-            if Key.wired.withName({ name.equals($0) }) { return .wired }
-            if Key.free.withName({ name.equals($0) }) { return .free }
-            if Key.total.withName({ name.equals($0) }) { return .total }
-            if Key.laundry.withName({ name.equals($0) }) { return .laundry }
-            if Key.swapPagesIn.withName({ name.equals($0) }) { return .swapPagesIn }
-            if Key.swapPagesOut.withName({ name.equals($0) }) { return .swapPagesOut }
-            if name.equals("vm.swap_total") { return .swapTotal }
-            if name.equals("vm.nswapdev") { return .swapCount }
-            if name.equals("vm.swap_info") { return .swapInfo }
-            if name.equals("vm.swap_info.0") { return .firstSwap }
-            if name.equals("hw.availpages") { return .availPages }
-            #if MAC_BIBA
-            if name.equals("security.mac.biba") { return .biba }
-            if name.equals("security.mac.biba.enabled") { return .bibaEnabled }
-            #endif
-            if name.equals("security.mac.ifoff") { return .ifoff }
-            if name.equals("security.mac.ifoff.enabled") { return .ifoffEnabled }
-            if name.equals("security.mac.ifoff.lo_enabled") { return .ifoffLoop }
-            if name.equals("security.mac.ifoff.other_enabled") { return .ifoffOther }
-            if name.equals("security.mac.ifoff.bpfrecv_enabled") { return .ifoffBPF }
-            if name.equals("security.mac") { return .mac }
-            if name.equals("security.mac.version") { return .macVersion }
-            if name.equals("security.mac.labeled") { return .macLabeled }
-            if name.equals("kern.arandom") { return .random }
-            if name.equals("kern.console") { return .console }
-            if name.equals("kern.vm_guest") { return .guest }
-            if name.equals("kern.securelevel") { return .secureLevel }
-            if Key.ostype.withName({ name.equals($0) }) { return .ostype }
-            if Key.release.withName({ name.equals($0) }) { return .release }
-            if Key.version.withName({ name.equals($0) }) { return .version }
-            if Key.hostname.withName({ name.equals($0) }) { return .hostname }
-            if Key.boottime.withName({ name.equals($0) }) { return .boottime }
-            if Key.osreldate.withName({ name.equals($0) }) { return .osreldate }
-            if Key.ident.withName({ name.equals($0) }) { return .ident }
-            if Key.build.withName({ name.equals($0) }) { return .build }
-            #if FFCLOCK
-            if Key.ffclock.withName({ name.equals($0) }) { return .ffclock }
-            if Key.ffclockVersion.withName({ name.equals($0) }) { return .ffclockVersion }
-            #endif
-            if Key.racct.withName({ name.equals($0) }) { return .racct }
-            if Key.devname.withName({ name.equals($0) }) { return .devname }
-            if Key.pidMax.withName({ name.equals($0) }) { return .pidMax }
-            if Key.machine.withName({ name.equals($0) }) { return .machine }
-            if Key.capMode.withName({ name.equals($0) }) { return .capMode }
-            if Key.capRights.withName({ name.equals($0) }) { return .capRights }
-            if Key.exterrStrings.withName({ name.equals($0) }) { return .exterrStrings }
-            if Key.cpuSetSize.withName({ name.equals($0) }) { return .cpuSetSize }
-            if Key.cpuSetMinimum.withName({ name.equals($0) }) { return .cpuSetMinimum }
-            if Key.physMem.withName({ name.equals($0) }) { return .physMem }
-            if Key.realMem.withName({ name.equals($0) }) { return .realMem }
-            if Key.smpMaxID.withName({ name.equals($0) }) { return .smpMaxID }
-            if Key.smpMaxCPUs.withName({ name.equals($0) }) { return .smpMaxCPUs }
-            if Key.smpActive.withName({ name.equals($0) }) { return .smpActive }
-            if Key.smpCPUs.withName({ name.equals($0) }) { return .smpCPUs }
-            if Key.smpThreads.withName({ name.equals($0) }) { return .smpThreads }
-            if Key.smpCores.withName({ name.equals($0) }) { return .smpCores }
-            if Key.ncpu.withName({ name.equals($0) }) { return .ncpu }
-            if Key.pagesize.withName({ name.equals($0) }) { return .pagesize }
-            if Key.arch.withName({ name.equals($0) }) { return .arch }
-            if name.equals("kern.ipc.msgmni") { return .msgmni }
-            if name.equals("kern.ipc.msgmnb") { return .msgmnb }
-            if name.equals("kern.ipc.msgtql") { return .msgtql }
-            if name.equals("kern.ipc.msgmax") { return .msgmax }
-            if name.equals("kern.ipc.msgssz") { return .msgssz }
-            if name.equals("kern.ipc.msgseg") { return .msgseg }
-            if Key.maxProc.withName({ name.equals($0) }) { return .maxProc }
-            if Key.maxFiles.withName({ name.equals($0) }) { return .maxFiles }
-            if Key.argMax.withName({ name.equals($0) }) { return .argMax }
-            if Key.groups.withName({ name.equals($0) }) { return .groups }
-            if Key.maxFD.withName({ name.equals($0) }) { return .maxFD }
-            if Key.maxUserProc.withName({ name.equals($0) }) { return .maxUserProc }
-            if Key.byteOrder.withName({ name.equals($0) }) { return .byteOrder }
             return nil
         }
 
         func withFormat<T>(_ body: (UInt8, String) -> T) -> T {
-            switch self {
+            if directory { return body(1, "N") }
+            return switch self {
             #if MAC_BIBA
             case .biba: body(1, "N")
             case .bibaEnabled: body(2, "I")
+            #endif
+            case .osRevision, .posixVersion, .jobControl, .savedIDs, .iovMax, .hz,
+                 .stackProt, .maxThreads: body(2, "I")
+            case .psStrings, .userStack, .maxStackSize, .userMem: body(8, "LU")
+            case .model: body(3, "A")
+            case .pageSizes: body(5, "S,pagesizes")
+            #if arch(x86_64)
+            case .floatingPoint: body(2, "I")
             #endif
             case .mac, .ifoff, .swapInfo: body(1, "N")
             case .firstSwap: body(5, "S,xswdev")
@@ -864,7 +1127,9 @@ struct SystemInfo {
             case .macLabeled, .swapTotal: body(9, "QU")
             case .availPages: body(7, "L")
             case .physMem, .realMem, .maxUserWired, .localSendSpace, .localReceiveSpace: body(8, "LU")
-            case .random: body(5, "")
+            case .random, .devname: body(5, "")
+            case .racct: body(10, "CU")
+            case .openFiles, .domains, .userMount, .sysVShm, .sysVSem, .sysVMsg: body(2, "I")
             case .boottime: body(5, "S,timeval")
             case .jailID, .jailParent, .jailChildren, .jailChildLimit: body(2, "I")
             case .jailPersist, .jailDying: body(2, "B")
@@ -878,11 +1143,21 @@ struct SystemInfo {
             #if FFCLOCK
             case .ffclock, .ffclockVersion: body(2, "I")
             #endif
-            case .capMode, .capRights, .exterrStrings, .cpuSetSize, .racct, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
+            case .capMode, .capRights, .exterrStrings, .cpuSetSize, .devctlQueue, .jailed, .jailVnet, .secureLevel, .ncpu, .pagesize,
                  .smpMaxID, .smpMaxCPUs, .smpActive, .smpCPUs, .smpThreads, .smpCores,
                  .mapAtZero, .pidMax, .osreldate, .maxProc, .maxFiles,
                  .msgmni, .msgmnb, .msgtql, .msgmax, .msgssz, .msgseg,
                  .inotifyEvents, .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
+            case .userCsPath, .schedName, .counterName, .supportedArch: body(3, "A")
+            case .userBcBaseMax, .userBcDimMax, .userBcScaleMax, .userBcStringMax: body(2, "I")
+            case .userCollWeightsMax, .userExprNestMax, .userLineMax, .userReDupMax: body(2, "I")
+            case .userPosix2Version, .userPosix2CBind, .userPosix2CDev, .userPosix2CharTerm: body(2, "I")
+            case .userPosix2FortDev, .userPosix2FortRun, .userPosix2Localedef, .userPosix2SwDev: body(2, "I")
+            case .userPosix2Upe, .userStreamMax, .userTznameMax, .threadLimit: body(2, "I")
+            case .swapReserved: body(9, "QU")
+            case .pageBytes, .pageCache: body(6, "IU")
+            case .shmMax, .shmMin, .shmCount, .shmAttachments: body(8, "LU")
+            case .shmAll, .maxSockbuf, .userWire: body(8, "LU")
             default: body(3, "A")
             }
         }
@@ -900,9 +1175,19 @@ struct SystemInfo {
             guard count >= 2, count <= 24 else { return .error(22) }
             guard let result = UserSpace.read(r.x0, count * 4, { mib -> Key? in
                 let prefix = mib.littleWord(at: 0)
-                if prefix == 1 << 32 || prefix == 4 << 32 {
-                    query = prefix >> 32 // CTL_SYSCTL_NAME or CTL_SYSCTL_OIDFMT
-                    return Key.indexed(mib.extracting(8..<mib.count))
+                if prefix & 0xffff_ffff == 0 {
+                    let op = prefix >> 32
+                    let suffix = mib.extracting(8..<mib.count)
+                    switch op {
+                    case 1, 4, 5: // NAME, OIDFMT, OIDDESCR
+                        query = op
+                        return Key.indexed(suffix)
+                    case 2, 7: // NEXT, NEXTNOSKIP
+                        query = op
+                        return Key.indexed(suffix, next: true, nodes: op == 7)
+                    case 3: break
+                    default: return nil // no aggregation labels registered
+                    }
                 }
                 translate = count == 2 && prefix == 3 << 32 // CTL_SYSCTL_NAME2OID
                 return Key.indexed(mib)
@@ -920,7 +1205,7 @@ struct SystemInfo {
             key = result
         }
         guard let key else { return .error(2) }
-        if (key == .ifoff || key.ifoffSetting) && MACInterface.active == nil { return .error(2) }
+        if !key.available { return .error(2) }
         if !translate && r.x4 != 0 {
             guard query == 0 else { return .error(1) }
             if key.ifoffSetting || key == .maxUserWired {
@@ -960,16 +1245,18 @@ struct SystemInfo {
                 for i in 0..<bytes.count { bytes[i] = i == value.count ? 0 : value[i] }
             }
         }
-        if translate {
-            let depth = key.rawValue >> 48 != 0 ? 4 : key.rawValue > UInt32.max ? 3 : 2
+        if translate || query == 2 || query == 7 {
+            let path = key.withInfo { path, _, _ in path }
+            let depth = Key.depth(path)
             return reply(UInt64(depth * 4)) { bytes in
                 for i in 0..<bytes.count {
-                    let component = (key.rawValue >> (16 * (depth - 1 - i / 4))) & 0xffff
+                    let component = (path >> (12 * (depth - 1 - i / 4))) & 0xfff
                     bytes[i] = UInt8(truncatingIfNeeded: component >> (8 * (i % 4)))
                 }
             }
         }
-        if query == 1 { return key.withName(string) }
+        if query == 1 { return key.withInfo { _, name, _ in string(name) } }
+        if query == 5 { return key.withInfo { _, _, description in string(description) } }
         if query == 4 {
             return key.withFormat { kind, format in
                 let name = format.utf8Span.span
@@ -989,6 +1276,112 @@ struct SystemInfo {
             }
         }
         switch key {
+        case .nodeKern: return .error(21)
+        case .nodeKernIpc: return .error(21)
+        case .nodeKernFeatures: return .error(21)
+        case .nodeKernRacct: return .error(21)
+        case .nodeKernSched: return .error(21)
+        #if FFCLOCK
+        case .nodeKernSysclock: return .error(21)
+        case .nodeKernSysclockFfclock: return .error(21)
+        #endif
+        case .nodeKernSmp: return .error(21)
+        case .nodeKernThreads: return .error(21)
+        case .nodeKernTimecounter: return .error(21)
+        case .nodeVm: return .error(21)
+        case .nodeVmStats: return .error(21)
+        case .nodeVmStatsVm: return .error(21)
+        case .nodeVfs: return .error(21)
+        case .nodeVfsInotify: return .error(21)
+        case .nodeNet: return .error(21)
+        case .nodeNetLocal: return .error(21)
+        case .nodeNetLocalStream: return .error(21)
+        #if NETWORK
+        case .nodeNetInet: return .error(21)
+        case .nodeNetInetIp: return .error(21)
+        case .nodeNetInetIpPortrange: return .error(21)
+        case .nodeNetInetIcmp: return .error(21)
+        case .nodeNetInetTcp: return .error(21)
+        case .nodeNetInetUdp: return .error(21)
+        case .nodeNetLink: return .error(21)
+        case .nodeNetLinkEther: return .error(21)
+        case .nodeNetLinkEtherInet: return .error(21)
+        #endif
+        case .nodeHw: return .error(21)
+        case .nodeHwBus: return .error(21)
+        case .nodeUser: return .error(21)
+        case .nodeSecurity: return .error(21)
+        case .nodeSecurityJail: return .error(21)
+        case .nodeSecurityJailParam: return .error(21)
+        case .nodeSecurityJailParamHost: return .error(21)
+        case .nodeSecurityJailParamChildren: return .error(21)
+        case .nodeSecurityJailParamIp4: return .error(21)
+        case .nodeSecurityJailParamIp6: return .error(21)
+        case .nodeSecurityBsd: return .error(21)
+        case .userCsPath: return string("/usr/bin:/bin:/usr/sbin:/sbin")
+        case .userBcBaseMax: return number(99)
+        case .userBcDimMax: return number(2048)
+        case .userBcScaleMax: return number(99)
+        case .userBcStringMax: return number(1000)
+        case .userCollWeightsMax: return number(10)
+        case .userExprNestMax: return number(32)
+        case .userLineMax: return number(2048)
+        case .userReDupMax: return number(255)
+        case .userPosix2Version: return number(199212)
+        case .userPosix2CBind: return number(0)
+        case .userPosix2CDev: return number(0)
+        case .userPosix2CharTerm: return number(0)
+        case .userPosix2FortDev: return number(0)
+        case .userPosix2FortRun: return number(0)
+        case .userPosix2Localedef: return number(0)
+        case .userPosix2SwDev: return number(0)
+        case .userPosix2Upe: return number(0)
+        case .userStreamMax: return number(20)
+        case .userTznameMax: return number(255)
+        case .shmMax: return number(FrameAllocator.sharedLimit, 8)
+        case .shmMin: return number(1, 8)
+        case .shmCount: return number(SharedMemoryCapacity.segments, 8)
+        case .shmAttachments: return number(SharedMemoryCapacity.attachments, 8)
+        case .shmAll: return number(min(UInt64(FrameAllocator.capacity), FrameAllocator.sharedLimit / 4096 * SharedMemoryCapacity.segments), 8)
+        case .maxSockbuf: return number(DescriptorCapacity.socketBuffer, 8)
+        case .schedName, .schedAvailable: return string("SwiftBSD")
+        case .sysVShm, .sysVSem, .sysVMsg, .domains: return number(1)
+        case .userMount: return number(0)
+        case .bootfile:
+            #if NATIVE_DISK
+            return string("/boot/loader.efi")
+            #else
+            return string("")
+            #endif
+        case .openFiles:
+            #if hasFeature(Embedded)
+            return number(Filesystem.systemOpenFiles)
+            #else
+            return number(0)
+            #endif
+        case .disks:
+            #if NATIVE_DISK && !XFCE
+            if NativeFiles.active {
+                switch VirtioBlock.transport {
+                case .virtio: return string("vtbd0")
+                case .ahci: return string("ada0")
+                case .nvme: return string("nda0")
+                }
+            }
+            #endif
+            return string("")
+        case .threadLimit: return number(UInt64(PeerSlots<UInt8>(repeating: 0).count + 1))
+        #if arch(x86_64)
+        case .counterName: return string("TSC")
+        case .supportedArch: return string("amd64")
+        #else
+        case .counterName: return string("ARM MPCore Timecounter")
+        case .supportedArch: return string("arm64")
+        #endif
+        case .pageBytes: return number(4096)
+        case .pageCache: return number(0)
+        case .userWire: return number(TopMemory.userWired, 8)
+        case .swapReserved: return number(UInt64(SwapDevice.used) * 4096, 8)
         case .mac, .ifoff: return .error(21) // nodes used by libc mac_is_present
         case .ifoffEnabled, .ifoffLoop, .ifoffOther, .ifoffBPF:
             guard var policy = MACInterface.active else { return .error(2) }
@@ -1083,6 +1476,90 @@ struct SystemInfo {
                     data[i] = UInt8(truncatingIfNeeded: words[i / 8] >> ((i % 8) * 8))
                 }
             }
+        case .osRevision: return number(199506) // BSD, sys/param.h
+        case .posixVersion: return number(200809) // _POSIX_VERSION
+        case .jobControl: return number(1)
+        // FreeBSD sys/unistd.h deliberately leaves _POSIX_SAVED_IDS
+        // undefined despite supporting seteuid and setegid.
+        case .savedIDs: return number(0)
+        case .iovMax: return number(1024) // readv/writev, Filesystem.swift
+        case .hz: return number(100) // kern.clockrate.hz
+        case .stackProt: return number(3) // PROT_READ | PROT_WRITE
+        case .maxThreads:
+            return number(ProcessCapacity.count + UInt64(PeerSlots<UInt8>(repeating: 0).count))
+        case .maxStackSize:
+            #if hasFeature(Embedded)
+            return number(ProcessResources.maximumStack, 8)
+            #else
+            return number(8 << 20, 8)
+            #endif
+        case .psStrings, .userStack:
+            // Match AT_USRSTACKBASE and AT_PS_STRINGS in InitialStack.
+            return number(0x0800_0000 - (key == .psStrings ? 32 : 0), 8)
+        case .userMem:
+            return number(UInt64(TopMemory.total - TopMemory.wired) * 4096, 8)
+        case .pageSizes:
+            // FreeBSD returns MAXPAGESIZES size_t slots, truncating the
+            // request to the caller's buffer. Only 4 KiB pages are exposed.
+            #if arch(x86_64)
+            let length: UInt64 = 3 * 8
+            #else
+            let length: UInt64 = 4 * 8
+            #endif
+            return reply(r.x2 == 0 ? length : min(length, space)) { bytes in
+                for i in 0..<bytes.count { bytes[i] = i == 1 ? 16 : 0 }
+            }
+        #if arch(x86_64)
+        case .floatingPoint: return number(1) // x87 and SSE enabled by entry.S
+        #endif
+        case .model:
+            #if arch(x86_64)
+            #if hasFeature(Embedded)
+            if cpu_extended_leaf(0x8000_0000).a >= 0x8000_0004 {
+                // The three extended brand leaves hold up to 48 ASCII
+                // bytes. Trim the padding used by older Intel processors.
+                var brand = InlineArray<49, UInt8>(repeating: 0)
+                var count = 0
+                leaves: for n in 0..<3 {
+                    let leaf = cpu_extended_leaf(0x8000_0002 + UInt32(n))
+                    let words: InlineArray<4, UInt32> = [leaf.a, leaf.b, leaf.c, leaf.d]
+                    for i in 0..<16 {
+                        let byte = UInt8(truncatingIfNeeded: words[i / 4] >> (8 * (i % 4)))
+                        if byte < 32 || byte > 126 { break leaves }
+                        if byte == 32 && count == 0 { continue }
+                        brand[count] = byte
+                        count += 1
+                    }
+                }
+                while count > 0 && brand[count - 1] == 32 { count -= 1 }
+                if count > 0 {
+                    brand[count] = 0
+                    return reply(UInt64(count + 1)) { data in
+                        for i in 0..<data.count { data[i] = brand[i] }
+                    }
+                }
+            }
+            #endif
+            return string("x86-64")
+            #elseif hasFeature(Embedded)
+            // HVF masks the part number on some Apple CPUs. Expose the
+            // identifier reported to the guest without guessing a model.
+            let midr = cpu_midr()
+            let prefix = "Apple ARM64 (midr: ".utf8Span.span
+            let start = midr >> 24 == 0x61 ? 0 : 6
+            return reply(UInt64(prefix.count - start + 10)) { data in
+                for i in 0..<data.count {
+                    let position = start + i - prefix.count
+                    if position < 0 { data[i] = prefix[start + i] }
+                    else if position < 8 {
+                        let digit = UInt8((midr >> ((7 - position) * 4)) & 15)
+                        data[i] = digit < 10 ? digit + 48 : digit + 87
+                    } else { data[i] = position == 8 ? 41 : 0 }
+                }
+            }
+            #else
+            return string("ARM64")
+            #endif
         case .macVersion: return number(6)
         #if MAC_BIBA
         case .biba: return .error(21)
@@ -1105,9 +1582,9 @@ struct SystemInfo {
         #endif
         case .racct:
             #if RACCT
-            return number(1)
+            return number(1, 1)
             #else
-            return number(0)
+            return number(0, 1)
             #endif
         case .mapAtZero: return number(0) // User mappings always exclude page zero.
         case .jailed: return number(jailHost.isEmpty ? 0 : 1)

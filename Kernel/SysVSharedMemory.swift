@@ -6,7 +6,7 @@ struct SysVSharedMemory {
         let address: UInt64
         let index: Int
     }
-    typealias Attachments = InlineArray<8, Mapping?>
+    typealias Attachments = AttachmentSlots<Mapping?>
 
     private struct Segment {
         var key: UInt64 = 0
@@ -55,8 +55,8 @@ struct SysVSharedMemory {
     }
 
     // Keep large page vectors separate so metadata lookups stay cheap.
-    private var pages = InlineArray<8, UserSpace.SharedPages>(repeating: UserSpace.SharedPages())
-    private var segments = InlineArray<8, Segment>(repeating: Segment())
+    private var pages = SharedMemorySlots<UserSpace.SharedPages>(repeating: UserSpace.SharedPages())
+    private var segments = SharedMemorySlots<Segment>(repeating: Segment())
     private var now: UInt64 { FileTime.now?.seconds ?? 0 }
 
     private mutating func get(_ r: UserFrame, _ p: borrowing Process) -> ResultCode {

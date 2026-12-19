@@ -21,6 +21,13 @@ typealias ThreadWaitSlots<Element> = InlineArray<96, Element>
 #endif
 
 // Keep the IPC sysctls tied to the actual kernel pool sizes.
+typealias SharedMemorySlots<Element> = InlineArray<8, Element>
+typealias AttachmentSlots<Element> = InlineArray<8, Element>
+enum SharedMemoryCapacity {
+    static let segments = UInt64(SharedMemorySlots<UInt8>(repeating: 0).count)
+    static let attachments = UInt64(AttachmentSlots<UInt8>(repeating: 0).count)
+}
+
 typealias MessageQueueSlots<Element> = InlineArray<40, Element>
 typealias MessageSlots<Element> = InlineArray<40, Element>
 typealias MessageBytes = InlineArray<16384, UInt8>

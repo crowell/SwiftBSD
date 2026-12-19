@@ -32,15 +32,9 @@ struct FrameAllocator {
     // and optional EFI reservations on either side of the PCI hole.
     // Ignore all bitmap words beyond the actual reservation.
     static var capacity: Int { 147456 + highCount }
-    #if arch(x86_64)
     static var highCount: Int { 131072 + Int(unsafe BootIdentity.extraFrames + BootIdentity.highFrames) }
     private var available = InlineArray<12544, UInt64>(repeating: .max)
     typealias Owners = InlineArray<802816, UInt8>
-    #else
-    static var highCount: Int { 131072 + Int(unsafe BootIdentity.extraFrames) }
-    private var available = InlineArray<8448, UInt64>(repeating: .max)
-    typealias Owners = InlineArray<540672, UInt8>
-    #endif
     #else
     static let capacity = 65536
     private var available = InlineArray<1024, UInt64>(repeating: .max)

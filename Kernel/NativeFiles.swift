@@ -5,9 +5,7 @@ enum BootIdentity {
     #if !XFCE
     nonisolated(unsafe) static var usbBar: UInt64 = .max
     nonisolated(unsafe) static var usbSelector: UInt64 = .max
-    #if arch(x86_64)
     nonisolated(unsafe) static var highFrames: UInt64 = .max
-    #endif
     nonisolated(unsafe) static var extraFrames: UInt64 = .max
     #endif
     nonisolated(unsafe) static var sectors: UInt64 = .max

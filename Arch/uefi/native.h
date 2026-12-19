@@ -26,8 +26,8 @@ static void grow_frames(BootServices *bs) {
     size_t n = 1024 * 256 - included_pages;
     while (n && !reserve(bs, EXTENSION_BASE, n)) n -= 128 * 256;
     native_extension = included_pages + n;
-#ifdef __x86_64__
-    // Q35 can move RAM above the PCI hole even for a 3.5 GiB guest.
+    // Q35 can move RAM above the PCI hole. On ARM virt, VMs with
+    // more than 3 GiB also have RAM beyond the 4 GiB boundary.
     // Stay below the supervisor alias at 6 GiB. Never infer the bank
     // size from installed RAM or touch pages EFI has not granted.
     // Adjacent EFI descriptors need not support one large allocation.
@@ -36,7 +36,6 @@ static void grow_frames(BootServices *bs) {
     while (native_high < 2048 * 256 - native_extension &&
            reserve(bs, (4ULL << 30) + (native_high << 12), step))
         native_high += step;
-#endif
 }
 
 static void release_frames(BootServices *bs) {

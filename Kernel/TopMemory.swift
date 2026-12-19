@@ -3,10 +3,12 @@
 enum TopMemory {
     #if hasFeature(Embedded)
     private static var usage: FrameAllocator.Usage { UserSpace.frameUsage }
+    static var userWired: UInt64 { UserSpace.userWiredPages }
     #else
     // Host tests supply the small snapshot without copying a frame pool.
     nonisolated(unsafe) static var snapshot = FrameAllocator.Usage()
     private static var usage: FrameAllocator.Usage { unsafe snapshot }
+    static var userWired: UInt64 { UInt64(usage.wired) }
     #endif
 
     static var total: UInt32 { UInt32(FrameAllocator.capacity) }
