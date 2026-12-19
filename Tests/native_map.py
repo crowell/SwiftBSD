@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Test SQLite-style MAP_SHARED and archive mappings on a disposable login disk.
+"""Test shared mappings or running binary replacement on a disposable login disk.
 
 python3 -B Tests/native_map.py --arch amd64 --fs ufs --app BOOTX64.EFI disk.raw
+python3 -B Tests/native_map.py --arch amd64 --fs ufs --replace disk.raw
 """
 import argparse
 import os
@@ -24,8 +25,9 @@ def build(args, work):
     subprocess.run(["tar", "-xJf", base, "-C", work, "./usr/include", "./usr/lib", "./lib", "./libexec"],
                    check=True)
     probe = work / "probe"
+    source = "NativeReplace.c" if args.replace else "NativeMap.c"
     subprocess.run([args.clang, f"--target={cpu}-unknown-freebsd15.2", f"--sysroot={work}", "-fuse-ld=lld",
-                    "-Wall", "-Werror", "-O2", "-fPIE", "-pie", Path(__file__).with_name("NativeMap.c"),
+                    "-Wall", "-Werror", "-O2", "-fPIE", "-pie", Path(__file__).with_name(source),
                     "-o", probe], check=True)
     return probe.read_bytes()
 
@@ -36,24 +38,30 @@ def stock(args, work, media, runtime, logs, token, *, prepare):
     if prepare:
         setup = setup.replace("mount -o ro ", "mount -o rw ")
     script = "set -eu\n" + setup
-    expected = bytearray(3 * 32768)
-    expected[:4] = b"ABCD"
-    expected[32768] = ord("E")
-    expected[65536] = ord("F")
-    expected[-1] = ord("Z")
-    files = {"expected": bytes(expected)}
+    if args.replace:
+        files = {"expected": b"new+ok", "reused": b"free"}
+        verify = ("cmp /tmp/expected upgrade/pkg-static && cmp /tmp/reused upgrade/reused "
+                  "&& test ! -e upgrade/staged")
+    else:
+        expected = bytearray(3 * 32768)
+        expected[:4] = b"ABCD"
+        expected[32768] = ord("E")
+        expected[65536] = ord("F")
+        expected[-1] = ord("Z")
+        files = {"expected": bytes(expected)}
+        verify = "cmp /tmp/expected wal-index && test ! -e retired"
     folder = f"/mnt/root/map-{token}"
     if prepare:
         files["probe"] = build(args, work)
         # Run the exact same binary against stock FreeBSD before installing
         # it in the disposable image. Both must produce identical bytes.
-        script += "chmod 755 /tmp/probe\n(cd /tmp && ./probe && cmp expected wal-index && test ! -e retired)\n"
+        script += f"chmod 755 /tmp/probe\n(cd /tmp && ./probe stock && {verify})\n"
         script += f"mkdir {folder}\ncp /tmp/probe {folder}/probe\nchmod 755 {folder}/probe\n"
         if args.app:
             files["loader"] = installer.application(args.app, args.arch)
             script += "cp /tmp/loader /mnt/boot/loader.efi\ncmp /tmp/loader /mnt/boot/loader.efi\n"
     else:
-        script += f"cmp /tmp/expected {folder}/wal-index\ntest ! -e {folder}/retired\n"
+        script += f"(cd {folder} && {verify})\n"
     if args.fs == "ufs":
         script += "umount /mnt\n"
     elif prepare:
@@ -103,10 +111,10 @@ def swiftbsd(cmd, log, fs, token):
             if f"on / ({fs}, read/write)".encode() not in wait(b"login: "):
                 raise RuntimeError(f"Missing writable {fs} mount, see {log}")
             send("root")
-            lines = send(f"(cd /root/map-{token} && ./probe) && echo MAP-''OK")
+            lines = send(f"(cd /root/map-{token} && ./probe {fs}) && echo MAP-''OK")
             if b"MAP-OK" not in lines:
-                raise RuntimeError(f"Shared mapping probe failed, see {log}")
-            print("SwiftBSD shared mapping probe passed", flush=True)
+                raise RuntimeError(f"Native probe failed, see {log}")
+            print("SwiftBSD native probe passed", flush=True)
             send("/sbin/reboot -pq", b"System halted")
             if guest.wait(timeout=20):
                 raise RuntimeError(f"Shutdown failed, see {log}")
@@ -120,6 +128,8 @@ def main():
     parser.add_argument("--arch", choices=("amd64", "arm64"), required=True)
     parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
     parser.add_argument("--app", type=Path, help="replace loader.efi in the private copy only")
+    parser.add_argument("--replace", action="store_true",
+                        help="test renameat over a running executable and safe reuse of its inode")
     parser.add_argument("--clang", default=ROOT / ".tools/swift/usr/bin/clang")
     parser.add_argument("--accel", choices=("hvf", "tcg"))
     parser.add_argument("--fetch", action="store_true")
@@ -130,9 +140,10 @@ def main():
         raise ValueError("Expected an installed raw image")
     runtime = boot.runtime(args.arch, firmware=os.getenv("QEMU_FIRMWARE"), accel=args.accel)
     token = secrets.token_hex(4)
-    logs = ROOT / ".build/installed-root" / f"{args.arch}-map-{args.fs}-{token}"
+    name = "replace" if args.replace else "map"
+    logs = ROOT / ".build/installed-root" / f"{args.arch}-{name}-{args.fs}-{token}"
     logs.mkdir(parents=True)
-    print(f"Mapping logs in {logs}", flush=True)
+    print(f"Probe logs in {logs}", flush=True)
     cache = installer.reference.CACHE
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as temp:
@@ -151,7 +162,8 @@ def main():
         cmd = boot.boot_command(args.arch, qemu, firmware, disk, accel, writable=True)
         swiftbsd(cmd, logs / "swiftbsd.log", args.fs, token)
         stock(args, work, media, runtime, logs, token, prepare=False)
-    print(f"FreeBSD {args.arch} {args.fs} verified every byte after final unmap and shutdown")
+    test = "running binary replacement" if args.replace else "shared mapping writeback"
+    print(f"FreeBSD {args.arch} {args.fs} verified {test} after shutdown")
 
 
 if __name__ == "__main__":
