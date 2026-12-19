@@ -8,6 +8,8 @@ private nonisolated(unsafe) var desktopScheduler = Scheduler()
 private func launch(_ path: StaticString, _ arg: StaticString?, _ second: StaticString?,
                     _ bytes: Span<UInt8>, environment: inout KernelEnvironment,
                     timerOnline: Bool, asInit: Bool = false) {
+    SMP.acquireKernel()
+    defer { SMP.releaseKernel() }
     UserSpace.activate(asInit ? 0 : 1)
     guard let executable = Executable.load(bytes),
           let sp = UserSpace.prepare(executable, path, arg, second)
@@ -59,6 +61,7 @@ func kernelMain() {
     IntelPCI.discover()
     #endif
     #if VM_CHECKS
+    KernelLockChecks.run()
     MemoryChecks.run()
     #endif
     #if FULL_BASE

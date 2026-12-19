@@ -15,6 +15,47 @@ smp_cpu_id:
     and x0, x0, #255
     ret
 
+// Separate cache lines for Giant and the scheduler. Each holds the next
+// ticket and the ticket being served. STLR publishes the protected writes.
+.global smp_ticket_take
+smp_ticket_take:
+    ldr x1, =.Llocks
+    add x1, x1, x0, lsl #7
+1:  ldxr x0, [x1]
+    add x2, x0, #1
+    stxr w3, x2, [x1]
+    cbnz w3, 1b
+    add x1, x1, #8
+    sevl
+2:  wfe
+    ldar x2, [x1]
+    cmp x2, x0
+    b.ne 2b
+    ret
+
+.global smp_ticket_drop
+smp_ticket_drop:
+    ldr x2, =.Llocks
+    add x2, x2, x0, lsl #7
+    add x2, x2, #8
+    add x1, x1, #1
+    stlr x1, [x2]
+    dsb ishst
+    sev
+    ret
+
+.global smp_ticket_tail
+smp_ticket_tail:
+    ldr x1, =.Llocks
+    add x1, x1, x0, lsl #7
+    ldar x0, [x1]
+    ret
+
+.global smp_relax
+smp_relax:
+    yield
+    ret
+
 .global smp_stack_remaining
 smp_stack_remaining:
     cbz x0, 1f
@@ -171,6 +212,8 @@ smp_join:
 
 .section .bss.smp,"aw",@nobits
 .p2align 7
+.Llocks:
+    .skip 2 * 128
 .Lslots:
     .skip 4 * 128
 .p2align 12

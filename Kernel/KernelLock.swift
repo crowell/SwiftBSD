@@ -1,0 +1,87 @@
+#if hasFeature(Embedded)
+extension SMP {
+    // Giant protects the legacy VM, filesystem and device state. The
+    // scheduler lock protects the execution reservations. Order is always
+    // Giant then scheduler. Neither crosses a user entry, join or idle wait.
+    private struct Reservations {
+        var owners = InlineArray<4, Identity?>(repeating: nil)
+        var mask: UInt8 = 0
+
+        mutating func reserve(_ cpu: Int, _ owner: Identity) {
+            precondition(owners[cpu] == nil)
+            for i in 0..<4 { precondition(owners[i]?.slot != owner.slot) }
+            owners[cpu] = owner
+            mask |= 1 << cpu
+        }
+    }
+
+    nonisolated(unsafe) private static var running = Reservations()
+
+    // Take the lock before forming a Swift inout access to shared storage.
+    // Callbacks must neither wait nor call another lock-taking operation.
+    @inline(__always)
+    private static func scheduler<T>(_ body: (inout Reservations) -> T) -> T {
+        take(.scheduler)
+        defer { drop(.scheduler) }
+        return unsafe body(&running)
+    }
+
+    static func acquireKernel() {
+        // An outstanding user round holds a lease on translations and
+        // immutable snapshots. Only the joining CPU can close the round.
+        // Never wait for that CPU while holding either ticket.
+        while true {
+            take(.giant)
+            if scheduler({ $0.mask == 0 }) { return }
+            drop(.giant)
+            smp_relax()
+        }
+    }
+
+    static func releaseKernel() { drop(.giant) }
+
+    static func depart(_ jobs: Span<Job>, mask: UInt8) {
+        requireGiant()
+        scheduler { state in
+            precondition(state.mask == 0 && mask != 0 && mask & ~userMask == 0)
+            for cpu in 0..<4 where mask & (1 << cpu) != 0 {
+                state.reserve(cpu, jobs[cpu].identity!)
+            }
+        }
+        releaseKernel()
+    }
+
+    // Only the original dispatcher calls this, after every AP has published
+    // its result. Reacquire before dropping reservations or using snapshots.
+    static func resumeKernel(_ mask: UInt8) {
+        take(.giant)
+        scheduler { state in
+            precondition(state.mask == mask)
+            for cpu in 0..<4 where mask & (1 << cpu) != 0 {
+                state.owners[cpu] = nil
+            }
+            state.mask = 0
+        }
+    }
+
+    static func runSolo(_ frame: inout UserFrame) -> UInt64 {
+        let owner = current
+        requireGiant()
+        scheduler { state in
+            precondition(state.mask == 0)
+            state.reserve(0, owner.identity)
+        }
+        releaseKernel()
+        defer { resumeKernel(1) }
+        return enterUser(&frame, on: 0)
+    }
+
+    static func idle(until deadline: UInt64) -> UInt64 {
+        releaseKernel()
+        requireUnlocked()
+        let result = clock_wait(deadline)
+        acquireKernel()
+        return result
+    }
+}
+#endif

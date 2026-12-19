@@ -589,6 +589,7 @@ struct Scheduler {
 
         static func dispatch(_ scheduler: inout Scheduler, _ index: Int, aio: inout AsyncIO,
                              environment: inout KernelEnvironment) {
+            SMP.requireGiant()
             precondition(scheduler.slots.active == nil && index >= 0 && index < scheduler.slots.count)
             scheduler.slots.active = index
             let storage = unsafe scheduler.slots.storage
@@ -1763,7 +1764,7 @@ struct Scheduler {
                 if spare == 0 { break }
             }
         }
-        if mask == 1 && task.cpu.clockBurst < 2 { return SMP.enterUser(&task.frame, on: 0) }
+        if mask == 1 && task.cpu.clockBurst < 2 { return SMP.runSolo(&task.frame) }
         // Every submitted slot is cleared before publication, including
         // when an fd hint was invalidated by close, rights reduction or exec.
         SMP.clearWorkerFstats()
@@ -2154,7 +2155,7 @@ struct Scheduler {
                 var userTicks: UInt64?
                 var joined: UInt64 = 0
                 let resolvingPending = task.cpu.pending != nil
-                let exit = SMP.userCount == 1 ? SMP.enterUser(&task.frame, on: 0) :
+                let exit = SMP.userCount == 1 ? SMP.runSolo(&task.frame) :
                     runRound(&task, slot: activeSlot, userTicks: &userTicks,
                              joined: &joined, rotate: &rotate, scan: &scan)
                 since = clock_ticks()
@@ -3183,7 +3184,7 @@ struct Scheduler {
                 // Bound polling even when every task waits indefinitely.
                 // No timed wait should be failed for this optional idle.
                 let start = clock_ticks()
-                _ = clock_wait(now &+ max(1, SystemInfo.frequency / 1000))
+                _ = SMP.idle(until: now &+ max(1, SystemInfo.frequency / 1000))
                 unsafe SystemInfo.accounting.idle(clock_ticks() &- start)
                 continue
             }
@@ -3193,7 +3194,7 @@ struct Scheduler {
                 let slice = SystemInfo.frequency / (pendingIO ? 1000 : 2)
                 let until = now + min(deadline - now, slice)
                 let start = clock_ticks()
-                let woke = clock_wait(until)
+                let woke = SMP.idle(until: until)
                 unsafe SystemInfo.accounting.idle(clock_ticks() &- start)
                 if woke == 0 {
                     for j in 0..<peerBound where threads[j] != nil {

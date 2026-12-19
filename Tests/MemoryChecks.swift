@@ -1,4 +1,53 @@
 #if VM_CHECKS
+// Hold Giant until every secondary has reserved a ticket. Only the
+// atomic ticket allocation is awaited here. No worker needs the lock
+// to reserve one. Join after release and verify every handoff.
+enum KernelLockChecks {
+    nonisolated(unsafe) private static var total: UInt64 = 0
+    nonisolated(unsafe) private static var seen: UInt64 = 0
+
+    static func run() {
+        let n = SMP.count
+        SMP.acquireKernel()
+        let start = smp_ticket_tail(SMP.Lock.giant.rawValue)
+        for cpu in 1..<n {
+            smp_submit(cpu, { KernelLockChecks.contend($0, $1, $2, $3) }, cpu, 0, 0, 0)
+        }
+        let deadline = clock_ticks() &+ 5 * clock_frequency()
+        while smp_ticket_tail(SMP.Lock.giant.rawValue) &- start < n - 1 {
+            if clock_ticks() >= deadline { Console.failure("SMP ticket allocation") }
+            smp_relax()
+        }
+        SMP.releaseKernel()
+        _ = contend(0, 0, 0, 0)
+        SMP.requireUnlocked()
+        for cpu in 1..<n where smp_join(cpu) != cpu {
+            Console.failure("SMP lock identity")
+        }
+        SMP.acquireKernel()
+        guard unsafe total == n * 128 && seen == (1 << n) - 1 else {
+            Console.failure("SMP lost lock handoff")
+        }
+        SMP.releaseKernel()
+        Console.write("SMP lock handoffs passed CPUs=")
+        Console.hex(n)
+        Console.write("\n")
+    }
+
+    private static func contend(_ cpu: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
+        for _ in 0..<128 {
+            SMP.acquireKernel()
+            SMP.requireGiant()
+            let old = unsafe total
+            smp_relax()
+            unsafe total = old + 1
+            unsafe seen |= 1 << cpu
+            SMP.releaseKernel()
+        }
+        return smp_cpu_id()
+    }
+}
+
 // Run immediately after UserSpace.initialize(), before the first executable.
 // These checks use the guest's real leaf tables, physical frames and MMU.
 enum MemoryChecks {

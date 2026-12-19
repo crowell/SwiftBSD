@@ -18,9 +18,8 @@ kernel concurrency.
 
 ## Current implementation
 
-2A and 2B are in place. The boot CPU still owns the ordinary dispatcher.
-Keep the join until the synchronization and address space changes below.
-The next implementation step is 2D, followed by 2C.
+2A, 2B and 2D are in place. The boot CPU still owns the ordinary dispatcher.
+The next implementation step is 2C. Keep the join as the lifetime boundary.
 
 ## FreeBSD 15.2 reference
 
@@ -93,6 +92,30 @@ before taking a Swift mutable borrow. Document lock order and check ownership,
 recursion and attempts to sleep with a spin lock held. Do not wait for a CPU
 that needs a held lock in order to make progress. Exercise contention and
 handoff from every CPU. Add finer locks as each protected object is split out.
+
+[KernelLock.swift](../Kernel/KernelLock.swift) uses two FIFO ticket locks.
+The order is **Giant then scheduler**. The scheduler lock may be taken
+alone. Its callbacks only examine or update reservations. They must never
+wait or take another lock. CPU-local tickets reject recursion, wrong-owner
+unlock and inversion. arm64 waits with WFE and signals with SEV. amd64
+waits with PAUSE. Giant is a transitional busy-wait lock until the scheduler
+can park a kernel continuation.
+
+After single-CPU initialization the dispatcher acquires Giant before
+entering shared kernel code. Before returning to user mode it reserves
+every executing thread under the scheduler lock, then drops both locks.
+Ordinary kernel entries must release Giant and retry outside both locks if
+a user round is outstanding. The joining dispatcher reacquires Giant and
+clears the reservations only after every worker returns. The idle timer
+also runs outside both locks. Scheduler storage, the active Task borrow
+and the environment remain private to the boot CPU throughout this phase.
+No AP can borrow them merely by taking Giant.
+
+`make check-vm-smp SMP_CPUS=4` forces all three APs to take waiting
+tickets before the boot CPU releases Giant. Every CPU increments a shared
+counter 128 times, then the test checks the total and the participant mask.
+The test continues through VM checks and two userland programs on each
+architecture. Repeat with one CPU to check the uncontended case.
 
 ### 2C. CPU-local address spaces
 

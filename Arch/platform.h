@@ -75,6 +75,11 @@ word smp_start(void);
 void smp_submit(word cpu, smp_work work, word a, word b, word c, word d);
 word smp_join(word cpu);
 word smp_cpu_id(void);
+// Two kernel ticket locks. Only the Swift lock implementation names them.
+word smp_ticket_take(word lock);
+void smp_ticket_drop(word lock, word ticket);
+word smp_ticket_tail(word lock);
+void smp_relax(void);
 // Zero for a stack belonging to another CPU. Call on the normal kernel
 // stack, never on an exception/interrupt stack.
 word smp_stack_remaining(word cpu);

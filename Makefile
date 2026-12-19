@@ -260,6 +260,11 @@ check-all:
 	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS $(VM_FLAGS) -emit-object $(filter %.swift,$^) -o $@
 .build/vm.elf: .build/vm.o Arch/kernel.ld $(OBJS)
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(OBJS) $<
+.PHONY: check-vm-smp
+check-vm-smp: .build/vm.elf $(QEMU_DEP)
+	python3 Tests/boot.py --vm-smp $(QEMU) $(subst -smp 1,-smp $(SMP_CPUS),$(QFLAGS)) -kernel $<
+	$(MAKE) -f Arch/x86_64/Makefile check-vm-smp SMP_CPUS=$(SMP_CPUS)
+
 check-vm: .build/vm.elf $(QEMU_DEP)
 	python3 Tests/boot.py --vm $(QEMU) $(QFLAGS) -kernel $<
 	$(MAKE) -f Arch/x86_64/Makefile check-vm

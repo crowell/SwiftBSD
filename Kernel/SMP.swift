@@ -160,7 +160,11 @@ extension SMP {
         // CPU 0 may run another process while the selected thread runs
         // on a secondary. Suspend its dispatch binding for the whole round.
         let dispatcher = unbind(0)
-        defer { bind(0, dispatcher) }
+        depart(jobs.span, mask: mask)
+        defer {
+            resumeKernel(mask)
+            bind(0, dispatcher)
+        }
         withUnsafeMutableBytes(of: &jobs) { bytes in
             let base = UInt64(UInt(bitPattern: bytes.baseAddress!))
             for i in 1..<userCount where mask & (1 << i) != 0 {
@@ -172,6 +176,7 @@ extension SMP {
                 // available to run an independent process.
                 _ = runWorker(base, 0, 0, 0)
             }
+            requireUnlocked()
             for i in 1..<userCount where mask & (1 << i) != 0 { _ = smp_join(i) }
         }
     }

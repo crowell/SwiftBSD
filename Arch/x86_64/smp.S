@@ -430,6 +430,42 @@ smp_cpu_id:
     pop %rbx
     ret
 
+// XADD allocates FIFO tickets. Aligned loads and stores provide acquire
+// and release on x86. PAUSE does not require interrupts or a wakeup IPI.
+.global smp_ticket_take
+smp_ticket_take:
+    shl $7, %edi
+    mov $1, %eax
+    lock xaddq %rax, kernel_locks(%rdi)
+1:  cmpq %rax, kernel_locks+8(%rdi)
+    je 2f
+    pause
+    jmp 1b
+2:  ret
+
+.global smp_ticket_drop
+smp_ticket_drop:
+    shl $7, %edi
+    inc %rsi
+    mov %rsi, kernel_locks+8(%rdi)
+    ret
+
+.global smp_ticket_tail
+smp_ticket_tail:
+    shl $7, %edi
+    mov kernel_locks(%rdi), %rax
+    ret
+
+.global smp_relax
+smp_relax:
+    pause
+    ret
+
+.pushsection .bss
+.p2align 7
+kernel_locks: .zero 2 * 128
+.popsection
+
 .global smp_stack_remaining
 smp_stack_remaining:
     test %rdi, %rdi
