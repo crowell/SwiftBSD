@@ -56,6 +56,21 @@ typedef struct {
 } SBDLinkStatus;
 SBDLinkStatus sbd_i915_link_status(SBDAuxBus bus, unsigned lanes);
 
+/* Native DPCD receiver capabilities. The caller powers the sink and
+ * serializes transfers. Return -EAGAIN for a deferred native reply. */
+enum {
+    SBD_DP_ENHANCED_FRAME = 1,
+    SBD_DP_FAST_TRAINING = 2,
+    SBD_DP_TPS3 = 4,
+    SBD_DP_TPS4 = 8,
+    SBD_DP_BRANCH = 16
+};
+typedef struct {
+    int error;
+    unsigned revision, max_lanes, max_8b10b_rate_khz, flags;
+} SBDReceiverCaps;
+SBDReceiverCaps sbd_i915_receiver_caps(SBDAuxBus bus);
+
 /* Metadata-only inspection of an AX200 cc-a0 API 77 TLV image. Supply
  * immutable bytes for this call only. No pointers survive the call. */
 typedef struct {

@@ -190,6 +190,80 @@ static void *aux_copy(void *dst, const void *src, size_t size)
 #include "aux_transfer.inc"
 #undef memcpy
 
+/* This adapter performs a single native read. The caller owns power,
+ * locking and retry policy. It need not provide a sleep implementation. */
+static ssize_t drm_dp_dpcd_read(struct drm_dp_aux *aux, unsigned offset,
+                                void *buffer, size_t size)
+{
+    if (!buffer || !size || size > 16 || offset > 0x100000 - size)
+        return -EINVAL;
+    struct drm_dp_aux_msg message = {
+        .address = offset, .request = DP_AUX_NATIVE_READ, .size = size, .buffer = buffer
+    };
+    ssize_t bytes = intel_dp_aux_transfer(aux, &message);
+    if (bytes < 0)
+        return bytes;
+    if (message.reply == DP_AUX_NATIVE_REPLY_DEFER)
+        return -EAGAIN;
+    if (message.reply != DP_AUX_NATIVE_REPLY_ACK || (size_t)bytes != size)
+        return -EIO;
+    return bytes;
+}
+
+static int aux_compare(const void *a, const void *b, size_t size)
+{
+    for (size_t i = 0; i < size; ++i) {
+        int difference = ((const u8 *)a)[i] - ((const u8 *)b)[i];
+        if (difference)
+            return difference;
+    }
+    return 0;
+}
+
+#define drm_dbg_kms(dev, ...)
+#define memcpy aux_copy
+#define memcmp aux_compare
+#include "dp_caps.inc"
+#include "dp_caps_inline.inc"
+#undef memcmp
+#undef memcpy
+#undef drm_dbg_kms
+
+SBDReceiverCaps sbd_i915_receiver_caps(SBDAuxBus bus)
+{
+    SBDReceiverCaps caps = {0};
+    struct intel_dp dp = { .aux.bus = bus };
+    u8 dpcd[DP_RECEIVER_CAP_SIZE];
+    caps.error = drm_dp_read_dpcd_caps(&dp.aux, dpcd);
+    if (caps.error)
+        return caps;
+    u8 lanes = drm_dp_max_lane_count(dpcd);
+    if (lanes != 1 && lanes != 2 && lanes != 4) {
+        caps.error = -EIO;
+        return caps;
+    }
+    /* eDP link-rate tables and DP 2.x UHBR need additional registers. */
+    switch (dpcd[DP_MAX_LINK_RATE]) {
+    case DP_LINK_BW_1_62:
+    case DP_LINK_BW_2_7:
+    case DP_LINK_BW_5_4:
+    case DP_LINK_BW_8_1:
+        break;
+    default:
+        caps.error = -EOPNOTSUPP;
+        return caps;
+    }
+    caps.revision = dpcd[DP_DPCD_REV];
+    caps.max_lanes = lanes;
+    caps.max_8b10b_rate_khz = drm_dp_max_link_rate(dpcd);
+    if (drm_dp_enhanced_frame_cap(dpcd)) caps.flags |= SBD_DP_ENHANCED_FRAME;
+    if (drm_dp_fast_training_cap(dpcd)) caps.flags |= SBD_DP_FAST_TRAINING;
+    if (drm_dp_tps3_supported(dpcd)) caps.flags |= SBD_DP_TPS3;
+    if (drm_dp_tps4_supported(dpcd)) caps.flags |= SBD_DP_TPS4;
+    if (drm_dp_is_branch(dpcd)) caps.flags |= SBD_DP_BRANCH;
+    return caps;
+}
+
 SBDLinkStatus sbd_i915_link_status(SBDAuxBus bus, unsigned lanes)
 {
     SBDLinkStatus result = { .error = -EINVAL };
@@ -197,19 +271,9 @@ SBDLinkStatus sbd_i915_link_status(SBDAuxBus bus, unsigned lanes)
         return result;
     struct intel_dp dp = { .aux.bus = bus };
     u8 status[DP_LINK_STATUS_SIZE];
-    struct drm_dp_aux_msg message = {
-        .address = DP_LANE0_1_STATUS,
-        .request = DP_AUX_NATIVE_READ,
-        .size = sizeof(status),
-        .buffer = status
-    };
-    ssize_t bytes = intel_dp_aux_transfer(&dp.aux, &message);
+    int bytes = drm_dp_dpcd_read_link_status(&dp.aux, status);
     if (bytes < 0) {
-        result.error = (int)bytes;
-        return result;
-    }
-    if (message.reply != DP_AUX_NATIVE_REPLY_ACK || bytes != sizeof(status)) {
-        result.error = message.reply == DP_AUX_NATIVE_REPLY_DEFER ? -EAGAIN : -EIO;
+        result.error = bytes;
         return result;
     }
     result.error = 0;

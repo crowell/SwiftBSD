@@ -39,12 +39,25 @@ Each tracepoint and symbol-export macro in this selection is disabled.
 
 [FreeBSD drm-kmod 5012c9fb3e2f](https://github.com/freebsd/drm-kmod/tree/5012c9fb3e2f693f9036a6c0b75c3602b21e9e63)
 provides the ordered i915 PCI table, AUX byte packing, message encoding and
-reply decoding, and DRM's DisplayPort link status and per-lane adjustment
-helpers. The caller supplies the packet exchange. The public entry point
-only reads six link-status bytes from DPCD address 0x202. It accepts one,
-two or four lanes and reports AUX DEFER as `-EAGAIN`. The link flags describe
-8b/10b training. No modeset, GPU submission, link training sequence or
-physical AUX controller is implemented here.
+reply decoding, and DRM's DisplayPort capability, link status and per-lane
+adjustment helpers. The caller powers the sink, serializes bus requests and
+supplies each packet exchange. The adapter makes one attempt per native
+DPCD read, reports AUX DEFER as `-EAGAIN` and propagates transport errors.
+
+* `sbd_i915_receiver_caps` reads the 15-byte DPCD block at 0x000. If bit 7
+  of register 0x00e advertises an extension, upstream
+  [`drm_dp_read_dpcd_caps`](https://github.com/freebsd/drm-kmod/blob/5012c9fb3e2f693f9036a6c0b75c3602b21e9e63/drivers/gpu/drm/display/drm_dp_helper.c#L1042-L1115)
+  reads 0x2200 and prefers the extension unless its revision is lower.
+  Results report the revision, lane count, maximum 8b/10b link rate in
+  kHz, enhanced framing, fast training, TPS3, TPS4 and branch flags.
+  Standard rates from RBR through HBR3 are supported. eDP rate tables
+  and DP 2.x UHBR require other registers and are outside this adapter.
+* `sbd_i915_link_status` reads six bytes at 0x202 and decodes lane
+  status and training requests for one, two or four lanes.
+
+These checks use scripted AUX transactions. They do not implement a
+physical AUX controller, modesetting, GPU submission or a link training
+sequence.
 
 [The importer](../Tools/drivers/sources.py) preserves original lines,
 licenses, and source locations for each selected declaration, function or

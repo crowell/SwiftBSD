@@ -224,6 +224,74 @@ static int graphics(void)
     return 0;
 }
 
+static unsigned probes;
+static SBDAuxPacket receiver(unsigned long long mode, SBDAuxPacket request, unsigned limit)
+{
+    unsigned header = ++probes == 1 ? 0x9000000e : 0x9022000e;
+    if (probes > 2 || request.length != 4 || request.word0 != header ||
+        request.word1 || request.word2 || request.word3 || request.word4 || limit != 16)
+        return (SBDAuxPacket){ .error = -22 };
+    if (probes == 1) {
+        switch (mode) {
+        case 0: /* DP 1.2, HBR2, four lanes and a downstream port */
+            return (SBDAuxPacket){ .word0 = 0x001214c4, .word1 = 0x40000100, .length = 16 };
+        case 7: return (SBDAuxPacket){ .word0 = 0x10000000, .length = 1 };
+        case 8: return (SBDAuxPacket){ .word0 = 0x000014c4, .length = 16 };
+        case 9: return (SBDAuxPacket){ .word0 = 0x001214c3, .length = 16 };
+        case 10: return (SBDAuxPacket){ .word0 = 0x001400c4, .length = 16 };
+        case 11: /* DP 1.0, reserved feature bits must be ignored */
+            return (SBDAuxPacket){ .word0 = 0x001006c1, .word1 = 0xc0000000, .length = 16 };
+        default:
+            return (SBDAuxPacket){ .word0 = 0x00121404, .word3 = 0x80, .length = 16 };
+        }
+    }
+    switch (mode) {
+    case 1: return (SBDAuxPacket){ .word0 = 0x00110a02, .length = 16 };
+    case 2: return (SBDAuxPacket){ .word0 = 0x00141ec2, .word1 = 0xc0000100, .length = 16 };
+    case 3: return (SBDAuxPacket){ .word0 = 0x00120a01, .length = 16 };
+    case 4: return (SBDAuxPacket){ .word0 = 0x00141ec2, .length = 15 };
+    case 5: return (SBDAuxPacket){ .word0 = 0x20000000, .length = 1 };
+    case 6: return (SBDAuxPacket){ .error = -60 };
+    default: return (SBDAuxPacket){ .error = -22 };
+    }
+}
+
+static int receivers(void)
+{
+    unsigned flags = SBD_DP_ENHANCED_FRAME | SBD_DP_FAST_TRAINING | SBD_DP_TPS3 | SBD_DP_BRANCH;
+    for (unsigned mode = 0; mode < 12; ++mode) {
+        probes = 0;
+        SBDReceiverCaps caps = sbd_i915_receiver_caps((SBDAuxBus){mode, receiver});
+        CHECK(probes == (mode >= 1 && mode <= 6 ? 2u : 1u));
+        switch (mode) {
+        case 0:
+        case 1: /* Lower extension revision must preserve base data. */
+            CHECK(!caps.error && caps.revision == 0x12 && caps.max_lanes == 4);
+            CHECK(caps.max_8b10b_rate_khz == 540000 && caps.flags == (mode ? 0u : flags));
+            break;
+        case 2:
+            CHECK(!caps.error && caps.revision == 0x14 && caps.max_lanes == 2);
+            CHECK(caps.max_8b10b_rate_khz == 810000 && caps.flags == (flags | SBD_DP_TPS4));
+            break;
+        case 3: /* Same revision with different data takes precedence. */
+            CHECK(!caps.error && caps.revision == 0x12 && caps.max_lanes == 1);
+            CHECK(caps.max_8b10b_rate_khz == 270000 && caps.flags == 0);
+            break;
+        case 5: CHECK(caps.error == -35); break;
+        case 6: CHECK(caps.error == -60); break;
+        case 10: CHECK(caps.error == -45); break;
+        case 11:
+            CHECK(!caps.error && caps.revision == 0x10 && caps.max_lanes == 1);
+            CHECK(caps.max_8b10b_rate_khz == 162000 && caps.flags == 0);
+            break;
+        default: CHECK(caps.error == -5); break;
+        }
+        if (caps.error)
+            CHECK(!caps.revision && !caps.max_lanes && !caps.max_8b10b_rate_khz && !caps.flags);
+    }
+    return 0;
+}
+
 static int check(void)
 {
     CHECK(sbd_driver_match(0x8086, 0x5912, 0, 0, 3) == SBD_DRIVER_I915);
@@ -236,7 +304,9 @@ static int check(void)
     int rc = wireless();
     if (!rc)
         rc = firmware();
-    return rc ? rc : graphics();
+    if (!rc)
+        rc = graphics();
+    return rc ? rc : receivers();
 }
 
 #ifdef DRIVER_EFI
