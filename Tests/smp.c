@@ -5,6 +5,7 @@
 #include <sys/sysctl.h>
 #include <sys/syscall.h>
 #include <sys/thr.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
@@ -85,6 +86,73 @@ expected(unsigned cpu)
     return x;
 }
 
+// The process outlives its original thread. Join it from a sibling, reuse
+// its storage, then exec on the sibling. Keep this out of the timed region.
+static pthread_t initial;
+static long leader_tid;
+
+static void *
+replacement(void *arg)
+{
+    long tid;
+    if (thr_self(&tid) != 0 || tid == *(long *)arg || cookie != 0)
+        return NULL;
+    cookie = 0xbeef;
+    sched_yield();
+    long again;
+    if (thr_self(&again) != 0 || again != tid || cookie != 0xbeef)
+        return NULL;
+    return arg;
+}
+
+static void *
+survivor(void *arg)
+{
+    long tid, again;
+    void *value;
+    pid_t pid = getpid();
+    if (thr_self(&tid) != 0 || tid == leader_tid || cookie != 0)
+        _exit(41);
+    cookie = 0xcafe;
+    if (pthread_join(initial, &value) != 0 || value != arg)
+        _exit(42);
+    for (int i = 0; i < 12; i++) {
+        pthread_t other;
+        if (pthread_create(&other, NULL, replacement, &tid) != 0 ||
+            pthread_join(other, &value) != 0 || value != &tid)
+            _exit(43);
+        if (getpid() != pid || thr_self(&again) != 0 || again != tid ||
+            cookie != 0xcafe)
+            _exit(44);
+    }
+    execl("/bin/sh", "sh", "-c", "exit 37", (char *)NULL);
+    _exit(45);
+}
+
+static int
+check_lifetimes(void)
+{
+    for (int i = 0; i < 4; i++) {
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            pthread_t thread;
+            initial = pthread_self();
+            if (thr_self(&leader_tid) != 0 ||
+                pthread_create(&thread, NULL, survivor, &initial) != 0)
+                _exit(40);
+            pthread_exit(&initial);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 37)
+            fprintf(stderr, "smp lifetime child status=%#x\n", status);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 37);
+    }
+    puts("smp thread lifetimes passed");
+    return 0;
+}
+
 int
 main(void)
 {
@@ -101,6 +169,7 @@ main(void)
     CPU_SET(cpus, &mask);
     CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(mask), &mask) == -1 && errno == EINVAL);
     printf("smp available=%u\n", cpus);
+    CHECK(check_lifetimes() == 0);
     pthread_t threads[4];
     struct timespec start, stop;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
