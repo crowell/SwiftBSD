@@ -2630,26 +2630,23 @@ struct Scheduler {
             // and then cools normally. The boot CPU validates the live fd,
             // rights and immutable backing before every actual submission.
             #if FULL_BASE && !NATIVE_DISK
-            if SMP.userCount == 1 {
-                task.cpu.preadHint = nil
+            if r.x8 == 475, case .value = result, SMP.userCount > 1,
+               r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                if task.cpu.preadHint != r.x0 {
+                    task.cpu.preadHint = r.x0
+                    task.noteUserWork(true)
+                }
+            } else if r.x8 == 3, SMP.userCount > 1,
+                      r.x2 > 0 && r.x2 <= 256,
+                      case .value(let bytes) = result, bytes > 0,
+                      r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                let tagged = r.x0 | SMP.sequentialReadTag
+                if task.cpu.preadHint != tagged {
+                    task.cpu.preadHint = tagged
+                    task.noteUserWork(true)
+                }
             } else {
-                var candidate: UInt64?
-                if r.x0 < UInt64(DescriptorCapacity.perProcess) {
-                    if r.x8 == 475, case .value = result {
-                        candidate = r.x0
-                    } else if r.x8 == 3, r.x2 > 0 && r.x2 <= 256,
-                              case .value(let bytes) = result, bytes > 0 {
-                        candidate = r.x0 | SMP.sequentialReadTag
-                    }
-                }
-                if let candidate {
-                    if task.cpu.preadHint != candidate {
-                        task.cpu.preadHint = candidate
-                        task.noteUserWork(true)
-                    }
-                } else if task.cpu.preadHint != nil {
-                    task.cpu.preadHint = nil
-                }
+                task.cpu.preadHint = nil
             }
             #else
             if r.x8 == 475, case .value = result, SMP.userCount > 1 {
