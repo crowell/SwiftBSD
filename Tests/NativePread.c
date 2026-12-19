@@ -169,7 +169,10 @@ main(int argc, char **argv)
     }
     if (swift) {
         CHECK(fastcalls(after, cpus));
-        for (int cpu = 0; cpu < cpus; cpu++) CHECK(after[cpu] == before[cpu]);
+        // Global counters can include a few unrelated daemon calls.
+        // The mapped file's thousand reads must not use the AP path.
+        for (int cpu = 0; cpu < cpus; cpu++)
+            CHECK(after[cpu] - before[cpu] < 32);
     }
     CHECK(msync(mapped, 4096, MS_SYNC) == 0 && munmap(mapped, 4096) == 0);
 
