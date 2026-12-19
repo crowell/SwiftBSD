@@ -1417,7 +1417,8 @@ enum UserSpace {
         // from the same physical budget without ever mapping it to users.
         private var roots = InlineArray<1920, UInt32>(repeating: 0)
         private func entryAddress(_ n: Int) -> UInt64 {
-            frameAddress(Int(roots[n / 512])) + UInt64(n % 512) * 8
+            // Borrow the table, avoiding a copy of every index per lookup.
+            frameAddress(Int(roots.span[n / 512])) + UInt64(n % 512) * 8
         }
         #else
         private var indices = InlineArray<2048, UInt32>(repeating: 0)
@@ -1429,7 +1430,7 @@ enum UserSpace {
             #if (XFCE && PACKAGES) || NATIVE_DISK
             return RAM.read(entryAddress(n), 8) { Int($0.littleWord(at: 0)) }
             #else
-            return Int(indices[n])
+            return Int(indices.span[n])
             #endif
         }
 

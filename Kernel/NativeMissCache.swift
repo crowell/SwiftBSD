@@ -27,7 +27,9 @@ struct NativeMissCache {
         return Int(hash % UInt32(slots.count))
     }
 
-    func contains(_ parent: Int, _ name: Span<UInt8>) -> Bool {
+    // Borrow the inline table in place. A nonmutating lookup can copy all
+    // 272 KiB to the kernel stack before selecting a single slot.
+    mutating func contains(_ parent: Int, _ name: Span<UInt8>) -> Bool {
         guard let i = index(parent, name) else { return false }
         return slots[i].matches(parent, name)
     }
