@@ -132,6 +132,9 @@ extension SMP {
         #endif
         var ticks: UInt64 = 0
         var systemTicks: UInt64 = 0
+        var runtime: UInt64 = 0
+        var transfers = InlineArray<4, UInt64>(repeating: 0)
+        var ioCalls: UInt64 = 0
         var fastCalls: UInt64 = 0
         var trapCPU: UInt8 = .max
         var exit: UInt64 = 0
@@ -204,7 +207,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
     // and signal delivery. The count and time bounds limit a tight loop.
     while true {
         let entered = clock_ticks()
-        let retry = unsafe job.pointee.fastCalls != 0
+        let retry = unsafe job.pointee.fastCalls != 0 || job.pointee.ioCalls != 0
         let exit = unsafe SMP.enterUser(&job.pointee.frame, on: cpu, retry: retry)
         let trapped = clock_ticks()
         #if SINGLE_USER && !MULTIUSER
@@ -225,7 +228,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         let entry = unsafe job.pointee.frame.x8
         let number = entry == 0 || entry == 198
             ? unsafe job.pointee.frame.x0 : entry
-        let fastCalls = unsafe job.pointee.fastCalls
+        let fastCalls = unsafe job.pointee.fastCalls + job.pointee.ioCalls
         let budget = unsafe job.pointee.batchTicks
         // A queued Giant acquisition conservatively invalidates mutable
         // snapshots. Check after the trap, before copying any bytes. A
@@ -250,6 +253,18 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
            unsafe job.pointee.copyoutSlot >= 0,
            unsafe fastSequentialRead(job, entry, number) { continue }
         #endif
+        if syscall && fastCalls < 1023 && withinBudget && entry == number &&
+           (number == 3 || number == 4 || number == 475 || number == 476),
+           unsafe job.pointee.runtime != 0,
+           let bytes = unsafe Scheduler.concurrentIO(job.pointee.runtime, identity: job.pointee.identity!,
+                                                     vm: job.pointee.vmSlot, cpu: Int(cpu),
+                                                     frame: job.pointee.frame) {
+            let index = number < 5 ? Int(number) - 3 : Int(number) - 473
+            unsafe job.pointee.transfers[index] &+= 1
+            unsafe job.pointee.ioCalls &+= 1
+            unsafe ResultCode.value(bytes).apply(to: &job.pointee.frame)
+            continue
+        }
         // Realtime queries can run on the caller's CPU using a complete
         // snapshot of the guest clock mapping. The immutable mapping also
         // includes any active adjtime/NTP rate. An optional gettimeofday

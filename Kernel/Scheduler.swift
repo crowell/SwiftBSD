@@ -151,6 +151,24 @@ struct Scheduler {
             if unsafe sleepers[word] == 0 { unsafe occupied &= ~(1 << word) }
         }
 
+        // Shared handlers cannot make a blocked task runnable. If an
+        // installed wait observes this operation, use exclusive dispatch
+        // for both the mutation and its matching wakeup.
+        static func observesRegularFile() -> Bool {
+            var pending = unsafe occupied
+            while pending != 0 {
+                let word = pending.trailingZeroBitCount
+                pending &= pending - 1
+                var bits = unsafe sleepers[word]
+                while bits != 0 {
+                    let slot = word * 64 + bits.trailingZeroBitCount
+                    bits &= bits - 1
+                    if unsafe cells[slot].payload?.eligible(.regularFile) == true { return true }
+                }
+            }
+            return false
+        }
+
         static func wakeIO(_ change: Filesystem.IOChange) -> UInt8 {
             var pending = unsafe occupied
             var targets: UInt8 = 0
@@ -1779,6 +1797,11 @@ struct Scheduler {
         task.cpu.usage.charge(until: job.stop, ticks: job.ticks &+ job.systemTicks, hz: SystemInfo.frequency)
         unsafe SystemInfo.accounting.user(job.ticks, on: Int(cpu), nice: task.process.resources.nice > 0)
         unsafe SystemInfo.accounting.system(job.systemTicks, on: Int(cpu))
+        for i in 0..<4 where job.transfers[i] != 0 {
+            let number = i < 2 ? 3 + i : 473 + i
+            unsafe TopMemory.events.dispatched[Int(cpu)][number] &+= job.transfers[i]
+            unsafe TopMemory.events.syscalls &+= job.transfers[i]
+        }
         unsafe TopMemory.events.syscalls &+= job.fastCalls
         unsafe TopMemory.events.smpFastCalls[Int(cpu)] &+= job.fastCalls
     }
@@ -2948,14 +2971,31 @@ struct Scheduler {
         return item.process
     }
 
-    // These pointers exist for exactly one scheduler lifetime. Only the
-    // holder of Giant dereferences them and every access ends before that
-    // CPU can release Giant, run a user frame or park. All loops terminate
-    // and join before leaving the nested borrow scopes.
+    // These pointers exist for exactly one scheduler lifetime. The ticket
+    // owner has exclusive access. Concurrent calls may only read through
+    // the directory grant. All CPUs join before the borrow scopes end.
     @unsafe private struct Runtime {
         let scheduler: UnsafeMutablePointer<Scheduler>
         let queues: UnsafeMutablePointer<ProcessSlots<AsyncIO>>
         let environment: UnsafeMutablePointer<KernelEnvironment>
+    }
+
+    // This is a live lookup under a shared grant. The thread executing this
+    // trap may no longer be the selected thread in the process slot.
+    static func concurrentIO(_ address: UInt64, identity: SMP.Identity, vm: Int, cpu: Int,
+                             frame: UserFrame) -> UInt64? {
+        guard SMP.borrowDirectory() else { return nil }
+        defer { SMP.returnDirectory() }
+        let runtime = unsafe UnsafePointer<Runtime>(bitPattern: UInt(address))!.pointee
+        guard let entry = unsafe runtime.scheduler.pointee.slots[vm],
+              entry.generation == identity.process, !entry.task.traced,
+              !entry.task.stopped, !entry.task.lendingVM, entry.task.borrowedVM == nil,
+              entry.task.process.jid == 0, !(unsafe runtime.queues.pointee[vm].pending)
+        else { return nil }
+        if entry.task.process.fs.capabilityMode || entry.task.process.fs.hasLimits,
+           entry.task.process.fs.capabilityDenial(frame, pid: entry.task.process.pid) != nil { return nil }
+        guard !ThreadHandle.observesRegularFile() else { return nil }
+        return entry.task.process.fs.concurrentIO(frame, cpu: cpu, vm: vm)
     }
 
     private mutating func parallel(_ queues: inout ProcessSlots<AsyncIO>,
@@ -3015,7 +3055,9 @@ struct Scheduler {
             } else { SMP.releaseKernel() }
             switch action {
             case .stop: return cpu
-            case .run: SMP.execute(&job, on: cpu)
+            case .run:
+                job.runtime = address
+                SMP.execute(&job, on: cpu)
             case .retry: continue
             case .idle(let deadline):
                 if cpu == 0 {
@@ -3039,8 +3081,13 @@ struct Scheduler {
     private var observedParallel = false
     private var observedProcesses = false
     private var observedDispatch = false
+    private var observedIO = false
 
     private mutating func observe(_ job: borrowing SMP.Job, on cpu: Int) {
+        if !observedIO && (unsafe SMP.overlapped) {
+            observedIO = true
+            Console.write("\nSMP concurrent mutable file I/O\n")
+        }
         let start = job.entered, stop = job.trapped, pid = job.pid
         for i in 0..<4 where i != cpu {
             let previous = intervals[i]
@@ -3253,7 +3300,13 @@ struct Scheduler {
 
     mutating func run(_ process: Process, pc: UInt64, stack: UInt64,
                       environment: inout KernelEnvironment) -> UInt64 {
+        #if STORAGE
         Directory.run(&self, process: process, pc: pc, stack: stack, environment: &environment)
+        #else
+        VolatilePayload.pin {
+            Directory.run(&self, process: process, pc: pc, stack: stack, environment: &environment)
+        }
+        #endif
     }
 
     private mutating func dispatch(_ process: Process, pc: UInt64, stack: UInt64,

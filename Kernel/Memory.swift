@@ -4005,6 +4005,59 @@ enum UserSpace {
         return tooLong
     }
 
+    // Use the same overlap-safe freestanding memmove for both directions.
+    // Keep the unsafe conversion here and limit both pointers to the spans.
+    static func copy(_ data: Span<UInt8>, into output: inout MutableSpan<UInt8>, at offset: Int = 0) {
+        precondition(offset >= 0 && offset <= output.count - data.count)
+        guard !data.isEmpty else { return }
+        output.withUnsafeMutableBufferPointer { destination in
+            data.withUnsafeBufferPointer { source in
+                let target = unsafe UnsafeMutableRawPointer(destination.baseAddress!.advanced(by: offset))
+                unsafe target.copyMemory(from: source.baseAddress!, byteCount: source.count)
+            }
+        }
+    }
+
+    #if !STORAGE || PACKAGES
+    // The directory read grant excludes mapping mutations, and this CPU
+    // still owns the returning thread's root and translation lease. This
+    // path must neither allocate nor fault. Check every page before the
+    // first store, falling back for COW, shared views and lazy mappings.
+    static func transferResident(vm: Int, address: UInt64, payload: Int, count: Int,
+                                 writingFile: Bool) -> Bool {
+        guard count > 0, leaves == base(vm), inTables(address, UInt64(count)) else { return false }
+        #if PACKAGES && XFCE
+        guard address < AnonymousMemory.sparseStart else { return false }
+        #endif
+        var va = address
+        while va < address + UInt64(count) {
+            let entry = slot(va)
+            let pte = RAM.get(entry)
+            let shadow = RAM.get(entry + tableBytes)
+            guard !pendingZero(pte), permits(pte, writing: !writingFile),
+                  pte & (UserPage.inaccessible | sharedReadOnly | copyOnWrite) == 0,
+                  codeTag(pte) == 0, inPool(pte & addressMask),
+                  shadow & addressMask == pte & addressMask,
+                  shadow & (external | UserPage.executable) == 0 else { return false }
+            #if arch(x86_64)
+            guard shadow & 1 == 1, writingFile || shadow & 2 != 0 else { return false }
+            #else
+            guard shadow & 3 == 3, writingFile || shadow & readOnly == 0 else { return false }
+            #endif
+            va = (va & ~mask) + page
+        }
+        #if PACKAGES
+        precondition(payload >= 0 && payload <= PackagePayload.size - count)
+        let file = PackagePayload.base + UInt64(payload)
+        #else
+        let file = VolatilePayload.address(payload, count)
+        #endif
+        let user = alias + address
+        RAM.copy(from: writingFile ? user : file, to: writingFile ? file : user, count: UInt64(count))
+        return true
+    }
+    #endif
+
     static func read<T>(_ va: UInt64, _ count: UInt64, _ body: (Span<UInt8>) -> T) -> T? {
         guard accessible(va, count, reading: true) else { return nil }
         return RAM.read(alias + va, Int(count), body)

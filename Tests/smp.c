@@ -448,6 +448,67 @@ time_mutable(void)
     return 0;
 }
 
+// Every duplicate must consume the same open description offset. A lost
+// update, torn record or accidental append through a private cursor fails.
+enum { records = 40, record_size = 257 };
+static int aliases[4];
+static atomic_uint writers;
+
+static int
+write_records(unsigned cpu)
+{
+    CHECK(pin(cpu) == 0);
+    unsigned char record[record_size];
+    atomic_fetch_add(&writers, 1);
+    while (atomic_load(&writers) < cpus) sched_yield();
+    for (unsigned i = 0; i < records; ++i) {
+        memset(record, cpu * records + i, sizeof(record));
+        CHECK(write(aliases[cpu], record, sizeof(record)) == sizeof(record));
+    }
+    return 0;
+}
+
+static void *
+record_thread(void *arg)
+{
+    return (void *)(uintptr_t)write_records((uintptr_t)arg);
+}
+
+static int
+shared_offset(void)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/smp-shared-%d", getpid());
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && unlink(path) == 0);
+    unsigned total = records * cpus;
+    CHECK(ftruncate(fd, record_size * total) == 0);
+    alarm(30);
+    pthread_t threads[4];
+    for (unsigned i = 0; i < cpus; ++i) CHECK((aliases[i] = dup(fd)) >= 0);
+    for (uintptr_t i = 1; i < cpus; ++i)
+        CHECK(pthread_create(&threads[i], NULL, record_thread, (void *)i) == 0);
+    CHECK(write_records(0) == 0);
+    for (unsigned i = 0; i < cpus; ++i) {
+        void *status;
+        if (i) CHECK(pthread_join(threads[i], &status) == 0 && status == NULL);
+        CHECK(close(aliases[i]) == 0);
+    }
+    CHECK(lseek(fd, 0, SEEK_CUR) == record_size * total);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    unsigned char record[record_size], seen[4 * records] = {0};
+    for (unsigned i = 0; i < total; ++i) {
+        CHECK(read(fd, record, sizeof(record)) == sizeof(record));
+        CHECK(record[0] < total && !seen[record[0]]);
+        seen[record[0]] = 1;
+        for (unsigned j = 1; j < sizeof(record); ++j) CHECK(record[j] == record[0]);
+    }
+    CHECK(read(fd, record, 1) == 0 && close(fd) == 0);
+    alarm(0);
+    puts("smp shared offset passed");
+    return 0;
+}
+
 int
 main(void)
 {
@@ -491,6 +552,7 @@ main(void)
     CHECK(time_pipe() == 0);
     puts("smp pipe roundtrip passed");
     CHECK(time_mutable() == 0);
+    CHECK(shared_offset() == 0);
     puts("smp probe passed");
     return 0;
 }

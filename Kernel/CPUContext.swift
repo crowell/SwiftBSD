@@ -65,6 +65,7 @@ extension SMP {
             precondition(cpu.id == id && !cpu.inUser && cpu.giant == nil)
         }
         let ticket = smp_ticket_take(lock.rawValue)
+        beginMutation()
         local(id) { $0.giant = ticket }
     }
 
@@ -76,6 +77,7 @@ extension SMP {
             cpu.giant = nil
             return result
         }
+        endMutation()
         smp_ticket_drop(lock.rawValue, ticket)
     }
 

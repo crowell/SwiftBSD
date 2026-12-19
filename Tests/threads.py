@@ -105,10 +105,14 @@ def run(argv, probes=THREADS, *, workers=0, timeout=180):
         expected.extend(f"smp file dispatch cpu={cpu} counters=1".encode() for cpu in range(cpus))
         expected.append(b"smp file dispatch passed")
         expected.append(b"smp pipe roundtrip passed")
+        expected.append(b"smp shared offset passed")
         expected.append(f"smp pipe dispatch cpu={cpus-1} counters=1 passed".encode())
         if cpus > 1:
             expected.append(b"SMP parallel user threads")
             expected.append(b"SMP independent file dispatch")
+            # TCG can execute vCPUs sequentially. Require real overlap on HVF.
+            if "hvf" in argv:
+                expected.append(b"SMP concurrent mutable file I/O")
     if probes is FFCLOCK:
         expected.append(b"ffclock calibration and shared estimate passed")
     for name, _ in probes:

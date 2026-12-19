@@ -87,6 +87,8 @@ extension SMP {
     static func waitForReaders(_ vm: Int) {
         guard count > 1 else { return }
         requireGiant()
+        if activeCPUs(vm) == 0 { return }
+        drainLeases()
         while activeCPUs(vm) != 0 { smp_relax() }
     }
 

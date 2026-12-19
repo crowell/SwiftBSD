@@ -32,6 +32,8 @@ def timings(data, cpus):
     pipe = re.findall(rb"^smp pipe roundtrip rounds=128 mean-ns=(\d+)$", data, re.M)
     if len(pipe) != 1 or not int(pipe[0]) or b"smp pipe roundtrip passed" not in data.splitlines():
         raise RuntimeError("Missing or invalid GENERIC pipe timing")
+    if b"smp shared offset passed" not in data.splitlines():
+        raise RuntimeError("Incomplete GENERIC shared offset probe")
     mutable = re.findall(rb"^smp mutable workers=(\d+) rounds=128 elapsed-us=(\d+)$", data, re.M)
     if len(mutable) != 1 or int(mutable[0][0]) != cpus or not int(mutable[0][1]):
         raise RuntimeError("Missing or invalid GENERIC mutable file timing")

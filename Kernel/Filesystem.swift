@@ -1205,7 +1205,7 @@ struct Filesystem {
                     #endif
                     let start = table.payloadOffset(i)
                     let end = start + table.volume[i].size
-                    #if PACKAGES
+                    #if PACKAGES || (hasFeature(Embedded) && !STORAGE)
                     return table.bytes.withBytes(start..<end, body)
                     #else
                     return body(table.bytes.span.extracting(start..<end))
@@ -1240,7 +1240,7 @@ struct Filesystem {
                         return table.tails[i].withChunk(at: offset - Table.volatileCapacity, count: n, body) ?? .error(5)
                     }
                     let start = table.payloadOffset(i) + offset
-                    return body(table.bytes.span.extracting(start..<(start + min(n, Table.volatileCapacity - offset))))
+                    return table.bytes.withBytes(start..<(start + min(n, Table.volatileCapacity - offset)), body)
                 }
             }
             #endif
@@ -2001,16 +2001,28 @@ struct Filesystem {
         #endif
         #elseif XFCE
         typealias Volume = InlineArray<128, TemporaryFile>
+        #if hasFeature(Embedded)
+        var bytes = VolatilePayload()
+        #else
         var bytes = InlineArray<16777216, UInt8>(repeating: 0)
+        #endif
         #elseif NATIVE_DISK
         // Socket paths, Xauth, font caches and per-session directories
         // share the volatile namespace with the ordinary rc services.
         typealias VolatileSlots<T> = InlineArray<128, T>
         typealias Volume = VolatileSlots<TemporaryFile>
+        #if hasFeature(Embedded)
+        var bytes = VolatilePayload()
+        #else
         var bytes = InlineArray<8388608, UInt8>(repeating: 0)
+        #endif
         #else
         typealias Volume = InlineArray<32, TemporaryFile>
+        #if hasFeature(Embedded)
+        var bytes = VolatilePayload()
+        #else
         var bytes = InlineArray<2097152, UInt8>(repeating: 0)
+        #endif
         #endif
 
         #if NATIVE_DISK && !STORAGE
@@ -2036,7 +2048,11 @@ struct Filesystem {
             guard offset >= 0, output.count <= volume[i].size - offset else { return false }
             let head = min(output.count, max(0, prefix - offset))
             let start = payloadOffset(i) + offset
-            for j in 0..<head { output[j] = bytes[start + j] }
+            if head != 0 {
+                bytes.withBytes(start..<(start + head)) { source in
+                    for j in 0..<head { output[j] = source[j] }
+                }
+            }
             var done = head
             while done < output.count {
                 guard let n = tails[i].withChunk(at: offset + done - prefix, count: output.count - done, { chunk in
@@ -2052,7 +2068,7 @@ struct Filesystem {
             let prefix = Self.volatileCapacity
             let head = min(input.count, max(0, prefix - offset))
             let start = payloadOffset(i) + offset
-            for j in 0..<head { bytes[start + j] = input[j] }
+            if head != 0 { bytes.store(input.extracting(0..<head), at: start) }
             var done = head
             while done < input.count {
                 let at = offset + done - prefix
@@ -2693,6 +2709,8 @@ struct Filesystem {
                 let start = table.payloadOffset(index) + offset
                 #if PACKAGES && XFCE
                 table.invalidate(index, offset..<(offset + input.count))
+                table.bytes.store(input, at: start)
+                #elseif hasFeature(Embedded) && !STORAGE
                 table.bytes.store(input, at: start)
                 #else
                 for i in 0..<input.count { table.bytes[start + i] = input[i] }
@@ -4161,7 +4179,7 @@ struct Filesystem {
                 for j in 0..<size { into[j] = text[j] }
                 return .value(UInt64(size))
             }
-            #if PACKAGES
+            #if PACKAGES || (hasFeature(Embedded) && !STORAGE)
             return table.bytes.withBytes(start..<(start + size), read)
             #else
             return read(table.bytes.span.extracting(start..<(start + size)))
@@ -5562,6 +5580,83 @@ struct Filesystem {
         } ?? .error(14)
     }
 
+    #if hasFeature(Embedded)
+    private struct Transfer {
+        let inode, offset, payload, count: Int
+    }
+
+    // The directory read grant keeps the descriptor and open description
+    // alive. Resolve the actual flags and offset at entry, including dup and
+    // fork aliases. Contention or a possible fault goes to ordinary dispatch
+    // with no changes to file state or user memory.
+    func concurrentIO(_ r: UserFrame, cpu: Int, vm: Int) -> UInt64? {
+        #if STORAGE && !PACKAGES
+        return nil
+        #else
+        guard r.x0 < descriptors.count, let descriptor = descriptors[Int(r.x0)],
+              r.x2 > 0 && r.x2 <= Int.max, fileGroup == 0 else { return nil }
+        let slot = descriptor.slot
+        let writing = r.x8 == 4 || r.x8 == 476
+        let positioned = r.x8 == 475 || r.x8 == 476
+        let transfer: Transfer? = SMP.metadata {
+            Table.access { table -> Transfer? in
+                guard let file = table.files[slot], case .temporary(let i) = file.node,
+                      file.fifo == nil, !file.pathOnly, !Table.onDisk(i),
+                      table.notify.active == 0, !table.volume[i].isDirectory,
+                      writing ? file.flags & 3 != 0 : file.readable else { return nil }
+                let size = table.volume[i].size
+                guard size <= Table.volatileCapacity, !positioned || r.x3 <= Int.max else { return nil }
+                #if PACKAGES
+                #if XFCE
+                guard i < DataVolume.inlineEnd && !table.volume[i].largeTemporary else { return nil }
+                #endif
+                guard !table.volume[i].pinned(i), table.volume[i].backing(i) == i else { return nil }
+                #endif
+                let start = writing && file.flags & 8 != 0 ? size : positioned ? Int(r.x3) : file.offset
+                guard start >= 0 && start <= size else { return nil }
+                let count = writing ? Int(r.x2) : min(Int(r.x2), size - start)
+                guard count > 0 && count <= Table.volatileCapacity - start else { return nil }
+                if writing {
+                    guard UInt64(start + count) <= fileSize.bytes else { return nil }
+                    #if PACKAGES
+                    // Growth may change extent placement or quota accounting.
+                    guard start + count <= size else { return nil }
+                    #endif
+                }
+                guard SMP.claimInode(i, cpu: cpu) else { return nil }
+                return Transfer(inode: i, offset: start, payload: table.payloadOffset(i) + start, count: count)
+            }
+        }
+        guard let t = transfer else { return nil }
+        #if SINGLE_USER && !MULTIUSER
+        let begin = clock_ticks()
+        #endif
+        let copied = UserSpace.transferResident(vm: vm, address: r.x1, payload: t.payload,
+                                                count: t.count, writingFile: writing)
+        #if SINGLE_USER && !MULTIUSER
+        let end = clock_ticks()
+        #endif
+        return SMP.metadata {
+            defer { SMP.releaseInode(t.inode, cpu: cpu) }
+            guard copied else { return nil }
+            Table.access { table in
+                if !positioned { table.files[slot]!.offset = t.offset + t.count }
+                if writing {
+                    table.volume[t.inode].size = max(table.volume[t.inode].size, t.offset + t.count)
+                    table.modified(t.inode)
+                } else if let now = FileTime.now {
+                    table.volume[t.inode].times.access = now
+                }
+            }
+            #if SINGLE_USER && !MULTIUSER
+            SMP.observeIO(cpu, inode: t.inode, begin: begin, end: end)
+            #endif
+            return UInt64(t.count)
+        }
+        #endif
+    }
+    #endif
+
     // Pin an open description rather than a descriptor number. LIO_NOP
     // and aio_cancel only need to check whether a descriptor exists.
     func retainAIO(_ fd: Int, operation: UInt32) -> ResultCode {
@@ -5747,7 +5842,11 @@ struct Filesystem {
             let n = min(Int(count), max(0, source.count - file.offset))
             if n == 0 { return .value(0) }
             return UserSpace.write(address, UInt64(n)) { output in
+                #if hasFeature(Embedded)
+                UserSpace.copy(source.extracting(file.offset..<(file.offset + n)), into: &output)
+                #else
                 for i in 0..<n { output[i] = source[file.offset + i] }
+                #endif
             } ? .value(UInt64(n)) : .error(14)
         }
         let result: ResultCode
