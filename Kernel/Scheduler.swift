@@ -1,4 +1,4 @@
-// Single CPU with round-robin timesharing and a priority-ordered real-time queue.
+// Round-robin timesharing and a priority-ordered real-time queue.
 // A task runs in its own address space
 // until a timer interrupt, blocking call, exit, yield or syscall budget.
 // Keep the suspended frame in supervisor RAM. Retrying a blocked call never
@@ -48,6 +48,7 @@ struct Scheduler {
         var interruptedSleep: UInt64 = 0
         var domainPolicy: UInt32 = 2 // first touch
         var threadUsage = ResourceUsage()
+        var cpu = SMP.Context()
     }
 
     private var threads = ProcessInfo.ThreadSlots<Thread?>(repeating: nil)
@@ -94,6 +95,7 @@ struct Scheduler {
         var interruptedSleep: UInt64 = 0
         var domainPolicy: UInt32 = 2 // first touch
         var threadUsage = ResourceUsage()
+        var cpu = SMP.Context()
         var thread: Thread {
             get {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
@@ -105,7 +107,7 @@ struct Scheduler {
                        name: threadName, priority: process.resources.scheduling, realtimeOrder: realtimeOrder,
                        messageWait: messageWait,
                        waitingSignals: waitingSignals, extended: extended, interruptedSleep: interruptedSleep,
-                       domainPolicy: domainPolicy, threadUsage: threadUsage)
+                       domainPolicy: domainPolicy, threadUsage: threadUsage, cpu: cpu)
             }
             set {
                 threadID = newValue.tid
@@ -134,6 +136,7 @@ struct Scheduler {
                 interruptedSleep = newValue.interruptedSleep
                 domainPolicy = newValue.domainPolicy
                 threadUsage = newValue.threadUsage
+                cpu = newValue.cpu
             }
         }
         var processUsage = ResourceUsage()
@@ -312,7 +315,7 @@ struct Scheduler {
         }
     }
 
-    // Only the active task mutates a file table on this single CPU. Publish
+    // Only the active task mutates a file table in the kernel. Publish
     // before switching tasks, splitting the table, or inspecting a peer.
     // This avoids a full table copy on every operation within a slice.
     private mutating func publishFiles(_ task: borrowing Task) {
@@ -427,6 +430,7 @@ struct Scheduler {
             child.extended = parent.extended
             child.setID = parent.setID
             child.domainPolicy = parent.domainPolicy
+            child.cpu.affinity = parent.cpu.affinity
             child.enforceOnExec = parent.enforceOnExec
             child.protection = parent.protection.child
             child.reaper = parent.isReaper ? pid : parent.reaper
@@ -1149,6 +1153,85 @@ struct Scheduler {
         wakeIO()
     }
 
+    // Kernel entry is serialized. Run ordinary runnable threads of the
+    // active VM together, then queue their saved exits for the regular
+    // scheduler. Thread-local syscall arguments are decoded exactly once.
+    #if SINGLE_USER && !MULTIUSER
+    private var observedParallel = false
+    #endif
+
+    private mutating func runRound(_ task: inout Task) -> UInt64 {
+        if let exit = task.cpu.pending {
+            task.cpu.pending = nil
+            return exit
+        }
+        let primary = task.cpu.affinity.trailingZeroBitCount
+        let solo = task.cpu.retryFault || hasRealtime || task.traced ||
+            task.lendingVM || task.borrowedVM != nil || task.peers == 0
+        task.cpu.retryFault = false
+        task.cpu.last = UInt8(primary)
+        var mask: UInt8 = 1 << primary
+        var indices = InlineArray<4, Int>(repeating: -1)
+        if !solo {
+            let cursor = task.cursor < peerBound ? task.cursor : 0
+            for offset in 0..<peerBound {
+                let i = (cursor + offset) % peerBound
+                guard let peer = threads.span[i], peer.pid == task.process.pid,
+                      case .ready = peer.state, !peer.retry, !peer.priority.realtime,
+                      peer.cpu.pending == nil, !peer.cpu.retryFault,
+                      peer.sending == nil, !peer.extended.deferredClear, peer.interruptedSleep == 0,
+                      peer.pending.mask.lo == 0 && peer.pending.mask.hi == 0 else { continue }
+                let available = peer.cpu.affinity & ~mask
+                if available == 0 { continue }
+                let cpu = available.trailingZeroBitCount
+                indices[cpu] = i
+                mask |= 1 << cpu
+                if mask == SMP.userMask { break }
+            }
+        }
+        if mask == 1 { return unsafe run_user(&task.frame) }
+        var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
+        jobs[primary].frame = task.frame
+        for cpu in 0..<4 where indices[cpu] >= 0 {
+            jobs[cpu].frame = threads.span[indices[cpu]]!.frame
+        }
+        SMP.run(&jobs, mask: mask)
+        #if SINGLE_USER && !MULTIUSER
+        // Require overlapping execution intervals on distinct physical
+        // workers. Merely finding two runnable threads is insufficient.
+        if !observedParallel && mask.nonzeroBitCount > 1 {
+            for cpu in 0..<4 where indices[cpu] >= 0 {
+                if jobs[cpu].start < jobs[primary].stop && jobs[primary].start < jobs[cpu].stop {
+                    observedParallel = true
+                    Console.write("\nSMP parallel user threads\n")
+                    break
+                }
+            }
+        }
+        #endif
+        task.frame = jobs[primary].frame
+        for cpu in 0..<4 where indices[cpu] >= 0 {
+            let index = indices[cpu]
+            let job = jobs[cpu]
+            threads[index]!.frame = job.frame
+            threads[index]!.cpu.last = UInt8(cpu)
+            threads[index]!.threadUsage.user &+= job.ticks
+            task.processUsage.user &+= job.ticks
+            // Two stores can fault on the same copy-on-write page.
+            // Re-execute the faulting instruction alone under the updated
+            // mappings, never redeliver a stale translation fault.
+            #if arch(x86_64)
+            let fault = (job.exit & 0xff) == 14
+            #else
+            let fault = job.exit >> 26 == 0x24 || job.exit >> 26 == 0x20
+            #endif
+            if fault { threads[index]!.cpu.retryFault = true }
+            else { threads[index]!.cpu.pending = job.exit }
+        }
+        return jobs[primary].exit
+    }
+
+
     private mutating func runSlice(_ task: inout Task, aio: inout AsyncIO,
                                    environment: inout KernelEnvironment) {
         // Count only time in this slice. A sleeping task never receives
@@ -1174,7 +1257,9 @@ struct Scheduler {
                 }
             }
         }
-        for step in 0..<task.process.resources.sliceBudget {
+        let budget = task.process.resources.sliceBudget
+        let sharing = task.peers != 0 && SMP.userCount > 1 && !hasRealtime
+        for step in 0..<(sharing ? min(4, budget) : budget) {
             #if NETWORK
             if step & 7 == 0 && Network.service() { wakeIO() }
             #else
@@ -1205,7 +1290,7 @@ struct Scheduler {
                 // Each frame changes the mask for the next delivery. An
                 // unblocked higher signal can therefore run first, while
                 // another instance of the same number waits for sigreturn.
-                delivery: while true {
+                delivery: while task.cpu.pending == nil {
                     switch task.process.signals.deliver(&task.frame, traced: task.traced) {
                     case .none: break delivery
                     case .caught: task.caughtSignal()
@@ -1223,7 +1308,8 @@ struct Scheduler {
                 let before = clock_ticks()
                 task.processUsage.system &+= before &- since
                 task.threadUsage.system &+= before &- since
-                let trap = Process.trap(&task.frame, isChild: task.process.pid != root + 1)
+                let exit = SMP.userCount == 1 ? unsafe run_user(&task.frame) : runRound(&task)
+                let trap = Process.trap(&task.frame, esr: exit, isChild: task.process.pid != root + 1)
                 since = clock_ticks()
                 task.processUsage.user &+= since &- before
                 task.threadUsage.user &+= since &- before
@@ -1386,6 +1472,7 @@ struct Scheduler {
                     return
                 }
                 result = status
+            case 581: result = .value(UInt64(task.cpu.last)) // sched_getcpu
             case 484...488, 561, 562: result = cpuSet(r, &task)
             case 584: result = task.barrier.call(r)
             case 519, 520:
@@ -2440,13 +2527,14 @@ extension Scheduler {
             task.peers += 1
             peerBound = max(peerBound, i + 1)
             threads[i] = Thread(pid: task.process.pid, tid: id, frame: frame, mask: task.process.signals.block,
-                                priority: priority, domainPolicy: task.domainPolicy)
+                                priority: priority, domainPolicy: task.domainPolicy,
+                                cpu: SMP.Context(affinity: task.cpu.affinity))
             return .value(0)
         }
         return .error(35)
     }
 
-    // Scheduler operations cannot interleave with a guest CAS on one CPU.
+    // Every guest CPU has returned before we inspect the futex word.
     // The active task is never present in the parked peer table.
     private mutating func wake(_ pid: UInt64, _ key: UserMutex.Key, _ count: Int) -> Int {
         var found = 0
@@ -2858,24 +2946,46 @@ extension Scheduler {
             return UserSpace.write(r.x3, 4) { $0.put(0, level == 1 ? 0 : set, width: 4) }
                 ? .value(0) : .error(14)
         case 487, 561:
-            return ProcessResources.copyAffinity(r, policy: level == 3 && which != 3 ? policy : 2)
+            var mask = SMP.userMask
+            if level == 3 && which != 3 {
+                if let peer { mask = threads.span[peer]!.cpu.affinity }
+                else if let process { mask = slots.span[process]!.cpu.affinity }
+                else { mask = task.cpu.affinity }
+                if !thread {
+                    for i in 0..<peerBound where threads.span[i]?.pid == target {
+                        mask |= threads.span[i]!.cpu.affinity
+                    }
+                }
+            }
+            return ProcessResources.copyAffinity(r, policy: level == 3 && which != 3 ? policy : 2,
+                                                 mask: mask)
         default:
             guard r.x3 > 0 else { return .error(11) }
-            guard let invalid = UserSpace.read(r.x4, r.x3, { bytes -> UInt64 in
-                for i in 1..<bytes.count where bytes[i] != 0 { return 22 }
-                if bytes[0] == 0 { return 11 } // EDEADLK, empty CPU or domain mask
-                return bytes[0] == 1 ? 0 : 22
+            let available: UInt8 = domain ? 1 : SMP.userMask
+            guard let mask = UserSpace.read(r.x4, r.x3, { bytes -> UInt8 in
+                for i in 1..<bytes.count where bytes[i] != 0 { return 255 }
+                return bytes[0]
             }) else { return .error(14) }
             let requested = UInt32(truncatingIfNeeded: r.x5)
             if domain && !(1...4).contains(requested) { return .error(22) }
-            if invalid != 0 { return .error(invalid) }
+            if mask == 0 { return .error(11) }
+            guard mask & ~available == 0 else { return .error(22) }
             if level != 3 || which == 3 {
                 guard level != 1 && set != 0 && task.process.uid == 0 else { return .error(1) }
                 // Changing the base set's NUMA policy needs propagation
                 // through the full set hierarchy.
-                return domain ? .error(45) : .value(0)
+                return domain || mask != available ? .error(45) : .value(0)
             }
-            if domain {
+            if !domain {
+                if let peer { threads[peer]?.cpu.affinity = mask }
+                else if let process { slots[process]?.cpu.affinity = mask }
+                else { task.cpu.affinity = mask }
+                if !thread {
+                    for i in 0..<peerBound where threads.span[i]?.pid == target {
+                        threads[i]?.cpu.affinity = mask
+                    }
+                }
+            } else {
                 if let peer { threads[peer]?.domainPolicy = requested }
                 else if let process { slots[process]?.domainPolicy = requested }
                 else { task.domainPolicy = requested }

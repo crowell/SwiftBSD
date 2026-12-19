@@ -628,9 +628,7 @@ struct Process {
         #endif
     }
 
-    static func trap(_ r: inout UserFrame, isChild: Bool) -> TrapResult {
-        // Assembly saves and restores the complete frame synchronously.
-        let esr = unsafe run_user(&r)
+    static func trap(_ r: inout UserFrame, esr: UInt64, isChild: Bool) -> TrapResult {
         if esr == .max { return .preempt }
         #if arch(x86_64)
         let syscall = esr == 0

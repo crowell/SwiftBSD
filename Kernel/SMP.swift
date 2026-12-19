@@ -1,0 +1,88 @@
+#if hasFeature(Embedded)
+// Only the boot CPU mutates kernel state. Dispatch owns every submitted
+// buffer until join, including on early user exits. APs run with interrupts
+// masked in the kernel and have their own exception stacks and user timers.
+enum SMP {
+    nonisolated(unsafe) private static var online: UInt64 = 1
+    nonisolated(unsafe) private static var enabled: UInt64 = 1
+
+    static var count: UInt64 { unsafe online }
+    static var userCount: UInt64 { unsafe enabled }
+    static var userMask: UInt8 { (1 << userCount) - 1 }
+
+    struct Context {
+        var affinity = SMP.userMask
+        var last: UInt8 = 0
+        var pending: UInt64?
+        var retryFault = false
+    }
+
+    static func start() {
+        let n = smp_start()
+        guard n > 0 && n <= 4 else { Console.failure("invalid CPU count") }
+        if n == 1 { return }
+        for i in 1..<n { smp_submit(i, probeCPU, i, 0x1254, i + 17, 0xfeed_face) }
+        for i in 1..<n where smp_join(i) != i { Console.failure("CPU rendezvous") }
+        unsafe online = n
+        Console.write("SMP online=")
+        Console.hex(n)
+        Console.write("\n")
+    }
+
+    static func enableUsers(_ timerOnline: Bool) {
+        guard count > 1 && timerOnline else { return }
+        for cpu in 1..<count {
+            smp_submit(cpu, smp_user_init, cpu, 0, 0, 0)
+            guard smp_join(cpu) == 1 else { break }
+            unsafe enabled = cpu + 1
+        }
+        Console.write("SMP user CPUs=")
+        Console.hex(userCount)
+        Console.write("\n")
+    }
+}
+
+private func probeCPU(_ cpu: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
+    if b != 0x1254 || c != cpu + 17 || d != 0xfeed_face { return 0 }
+    return smp_cpu_id()
+}
+
+extension SMP {
+    struct Job {
+        var frame = UserFrame()
+        var start: UInt64 = 0
+        var stop: UInt64 = 0
+        var ticks: UInt64 { stop &- start }
+        var exit: UInt64 = 0
+    }
+
+    // Each secondary owns a distinct whole Job until it publishes its
+    // return. No thread can enter a syscall while these pointers are live.
+    static func run(_ jobs: inout InlineArray<4, Job>, mask: UInt8) {
+        withUnsafeMutableBytes(of: &jobs) { bytes in
+            let base = UInt64(UInt(bitPattern: bytes.baseAddress!))
+            for i in 1..<userCount where mask & (1 << i) != 0 {
+                let address = base + i * UInt64(MemoryLayout<Job>.stride)
+                smp_submit(i, runSecondary, address, i, 0, 0)
+            }
+            if mask & 1 != 0 {
+                let job = unsafe bytes.baseAddress!.assumingMemoryBound(to: Job.self)
+                unsafe job.pointee.start = clock_ticks()
+                unsafe job.pointee.exit = run_user(&job.pointee.frame)
+                unsafe job.pointee.stop = clock_ticks()
+            }
+            for i in 1..<userCount where mask & (1 << i) != 0 { _ = smp_join(i) }
+        }
+    }
+}
+
+private func runSecondary(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
+    let job = unsafe UnsafeMutablePointer<SMP.Job>(bitPattern: UInt(address))!
+    unsafe job.pointee.start = clock_ticks()
+    unsafe job.pointee.exit = withUnsafeMutablePointer(to: &job.pointee.frame) { frame in
+        smp_user_run(UInt64(UInt(bitPattern: frame)), cpu, c, d)
+    }
+    unsafe job.pointee.stop = clock_ticks()
+    return cpu
+}
+#endif

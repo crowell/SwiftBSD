@@ -61,7 +61,7 @@ struct ProcessResourcesTests {
         func request(_ value: UInt64) {
             precondition(UserSpace.write(address, 8) { $0.storeWord(value, at: 0) })
         }
-        precondition(call(581) == .value(0))
+        precondition(call(581) == nil) // sched_getcpu is dispatched by Scheduler
         precondition(call(331) == nil) // yield handled by the scheduler
         precondition(call(330, 0) == .value(2))
         precondition(call(330, 0xffff_ffff_0000_0002) == .value(2))

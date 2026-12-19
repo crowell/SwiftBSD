@@ -29,7 +29,7 @@ verify: | .build
 
 .build/rescue: Tools/fetch-rescue.sh | .build
 	Tools/fetch-rescue.sh
-.build/boot.o: Arch/identity.inc
+.build/boot.o: Arch/identity.inc Arch/arm64/smp.S
 .build/%.o: Arch/%.S | .build
 	$(CLANG) -target aarch64-none-none-elf -c $< -o $@
 
@@ -447,6 +447,16 @@ smoke-threads: .build/base.elf .build/threads.img $(QEMU_DEP)
 smoke-threads-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-threads
 check-threads: test-umtx smoke-threads smoke-threads-x86_64
+
+SMP_CPUS ?= 4
+.PHONY: check-smp smoke-smp smoke-smp-x86_64
+.build/smp.img: Tests/threads.py Tests/threads.c Tests/smp.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
+	python3 Tests/threads.py build-smp $(CLANG) .build/base.txz $@
+smoke-smp: .build/base.elf .build/smp.img $(QEMU_DEP)
+	python3 Tests/threads.py run-smp $(subst -smp 1,-smp $(SMP_CPUS),$(ARM_DEVICES)) -kernel $< $(ARM_VOLUME) -nic none
+smoke-smp-x86_64:
+	$(MAKE) -f Arch/x86_64/Makefile smoke-smp SMP_CPUS=$(SMP_CPUS)
+check-smp: smoke-smp smoke-smp-x86_64
 
 .PHONY: check-processes smoke-processes smoke-processes-x86_64
 .build/processes.img: Tests/threads.py Tests/processes.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue

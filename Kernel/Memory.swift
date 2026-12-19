@@ -1,4 +1,4 @@
-// One core. The active address space has a fixed, supervisor-only
+// The active address space has a fixed, supervisor-only
 // virtual alias. Never dereference addresses supplied by the guest directly.
 private enum RAM {
     // Large x86 profiles reuse the frame pool's old identity range

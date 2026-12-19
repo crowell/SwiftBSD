@@ -14,8 +14,8 @@ struct MemoryBarrier {
             return .value(0)
         case 1, 2, 8, 32:
             guard command == 1 || registered & (command << 1) != 0 else { return .error(1) }
-            // All user threads execute here on CPU 0. An SMP scheduler
-            // must also rendezvous with other CPUs running these mappings.
+            // All user CPUs have joined before syscall dispatch. Every
+            // secondary refreshes its instruction stream before re-entry.
             if command == 32 { sync_code() } else { memory_fence() }
             return .value(0)
         default: return .error(22)

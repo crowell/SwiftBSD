@@ -410,7 +410,7 @@ Use the [guest probes](../../Tests/abi) for behavioral checks. Run
 | 578 | `aio_writev` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 579 | `aio_readv` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 580 | `fspacectl` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
-| 581 | `sched_getcpu` | partial | partial | [ProcessResources](../../Kernel/ProcessResources.swift) |
+| 581 | `sched_getcpu` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |
 | 582 | `swapoff` | partial | partial | [Syscalls](../../Kernel/Syscalls.swift) |
 | 583 | `kqueuex` | partial | partial | [Filesystem](../../Kernel/Filesystem.swift) |
 | 584 | `membarrier` | partial | partial | [Scheduler](../../Kernel/Scheduler.swift) |

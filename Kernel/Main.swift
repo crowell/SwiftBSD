@@ -50,6 +50,7 @@ func kernelMain() {
     #else
     UserSpace.initialize()
     #endif
+    SMP.start()
     #if VM_CHECKS
     MemoryChecks.run()
     #endif
@@ -83,6 +84,7 @@ func kernelMain() {
     else { Console.write("IPv4 offline\n") }
     #endif
     let timerOnline = enable_preemption() != 0
+    SMP.enableUsers(timerOnline)
     if timerOnline { Console.write("Timer preemption online\n") }
     Console.write("MMU online\n")
     var environment = KernelEnvironment()

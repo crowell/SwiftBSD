@@ -1,0 +1,109 @@
+// Run with the stock FreeBSD libc and libthr. Each job is pinned to one CPU.
+// A lost syscall, wrong TLS base or stale translation fails the probe.
+#include <sys/param.h>
+#include <sys/cpuset.h>
+#include <sys/sysctl.h>
+#include <sys/syscall.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(e) do { if (!(e)) { fprintf(stderr, "smp line %d: %s, errno %d\n", __LINE__, #e, errno); return 1; } } while (0)
+
+static _Thread_local unsigned cookie;
+static atomic_uint arrived;
+static unsigned cpus;
+static uint64_t result[4];
+static volatile uint64_t pages[256][512];
+
+static int
+check_cpu(unsigned cpu)
+{
+    cpuset_t mask, got;
+    CPU_ZERO(&mask);
+    CPU_SET(cpu, &mask);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(mask), &mask) == 0);
+    CHECK(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(got), &got) == 0);
+    CHECK(CPU_CMP(&mask, &got) == 0 && sched_getcpu() == (int)cpu);
+    CHECK(syscall(SYS_sched_getcpu) == (int)cpu);
+    cookie = 1234 + cpu;
+    atomic_fetch_add(&arrived, 1);
+    for (unsigned k = 0; atomic_load(&arrived) != cpus; ++k) {
+        CHECK(k < 20000);
+        sched_yield();
+    }
+    for (unsigned i = 0; i < nitems(pages); ++i)
+        pages[i][cpu] = i + cookie;
+    uint64_t value = 7 + cpu;
+    for (unsigned i = 0; i < 16; ++i) {
+        for (unsigned k = 0; k < 4000000 / cpus; ++k)
+            value = value * 6364136223846793005ULL + 1;
+        CHECK(sched_getcpu() == (int)cpu && cookie == 1234 + cpu);
+    }
+    result[cpu] = value;
+    return 0;
+}
+
+static void *
+worker(void *arg)
+{
+    return (void *)(uintptr_t)check_cpu((uintptr_t)arg);
+}
+
+// Independently check the entire result in O(log n) using composition of
+// affine maps modulo 2^64. A nonzero checksum alone misses lost iterations.
+static uint64_t
+expected(unsigned cpu)
+{
+    uint64_t x = 7 + cpu, a = 6364136223846793005ULL, b = 1;
+    for (unsigned n = 16 * (4000000 / cpus); n; n >>= 1) {
+        if (n & 1)
+            x = x * a + b;
+        b *= a + 1;
+        a *= a;
+    }
+    return x;
+}
+
+int
+main(void)
+{
+    size_t len = sizeof(cpus);
+    CHECK(sysctlbyname("hw.ncpu", &cpus, &len, NULL, 0) == 0 && cpus >= 1 && cpus <= 4);
+    unsigned count = 0;
+    CHECK(sysctlbyname("kern.smp.cpus", &count, &len, NULL, 0) == 0 && count == cpus);
+    CHECK(sysctlbyname("kern.smp.active", &count, &len, NULL, 0) == 0 && count == (cpus > 1));
+    CHECK(sysctlbyname("kern.smp.maxid", &count, &len, NULL, 0) == 0 && count == cpus - 1);
+    cpuset_t mask;
+    CHECK(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(mask), &mask) == 0);
+    CHECK(CPU_COUNT(&mask) == (int)cpus);
+    CPU_ZERO(&mask);
+    CPU_SET(cpus, &mask);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(mask), &mask) == -1 && errno == EINVAL);
+    printf("smp available=%u\n", cpus);
+    pthread_t threads[4];
+    struct timespec start, stop;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    for (uintptr_t i = 1; i < cpus; ++i)
+        CHECK(pthread_create(&threads[i], NULL, worker, (void *)i) == 0);
+    CHECK(check_cpu(0) == 0);
+    for (unsigned i = 1; i < cpus; ++i) {
+        void *status;
+        CHECK(pthread_join(threads[i], &status) == 0 && status == NULL);
+    }
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &stop) == 0);
+    for (unsigned i = 0; i < cpus; ++i) {
+        CHECK(result[i] == expected(i));
+        for (unsigned p = 0; p < nitems(pages); ++p)
+            CHECK(pages[p][i] == p + 1234 + i);
+    }
+    printf("smp elapsed-us=%lld\n", (long long)(stop.tv_sec - start.tv_sec) * 1000000 +
+        (stop.tv_nsec - start.tv_nsec) / 1000);
+    puts("smp probe passed");
+    return 0;
+}

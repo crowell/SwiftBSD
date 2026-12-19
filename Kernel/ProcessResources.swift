@@ -264,7 +264,6 @@ struct ProcessResources {
             guard let maximum = Self.maximumPriority(UInt32(truncatingIfNeeded: r.x0))
             else { return .error(22) }
             return .value(r.x8 == 332 ? UInt64(maximum) : 0)
-        case 581: return .value(0) // sched_getcpu, CPU 0 is the only online processor
         case 96, 100: return priority(r, pid: pid, uid: uid)
         case 194, 195: return limit(r, uid: uid, resizeStack: resizeStack)
         case 523:
@@ -277,12 +276,12 @@ struct ProcessResources {
         }
     }
 
-    static func copyAffinity(_ r: UserFrame, policy: UInt32) -> ResultCode {
+    static func copyAffinity(_ r: UserFrame, policy: UInt32, mask: UInt8 = 1) -> ResultCode {
         if r.x8 == 561 && !(8...32).contains(r.x3) { return .error(34) }
         guard r.x3 != 0 else { return .error(34) }
         guard UserSpace.write(r.x4, r.x3, { bytes in
             bytes.update(repeating: 0)
-            bytes[0] = 1
+            bytes[0] = r.x8 == 561 ? 1 : mask
         }) else { return .error(14) }
         if r.x8 == 561 {
             guard UserSpace.write(r.x5, 4, { bytes in

@@ -1,4 +1,4 @@
-// Shared with switch.S. C declarations only, all implementation is assembly.
+// Shared with switch.S. Architecture hooks are implemented in assembly.
 typedef unsigned long long word;
 typedef struct {
     word x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15;
@@ -48,6 +48,16 @@ word clock_wait(word deadline);
 word trampoline_address(void);
 word trampoline_length(void);
 word enable_preemption(void);
+
+// Bootstrap CPU owns the queues. One outstanding call per secondary.
+// Successful startup returns the number of online CPUs including CPU 0.
+typedef word (*smp_work)(word, word, word, word);
+word smp_start(void);
+void smp_submit(word cpu, smp_work work, word a, word b, word c, word d);
+word smp_join(word cpu);
+word smp_cpu_id(void);
+word smp_user_init(word cpu, word, word, word);
+word smp_user_run(word frame, word cpu, word, word);
 
 // Polled, legacy virtio. The queue indices are 16-bit DMA fields.
 unsigned short virtio_acquire(word address);

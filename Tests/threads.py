@@ -20,6 +20,7 @@ NLM = (("nlm", "Tests/nlm.c"),)
 RCTL = (("rctl", "Tests/rctl.c"),)
 PROCESSES = (("processes", "Tests/processes.c"),)
 THREADS = (("pthread", "Tests/threads.c"),)
+SMP = (("smp", "Tests/smp.c"),) + THREADS
 IPC = (("rights", "Tests/rights.c"), ("pty", "Tests/pty.c"), ("socketat", "Tests/socketat.c"),
        ("socketpaths", "Tests/socketpaths.c"))
 ABI = tuple((p.stem, str(p)) for p in sorted(Path(__file__).with_name("abi").glob("*.c")))
@@ -44,7 +45,7 @@ def build(clang, archive, image, probes=THREADS):
         subprocess.run(["tar", "-xJf", "-", "-C", root, "./usr/include", "./usr/lib",
                         "./lib", "./libexec"], stdin=source, check=True)
         for name, path in probes:
-            links = ["-pthread"] if name in ("pthread", "altstack", "exterr", "sigwait", "rctl") else []
+            links = ["-pthread"] if name in ("pthread", "smp", "altstack", "exterr", "sigwait", "rctl") else []
             if name == "sysarch" and machine == 62: links = ["-pthread"]
             if name == "mqueue": links = ["-lrt"]
             # fexecve this same probe after chroot without an ELF interpreter.
@@ -98,6 +99,11 @@ def run(argv, probes=THREADS, *, workers=0, timeout=180):
     commands = [""]  # Accept /bin/sh at the single-user prompt.
     expected = [b"System halted"]
     extra = f" --threads{workers}" if workers else " enabled" if probes is FFCLOCK else ""
+    if probes is SMP:
+        cpus = min(4, int(argv[argv.index("-smp") + 1]))
+        expected.append(f"smp available={cpus}".encode())
+        if cpus > 1:
+            expected.append(b"SMP parallel user threads")
     if probes is FFCLOCK:
         expected.append(b"ffclock calibration and shared estimate passed")
     for name, _ in probes:
@@ -228,7 +234,7 @@ if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     workers = {"run-threads80": 80, "run-threads256": 256}.get(command, 0)
     action, _, suite = ("run" if workers else command).partition("-")
-    probes = {"": THREADS, "processes": PROCESSES, "ipc": IPC, "abi": ABI, "rctl": RCTL, "biba": BIBA, "nlm": NLM,
+    probes = {"": THREADS, "smp": SMP, "processes": PROCESSES, "ipc": IPC, "abi": ABI, "rctl": RCTL, "biba": BIBA, "nlm": NLM,
               "ffclock": FFCLOCK, "sctp": SCTP, "nosignal": NOSIGNAL}.get(suite)
     if not probes or any(not name.isascii() or not name.isalnum() for name, _ in probes):
         raise SystemExit("Expected a known nonempty suite with alphanumeric probe names")
@@ -237,4 +243,4 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 3 and action == "run":
         run(sys.argv[2:], probes, workers=workers)
     else:
-        raise SystemExit("usage: threads.py build[-processes|-ipc|-abi|-biba|-rctl|-sctp|-nosignal|-nlm] CLANG BASE.txz TEST.img | run[-processes|-ipc|-abi|-biba|-rctl|-ffclock|-sctp|-nosignal|-nlm|-threads80|-threads256] QEMU [flags...]")
+        raise SystemExit("usage: threads.py build[-smp|-processes|-ipc|-abi|-biba|-rctl|-sctp|-nosignal|-nlm] CLANG BASE.txz TEST.img | run[-smp|-processes|-ipc|-abi|-biba|-rctl|-ffclock|-sctp|-nosignal|-nlm|-threads80|-threads256] QEMU [flags...]")

@@ -1084,8 +1084,16 @@ struct SystemInfo {
         case .capMode, .capRights: return number(1)
         case .exterrStrings: return number(1) // ExtendedError stores the format alongside its arguments.
         case .cpuSetSize: return number(128)
-        case .smpMaxID, .smpActive: return number(0)
-        case .cpuSetMinimum, .ncpu, .smpMaxCPUs, .smpCPUs, .smpThreads, .smpCores: return number(1)
+        case .cpuSetMinimum, .smpThreads: return number(1)
+        case .ncpu, .smpMaxCPUs, .smpCPUs, .smpCores, .smpMaxID, .smpActive:
+            #if hasFeature(Embedded)
+            let count = SMP.userCount
+            #else
+            let count: UInt64 = 1
+            #endif
+            if key == .smpMaxID { return number(count - 1) }
+            if key == .smpActive { return number(count > 1 ? 1 : 0) }
+            return number(count)
         case .pagesize: return number(4096)
         #if arch(x86_64)
         case .machine, .arch: return string("amd64")

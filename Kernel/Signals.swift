@@ -292,8 +292,8 @@ struct SignalState {
         }
     }
 
-    // No user-mode store can interleave with the read/compare/write on
-    // this single CPU. Never retain a borrowed user buffer across a yield.
+    // The scheduler joins all workers before this read/compare/write.
+    // Never retain a borrowed user buffer across a yield.
     private mutating func fastBlockCall(_ r: UserFrame) -> ResultCode {
         let cmd = r.x0 & 0xffff_ffff
         switch cmd {
