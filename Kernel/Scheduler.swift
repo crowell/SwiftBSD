@@ -2546,17 +2546,17 @@ struct Scheduler {
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif
             task.complete(result, r)
-            // A successful first read identifies an immutable descriptor to
-            // snapshot before the next SMP round. The worker itself never
-            // dereferences a live fd. Any intervening syscall clears the
-            // hint; even close/dup/exec cannot make it authoritative because
-            // round setup always validates the current descriptor again.
+            // A successful first positioned read nominates its descriptor
+            // for the next SMP round. Do not inspect the vnode on every read:
+            // the serial one-process loop would pay that cost without ever
+            // submitting a worker. A mutable file gets one optimistic round
+            // and then cools normally. The boot CPU validates the live fd,
+            // rights and immutable backing before every actual submission.
             if r.x8 == 475, case .value = result, SMP.userCount > 1 {
-                let payload = task.process.fs.workerImmutablePread(r.x0)
-                if payload != nil {
+                if task.cpu.preadHint != r.x0 {
                     task.cpu.preadHint = r.x0
                     task.noteUserWork(true)
-                } else { task.cpu.preadHint = nil }
+                }
             } else {
                 task.cpu.preadHint = nil
             }

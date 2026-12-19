@@ -27,7 +27,7 @@ def exercise(send, until, digest=None):
     until(b"PREAD-OK", 180)
 
 
-def report(log, cpus, swift):
+def report(log, cpus, swift, require_fast=True):
     output = log.read_text(errors="replace").replace("\r", "")
     if (f"pread SMP cpus={cpus}\n" not in output or
             "pread edges: offset/EOF/EFAULT/Capsicum/fd reuse verified\n" not in output or
@@ -51,7 +51,7 @@ def report(log, cpus, swift):
                 len(fast) != cpus or len(ticks) != cpus or
                 (workers > 1 and overlap == 0)):
             raise ValueError(f"invalid or serialized pread measurement in {log}")
-        if swift and cpus > 1 and workers == cpus and sum(fast[1:]) < calls // 4:
+        if swift and require_fast and cpus > 1 and workers == cpus and sum(fast[1:]) < calls // 4:
             raise ValueError(f"pread did not run enough calls on APs in {log}")
         print(f"{log.name}: {variant} workers={workers} wall={wall/1e6:.3f}s "
               f"system/wall={system/wall:.2f} overlap={overlap/1e6:.3f}s "
@@ -72,6 +72,8 @@ def main():
     parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--packages-kernel", action="store_true",
                         help="boot the full package/Xfce profile with the probe base image")
+    parser.add_argument("--allow-serial-baseline", action="store_true",
+                        help="record a prior SwiftBSD kernel without the AP pread fast path")
     parser.add_argument("--log-dir", type=Path, default=reference.CACHE)
     args = parser.parse_args()
     arm = args.arch == "arm64"
@@ -142,7 +144,7 @@ def main():
                     send("/sbin/reboot -pq")
                     if guest.wait(timeout=25):
                         raise RuntimeError(f"SwiftBSD shutdown failed, see {log}")
-                report(log, cpus, True)
+                report(log, cpus, True, not args.allow_serial_baseline)
 
 
 if __name__ == "__main__":
