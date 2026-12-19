@@ -24,6 +24,7 @@ struct SystemInfo {
     nonisolated(unsafe) static var accounting = CPUAccounting()
     static func start() { _ = clock }
     static var frequency: UInt64 { clock.frequency }
+    static var monotonicEpochTicks: UInt64 { clock.ticks }
     static var bootEpoch: UInt64? { origin?.seconds }
     static var monotonicTicks: UInt64 { clock_ticks() &- clock.ticks }
 

@@ -278,7 +278,13 @@ fork, COW and EFAULT transitions. With four guest CPUs, a single pinned
 worker must also report repeated CPU0 fast calls; other syscalls still use
 the direct path. Each child records the interval covering its tight syscall
 loop; the runner reports the span and the interval when every worker was
-active together, separate from setup and wait overhead.
+active together, separate from setup and wait overhead. On ARM64, the same
+probe also compares direct and indirect monotonic `clock_gettime` across
+pinned CPUs, checking ordered results, EINVAL, EFAULT, private COW pages,
+cross-page writes, and file-backed shared mappings against stock FreeBSD.
+FreeBSD libc may answer the direct call through vDSO, so the indirect raw
+syscall is the kernel-path timing comparison. Invalid-pointer errno probes
+also use the raw syscall because a vDSO store can fault in user mode.
 
 ```sh
 python3 -B Tools/abi/smp_syscalls.py --arch arm64 --cpus 1 4 --require-fast --fetch

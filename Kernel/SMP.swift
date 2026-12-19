@@ -68,6 +68,7 @@ extension SMP {
         var copyoutSlot: Int = -1
         var stackBytes: UInt64 = 0
         var clockFrequency: UInt64 = 0
+        var clockEpochTicks: UInt64 = 0
         var batchTicks: UInt64 = 0
         var start: UInt64 = 0
         var stop: UInt64 = 0
@@ -154,6 +155,38 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
                 continue
             }
         }
+        #if arch(arm64)
+        // CNTVCT_EL0 is one shared architectural counter on ARM64. The
+        // boot tick and frequency are immutable, so a worker can answer a
+        // monotonic query without observing mutable wall-clock state.
+        if syscall && fastCalls < 1023 && withinBudget && number == 232,
+           unsafe job.pointee.copyoutSlot >= 0 {
+            let indirect = entry == 0 || entry == 198
+            let id = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
+            let output = indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1
+            let hz = unsafe job.pointee.clockFrequency
+            let epoch = unsafe job.pointee.clockEpochTicks
+            if id & 0xffff_ffff == 4 && output != 0 &&
+               (1000...16_000_000_000).contains(hz) {
+                let now = clock_ticks()
+                if now >= epoch {
+                    let elapsed = now - epoch
+                    let seconds = elapsed / hz
+                    // hz <= 16e9 bounds this product below UInt64.max.
+                    let nanos = (elapsed % hz) * 1_000_000_000 / hz
+                    if UserSpace.workerWriteTimespec(unsafe job.pointee.copyoutSlot,
+                                                     stackBytes: unsafe job.pointee.stackBytes,
+                                                     at: output, seconds: seconds,
+                                                     nanos: nanos) {
+                        if indirect { unsafe job.pointee.frame.x8 = number }
+                        unsafe ResultCode.value(0).apply(to: &job.pointee.frame)
+                        unsafe job.pointee.fastCalls &+= 1
+                        continue
+                    }
+                }
+            }
+        }
+        #endif
         let value: UInt64?
         switch number {
         case 20: value = unsafe job.pointee.pid

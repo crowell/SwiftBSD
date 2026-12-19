@@ -27,13 +27,14 @@ def exercise(send, until, digest=None):
     until(b"SMP-OK", 180)
 
 
-def report(log, cpus, require_fast=False, require_shared=False):
+def report(log, cpus, arch, require_fast=False, require_shared=False):
     text = log.read_text(errors="replace").replace("\r", "")
     if f"syscall SMP cpus={cpus}\n" not in text or "syscall SMP probe passed\n" not in text:
         raise ValueError(f"incomplete syscall SMP result in {log}")
     if text.count("clock-burst fork/COW/EFAULT transitions verified") != 1:
         raise ValueError(f"clock-burst transition check did not complete in {log}")
-    cases = 4 * sum(n for n in (1, 2, 4) if n <= cpus)
+    case_workers = sum(n for n in (1, 2, 4) if n <= cpus)
+    cases = (6 if arch == "arm64" else 4) * case_workers
     partial = text.count("missing-page-partial=1")
     intact = text.count("missing-page-partial=0")
     if partial + intact != cases:
@@ -44,23 +45,27 @@ def report(log, cpus, require_fast=False, require_shared=False):
         raise ValueError(f"file-backed MAP_SHARED copyout did not run in {log}")
     if require_fast and partial:
         raise ValueError(f"SwiftBSD modified the first page of a failed copyout in {log}")
-    if text.count("main-stack fork copyout verified") != 2 * sum(n for n in (1, 2, 4) if n <= cpus):
+    stack_cases = (4 if arch == "arm64" else 2) * case_workers
+    if text.count("main-stack fork copyout verified") != stack_cases:
         raise ValueError(f"main-stack fork copyout did not complete in {log}")
     if require_fast and text.count("main-stack MAP_FIXED rejected") != \
-            2 * sum(n for n in (1, 2, 4) if n <= cpus):
+            stack_cases:
         raise ValueError(f"main-stack fixed mapping was not rejected in {log}")
     print(f"{log.name}: missing-second-page partial writes={partial}", flush=True)
-    rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed|cred-direct|cred-indirect|res-direct|res-indirect|res-stack-direct|res-stack-indirect) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
+    rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed|cred-direct|cred-indirect|res-direct|res-indirect|res-stack-direct|res-stack-indirect|time-direct|time-indirect) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
                       text, re.M)
     variants = ("direct", "indirect", "mixed", "cred-direct", "cred-indirect",
                 "res-direct", "res-indirect", "res-stack-direct", "res-stack-indirect")
+    if arch == "arm64":
+        variants += ("time-direct", "time-indirect")
     expected = [(variant, n) for variant in variants
                 for n in (1, 2, 4) if n <= cpus]
     if [(r[0], int(r[1])) for r in rows] != expected:
         raise ValueError(f"incorrect worker counts in {log}")
     for variant, workers, calls, wall, system in rows:
         workers, calls, wall, system = map(int, (workers, calls, wall, system))
-        if calls != (12000 if variant.startswith("res-") else 120000) * workers or wall <= 0:
+        clock_variant = variant.startswith(("res-", "time-"))
+        if calls != (12000 if clock_variant else 120000) * workers or wall <= 0:
             raise ValueError(f"invalid calls or time in {log}")
         print(f"{log.name}: {variant} workers={workers} calls={calls} wall={wall/1e6:.3f}s "
               f"throughput={calls*1e6/wall:.0f}/s child-system={system/1e6:.3f}s", flush=True)
@@ -79,7 +84,7 @@ def report(log, cpus, require_fast=False, require_shared=False):
                 int(interval[2]) != count or int(interval[3]) < int(interval[4]) or \
                 int(interval[3]) <= 0:
             raise ValueError(f"invalid worker overlap interval in {log}")
-        if require_fast and variant.startswith("res-") and count >= 4 and int(interval[4]) == 0:
+        if require_fast and variant.startswith(("res-", "time-")) and count >= 4 and int(interval[4]) == 0:
             raise ValueError(f"clock-copyout workers did not overlap in {log}")
         print(f"{log.name}: {variant} workers={count} loop-span={int(interval[3])/1e6:.3f}s "
               f"all-worker-overlap={int(interval[4])/1e6:.3f}s", flush=True)
@@ -95,7 +100,8 @@ def report(log, cpus, require_fast=False, require_shared=False):
         next_line = position + cpus + 2
         if next_line < len(section) and section[next_line].startswith("fastcalls"):
             values = [int(n) for n in section[next_line].split()[1:]]
-            needs_ap = count > 1 and (not variant.startswith("res-") or count >= 4)
+            clock_variant = variant.startswith(("res-", "time-"))
+            needs_ap = count > 1 and (not clock_variant or count >= 4)
             if len(values) != cpus or (needs_ap and sum(values[1:]) == 0):
                 raise ValueError(f"invalid AP fast-call counts in {log}")
             if require_fast and variant.startswith("res-") and count >= 4 and \
@@ -104,6 +110,9 @@ def report(log, cpus, require_fast=False, require_shared=False):
             if require_fast and variant.startswith("res-stack-") and count >= 4 and \
                     min(values) * 4 < (calls // count) * 3:
                 raise ValueError(f"main-stack clock_getres did not repeatedly copy out on every CPU in {log}")
+            if require_fast and variant.startswith("time-") and count >= 4 and \
+                    min(values) * 4 < (calls // count) * 3:
+                raise ValueError(f"monotonic clock_gettime did not repeatedly copy out on every CPU in {log}")
             if require_fast and variant.startswith("res-") and count == 1 and cpus > 1 and \
                     values[0] * 4 < (calls // count) * 3:
                 raise ValueError(f"single-worker clock_getres did not batch on CPU0 in {log}")
@@ -170,7 +179,7 @@ def main():
                                          accel, memory_mib=2048, cpus=cpus)
                 reference.run(cpu, argv, log, volume_mib=8,
                               exercise=lambda send, until: exercise(send, until, digest))
-                report(log, cpus, require_shared=True)
+                report(log, cpus, cpu, require_shared=True)
         if args.only != "freebsd":
             for cpus in args.cpus:
                 log = args.log_dir / f"smp-syscalls-{cpu}-{cpus}-swiftbsd.log"
@@ -201,7 +210,7 @@ def main():
                     send("/sbin/reboot -pq")
                     if guest.wait(timeout=25):
                         raise RuntimeError(f"SwiftBSD shutdown failed, see {log}")
-                report(log, cpus, args.require_fast,
+                report(log, cpus, cpu, args.require_fast,
                        args.require_file_shared or args.packages_kernel)
 
 

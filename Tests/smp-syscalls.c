@@ -32,6 +32,21 @@ resolution(int mode, struct timespec *output)
                      : clock_getres(CLOCK_MONOTONIC, output);
 }
 
+static int
+time_query(int mode, struct timespec *output)
+{
+    if (mode == 9) return clock_gettime(CLOCK_MONOTONIC, output);
+    if (mode == 10) return (int)syscall(SYS_clock_gettime, CLOCK_MONOTONIC, output);
+    return resolution(mode, output);
+}
+
+static int
+valid_time(int mode, const struct timespec *value)
+{
+    return value->tv_sec >= 0 && value->tv_nsec >= 0 && value->tv_nsec < 1000000000 &&
+        (mode >= 9 || (value->tv_sec == 0 && value->tv_nsec > 0));
+}
+
 struct sample {
     unsigned long core[4][CPUSTATES];
     unsigned long total[CPUSTATES];
@@ -90,23 +105,23 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
             // The parent owns this page across fork. AP copyout must reject
             // COW and let the BSP split it with normal clock_getres semantics.
             CHECK(cow != NULL && cow[0] == 0x5a);
-            CHECK(resolution(mode, (struct timespec *)cow) == 0);
+            CHECK(time_query(mode, (struct timespec *)cow) == 0);
             struct timespec check;
             memcpy(&check, cow, sizeof(check));
-            CHECK(check.tv_sec == 0 && check.tv_nsec > 0 && check.tv_nsec < 1000000000);
+            CHECK(valid_time(mode, &check));
             // The first page is now private, but the second still belongs
             // to the parent. A spanning copyout must fall back and split it.
-            CHECK(resolution(mode, (struct timespec *)(cow + 4096 - 8)) == 0);
+            CHECK(time_query(mode, (struct timespec *)(cow + 4096 - 8)) == 0);
             memcpy(&check, cow + 4096 - 8, sizeof(check));
-            CHECK(check.tv_sec == 0 && check.tv_nsec > 0 && check.tv_nsec < 1000000000);
+            CHECK(valid_time(mode, &check));
 
             cross = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
                          MAP_ANON | MAP_PRIVATE, -1, 0);
             CHECK(cross != MAP_FAILED);
             memset(cross, 0x5a, 8192);
-            CHECK(resolution(mode, (struct timespec *)(cross + 4096 - 8)) == 0);
+            CHECK(time_query(mode, (struct timespec *)(cross + 4096 - 8)) == 0);
             memcpy(&check, cross + 4096 - 8, sizeof(check));
-            CHECK(check.tv_sec == 0 && check.tv_nsec > 0 && check.tv_nsec < 1000000000);
+            CHECK(valid_time(mode, &check));
 
             char *missing = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
                                  MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -114,7 +129,12 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
             memset(missing, 0x5a, 4096);
             CHECK(munmap(missing + 4096, 4096) == 0);
             errno = 0;
-            CHECK(resolution(mode, (struct timespec *)(missing + 4096 - 8)) == -1 && errno == EFAULT);
+            // Stock FreeBSD's direct libc clock_gettime can write through
+            // vDSO in user mode, raising SIGSEGV on this invalid span.
+            // Exercise the syscall ABI for the EFAULT comparison.
+            CHECK((mode >= 9 ? (int)syscall(SYS_clock_gettime, CLOCK_MONOTONIC,
+                (struct timespec *)(missing + 4096 - 8)) :
+                time_query(mode, (struct timespec *)(missing + 4096 - 8))) == -1 && errno == EFAULT);
             int partial = 0;
             for (int i = 0; i < 8; i++) partial |= missing[4096 - 8 + i] != (char)0x5a;
             printf("missing-page-partial=%d\n", partial);
@@ -136,9 +156,9 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
                 puts("file-backed MAP_SHARED unavailable");
             } else {
                 memset(shared, 0x5a, 4096);
-                CHECK(resolution(mode, (struct timespec *)shared) == 0);
+                CHECK(time_query(mode, (struct timespec *)shared) == 0);
                 memcpy(&check, other, sizeof(check));
-                CHECK(check.tv_sec == 0 && check.tv_nsec > 0 && check.tv_nsec < 1000000000);
+                CHECK(valid_time(mode, &check));
                 CHECK(munmap(other, 4096) == 0 && munmap(shared, 4096) == 0);
                 puts("file-backed MAP_SHARED verified");
             }
@@ -173,8 +193,16 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
     pid_t self = getpid();
     if (mode >= 7) {
         CHECK(stack_cow != NULL && stack_cow[0] == 0x5a);
-        CHECK(resolution(mode, (struct timespec *)stack_cow) == 0);
+        CHECK(time_query(mode, (struct timespec *)stack_cow) == 0);
         puts("main-stack fork copyout verified");
+    }
+    if (mode >= 9) {
+        struct timespec check;
+        errno = 0;
+        CHECK((int)syscall(SYS_clock_gettime, -1, &check) == -1 && errno == EINVAL);
+        errno = 0;
+        CHECK((int)syscall(SYS_clock_gettime, CLOCK_MONOTONIC,
+            (struct timespec *)(uintptr_t)1) == -1 && errno == EFAULT);
     }
     int iterations = mode >= 5 ? RES_ITERATIONS : mode >= 3 ? ITERATIONS / 2 : ITERATIONS;
     // All workers finish setup before the parent releases this gate. The
@@ -182,13 +210,19 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
     CHECK(write(ready, "r", 1) == 1);
     CHECK(read(gate, &token, 1) == 0);
     struct interval interval = { .start = microseconds(), .id = id };
+    struct timespec previous = {0, 0};
     for (int i = 0; i < iterations; i++) {
         errno = EBUSY;
         if (mode >= 5) {
             struct timespec *target = mode >= 7 ? output :
                 (i & 1 ? (struct timespec *)(cross + 4096 - 8) : output);
-            CHECK(resolution(mode, target) == 0);
-            CHECK(target->tv_sec == 0 && target->tv_nsec > 0 && target->tv_nsec < 1000000000);
+            CHECK(time_query(mode, target) == 0);
+            CHECK(valid_time(mode, target));
+            if (mode >= 9) {
+                CHECK(target->tv_sec > previous.tv_sec ||
+                    (target->tv_sec == previous.tv_sec && target->tv_nsec >= previous.tv_nsec));
+                previous = *target;
+            }
         } else if (mode >= 3) {
             if (mode == 3) {
                 CHECK(getuid() == real_uid && geteuid() == effective_uid);
@@ -286,7 +320,8 @@ run(int count, int mode)
         mode == 0 ? "direct" : mode == 1 ? "indirect" :
         mode == 2 ? "mixed" : mode == 3 ? "cred-direct" : mode == 4 ? "cred-indirect" :
         mode == 5 ? "res-direct" : mode == 6 ? "res-indirect" :
-        mode == 7 ? "res-stack-direct" : "res-stack-indirect",
+        mode == 7 ? "res-stack-direct" : mode == 8 ? "res-stack-indirect" :
+        mode == 9 ? "time-direct" : "time-indirect",
         count, (mode >= 5 ? RES_ITERATIONS : 2 * ITERATIONS) * count,
         (uintmax_t)(b.usec - a.usec), (uintmax_t)system);
     for (int i = 0; i <= cpus; i++) {
@@ -361,7 +396,13 @@ main(void)
     CHECK(sysctlnametomib("kern.cp_time", total_mib, &len) == 0 && len == 2);
     printf("syscall SMP cpus=%d\n", cpus);
     clock_burst_transitions();
-    for (int mode = 0; mode <= 8; mode++) {
+    for (int mode = 0; mode <= (
+#if defined(__aarch64__)
+        10
+#else
+        8
+#endif
+        ); mode++) {
         run(1, mode);
         if (cpus >= 2) run(2, mode);
         if (cpus >= 4) run(4, mode);

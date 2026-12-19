@@ -1537,6 +1537,7 @@ struct Scheduler {
             jobs[cpu].copyoutSlot = slot
             jobs[cpu].stackBytes = slots.span[slot]!.process.memory.stack
             jobs[cpu].clockFrequency = SystemInfo.frequency
+            jobs[cpu].clockEpochTicks = SystemInfo.monotonicEpochTicks
             jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
         }
         jobs[primary].frame = task.frame
@@ -1550,6 +1551,7 @@ struct Scheduler {
             jobs[primary].copyoutSlot = activeSlot
             jobs[primary].stackBytes = task.process.memory.stack
             jobs[primary].clockFrequency = SystemInfo.frequency
+            jobs[primary].clockEpochTicks = SystemInfo.monotonicEpochTicks
         }
         jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
         for cpu in 0..<4 where indices[cpu] >= 0 {
