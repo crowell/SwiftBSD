@@ -256,7 +256,8 @@ check-all:
 .build/vm-packages.o: VM_FLAGS = -DXFCE -DPACKAGES -DVIRTIO -DSTORAGE
 .build/vm-xfce.o: VM_FLAGS = -DXFCE
 .build/vm-full.o: VM_FLAGS = -DFULL_BASE -DSINGLE_USER
-.build/vm.o .build/vm-full.o .build/vm-xfce.o .build/vm-packages.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h Makefile | .build
+.build/vm-hvf.o: VM_FLAGS = -DVIRTIO
+.build/vm.o .build/vm-hvf.o .build/vm-full.o .build/vm-xfce.o .build/vm-packages.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h Makefile | .build
 	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS $(VM_FLAGS) -emit-object $(filter %.swift,$^) -o $@
 .build/vm.elf: .build/vm.o Arch/kernel.ld $(OBJS)
 	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(OBJS) $<
@@ -471,6 +472,24 @@ smoke-smp: .build/base.elf .build/smp.img $(QEMU_DEP)
 smoke-smp-x86_64:
 	$(MAKE) -f Arch/x86_64/Makefile smoke-smp SMP_CPUS=$(SMP_CPUS)
 check-smp: smoke-smp smoke-smp-x86_64
+
+# Apple silicon HVF uses GICv3. Supply virtio-rng for the ELF stack canary
+# on hosts without guest RNDR. Keep these images separate from TCG builds.
+.PHONY: check-smp-hvf
+SMP_HVF = $(QEMU) -machine virt,gic-version=3 -cpu host -accel hvf -smp $(SMP_CPUS) \
+    -nographic -monitor none -nic none -global virtio-mmio.force-legacy=true -device virtio-rng-device
+SMP_HVF_OBJS = $(filter-out .build/time.o .build/guest.o,$(OBJS)) .build/time-hvf.o .build/virtio.o
+.build/base-hvf.o: $(KERNEL) Arch/platform.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DSINGLE_USER -DFULL_BASE -DVIRTIO -emit-object $(KERNEL) -o $@
+.build/base-hvf.elf: .build/base-hvf.o $(SMP_HVF_OBJS) .build/base-guest.o Arch/kernel.ld
+.build/vm-hvf.elf: .build/vm-hvf.o $(SMP_HVF_OBJS) .build/guest.o Arch/kernel.ld
+.build/vm-packages-hvf.elf: .build/vm-packages.o $(SMP_HVF_OBJS) .build/vm-guest.o Arch/kernel.ld
+.build/base-hvf.elf .build/vm-hvf.elf .build/vm-packages-hvf.elf:
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+check-smp-hvf: .build/base-hvf.elf .build/smp.img .build/vm-hvf.elf .build/vm-packages-hvf.elf $(QEMU_DEP)
+	python3 Tests/boot.py --vm-smp $(SMP_HVF) -m 512M -kernel .build/vm-hvf.elf
+	python3 Tests/boot.py --vm-smp $(SMP_HVF) -m 4G -kernel .build/vm-packages-hvf.elf
+	python3 Tests/threads.py run-smp $(SMP_HVF) -m 2G -kernel $< $(ARM_VOLUME)
 
 .PHONY: check-processes smoke-processes smoke-processes-x86_64
 .build/processes.img: Tests/threads.py Tests/processes.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf .build/rescue
