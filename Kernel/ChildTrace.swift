@@ -9,6 +9,7 @@ struct ChildTrace {
     var resumeSignal = false
     var resumeEntry = false
     var executing = false
+    var restoredFrame = false
     private var number: UInt64 = 0
     private var count = 0
     private var args = InlineArray<8, UInt64>(repeating: 0)
@@ -89,6 +90,7 @@ struct ChildTrace {
         childPID = 0
         signal = 0
         flags = 0
+        restoredFrame = false
         executing = true
     }
 
@@ -105,8 +107,8 @@ struct ChildTrace {
     func result(_ address: UInt64, size: UInt64, frame: UserFrame) -> ResultCode {
         guard flags & 8 != 0 else { return .error(22) }
         var values = InlineArray<3, UInt64>(repeating: 0)
-        if flags & 16 != 0 || number == 417 {
-            // exec and sigreturn restore a user frame without writing a
+        if flags & 16 != 0 || restoredFrame {
+            // Successful exec and context restores install a frame without a
             // normal result. FreeBSD exposes EJUSTRETURN in sr_error.
             values[2] = 0xffff_fffe
         } else {
@@ -147,7 +149,7 @@ struct ChildTrace {
                 out.put(88, info.reason)
             }
             for i in 0..<name.count { out[128 + i] = name[i] }
-            out.put(148, childPID, width: 4)
+            if flags & 0x40 != 0 { out.put(148, childPID, width: 4) }
             if flags & 12 != 0 {
                 out.put(152, number, width: 4)
                 out.put(156, UInt64(count), width: 4)

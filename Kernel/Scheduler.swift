@@ -702,25 +702,26 @@ struct Scheduler {
             }
             // kern_wait6 consumes the event before the syscall's copyout.
             if request.options & 8 == 0 {
-                if exited && child.process.ppid != task.process.pid {
+                if exited {
                     slots[i]?.debug.owner = 0
-                    let parent = child.process.ppid
-                    if parent != 0 {
-                        post(20, to: Int(parent - 1), notice: SignalNotice(child: child.process, status: status,
-                                                                        exitValue: child.exitValue))
-                        if case .waiting = slots[Int(parent - 1)]?.state { slots[Int(parent - 1)]?.state = .ready }
-                    }
-                } else if exited {
-                    slots[i]?.debug.owner = 0
-                    task.children.add(total)
                     task.process.signals.reap(child.process.pid)
-                    if child.hasDescriptor {
-                        // Descriptor readers retain exit data after waitpid,
-                        // but the process has left its reaper's list.
-                        slots[i]?.waitByPID = false
-                        slots[i]?.reaper = 0
-                        slots[i]?.subtree = 0
-                    } else { slots[i] = nil }
+                    if task.peers > 0 {
+                        for j in 0..<peerBound where threads[j]?.pid == task.process.pid {
+                            threads[j]?.pending.reap(child.process.pid)
+                        }
+                    }
+                    if child.process.ppid != task.process.pid {
+                        notifyExit(child, status, to: child.process.ppid)
+                    } else {
+                        task.children.add(total)
+                        if child.hasDescriptor {
+                            // Descriptor readers retain exit data after waitpid,
+                            // but the process has left its reaper's list.
+                            slots[i]?.waitByPID = false
+                            slots[i]?.reaper = 0
+                            slots[i]?.subtree = 0
+                        } else { slots[i] = nil }
+                    }
                 } else { slots[i]?.jobEvent = nil }
             }
             return request.report(child.process, code: status, exited: exited,
@@ -969,7 +970,25 @@ struct Scheduler {
         guard pid > 0 else { return }
         let i = Int(pid) - 1
         if slots[i]?.process.signals.wantsJobEvents == true { post(20, to: i) }
+        wakeParent(pid)
+    }
+
+    private mutating func notifyExit(_ child: borrowing Task, _ status: UInt16, to pid: UInt64) {
+        guard pid > 0, child.waitByPID else { return }
+        post(20, to: Int(pid) - 1,
+             notice: SignalNotice(child: child.process, status: status, exitValue: child.exitValue))
+        wakeParent(pid)
+    }
+
+    // waitpid can be sleeping in a peer, including when SIGCHLD is ignored.
+    private mutating func wakeParent(_ pid: UInt64) {
+        let i = Int(pid) - 1
         if case .waiting = slots[i]?.state { slots[i]?.state = .ready }
+        if peerBound > 0 {
+            for j in 0..<peerBound where threads[j]?.pid == pid {
+                if case .waiting = threads[j]?.state { threads[j]?.state = .ready }
+            }
+        }
     }
 
     // SIGCONT wakes a stopped process even when masked or ignored. SIGKILL
@@ -978,6 +997,14 @@ struct Scheduler {
         guard signal == 19 || signal == 9, slots[i]?.stopped == true else { return false }
         // SIGCONT cannot substitute for PT_CONTINUE on a trace stop.
         if signal == 19 && slots[i]?.traced == true { return false }
+        if signal == 9 {
+            // A killed tracee must not execute a saved syscall entry or
+            // attempt to report a second stop before taking SIGKILL.
+            slots[i]?.debug.resumeEntry = false
+            slots[i]?.debug.executing = false
+            slots[i]?.debug.resumeSignal = false
+            slots[i]?.process.signals.traceNotice = nil
+        }
         slots[i]?.stopped = false
         slots[i]?.jobEvent = signal == 19 ? 19 : nil
         return signal == 19
@@ -1320,32 +1347,40 @@ struct Scheduler {
         Kqueue.exited(pid, status)
         if task.isReaper && pid != root + 1 { abandonReaper(&task) }
         let waiter = task.debug.owner == 0 ? task.process.ppid : task.debug.owner
-        if task.waitByPID && waiter != 0 {
-            post(20, to: Int(waiter) - 1,
-                 notice: SignalNotice(child: task.process, status: status, exitValue: task.exitValue))
-        }
+        notifyExit(task, status, to: waiter)
         for i in 0..<slots.count {
-            if slots[i]?.debug.owner == pid {
+            let lostDebugger = slots[i]?.debug.owner == pid
+            if lostDebugger {
                 slots[i]?.debug.owner = 0
                 if slots[i]?.traced == true {
                     slots[i]?.traceMask = nil
                     _ = sendToSlot(9, i)
                 }
             }
-            if slots[i]?.process.ppid == pid {
+            let orphaned = slots[i]?.process.ppid == pid
+            if orphaned {
                 guard let adopter = slots[i]?.reaper, adopter != 0 else { continue }
                 slots[i]?.process.ppid = adopter
-                if case .zombie(let code) = slots[i]?.state {
-                    if let child = slots.span[i], child.waitByPID, adopter > 0 {
-                        let notice = SignalNotice(child: child.process, status: code, exitValue: child.exitValue)
-                        post(20, to: Int(adopter) - 1, notice: notice)
-                    }
-                    continue
+            }
+            if orphaned || lostDebugger, case .zombie(let code) = slots[i]?.state {
+                // FreeBSD 15.2 clears P_TRACED on exit. A debugger dying
+                // with an unreaped zombie therefore leaves it to the
+                // reaper, even when the original parent is still alive.
+                if lostDebugger, let adopter = slots[i]?.reaper, adopter != 0 {
+                    slots[i]?.process.ppid = adopter
                 }
+                // A live debugger gets the first wait and has already
+                // received SIGCHLD. Defer any new parent's notice until then.
+                if let child = slots[i], child.debug.owner == 0 {
+                    notifyExit(child, code, to: child.process.ppid)
+                }
+                continue
+            }
+            if orphaned {
                 slots[i]?.waitByPID = true
                 if slots[i]?.traced == true { continue }
                 if let signal = slots[i]?.deathSignal, signal != 0, sendToSlot(signal, i) == true {
-                    notifyJobParent(adopter)
+                    notifyJobParent(slots[i]!.process.ppid)
                 }
             }
             if case .waiting = slots[i]?.state { slots[i]?.state = .ready }
@@ -2018,7 +2053,7 @@ struct Scheduler {
                     trace.complete(r.x8, reply)
                     #endif
                     task.complete(reply, r)
-                }
+                } else if task.traced { task.debug.restoredFrame = true }
                 continue
             #if MAC_BIBA
             case 384, 409:
@@ -3485,7 +3520,7 @@ extension Scheduler {
                 total.add(target.children)
             } else if let value = target.jobEvent,
                       request.options & target.waitEventMask != 0,
-                      !target.traced || target.process.ppid == task.process.pid {
+                      !target.traced || target.debug.owner == task.process.pid {
                 code = value
                 exited = false
                 if request.options & 8 == 0 { slots[index]?.jobEvent = nil }
