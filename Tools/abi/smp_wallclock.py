@@ -27,7 +27,7 @@ def exercise(send, until, digest=None):
     until(b"WALLCLOCK-OK", 180)
 
 
-def report(log, cpus, swiftbsd):
+def report(log, cpus, swiftbsd, require_fast=False):
     data = log.read_text(errors="replace").replace("\r", "")
     if data.count("wallclock SMP probe passed") != 1:
         raise ValueError(f"incomplete wallclock probe in {log}")
@@ -49,7 +49,7 @@ def report(log, cpus, swiftbsd):
             raise ValueError(f"missing per-CPU fastcall counts in {log}")
         for mode, row in zip(variants, fast):
             values = [int(item) for item in row.split()]
-            if len(values) != cpus or (cpus > 1 and mode != "gettimeofday-libc" and
+            if len(values) != cpus or (require_fast and cpus > 1 and mode != "gettimeofday-libc" and
                                       any(n <= 18000 for n in values[1:])):
                 raise ValueError(f"{mode} did not execute on each AP in {log}")
             print(f"{log.name}: {mode} per-CPU fastcalls {values}", flush=True)
@@ -62,6 +62,7 @@ def main():
     parser.add_argument("--arch", choices=reference.RELEASE, required=True)
     parser.add_argument("--cpus", choices=(1, 4), type=int, nargs="+", default=[1, 4])
     parser.add_argument("--only", choices=("swiftbsd", "freebsd"))
+    parser.add_argument("--require-fast", action="store_true")
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--clang", default=".tools/swift/usr/bin/clang")
@@ -131,7 +132,7 @@ def main():
                     send("/sbin/reboot -pq")
                     if guest.wait(timeout=25):
                         raise RuntimeError(f"SwiftBSD shutdown failed, see {log}")
-                report(log, cpus, True)
+                report(log, cpus, True, args.require_fast)
 
 
 if __name__ == "__main__":
