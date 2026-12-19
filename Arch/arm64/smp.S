@@ -15,45 +15,6 @@ smp_cpu_id:
     and x0, x0, #255
     ret
 
-// Giant has a next-ticket word and the ticket being served. A contended
-// acquire arms the exclusive monitor on the owner before WFE. A store
-// to that word clears the reservation and signals the waiting CPU.
-.global smp_ticket_take
-smp_ticket_take:
-    ldr x1, =.Llocks
-    add x1, x1, x0, lsl #7
-1:  ldxr x0, [x1]
-    add x2, x0, #1
-    stxr w3, x2, [x1]
-    cbnz w3, 1b
-    add x1, x1, #8
-    ldar x2, [x1]
-    cmp x2, x0
-    b.eq 4f
-2:  ldaxr x2, [x1]
-    cmp x2, x0
-    b.eq 3f
-    wfe
-    b 2b
-3:  clrex
-4:  ret
-
-.global smp_ticket_drop
-smp_ticket_drop:
-    ldr x2, =.Llocks
-    add x2, x2, x0, lsl #7
-    add x2, x2, #8
-    add x1, x1, #1
-    stlr x1, [x2]
-    ret
-
-.global smp_ticket_tail
-smp_ticket_tail:
-    ldr x1, =.Llocks
-    add x1, x1, x0, lsl #7
-    ldar x0, [x1]
-    ret
-
 // Private notification word outside the mailbox payload. WFE consumes
 // a previously delivered event if publication raced the idle transition.
 .global smp_kick
@@ -66,7 +27,7 @@ smp_kick:
     sev
     ret
 
-// Arm the boot CPU's timed wait while Giant still excludes publishers.
+// Arm the boot CPU's timed wait before the scheduler publishes its idle mask.
 .global smp_prepare_idle
 smp_prepare_idle:
     ldr x1, =.Lslots+96
@@ -269,8 +230,6 @@ smp_join:
 
 .section .bss.smp,"aw",@nobits
 .p2align 7
-.Llocks:
-    .skip 2 * 128
 .Lslots:
     .skip 4 * 128
 .Lbounds:

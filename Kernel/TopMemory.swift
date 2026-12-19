@@ -35,7 +35,7 @@ enum TopMemory {
     static var swapPagesIn: UInt64 { SwapDevice.pagesIn }
     static var swapPagesOut: UInt64 { SwapDevice.pagesOut }
 
-    // Giant serializes updates from the executing CPU. Counters persist
+    // Exclusive dispatch serializes updates from the executing CPU. Counters persist
     // across process and scheduler exits.
     struct Events {
         var switches: UInt64 = 0

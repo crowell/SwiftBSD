@@ -1,5 +1,5 @@
 #if VM_CHECKS
-// Hold Giant until every secondary has reserved a ticket. Only the
+// Hold the directory writer until every secondary has reserved a ticket. Only the
 // atomic ticket allocation is awaited here. No worker needs the lock
 // to reserve one. Join after release and verify every handoff.
 enum KernelLockChecks {
@@ -9,12 +9,12 @@ enum KernelLockChecks {
     static func run() {
         let n = SMP.count
         SMP.acquireKernel()
-        let start = smp_ticket_tail(SMP.Lock.giant.rawValue)
+        let start = SMP.writerGeneration
         for cpu in 1..<n {
             smp_submit(cpu, { KernelLockChecks.contend($0, $1, $2, $3) }, cpu, 0, 0, 0)
         }
         let deadline = clock_ticks() &+ 5 * clock_frequency()
-        while smp_ticket_tail(SMP.Lock.giant.rawValue) &- start < n - 1 {
+        while SMP.writerGeneration &- start < n - 1 {
             if clock_ticks() >= deadline { Console.failure("SMP ticket allocation") }
             smp_relax()
         }
@@ -29,15 +29,45 @@ enum KernelLockChecks {
             Console.failure("SMP lost lock handoff")
         }
         SMP.releaseKernel()
+        if n > 1 {
+            shared(n, cancel: false)
+            shared(n, cancel: true)
+        }
         Console.write("SMP lock handoffs passed CPUs=")
         Console.hex(n)
         Console.write("\n")
     }
 
+    // Queue readers behind a writer, then either release them as one
+    // cohort or cancel them while holding the write grant. The latter
+    // models a writer waiting for their outstanding VM leases.
+    private static func shared(_ count: UInt64, cancel: Bool) {
+        SMP.acquireKernel()
+        for cpu in 1..<count {
+            smp_submit(cpu, { _, _, _, _ in
+                guard SMP.borrowDirectory() else { return 0 }
+                SMP.returnDirectory()
+                return 1
+            }, 0, 0, 0, 0)
+        }
+        let deadline = clock_ticks() &+ 5 * clock_frequency()
+        while SMP.directoryReaders != count - 1 {
+            if clock_ticks() >= deadline { Console.failure("SMP shared admission") }
+            smp_relax()
+        }
+        if cancel { SMP.drainLeases() }
+        else { SMP.releaseKernel() }
+        for cpu in 1..<count where smp_join(cpu) != (cancel ? 0 : 1) {
+            Console.failure("SMP reader handoff")
+        }
+        if cancel { SMP.releaseKernel() }
+        precondition(SMP.directoryReaders == 0)
+    }
+
     private static func contend(_ cpu: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
         for _ in 0..<128 {
             SMP.acquireKernel()
-            SMP.requireGiant()
+            SMP.requireWriter()
             let old = unsafe total
             smp_relax()
             unsafe total = old + 1
@@ -49,7 +79,7 @@ enum KernelLockChecks {
 }
 
 // Exercise the same VM operations as copyin/copyout on each CPU, with
-// identical addresses in unrelated VMs. Only the writer phase holds Giant.
+// identical addresses in unrelated VMs. Writers hold the directory exclusively.
 // During the reader phase the mappings are resident and immutable.
 enum AddressSpaceChecks {
     private static let data = AnonymousMemory.lowerBound
@@ -103,7 +133,7 @@ enum AddressSpaceChecks {
         return 1
     }
 
-    // A writer outside the user round must retry without holding Giant.
+    // A writer outside the user round must retry without holding the directory writer.
     // Let CPU 0 keep a translation cached while CPU 1 waits to split a
     // COW mapping. After handoff CPU 0 must see the replacement frame,
     // even though it still has the same root and process selected.
@@ -120,19 +150,19 @@ enum AddressSpaceChecks {
         jobs[0].identity = SMP.Identity(process: 1, slot: 0, generation: seed)
         jobs[0].vmSlot = 0
         SMP.depart(jobs.span, mask: 1)
-        let first = smp_ticket_tail(SMP.Lock.giant.rawValue)
+        let first = SMP.writerGeneration
         smp_submit(1, { seed, _, _, _ in AddressSpaceChecks.writer(seed) }, seed, 0, 0, 0)
         // Only the writer requests tickets until resumeKernel. The second
         // ticket proves it hit the active round and released its first.
         let deadline = clock_ticks() &+ 5 * clock_frequency()
-        while smp_ticket_tail(SMP.Lock.giant.rawValue) &- first < 2 {
+        while SMP.writerGeneration &- first < 2 {
             if clock_ticks() >= deadline { Console.failure("SMP VM writer retry") }
             smp_relax()
         }
         guard UserSpace.read(data, 1, { $0[0] }) == UInt8(seed) else {
             Console.failure("SMP VM early mutation")
         }
-        // CPU 0 is the round's sole participant. CPU 1 needs Giant to
+        // CPU 0 is the round's sole participant. CPU 1 needs the directory writer to
         // finish its separate write, so join only after releasing it.
         SMP.resumeKernel(1)
         SMP.releaseKernel()
@@ -145,7 +175,7 @@ enum AddressSpaceChecks {
     }
 
     // Keep a real translation lease on CPU 0. A writer in a different
-    // VM must be able to take Giant, change PTEs and return independently.
+    // VM must be able to take the directory writer, change PTEs and return independently.
     private static func independent(_ seed: UInt64) {
         let owner = SMP.Identity(process: 1, slot: 0, generation: seed)
         let version = SMP.version(0)

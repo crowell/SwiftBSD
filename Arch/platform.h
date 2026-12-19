@@ -75,13 +75,9 @@ word smp_start(void);
 void smp_submit(word cpu, smp_work work, word a, word b, word c, word d);
 word smp_join(word cpu);
 word smp_cpu_id(void);
-// Giant ticket operations. CPU-local translation leases use Swift atomics.
-word smp_ticket_take(word lock);
-void smp_ticket_drop(word lock, word ticket);
-word smp_ticket_tail(word lock);
 void smp_relax(void);
 // Scheduler sleep and wake for a registered secondary. One outstanding
-// notification per CPU, serialized by Giant.
+// notification per CPU, published during exclusive dispatch.
 void smp_park(word cpu);
 void smp_prepare_idle(word peers);
 void smp_kick(word cpu);

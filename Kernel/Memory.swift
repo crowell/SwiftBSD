@@ -1038,7 +1038,7 @@ enum UserSpace {
     // Build the window before publication. Every cached worker has left
     // its private root and completed a local invalidation before join.
     static func workerRoot(_ index: Int, cpu: Int) -> UInt64 {
-        if SMP.count > 1 { SMP.requireGiant() }
+        if SMP.count > 1 { SMP.requireWriter() }
         let window = Window.worker(cpu)
         precondition(window.address != installed.address)
         if window.table == 0 { window.prepare() }
@@ -1051,7 +1051,7 @@ enum UserSpace {
     }
 
     // A root change is a full local TLB and instruction synchronization
-    // point. Finish before releasing the mailbox or handing Giant back.
+    // point. Finish before releasing the mailbox or handing the directory writer back.
     static func enterWindow(_ address: UInt64, slot index: Int, cpu: UInt64) {
         precondition(installed.address == root)
         if address != 0 {
@@ -1076,7 +1076,7 @@ enum UserSpace {
         if installed.address != root { smp_vm_switch(root) }
     }
 
-    // A CPU acquiring Giant after another CPU may retain an inactive
+    // A CPU acquiring the directory writer after another CPU may retain an inactive
     // translation under the boot root. Invalidate before using the alias.
     static func refreshWindow() {
         flush_tlb()
@@ -1350,7 +1350,7 @@ enum UserSpace {
 
     static func activate(_ index: Int) {
         if SMP.count > 1 {
-            SMP.requireGiant()
+            SMP.requireWriter()
             let cpu = smp_cpu_id()
             if cpu != 0 && installed.address == root {
                 let address = workerRoot(index, cpu: Int(cpu))
@@ -1869,7 +1869,7 @@ enum UserSpace {
 
     // Import the iovec table once. Only descriptors live in private wired
     // pages (1..4). The data is still copied from the caller on demand,
-    // after restoring that process's VM. Giant serializes these frame ops.
+    // after restoring that process's VM. Exclusive dispatch serializes these frame ops.
     struct PipeVectors {
         private var pages = InlineArray<4, UInt64>(repeating: 0)
         private(set) var count = 0
@@ -2130,7 +2130,7 @@ enum UserSpace {
 
     #if XFCE
     // Complete outstanding user accesses before memmove touches any
-    // byte of a mapped extent. Giant prevents a new alias during the move.
+    // byte of a mapped extent. Exclusive dispatch prevents a new alias during the move.
     static func quiesceFileViews(from first: Int, blocks: Int) {
         guard SMP.count > 1 else { return }
         let start = PackagePayload.base + UInt64(DataVolume.offset(DataVolume.fileCount + first))
@@ -2153,7 +2153,7 @@ enum UserSpace {
     // Walk every live alias once, including children with inactive tables.
     // Source and destination can overlap, so never rescan a moved leaf.
     static func moveFileViews(from first: Int, to destination: Int, blocks: Int) {
-        if SMP.count > 1 { SMP.requireGiant() }
+        if SMP.count > 1 { SMP.requireWriter() }
         let start = PackagePayload.base + UInt64(DataVolume.offset(DataVolume.fileCount + first))
         let end = start + UInt64(blocks * DataVolume.slotBytes)
         let target = PackagePayload.base + UInt64(DataVolume.offset(DataVolume.fileCount + destination))
@@ -2204,7 +2204,7 @@ enum UserSpace {
     // Shared mappings still pin the inode. Only walk live tables when
     // every remaining alias is private and a slot really must be released.
     static func detachPrivateViews(_ index: Int) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        if SMP.count > 1 { SMP.requireWriter() }
         guard canDetachPrivateViews(index) else { return false }
         var remaining = unsafe views.borrowed[viewIndex(index)]
         let start = PackagePayload.base + UInt64(PackagePayload.offset(index))
@@ -2627,7 +2627,7 @@ enum UserSpace {
 
     private static func requireQuiescent(_ index: Int) {
         if SMP.count > 1 {
-            SMP.requireGiant()
+            SMP.requireWriter()
             precondition(SMP.activeCPUs(index) == 0)
         }
     }
@@ -3077,7 +3077,7 @@ enum UserSpace {
                               stackLimit: UInt64? = nil) -> MemoryUsage? {
         changingTranslations()
         var memory = MemoryUsage()
-        if SMP.count > 1 { SMP.requireGiant() }
+        if SMP.count > 1 { SMP.requireWriter() }
         let requested = stackLimit ?? ProcessResources.initialStack
         guard requested <= ProcessResources.maximumStack else { return nil }
         memory.stack = max(UInt64(InitialStack.maximumBytes), (requested + mask) & ~mask)

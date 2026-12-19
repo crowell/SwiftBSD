@@ -2,9 +2,9 @@
 import Synchronization
 
 extension SMP {
-    // Giant serializes grants. Each CPU alone retires its translation
-    // lease before requesting Giant again. A writer holding Giant can
-    // observe leases draining without taking a second lock on every poll.
+    // Directory writers grant leases. Each CPU alone retires its own
+    // translation lease before requesting exclusive dispatch. The writer
+    // can observe leases draining without another lock on every poll.
     // Encode the stable thread cell and VM together. Zero denotes idle.
     private static let bootLease = Atomic<Int>(0)
     private static let lease1 = Atomic<Int>(0)
@@ -37,22 +37,22 @@ extension SMP {
         return mask
     }
 
-    // Access only under Giant. No CPU touches the idle root's user
+    // Access only in exclusive dispatch. No CPU touches the idle root's user
     // mappings after a handoff until it has invalidated stale entries.
     nonisolated(unsafe) private static var lastCPU: UInt64 = 0
 
     // A CPU leaves its private translation root and relinquishes its
-    // reservation BEFORE queuing for Giant. Thus a VM writer can wait for
-    // just its readers, even if they all trap while the writer holds Giant.
-    // No reader can re-enter until it takes Giant and reserves again.
+    // reservation before requesting another turn. A VM writer need only
+    // drain readers of that VM. They can all trap while the writer holds
+    // the directory, but need a fresh exclusive grant to renew a lease.
     nonisolated(unsafe) private static var versions = ProcessSlots<UInt64>(repeating: 0)
 
     static func version(_ slot: Int) -> UInt64 { unsafe versions[slot] }
 
     static func reserveUser(_ cpu: Int, _ identity: Identity, vm: Int) {
-        requireGiant()
+        requireWriter()
         let value = token(identity, vm: vm)
-        // With Giant held no new reader can appear between these loads.
+        // With the directory writer held no new reader can appear between these loads.
         for other in 0..<Int(count) where other != cpu {
             let present = withLease(other) { $0.load(ordering: .acquiring) }
             precondition(present >> 8 != value >> 8)
@@ -76,24 +76,23 @@ extension SMP {
 
     static func quiesce(_ vm: Int) {
         guard count > 1 else { return }
-        requireGiant()
+        requireWriter()
         unsafe versions[vm] &+= 1
         waitForReaders(vm)
     }
 
-    // Also used for short critical sections over libthr words. Giant
-    // excludes new readers. Existing readers drop their leases before
-    // acquiring Giant, and a data update does not invalidate saved faults.
+    // Short critical sections over libthr words also exclude new readers.
+    // A data update alone does not invalidate saved faults.
     static func waitForReaders(_ vm: Int) {
         guard count > 1 else { return }
-        requireGiant()
+        requireWriter()
         if activeCPUs(vm) == 0 { return }
         drainLeases()
         while activeCPUs(vm) != 0 { smp_relax() }
     }
 
     static func enterScheduler() {
-        take(.giant)
+        acquireDirectory()
         let cpu = smp_cpu_id()
         // Secondary CPUs switch to private roots before touching user
         // aliases. CPU 0 may reuse the boot root without a root switch.
@@ -107,7 +106,7 @@ extension SMP {
         // verifies exclusive handoff. Production scheduling never polls
         // the global mask, including at startup and shutdown.
         while true {
-            take(.giant)
+            acquireDirectory()
             if reservedCPUs == 0 {
                 let cpu = smp_cpu_id()
                 if unsafe lastCPU != cpu {
@@ -116,7 +115,7 @@ extension SMP {
                 }
                 return
             }
-            drop(.giant)
+            releaseDirectory()
             smp_relax()
         }
         #else
@@ -126,7 +125,7 @@ extension SMP {
 
     static func releaseKernel() {
         UserSpace.leaveWindow()
-        drop(.giant)
+        releaseDirectory()
     }
 
     #if VM_CHECKS
@@ -139,7 +138,7 @@ extension SMP {
     }
 
     static func depart(_ jobs: Span<Job>, mask: UInt8) {
-        requireGiant()
+        requireWriter()
         precondition(reservedCPUs == 0 && mask != 0 && mask >> count == 0)
         for cpu in 0..<4 where mask & (1 << cpu) != 0 {
             reserveUser(cpu, jobs[cpu].identity!, vm: jobs[cpu].vmSlot)
@@ -149,7 +148,7 @@ extension SMP {
 
     // Only the VM fixture holds multiple reservations through a join.
     static func resumeKernel(_ mask: UInt8) {
-        take(.giant)
+        acquireDirectory()
         precondition(reservedCPUs == mask)
         for cpu in 0..<4 where mask & (1 << cpu) != 0 {
             withLease(cpu) { $0.store(0, ordering: .releasing) }

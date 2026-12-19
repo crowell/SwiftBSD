@@ -87,7 +87,7 @@ struct Scheduler {
     }
 
     // Only the dispatcher resolves handles. Jobs carry an immutable identity
-    // and a frame during user mode. Only the holder of Giant borrows a Process.
+    // and a frame during user mode. Only a directory writer mutates a Process.
     private struct ThreadHandle {
         private struct Cell {
             var generation: UInt64 = 0
@@ -131,7 +131,7 @@ struct Scheduler {
         }
 
         // Stable cell numbers survive a switch between current and peer.
-        // Under Giant a waiter registers in the same critical section as
+        // In exclusive dispatch a waiter registers in the same critical section as
         // its last condition check. A signal or deadline can make a cell
         // ready without going through the I/O queue, so recheck the state.
         private nonisolated(unsafe) static var sleepers = InlineArray<7, UInt64>(repeating: 0)
@@ -582,7 +582,7 @@ struct Scheduler {
 
     // The table outlives every slice, including on the desktop where it is
     // too large for the boot stack. The only pointer is borrowed from its
-    // MutableSpan for the duration of run. Only the CPU holding Giant may follow it.
+    // MutableSpan for the duration of run. Follow it only under a directory grant.
     nonisolated(unsafe) private static var processes = ProcessSlots<Task?>(repeating: nil)
 
     @safe
@@ -642,7 +642,7 @@ struct Scheduler {
         static func dispatch(_ scheduler: inout Scheduler, _ index: Int, cpu: UInt64,
                              job: inout SMP.Job, aio: inout AsyncIO,
                              environment: inout KernelEnvironment) {
-            SMP.requireGiant()
+            SMP.requireWriter()
             precondition(scheduler.slots.active == nil && index >= 0 && index < scheduler.slots.count)
             scheduler.slots.active = index
             let storage = unsafe scheduler.slots.storage
@@ -1606,7 +1606,7 @@ struct Scheduler {
         return result
     }
 
-    // A user job can answer getppid without taking Giant. Retire only
+    // A user job can answer getppid without entering exclusive dispatch. Retire only
     // the affected child's snapshot before publishing its new parent.
     private mutating func reparent(_ index: Int, to adopter: UInt64) {
         guard let child = slots[index], child.task.process.ppid != adopter else { return }
@@ -1699,7 +1699,7 @@ struct Scheduler {
     }
 
     // Prepare one CPU-private return frame. No borrow of a task, thread
-    // cell or open file survives the transition out of Giant.
+    // cell or open file survives the end of the exclusive borrow.
     @inline(never)
     private func prepare(_ task: inout Task, slot activeSlot: Int, cpu: UInt64, job: inout SMP.Job) {
         precondition(!task.cpu.running && task.cpu.affinity & (1 << cpu) != 0)
@@ -2873,8 +2873,8 @@ struct Scheduler {
         return chosen
     }
 
-    // Giant protects the process directory, wait conditions and run queues.
-    // Per-CPU translation leases expire before a CPU requests Giant again.
+    // The directory writer protects the process directory, wait conditions and run queues.
+    // Per-CPU translation leases expire before a CPU requests the directory writer again.
     private var ready = ReadyQueues()
     private var busy: UInt8 = 0
     private var sleeping: UInt8 = 0
@@ -3035,7 +3035,7 @@ struct Scheduler {
         var job = SMP.Job()
         var idleStart: UInt64?
         while true {
-            // Charge idle time on the next acquisition. Taking Giant just
+            // Charge idle time on the next acquisition. Requesting another turn just
             // to account for the sleep would queue us twice per wake.
             let waiting = idleStart ?? clock_ticks()
             idleStart = nil
@@ -3052,7 +3052,7 @@ struct Scheduler {
             if case .run = action {
                 // Keep the verified translation root from dispatch installed.
                 // The lease pins its tables until this CPU leaves user mode.
-                SMP.drop(.giant)
+                SMP.releaseDirectory()
             } else { SMP.releaseKernel() }
             switch action {
             case .stop: return cpu
@@ -3755,7 +3755,7 @@ extension Scheduler {
         return .error(35)
     }
 
-    // Wait registration and wakeup both hold Giant. The active task
+    // Wait registration and wakeup both hold the directory writer. The active task
     // is never present in the parked peer table.
     private mutating func wake(_ pid: UInt64, _ key: UserMutex.Key, _ count: Int) -> Int {
         var found = 0

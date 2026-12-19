@@ -2,27 +2,52 @@
 import Synchronization
 
 extension SMP {
-    // The process directory has shared readers and a single ticketed
-    // writer. The low two bits are the writer phase. Upper bits count
-    // readers, including those queued during an exclusive mutation.
-    // Publishing the next cohort before the next ticket can enter keeps
-    // a burst of simultaneous traps out of the exclusive dispatch queue.
-    private static let directory = Atomic<Int>(0)
-    private static let closed = 1
-    private static let exclusive = 2
-    private static let reader = 4
+    // A phase-fair reader/writer lock for the live process directory.
+    // Bits 0 and 1 close admission and mark exclusive access. Bits 2..4
+    // count active readers or the next cohort queued behind the writer.
+    // The remaining bits identify the next writer in FIFO order. At most
+    // four CPUs hold or await grants, so wrap cannot alias a live ticket.
+    private static let directory = Atomic<UInt64>(0)
+    private static let issued = Atomic<UInt64>(0)
+    private static let closed: UInt64 = 1
+    private static let exclusive: UInt64 = 2
+    private static let reader: UInt64 = 4
+    private static let ordinal: UInt64 = 32
 
-    static func beginMutation() {
-        let old = directory.bitwiseOr(closed, ordering: .acquiringAndReleasing).oldValue
-        if old != 0 {
-            while directory.load(ordering: .acquiring) != closed { smp_relax() }
+    static var writerGeneration: UInt64 { issued.load(ordering: .acquiring) }
+
+    static func beginMutation() -> UInt64 {
+        let ticket = issued.wrappingAdd(1, ordering: .relaxed).oldValue
+        let turn = ticket &* ordinal
+        if directory.compareExchange(expected: turn, desired: turn | exclusive,
+                                     ordering: .acquiringAndReleasing).exchanged { return ticket }
+        while directory.load(ordering: .acquiring) & ~(ordinal - 1) != turn { smp_relax() }
+        // Only this writer can change the phase. Closing the gate first
+        // bounds the drain even when other CPUs continuously issue calls.
+        _ = directory.bitwiseOr(closed, ordering: .acquiringAndReleasing)
+        while directory.load(ordering: .acquiring) != turn | closed { smp_relax() }
+        directory.store(turn | exclusive, ordering: .releasing)
+        return ticket
+    }
+
+    static func endMutation(_ ticket: UInt64) {
+        var state = directory.load(ordering: .relaxed)
+        while true {
+            precondition(state & ~(ordinal - 1) == ticket &* ordinal && state & exclusive != 0)
+            // Publish directory changes and admit waiting readers in
+            // the same transition. The next writer must drain that cohort.
+            let next = (state &+ ordinal) & ~(exclusive | closed)
+            let change = directory.compareExchange(expected: state, desired: next, ordering: .releasing)
+            if change.exchanged { return }
+            state = change.original
         }
-        directory.store(exclusive, ordering: .releasing)
     }
 
-    static func endMutation() {
-        _ = directory.bitwiseAnd(~(exclusive | closed), ordering: .releasing)
+    #if VM_CHECKS
+    static var directoryReaders: UInt64 {
+        (directory.load(ordering: .acquiring) & (ordinal - 1)) / reader
     }
+    #endif
 
     static func borrowDirectory() -> Bool {
         var state = directory.load(ordering: .acquiring)
@@ -126,7 +151,7 @@ extension SMP {
 #if !STORAGE
 // A separate backing store lets the legacy VFS borrow its entire Table
 // without aliasing bytes owned by another CPU. Pin it only for the lifetime
-// of Scheduler.parallel. After all APs join, restore ordinary array access.
+// of Scheduler.run. After all APs join, restore ordinary array access.
 struct VolatilePayload {
     #if XFCE
     private typealias Storage = InlineArray<16777216, UInt8>

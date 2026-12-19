@@ -3070,7 +3070,7 @@ struct Filesystem {
     var descriptorLimit = DescriptorCapacity.perProcess
     var fileGroup: UInt64 = 0 // RFPROC peer slots including self, zero for private
 
-    // Encode under Giant. Fast calls use only private copies and check
+    // Encode in exclusive dispatch. Fast calls use only private copies and check
     // the ticket again at the trap before using a mutable snapshot.
     struct WorkerFstat {
         let fd: Int
@@ -3139,7 +3139,7 @@ struct Filesystem {
         #endif
     }
 
-    // Commit under Giant. Single-thread ownership and the sole reference
+    // Commit in exclusive dispatch. Single-thread ownership and the sole reference
     // protect the offset even while other processes execute.
     func commitWorkerImmutableRead(_ snapshot: WorkerImmutableRead, to end: Int) {
         #if FULL_BASE && !NATIVE_DISK

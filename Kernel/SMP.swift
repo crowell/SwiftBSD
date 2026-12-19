@@ -1,6 +1,7 @@
 #if hasFeature(Embedded)
-// Giant serializes kernel mutations. Each CPU owns its user job
-// until it publishes the saved frame. APs run with interrupts
+// CPUs share the process directory for independent file and pipe calls.
+// Each CPU owns its user job until it publishes the saved frame.
+// Secondary CPUs run with interrupts
 // masked in the kernel and have their own exception stacks and user timers.
 enum SMP {
     nonisolated(unsafe) private static var online: UInt64 = 1
@@ -20,7 +21,7 @@ enum SMP {
         // Latched at trap return. Scheduling, affinity changes and a wait
         // can all intervene before the syscall finally completes.
         var trapCPU: UInt8 = 0
-        // Set under Giant before user entry. The owner alone publishes
+        // Set in exclusive dispatch before user entry. The owner alone publishes
         // its frame after trapping. Waiters retain their original trap CPU.
         var running = false
         var readyOrder: UInt64 = 0
@@ -166,8 +167,8 @@ extension SMP {
         }
     }
 
-    // Only the local CPU can access this job while outside Giant. The
-    // job carries a private register image and immutable scalar snapshots.
+    // The caller owns this register image until the next scheduling turn.
+    // Live descriptor lookups require a new directory grant.
     static func execute(_ job: inout Job, on cpu: UInt64) {
         withUnsafeMutablePointer(to: &job) { pointer in
             _ = runWorker(UInt64(UInt(bitPattern: pointer)), cpu, 0, 0)
@@ -222,7 +223,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
     unsafe job.pointee.start = clock_ticks()
     // Identity results and the clock resolution are copied before dispatch.
     // The clock copyout additionally checks immutable user tables and private
-    // frames. Other syscalls acquire Giant for full dispatch, tracing
+    // frames. Other syscalls request exclusive access for full dispatch, tracing
     // and signal delivery. The count and time bounds limit a tight loop.
     while true {
         let entered = clock_ticks()
@@ -249,19 +250,19 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
             ? unsafe job.pointee.frame.x0 : entry
         let fastCalls = unsafe job.pointee.fastCalls + job.pointee.ioCalls
         let budget = unsafe job.pointee.batchTicks
-        // A queued Giant acquisition conservatively invalidates mutable
+        // A queued directory writer conservatively invalidates mutable
         // snapshots. Check after the trap, before copying any bytes. A
         // later writer can overlap the copy of the CPU-private result.
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
         let valid: Bool
         switch number {
         case 3, 475, 551:
-            valid = smp_ticket_tail(SMP.Lock.giant.rawValue) == (unsafe job.pointee.ticket)
+            valid = SMP.writerGeneration == (unsafe job.pointee.ticket)
         case 24, 25, 43, 47, 253:
             // A single thread cannot change its own credentials between
-            // fast calls. A sibling might have changed them under Giant.
+            // fast calls. A sibling might have changed them in exclusive dispatch.
             valid = (unsafe job.pointee.copyoutSlot) >= 0 ||
-                smp_ticket_tail(SMP.Lock.giant.rawValue) == (unsafe job.pointee.ticket)
+                SMP.writerGeneration == (unsafe job.pointee.ticket)
         default:
             // Reparenting drains the child's lease before changing ppid.
             // PID, TID, clock resolution and monotonic origin are stable.
@@ -311,7 +312,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                 ? (indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1) : 0
             if (id == 0 || id == 9 || id == 10 || id == 13),
                output != 0, timezone == 0,
-               smp_ticket_tail(SMP.Lock.giant.rawValue) == (unsafe job.pointee.ticket),
+               SMP.writerGeneration == (unsafe job.pointee.ticket),
                let stamp = wall.at(trapped),
                UserSpace.workerWriteTimespec(unsafe job.pointee.copyoutSlot,
                                              stackBytes: unsafe job.pointee.stackBytes,
@@ -324,10 +325,10 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                 continue
             }
         }
-        // The dispatcher snapshots each descriptor under Giant. An image range or a
+        // The dispatcher snapshots each descriptor. An image range or a
         // complete tiny native-file copy is frozen in this Job until the
         // next ordinary trap. Different fds, restricted capabilities, long reads
-        // and non-private destinations use ordinary dispatch under Giant.
+        // and non-private destinations use exclusive dispatch.
         if syscall && fastCalls < 1023 && withinBudget && number == 475 && valid,
            unsafe job.pointee.copyoutSlot >= 0 {
             let indirect = entry == 0 || entry == 198
@@ -384,7 +385,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         // thr_self only copies this thread's immutable ID. The worker may
         // write it when the process owns its VM exclusively and the entire
         // destination is backed by private, already writable pages. Other
-        // mappings need ordinary fault and COW handling under Giant.
+        // mappings need ordinary fault and COW handling in exclusive dispatch.
         if syscall && fastCalls < 1023 && withinBudget && number == 432,
            unsafe job.pointee.copyoutSlot >= 0 {
             let output = entry == 0 || entry == 198

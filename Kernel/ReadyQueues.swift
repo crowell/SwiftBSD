@@ -1,4 +1,4 @@
-// Ready threads remain in their stable cells. Under Giant we refresh the
+// Ready threads remain in their stable cells. In exclusive dispatch we refresh the
 // per-CPU lists from the wait states, preserving FIFO order across scans.
 // A cell can appear in exactly one list. No frame is copied to steal work.
 struct ReadyQueues {

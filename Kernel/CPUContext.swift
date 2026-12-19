@@ -24,7 +24,7 @@ extension SMP {
         var id: UInt64 = .max
         var current: Execution?
         var inUser = false
-        var giant: UInt64?
+        var writer: UInt64?
         var traps: UInt64 = 0
         var minimumStack: UInt64 = .max
 
@@ -55,45 +55,41 @@ extension SMP {
         }
     }
 
-    enum Lock: UInt64 { case giant }
-
     // Interrupt entry never takes these locks and a CPU cannot migrate
     // while running kernel code. Reject recursion before taking a ticket.
-    static func take(_ lock: Lock) {
+    static func acquireDirectory() {
         let id = smp_cpu_id()
         local(id) { cpu in
-            precondition(cpu.id == id && !cpu.inUser && cpu.giant == nil)
+            precondition(cpu.id == id && !cpu.inUser && cpu.writer == nil)
         }
-        let ticket = smp_ticket_take(lock.rawValue)
-        beginMutation()
-        local(id) { $0.giant = ticket }
+        let ticket = beginMutation()
+        local(id) { $0.writer = ticket }
     }
 
-    static func drop(_ lock: Lock) {
+    static func releaseDirectory() {
         let id = smp_cpu_id()
         let ticket = local(id) { cpu -> UInt64 in
             precondition(cpu.id == id && !cpu.inUser)
-            let result = cpu.giant!
-            cpu.giant = nil
+            let result = cpu.writer!
+            cpu.writer = nil
             return result
         }
-        endMutation()
-        smp_ticket_drop(lock.rawValue, ticket)
+        endMutation(ticket)
     }
 
     // The next ticket after ours, even if other CPUs are already queued.
     // A fast syscall may use a snapshot of mutable state only if no new
     // owner could have entered the kernel since we made the copy.
     static var snapshotTicket: UInt64 {
-        local(smp_cpu_id()) { $0.giant! &+ 1 }
+        local(smp_cpu_id()) { $0.writer! &+ 1 }
     }
 
-    static func requireGiant() {
-        local(smp_cpu_id()) { precondition($0.giant != nil) }
+    static func requireWriter() {
+        local(smp_cpu_id()) { precondition($0.writer != nil) }
     }
 
     static func requireUnlocked() {
-        local(smp_cpu_id()) { precondition($0.giant == nil) }
+        local(smp_cpu_id()) { precondition($0.writer == nil) }
     }
 
     static func initializeCPU(_ id: UInt64) {
@@ -131,7 +127,7 @@ extension SMP {
     @inline(__always)
     static func enterUser(_ frame: inout UserFrame, on id: UInt64, retry: Bool = false) -> UInt64 {
         let root = local(id) { cpu in
-            precondition(!cpu.inUser && cpu.giant == nil)
+            precondition(!cpu.inUser && cpu.writer == nil)
             cpu.inUser = true
             return cpu.current!.translationRoot
         }
