@@ -21,6 +21,7 @@ struct EHCI {
     private var op: UInt64 = 0
     private var inputs = InlineArray<6, Input?>(repeating: nil)
     private var count = 0
+    private(set) var attached = false
 
     private func wait(_ offset: UInt64, _ mask: UInt32, _ value: UInt32) -> Bool {
         var timeout = DiskTimeout(1)
@@ -193,6 +194,7 @@ struct EHCI {
         guard count != 0 else { return false }
         schedule()
         guard wait(4, 0x4000, 0x4000) else { return false }
+        attached = true
         return keyboard
     }
 
