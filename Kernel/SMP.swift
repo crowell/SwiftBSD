@@ -82,6 +82,9 @@ extension SMP {
         var stackBytes: UInt64 = 0
         var clockFrequency: UInt64 = 0
         var clockEpochTicks: UInt64 = 0
+        // The BSP freezes this mapping for one joined worker round. Guest
+        // clock adjustments cannot race a query on another CPU.
+        var wallClock: SystemInfo.WallClock?
         var preadDescriptor: UInt64 = .max
         var preadPayload: BaseImage.WorkerPayload?
         var batchTicks: UInt64 = 0
@@ -153,6 +156,35 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         let fastCalls = unsafe job.pointee.fastCalls
         let budget = unsafe job.pointee.batchTicks
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
+        // Realtime queries can run on the caller's CPU using a complete
+        // snapshot of the guest clock mapping. The immutable mapping also
+        // includes any active adjtime/NTP rate. An optional gettimeofday
+        // timezone output still uses the ordinary serialized ABI path.
+        if syscall && fastCalls < 1023 && withinBudget &&
+           (number == 116 || number == 232),
+           unsafe job.pointee.copyoutSlot >= 0,
+           let wall = unsafe job.pointee.wallClock {
+            let indirect = entry == 0 || entry == 198
+            let id = number == 116 ? UInt64(0) :
+                (indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0) & 0xffff_ffff
+            let output = number == 116
+                ? (indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0)
+                : (indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1)
+            let timezone = number == 116
+                ? (indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1) : 0
+            if (id == 0 || id == 9 || id == 10 || id == 13),
+               output != 0, timezone == 0, let stamp = wall.at(clock_ticks()),
+               UserSpace.workerWriteTimespec(unsafe job.pointee.copyoutSlot,
+                                             stackBytes: unsafe job.pointee.stackBytes,
+                                             at: output, seconds: stamp.seconds,
+                                             nanos: number == 116 ? stamp.nanos / 1000 :
+                                                (id == 13 ? 0 : stamp.nanos)) {
+                if indirect { unsafe job.pointee.frame.x8 = number }
+                unsafe ResultCode.value(0).apply(to: &job.pointee.frame)
+                unsafe job.pointee.fastCalls &+= 1
+                continue
+            }
+        }
         // Only the boot CPU reads descriptor tables, then freezes the
         // immutable image range in this Job until SMP.run joins every worker.
         // A different fd, mutable vnode, restricted capability, long read or

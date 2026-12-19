@@ -1542,6 +1542,7 @@ struct Scheduler {
         }
         if mask == 1 && task.cpu.clockBurst < 2 { return unsafe run_user(&task.frame) }
         var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
+        let wallSnapshot = SystemInfo.wall
         #if ABI_OBSERVE
         let batch: UInt64 = 0 // every syscall must enter the ABI recorder
         #else
@@ -1563,6 +1564,7 @@ struct Scheduler {
             jobs[cpu].stackBytes = slots.span[slot]!.process.memory.stack
             jobs[cpu].clockFrequency = SystemInfo.frequency
             jobs[cpu].clockEpochTicks = SystemInfo.monotonicEpochTicks
+            jobs[cpu].wallClock = wallSnapshot
             if let hint = slots.span[slot]!.cpu.preadHint,
                let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
                 jobs[cpu].preadDescriptor = hint
@@ -1584,6 +1586,7 @@ struct Scheduler {
             jobs[primary].stackBytes = task.process.memory.stack
             jobs[primary].clockFrequency = SystemInfo.frequency
             jobs[primary].clockEpochTicks = SystemInfo.monotonicEpochTicks
+            jobs[primary].wallClock = wallSnapshot
             if let hint = task.cpu.preadHint,
                let payload = task.process.fs.workerImmutablePread(hint) {
                 jobs[primary].preadDescriptor = hint
@@ -1830,9 +1833,9 @@ struct Scheduler {
                     if case .syscall = trap {
                         switch task.frame.x8 {
                         #if arch(arm64)
-                        case 20, 24, 25, 39, 43, 47, 232, 234, 253, 581: task.noteUserWork(true)
+                        case 20, 24, 25, 39, 43, 47, 116, 232, 234, 253, 581: task.noteUserWork(true)
                         #else
-                        case 20, 24, 25, 39, 43, 47, 234, 253, 581: task.noteUserWork(true)
+                        case 20, 24, 25, 39, 43, 47, 116, 232, 234, 253, 581: task.noteUserWork(true)
                         #endif
                         default: task.noteUserWork(longUser)
                         }
