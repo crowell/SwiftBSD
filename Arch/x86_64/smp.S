@@ -35,8 +35,38 @@ x86_prepare_ap:
     cmp $0x10200, %eax
     jne 9f
 
+    // EFI selected enabled, healthy processors before ExitBootServices.
+    // A count alone cannot identify which CPUs to target when the APIC
+    // IDs have gaps. Keep the TCG gate above even for a valid handoff.
+    test %rdi, %rdi
+    jz ap_bios_count
+    mov %ebx, %r8d
+    mov $1, %eax
+    cpuid
+    shr $24, %ebx
+    cmp 52(%rdi), %bl           // actual BSP agrees with firmware
+    jne 9f
+    mov %r8d, %ebx
+    mov 48(%rdi), %ecx
+    cmp $2, %ecx
+    jb 9f
+    cmp $AP_MAX, %ecx
+    ja 9f
+    xor %edx, %edx
+2:  movzbl 52(%rdi,%rdx), %eax
+    mov %dl, ap_indices(%rax)
+    mov %edx, %esi
+    shl $6, %esi
+    mov %eax, ap_slots+AP_ID(%rsi)
+    inc %edx
+    cmp %ecx, %edx
+    jb 2b
+    movb $1, ap_directed(%rip)
+    jmp ap_copy
+
     // fw_cfg signature and FW_CFG_NB_CPUS, little endian. This is the
     // populated count, not an assumption about dense physical APIC IDs.
+ap_bios_count:
     mov $0x510, %dx
     xor %eax, %eax
     outw %ax, %dx
@@ -60,6 +90,7 @@ x86_prepare_ap:
     mov $AP_MAX, %eax
     cmp %eax, %ecx
     cmova %eax, %ecx
+ap_copy:
     mov %ecx, ap_target(%rip)
     mov %ebx, %edi
     shr $12, %ebx
@@ -108,8 +139,19 @@ ap_protected:
 
 .code64
 ap_long:
+    cmpb $0, ap_directed(%rip)
+    je ap_bios_slot
+    mov $1, %eax
+    cpuid
+    shr $24, %ebx
+    movzbl ap_indices(%rbx), %ebp
+    test %ebp, %ebp
+    jz ap_park
+    jmp ap_stack
+ap_bios_slot:
     mov $1, %ebp
     lock xaddl %ebp, ap_next(%rip)
+ap_stack:
     cmp ap_target(%rip), %ebp
     jae ap_park
     mov %ebp, %esp
@@ -151,9 +193,15 @@ ap_long:
     rdmsr
 2:  cmp $255, %eax
     ja ap_park
+    cmpb $0, ap_directed(%rip)
+    je 3f
+    cmp AP_ID(%rbx), %eax
+    jne ap_park
+    jmp 4f
+3:
     mov %eax, AP_ID(%rbx)
     mov %bpl, ap_indices(%rax)
-    mov %ebp, %edi
+4:  mov %ebp, %edi
     call ap_set_aux
     movl $1, AP_ONLINE(%rbx)
 
@@ -211,7 +259,7 @@ ap_send:
     loop 1b
     // Do not stall boot on an unresponsive ICR. After registration a
     // directed job is already published, so it cannot be abandoned.
-    test $0xc0000, %eax
+    test $0x700, %eax            // fixed wakeup IPI vs INIT or SIPI
     jz ap_send
     stc
     ret
@@ -225,6 +273,27 @@ ap_send:
     wrmsr
     clc
     ret
+
+// Send startup IPIs only to the firmware-selected workers. BIOS has
+// fw_cfg counts but no firmware ID list, so retains all-except-self.
+ap_startup:
+    cmpb $0, ap_directed(%rip)
+    jne 1f
+    or $0xc0000, %eax
+    xor %edx, %edx
+    jmp ap_send
+1:  mov %eax, %r8d
+    mov $1, %r9d
+2:  mov %r9d, %edx
+    shl $6, %edx
+    mov ap_slots+AP_ID(%rdx), %edx
+    mov %r8d, %eax
+    call ap_send
+    jc 3f
+    inc %r9d
+    cmp ap_target(%rip), %r9d
+    jb 2b
+3:  ret
 
 // FreeBSD libsys implements sched_getcpu directly with RDTSCP or
 // RDPID where supported. Both instructions read the local IA32_TSC_AUX.
@@ -292,9 +361,8 @@ smp_start:
     jz 7f
     mov %rax, %rbx
     mfence
-    mov $0xcc500, %eax           // INIT, level asserted, all except self
-    xor %edx, %edx
-    call ap_send
+    mov $0xc500, %eax            // INIT, level asserted
+    call ap_startup
     jc 7f
     mov %rbx, %rax
     xor %edx, %edx
@@ -308,9 +376,8 @@ smp_start:
     cmp %rdi, %rax
     jb 1b
     mov ap_vector(%rip), %eax
-    or $0xc4600, %eax            // SIPI, all except self
-    xor %edx, %edx
-    call ap_send
+    or $0x4600, %eax             // SIPI
+    call ap_startup
     jc 7f
     call clock_ticks
     add %rax, %rbx               // one-second deadline for all arrivals
@@ -395,6 +462,7 @@ ap_mmio: .zero 8
 ap_target: .zero 4
 ap_total: .zero 4
 ap_vector: .zero 4
+ap_directed: .zero 1
 .balign 16
 ap_idt: .zero 4096
 ap_stacks: .zero (AP_MAX - 1) * AP_STACK

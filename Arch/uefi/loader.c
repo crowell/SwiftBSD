@@ -10,7 +10,11 @@ extern int entropy_available(void);
 // pointers into firmware data survive ExitBootServices. See Memory.swift.
 typedef struct {
     uint64_t flags, framebuffer, width, height, stride, ap_page;
+    uint32_t cpu_count;
+    uint8_t apic_ids[4];
 } BootConsole;
+_Static_assert(offsetof(BootConsole, cpu_count) == 48 && offsetof(BootConsole, apic_ids) == 52,
+               "x86_prepare_ap handoff");
 enum { SERIAL = 1, KEYBOARD = 2, RGB = 4 };
 extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry, uint64_t ram,
                                    const BootConsole *console);
@@ -28,6 +32,59 @@ extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry, uint64_t ram,
 #endif
 enum { base = 0x10000000, pages = (LOW_LIMIT - base) / 4096 };
 static uint64_t *const root = (uint64_t *)0x16000000;
+
+// EFI_MP_SERVICES_PROTOCOL. Query topology on the BSP only. The firmware
+// owns the APs until ExitBootServices; never start a firmware callback.
+typedef struct {
+    uint64_t apic_id;
+    uint32_t flags, package, core, thread, extended_location[6];
+} ProcessorInfo;
+typedef struct MPServices {
+    Status (*counts)(struct MPServices *, size_t *, size_t *);
+    Status (*info)(struct MPServices *, size_t, ProcessorInfo *);
+} MPServices;
+
+static void processors(BootServices *bs, BootConsole *console) {
+    static const Guid guid = {0x3fdda605, 0xa76e, 0x4f46, {0xad,0x29,0x12,0xf4,0x53,0x1b,0x3d,0x08}};
+    enum { BSP = 1, ENABLED = 2, HEALTHY = 4 };
+    void **handles = NULL;
+    size_t count = 0, total = 0, enabled = 0;
+    MPServices *mp = NULL;
+    if (bs->locate_handles(2, &guid, NULL, &count, &handles) || !handles) return;
+    Status status = count == 1 ? bs->handle_protocol(handles[0], &guid, (void **)&mp) : 1;
+    bs->free_pool(handles);
+    if (status || !mp || !mp->counts || !mp->info || mp->counts(mp, &total, &enabled) ||
+        total > 255 || enabled < 2 || enabled > total) return;
+
+    // The kernel's xAPIC map uses eight-bit IDs. Reject duplicate and
+    // broadcast IDs, and keep the BSP at logical CPU zero even if the
+    // firmware lists it later. An incomplete handoff leaves cpu_count zero.
+    uint64_t seen[4] = {0};
+    unsigned bsp = 255;
+    size_t active = 0;
+    for (size_t i = 0; i < total; ++i) {
+        ProcessorInfo cpu;
+        if (mp->info(mp, i, &cpu)) return;
+        if (!(cpu.flags & ENABLED)) continue;
+        ++active;
+        if (!(cpu.flags & HEALTHY)) continue;
+        if (cpu.apic_id >= 255) return;
+        unsigned id = (unsigned)cpu.apic_id;
+        uint64_t bit = 1ULL << (id % 64);
+        if (seen[id / 64] & bit) return;
+        seen[id / 64] |= bit;
+        if (cpu.flags & BSP) {
+            if (bsp != 255) return;
+            bsp = id;
+        }
+    }
+    if (bsp == 255 || active != enabled) return;
+    console->apic_ids[0] = bsp;
+    unsigned n = 1;
+    for (unsigned id = 0; id < 255 && n < sizeof(console->apic_ids); ++id)
+        if (id != bsp && (seen[id / 64] & (1ULL << (id % 64)))) console->apic_ids[n++] = id;
+    console->cpu_count = n;
+}
 
 #ifndef SERIAL_ONLY
 // Some firmwares put GOP on the display controller, others on ConsoleOutHandle.
@@ -293,6 +350,7 @@ Status efi_main(void *image, SystemTable *system) {
         else
             bs->release(trampoline, 1);
     }
+    if (console.ap_page) processors(bs, &console);
     *handoff = console;
 
     if (out) out->print(out, L"SwiftBSD: UEFI x64\r\n");
