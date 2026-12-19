@@ -232,7 +232,8 @@ def console(argv, log, timeout=300):
                 guest.kill()
 
 
-def run(cpu, argv, log, *, racct=False, biba=False, volume_mib=64, timeout=300, exercise=None):
+def run(cpu, argv, log, *, racct=False, biba=False, volume_mib=64, timeout=300, exercise=None,
+        tmpfs=False):
     with console(argv, log, timeout) as (guest, buf, send, until):
         until(b"Autoboot in")
         send(b"3" if racct or biba else b"2")
@@ -258,8 +259,11 @@ def run(cpu, argv, log, *, racct=False, biba=False, volume_mib=64, timeout=300, 
         until(b"FreeBSD 15.2-RELEASE " + cpu.encode())
         size = f"{volume_mib:d}m"
         labels = "tunefs -l enable /dev/md0 && " if biba else ""
-        send(f"mdconfig -a -t swap -s {size} -u 0 && newfs -O 2 /dev/md0 && "
-             f"{labels}mount -o acls /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")
+        if tmpfs:
+            send(f"mount -t tmpfs -o size={size} tmpfs /tmp && echo FS-''READY || echo SETUP-''FAILED")
+        else:
+            send(f"mdconfig -a -t swap -s {size} -u 0 && newfs -O 2 /dev/md0 && "
+                 f"{labels}mount -o acls /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")
         until(b"FS-READY")
         if exercise:
             exercise(send, until)

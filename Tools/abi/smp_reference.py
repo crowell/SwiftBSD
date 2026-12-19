@@ -48,6 +48,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", required=True, choices=reference.RELEASE)
     parser.add_argument("--cpus", type=int, choices=range(1, 5), default=4)
+    parser.add_argument("--tmpfs", action="store_true",
+                        help="mount tmpfs on /tmp instead of the default UFS memory disk")
     parser.add_argument("--image", type=Path, help="override the architecture's smp.img")
     parser.add_argument("--fetch", action="store_true", help="allow verified mini-memstick download")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
@@ -73,9 +75,10 @@ def main():
                                  memory_mib=2048, cpus=args.cpus)
         if not arm:
             argv[argv.index("-cpu") + 1] = "max,-avx,-fsgsbase"
-        log = reference.CACHE / f"smp-{args.arch}-{args.cpus}.log"
+        suffix = "-tmpfs" if args.tmpfs else ""
+        log = reference.CACHE / f"smp-{args.arch}-{args.cpus}{suffix}.log"
         print(f"Booting FreeBSD {args.arch} with {args.cpus} CPUs, log {log}", flush=True)
-        data = reference.run(args.arch, argv, log)
+        data = reference.run(args.arch, argv, log, tmpfs=args.tmpfs)
         if not reference.results(args.arch, data, probes):
             return 1
         for cpu in range(args.cpus):
