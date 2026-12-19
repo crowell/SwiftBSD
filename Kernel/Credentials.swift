@@ -154,6 +154,9 @@ struct Credentials {
     private var user, group: Identity
     private var changed = false
     private(set) var groups: GroupSet
+    // Snapshot this before dispatching read-only worker syscalls; credential
+    // changes are processed only after every worker has joined the BSP.
+    var setugid: Bool { changed }
     var uid: UInt64 { user.effective }
     var realUID: UInt64 { user.real }
     var savedUID: UInt64 { user.saved }
@@ -287,7 +290,7 @@ struct Credentials {
         case 25: return .value(user.effective)
         case 43: return .value(group.effective)
         case 47: return .value(group.real)
-        case 253: return .value(changed ? 1 : 0)
+        case 253: return .value(setugid ? 1 : 0)
         case 360: return user.report(r)
         case 361: return group.report(r)
         case 23, 183:
