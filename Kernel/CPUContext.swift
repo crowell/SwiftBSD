@@ -143,7 +143,7 @@ extension SMP {
         } else {
             exit = withUnsafeMutablePointer(to: &frame) { pointer in
                 let address = UInt64(UInt(bitPattern: pointer))
-                return retry ? smp_user_retry(address, id, root, 0) : smp_user_run(address, id, root, 0)
+                return retry ? smp_user_retry(address, id) : smp_user_run(address, id)
             }
         }
         local(id) { cpu in

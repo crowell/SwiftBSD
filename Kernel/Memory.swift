@@ -761,7 +761,83 @@ enum UserSpace {
     #else
     private static let addressMask: UInt64 = 0x1_ffff_f000
     #endif
-    private static var leaves: UInt64 { RAM.get(current) }
+    // A window owns the upper tables for BOTH user and supervisor views.
+    // The boot root doubles as the idle root. Its user region is only
+    // accessed on CPU 0. Each CPU (including CPU 0 when it runs a different
+    // process) has a private root for a job. The hardware register selects
+    // the window even after a trap. No global "current process" is read.
+    private struct Window {
+        static let start = root + 168 * page
+        static let stride = 4 * page
+        let address: UInt64
+
+        init(_ address: UInt64) { self.address = address }
+
+        static func worker(_ cpu: Int) -> Self {
+            precondition(cpu >= 0 && cpu < 4)
+            return Self(start + UInt64(cpu) * stride)
+        }
+
+        var cpu: UInt64 {
+            precondition(address >= Self.start && address < Self.start + 4 * Self.stride)
+            return (address - Self.start) / Self.stride
+        }
+
+        var metadata: UInt64 { address == root ? current : current + 2048 + cpu * 64 }
+        var table: UInt64 { RAM.get(metadata) }
+        var user: UInt64 {
+            #if arch(x86_64)
+            address + 2 * page
+            #else
+            address + page
+            #endif
+        }
+        var supervisor: UInt64 {
+            #if arch(arm64) && !(XFCE && PACKAGES) && !(NATIVE_DISK && !XFCE)
+            // The ordinary arm64 alias is in the same L2 as kernel RAM.
+            return address + 2 * page + 8 * ((alias / block) & 511)
+            #else
+            return address == root ? aliasDirectory : address + 3 * page
+            #endif
+        }
+        #if XFCE && PACKAGES
+        // Package profiles relocate low PTEs. The private L2/PD banks fit
+        // after the guard maps and before the legacy inode area at +6 MiB.
+        static let sparseStart = root + (7 << 19)
+        var sparse: UInt64 {
+            address == root ? sparseDirectory : Self.sparseStart + cpu * (2 * sparseDirectories * page)
+        }
+        #endif
+
+        func prepare() {
+            precondition(address != root)
+            // Copy identity mappings, devices, stacks and the supervisor
+            // gap. Only the user and alias directories are private.
+            RAM.copy(from: root, to: address, count: 3 * page)
+            #if arch(x86_64)
+            let top = address + page
+            RAM.set(address, top | 7)
+            RAM.set(top, user | 7)
+            RAM.set(top + (alias >> 30) * 8, supervisor | 3 | nx)
+            #else
+            let top = address
+            RAM.set(top, user | 3)
+            #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
+            RAM.set(top + (alias >> 30) * 8, supervisor | 3)
+            #else
+            RAM.set(top + 8, (address + 2 * page) | 3)
+            #endif
+            #endif
+            #if XFCE && PACKAGES
+            RAM.zero(sparse, 2 * sparseDirectories * page)
+            installSparseDirectories(top: top, at: sparse)
+            #endif
+            RAM.set(metadata, 0)
+        }
+    }
+
+    private static var installed: Window { Window(smp_vm_root() & addressMask) }
+    private static var leaves: UInt64 { installed.table }
 
     #if arch(arm64)
     // ARM64_GUARD_PAGE is a property of a virtual range, independent of
@@ -770,7 +846,7 @@ enum UserSpace {
     private static let guardedPage: UInt64 = 1 << 50 // ATTR_S1_GP
     private static let guardBytes = end / page / 8
     private static let guardMaps = zeroPage + page
-    private static var guardMap: UInt64 { RAM.get(current + 8) }
+    private static var guardMap: UInt64 { RAM.get(installed.metadata + 8) }
 
     private static func guardBase(_ index: Int) -> UInt64 {
         precondition(index >= 0 && index < pidMax)
@@ -855,7 +931,7 @@ enum UserSpace {
         precondition(upperCount <= 655360 && highRAM + UInt64(highPages) * page <= alias)
         precondition(end + 2 * tableBytes * (pidMax - fixedSlots) <= poolEnd)
         precondition(tables + 2 * tableBytes * fixedSlots <= Platform.imageStart)
-        precondition(boundWord(base(Int(pidMax) - 1)) + 8 <= zeroPage)
+        precondition(boundWord(base(Int(pidMax) - 1)) + 8 <= current + 2048)
         RAM.zero(current, page)
         #else
         #if VIRTIO
@@ -873,6 +949,8 @@ enum UserSpace {
         precondition(guardMaps + pidMax * guardBytes <= min(tables, root + (4 << 20)))
         RAM.zero(guardMaps, pidMax * guardBytes)
         #endif
+        precondition(Window.start + 4 * Window.stride <= current && end <= 1 << 30)
+        RAM.zero(current + 2048, 4 * 64)
         RAM.set(current, 0)
         activate(0)
     }
@@ -936,6 +1014,7 @@ enum UserSpace {
     }
 
     static func reserveProcess(_ index: Int, preserving: Int = 0) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         guard free >= preserving else { return false }
         #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if index >= fixedSlots {
@@ -954,81 +1033,47 @@ enum UserSpace {
         return true
     }
 
-    // Each CPU gets its own temporary upper translation tables.
-    // The boot CPU owns the leaves, including changes for faults, until all
-    // jobs have joined. Workers save traps but never walk supervisor aliases.
-    // Pages 168..<256 follow the sparse lists and end before current.
-    static func workerRoot(_ index: Int, cpu: Int) -> UInt64? {
-        precondition(cpu >= 0 && cpu < 4 && end <= 1 << 30)
-        let next = base(index)
-        precondition(hasTables(next) && next != leaves)
-        let worker = root + (168 + UInt64(cpu) * 22) * page
-        precondition(worker + 22 * page <= current)
-        #if arch(x86_64)
-        let top = worker + page
-        let directory = worker + 2 * page
-        let flags: UInt64 = 7
-        // PML4, PDPT and the first PD. Preserve supervisor mappings,
-        // especially the kernel, APIC, GDT and exception stacks.
-        RAM.copy(from: root, to: worker, count: 3 * page)
-        RAM.set(worker, top | flags)
-        #else
-        let top = worker
-        let directory = worker + page
-        let flags: UInt64 = 3
-        // TTBR0 starts at L1. The first L2 contains the user arena.
-        RAM.copy(from: root, to: worker, count: 2 * page)
-        #endif
-        RAM.set(top, directory | flags)
-        for i in 0..<(end / block) {
-            #if XFCE || NATIVE_DISK
-            if i >= stackTop / block && i < AnonymousMemory.highStart / block { continue }
-            #endif
-            RAM.set(directory + i * 8, (next + i * page) | flags)
-        }
-        #if XFCE && PACKAGES
-        // No sparse directory belonging to the active process may be
-        // visible to the worker. Allocate only populated GiB slices.
-        precondition(sparseLists + pidMax * sparseSlots * 8 <= root + 168 * page)
-        RAM.zero(top + (AnonymousMemory.sparseStart >> 30) * 8, sparseDirectories * 8)
-        var fresh = worker + 3 * page
-        var fits = true
-        func install(_ address: UInt64, _ pair: UInt64, _ fresh: inout UInt64) -> Bool {
-            let entry = top + (address >> 30) * 8
-            var bank = RAM.get(entry) & addressMask
-            if bank == 0 {
-                guard fresh < worker + 22 * page else { return false }
-                bank = fresh
-                fresh += page
-                RAM.zero(bank, page)
-                RAM.set(entry, bank | flags)
-            }
-            RAM.set(bank + ((address / block) & 511) * 8, pair | flags)
-            return true
-        }
-        eachPair(next) { pair, va in if fits { fits = install(va, pair, &fresh) } }
-        if !fits { return nil }
-        if pageCount(next) > stackTop / page {
-            let list = sparseList(next)
-            for i in 0..<sparseSlots {
-                let va = RAM.get(list + i * 8)
-                if va != 0 && !install(va, next + (stackTop / block + i) * page, &fresh) { return nil }
-            }
-        }
-        #endif
+    // Build the window before publication. Every cached worker has left
+    // its private root and completed a local invalidation before join.
+    static func workerRoot(_ index: Int, cpu: Int) -> UInt64 {
+        if SMP.count > 1 { SMP.requireGiant() }
+        let window = Window.worker(cpu)
+        if window.table == 0 { window.prepare() }
+        select(index, in: window, live: false)
         #if arch(arm64)
-        // A distinct ASID per worker pairs with non-global user pages.
-        return worker | (UInt64(cpu + 1) << 48)
+        return window.address | (UInt64(cpu + 1) << 48)
         #else
-        return worker
+        return window.address
         #endif
+    }
+
+    // A root change is a full local TLB and instruction synchronization
+    // point. Finish before releasing the mailbox or handing Giant back.
+    static func enterWindow(_ address: UInt64, slot index: Int, cpu: UInt64) {
+        precondition(installed.address == root)
+        if address != 0 {
+            precondition(address & addressMask == Window.worker(Int(cpu)).address)
+            smp_vm_switch(address)
+        } else { precondition(cpu == 0) }
+        precondition(leaves == base(index))
+    }
+
+    static func leaveWindow() {
+        if installed.address != root { smp_vm_switch(root) }
+    }
+
+    // A CPU acquiring Giant after another CPU may retain an inactive
+    // translation under the boot root. Invalidate before using the alias.
+    static func refreshWindow() {
+        flush_tlb()
+        sync_code()
     }
 
     // A worker may copy a small result only into a resident, uniquely owned
     // writable page in its own fixed user tables. The BSP prepared those
     // tables before dispatch and cannot mutate them or the frame owners
-    // before joining every worker. Never use the active supervisor alias:
-    // it belongs to whichever process the BSP currently runs.
+    // before joining every worker. Use the physical view to enforce the
+    // additional private-frame checks on this path.
     private static func workerWritableFrame(_ table: UInt64, _ address: UInt64,
                                             stack: Bool) -> UInt64? {
         let leaf = table + address / page * 8
@@ -1296,24 +1341,43 @@ enum UserSpace {
     #endif
 
     static func activate(_ index: Int) {
+        if SMP.count > 1 {
+            SMP.requireGiant()
+            let cpu = smp_cpu_id()
+            if cpu != 0 && installed.address == root {
+                let address = workerRoot(index, cpu: Int(cpu))
+                enterWindow(address, slot: index, cpu: cpu)
+                return
+            }
+        }
+        select(index, in: installed, live: true)
+    }
+
+    // Cached windows share leaf tables. Structural changes must update
+    // every referring directory, including dormant ones, before reuse.
+    private static func eachWindow(for table: UInt64, _ body: (Window) -> Void) {
+        let boot = Window(root)
+        if boot.table == table { body(boot) }
+        for cpu in 0..<4 {
+            let window = Window.worker(cpu)
+            if window.table == table { body(window) }
+        }
+    }
+
+    private static func select(_ index: Int, in window: Window, live: Bool) {
         let next = base(index)
         precondition(hasTables(next))
-        if leaves == next { return }
+        let old = window.table
+        if old == next { return }
+        let userDirectory = window.user
+        let kernelDirectory = window.supervisor
         #if arch(x86_64)
-        let userDirectory = high
-        let kernelDirectory = aliasDirectory
         let flags: UInt64 = 7
         #else
-        let userDirectory = low
-        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
-        let kernelDirectory = aliasDirectory
-        #else
-        let kernelDirectory = high + 8 * ((alias / block) & 511)
-        #endif
         let flags: UInt64 = 3
         #endif
         #if XFCE && PACKAGES
-        switchSparse(leaves, active: false)
+        switchSparse(old, active: false, in: window.sparse)
         #endif
         // Break before make. Invalidate both views before changing the PAs.
         #if XFCE || NATIVE_DISK
@@ -1326,7 +1390,7 @@ enum UserSpace {
         RAM.zero(userDirectory, end / block * 8)
         #endif
         RAM.zero(kernelDirectory, end / block * 8)
-        flush_tlb()
+        if live { flush_tlb() }
         for i in 0..<(end / block) {
             #if XFCE || NATIVE_DISK
             if i >= stackTop / block && i < AnonymousMemory.highStart / block { continue }
@@ -1336,14 +1400,13 @@ enum UserSpace {
             RAM.set(kernelDirectory + i * 8, (table + tableBytes) | 3)
         }
         #if XFCE && PACKAGES
-        switchSparse(next, active: true)
+        switchSparse(next, active: true, in: window.sparse)
         #endif
-        RAM.set(current, next)
+        RAM.set(window.metadata, next)
         #if arch(arm64)
-        RAM.set(current + 8, guardBase(index))
+        RAM.set(window.metadata + 8, guardBase(index))
         #endif
-        flush_tlb()
-        sync_code()
+        if live { refreshWindow() }
     }
 
     #if XFCE && PACKAGES
@@ -1371,7 +1434,7 @@ enum UserSpace {
         precondition(tableBytes == block && pairCount < 2048)
         precondition(node(pairPool - page) + 128 <= root + (47 << 20))
         precondition(boundWord(base(Int(pidMax) - 1)) + 8 <= pairHead(base(0)))
-        precondition(pairHead(base(Int(pidMax) - 1)) + 8 <= zeroPage)
+        precondition(pairHead(base(Int(pidMax) - 1)) + 8 <= current + 2048)
         RAM.set(pairPool, pairCount)
         for i in 0..<pairCount {
             let offset = i * page
@@ -1491,29 +1554,45 @@ enum UserSpace {
     }
 
     private static func setupSparse() {
-        precondition(sparseLists + pidMax * sparseSlots * 8 <= current)
+        precondition(sparseLists + pidMax * sparseSlots * 8 <= Window.start)
+        #if arch(arm64)
+        precondition(guardMaps + pidMax * guardBytes <= Window.sparseStart)
+        #endif
+        precondition(Window.sparseStart + 4 * 2 * sparseDirectories * page <= root + (6 << 20))
         precondition(AnonymousMemory.extendedEnd <= alias && alias + AnonymousMemory.extendedEnd <= 1 << 39)
         RAM.zero(sparseDirectory, sparseLists - sparseDirectory + pidMax * sparseSlots * 8)
+        #if arch(x86_64)
+        installSparseDirectories(top: low, at: sparseDirectory)
+        #else
+        installSparseDirectories(top: root, at: sparseDirectory)
+        #endif
+    }
+
+    private static func installSparseDirectories(top: UInt64, at start: UInt64) {
         for i in 0..<(2 * sparseDirectories) {
-            let entry = sparseDirectory + i * page
+            let entry = start + i * page
             let user = i < sparseDirectories
             let address = AnonymousMemory.sparseStart + (user ? 0 : alias) + ((i % sparseDirectories) << 30)
             let offset = (address >> 30) * 8
             #if arch(x86_64)
-            RAM.set(low + offset, entry | (user ? 7 : 3 | nx))
+            RAM.set(top + offset, entry | (user ? 7 : 3 | nx))
             #else
-            RAM.set(root + offset, entry | 3)
+            RAM.set(top + offset, entry | 3)
             #endif
         }
     }
 
-    private static func sparseEntry(_ va: UInt64) -> UInt64 {
+    private static func sparseEntry(_ va: UInt64, in bank: UInt64 = installed.sparse) -> UInt64 {
         precondition(va >= AnonymousMemory.sparseStart && va < AnonymousMemory.extendedEnd)
-        return sparseDirectory + ((va - AnonymousMemory.sparseStart) / block) * 8
+        return bank + ((va - AnonymousMemory.sparseStart) / block) * 8
     }
 
     private static func setSparse(_ address: UInt64, _ table: UInt64) {
-        let entry = sparseEntry(address)
+        eachWindow(for: leaves) { setSparse(address, table, in: $0.sparse) }
+    }
+
+    private static func setSparse(_ address: UInt64, _ table: UInt64, in bank: UInt64) {
+        let entry = sparseEntry(address, in: bank)
         #if arch(x86_64)
         let access: UInt64 = 7
         #else
@@ -1523,18 +1602,19 @@ enum UserSpace {
         RAM.set(entry + sparseDirectories * page, table == 0 ? 0 : (table + tableBytes) | 3)
     }
 
-    private static func switchSparse(_ table: UInt64, active: Bool) {
+    private static func switchSparse(_ table: UInt64, active: Bool, in bank: UInt64) {
         if table == 0 { return }
-        eachPair(table) { pair, va in setSparse(va, active ? pair : 0) }
+        eachPair(table) { pair, va in setSparse(va, active ? pair : 0, in: bank) }
         if pageCount(table) <= stackTop / page { return }
         let list = sparseList(table)
         for i in 0..<sparseSlots {
             let va = RAM.get(list + i * 8)
-            if va != 0 { setSparse(va, active ? table + (stackTop / block + i) * page : 0) }
+            if va != 0 { setSparse(va, active ? table + (stackTop / block + i) * page : 0, in: bank) }
         }
     }
 
     static func prepareSparse(_ range: Range<UInt64>, pageInSwap: Bool = true) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         let list = sparseList(leaves)
         let first = range.lowerBound & ~(block - 1)
         var needed: UInt64 = 0
@@ -1605,6 +1685,7 @@ enum UserSpace {
     // its slice and any adjacent reservations intact. Empty tables return
     // to this process's pool, with both views detached before reuse.
     static func resetSparse(_ range: Range<UInt64>) -> UInt64 {
+        if SMP.count > 1 { SMP.requireGiant() }
         var removed: UInt64 = 0
         let list = sparseList(leaves)
         for i in 0..<sparseSlots {
@@ -1976,6 +2057,7 @@ enum UserSpace {
     // Walk every live alias once, including children with inactive tables.
     // Source and destination can overlap, so never rescan a moved leaf.
     static func moveFileViews(from first: Int, to destination: Int, blocks: Int) {
+        if SMP.count > 1 { SMP.requireGiant() }
         let start = PackagePayload.base + UInt64(DataVolume.offset(DataVolume.fileCount + first))
         let end = start + UInt64(blocks * DataVolume.slotBytes)
         let target = PackagePayload.base + UInt64(DataVolume.offset(DataVolume.fileCount + destination))
@@ -2387,7 +2469,7 @@ enum UserSpace {
     private static func discard(_ table: UInt64) {
         for i in 0..<pageCount(table) where RAM.get(table + i * 8) != 0 { release(table + i * 8) }
         #if XFCE && PACKAGES
-        if table == leaves { switchSparse(table, active: false) }
+        eachWindow(for: table) { switchSparse(table, active: false, in: $0.sparse) }
         eachPair(table) { pair, _ in
             for i in 0..<UInt64(512) where RAM.get(pair + i * 8) != 0 { release(pair + i * 8) }
             returnPair(pair)
@@ -2401,13 +2483,14 @@ enum UserSpace {
     }
 
     static func destroy(_ index: Int) {
+        if SMP.count > 1 { SMP.requireGiant() }
         let table = base(index)
         guard hasTables(table) else { return }
         resetProcess(index)
         #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if index >= fixedSlots {
             // Unlink all hardware references before returning these frames.
-            if leaves == table { activate(0) }
+            eachWindow(for: table) { select(0, in: $0, live: $0.address == installed.address) }
             RAM.set(current + 16, RAM.get(current + 16) & ~(1 << index))
             #if arch(x86_64) || (NATIVE_DISK && !XFCE)
             unsafe frames.releaseRun(first: frameIndex(table), count: Int(2 * tableBytes / page))
@@ -2419,6 +2502,7 @@ enum UserSpace {
     // A failed RFSPAWN exec may be retried while still borrowing the
     // parent's address space. Keep the reserved slot until child exit.
     static func resetProcess(_ index: Int) {
+        if SMP.count > 1 { SMP.requireGiant() }
         precondition(hasTables(base(index)))
         discard(base(index))
         #if arch(arm64)
@@ -2512,6 +2596,7 @@ enum UserSpace {
     }
 
     static func clone(into index: Int) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         let source = leaves
         let target = base(index)
         precondition(source != target)
@@ -2541,6 +2626,7 @@ enum UserSpace {
             #endif
             clonePages(pair, copy, 512)
         }
+        eachWindow(for: target) { switchSparse(target, active: true, in: $0.sparse) }
         #endif
         flush_tlb()
         return true
@@ -2645,6 +2731,7 @@ enum UserSpace {
     }
 
     static func codeFault(_ address: UInt64, writing: Bool) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         guard inTables(address, 1) else { return false }
         let base = address & ~mask
         let leaf = slot(base)
@@ -2661,6 +2748,7 @@ enum UserSpace {
 
     #if XFCE && PACKAGES
     static func faultZeroRead(_ address: UInt64) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         guard inTables(address, 1) else { return false }
         let leaf = slot(address)
         let bits = RAM.get(leaf)
@@ -2682,6 +2770,7 @@ enum UserSpace {
 
     // Retry a store only for a present, logically writable COW page.
     static func splitWrite(_ address: UInt64) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         guard inTables(address, 1) else { return false }
         let leaf = slot(address)
         let bits = RAM.get(leaf)
@@ -2992,7 +3081,8 @@ enum UserSpace {
     }
 
     static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) -> Bool {
-        installMapping(address, count, prot, nil, replacing: false)
+        if SMP.count > 1 { SMP.requireGiant() }
+        return installMapping(address, count, prot, nil, replacing: false)
     }
 
     #if arch(x86_64)
@@ -3497,6 +3587,7 @@ enum UserSpace {
     static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?, stack: Bool = false,
                        failure: (UInt64) -> Void = { _ in }, committed: (UInt64) -> Void = { _ in },
                        removed: (Bool) -> Void = { _ in }) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         #if !XFCE || !PACKAGES
         guard stack || (address < AnonymousMemory.upperBound && count <= AnonymousMemory.upperBound - address)
         else { return false }

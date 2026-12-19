@@ -62,7 +62,10 @@ func kernelMain() {
     #endif
     #if VM_CHECKS
     KernelLockChecks.run()
+    SMP.acquireKernel()
+    AddressSpaceChecks.run()
     MemoryChecks.run()
+    SMP.releaseKernel()
     #endif
     #if FULL_BASE
     guard BaseImage.active else { Console.failure("missing or invalid base image") }

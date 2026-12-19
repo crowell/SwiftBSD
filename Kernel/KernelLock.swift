@@ -5,12 +5,17 @@ extension SMP {
     // Giant then scheduler. Neither crosses a user entry, join or idle wait.
     private struct Reservations {
         var owners = InlineArray<4, Identity?>(repeating: nil)
+        var vmSlots = InlineArray<4, Int>(repeating: -1)
+        var active = ProcessSlots<UInt8>(repeating: 0)
         var mask: UInt8 = 0
 
-        mutating func reserve(_ cpu: Int, _ owner: Identity) {
+        mutating func reserve(_ cpu: Int, _ owner: Identity, vm: Int) {
             precondition(owners[cpu] == nil)
             for i in 0..<4 { precondition(owners[i]?.slot != owner.slot) }
             owners[cpu] = owner
+            vmSlots[cpu] = vm
+            precondition(active[vm] & (1 << cpu) == 0)
+            active[vm] |= 1 << cpu
             mask |= 1 << cpu
         }
     }
@@ -26,26 +31,44 @@ extension SMP {
         return unsafe body(&running)
     }
 
+    static func activeCPUs(_ vmSlot: Int) -> UInt8 {
+        scheduler { $0.active[vmSlot] }
+    }
+
+    // Access only under Giant. No CPU touches the idle root's user
+    // mappings after a handoff until it has invalidated stale entries.
+    nonisolated(unsafe) private static var lastCPU: UInt64 = 0
+
     static func acquireKernel() {
         // An outstanding user round holds a lease on translations and
         // immutable snapshots. Only the joining CPU can close the round.
         // Never wait for that CPU while holding either ticket.
         while true {
             take(.giant)
-            if scheduler({ $0.mask == 0 }) { return }
+            if scheduler({ $0.mask == 0 }) {
+                let cpu = smp_cpu_id()
+                if unsafe lastCPU != cpu {
+                    UserSpace.refreshWindow()
+                    unsafe lastCPU = cpu
+                }
+                return
+            }
             drop(.giant)
             smp_relax()
         }
     }
 
-    static func releaseKernel() { drop(.giant) }
+    static func releaseKernel() {
+        UserSpace.leaveWindow()
+        drop(.giant)
+    }
 
     static func depart(_ jobs: Span<Job>, mask: UInt8) {
         requireGiant()
         scheduler { state in
-            precondition(state.mask == 0 && mask != 0 && mask & ~userMask == 0)
+            precondition(state.mask == 0 && mask != 0 && mask >> count == 0)
             for cpu in 0..<4 where mask & (1 << cpu) != 0 {
-                state.reserve(cpu, jobs[cpu].identity!)
+                state.reserve(cpu, jobs[cpu].identity!, vm: jobs[cpu].vmSlot)
             }
         }
         releaseKernel()
@@ -58,6 +81,10 @@ extension SMP {
         scheduler { state in
             precondition(state.mask == mask)
             for cpu in 0..<4 where mask & (1 << cpu) != 0 {
+                let vm = state.vmSlots[cpu]
+                precondition(state.owners[cpu] != nil && state.active[vm] & (1 << cpu) != 0)
+                state.active[vm] &= ~(1 << cpu)
+                state.vmSlots[cpu] = -1
                 state.owners[cpu] = nil
             }
             state.mask = 0
@@ -69,7 +96,7 @@ extension SMP {
         requireGiant()
         scheduler { state in
             precondition(state.mask == 0)
-            state.reserve(0, owner.identity)
+            state.reserve(0, owner.identity, vm: owner.vmSlot)
         }
         releaseKernel()
         defer { resumeKernel(1) }

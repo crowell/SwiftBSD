@@ -159,7 +159,14 @@ extension SMP {
     static func run(_ jobs: inout InlineArray<4, Job>, mask: UInt8) {
         // CPU 0 may run another process while the selected thread runs
         // on a secondary. Suspend its dispatch binding for the whole round.
+        precondition(mask & ~userMask == 0)
         let dispatcher = unbind(0)
+        for cpu in 0..<4 where mask & (1 << cpu) != 0 {
+            let slot = jobs[cpu].vmSlot
+            if cpu != 0 || slot != dispatcher.vmSlot {
+                jobs[cpu].translationRoot = UserSpace.workerRoot(slot, cpu: cpu)
+            }
+        }
         depart(jobs.span, mask: mask)
         defer {
             resumeKernel(mask)
@@ -216,15 +223,14 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                                      pid: job.pointee.pid, tid: job.pointee.tid,
                                      vmSlot: job.pointee.vmSlot,
                                      translationRoot: job.pointee.translationRoot)
+    UserSpace.enterWindow(owner.translationRoot, slot: owner.vmSlot, cpu: cpu)
+    defer { UserSpace.leaveWindow() }
     SMP.bind(cpu, owner)
     defer {
         let completed = SMP.unbind(cpu)
         precondition(completed == owner)
     }
     unsafe job.pointee.start = clock_ticks()
-    #if arch(x86_64)
-    let root = owner.translationRoot
-    #endif
     // Identity results and the clock resolution are copied before dispatch.
     // The clock copyout additionally checks immutable user tables and private
     // frames. Other syscalls return to the BSP for normal scheduling, tracing
@@ -435,9 +441,6 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         unsafe job.pointee.exit = exit
         break
     }
-    #if arch(x86_64)
-    if root != 0 { smp_user_finish(cpu, root) }
-    #endif
     unsafe job.pointee.stop = clock_ticks()
     // This is the time spent in the Swift fast path between user entries.
     // The low-level trap and eret stubs remain inside `ticks`; a precise

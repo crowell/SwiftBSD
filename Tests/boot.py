@@ -15,6 +15,8 @@ if sys.argv[1] in ("--vm", "--vm-smp", "--drivers"):
         cpus = int(sys.argv[sys.argv.index("-smp") + 1])
         if f"SMP lock handoffs passed CPUs={cpus:#x}".encode() not in lines:
             sys.exit("Missing SMP lock handoffs on the requested CPUs")
+        if f"SMP address spaces passed CPUs={cpus:#x}".encode() not in lines:
+            sys.exit("Missing SMP address space checks on the requested CPUs")
     if (guest.returncode or marker not in lines or
             lines.count(b"exit=0x0") != 2 or b"FAIL " in guest.stdout):
         sys.exit("Guest checks or subsequent user-mode execution failed")

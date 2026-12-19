@@ -121,7 +121,10 @@ $(OUT)/vm-full.o: VM_FLAGS = -DFULL_BASE -DSINGLE_USER
 $(OUT)/vm.o $(OUT)/vm-full.o $(OUT)/vm-xfce.o $(OUT)/vm-packages.o: $(KERNEL) Tests/MemoryChecks.swift Arch/platform.h $(ARCH)/Makefile | $(OUT)
 	$(SWIFTC) $(SWIFTFLAGS) -DVM_CHECKS $(VM_FLAGS) -emit-object $(filter %.swift,$^) -o $@
 $(OUT)/VM.elf: $(PLATFORM) $(OUT)/vm.o
-.PHONY: check-vm-smp
+.PHONY: check-vm-smp check-vm-smp-packages
+check-vm-smp-packages: $(OUT)/VMPackages.img $(MACHINE)
+	python3 Tests/boot.py --vm-smp $(subst -smp 1,-smp $(SMP_CPUS),$(subst -machine pc,$(PACKAGE_MACHINE),$(subst 768M,4G,$(BOOT))))
+
 check-vm-smp: $(OUT)/VM.img $(MACHINE)
 	python3 Tests/boot.py --vm-smp $(subst -smp 1,-smp $(SMP_CPUS),$(BOOT))
 check-vm: $(OUT)/VM.img $(MACHINE)

@@ -48,6 +48,132 @@ enum KernelLockChecks {
     }
 }
 
+// Exercise the same VM operations as copyin/copyout on each CPU, with
+// identical addresses in unrelated VMs. Only the writer phase holds Giant.
+// During the reader phase the mappings are resident and immutable.
+enum AddressSpaceChecks {
+    private static let data = AnonymousMemory.lowerBound
+    private static let page: UInt64 = 4096
+
+    private static func slot(_ index: Int) -> Int {
+        // Include the dynamically backed last slot in package guests.
+        index == 0 ? 0 : Int(UserSpace.pidMax) - index
+    }
+
+    #if XFCE && PACKAGES
+    private static func sparse(_ i: UInt64) -> UInt64 {
+        AnonymousMemory.sparseStart + (i << 30)
+    }
+    #endif
+
+    private static func split(_ cpu: UInt64, _ seed: UInt64) -> UInt64 {
+        SMP.acquireKernel()
+        defer { SMP.releaseKernel() }
+        UserSpace.activate(slot(Int(cpu)))
+        let byte = UInt8(seed + cpu)
+        guard smp_cpu_id() == cpu, UserSpace.read(data, 1, { $0[0] }) == UInt8(seed),
+              UserSpace.write(data, 1, { $0[0] = byte }),
+              UserSpace.read(data, 1, { $0[0] }) == byte,
+              UserSpace.change(data, page, nil), !UserSpace.accessible(data, 1),
+              UserSpace.populate(data, page, 3),
+              UserSpace.write(data, 1, { $0[0] = byte }) else { return 0 }
+        #if XFCE && PACKAGES
+        for i in 0..<UInt64(24) {
+            guard UserSpace.write(sparse(i), 1, { $0[0] = byte + UInt8(i) }) else { return 0 }
+        }
+        #endif
+        return cpu
+    }
+
+    private static func probe(_ cpu: UInt64, _ root: UInt64, _ index: UInt64, _ seed: UInt64) -> UInt64 {
+        let vm = slot(Int(index))
+        UserSpace.enterWindow(root, slot: vm, cpu: cpu)
+        defer { UserSpace.leaveWindow() }
+        let byte = UInt8(seed + index)
+        guard smp_cpu_id() == cpu, SMP.activeCPUs(vm) & (1 << cpu) != 0 else { return 0 }
+        for _ in 0..<32 {
+            guard UserSpace.read(data, 1, { $0[0] }) == byte else { return 0 }
+            smp_relax()
+        }
+        #if XFCE && PACKAGES
+        for i in 0..<UInt64(24) {
+            guard UserSpace.read(sparse(i), 1, { $0[0] }) == byte + UInt8(i) else { return 0 }
+        }
+        #endif
+        return 1
+    }
+
+    private static func readers(_ seed: UInt64, rotate: Int, shared: Bool) {
+        let n = Int(SMP.count), mask = UInt8((1 << n) - 1)
+        var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
+        var indices = InlineArray<4, Int>(repeating: 0)
+        for cpu in 0..<n {
+            let i = shared ? 0 : (cpu + rotate) % n
+            indices[cpu] = i
+            jobs[cpu].identity = SMP.Identity(process: UInt64(i + 1), slot: cpu, generation: seed)
+            jobs[cpu].vmSlot = slot(i)
+            jobs[cpu].translationRoot = UserSpace.workerRoot(slot(i), cpu: cpu)
+        }
+        SMP.depart(jobs.span, mask: mask)
+        for cpu in 0..<n {
+            precondition(SMP.activeCPUs(slot(indices[cpu])) == (shared ? mask : 1 << cpu))
+        }
+        for cpu in 1..<n {
+            smp_submit(UInt64(cpu), { AddressSpaceChecks.probe($0, $1, $2, $3) },
+                       UInt64(cpu), jobs[cpu].translationRoot, UInt64(indices[cpu]), seed)
+        }
+        var ok = probe(0, jobs[0].translationRoot, UInt64(indices[0]), seed) == 1
+        SMP.requireUnlocked()
+        for cpu in 1..<n where smp_join(UInt64(cpu)) != 1 { ok = false }
+        SMP.resumeKernel(mask)
+        for i in 0..<n { precondition(SMP.activeCPUs(slot(i)) == 0) }
+        guard ok, UserSpace.read(data, 1, { $0[0] }) == UInt8(seed) else {
+            Console.failure("SMP user alias isolation")
+        }
+    }
+
+    static func run() {
+        let n = SMP.count
+        let initial = UserSpace.availableFrames
+        for generation in 1...UInt64(2) {
+            let seed = generation * 64
+            UserSpace.activate(0)
+            guard UserSpace.populate(data, page, 3), UserSpace.write(data, 1, { $0[0] = UInt8(seed) })
+            else { Console.failure("SMP VM parent") }
+            #if XFCE && PACKAGES
+            // More populated GiB regions than the old worker root could fit.
+            for i in 0..<UInt64(24) {
+                let va = sparse(i)
+                guard UserSpace.prepareSparse(va..<(va + page)),
+                      UserSpace.change(va, page, 3),
+                      UserSpace.write(va, 1, { $0[0] = UInt8(seed + i) })
+                else { Console.failure("SMP sparse setup") }
+            }
+            #endif
+            for cpu in 1..<n where !UserSpace.clone(into: slot(Int(cpu))) {
+                Console.failure("SMP VM clone")
+            }
+            SMP.releaseKernel()
+            for cpu in 1..<n {
+                smp_submit(cpu, { id, seed, _, _ in AddressSpaceChecks.split(id, seed) }, cpu, seed, 0, 0)
+            }
+            SMP.requireUnlocked()
+            for cpu in 1..<n where smp_join(cpu) != cpu { Console.failure("SMP VM COW and remap") }
+            SMP.acquireKernel()
+            readers(seed, rotate: 0, shared: false)
+            readers(seed, rotate: 1, shared: false)
+            readers(seed, rotate: 0, shared: true)
+            // Destroy while the worker directories still name child tables.
+            readers(seed, rotate: 0, shared: false)
+            for cpu in 0..<n { UserSpace.destroy(slot(Int(cpu))) }
+            guard UserSpace.availableFrames == initial else { Console.failure("SMP VM frame leak") }
+        }
+        Console.write("SMP address spaces passed CPUs=")
+        Console.hex(n)
+        Console.write("\n")
+    }
+}
+
 // Run immediately after UserSpace.initialize(), before the first executable.
 // These checks use the guest's real leaf tables, physical frames and MMU.
 enum MemoryChecks {

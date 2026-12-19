@@ -1745,7 +1745,6 @@ struct Scheduler {
         // Scan at most once per slice. A process blocked in a short
         // syscall loop should not pay for a full PID scan on every exit.
         var processes = InlineArray<4, Int>(repeating: -1)
-        var roots = InlineArray<4, UInt64>(repeating: 0)
         var spare = SMP.userMask & ~mask
         if !solo && scan && spare != 0 {
             scan = false
@@ -1756,8 +1755,6 @@ struct Scheduler {
                 let available = eligible & spare
                 if available == 0 { continue }
                 let cpu = available.trailingZeroBitCount
-                guard let root = UserSpace.workerRoot(slot, cpu: cpu) else { continue }
-                roots[cpu] = root
                 processes[cpu] = slot
                 mask |= 1 << cpu
                 spare &= ~(1 << cpu)
@@ -1779,7 +1776,6 @@ struct Scheduler {
             let slot = processes[cpu]
             jobs[cpu].identity = slots[slot]!.task.current.identity
             jobs[cpu].frame = slots[slot]!.task.frame
-            jobs[cpu].translationRoot = roots[cpu]
             jobs[cpu].vmSlot = slot
             jobs[cpu].pid = slots[slot]!.task.process.pid
             jobs[cpu].ppid = slots[slot]!.task.process.ppid

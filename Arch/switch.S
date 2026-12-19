@@ -59,59 +59,33 @@ fatal_vector:
     \op q30, q31, [x30, #784]
 .endm
 
-// APs execute the same EL0 return path as the BSP on a private kernel
-// stack. The BSP may have replaced this address space or its executable
-// pages since our last job. Refresh both local caches before entering it.
-.global smp_user_run
-smp_user_run:
-    clrex
-    cbz x2, .Lrefresh_user
-    // x2 includes this AP's ASID. Both roots have identical privileged
-    // mappings, including the private stack and the shared frame.
-    mrs x3, ttbr0_el1
-    stp x3, x30, [sp, #-16]!
-    dsb ish
-    msr ttbr0_el1, x2
-    isb
-    bl .Lrefresh_user
-    // Preserve x0 (ESR or timer result). Complete user accesses before
-    // the BSP can reclaim the isolated tables or reuse the worker ASID.
-    ldp x2, x30, [sp], #16
-    dsb ish
-    msr ttbr0_el1, x2
-    isb
-    tlbi vmalle1
-    dsb ish
-    isb
+// The supervisor alias and the user view have the same lifetime. A
+// worker switches once for the job and restores the idle root after its
+// last Swift handler. Invalidate local global aliases as well as user VAs.
+.global smp_vm_root
+smp_vm_root:
+    mrs x0, ttbr0_el1
     ret
 
-.Lrefresh_user:
+.global smp_vm_switch
+smp_vm_switch:
+    clrex
     dsb ish
+    msr ttbr0_el1, x0
+    isb
     tlbi vmalle1
     dsb ish
     ic iallu
     dsb ish
     isb
-    b run_user
+    ret
 
-// No BSP page-table or executable-code mutation can occur between pure
-// syscalls in one SMP job. Reuse this CPU's translations on later entries.
-// The original root is restored before Swift touches its private job again.
+.global smp_user_run
+smp_user_run:
 .global smp_user_retry
 smp_user_retry:
     clrex
-    cbz x2, run_user
-    mrs x3, ttbr0_el1
-    stp x3, x30, [sp, #-16]!
-    dsb ish
-    msr ttbr0_el1, x2
-    isb
-    bl run_user
-    ldp x2, x30, [sp], #16
-    dsb ish
-    msr ttbr0_el1, x2
-    isb
-    ret
+    b run_user
 
 .global run_user
 run_user:

@@ -87,14 +87,12 @@ word smp_stack_remaining(word cpu);
 word smp_idle_fault_test(word, word, word, word);
 #endif
 word smp_user_init(word cpu, word, word, word);
-// root is a complete TTBR0_EL1 (including ASID) or CR3. Zero keeps the shared root.
-word smp_user_run(word frame, word cpu, word root, word reserved);
-// Re-enter the same unmoved user address space during a bounded pure-syscall
-// batch. The first entry must always use smp_user_run to refresh local TLBs.
-word smp_user_retry(word frame, word cpu, word root, word reserved);
-// amd64 independent-process workers keep their private CR3 across bounded
-// fast calls. Restore the dispatcher's root before returning a completed job.
-void smp_user_finish(word cpu, word root);
+// The caller must install the complete translation root before user entry
+// and restore it before publishing a completed job.
+word smp_vm_root(void);
+void smp_vm_switch(word root);
+word smp_user_run(word frame, word cpu);
+word smp_user_retry(word frame, word cpu);
 
 // Polled, legacy virtio. The queue indices are 16-bit DMA fields.
 unsigned short virtio_acquire(word address);

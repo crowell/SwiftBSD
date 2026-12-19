@@ -453,16 +453,25 @@ smp_user_init:
     pop %rbx
     ret
 
+// The worker installs both user and supervisor views before its first
+// entry and keeps them across traps. CR3 writes invalidate local entries
+// (PCID and global translations are disabled) and serialize instruction fetch.
+.global smp_vm_root
+smp_vm_root:
+    mov %cr3, %rax
+    ret
+
+.global smp_vm_switch
+smp_vm_switch:
+    mov %rdi, %cr3
+    ret
+
 smp_user_run:
-    // Only the BSP changes PTEs, after all participants have returned.
-    // Reload CR3 to pick up its changes before the next user instruction.
-    // The worker's own ID selects its gates even if the argument is stale.
-    // smp_cpu_id uses CPUID, which overwrites the job's root in RDX.
     push %rdi
     push %rsi
-    push %rdx
+    sub $8, %rsp
     call smp_cpu_id
-    pop %rdx
+    add $8, %rsp
     pop %rsi
     pop %rdi
     cmp %rsi, %rax
@@ -470,52 +479,18 @@ smp_user_run:
     cmp $3, %eax
     ja 9f
     test %eax, %eax
-    jz 2f                       // CPU 0 already initialized by boot
+    jz 1f
     cmpb $1, user_online(%rax)
     jne 9f
-2:  mov %cr3, %rcx
-    test %rdx, %rdx
-    jz 1f
-    // The private kernel stack and kernel identity mappings exist in both
-    // roots. Save the dispatcher root once per job. Swift's bounded worker
-    // handlers use physical pages and never the BSP's mutable user alias.
-    // Keep the worker root installed until smp_user_finish after join.
-    mov %rcx, worker_kernel_cr3(,%rax,8)
-    mov %rdx, %cr3
-    jmp *user_entry(,%rax,8)
-1:  mov %rcx, %cr3
-    jmp *user_entry(,%rax,8)
-9:  mov $-1, %rax
-    ret
+1:  jmp *user_entry(,%rax,8)
+9:  ud2
 
-// Only the first user entry in a job needs the BSP's fresh translations.
-// The BSP cannot edit page tables before joining this worker. All retries
-// stay under the same root, including independent-process workers.
 .global smp_user_retry
 smp_user_retry:
     jmp *user_entry(,%rsi,8)
 
-// The job is complete before the dispatcher may mutate its process tables.
-// Restore the original root before returning to the AP command loop.
-.global smp_user_finish
-smp_user_finish:
-    cmp $3, %rdi
-    ja 9f
-    mov %cr3, %rdx
-    cmp %rsi, %rdx
-    jne 9f
-    mov worker_kernel_cr3(,%rdi,8), %rax
-    test %rax, %rax
-    jz 9f
-    movq $0, worker_kernel_cr3(,%rdi,8)
-    mov %rax, %cr3
-    ret
-9:  ud2
-
 .bss
 user_online: .zero 4
-.balign 8
-worker_kernel_cr3: .zero 32
 .section .rodata,"a",@progbits
 .balign 8
 user_init: .quad 0, initialize_user_1, initialize_user_2, initialize_user_3
