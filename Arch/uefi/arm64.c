@@ -107,6 +107,7 @@ Status efi_main(void *image, SystemTable *system) {
 #ifdef NATIVE_ROOT
 #if defined(FULL_BASE) && !defined(XFCE_PACKAGES)
     grow_frames(bs);
+    find_usb(bs);
 #endif
     if (!native_load(system, image, entry, tables)) {
         release_ram(bs);

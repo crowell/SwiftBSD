@@ -96,7 +96,8 @@ class UTMTests(unittest.TestCase):
         self.assertEqual(config["System"]["Target"], "q35")
         self.assertEqual(config["System"]["MemorySize"], 3584)
         self.assertEqual(config["Display"][0]["Hardware"], "VGA")
-        self.assertTrue(config["QEMU"]["PS2Controller"])
+        self.assertFalse(config["QEMU"]["PS2Controller"])
+        self.assertEqual(config["Input"], {"UsbBusSupport": "3.0", "UsbSharing": False, "MaximumUsbShare": 0})
         self.assertEqual(config["Network"], [])
         self.assertNotIn("read-only", config["Information"]["Notes"])
         args = config["QEMU"]["AdditionalArguments"]

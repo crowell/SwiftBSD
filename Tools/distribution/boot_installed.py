@@ -138,7 +138,9 @@ def standalone(path, expected):
 
 
 def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, network=False, writable=False,
-                 controller="virtio", graphics=False):
+                 controller="virtio", graphics=False, usb=None):
+    if usb is not None and (not graphics or usb not in ("utm", "xhci")):
+        raise ValueError("USB input needs --graphics and a supported USB controller")
     if controller not in ("virtio", "ahci", "nvme"):
         raise ValueError("Unknown disk controller")
     if controller != "virtio" and (arch != "amd64" or not writable):
@@ -159,8 +161,9 @@ def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, networ
             display = cmd.index("-display")
             del cmd[display:display + 2]
         if arm:
-            cmd += ["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
-                    "-device", "ramfb"]
+            if not usb:
+                cmd += ["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device"]
+            cmd += ["-device", "ramfb"]
         else:
             cmd += ["-device", "VGA"]
     if not network:
@@ -171,9 +174,20 @@ def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, networ
                 "-bios", firmware / "edk2-aarch64-code.fd",
                 "-global", "virtio-mmio.force-legacy=true", "-device", "virtio-rng-device"]
     else:
-        cmd += ["-machine", "q35", "-cpu", "max,-avx,-fsgsbase",
+        machine = "q35,vmport=off,i8042=off" if usb else "q35"
+        cmd += ["-machine", machine, "-cpu", "max,-avx,-fsgsbase",
                 "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/edk2-x86_64-code.fd",
                 "-drive", f"if=pflash,format=raw,snapshot=on,file={firmware}/edk2-i386-vars.fd"]
+    if usb:
+        # UTM 5.0.9 usbArguments with PS/2 off. Also cover explicit qemu-xhci.
+        if usb == "xhci":
+            cmd += ["-device", "qemu-xhci,id=usb-bus"]
+        elif arm:
+            cmd += ["-device", "nec-usb-xhci,id=usb-bus"]
+        else:
+            cmd += ["-usb"]
+        for device in ("usb-tablet", "usb-mouse", "usb-kbd"):
+            cmd += ["-device", device + ",bus=usb-bus.0"]
     if network:
         net = "virtio-net-device" if arm else "virtio-net-pci,disable-modern=on,addr=0x06"
         cmd += ["-netdev", "user,id=net0", "-device", net + ",netdev=net0"]
@@ -197,6 +211,7 @@ def main():
     parser.add_argument("image", type=Path, help="installed SwiftBSD image")
     parser.add_argument("--accel", choices=("hvf", "tcg"), help="match the installed ARM64 kernel")
     parser.add_argument("--graphics", action="store_true", help="show the local console and enable startx devices")
+    parser.add_argument("--usb", choices=("utm", "xhci"), help="use only USB input with --graphics")
     parser.add_argument("--network", action="store_true", help="enable QEMU outbound IPv4 with no port forwards")
     parser.add_argument("--writable", action="store_true", help="attach an installed SwiftBSD disk for persistent writes")
     parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio",
@@ -208,7 +223,7 @@ def main():
     qemu, firmware, accel = runtime(args.arch, args.qemu, args.firmware, args.accel)
     cmd = boot_command(args.arch, qemu, firmware, args.image, accel, interactive=True,
                        network=args.network, writable=args.writable, controller=args.controller,
-                       graphics=args.graphics)
+                       graphics=args.graphics, usb=args.usb)
     mode = "writable" if args.writable else "read-only"
     net = "outbound IPv4" if args.network else "no network"
     print(f"Starting SwiftBSD with a {mode} disk and {net}. Press Ctrl-A then X to quit.",

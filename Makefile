@@ -769,6 +769,13 @@ test-native-gpt: .build/test-NativeGPT .build/test-NativeMissCache .build/test-N
 	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
 .build/test-NativeMissCache: Tests/NativeMissCacheTests.swift Kernel/NativeMissCache.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
+.PHONY: test-usb-endpoint
+.build/test-USBEndpoint: Tests/USBEndpointTests.swift Kernel/USBEndpoint.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
+test-usb-endpoint: .build/test-USBEndpoint
+	$<
+test: test-usb-endpoint
+
 .PHONY: test-virtqueue
 .build/test-VirtQueue: Tests/VirtQueueTests.swift Kernel/Virtio.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DVIRTIO -default-isolation MainActor -module-cache-path .build/host-cache $^ -o $@

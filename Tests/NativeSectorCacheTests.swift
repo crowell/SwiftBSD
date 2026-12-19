@@ -35,6 +35,12 @@ enum SectorCacheTests {
         precondition(unsafe !cache.read(.max, into: &one))
         var short = output.mutableSpan._consumingExtracting(0..<511)
         precondition(unsafe !cache.read(4097, into: &short))
+        // Byte spans from partial filesystem buffers may be unaligned.
+        unsafe cache.insert(4095, data.span.extracting(1..<1025))
+        var unaligned = output.mutableSpan._consumingExtracting(1..<1025)
+        precondition(unsafe cache.read(4095, into: &unaligned))
+        for i in 0..<1024 { precondition(unaligned[i] == data[i + 1]) }
+        precondition(unsafe !cache.read(UInt64.max - 1, into: &unaligned))
         print("UFS root sector cache checks passed")
     }
 }

@@ -135,6 +135,24 @@ class InstallTests(unittest.TestCase):
                     self.assertNotIn(device, cli)
                     self.assertEqual(device in gui, (device == "VGA") == (arch == "amd64"))
 
+    def test_usb_only_graphics_on_installed_disk(self):
+        self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
+        for arch in ("amd64", "arm64"):
+            args = arch, "qemu", self.root, self.output, "tcg"
+            with self.assertRaises(ValueError):
+                launcher.boot_command(*args, usb="utm")
+            for mode in ("utm", "xhci"):
+                argv = launcher.boot_command(*args, graphics=True, writable=True, usb=mode)
+                self.assertNotIn("virtio-keyboard-device", argv)
+                self.assertNotIn("virtio-tablet-device", argv)
+                for name in ("tablet", "mouse", "kbd"):
+                    self.assertEqual(argv.count(f"usb-{name},bus=usb-bus.0"), 1)
+                if arch == "amd64":
+                    self.assertIn("q35,vmport=off,i8042=off", argv)
+                expected = ("qemu-xhci,id=usb-bus" if mode == "xhci" else
+                            "nec-usb-xhci,id=usb-bus" if arch == "arm64" else "-usb")
+                self.assertIn(expected, argv)
+
     def test_startx_defaults_survive_upgrade(self):
         home = self.root / "root"
         home.mkdir()

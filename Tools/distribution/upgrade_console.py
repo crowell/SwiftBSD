@@ -8,7 +8,7 @@ Build with make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1, then run
   python3 -B Tools/distribution/upgrade_console.py --fs zfs disk.raw --output new.qcow2
   python3 -B Tools/distribution/upgrade_console.py --fs ufs --min-disk-gib 12 disk.raw --output larger.qcow2
 
-The 51b3d85, b891927 and 1b0c174 console loaders are recognized automatically.
+The 51b3d85, b891927, 1b0c174 and d79541c console loaders are recognized automatically.
 Keep any other EFI binary to supply as --previous-app on the next run.
 The offline verification boot requires the original console login settings.
 Keep the original image for rollback. This tool does not edit a VM bundle.

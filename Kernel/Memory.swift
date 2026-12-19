@@ -232,6 +232,9 @@ enum Platform {
     // on the boot CPU and retain only validated firmware information.
     nonisolated(unsafe) private static var detected: DeviceTree?
     static var firmwareMemory: UInt64 { unsafe detected?.ramSize ?? 0 }
+    #if NATIVE_DISK && !XFCE
+    static var usbConfig: UInt64? { unsafe detected?.pciConfig(BootIdentity.usbSelector) }
+    #endif
     static var virtual: Bool { unsafe detected?.virtual == true }
     static func discover() -> DeviceTree? {
         let hardware = RAM.read(0x4000_0000, 2 << 20) { DeviceTree.parse($0) }
@@ -301,6 +304,34 @@ enum UserSpace {
     private static let block: UInt64 = 2 << 20
     private static let page: UInt64 = 4096
     private static let mask = page - 1
+
+    #if NATIVE_DISK && !XFCE
+    // Private controller register pages in the supervisor-only MMIO hole.
+    // The USB DMA ring is separate, in the coherent VirtioDMA reservation.
+    #if arch(x86_64)
+    static let usbWindow: UInt64 = 0xc440_0000
+    #else
+    static let usbWindow: UInt64 = 0x0820_0000
+    #endif
+    private static func mapUSB(_ directory: UInt64) {
+        let bar = unsafe BootIdentity.usbBar
+        guard bar >= 0x1000_0000, bar < 1 << 48, bar & mask == 0 else { return }
+        let leaf = scratch + 38 * page
+        let slot = directory + ((usbWindow / block) & 511) * 8
+        precondition(leaf + page <= current && RAM.get(slot) == 0)
+        RAM.zero(leaf, page)
+        #if arch(x86_64)
+        let flags = nx | 0x1b
+        #else
+        let flags = pxn | uxn | 0x407
+        guard let config = Platform.usbConfig else { return }
+        RAM.set(leaf + 4 * 8, config | flags)
+        #endif
+        let pages: UInt64 = (unsafe BootIdentity.usbSelector) & 0x10000 == 0 ? 4 : 1
+        for i in 0..<pages { RAM.set(leaf + i * 8, (bar + i * page) | flags) }
+        RAM.set(slot, leaf | 3)
+    }
+    #endif
 
     #if arch(x86_64)
     private static let nx: UInt64 = 1 << 63
@@ -454,6 +485,9 @@ enum UserSpace {
         RAM.set(table, apic | nx | 0x1b)
         #if NATIVE_DISK && VIRTIO
         mapStorage(directory)
+        #if !XFCE
+        mapUSB(directory)
+        #endif
         #endif
         #if FULL_BASE && !(XFCE && PACKAGES)
         let volume = table + page
@@ -570,6 +604,7 @@ enum UserSpace {
         RAM.set(low + 8 * (0x0900_0000 / block), 0x0900_0000 | 0x405 | pxn | uxn)
         let start: UInt64 = 0x4000_0000
         #if NATIVE_DISK && !XFCE
+        mapUSB(low)
         let identityEnd = Platform.imageStart
         RAM.zero(aliasDirectory, page)
         RAM.set(root + (alias >> 30) * 8, aliasDirectory | 3)

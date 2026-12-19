@@ -96,12 +96,20 @@ arm64_crc32_words:
 .global enable_mmu
 enable_mmu:
     // 39-bit TTBR0, 4 KiB granule, inner shareable WBWA, no TTBR1.
-    // 36-bit physical addresses. MAIR 0 = normal WBWA, 1 = device nGnRnE.
+    // MAIR 0 = normal WBWA, 1 = device nGnRnE. QEMU virt places PCI
+    // BARs above 64 GiB. Use the advertised PA range, capped at 48 bits
+    // for our standard 4 KiB translation descriptors.
     dsb sy
     msr ttbr0_el1, x0
     mov x0, #0xff
     msr mair_el1, x0
-    ldr x0, =0x100803519
+    mrs x1, id_aa64mmfr0_el1
+    and x1, x1, #15
+    mov x2, #5
+    cmp x1, x2
+    csel x1, x1, x2, lo
+    ldr x0, =0x00803519
+    orr x0, x0, x1, lsl #32
     msr tcr_el1, x0
     isb
     tlbi vmalle1

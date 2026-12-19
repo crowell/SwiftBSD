@@ -91,10 +91,12 @@ private func populate(alternate: Bool, _ load: (Span<UInt8>, inout MutableSpan<U
 
 @_cdecl("swiftbsd_boot_files")
 public func bootFiles(_ context: UInt64, _ sectors: UInt64, _ transfer: ReadBlocks,
-                      _ extraFrames: UInt64) -> UInt64 {
+                      _ extraFrames: UInt64, _ usbBar: UInt64, _ usbSelector: UInt64) -> UInt64 {
     #if NATIVE_DISK && !XFCE
     guard extraFrames <= 262144, extraFrames % 32768 == 0 else { return 1 }
     unsafe BootIdentity.extraFrames = extraFrames
+    unsafe BootIdentity.usbBar = usbBar
+    unsafe BootIdentity.usbSelector = usbSelector
     #endif
     let disk = BootPartition(sectors: sectors, context: context, transfer: transfer)
     #if XFCE && PACKAGES && NATIVE_DISK

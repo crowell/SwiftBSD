@@ -13,6 +13,7 @@
 // the contiguous bank in 128 MiB steps only when EFI actually grants it.
 // The arm64 loader already owns [0xb0000000, 0xc0000000).
 static size_t native_extension;
+static uint64_t usb_bar, usb_selector;
 #if defined(FULL_BASE) && !defined(XFCE_PACKAGES)
 #ifdef __x86_64__
 #define EXTENSION_BASE 0x70000000ULL
@@ -42,7 +43,7 @@ typedef struct {
 } Partition;
 
 typedef uint64_t (ELF_ABI *Transfer)(uint64_t, uint64_t, uint64_t, uint64_t);
-typedef uint64_t (ELF_ABI *Populate)(uint64_t, uint64_t, Transfer, uint64_t);
+typedef uint64_t (ELF_ABI *Populate)(uint64_t, uint64_t, Transfer, uint64_t, uint64_t, uint64_t);
 extern uint64_t on_boot_stack(uintptr_t, uint64_t (*)(Partition *), Partition *);
 
 static uint64_t ELF_ABI transfer(uint64_t context, uint64_t sector, uint64_t dst, uint64_t bytes) {
@@ -74,21 +75,58 @@ static uint64_t ELF_ABI transfer(uint64_t context, uint64_t sector, uint64_t dst
 }
 
 static uint64_t populate(Partition *p) {
-    return ((Populate)NATIVE_ENTRY)((uintptr_t)p, p->sectors, transfer, native_extension);
+    return ((Populate)NATIVE_ENTRY)((uintptr_t)p, p->sectors, transfer, native_extension, usb_bar, usb_selector);
 }
 
-#ifdef __x86_64__
-// Copy only the endpoint selected by boot1.efi. An EFI PCI I/O handle
-// identifies the right segment and BDF even behind a PCIe bridge. Never
-// enumerate other ports or carry a firmware pointer past ExitBootServices.
 typedef struct PciIO {
-    void *operations[14];
+    void *operations[6];
+    Status (*read)(struct PciIO *, unsigned, uint32_t, size_t, void *);
+    void *other[7];
     Status (*location)(struct PciIO *, size_t *, size_t *, size_t *, size_t *);
     void *attributes;
     Status (*bar)(struct PciIO *, uint8_t, uint64_t *, void **);
 } PciIO;
 _Static_assert(offsetof(PciIO, bar) == 128, "EFI_PCI_IO_PROTOCOL.GetBarAttributes");
 
+#if defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+// Record only QEMU's emulated input controller. A USB redirection xHCI
+// may also exist on q35. Its built-in EHCI owns the direct inputs.
+static void find_usb(BootServices *bs) {
+    static const Guid pci = {0x4cf5b200,0x68b8,0x4ca5,{0x9e,0xec,0xb2,0x3e,0x3f,0x50,0x02,0x9a}};
+    size_t count;
+    void **handles;
+    if (bs->locate_handles(2, &pci, NULL, &count, &handles) || !handles) return;
+    for (size_t i = 0; i < count; ++i) {
+        void *p;
+        if (bs->handle_protocol(handles[i], &pci, &p) || !p) continue;
+        PciIO *io = p;
+        uint32_t cfg[12];
+        size_t segment, bus, slot, function;
+        if (io->read(io, 2, 0, 12, cfg) ||
+            io->location(io, &segment, &bus, &slot, &function) ||
+            segment || bus > 255 || slot > 31 || function > 7) continue;
+        int ehci = 0;
+#ifdef __x86_64__
+        ehci = cfg[0] == 0x293a8086 && cfg[11] == 0x11001af4 && cfg[2] >> 8 == 0x0c0320;
+#endif
+        if (!ehci && ((cfg[0] != 0x000d1b36 && cfg[0] != 0x01941033) ||
+                      cfg[2] >> 8 != 0x0c0330 || usb_bar)) continue;
+        uint64_t base = cfg[4] & ~15U;
+        if ((cfg[4] & 15) == 4) base |= (uint64_t)cfg[5] << 32;
+        else if (cfg[4] & 15) continue;
+        if (base < 0x10000000 || base >= (1ULL << 48) || (base & (ehci ? 4095 : 16383))) continue;
+        usb_bar = base;
+        usb_selector = (ehci ? 0x10000 : 0) | (bus << 8) | (slot << 3) | function;
+        if (ehci) break;
+    }
+    bs->free_pool(handles);
+}
+#endif
+
+#ifdef __x86_64__
+// Copy only the endpoint selected by boot1.efi. An EFI PCI I/O handle
+// identifies the right segment and BDF even behind a PCIe bridge. Never
+// enumerate other ports or carry a firmware pointer past ExitBootServices.
 static void boot_endpoint(BootServices *bs, void *device, const Media *media) {
     static const Guid path = {0x09576e91,0x6d3f,0x11d2,{0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b}};
     static const Guid pci = {0x4cf5b200,0x68b8,0x4ca5,{0x9e,0xec,0xb2,0x3e,0x3f,0x50,0x02,0x9a}};

@@ -30,8 +30,7 @@ enum { base = 0x10000000, pages = (LOW_LIMIT - base) / 4096 };
 static uint64_t *const root = (uint64_t *)0x16000000;
 
 #ifndef SERIAL_ONLY
-// Use the active GOP mode without switching the firmware console. Some
-// firmwares put GOP on the display controller, others on ConsoleOutHandle.
+// Some firmwares put GOP on the display controller, others on ConsoleOutHandle.
 typedef struct {
     uint32_t version, width, height, format, masks[4], stride;
 } GraphicsInfo;
@@ -41,15 +40,51 @@ typedef struct {
     size_t info_bytes;
     uint64_t framebuffer, bytes;
 } GraphicsMode;
-typedef struct {
-    void *query_mode, *set_mode, *blt;
+typedef struct Graphics {
+    Status (*query_mode)(struct Graphics *, uint32_t, size_t *, GraphicsInfo **);
+    Status (*set_mode)(struct Graphics *, uint32_t);
+    void *blt;
     GraphicsMode *mode;
 } Graphics;
+
+#if defined(NATIVE_ROOT) && defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+// UTM's 800x600 surface ends partway through a page. Prefer a mode
+// mappable by scfb without exposing bytes beyond the framebuffer. If no
+// suitable mode exists the original display remains a text console.
+static void prefer_aligned(BootServices *bs, Graphics *g) {
+    GraphicsMode *mode = g->mode;
+    if (!mode || !mode->info || mode->info_bytes < sizeof(GraphicsInfo) ||
+        !g->query_mode || !g->set_mode || mode->maximum > 1024) return;
+    if (!(((uint64_t)mode->info->stride * mode->info->height) & 1023)) return;
+    uint32_t best = UINT32_MAX;
+    uint64_t cost = UINT64_MAX;
+    for (uint32_t n = 0; n < mode->maximum; ++n) {
+        GraphicsInfo *m = NULL;
+        size_t bytes;
+        if (g->query_mode(g, n, &bytes, &m) || !m) continue;
+        if (bytes >= sizeof(*m) && m->format <= 1 && m->width >= 800 &&
+            m->height >= 600 && m->stride >= m->width && m->stride <= 16384) {
+            uint64_t pixels = (uint64_t)m->stride * m->height;
+            uint64_t score = m->width == 1024 && m->height == 768 ? 0 : pixels;
+            if (!(pixels & 1023) && pixels <= (16 << 20) && score < cost) {
+                best = n;
+                cost = score;
+            }
+        }
+        bs->free_pool(m);
+        if (!cost) break;
+    }
+    if (best != UINT32_MAX) g->set_mode(g, best);
+}
+#endif
 static const Guid gop = {0x9042a9de, 0x23dc, 0x4a38, {0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a}};
 
 static int display(BootServices *bs, void *handle, BootConsole *console) {
     void *protocol;
     if (!handle || bs->handle_protocol(handle, &gop, &protocol) || !protocol) return 0;
+#if defined(NATIVE_ROOT) && defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+    prefer_aligned(bs, protocol);
+#endif
     GraphicsMode *mode = ((Graphics *)protocol)->mode;
     if (!mode || !mode->info || mode->info_bytes < sizeof(GraphicsInfo)) return 0;
     GraphicsInfo *info = mode->info;
@@ -160,6 +195,9 @@ Status efi_main(void *image, SystemTable *system) {
         return unsupported(system, L"SwiftBSD: enable a 16550-compatible COM1 at 0x3f8 (115200 8N1).\r\n");
 #else
     find_display(system, &console);
+#if defined(NATIVE_ROOT) && defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+    if (console.framebuffer) find_usb(bs);
+#endif
     if (console.framebuffer) {
         // An unconnected i8042 port conventionally reads all ones. This
         // does not establish that a keyboard is physically connected.
@@ -172,9 +210,13 @@ Status efi_main(void *image, SystemTable *system) {
             return unsupported(system,
                 L"SwiftBSD: no usable RGB/BGR GOP display or COM1 at 0x3f8.\r\n"
                 L"UTM: select VGA and enable Force PS/2 controller under QEMU.\r\n");
+#if defined(NATIVE_ROOT) && defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+        if (!usb_bar && !(console.flags & KEYBOARD))
+#else
         if (!(console.flags & KEYBOARD))
+#endif
             return unsupported(system,
-                L"SwiftBSD: no PS/2 controller or COM1 at 0x3f8. USB input unavailable.\r\n"
+                L"SwiftBSD: no PS/2 controller or COM1 at 0x3f8. No supported USB controller.\r\n"
                 L"UTM: enable Force PS/2 controller under QEMU and restart this VM.\r\n");
     }
 #endif

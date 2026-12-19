@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Create a fresh macOS UTM machine for a SwiftBSD installer or installed console disk.
 
-For a VM stuck at the PS/2 keyboard warning, enable “Force PS/2 controller” in
+For an older VM stuck at the PS/2 keyboard warning, enable “Force PS/2 controller” in
 UTM first. To recover into a separate VM, power off the original completely
 and run this with boot_installed.py alongside utm.py and qemu-img installed.
 
@@ -107,8 +107,11 @@ def installer_configuration(arch, name, *, installed=False, network=False):
         raise ValueError("The bsdinstall console profile requires an amd64 machine")
     config = configuration(arch, name)
     config["System"].update(Target="q35", MemorySize=3584)
-    # Use the standard VGA device for the firmware GOP mode and the
-    # built-in PS/2 keyboard. Keep this root console offline by default.
+    # New installations use UTM's USB HID devices. A recovery disk
+    # can predate USB support, so retain PS/2 for that path.
+    if not installed:
+        config["QEMU"]["PS2Controller"] = False
+        config["Input"]["UsbBusSupport"] = "3.0"
     config["Display"][0]["Hardware"] = "VGA"
     config["QEMU"]["MachinePropertyOverride"] = "vmport=off"
     device = "ide-hd,bus=ide.0" if installed else "virtio-blk-pci"
@@ -127,7 +130,8 @@ def installer_configuration(arch, name, *, installed=False, network=False):
         config["Information"]["Notes"] = (
             "Select the SwiftBSD amd64 bsdinstall ISO in the CD drive. Install to the new "
             "virtual disk. Shut down and eject the ISO before starting the installed system. "
-            "The initial console login is root with an empty password."
+            "Leave USB input enabled. Log in as root with an empty password. "
+            "For a desktop use UFS, then pkg install xorg xfce and run startx."
         )
     config["Information"]["Notes"] += (
         " QEMU user networking is enabled without port forwarding." if network else " Networking is disabled."

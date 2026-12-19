@@ -19,16 +19,29 @@ private extension Span where Element == UInt8 {
     }
 }
 
+// The ARM64 boot path copies this value before enabling the MMU.
+// Keep vector loads and stores naturally aligned in that memory type.
+@_alignment(16)
 struct DeviceTree {
     let ramBase: UInt64
     let ramSize: UInt64
     let uartBase: UInt64
     let virtual: Bool
+    private let ecam: Range<UInt64>?
+
+    // QEMU virt has one PCI host starting at bus zero. Return only a
+    // single endpoint's 4 KiB configuration page within its ECAM.
+    func pciConfig(_ selector: UInt64) -> UInt64? {
+        guard let ecam, selector < 65536, selector < (ecam.upperBound - ecam.lowerBound) >> 12 else { return nil }
+        return ecam.lowerBound + (selector << 12)
+    }
 
     // Only direct children of the root use the physical address space.
     // Do not interpret register addresses behind a bus without translation.
     private struct Node {
         var reg: Range<Int>?
+        var ecam = false
+        var buses: Range<Int>?
         var memory: Bool?
         var pl011: Bool?
         var enabled: Bool?
@@ -60,6 +73,7 @@ struct DeviceTree {
         var node = Node()
         var ram: Range<UInt64>?
         var uart: Range<UInt64>?
+        var ecam: Range<UInt64>?
         while cursor < end {
             let token = bytes.cell(cursor)
             cursor += 4
@@ -93,6 +107,17 @@ struct DeviceTree {
                         uart = base..<(base + size)
                     }
                 }
+                if depth == 2, node.enabled != false, node.ecam,
+                   let reg = node.reg, reg.count == 16, let buses = node.buses,
+                   buses.count == 8, bytes.cell(buses.lowerBound) == 0 {
+                    let base = bytes.pair(reg.lowerBound)
+                    let size = bytes.pair(reg.lowerBound + 8)
+                    let last = bytes.cell(buses.lowerBound + 4)
+                    if ecam == nil, last < 256, base >= 0x1000_0000, base & 0xfffff == 0,
+                       size == (UInt64(last) + 1) << 20, base <= (1 << 48) - size {
+                        ecam = base..<(base + size)
+                    }
+                }
                 depth -= 1
                 propertiesAllowed = false
             case 3: // FDT_PROP
@@ -120,6 +145,9 @@ struct DeviceTree {
                     if bytes.matches("reg\0", at: name, before: namesEnd) {
                         guard node.reg == nil else { return nil }
                         node.reg = value..<limit
+                    } else if bytes.matches("bus-range\0", at: name, before: namesEnd) {
+                        guard node.buses == nil else { return nil }
+                        node.buses = value..<limit
                     } else if bytes.matches("device_type\0", at: name, before: namesEnd) {
                         guard node.memory == nil, length > 0, bytes[limit - 1] == 0 else { return nil }
                         node.memory = length == 7 && bytes.matches("memory\0", at: value, before: limit)
@@ -127,6 +155,7 @@ struct DeviceTree {
                         guard node.pl011 == nil, length > 0, bytes[limit - 1] == 0 else { return nil }
                         node.pl011 = false
                         for i in value..<limit where i == value || bytes[i - 1] == 0 {
+                            if bytes.matches("pci-host-ecam-generic\0", at: i, before: limit) { node.ecam = true }
                             if bytes.matches("arm,pl011\0", at: i, before: limit) { node.pl011 = true }
                         }
                     } else if bytes.matches("status\0", at: name, before: namesEnd) {
@@ -140,7 +169,8 @@ struct DeviceTree {
                 guard cursor == end, depth == 0, let ram, let uart,
                       !ram.overlaps(uart) else { return nil }
                 return DeviceTree(ramBase: ram.lowerBound, ramSize: ram.upperBound - ram.lowerBound,
-                                  uartBase: uart.lowerBound, virtual: virtual)
+                                  uartBase: uart.lowerBound, virtual: virtual,
+                                  ecam: ecam.flatMap { $0.overlaps(ram) || $0.overlaps(uart) ? nil : $0 })
             default: return nil
             }
         }

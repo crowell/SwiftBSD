@@ -57,6 +57,17 @@ struct DeviceTreeTests {
         let uart = tree.count
         for word: UInt32 in [0, 0x09000000, 0, 0x1000] { tree.word(word) }
         tree.word(2)
+        tree.word(1)
+        tree.text("pcie@4010000000")
+        property("compatible", 22)
+        tree.text("pci-host-ecam-generic")
+        property("reg", 16)
+        let ecam = tree.count
+        for word: UInt32 in [0x40, 0x10000000, 0, 0x10000000] { tree.word(word) }
+        property("bus-range", 8)
+        tree.word(0)
+        tree.word(255)
+        tree.word(2)
         tree.word(2)
         tree.word(9)
         let end = tree.count
@@ -74,6 +85,12 @@ struct DeviceTreeTests {
         let parsed = DeviceTree.parse(tree.span)!
         precondition(parsed.ramBase == 0x1_00000000 && parsed.ramSize == 0x20000000)
         precondition(parsed.uartBase == 0x09000000 && !parsed.virtual)
+        precondition(parsed.pciConfig(8) == 0x40_1000_8000)
+        precondition(parsed.pciConfig(0xffff) == 0x40_1fff_f000)
+        precondition(parsed.pciConfig(0x10000) == nil)
+        var overlap = tree
+        overlap.put(ecam, 1)
+        precondition(DeviceTree.parse(overlap.span)?.pciConfig(8) == nil)
         for n in 0..<tree.count {
             let prefix = Array(tree.prefix(n))
             precondition(DeviceTree.parse(prefix.span) == nil, "accepted truncation at \(n)")
