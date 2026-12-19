@@ -107,6 +107,9 @@ extension SMP {
         // aliases. CPU 0 may reuse the boot root without a root switch.
         if cpu == 0 && (unsafe lastCPU) != cpu { UserSpace.refreshWindow() }
         unsafe lastCPU = cpu
+        #if NATIVE_DISK
+        NativeFiles.finishWrites()
+        #endif
     }
 
     static func acquireKernel() {

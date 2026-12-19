@@ -365,6 +365,24 @@ enum VirtioBlock {
     // within the device's reserved 4 MiB arena.
     private static func staged(_ cpu: Int) -> UInt64 { payload + 6 * 131072 + UInt64(cpu) * 65536 }
 
+    // Four private 64 KiB write intervals follow the group staging
+    // buffers. A directory writer can drain a different CPU's interval
+    // through its own descriptor chain, without aliasing either DMA area.
+    private static func interval(_ slot: Int) -> UInt64 { staged(slot) + 4 * 65536 }
+
+    static func bufferWrite(_ slot: Int, offset: Int, from bytes: Span<UInt8>) {
+        precondition(slot == smp_cpu_id() && offset >= 0 && bytes.count <= 65536 - offset)
+        VirtioDMA.withBytes(interval(slot) + UInt64(offset), bytes.count) { target in
+            if bytes.count % 512 == 0 { copy(bytes, into: &target) }
+            else { for i in 0..<bytes.count { target[i] = bytes[i] } }
+        }
+    }
+
+    static func withBufferedWrite(_ slot: Int, count: Int, _ body: (Span<UInt8>) -> Void) {
+        precondition(slot >= 0 && slot < 4 && count > 0 && count <= 65536)
+        VirtioDMA.withBytes(interval(slot), count) { body($0.span) }
+    }
+
     static func stage(_ cpu: Int, _ bytes: Span<UInt8>) {
         precondition(cpu == smp_cpu_id() && bytes.count > 0 && bytes.count <= 65536)
         VirtioDMA.withBytes(staged(cpu), bytes.count) { copy(bytes, into: &$0) }

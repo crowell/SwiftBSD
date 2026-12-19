@@ -121,7 +121,7 @@ private struct RootPartition: UFSWritableDevice {
     }
 }
 
-// One serialized VFS execution path, one root, no concurrent block requests.
+// One root. The directory writer excludes live transfers on the shared queue.
 enum NativeFiles {
     nonisolated(unsafe) private static var ufs: UFS2<RootPartition>?
     nonisolated(unsafe) private static var pool: ZFS?
@@ -952,47 +952,147 @@ extension NativeFiles {
     // or append to the pool's single ZIL need its exclusive grant.
     private static let volume = SMP.Gate()
 
-    static func transfer(_ t: Transfer, cpu: Int, vm: Int, address: UInt64, writing: Bool) -> ResultCode? {
+    // A write-through to an existing block proves its allocation. Until
+    // the next directory writer, no truncate, rename or new mapping can
+    // invalidate that proof. A dirty interval owns an additional inode
+    // reservation across traps. Never keep a directory grant or a user
+    // pointer across a return to user mode.
+    private struct Window {
+        var proven: Transfer?
+        var dirty: Transfer?
+    }
+    nonisolated(unsafe) private static var windows = InlineArray<4, Window>(repeating: Window())
+    nonisolated(unsafe) private static var failedWriteback = false
+
+    // Called under the metadata ticket. Another CPU must retry through
+    // exclusive dispatch, which drains every interval before looking up
+    // the inode. The owning CPU drains before a conflicting live call.
+    static func available(_ number: UInt64, cpu: Int) -> Bool {
+        for i in 0..<4 where i != cpu && (unsafe windows[i].dirty?.number) == number { return false }
+        return true
+    }
+
+    static var writebackOK: Bool { SMP.metadata { unsafe !failedWriteback } }
+
+    // Reserve enough room for one full interval per CPU in the one ZIL.
+    // Each live direct write must leave this reserve intact. A near-full
+    // pool drains to the serial path with normal partial-write accounting.
+    private static var reserve: Int { 4 * (1 + 65535 / ZFS.maxWriteSize) }
+
+    // Only the owner may modify its interval under a shared grant. A
+    // directory writer excludes every live caller, including the owner.
+    private static func buffer(_ t: Transfer, _ cpu: Int, _ vm: Int, _ address: UInt64) -> Bool {
+        guard t.size > 256, t.count <= 65536, t.offset + UInt64(t.count) <= t.size else { return false }
+        let window = SMP.metadata { unsafe windows[cpu] }
+        guard let proof = window.proven, proof.index == t.index, proof.number == t.number,
+              proof.generation == t.generation, proof.size == t.size else { return false }
+        let first = window.dirty?.offset ?? t.offset
+        let used = window.dirty?.count ?? 0
+        guard t.offset >= first, t.offset <= first + UInt64(used),
+              t.offset - first <= UInt64(65536 - t.count) else { return false }
+        let at = Int(t.offset - first)
+        let n = max(used, at + t.count)
+        if let fs = unsafe ufs {
+            guard first % 512 == 0, n % 512 == 0,
+                  first / fs.blockSize == proof.offset / fs.blockSize,
+                  UInt64(n) <= fs.blockSize - first % fs.blockSize else { return false }
+        } else if !volume.read({ unsafe (pool?.remainingTransactions ?? 0) >= reserve }) {
+            return false
+        }
+        guard UserSpace.residentInput(vm, address, t.count, { bytes in
+            VirtioBlock.bufferWrite(cpu, offset: at, from: bytes)
+        }) else { return false }
+        SMP.metadata {
+            unsafe windows[cpu].dirty = Transfer(number: t.number, index: t.index, offset: first,
+                count: n, generation: t.generation, size: t.size)
+        }
+        return true
+    }
+
+    static func drain(_ slot: Int) -> Bool {
+        guard let t = SMP.metadata({ unsafe windows[slot].dirty }) else { return writebackOK }
+        let cpu = Int(smp_cpu_id())
+        var result: ResultCode?
+        VirtioBlock.withBufferedWrite(slot, count: t.count) { bytes in
+            result = writeTransfer(t, cpu: cpu, bytes: bytes, deferred: true)
+        }
+        let ok: Bool
+        if case .value(let count) = result { ok = count == UInt64(t.count) } else { ok = false }
+        return SMP.metadata {
+            unsafe windows[slot] = Window()
+            if !ok {
+                unsafe failedWriteback = true
+                unsafe readWrite = false
+            }
+            return unsafe !failedWriteback
+        }
+    }
+
+    // Called only after all shared grants have drained. This covers close,
+    // fork, mmap, nonresident I/O, explicit sync, exit and reboot.
+    static func finishWrites() {
+        for i in 0..<4 {
+            if unsafe windows[i].dirty != nil { _ = drain(i) }
+            unsafe windows[i].proven = nil
+        }
+    }
+
+    static func transfer(_ t: Transfer, cpu: Int, vm: Int, address: UInt64, writing: Bool,
+                         synchronous: Bool) -> ResultCode? {
+        if writing && !synchronous && buffer(t, cpu, vm, address) { return .value(UInt64(t.count)) }
+        guard drain(cpu) else { return .error(5) }
+        if !writing {
+            if let fs = unsafe ufs?.usingQueue({ $0.independent = true }) {
+                return volume.read {
+                    guard let file = fs.stat(t.number - (1 << 32)), file.generation == t.generation,
+                          file.regular, file.size == t.size else { return .error(5) }
+                    var count: Int?
+                    guard UserSpace.residentOutput(vm, address, t.count, { bytes in
+                        SMP.started(.fileRead)
+                        count = fs.read(file, offset: t.offset, into: &bytes)
+                        SMP.finished(.fileRead)
+                    }) else { return nil }
+                    guard let count else { return .error(5) }
+                    return .value(UInt64(count))
+                }
+            }
+            return readZFS(t, vm: vm, address: address)
+        }
+        var result: ResultCode?
+        guard UserSpace.residentInput(vm, address, t.count, { bytes in
+            result = writeTransfer(t, cpu: cpu, bytes: bytes, deferred: false)
+        }) else { return nil }
+        if !synchronous, case .value(let n) = result, n == UInt64(t.count), t.offset + n <= t.size {
+            SMP.metadata { unsafe windows[cpu].proven = t }
+        }
+        return result
+    }
+
+    private static func writeTransfer(_ t: Transfer, cpu: Int, bytes: Span<UInt8>,
+                                      deferred: Bool) -> ResultCode? {
         guard let fs = unsafe ufs?.usingQueue({ $0.independent = true }) else {
-            return zfsTransfer(t, vm: vm, address: address, writing: writing)
+            return writeZFS(t, bytes: bytes, deferred: deferred)
         }
         let count = UInt64(t.count)
         let existing = t.offset % 512 == 0 && count % 512 == 0 &&
             count <= fs.blockSize - t.offset % fs.blockSize && t.offset + count <= t.size
-        if writing && !existing {
-            return volume.write {
-                transferUFS(fs, t, cpu: cpu, vm: vm, address: address, writing: true, allocate: true)
-            }
+        if !existing {
+            return volume.write { writeUFS(fs, t, cpu: cpu, bytes: bytes, allocate: true) }
         }
-        return volume.read {
-            transferUFS(fs, t, cpu: cpu, vm: vm, address: address, writing: writing, allocate: false)
-        }
+        return volume.read { writeUFS(fs, t, cpu: cpu, bytes: bytes, allocate: false) }
     }
 
-    private static func transferUFS(_ fs: Root, _ t: Transfer, cpu: Int, vm: Int, address: UInt64,
-                                    writing: Bool, allocate: Bool) -> ResultCode? {
+    private static func writeUFS(_ fs: Root, _ t: Transfer, cpu: Int, bytes: Span<UInt8>,
+                                 allocate: Bool) -> ResultCode? {
         guard let file = fs.stat(t.number - (1 << 32)), file.generation == t.generation, file.regular,
-              file.size == t.size else { return .error(5) }
-        if !writing {
-            var count: Int?
-            guard UserSpace.residentOutput(vm, address, t.count, { bytes in
-                SMP.started(.fileRead)
-                count = fs.read(file, offset: t.offset, into: &bytes)
-                SMP.finished(.fileRead)
-            }) else { return nil }
-            guard let count else { return .error(5) }
-            return .value(UInt64(count))
+              file.size == t.size, SMP.metadata({ unsafe readWrite }) else { return .error(5) }
+        let outcome: Root.SectorPairResult
+        if allocate {
+            outcome = fs.write(file, offset: t.offset, from: bytes, now: now) == t.count ?
+                .committed : .failed
+        } else {
+            outcome = overwrite(fs, cpu, .init(file: file, offset: t.offset, count: UInt64(t.count)), bytes)
         }
-        guard SMP.metadata({ unsafe readWrite }) else { return .error(5) }
-        var outcome = Root.SectorPairResult.unavailable
-        guard UserSpace.residentInput(vm, address, t.count, { bytes in
-            if allocate {
-                outcome = fs.write(file, offset: t.offset, from: bytes, now: now) == t.count ?
-                    .committed : .failed
-            } else {
-                outcome = overwrite(fs, cpu, .init(file: file, offset: t.offset, count: UInt64(t.count)), bytes)
-            }
-        }) else { return nil }
         switch outcome {
         case .unavailable: return nil
         case .failed:
@@ -1025,7 +1125,7 @@ extension NativeFiles {
     // a frozen replay index. No pool append, rotation or index reclamation
     // can occur during the read grant. Never retain a path into the registry.
     @inline(never)
-    private static func zfsTransfer(_ t: Transfer, vm: Int, address: UInt64, writing: Bool) -> ResultCode? {
+    private static func withTransferPath(_ t: Transfer, _ body: (Span<UInt8>) -> ResultCode?) -> ResultCode? {
         var storage = InlineArray<1024, UInt8>(repeating: 0)
         guard let length = SMP.metadata({
             path(t.index) { name in
@@ -1034,7 +1134,11 @@ extension NativeFiles {
             }
         }) else { return .error(5) }
         let name = storage.span.extracting(0..<length)
-        if !writing {
+        return body(name)
+    }
+
+    private static func readZFS(_ t: Transfer, vm: Int, address: UInt64) -> ResultCode? {
+        withTransferPath(t) { name in
             return volume.read {
                 guard var view = unsafe pool,
                       let file = view.info(name, read: readPublished),
@@ -1049,28 +1153,38 @@ extension NativeFiles {
                 return .value(UInt64(count))
             }
         }
-        return volume.write {
-            guard SMP.metadata({ unsafe readWrite }),
-                  let file = unsafe pool?.info(name, read: readPublished),
-                  file.object + (1 << 48) == t.number, file.size == t.size else { return .error(5) }
-            var count: Int?
-            guard UserSpace.residentInput(vm, address, t.count, { bytes in
-                count = unsafe pool?.writeSome(file, offset: t.offset, from: bytes,
-                    read: VirtioBlock.independentRead, write: VirtioBlock.independentWrite,
-                    flush: VirtioBlock.independentFlush)
-            }) else { return nil }
-            guard let count else { return .error(5) }
-            guard let updated = unsafe pool?.info(name, read: readPublished),
-                  updated.object == file.object else {
-                SMP.metadata { unsafe readWrite = false }
-                return .error(5)
+    }
+
+    private static func writeZFS(_ t: Transfer, bytes: Span<UInt8>, deferred: Bool) -> ResultCode? {
+        withTransferPath(t) { name in
+            volume.write {
+                if !deferred {
+                    let needed = 1 + (bytes.count - 1) / ZFS.maxWriteSize
+                    guard unsafe (pool?.remainingTransactions ?? 0) >= reserve + needed else { return nil }
+                }
+                return commitZFS(t, name: name, bytes: bytes)
             }
-            SMP.metadata {
-                let parent = unsafe entries[t.index - first].file!.parent
-                unsafe entries[t.index - first].file = metadata(updated, parent)
-            }
-            return .value(UInt64(count))
         }
+    }
+
+    private static func commitZFS(_ t: Transfer, name: Span<UInt8>, bytes: Span<UInt8>) -> ResultCode? {
+        guard SMP.metadata({ unsafe readWrite }),
+              let file = unsafe pool?.info(name, read: readPublished),
+              file.object + (1 << 48) == t.number, file.size == t.size else { return .error(5) }
+        let count = unsafe pool?.writeSome(file, offset: t.offset, from: bytes,
+            read: VirtioBlock.independentRead, write: VirtioBlock.independentWrite,
+            flush: VirtioBlock.independentFlush)
+        guard let count else { return .error(5) }
+        guard let updated = unsafe pool?.info(name, read: readPublished),
+              updated.object == file.object else {
+            SMP.metadata { unsafe readWrite = false }
+            return .error(5)
+        }
+        SMP.metadata {
+            let parent = unsafe entries[t.index - first].file!.parent
+            unsafe entries[t.index - first].file = metadata(updated, parent)
+        }
+        return .value(UInt64(count))
     }
 
     // All participants hold a shared directory grant and their own inode.

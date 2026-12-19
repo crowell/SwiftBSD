@@ -115,6 +115,13 @@ def report_smp(result, cpus, kernel, samples):
                 for name in ("protect", "map", "read", "write", "mixed")]
     if [(name.decode(), int(n)) for name, n, t in lines if int(t)] != expected * samples:
         raise RuntimeError(f"incomplete {kernel} native timings")
+    if b"Native write visibility passed" not in result:
+        raise RuntimeError(f"missing {kernel} native write checks")
+    for workload in ("adjacent", "sync"):
+        times = [int(t) for t in re.findall(rb"^native-write " + workload.encode() + rb" us=(\d+)$", result, re.M)]
+        if len(times) != samples or not all(times):
+            raise RuntimeError(f"incomplete {kernel} {workload} timings")
+        print(kernel, workload, 1, statistics.median(times), times, flush=True)
     for i, (name, n) in enumerate(expected):
         times = [int(t) for _, _, t in lines[i::len(expected)]]
         print(kernel, name, n, statistics.median(times), *([times] if samples > 1 else []), flush=True)

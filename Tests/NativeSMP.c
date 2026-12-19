@@ -175,6 +175,79 @@ run(int n, enum phase phase)
     fflush(stdout);
 }
 
+// Exercise partially overlapping and adjacent intervals after timing. The
+// write returns before the source is reused. A different description must
+// observe the new data, even before fsync or a scheduler handoff.
+static void
+write_checks(void)
+{
+    int fd = file(0, O_RDWR), alias = file(0, O_RDWR);
+    unsigned char expected[chunk];
+    pattern(0, writes);
+    memcpy(expected, data, chunk);
+    CHECK(pwrite(fd, data, chunk, 0) == chunk);
+    memset(buf, 0x34, 4096);
+    CHECK(pwrite(fd, buf, 4096, 0) == 4096);
+    memcpy(expected, buf, 4096);
+    memset(buf, 0x56, 4096);
+    CHECK(pwrite(fd, buf, 4096, 2048) == 4096);
+    memcpy(expected + 2048, buf, 4096);
+    memset(buf, 0x78, 4096);
+    CHECK(pwrite(fd, buf, 4096, 6144) == 4096);
+    memcpy(expected + 6144, buf, 4096);
+    memset(buf, 0, chunk);
+    CHECK(pread(alias, buf, chunk, 0) == chunk && !memcmp(expected, buf, chunk));
+    CHECK(pwrite(fd, data, chunk, 0) == chunk);
+    CHECK(pwrite(fd, expected, chunk, 0) == chunk);
+    CHECK(pwrite(fd, data, 512, 16384) == 512);
+    memcpy(expected + 16384, data, 512);
+    CHECK(fdatasync(alias) == 0);
+    CHECK(pread(fd, buf, chunk, 0) == chunk && !memcmp(expected, buf, chunk));
+    CHECK(pwrite(fd, expected, chunk, 0) == chunk);
+    CHECK(pwrite(fd, data, chunk, 0) == chunk);
+    CHECK(close(fd) == 0);
+    CHECK(pread(alias, buf, chunk, 0) == chunk && !memcmp(data, buf, chunk));
+    CHECK(close(alias) == 0);
+#ifndef ALLOW_SERIAL_BASELINE
+    const int modes[] = {O_SYNC, O_DSYNC};
+    for (int i = 0; i < 2; i++) {
+        fd = file(0, O_RDWR | modes[i]);
+        int flags = fcntl(fd, F_GETFL);
+        CHECK(flags >= 0 && (flags & modes[i]) != 0);
+        CHECK(pwrite(fd, expected, chunk, 0) == chunk);
+        CHECK(pwrite(fd, data, chunk, 0) == chunk);
+        CHECK(close(fd) == 0);
+    }
+#endif
+    puts("Native write visibility passed");
+}
+
+// Keep these comparisons separate from the 32 KiB hot overwrite loop.
+// Both move 384 KiB. The first uses adjacent 4 KiB writes and one final
+// fsync. The second requires a durability barrier after each 32 KiB write.
+static void
+write_timings(void)
+{
+    int fd = file(0, O_RDWR);
+    for (int mode = 0; mode < 2; mode++) {
+        int step = mode == 0 ? 4096 : chunk;
+        for (int sample = 0; sample < SMP_SAMPLES; sample++) {
+            uint64_t start = now();
+            for (int i = 1; i <= writes; i++) {
+                pattern(0, i);
+                for (int pos = 0; pos < chunk; pos += step)
+                    CHECK(pwrite(fd, data + pos, step, pos) == step);
+                if (mode || i == writes) CHECK(fsync(fd) == 0);
+            }
+            uint64_t end = now();
+            CHECK(pread(fd, buf, chunk, 0) == chunk && !memcmp(buf, data, chunk));
+            printf("native-write %s us=%ju\n", mode ? "sync" : "adjacent",
+                (uintmax_t)((end - start) / 1000));
+        }
+    }
+    CHECK(close(fd) == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -211,6 +284,10 @@ main(int argc, char **argv)
         CHECK(len == sizeof(overlap) && (overlap & required) == required);
     }
 #endif
+    if (!verify) {
+        write_checks();
+        write_timings();
+    }
     puts("Native SMP passed");
     return 0;
 }

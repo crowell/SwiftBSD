@@ -3319,7 +3319,7 @@ struct Filesystem {
                 line.session = session
                 serialGeneration = table.serialGeneration
             }
-            let status = (flags & (Self.pathFlag | 0x4000f)) | (pathEvents ? 0x0080_0000 : 0)
+            let status = (flags & (Self.pathFlag | 0x0104_008f)) | (pathEvents ? 0x0080_0000 : 0)
             var opened = File(node: node, flags: status, descriptionID: table.freshDescriptionID(),
                               chargeUID: UInt32(truncatingIfNeeded: chargeUID), lock: lock)
             #if NATIVE_DISK
@@ -5406,7 +5406,7 @@ struct Filesystem {
         let allowEmpty = flags & Self.emptyPath != 0
         // Only the access mode is ignored. O_EXEC still requires VEXEC.
         let flags = pathOnly ? flags & ~3 : flags
-        guard flags & 3 != 3, flags & ~(0x08b6_8f3f | Self.pathFlag | Self.emptyPath) == 0,
+        guard flags & 3 != 3, flags & ~(0x09b6_8fbf | Self.pathFlag | Self.emptyPath) == 0,
               !allowEmpty || flags & 0x200 == 0 else { return .error(22) }
         let search = flags & 0x40000 != 0
         // O_DIRECTORY is independent. On a regular file O_SEARCH
@@ -5603,6 +5603,7 @@ struct Filesystem {
             }
             guard let (file, inode) = claimed else { return nil }
             defer { SMP.metadata { SMP.release(.native(inode), cpu: cpu) } }
+            guard NativeFiles.drain(cpu) else { return .error(5) }
             if r.x8 == 551 {
                 let fields = SMP.metadata { file.node.statFields() }
                 return UserSpace.residentOutput(vm, r.x1, 224) { fields.encode(into: &$0) } ? .value(0) : nil
@@ -5622,6 +5623,7 @@ struct Filesystem {
         let positioned = r.x8 >= 475
         if positioned && r.x3 > Int.max { return nil }
         let slot = handle.slot
+        var synchronous = false
         let t: NativeFiles.Transfer? = SMP.metadata {
             Table.access { table in
                 guard let file = table.files[slot], case .base(let i) = file.node,
@@ -5634,12 +5636,14 @@ struct Filesystem {
                     offset = Int(size)
                 } else { offset = positioned ? Int(r.x3) : file.offset }
                 guard offset >= 0, !writing || UInt64(offset) + r.x2 <= fileSize.bytes else { return nil }
+                synchronous = file.flags & 0x0100_0080 != 0 // O_DSYNC or O_SYNC
                 return NativeFiles.claim(i, incarnation: file.nativeIncarnation, cpu: cpu,
                                          position: offset, length: Int(r.x2), writing: writing)
             }
         }
         guard let t else { return nil }
-        let result = NativeFiles.transfer(t, cpu: cpu, vm: vm, address: r.x1, writing: writing)
+        let result = NativeFiles.transfer(t, cpu: cpu, vm: vm, address: r.x1, writing: writing,
+                                          synchronous: synchronous)
         SMP.metadata {
             if !positioned, case .value(let n) = result {
                 Table.access { $0.files[slot]!.offset = Int(t.offset + n) }
@@ -8269,7 +8273,7 @@ struct Filesystem {
             case 95, 550: // fsync, fdatasync
                 #if NATIVE_DISK
                 #if hasFeature(Embedded)
-                if file.node.mount == 1 && !PosixSHM.syncNative(inode: file.node.inode) { return .error(5) }
+                if file.node.mount == 1 && (!NativeFiles.writebackOK || !PosixSHM.syncNative(inode: file.node.inode)) { return .error(5) }
                 #endif
                 if file.node.mount == 1 && NativeFiles.active && !VirtioBlock.flushRoot() { return .error(5) }
                 #endif
@@ -8413,7 +8417,7 @@ struct Filesystem {
                 case 4: // F_SETFL: O_NONBLOCK, O_APPEND
                     // Permit a F_GETFL round trip on O_SEARCH/O_EXEC.
                     // F_SETFL never changes the access mode.
-                    guard arg & ~0x4000f == 0 else { return .error(22) }
+                    guard arg & ~0x0104_008f == 0 else { return .error(22) }
                     Table.access { $0.files[handle.slot]?.flags = (file.flags & ~12) | (UInt32(arg) & 12) }
                     return .value(0)
                 case 19, 20:

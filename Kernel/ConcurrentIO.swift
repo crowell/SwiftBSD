@@ -171,6 +171,9 @@ extension SMP {
     private nonisolated(unsafe) static var owners = InlineArray<4, Object?>(repeating: nil)
 
     static func claim(_ object: Object, cpu: Int) -> Bool {
+        #if NATIVE_DISK
+        if case .native(let number) = object, !NativeFiles.available(number, cpu: cpu) { return false }
+        #endif
         precondition(unsafe owners[cpu] == nil)
         for i in 0..<4 where unsafe owners[i] == object { return false }
         unsafe owners[cpu] = object
