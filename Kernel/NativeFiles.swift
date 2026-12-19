@@ -392,6 +392,18 @@ extension NativeFiles {
     }
 
     static func read(_ i: Int, offset: UInt64, into bytes: inout MutableSpan<UInt8>) -> Int? {
+        guard let info = stat(i) else { return nil }
+        #if hasFeature(Embedded)
+        // If a mapped prefix overlaps the request, satisfy the read from
+        // shared frames first. A short read ends at the cache boundary.
+        if let count = PosixSHM.access({ $0.readNative(info.inode, offset: offset, into: &bytes) }) {
+            return count
+        }
+        #endif
+        return readDisk(i, offset: offset, into: &bytes)
+    }
+
+    static func readDisk(_ i: Int, offset: UInt64, into bytes: inout MutableSpan<UInt8>) -> Int? {
         guard stat(i) != nil else { return nil }
         if let fs = unsafe ufs {
             guard let file = inode(i, on: fs) else { return nil }
@@ -409,27 +421,33 @@ extension NativeFiles {
 
     static func contents<T>(_ index: Int, _ body: (Span<UInt8>) -> T) -> T? {
         guard let file = stat(index) else { return nil }
-        if file.size > 65536 {
-            return UserSpace.withNativeBuffer(file.size) { bytes -> T? in
-                guard read(index, offset: 0, into: &bytes) == Int(file.size) else { return nil }
-                return body(bytes.span)
-            } ?? nil
+        func snapshot(_ bytes: inout MutableSpan<UInt8>) -> T? {
+            // A live shared mapping can supply only the file prefix. Read
+            // the rest from disk before exposing any bytes to the loader.
+            var offset = 0
+            while offset < bytes.count {
+                var tail = bytes._mutatingExtracting(offset..<bytes.count)
+                guard let n = read(index, offset: UInt64(offset), into: &tail),
+                      n > 0, n <= tail.count else { return nil }
+                offset += n
+            }
+            return body(bytes.span)
         }
+        if file.size > 65536 { return UserSpace.withNativeBuffer(file.size, snapshot) ?? nil }
         var buffer = InlineArray<65536, UInt8>(repeating: 0)
         var part = buffer.mutableSpan._consumingExtracting(0..<Int(file.size))
-        guard file.size == 0 || read(index, offset: 0, into: &part) == Int(file.size) else { return nil }
-        return body(part.span)
+        return snapshot(&part)
     }
 
     // Only the distribution installer replaces boot files. A second name
     // for a pinned binary must not bypass the immutable executable cache.
-    static func editable(_ i: Int, directory: Bool, timestamp: Bool = false) -> Bool {
+    static func editable(_ i: Int, directory: Bool, metadataOnly: Bool = false) -> Bool {
         guard writable else { return false }
         if !directory {
             guard let info = stat(i) else { return false }
-            // lutimes and utimensat(AT_SYMLINK_NOFOLLOW) name the link
-            // itself. Do not relax the regular-file check for data writes.
-            let link = timestamp && info.mode & 0o170000 == 0o120000 && info.links == 1
+            // A no-follow metadata operation names the symlink itself.
+            // Do not relax the regular-file check for data writes.
+            let link = metadataOnly && info.mode & 0o170000 == 0o120000 && info.links == 1
             guard link || info.mode & 0o176000 == 0o100000 else { return false }
             if info.links > 1 {
                 // A link hidden by a pinned boot entry never enters the
@@ -575,6 +593,7 @@ extension NativeFiles {
             return true
         } == true
     }
+    #endif
 
     static func link(_ i: Int, in parent: Int, _ name: Span<UInt8>) -> Int? {
         guard editable(i, directory: false), let info = stat(i), editable(parent, directory: true),
@@ -615,14 +634,11 @@ extension NativeFiles {
         return register(name, metadata(file, parent), generation: file.generation)
     }
 
-    #endif
-
     static func attributes(_ i: Int, _ attrs: FilePermissions) -> Bool {
         guard let info = stat(i) else { return false }
-        if info.mode & 0o170000 == 0o120000 { return true }
         let mode = attrs.mode & 0o1777
         if info.mode & 0o1777 == mode && info.uid == attrs.uid && info.gid == attrs.gid { return true }
-        guard info.mode & 0o170000 == 0o040000 || editable(i, directory: false) else { return false }
+        guard editable(i, directory: info.mode & 0o170000 == 0o040000, metadataOnly: true) else { return false }
         if zfs {
             guard path(i, { path in
                 unsafe pool?.setattr(path, mode: mode, uid: attrs.uid, gid: attrs.gid, read: VirtioBlock.readRoot,
@@ -638,7 +654,7 @@ extension NativeFiles {
 
     static func setTimes(_ i: Int, access: FileTime?, modified: FileTime?, now: FileTime) -> Bool {
         guard let info = stat(i),
-              editable(i, directory: info.mode & 0o170000 == 0o040000, timestamp: true) else { return false }
+              editable(i, directory: info.mode & 0o170000 == 0o040000, metadataOnly: true) else { return false }
         let atime = access.map { ($0.seconds, $0.nanos) }
         let mtime = modified.map { ($0.seconds, $0.nanos) }
         if let fs = unsafe ufs {
@@ -657,6 +673,16 @@ extension NativeFiles {
     private static var now: UInt64 { FileTime.now?.seconds ?? 0 }
 
     static func write(_ i: Int, offset: UInt64, from bytes: Span<UInt8>) -> Int? {
+        guard let n = writeDisk(i, offset: offset, from: bytes) else { return nil }
+        #if hasFeature(Embedded)
+        if let info = stat(i) {
+            PosixSHM.access { $0.wroteNative(info.inode, offset: offset, from: bytes.extracting(0..<n)) }
+        }
+        #endif
+        return n
+    }
+
+    static func writeDisk(_ i: Int, offset: UInt64, from bytes: Span<UInt8>) -> Int? {
         guard editable(i, directory: false) else { return nil }
         let count: Int
         if let fs = unsafe ufs {
@@ -676,6 +702,9 @@ extension NativeFiles {
 
     static func truncate(_ i: Int, size: UInt64) -> Bool {
         guard editable(i, directory: false), size <= Int.max else { return false }
+        #if hasFeature(Embedded)
+        if let info = stat(i), size < info.size, PosixSHM.access({ $0.hasNative(info.inode) }) { return false }
+        #endif
         if let fs = unsafe ufs {
             guard let file = inode(i, on: fs),
                   fs.truncate(file, size: size, now: now) else { return false }

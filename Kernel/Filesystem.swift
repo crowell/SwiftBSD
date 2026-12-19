@@ -4069,6 +4069,18 @@ struct Filesystem {
         case .error(let e): return .error(e)
         case .missing(let dir, let name, let whiteout):
             guard Node.dir(dir).mount == entry.mount else { return .error(18) }
+            #if NATIVE_DISK
+            if case .base(let i) = entry, let info = NativeFiles.stat(i) {
+                guard let parent = dir.baseIndex, whiteout == nil else { return .error(18) }
+                guard !entry.isSymlink else { return .error(45) }
+                guard uid == 0 || uid == info.uid else { return .error(1) }
+                guard info.links < 32767 else { return .error(31) }
+                if let error = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(error) }
+                guard NativeFiles.editable(i, directory: false) else { return .error(30) }
+                let leaf = name.bytes.span.extracting(0..<name.count)
+                return NativeFiles.link(i, in: parent, leaf) != nil ? .value(0) : .error(5)
+            }
+            #endif
             guard case .temporary(let i) = entry else { return .error(entry.mount == 1 ? 30 : 45) }
             #if PACKAGES && XFCE
             if Table.onDisk(i) && (entry.isSymlink || Table.withVolume({ DataVolume.accountParent($0[i].parent) })) {
@@ -4112,6 +4124,15 @@ struct Filesystem {
             case .found: return .error(17)
             case .error(let error): return .error(error)
             case .missing(let dir, let name, let whiteout):
+                #if NATIVE_DISK
+                if let parent = dir.baseIndex, Node.dir(dir).mount == 1, whiteout == nil {
+                    guard !target.isEmpty, uid < UInt32.max, groups.effective < UInt32.max else { return .error(22) }
+                    if let error = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(error) }
+                    let leaf = name.bytes.span.extracting(0..<name.count)
+                    return NativeFiles.symlink(parent, leaf, target, uid: uid, gid: groups.effective) != nil
+                        ? .value(0) : .error(5)
+                }
+                #endif
                 #if PACKAGES
                 // Only the persistent format requires a nonempty target.
                 if target.isEmpty, let parent = dir.temporaryParent, Table.onDisk(parent) { return .error(22) }
@@ -4181,8 +4202,10 @@ struct Filesystem {
 
     #if NATIVE_DISK
     private func nativeRemoval(_ entry: Node, uid: UInt64, moving: Bool = false) -> UInt64? {
+        // Removing or renaming a symlink changes its parent's directory
+        // entry. Never follow the target or grant write access to it.
         guard let i = entry.baseIndex, let info = NativeFiles.stat(i),
-              NativeFiles.editable(i, directory: entry.directory != nil) else { return 30 }
+              NativeFiles.editable(i, directory: entry.directory != nil, metadataOnly: true) else { return 30 }
         let parent = Node.dir(info.parent == BaseImage.root ? .root : .base(info.parent))
         if let e = parent.access(3, uid: uid, groups: groups) { return e }
         if uid != 0 && uid != info.uid && parent.mode & 0o1000 != 0 && parent.metadata?.uid != uid { return 1 }
@@ -4285,28 +4308,51 @@ struct Filesystem {
         case .found(let entry): from = entry
         }
         #if NATIVE_DISK
-        if case .base(let i) = from, let info = NativeFiles.stat(i) {
+        if let i = from.baseIndex, NativeFiles.stat(i) != nil {
             if let error = nativeRemoval(from, uid: uid, moving: true) { return .error(error) }
             let name: TemporaryFile.Name
+            let parent: Int
             var replace: Int?
             switch target {
             case .error(let error): return .error(error)
             case .missing(let dir, let leaf, let whiteout):
                 if exchange { return .error(2) }
-                guard dir.baseIndex == info.parent, whiteout == nil, dir.writableParent == nil else { return .error(18) }
+                guard Node.dir(dir).mount == from.mount, let destination = dir.baseIndex,
+                      whiteout == nil, dir.writableParent == nil else { return .error(18) }
+                if let error = Node.dir(dir).access(3, uid: uid, groups: groups) { return .error(error) }
+                parent = destination
                 name = leaf
             case .found(let node):
                 if flags == 1 { return .error(17) }
-                if node == from { return .value(0) }
+                guard node.mount == from.mount else { return .error(18) }
+                if node.inode == from.inode { return .value(0) }
                 if exchange { return .error(45) }
-                if node.directory != nil { return .error(21) }
-                guard case .base(let id) = node, NativeFiles.stat(id)?.parent == info.parent,
-                      let leaf = NativeFiles.name(id) else { return .error(18) }
+                if from.directory == nil && node.directory != nil { return .error(21) }
+                if from.directory != nil && node.directory == nil { return .error(20) }
+                guard let id = node.baseIndex, let info = NativeFiles.stat(id),
+                      let leaf = NativeFiles.name(id) else { return .error(30) }
                 if let error = nativeRemoval(node, uid: uid) { return .error(error) }
+                if let directory = node.directory {
+                    var empty = true
+                    directory.visit { component, _ in
+                        if component.equals(".") || component.equals("..") { return true }
+                        empty = false
+                        return false
+                    }
+                    if !empty { return .error(66) }
+                }
+                parent = info.parent
                 name = leaf
                 replace = id
             }
-            return NativeFiles.rename(i, to: name, replacing: replace) ? .value(0) : .error(5)
+            if from.directory != nil {
+                var ancestor = parent
+                while let info = NativeFiles.stat(ancestor) {
+                    if ancestor == i { return .error(22) }
+                    ancestor = info.parent
+                }
+            }
+            return NativeFiles.rename(i, to: name, replacing: replace, into: parent) ? .value(0) : .error(5)
         }
         #endif
         guard let index = from.temporaryIndex else { return .error(30) }
@@ -4431,6 +4477,12 @@ struct Filesystem {
 
     func immutableFile(_ descriptor: UInt64) -> Bool {
         guard let entry = node(Int(Int32(truncatingIfNeeded: descriptor))) else { return false }
+        #if NATIVE_DISK && !STORAGE
+        // pkg reads downloaded archives using MAP_SHARED. Snapshot the
+        // regular file, including any pages beyond its inline prefix.
+        // installMapping(shared: true) also denies later writable mprotect.
+        if case .temporary = entry { return entry.mode & 0o170000 == 0o100000 }
+        #endif
         return entry.mount == 1 && entry.mode & 0o170000 == 0o100000
     }
 
@@ -6298,7 +6350,7 @@ struct Filesystem {
         var current = entry.permissions
         #if NATIVE_DISK
         if let i = entry.baseIndex, let file = NativeFiles.stat(i) {
-            guard NativeFiles.editable(i, directory: entry.directory != nil) else { return .error(30) }
+            guard NativeFiles.editable(i, directory: entry.directory != nil, metadataOnly: true) else { return .error(30) }
             current = FilePermissions(uid: file.uid, gid: file.gid, mode: file.mode & 0o1777)
         }
         #endif
@@ -6609,7 +6661,7 @@ struct Filesystem {
         #if NATIVE_DISK
         if entry.mount == 1 {
             guard let i = entry.baseIndex, let file = NativeFiles.stat(i),
-                  NativeFiles.editable(i, directory: entry.directory != nil, timestamp: true) else { return .error(30) }
+                  NativeFiles.editable(i, directory: entry.directory != nil, metadataOnly: true) else { return .error(30) }
             owner = file.uid
         }
         #else
@@ -6695,6 +6747,16 @@ struct Filesystem {
             return .value(0)
         }
     }
+
+    #if NATIVE_DISK && hasFeature(Embedded)
+    func nativeMapping(_ number: UInt64) -> (index: Int, readable: Bool, writable: Bool)? {
+        guard number < descriptors.count, let handle = descriptors[Int(number)],
+              let file = Table.file(handle.slot), case .base(let i) = file.node,
+              NativeFiles.owns(i), file.node.mode & 0o170000 == 0o100000 else { return nil }
+        let writable = file.flags & 3 == 2 && handle.capability.allows(30) && NativeFiles.editable(i, directory: false)
+        return (i, file.readable, writable)
+    }
+    #endif
 
     func sharedMemory(_ number: UInt64) -> (index: Int, writable: Bool)? {
         guard number < descriptors.count, let handle = descriptors[Int(number)],
@@ -7244,6 +7306,9 @@ struct Filesystem {
                 return result
             case 95, 550: // fsync, fdatasync
                 #if NATIVE_DISK
+                #if hasFeature(Embedded)
+                if file.node.mount == 1 && !PosixSHM.syncNative(inode: file.node.inode) { return .error(5) }
+                #endif
                 if file.node.mount == 1 && NativeFiles.active && !VirtioBlock.flushRoot() { return .error(5) }
                 #endif
                 // Persistent snapshots include data and metadata together.

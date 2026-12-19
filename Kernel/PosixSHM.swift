@@ -49,6 +49,10 @@ struct PosixSHM {
         var descriptions = 1
         var mapped = 0
         var writable = 0
+        #if NATIVE_DISK && hasFeature(Embedded)
+        var native: Int?
+        var writeback = false
+        #endif
     }
 
     private var nextInode: UInt64 = 1
@@ -72,6 +76,14 @@ struct PosixSHM {
     private mutating func collect(_ i: Int) {
         guard objects[i]?.name.length == 0, objects[i]?.descriptions == 0,
               objects[i]?.mapped == 0 else { return }
+        #if NATIVE_DISK && hasFeature(Embedded)
+        if let node = objects[i]?.native {
+            // Never lose a failed write on the final munmap. Keep the
+            // inode pinned for a subsequent sync and propagate its error.
+            guard flushNative(i) else { return }
+            NativeFiles.pin(node, -1)
+        }
+        #endif
         for j in 0..<pages[i].count { owners[pages[i].frame(j)] = 0 }
         pages[i].destroy()
         objects[i] = nil
@@ -283,3 +295,136 @@ struct PosixSHM {
     }
     #endif
 }
+
+#if NATIVE_DISK && hasFeature(Embedded)
+// File mappings share the same frame ownership and alias accounting as
+// POSIX shm. The pinned native vnode supplies backing I/O, never a pathname
+// in the shm namespace. Descriptor I/O sees even unsynced user stores.
+extension PosixSHM {
+    private func nativeSlot(_ inode: UInt64) -> Int? {
+        for i in 0..<objects.count where objects[i]?.native != nil && objects[i]?.inode == inode { return i }
+        return nil
+    }
+
+    func hasNative(_ inode: UInt64) -> Bool { nativeSlot(inode) != nil }
+
+    mutating func mapNative(_ node: Int, writable: Bool, at va: UInt64, offset: UInt64,
+                            size: UInt64, prot: UInt64) -> ResultCode {
+        guard let file = NativeFiles.stat(node), offset & 4095 == 0, offset < file.size,
+              size > 0, size <= ((file.size + 4095) & ~4095) - offset else { return .error(22) }
+        let i: Int
+        if let slot = nativeSlot(file.inode) {
+            i = slot
+        } else {
+            var slot = 0
+            while slot < objects.count && objects[slot] != nil { slot += 1 }
+            guard slot < objects.count else { return .error(12) }
+            i = slot
+            NativeFiles.pin(node, 1)
+            objects[i] = Object(name: Name(), inode: file.inode, flags: 0, attributes: .init(),
+                                times: .init(), seals: 1, descriptions: 0, native: node)
+        }
+        defer { collect(i) }
+        // Grow the cached prefix on demand. SQLite can append another
+        // region to a WAL index while earlier regions are still mapped.
+        let length = Int(min(file.size, (offset + size + 4095) & ~4095))
+        let old = objects[i]!.length
+        if length > old {
+            let was = pages[i].count
+            guard pages[i].resize((length + 4095) / 4096) else { return .error(12) }
+            var buffer = InlineArray<4096, UInt8>(repeating: 0)
+            var at = old
+            while at < length {
+                let n = min(length - at, 4096 - at % 4096)
+                var part = buffer.mutableSpan._consumingExtracting(0..<n)
+                guard NativeFiles.readDisk(node, offset: UInt64(at), into: &part) == n,
+                      pages[i].writeChunk(at: at, bytes: part.span) else {
+                    _ = pages[i].resize(was)
+                    if old % 4096 != 0 { pages[i].clearTail(from: old) }
+                    return .error(5)
+                }
+                at += n
+            }
+            for j in was..<pages[i].count { owners[pages[i].frame(j)] = UInt8(i + 1) }
+            objects[i]!.length = length
+        }
+        let result = map(i, writable: writable, at: va, offset: offset, size: size, prot: prot, shared: true)
+        if writable, case .value = result { objects[i]!.writeback = true }
+        return result
+    }
+
+    // Stage one page before writing to a potentially aliased user buffer.
+    func readNative(_ inode: UInt64, offset: UInt64, into output: inout MutableSpan<UInt8>) -> Int? {
+        guard let i = nativeSlot(inode), offset < objects[i]!.length else { return nil }
+        let n = min(output.count, objects[i]!.length - Int(offset))
+        var buffer = InlineArray<4096, UInt8>(repeating: 0)
+        var done = 0
+        while done < n {
+            let count = pages[i].withChunk(at: Int(offset) + done, count: n - done) { bytes in
+                for j in 0..<bytes.count { buffer[j] = bytes[j] }
+                return bytes.count
+            }!
+            for j in 0..<count { output[done + j] = buffer[j] }
+            done += count
+        }
+        return done
+    }
+
+    mutating func wroteNative(_ inode: UInt64, offset: UInt64, from bytes: Span<UInt8>) {
+        guard let i = nativeSlot(inode), offset < objects[i]!.length else { return }
+        let length = min(bytes.count, objects[i]!.length - Int(offset))
+        var buffer = InlineArray<4096, UInt8>(repeating: 0)
+        var done = 0
+        while done < length {
+            let at = Int(offset) + done
+            let n = min(4096 - at % 4096, length - done)
+            for j in 0..<n { buffer[j] = bytes[done + j] }
+            let ok = pages[i].writeChunk(at: at, bytes: buffer.span.extracting(0..<n))
+            precondition(ok)
+            done += n
+        }
+    }
+
+    private func flushNative(_ i: Int) -> Bool {
+        guard let object = objects[i], let node = object.native, object.writeback else { return true }
+        var buffer = InlineArray<4096, UInt8>(repeating: 0)
+        // Compare before writing. Clean pages must not consume ZIL records.
+        // Keep checking after msync because a writable alias can faultlessly
+        // modify the same frame again until it is unmapped.
+        for j in 0..<pages[i].count {
+            let at = j * 4096
+            let n = min(object.length - at, 4096)
+            var part = buffer.mutableSpan._consumingExtracting(0..<n)
+            guard NativeFiles.readDisk(node, offset: UInt64(at), into: &part) == n else { return false }
+            guard pages[i].withChunk(at: at, count: n, { data in
+                var first = 0
+                while first < n && part[first] == data[first] { first += 1 }
+                if first == n { return true }
+                var end = n
+                while end > first && part[end - 1] == data[end - 1] { end -= 1 }
+                while first < end {
+                    guard let wrote = NativeFiles.writeDisk(node, offset: UInt64(at + first),
+                                                            from: data.extracting(first..<end)), wrote > 0 else { return false }
+                    first += wrote
+                }
+                return true
+            }) == true else { return false }
+        }
+        return true
+    }
+
+    static func syncNative(inode: UInt64? = nil) -> Bool {
+        access { bank in
+            for i in 0..<bank.objects.count where bank.objects[i]?.native != nil {
+                if let inode, bank.objects[i]?.inode != inode { continue }
+                guard bank.flushNative(i) else { return false }
+                if bank.objects[i]?.mapped == 0 {
+                    bank.objects[i]!.writeback = false
+                    bank.collect(i)
+                }
+            }
+            return true
+        }
+    }
+}
+#endif

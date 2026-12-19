@@ -376,6 +376,22 @@ struct Process {
             self.memory.mapped(r.x1, reservation: prot == 0, replacing: true)
             return .value(r.x0)
         }
+        #if NATIVE_DISK && hasFeature(Embedded)
+        if options == 1 || options == 0x801, let file = fs.nativeMapping(fd) {
+            guard file.readable && (prot <= 1 || (prot == 3 && file.writable)) else { return .error(13) }
+            guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
+                                           flags: 0x1002, descriptor: .max, offset: 0)
+            else { return .error(memory.error) }
+            let result = PosixSHM.access {
+                $0.mapNative(file.index, writable: file.writable, at: va, offset: r.x5, size: r.x1, prot: prot)
+            }
+            if case .value = result {
+                self.memory.mapped(r.x1)
+                anon = memory
+            }
+            return result
+        }
+        #endif
         let sharedImage = options == 1 && fs.immutableFile(fd)
         if sharedImage || options == 2 || options == 0x12 {
             if sharedImage && prot & 2 != 0 { return .error(13) }
@@ -484,6 +500,9 @@ struct Process {
             return UserSpace.swap(enabling: r.x8 == 85, force: flags == 1)
         case 300...309, 337, 444: return KernelModules.call(r, uid: uid)
         case 36: // sync
+            #if NATIVE_DISK && hasFeature(Embedded)
+            if !PosixSHM.syncNative() { return .error(5) }
+            #endif
             #if STORAGE
             if !Filesystem.sync() { return .error(5) }
             #endif
@@ -491,6 +510,9 @@ struct Process {
         case 55:
             guard uid == 0 else { return .error(1) }
             guard r.x0 & 0x4008 != 0 else { return .error(45) }
+            #if NATIVE_DISK && hasFeature(Embedded)
+            if r.x0 & 4 == 0 && !PosixSHM.syncNative() { return .error(5) }
+            #endif
             #if STORAGE
             if r.x0 & 4 == 0 && !Filesystem.sync() { return .error(5) } // RB_NOSYNC
             #endif

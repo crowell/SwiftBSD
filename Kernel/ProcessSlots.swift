@@ -13,7 +13,13 @@ typealias ProcessSlots<Element> = InlineArray<32, Element>
 typealias ThreadWaitSlots<Element> = InlineArray<416, Element>
 #endif
 #else
+#if NATIVE_DISK
+// pkg keeps database, repository and download descriptors open together.
+// A login process uses 1 KiB for its 64 descriptors.
+typealias DescriptorSlots<Element> = InlineArray<64, Element>
+#else
 typealias DescriptorSlots<Element> = InlineArray<19, Element>
+#endif
 typealias OpenFileSlots<Element> = InlineArray<128, Element>
 typealias ProcessSlots<Element> = InlineArray<17, Element>
 typealias PeerSlots<Element> = InlineArray<64, Element>

@@ -2656,6 +2656,9 @@ enum UserSpace {
         #if PACKAGES
         if vector == nil && flags & 1 == 0 && !Filesystem.sync() { return .error(5) }
         #endif
+        #if NATIVE_DISK
+        if vector == nil && flags & 1 == 0 && !PosixSHM.syncNative() { return .error(5) }
+        #endif
         guard let vector, start < limit else { return .value(0) }
         guard write(vector, (limit - start) / page, { bytes in
             for i in 0..<bytes.count {

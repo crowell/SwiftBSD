@@ -398,7 +398,7 @@ struct ZFS {
                           aliasesVerified: Bool = false) -> ZFSFile? {
         guard writable, mode <= 0o1777, uid < UInt32.max, gid < UInt32.max,
               let file = info(path, read: read), file.editable,
-              file.directory || (file.regular && file.links > 0 &&
+              file.directory || ((file.regular || file.symlink) && file.links > 0 &&
                   (file.links == 1 || aliasesVerified || intent.created(file.object))) else { return nil }
         let operation = ZFSIntent.Operation.setattr(mode: mode, uid: uid, gid: gid)
         guard intent.append(file.object, on: disk, at: 0, bytes: Span(), operation: operation,
