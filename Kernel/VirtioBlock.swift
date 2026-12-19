@@ -1,6 +1,6 @@
 #if VIRTIO && (STORAGE || NATIVE_DISK)
-// One boot disk or a legacy virtio data device. Only the serialized kernel execution path
-// calls this driver. No user or filesystem pointers enter a DMA descriptor.
+// One boot disk or a legacy virtio data device. No user or filesystem
+// pointers enter a DMA descriptor. Shared grants use CPU-owned buffers.
 enum VirtioBlock {
     private static let header = VirtioDMA.storage + 65536
     private static let payload = header + 4096
@@ -279,6 +279,111 @@ enum VirtioBlock {
               UInt64(length / 512) <= root.sectors - sector else { return nil }
         return root.start + sector
     }
+
+    #if hasFeature(Embedded)
+    // Under a shared directory grant, legacy requests cannot enter. The
+    // ring ticket covers publication and reaping, never a payload copy or
+    // wait for completion. Any CPU can return a chain to its original owner.
+    private static let ring = SMP.Ticket()
+    private struct Completion {
+        var expected: UInt32 = 0
+        var work: SMP.Work?
+        var done = false
+    }
+    nonisolated(unsafe) private static var pending = InlineArray<4, Completion>(repeating: Completion())
+
+    static var independentRoot: Bool {
+        ring { unsafe disk.root != nil && disk.queue.count >= 12 }
+    }
+
+    private static func requestAddress(_ cpu: Int) -> UInt64 { header + 128 + UInt64(cpu) * 32 }
+    private static func bufferAddress(_ cpu: Int) -> UInt64 { payload + 131072 * UInt64(cpu + 1) }
+
+    private static func failRing(_ message: StaticString) -> Bool {
+        for i in 0..<4 {
+            if let work = unsafe pending[i].work { SMP.finished(work) }
+            unsafe pending[i] = Completion()
+        }
+        return unsafe disk.fail(message)
+    }
+
+    private static func reap(_ cpu: Int) -> Bool? {
+        guard unsafe disk.root != nil else { return false }
+        if let used = unsafe disk.queue.pop() {
+            let owner = Int(used.id / 3)
+            guard used.id % 3 == 0, owner < 4, unsafe !pending[owner].done,
+                  unsafe pending[owner].expected != 0 && pending[owner].expected == used.length
+            else { return failRing("unexpected independent completion") }
+            var status: UInt8 = 255
+            VirtioDMA.withBytes(requestAddress(owner) + 16, 1) { status = $0[0] }
+            guard status == 0 else { return failRing("independent I/O error") }
+            if let work = unsafe pending[owner].work { SMP.finished(work) }
+            unsafe pending[owner].work = nil
+            unsafe pending[owner].done = true
+        }
+        if unsafe disk.queue.failed { return failRing("invalid independent ring") }
+        guard unsafe pending[cpu].done else { return nil }
+        unsafe pending[cpu] = Completion()
+        return true
+    }
+
+    private static func submit(_ cpu: Int, _ command: Command, _ sector: UInt64, _ n: Int) -> Bool {
+        let input = command == .read
+        let request = requestAddress(cpu)
+        let published = ring {
+            guard unsafe disk.root != nil else { return false }
+            let lba: UInt64
+            if command == .flush { lba = 0 }
+            else if let absolute = rootSector(sector, n) { lba = absolute }
+            else { return false }
+            precondition(unsafe pending[cpu].expected == 0)
+            VirtioDMA.withBytes(request, 17) {
+                $0.storeWord(command.rawValue, at: 0)
+                $0.storeWord(lba, at: 8)
+                $0[16] = 255
+            }
+            guard unsafe disk.queue.submitBlock(cpu: cpu, header: request, data: bufferAddress(cpu),
+                                               length: UInt32(n), writable: input)
+            else { return failRing("invalid independent request") }
+            let work: SMP.Work? = n == 0 ? nil : input ? .diskRead : .diskWrite
+            unsafe pending[cpu] = Completion(expected: input ? UInt32(n + 1) : 1, work: work)
+            if let work { SMP.started(work) }
+            unsafe disk.queue.notify(disk.device)
+            return true
+        }
+        guard published else { return false }
+        let start = clock_ticks(), limit = min(SystemInfo.frequency, 16_000_000_000) * 30
+        var last = start, stalled = 0
+        while true {
+            for _ in 0..<1024 {
+                if let result = ring({ reap(cpu) }) { return result }
+                virtio_pause()
+            }
+            let now = clock_ticks()
+            stalled = now == last || limit == 0 ? stalled + 1 : 0
+            last = now
+            if stalled >= 10_000 || (limit != 0 && now &- start >= limit) {
+                return ring { reap(cpu) ?? failRing("independent request timed out") }
+            }
+        }
+    }
+
+    static func independentRead(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        let cpu = Int(smp_cpu_id())
+        guard submit(cpu, .read, sector, bytes.count) else { return false }
+        VirtioDMA.withBytes(bufferAddress(cpu), bytes.count) { copy($0.span, into: &bytes) }
+        return true
+    }
+
+    static func independentWrite(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
+        let cpu = Int(smp_cpu_id())
+        guard bytes.count > 0, bytes.count <= 131072, bytes.count % 512 == 0 else { return false }
+        VirtioDMA.withBytes(bufferAddress(cpu), bytes.count) { copy(bytes, into: &$0) }
+        return submit(cpu, .write, sector, bytes.count)
+    }
+
+    static func independentFlush() -> Bool { submit(Int(smp_cpu_id()), .flush, 0, 0) }
+    #endif
 
     static func readRoot(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
         guard let lba = rootSector(sector, bytes.count),

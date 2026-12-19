@@ -82,7 +82,15 @@ struct UFSInode {
 }
 
 struct UFS2<Device: UFSBlockDevice> {
-    private let device: Device
+    private var device: Device
+
+    // A worker may use a different queue on the same mounted partition.
+    func usingQueue(_ configure: (inout Device) -> Void) -> Self {
+        var copy = self
+        configure(&copy.device)
+        precondition(copy.device.sectors == device.sectors)
+        return copy
+    }
     let start, blockSize, fragmentSize, fragments, fsid: UInt64
     let maximumFileSize: UInt64
     private let groups, inodesPerGroup, fragmentsPerGroup: UInt64
@@ -1197,16 +1205,23 @@ extension UFS2 where Device: UFSWritableDevice {
         let blockSector: UInt64
         let sector: UInt64
         var image = InlineArray<256, UInt8>(repeating: 0)
-        var payload = UFSSector(repeating: 0)
+        let count: UInt64
     }
 
-    private func prepareSectorOverwrite(_ handle: UFSInode, offset: UInt64,
-                                        from source: Span<UInt8>,
+    struct Overwrite {
+        let file: UFSInode
+        let offset: UInt64
+        let count: UInt64
+    }
+
+    private func prepareSectorOverwrite(_ request: Overwrite,
                                         _ edit: inout UFSChange) -> PreparedSectorOverwrite? {
-        guard handle.regular, source.count == 512, offset % 512 == 0 else { return nil }
+        let handle = request.file, offset = request.offset, count = request.count
+        guard handle.regular, count > 0, count % 512 == 0, offset % 512 == 0,
+              count <= blockSize - offset % blockSize else { return nil }
         var block = UFSSector(repeating: 0)
         guard let file = loadInode(handle, &block, &edit), file.regular,
-              offset <= file.size, 512 <= file.size - offset else { return nil }
+              offset <= file.size, count <= file.size - offset else { return nil }
         let number = offset / blockSize
         var cache = Indirect()
         guard let base = fileSector(file, block: number, cache: &cache), base > start,
@@ -1214,11 +1229,10 @@ extension UFS2 where Device: UFSWritableDevice {
                         number < 12 ? min(blockSize, file.size - number * blockSize) : blockSize,
                         &edit) else { return nil }
         var plan = PreparedSectorOverwrite(inode: file.inode, blockSector: base,
-                                           sector: base + offset % blockSize / 512)
+                                           sector: base + offset % blockSize / 512, count: count)
         let slot = Int(file.inode % 2) * 256
         let inode = block.span.extracting(slot..<(slot + 256))
         for i in 0..<256 { plan.image[i] = inode[i] }
-        for i in 0..<512 { plan.payload[i] = source[i] }
         return plan
     }
 
@@ -1226,27 +1240,67 @@ extension UFS2 where Device: UFSWritableDevice {
     // Failed means the dirty transition may already have reached the disk.
     enum SectorPairResult: Equatable { case unavailable, committed, failed }
 
-    // BSP-only groundwork for independent data writes. This commits two
-    // existing, sector-aligned file extents under one dirty superblock
-    // interval. I/O is still serialized; a future paired device submission
-    // must preserve these same barriers and keep metadata on the BSP.
-    // The pair is not an atomic user operation: an interrupted data write
-    // leaves the volume dirty for foreground fsck.
+    // The coordinator checks all allocation metadata and owns one durable
+    // dirty interval. No pointer, size or allocation can change. Every
+    // participant must finish its data I/O before the first inode update.
+    // Adjacent inodes share a sector and must be read-modify-written in order.
+    func writePayload(_ sector: UInt64, _ bytes: Span<UInt8>) -> Bool {
+        device.write(sector, from: bytes)
+    }
+
+    typealias Overwrites = InlineArray<4, Overwrite?>
+    typealias Sectors = InlineArray<4, UInt64>
+
+    func overwriteBatch(leader: Int, first: Overwrite, now: UInt64,
+                        gather: () -> Overwrites, transfer: (Sectors) -> Bool) -> SectorPairResult {
+        var edit = UFSChange()
+        guard loadSuper(&edit), let initial = prepareSectorOverwrite(first, &edit) else { return .unavailable }
+        var plans = InlineArray<4, PreparedSectorOverwrite?>(repeating: nil)
+        plans[leader] = initial
+        var sectors = Sectors(repeating: 0)
+        sectors[leader] = initial.sector
+        // Concurrent arrivals have had the superblock and bitmap read time
+        // to queue. No artificial delay in the one-writer case.
+        let waiting = gather()
+        for i in 0..<4 where i != leader {
+            guard let request = waiting[i],
+                  let plan = prepareSectorOverwrite(request, &edit) else { continue }
+            var conflict = false
+            for j in 0..<4 {
+                guard let other = plans[j] else { continue }
+                if other.inode == plan.inode || other.blockSector == plan.blockSector ||
+                    (plan.sector < other.sector + other.count / 512 &&
+                     other.sector < plan.sector + plan.count / 512) { conflict = true }
+            }
+            if !conflict {
+                plans[i] = plan
+                sectors[i] = plan.sector
+            }
+        }
+        guard begin(&edit), transfer(sectors), device.flush() else { return .failed }
+        for i in 0..<4 {
+            guard let plan = plans[i] else { continue }
+            guard saveInode(plan.inode, plan.image.span, now: now) else { return .failed }
+        }
+        return finish(&edit, now: now) ? .committed : .failed
+    }
+
+    // lio_listio must accept both jobs or leave both for ordinary service.
     func writeExistingSectorPair(_ left: UFSInode, offset leftOffset: UInt64,
                                  from leftBytes: Span<UInt8>, _ right: UFSInode,
                                  offset rightOffset: UInt64, from rightBytes: Span<UInt8>,
                                  now: UInt64) -> SectorPairResult {
         var edit = UFSChange()
-        guard loadSuper(&edit),
-              let first = prepareSectorOverwrite(left, offset: leftOffset, from: leftBytes, &edit),
-              let second = prepareSectorOverwrite(right, offset: rightOffset, from: rightBytes, &edit),
+        guard leftBytes.count == 512, rightBytes.count == 512, loadSuper(&edit),
+              let first = prepareSectorOverwrite(.init(file: left, offset: leftOffset, count: 512), &edit),
+              let second = prepareSectorOverwrite(.init(file: right, offset: rightOffset, count: 512), &edit),
               first.inode != second.inode, first.blockSector != second.blockSector,
               first.sector != second.sector else { return .unavailable }
         // A successful begin has durably published the dirty marker before
         // either payload can reach the device. Do not call finish on failure.
         guard begin(&edit),
-              device.write(first.sector, from: first.payload.span),
-              device.write(second.sector, from: second.payload.span),
+              device.write(first.sector, from: leftBytes),
+              device.write(second.sector, from: rightBytes),
               device.flush(),
               saveInode(first.inode, first.image.span, now: now),
               saveInode(second.inode, second.image.span, now: now)

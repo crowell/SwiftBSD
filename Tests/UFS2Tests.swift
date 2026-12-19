@@ -742,6 +742,46 @@ struct UFS2Tests {
             return disk
         }
 
+        // A group commit may finish the follower's data first. Exercise
+        // every barrier, both inode writes and the final clean transition.
+        func batch(writeFailure: Int? = nil, flushFailure: Int? = nil) -> Disk {
+            let disk = Disk(prepared)
+            let current = UFS2(disk)!
+            disk.failWriteAt = writeFailure
+            disk.failFlushAt = flushFailure
+            typealias Root = UFS2<Disk>
+            let leader = Root.Overwrite(file: left, offset: 0, count: 512)
+            var offers = Root.Overwrites(repeating: nil)
+            offers[0] = .init(file: right, offset: 0, count: 512)
+            offers[1] = leader // duplicate inode
+            offers[2] = .init(file: right, offset: 512, count: 512) // growth
+            let result = current.overwriteBatch(leader: 3, first: leader, now: now + 1,
+                                                gather: { offers }, transfer: { sectors in
+                precondition(disk.data[sb + 209] == 0 && disk.flushes == 1)
+                precondition(sectors[0] != 0 && sectors[3] != 0 && sectors[0] != sectors[3])
+                precondition(sectors[1] == 0 && sectors[2] == 0)
+                let follower = current.writePayload(sectors[0], b.span)
+                let first = current.writePayload(sectors[3], a.span)
+                return first && follower
+            })
+            precondition(result == (writeFailure == nil && flushFailure == nil ? .committed : .failed))
+            return disk
+        }
+        let group = batch()
+        precondition(group.writes == 6 && group.flushes == 4 && UFS2(group)!.writable())
+        let reopened = UFS2(group)!
+        precondition(read(reopened, reopened.stat(left.inode)!, 0, 512) == a)
+        precondition(read(reopened, reopened.stat(right.inode)!, 0, 512) == b)
+        for i in 1...6 {
+            let disk = batch(writeFailure: i)
+            precondition(disk.data[sb + 209] == (i == 1 ? 1 : 0))
+        }
+        for i in 1...4 {
+            let disk = batch(flushFailure: i)
+            precondition(disk.data[sb + 209] == (i == 4 ? 1 : 0))
+            if i == 4 { precondition(disk.data == group.data) }
+        }
+
         let committed = attempt()
         precondition(committed.writes == 6 && committed.flushes == 4)
         let cold = UFS2(committed)!
