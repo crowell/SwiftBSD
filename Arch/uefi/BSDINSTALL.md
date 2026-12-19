@@ -270,7 +270,7 @@ optical media and the memstick image for a USB drive.
 1. Check the [Intel CPU, memory and console requirements](README.md#physical-intel-machines).
    Use x64 UEFI that permits unsigned applications, NX, RDRAND and four-level
    paging. Use at least 4 GiB RAM on a PC. The current build needs free RAM
-   at 256–1024 MiB and another 124 MiB starting at 1 GiB.
+   from 256 MiB through 1792 MiB exclusive.
    For local input use a PS/2 keyboard and a compatible GOP display.
    A firmware USB keyboard can stop working when firmware services end.
    An on-board 16550 COM1 port at 115200 8N1 is an alternative.

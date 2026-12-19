@@ -28,10 +28,11 @@ struct FrameAllocator {
     private var available = InlineArray<2560, UInt64>(repeating: .max)
     typealias Owners = InlineArray<163840, UInt8>
     #elseif NATIVE_DISK
-    // 576 MiB, followed by a separate 64 MiB page-table reservation.
-    static let capacity = 147456
-    private var available = InlineArray<2304, UInt64>(repeating: .max)
-    typealias Owners = InlineArray<147456, UInt8>
+    // 576 MiB below the page tables plus 512 MiB after the login image.
+    static let highCount = 131072
+    static let capacity = 147456 + highCount
+    private var available = InlineArray<4352, UInt64>(repeating: .max)
+    typealias Owners = InlineArray<278528, UInt8>
     #else
     static let capacity = 65536
     private var available = InlineArray<1024, UInt64>(repeating: .max)

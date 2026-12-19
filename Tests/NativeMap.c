@@ -18,12 +18,13 @@
 
 // Package catalog parsing can grow a single allocation past 128 MiB
 // while the previous buffer remains live. Exercise every leaf table and
-// leave half the mapping live across fork to check copy-on-write.
+// leave 320 MiB live across fork so the COW credits need both frame banks.
 static int
 large_anonymous(void)
 {
     const size_t stride = 2 << 20;
-    const size_t size = 256 << 20;
+    const size_t size = 352 << 20;
+    const size_t kept = 320 << 20;
     unsigned char *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANON, -1, 0);
     CHECK(p != MAP_FAILED);
@@ -34,19 +35,19 @@ large_anonymous(void)
     }
     for (size_t i = 0; i < size; i += stride)
         CHECK(p[i] == i / stride + 1 && p[i + stride - 1] == 0xa5);
-    CHECK(munmap(p + size / 2, size / 2) == 0);
+    CHECK(munmap(p + kept, size - kept) == 0);
     pid_t child = fork();
     CHECK(child >= 0);
     if (child == 0) {
         volatile unsigned char *copy = p;
-        CHECK(copy[0] == 1 && copy[size / 2 - 1] == 0xa5);
-        copy[0] = copy[size / 2 - 1] = 0;
+        CHECK(copy[0] == 1 && copy[kept - 1] == 0xa5);
+        copy[0] = copy[kept - 1] = 0;
         _exit(0);
     }
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
-    CHECK(p[0] == 1 && p[size / 2 - 1] == 0xa5);
-    CHECK(munmap(p, size / 2) == 0);
+    CHECK(p[0] == 1 && p[kept - 1] == 0xa5);
+    CHECK(munmap(p, kept) == 0);
     return 0;
 }
 

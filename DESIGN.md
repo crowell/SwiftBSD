@@ -278,12 +278,16 @@ keeping the stack, signal trampoline and privileged device mappings in
 place. The HVF link selects GICv3 and the virtual timer interrupt on PPI 27.
 A polled virtio entropy queue supplies randomness when RNDR is unavailable.
 
-The installed UFS and ZFS login kernels use 576 MiB of frames shared by
-all processes and reserve 64 MiB above them for page tables. Each process
+The installed UFS and ZFS login kernels share 1088 MiB of frames across
+all processes. The first 576 MiB sit below a 64 MiB page table area.
+Another 512 MiB follow a 256 MiB window reserved for the immutable login
+image. This second bank covers the copy-on-write commitments when pkg
+forks to verify a repository signature. Each process
 can mmap in the original 32–112 MiB range and a second 384–768 MiB range.
 The second range accommodates large, contiguous package catalog buffers
 without crossing the kernel or device mappings. On amd64 the kernel
-accesses frames at their physical address plus 7 GiB. On ARM64 the
+accesses the low frames at their physical address plus 7 GiB and the
+high frames at their physical address. On ARM64 the
 frames remain identity mapped and the active user alias starts at 3 GiB.
 Fork and exit scan only through the highest mapped page recorded for
 the process, with a minimum of 128 MiB for the stack and executable.

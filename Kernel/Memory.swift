@@ -241,7 +241,7 @@ enum Platform {
 
     #endif
 
-    // Only full-base QEMU images arrange this 1 GiB, read-only region.
+    // Only full-base images arrange this read-only region.
     // Read a fixed-size prefix first. The image decoder validates its own
     // magic, architecture, directory tables and each requested file range.
     #if arch(x86_64) && XFCE && PACKAGES
@@ -251,16 +251,24 @@ enum Platform {
     #else
     fileprivate static let imageStart: UInt64 = 0x8000_0000
     #endif
-    // Only the 1 GiB image window is immutable. Package pages may lie above it.
+    // A native console uses the next 512 MiB for mutable frames. Never
+    // retain a temporary executable buffer as an immutable image page.
+    #if NATIVE_DISK && !XFCE
+    static let imageWindow = 256 << 20
+    #else
+    static let imageWindow = 1 << 30
+    #endif
+    fileprivate static var imageEnd: UInt64 { imageStart + UInt64(imageWindow) }
+
     fileprivate static func inImage(_ pa: UInt64) -> Bool {
-        pa >= imageStart && pa < imageStart + (1 << 30)
+        pa >= imageStart && pa < imageEnd
     }
 
     static func withBase<T>(_ body: (Span<UInt8>) -> T) -> T {
         #if FULL_BASE
         let address = imageStart
         let size = Int(RAM.get(address + 8) & 0xffff_ffff)
-        guard size >= 24 && size <= 1 << 30 else { return body(Span()) }
+        guard size >= 24 && size <= imageWindow else { return body(Span()) }
         return RAM.read(address, size, body)
         #else
         return body(Span())
@@ -429,12 +437,21 @@ enum UserSpace {
         #endif
         #if FULL_BASE && !(XFCE && PACKAGES)
         let volume = table + page
+        #if NATIVE_DISK && !XFCE
+        RAM.zero(volume, page)
+        RAM.set(low + 8, volume | 3 | nx)
+        for i in 0..<(UInt64(upperCount) * page / block) {
+            let pa = upperPool + i * block
+            RAM.set(volume + ((pa / block) & 511) * 8, pa | 0x83 | nx)
+        }
+        #else
         RAM.set(low + 8, volume | 1)
+        #endif
         #if NATIVE_ROOT
         // Match the UEFI reservation. The manifest lives in kernel
         // rodata and is accessible even before mapping the login files.
         let size = Platform.withWorld { BaseImage.nativeSize($0) }
-        precondition(size >= 24 && size < 1 << 30)
+        precondition(size >= 24 && size <= Platform.imageWindow)
         let blocks = (UInt64(size) + block - 1) / block
         #else
         let blocks: UInt64 = 512
@@ -501,7 +518,19 @@ enum UserSpace {
         RAM.set(root, low | 3)
         RAM.set(root + 8, high | 3)
         #if FULL_BASE
+        #if NATIVE_DISK && !XFCE
+        // Split L1 slot 2. The EFI loader reserves the entire GiB.
+        let volume = scratch
+        RAM.zero(volume, page)
+        RAM.set(root + 16, volume | 3)
+        for i in 0..<((UInt64(Platform.imageWindow) + UInt64(upperCount) * page) / block) {
+            let pa = Platform.imageStart + i * block
+            let flags = pa < upperPool ? readOnly : 0
+            RAM.set(volume + i * 8, pa | normal | 1 | pxn | uxn | flags)
+        }
+        #else
         RAM.set(root + 16, 0x8000_0000 | normal | 1 | pxn | uxn | readOnly)
+        #endif
         #endif
         // PL011, PL031, GIC and optional virtio device windows, EL1 only.
         #if VIRTIO || GRAPHICS
@@ -576,6 +605,10 @@ enum UserSpace {
     private static let upperPool: UInt64 = 4 << 30
     private static var upperCount: Int { FrameAllocator.highCount }
     private static let poolEnd = pool + (768 << 20)
+    #elseif NATIVE_DISK && !XFCE
+    private static var upperPool: UInt64 { Platform.imageEnd }
+    private static let upperCount = FrameAllocator.highCount
+    private static let poolEnd = pool + UInt64(FrameAllocator.capacity - upperCount) * page
     #else
     private static let upperCount = 0
     private static let poolEnd = pool + UInt64(FrameAllocator.capacity) * page
@@ -704,6 +737,7 @@ enum UserSpace {
         RAM.zero(current, page)
         setupPairs()
         #elseif NATIVE_DISK && !XFCE
+        precondition(upperPool + UInt64(upperCount) * page == Platform.imageStart + (768 << 20))
         precondition(end <= tables && tables + 2 * tableBytes * pidMax <= Platform.imageStart)
         precondition(boundWord(base(Int(pidMax) - 1)) + 8 <= zeroPage)
         RAM.zero(current, page)
@@ -1949,7 +1983,7 @@ enum UserSpace {
     // Allocate from the upper bank first so ordinary desktop operations
     // exercise the extended physical addresses, including fork and swap.
     private static func inPool(_ pa: UInt64) -> Bool {
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if pa >= upperPool { return pa < upperPool + UInt64(upperCount) * page }
         #endif
         return pa >= pool && pa < poolEnd
@@ -1957,7 +1991,7 @@ enum UserSpace {
 
     private static func frameAddress(_ index: Int) -> UInt64 {
         precondition(index >= 0 && index < FrameAllocator.capacity)
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if index < upperCount { return upperPool + UInt64(index) * page }
         #endif
         return pool + UInt64(index - upperCount) * page
@@ -1992,7 +2026,7 @@ enum UserSpace {
 
     private static func frameIndex(_ pa: UInt64) -> Int {
         precondition(inPool(pa) && pa & mask == 0)
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if pa >= upperPool { return Int((pa - upperPool) / page) }
         #endif
         return upperCount + Int((pa - pool) / page)
@@ -2221,9 +2255,9 @@ enum UserSpace {
             // The release volume is identity-mapped read-only for the
             // lifetime of the VM. Never retain a pointer into other RAM.
             let pa = bytes.withUnsafeBufferPointer { UInt64(UInt(bitPattern: $0.baseAddress!)) }
-            guard pa >= Platform.imageStart, pa < Platform.imageStart + (1 << 30),
+            guard Platform.inImage(pa),
                   pa & mask == va & mask,
-                  UInt64(bytes.count) <= Platform.imageStart + (1 << 30) - pa else { return nil }
+                  UInt64(bytes.count) <= Platform.imageEnd - pa else { return nil }
             physical = pa + (first - va)
             #else
             return nil

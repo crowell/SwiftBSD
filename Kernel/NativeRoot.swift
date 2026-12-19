@@ -65,7 +65,7 @@ private func populate(alternate: Bool, _ load: (Span<UInt8>, inout MutableSpan<U
     #endif
     return Platform.withWorld { manifest in
         let size = BaseImage.nativeSize(manifest)
-        guard size >= 24, size < 1 << 30 else { return 2 }
+        guard size >= 24, size < 1 << 30, size <= Platform.imageWindow else { return 2 }
         var result: UInt64 = 2
         _ = fillRegion(volume, size) {
             result = BaseImage.populate(manifest, &$0, separateLocal: alternate, load)
