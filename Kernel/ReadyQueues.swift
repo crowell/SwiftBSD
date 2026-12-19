@@ -54,7 +54,7 @@ struct ReadyQueues {
                 if node.mask & (1 << cpu) == 0 { continue }
                 if let best = chosen {
                     if node.rank > best.rank { continue }
-                    if node.rank == best.rank && ((local && offset != 0) || node.order >= best.order) {
+                    if node.rank == best.rank && ((node.rank == 255 && local && offset != 0) || node.order >= best.order) {
                         continue
                     }
                 }

@@ -1711,6 +1711,7 @@ struct Scheduler {
         }
         job.batchTicks = !solo && task.traceMask == nil ? batch : 0
         job.version = SMP.version(job.vmSlot)
+        job.ticket = SMP.snapshotTicket
     }
 
     private mutating func collect(_ job: borrowing SMP.Job, in task: inout Task, cpu: UInt64) {
@@ -1773,6 +1774,14 @@ struct Scheduler {
             if task.tid == initialThread {
                 task.cpu.usage.charge(until: end, ticks: end &- began, hz: SystemInfo.frequency)
                 task.threadUsage.system &+= ticks
+                if independent && task.realtimeOrder != 0 {
+                    if case .ready = task.state, !yielded {
+                        if task.process.resources.scheduling.kind == .roundRobin &&
+                            end &- task.cpu.rrStarted >= SystemInfo.frequency / 100 {
+                            task.realtimeOrder = 0
+                        }
+                    } else { task.realtimeOrder = 0 }
+                }
                 if job.identity != nil { /* same slice continues in user mode */ }
                 else if case .ready = task.state, !yielded && !task.stopped {
                     task.threadUsage.involuntary &+= 1
@@ -2805,13 +2814,24 @@ struct Scheduler {
     }
 
     private mutating func enqueue(_ handle: ThreadHandle, process: Int, resumed: Bool) {
-        guard !handle.record.cpu.running, case .ready = handle.record.state else {
-            handle.record.cpu.readyOrder = 0
-            return
-        }
         let priority = handle.record.priority
         if priority.realtime { hasRealtime = true }
-        if handle.record.cpu.readyOrder == 0 {
+        if handle.record.cpu.running { return }
+        guard case .ready = handle.record.state else {
+            handle.record.cpu.readyOrder = 0
+            handle.record.realtimeOrder = 0
+            return
+        }
+        // A FIFO thread keeps its place across system calls and timer
+        // traps. RR also rotates after a syscall-heavy 10 ms quantum.
+        if priority.realtime {
+            if handle.record.realtimeOrder == 0 {
+                nextOrder &+= 1
+                handle.record.realtimeOrder = nextOrder
+                handle.record.cpu.rrStarted = 0
+            }
+            handle.record.cpu.readyOrder = handle.record.realtimeOrder
+        } else if handle.record.cpu.readyOrder == 0 {
             nextOrder &+= 1
             handle.record.cpu.readyOrder = nextOrder
         }
@@ -2864,6 +2884,10 @@ struct Scheduler {
         }
         select(item.process, thread: item.thread)
         let entry = slots[item.process]!
+        if entry.task.current.record.priority.kind == .roundRobin &&
+            entry.task.current.record.cpu.rrStarted == 0 {
+            entry.task.current.record.cpu.rrStarted = now
+        }
         entry.task.current.record.cpu.readyOrder = 0
         entry.task.current.record.cpu.budget = entry.task.process.resources.sliceBudget
         return item.process

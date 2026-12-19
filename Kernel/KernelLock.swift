@@ -89,9 +89,10 @@ extension SMP {
     }
 
     static func acquireKernel() {
-        // An outstanding user round holds a lease on translations and
-        // immutable snapshots. Only the joining CPU can close the round.
-        // Never wait for that CPU while holding either ticket.
+        #if VM_CHECKS
+        // The VM test deliberately retains several reservations and
+        // verifies exclusive handoff. Production scheduling never polls
+        // the global mask, including at startup and shutdown.
         while true {
             take(.giant)
             if scheduler({ $0.mask == 0 }) {
@@ -105,6 +106,9 @@ extension SMP {
             drop(.giant)
             smp_relax()
         }
+        #else
+        enterScheduler()
+        #endif
     }
 
     static func releaseKernel() {
@@ -112,6 +116,7 @@ extension SMP {
         drop(.giant)
     }
 
+    #if VM_CHECKS
     static func depart(_ jobs: Span<Job>, mask: UInt8) {
         requireGiant()
         scheduler { state in
@@ -140,15 +145,16 @@ extension SMP {
         }
     }
 
+    #endif
+
     static func runSolo(_ frame: inout UserFrame) -> UInt64 {
         let owner = current
-        requireGiant()
-        scheduler { state in
-            precondition(state.mask == 0)
-            state.reserve(0, owner.identity, vm: owner.vmSlot)
-        }
+        reserveUser(0, owner.identity, vm: owner.vmSlot)
         releaseKernel()
-        defer { resumeKernel(1) }
+        defer {
+            returned(0, owner.identity, vm: owner.vmSlot)
+            enterScheduler()
+        }
         return enterUser(&frame, on: 0)
     }
 

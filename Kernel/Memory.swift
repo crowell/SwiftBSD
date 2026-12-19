@@ -1084,10 +1084,8 @@ enum UserSpace {
     }
 
     // A worker may copy a small result only into a resident, uniquely owned
-    // writable page in its own fixed user tables. The BSP prepared those
-    // tables before dispatch and cannot mutate them or the frame owners
-    // before joining every worker. Use the physical view to enforce the
-    // additional private-frame checks on this path.
+    // writable page. The reservation pins these tables and prevents
+    // fork, remapping or frame reuse until after the copy.
     private static func workerWritableFrame(_ table: UInt64, _ address: UInt64,
                                             stack: Bool) -> UInt64? {
         let leaf = table + address / page * 8
@@ -1145,9 +1143,9 @@ enum UserSpace {
         return (physical, second)
     }
 
-    // The boot CPU can retain a private-output hint after a successful
+    // A CPU can retain a private-output hint after a successful
     // clock_getres. Recheck on every worker call because fork, COW, mmap and
-    // faults can change the page between scheduling rounds.
+    // faults can change the page between dispatches.
     static func workerCanWriteTimespec(_ index: Int, stackBytes: UInt64,
                                        at address: UInt64) -> Bool {
         workerTimespecFrames(index, stackBytes: stackBytes, at: address) != nil
@@ -1173,10 +1171,8 @@ enum UserSpace {
     }
 
     // Read a small resident private buffer using the selected process's
-    // leaves, without consulting the boot CPU's mutable supervisor alias.
-    // The caller must hold the same SMP round that froze these leaves. A
-    // pending-zero, shared, file-backed or unmapped page needs the normal
-    // fault/copyin path after the join.
+    // leaves under the VM reservation. Pending-zero, shared, file-backed
+    // and unmapped pages require ordinary dispatch.
     private static func workerReadableFrame(_ table: UInt64, _ address: UInt64,
                                             stack: Bool) -> UInt64? {
         let leaf = table + address / page * 8
@@ -1197,11 +1193,7 @@ enum UserSpace {
         return physical
     }
 
-    // This range is usable only while the BSP holds the same joined SMP
-    // round that prepared the worker's page tables. In particular, no VM
-    // mutation, frame release, fork or process-slot reuse may run during a
-    // worker copy. Future independent kernel entry must acquire a VM lease
-    // before using this translation.
+    // Valid only for the duration of the caller's VM reservation.
     private static func workerPrivateRange(_ index: Int, stackBytes: UInt64,
                                            at address: UInt64, count: Int) -> (UInt64, Bool)? {
         guard index >= 0 && index < pidMax, count >= 0 && count <= Int(page),
@@ -1216,7 +1208,7 @@ enum UserSpace {
     }
 
     // One page of private input, even when it straddles two physical pages.
-    // No pointer or frame escapes the joined worker round. Larger and shared
+    // No pointer or frame escapes the VM reservation. Larger and shared
     // buffers require ordinary dispatch until there is an independently pinned VM view.
     static func workerReadPrivatePage(_ index: Int, stackBytes: UInt64,
                                       at address: UInt64,
@@ -1226,7 +1218,7 @@ enum UserSpace {
                                                        at: address, count: count) else { return false }
         // A zero-byte read succeeds for a bounded user address without
         // touching its leaf or the destination, even if that page is absent.
-        // The caller must keep the SMP round held through both passes below:
+        // The caller must keep the VM reservation held through both passes below:
         // otherwise a second-page fault could leave a partial result.
         var offset = 0
         // Validate the entire range before exposing even the first byte.
@@ -1260,7 +1252,7 @@ enum UserSpace {
         guard hasTables(table) else { return false }
         // A zero-byte read succeeds for a bounded user address without
         // touching its leaf or the destination, even if that page is absent.
-        // The caller must keep the SMP round held through both passes below:
+        // The caller must keep the VM reservation held through both passes below:
         // otherwise a second-page fault could leave a partial result.
         let stack = address >= stackTop - stackBytes
         var offset = 0
@@ -1284,7 +1276,7 @@ enum UserSpace {
     }
 
     // Publish a small result into one process's resident, exclusive pages.
-    // The BSP holds the round through the preflight and copy, so a rejected
+    // The caller holds its reservation through the preflight and copy, so a rejected
     // second page never leaves a partially written first page. COW, shared,
     // file-backed and pending-zero pages use the ordinary copyout path.
     static func workerWritePrivatePage(_ index: Int, stackBytes: UInt64, at address: UInt64,
@@ -2216,7 +2208,6 @@ enum UserSpace {
         return true
     }
 
-    // Resolve a process-shared semaphore by tmpfs inode and byte offset.
     // Only process-shared semaphores have wait keys outside the caller's
     // address space. Stabilize other live views of that page as well.
     static func waitForSharedWord(_ va: UInt64) {
@@ -2234,6 +2225,7 @@ enum UserSpace {
         }
     }
 
+    // Resolve a process-shared semaphore by tmpfs inode and byte offset.
     // A private mapping, supervisor alias, disk cache or anonymous frame
     // must never select another process's waiters by virtual address.
     static func temporaryWord(_ va: UInt64) -> (index: Int, offset: UInt64)? {

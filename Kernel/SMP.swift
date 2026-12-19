@@ -24,6 +24,7 @@ enum SMP {
         // its frame after trapping. Waiters retain their original trap CPU.
         var running = false
         var readyOrder: UInt64 = 0
+        var rrStarted: UInt64 = 0
         var budget = 0
         var usage = CPUAccounting.Window(at: clock_ticks())
         // Last successful AP-eligible file descriptor and operation.
@@ -88,9 +89,10 @@ extension SMP {
         var translationRoot: UInt64 = 0
         var vmSlot: Int = -1
         var version: UInt64 = 0
+        var ticket: UInt64 = 0
         var stat: Filesystem.WorkerFstat?
         // Immutable snapshots of process-local values. A worker may answer
-        // these calls without touching the boot CPU's scheduler or VM state.
+        // these calls without touching shared scheduler or VM state.
         var pid: UInt64 = 0
         var ppid: UInt64 = 0
         var tid: UInt64 = 0
@@ -98,8 +100,7 @@ extension SMP {
         var effectiveUID: UInt64 = 0
         var realGID: UInt64 = 0
         var effectiveGID: UInt64 = 0
-        // Credentials are process-local and cannot change until all workers
-        // return to the boot CPU. sched_getcpu instead reports this worker.
+        // Validate mutable values at the trap. sched_getcpu reports this CPU.
         var setugid: Bool = false
         // Only jobs with an exclusive process VM receive a copyout slot.
         // Sibling threads use ordinary dispatch for pointer syscalls.
@@ -161,7 +162,7 @@ private enum OrdinaryWorker: SequentialReadMode { static let enabled = false }
 private enum SequentialWorker: SequentialReadMode { static let enabled = true }
 #endif
 
-// Select a specialized loop once per joined round. Most jobs have no
+// Select a specialized loop once per dispatch. Most jobs have no
 // sequential read ticket and pay no extra per-syscall branch.
 private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
     #if FULL_BASE
@@ -226,7 +227,12 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
             ? unsafe job.pointee.frame.x0 : entry
         let fastCalls = unsafe job.pointee.fastCalls
         let budget = unsafe job.pointee.batchTicks
-        let withinBudget = trapped &- (unsafe job.pointee.start) < budget
+        // A queued Giant acquisition conservatively invalidates mutable
+        // snapshots. Check after the trap, before copying any bytes. A
+        // later writer can overlap the copy of the CPU-private result.
+        let withinBudget = trapped &- (unsafe job.pointee.start) < budget &&
+            (number == 20 || number == 581 || number == 432 ||
+             smp_ticket_tail(SMP.Lock.giant.rawValue) == (unsafe job.pointee.ticket))
         #if FULL_BASE
         if mode.enabled && syscall && fastCalls < 1023 && withinBudget && number == 3,
            unsafe job.pointee.copyoutSlot >= 0,
@@ -300,9 +306,8 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                 }
             }
         }
-        // The BSP encoded a complete 224-byte FreeBSD stat while it owned
-        // the descriptor table. No mutating syscall can run until this Job
-        // joins. A private-page copyout is the only AP-side operation.
+        // The descriptor table was stable while encoding this private
+        // FreeBSD stat. The ticket check above orders it before writers.
         if syscall && fastCalls < 1023 && withinBudget && number == 551,
            unsafe job.pointee.copyoutSlot >= 0,
            let snapshot = unsafe job.pointee.stat {

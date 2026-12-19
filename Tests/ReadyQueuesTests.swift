@@ -15,6 +15,9 @@ struct ReadyQueuesTests {
         precondition(queues.candidate(on: 2)?.thread == 1)
         queues.enqueue(process: 3, thread: 3, mask: 15, last: 3, rank: 8, order: 4)
         for cpu in 0..<4 { precondition(queues.candidate(on: cpu)?.process == 3) }
+        // Realtime FIFO beats locality even if the older thread is remote.
+        queues.enqueue(process: 1, thread: 4, mask: 15, last: 0, rank: 8, order: 2)
+        for cpu in 0..<4 { precondition(queues.candidate(on: cpu)?.thread == 4) }
         queues.reset(busy: 3)
         queues.enqueue(process: 0, thread: 0, mask: 15, last: 0, rank: 255, order: 5)
         precondition(queues.targets == 4)

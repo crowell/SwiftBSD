@@ -90,6 +90,13 @@ extension SMP {
         smp_ticket_drop(lock.rawValue, ticket)
     }
 
+    // The next ticket after ours, even if other CPUs are already queued.
+    // A fast syscall may use a snapshot of mutable state only if no new
+    // owner could have entered the kernel since we made the copy.
+    static var snapshotTicket: UInt64 {
+        local(smp_cpu_id()) { $0.giant! &+ 1 }
+    }
+
     static func requireGiant() {
         local(smp_cpu_id()) { precondition($0.giant != nil && $0.scheduler == nil) }
     }

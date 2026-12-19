@@ -3052,12 +3052,8 @@ struct Filesystem {
     var descriptorLimit = DescriptorCapacity.perProcess
     var fileGroup: UInt64 = 0 // RFPROC peer slots including self, zero for private
 
-    // The BSP creates this complete FreeBSD stat record before submitting a
-    // joined round. An AP only compares fd and copies bytes; it never borrows
-    // the descriptor table, vnode, UFS cache or process credentials. All
-    // mutations of descriptor identity, capabilities and native incarnation
-    // remain serialized on the BSP until the worker joins; the next round
-    // must build a fresh snapshot from the current description.
+    // Encode under Giant. Fast calls use only private copies and check
+    // the ticket again at the trap before using a mutable snapshot.
     struct WorkerFstat {
         let fd: Int
         let bytes: InlineArray<224, UInt8>
@@ -3078,9 +3074,6 @@ struct Filesystem {
         return WorkerFstat(fd: Int(rawFD), bytes: bytes)
     }
 
-    // Called only by the boot CPU before it submits an SMP round. The fd,
-    // open description, rights and backing vnode cannot change until every
-    // worker has joined: workers return all mutating syscalls to this CPU.
     // This boot-image path excludes native disks, including base-image
     // entries that an installed root has replaced with mutable contents.
     func workerImmutablePread(_ rawFD: UInt64) -> BaseImage.WorkerPayload? {
@@ -3099,7 +3092,6 @@ struct Filesystem {
     // A positioned read does not change the open description. Sequential
     // read needs one owner for the offset: dup and fork can share a File even
     // when their descriptor tables are private, so require one reference.
-    // No boot-CPU filesystem mutation can run until this worker round joins.
     struct WorkerImmutableRead {
         let fd: Int
         let slot: Int
@@ -3129,8 +3121,8 @@ struct Filesystem {
         #endif
     }
 
-    // The caller has joined all workers before committing. A failed check is
-    // a kernel ownership bug: user code already observed successful reads.
+    // Commit under Giant. Single-thread ownership and the sole reference
+    // protect the offset even while other processes execute.
     func commitWorkerImmutableRead(_ snapshot: WorkerImmutableRead, to end: Int) {
         #if FULL_BASE && !NATIVE_DISK
         precondition(end >= snapshot.offset && end <= max(snapshot.offset, snapshot.payload.count))
@@ -3158,7 +3150,7 @@ struct Filesystem {
     }
 
     // A sequential read additionally owns the open description's offset.
-    // The payload is the same BSP-owned copy used by native pread; workers
+    // The payload is the same private copy used by native pread; workers
     // never inspect the UFS vnode, registry or descriptor table.
     struct WorkerNativeRead {
         let fd: Int
@@ -3167,7 +3159,6 @@ struct Filesystem {
         let flags: UInt32
         let index: Int
         let incarnation: UInt64
-        let inode: UInt64
         let offset: Int
         let length: Int
     }
@@ -3188,22 +3179,17 @@ struct Filesystem {
         return (WorkerNativeRead(fd: Int(rawFD), slot: handle.slot,
                                  identity: file.descriptionID, flags: file.flags,
                                  index: index, incarnation: file.nativeIncarnation,
-                                 inode: info.inode, offset: file.offset,
+                                 offset: file.offset,
                                  length: payload.length), payload)
     }
 
-    // Called only after every AP joins. No BSP filesystem operation can run
-    // between the snapshot and this commit; a changed description or native
-    // inode is a kernel ownership error, never a recoverable user error.
+    // File size may already have changed since the final successful read.
+    // Only the exclusive description and its offset must still be ours.
     func commitWorkerNativeRead(_ snapshot: WorkerNativeRead, to end: Int) {
         precondition(end >= snapshot.offset && end <= max(snapshot.offset, snapshot.length))
         precondition(snapshot.fd < descriptors.count &&
                      descriptors[snapshot.fd]?.slot == snapshot.slot &&
                      descriptors[snapshot.fd]?.capability.allows(1) == true)
-        precondition(!NativeFiles.zfs &&
-                     NativeFiles.incarnation(snapshot.index) == snapshot.incarnation &&
-                     NativeFiles.stat(snapshot.index)?.inode == snapshot.inode &&
-                     NativeFiles.stat(snapshot.index)?.size == UInt64(snapshot.length))
         let committed = Table.access { table in
             guard let file = table.files[snapshot.slot], file.references == 1,
                   file.descriptionID == snapshot.identity,
@@ -3220,11 +3206,9 @@ struct Filesystem {
 
     // Only UFS has passed the installed-disk and cold-import gates for this
     // fast path. A native vnode is mutable, so never expose its cache or
-    // filesystem state to a worker. The boot CPU copies the tiny regular file
-    // while it owns the filesystem and VM state. It then holds the SMP round
-    // until every worker returns; other writes, renames, closes and new
-    // mappings cannot execute during that interval. A live native mapping
-    // is excluded because user stores could change its bytes independently.
+    // filesystem state to a worker. The ticket check orders the private
+    // copy before other kernel mutations. Exclude live native mappings
+    // because user stores would bypass that ordering.
     func workerNativePread(_ rawFD: UInt64) -> WorkerNativePread? {
         guard !NativeFiles.zfs, !capabilityMode, !hasLimits,
               rawFD < UInt64(descriptors.count),
@@ -3239,7 +3223,7 @@ struct Filesystem {
         else { return nil }
         #if !XFCE
         // Account replacement can preserve an unlinked old version in a
-        // private slot. Leave its read and close lifecycle on the BSP.
+        // private slot. Use ordinary dispatch for its read and close lifecycle.
         if NativeFiles.retired(index) { return nil }
         #endif
         var bytes = InlineArray<256, UInt8>(repeating: 0)
