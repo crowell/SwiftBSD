@@ -1,3 +1,4 @@
+#if NATIVE_ROOT || !hasFeature(Embedded)
 // Single-disk FreeBSD boot filesystem. The caller must provide exclusive,
 // stable media and partition-relative I/O. No symlink or dataset crossing.
 // Unsupported formats, invalid metadata and I/O failures return nil.
@@ -600,3 +601,4 @@ struct ZFS {
         return count
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if NATIVE_ROOT || !hasFeature(Embedded)
 // A bounded OpenZFS ZIL writer for an exclusively owned, exported pool.
 // Never change an existing record or a committed DMU block. The header
 // points to a 4 KiB log block already allocated by OpenZFS. We link it
@@ -1016,3 +1017,4 @@ struct ZFSIntent {
         return true
     }
 }
+#endif
