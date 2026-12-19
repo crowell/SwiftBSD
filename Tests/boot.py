@@ -5,14 +5,15 @@ import subprocess
 import sys
 import time
 
-if sys.argv[1] == "--vm":
+if sys.argv[1] in ("--vm", "--drivers"):
+    marker = b"Driver bus checks passed" if sys.argv[1] == "--drivers" else b"VM checks passed"
     guest = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=60)
     sys.stdout.buffer.write(guest.stdout)
     lines = guest.stdout.splitlines()
-    if (guest.returncode or b"VM checks passed" not in lines or
+    if (guest.returncode or marker not in lines or
             lines.count(b"exit=0x0") != 2 or b"FAIL " in guest.stdout):
-        sys.exit("Guest memory checks or subsequent user-mode execution failed")
+        sys.exit("Guest checks or subsequent user-mode execution failed")
     sys.exit(0)
 
 pc = {"--native-ahci-login-ufs": b"AHCI SATA", "--native-nvme-login-zfs": b"NVMe"}.get(sys.argv[1])

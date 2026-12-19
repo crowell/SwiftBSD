@@ -826,3 +826,25 @@ test: test-zfs
 .build/native-login-hvf.elf: .build/time-hvf.o
 .build/native-login.elf .build/native-login-hvf.elf: .build/native-login.o .build/native-login-guest.o .build/virtio.o .build/display.o $(filter-out .build/time.o .build/guest.o,$(OBJS)) Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld -u swiftbsd_boot_files --gc-sections -o $@ $(filter %.o,$^)
+
+# Build opt-in kernels separately. The default images have no dependency on
+# external driver sources, generated C objects, or the PCI discovery scan.
+include Tools/drivers/drivers.mk
+DRIVER_SWIFT = -DDRIVER_CHECKS -Xcc -DDRIVER_CHECKS
+.PHONY: check-driver-bus check-driver-arm64 check-driver-amd64
+check-drivers: check-driver-bus check-driver-arm64 check-driver-amd64
+check-driver-bus: $(DRIVER_HOST_OBJ) Kernel/DriverBus.swift Tests/DriverBusTests.swift
+	$(HOST_SWIFTC) $(SAFE) -module-cache-path .build/ModuleCache -DDRIVER_CHECKS \
+	    -import-objc-header Drivers/SwiftBSDDrivers.h $(filter %.swift,$^) $< -o $(DRIVER_DIR)/test-bus
+	$(DRIVER_DIR)/test-bus
+
+.build/drivers/kernel.o: $(KERNEL) Tests/DriverBusTests.swift Arch/platform.h Drivers/SwiftBSDDrivers.h Makefile | .build
+	mkdir -p $(@D)
+	$(SWIFTC) $(SWIFTFLAGS) $(DRIVER_SWIFT) -emit-object $(filter %.swift,$^) -o $@
+.build/drivers/kernel.elf: .build/drivers/kernel.o $(DRIVER_ARM64_OBJ) $(OBJS) Arch/kernel.ld
+	$(LD_LLD) -T Arch/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
+check-driver-arm64: .build/drivers/kernel.elf $(QEMU_DEP)
+	python3 Tests/boot.py --drivers $(QEMU) $(subst -smp 1,-smp 2,$(QFLAGS)) -kernel $<
+
+check-driver-amd64: $(DRIVER_AMD64_OBJ)
+	$(MAKE) -f Arch/x86_64/Makefile check-driver-amd64

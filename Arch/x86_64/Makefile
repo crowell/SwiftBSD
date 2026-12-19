@@ -370,3 +370,15 @@ $(OUT)/native-login.o: $(KERNEL) Arch/platform.h Arch/display.h $(ARCH)/Makefile
 	$(SWIFTC) $(SWIFTFLAGS) -DVIRTIO -DNETWORK -DINTERFACES -DSINGLE_USER -DFULL_BASE -DMULTIUSER -DLOCAL_SOCKETS -DNATIVE_ROOT -DNATIVE_ZFS -DNATIVE_DISK -DGRAPHICS -DFRAMEBUFFER -DGOP $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 $(OUT)/NativeLogin.elf: $(filter-out $(OUT)/guest.o,$(PLATFORM)) $(OUT)/native-login-guest.o $(OUT)/virtio.o $(OUT)/native-login.o $(ARCH)/kernel.ld
 	$(LD_LLD) -T $(ARCH)/kernel.ld -u swiftbsd_boot_files --gc-sections -o $@ $(filter %.o,$^)
+
+# The top-level check-driver-amd64 target verifies and builds the C object.
+.build/drivers/pci.o: $(ARCH)/pci.S
+	mkdir -p $(@D)
+	$(CLANG) -target x86_64-none-none-elf -c $< -o $@
+$(OUT)/drivers.o: $(KERNEL) Tests/DriverBusTests.swift Arch/platform.h Drivers/SwiftBSDDrivers.h $(ARCH)/Makefile | $(OUT)
+	$(SWIFTC) $(SWIFTFLAGS) -DDRIVER_CHECKS -Xcc -DDRIVER_CHECKS -emit-object $(filter %.swift,$^) -o $@
+$(OUT)/Drivers.elf: $(PLATFORM) $(OUT)/drivers.o .build/drivers/amd64.o .build/drivers/pci.o
+.PHONY: check-driver-amd64
+check-driver-amd64: $(OUT)/Drivers.img $(MACHINE)
+	python3 Tests/boot.py --drivers $(subst -smp 1,-smp 2,$(BOOT))
+	python3 -B $(ARCH)/test_pci.py $< --qemu $(QEMU_X86)
