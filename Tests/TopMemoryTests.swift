@@ -1,5 +1,37 @@
 @main
 struct TopMemoryTests {
+    static func totalBytes(_ count: Int) -> [UInt8] {
+        var output = [UInt8](repeating: 0xff, count: count)
+        var span = output.mutableSpan
+        TopMemory.writeTotal(&span)
+        return output
+    }
+
+    static func totals(_ frames: borrowing FrameAllocator) {
+        unsafe TopMemory.snapshot = frames.usage
+        var sample = TopMemory.Tasks()
+        sample.virtualPages = (1 << 32) + 5
+        sample.thread(ready: true, priority: 120)
+        sample.thread(ready: true, priority: 35)
+        sample.thread(ready: false, priority: 45)
+        for _ in 0..<257 { sample.thread(ready: false, priority: 46) }
+        unsafe TopMemory.tasks = sample
+        let bytes = totalBytes(88)
+        func word(_ offset: Int, width: Int = 8) -> UInt64 {
+            var value: UInt64 = 0
+            for i in 0..<width { value |= UInt64(bytes[offset + i]) << (8 * i) }
+            return value
+        }
+        precondition(word(0) == sample.virtualPages && word(8) == word(0))
+        precondition(word(16) == 1 && word(24) == 1)
+        for i in 4..<8 { precondition(word(i * 8) == 1) }
+        precondition(word(64) == FrameAllocator.capacity - 1)
+        precondition(word(72, width: 2) == 2 && word(74, width: 2) == 1)
+        precondition(word(76, width: 2) == 0 && word(78, width: 2) == 257)
+        precondition(word(80) == 0)
+        for n in 0..<88 { precondition(totalBytes(n).elementsEqual(bytes.prefix(n))) }
+    }
+
     static func check(_ frames: borrowing FrameAllocator, active: UInt32, wired: UInt32) {
         unsafe TopMemory.snapshot = frames.usage
         precondition(TopMemory.total == FrameAllocator.capacity)
@@ -13,7 +45,12 @@ struct TopMemoryTests {
         check(frames, active: 0, wired: 0)
         let page = frames.take()!
         frames.reserveZero()
+        precondition(frames.usage.shared == 0)
         frames.retain(page)
+        frames.retain(page)
+        totals(frames)
+        frames.release(page)
+        precondition(frames.usage.shared == 1)
         precondition(frames.free == FrameAllocator.capacity - 3)
         check(frames, active: 1, wired: 0)
 
@@ -23,6 +60,7 @@ struct TopMemoryTests {
         frames.pin(page)
         check(frames, active: 0, wired: 1)
         frames.release(page, pinned: true)
+        precondition(frames.usage.shared == 0)
         let split = frames.take()!
         check(frames, active: 1, wired: 1)
         frames.unpin(page)
@@ -30,8 +68,13 @@ struct TopMemoryTests {
         check(frames, active: 2, wired: 0)
 
         frames.retainReadOnly(page)
+        frames.retainReadOnly(page)
+        precondition(frames.usage.shared == 1)
+        frames.release(page)
+        precondition(frames.usage.shared == 1)
         frames.pin(page)
         frames.release(page)
+        precondition(frames.usage.shared == 0)
         check(frames, active: 1, wired: 1)
         frames.release(page, pinned: true)
         frames.release(split)

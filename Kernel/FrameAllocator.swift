@@ -52,6 +52,8 @@ struct FrameAllocator {
     struct Usage {
         var resident = 0
         var wired = 0
+        // A frame contributes once while two or more VM owners share it.
+        var shared = 0
     }
     private(set) var usage = Usage()
 
@@ -164,6 +166,7 @@ struct FrameAllocator {
     // Each physical page has at most one owner per process.
     mutating func retain(_ index: Int) {
         precondition(free > 0 && owners[index] > 0 && owners[index] < ProcessCapacity.count)
+        if owners[index] == 1 { usage.shared += 1 }
         owners[index] += 1
         free -= 1
     }
@@ -184,6 +187,7 @@ struct FrameAllocator {
         let count = owners[index] & ~Self.readOnly
         precondition(count > 0 && count < ProcessCapacity.count)
         precondition(count == 1 || owners[index] & Self.readOnly != 0)
+        if count == 1 { usage.shared += 1 }
         owners[index] = Self.readOnly | (count + 1)
     }
 
@@ -192,6 +196,7 @@ struct FrameAllocator {
     mutating func release(_ index: Int, pinned: Bool = false) {
         precondition(owners[index] > 0)
         if pinned { unpin(index) }
+        if owners[index] & ~Self.readOnly == 2 { usage.shared -= 1 }
         if sealed(index) {
             if shared(index) {
                 owners[index] -= 1

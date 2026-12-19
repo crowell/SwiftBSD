@@ -34,4 +34,44 @@ enum TopMemory {
 
     static var swapPagesIn: UInt64 { SwapDevice.pagesIn }
     static var swapPagesOut: UInt64 { SwapDevice.pagesOut }
+
+    struct Tasks {
+        var virtualPages: UInt64 = 0
+        private(set) var runnable: UInt16 = 0
+        private(set) var diskWait: UInt16 = 0
+        private(set) var sleeping: UInt16 = 0
+
+        mutating func thread(ready: Bool, priority: UInt8) {
+            // FreeBSD vm_meter.c classifies sleepers by PZERO (45).
+            if ready { runnable += 1 }
+            else if priority <= 45 { diskWait += 1 }
+            else { sleeping += 1 }
+        }
+    }
+
+    // The serialized scheduler publishes this immediately before a
+    // vm.vmtotal read. Other sysctls need no task or thread scan.
+    nonisolated(unsafe) static var tasks = Tasks()
+
+    // FreeBSD 15.2 sys/vmmeter.h, struct vmtotal. All live mappings
+    // are active here. A shared COW frame or read-only snapshot has
+    // resident backing until the last owner drops it. A private zero
+    // reservation does not own a share of the permanent zero page.
+    static func writeTotal(_ bytes: inout MutableSpan<UInt8>) {
+        let sample = unsafe tasks
+        let physical = usage
+        let resident = UInt64(physical.resident), shared = UInt64(physical.shared)
+        let freePages = UInt64(FrameAllocator.capacity - physical.resident)
+        // No thread sleeps for page allocation or process swap-in.
+        // t_pw, t_sw and the three padding fields therefore stay zero.
+        let queues = UInt64(sample.runnable) | UInt64(sample.diskWait) << 16 |
+                     UInt64(sample.sleeping) << 48
+        let words: InlineArray<11, UInt64> = [
+            sample.virtualPages, sample.virtualPages, resident, resident,
+            shared, shared, shared, shared, freePages, queues, 0
+        ]
+        for i in 0..<bytes.count {
+            bytes[i] = UInt8(truncatingIfNeeded: words[i / 8] >> (8 * (i % 8)))
+        }
+    }
 }

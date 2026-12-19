@@ -291,6 +291,45 @@ struct Scheduler {
     private var feedForward = SystemInfo.FeedForwardClock()
     #endif
 
+    private func sampleVMTotal(_ r: UserFrame, current: borrowing Task) {
+        // Only a value read of CTL_VM, VM_TOTAL needs this snapshot.
+        // SystemInfo handles size and metadata requests without a scan.
+        guard r.x2 != 0, r.x4 == 0 else { return }
+        if r.x8 == 202 {
+            guard r.x1 & 0xffff_ffff == 2,
+                  UserSpace.read(r.x0, 8, { $0.littleWord(at: 0) == (1 << 32 | 2) }) == true else { return }
+        } else {
+            guard r.x1 == 10 || r.x1 == 11,
+                  UserSpace.read(r.x0, r.x1, { $0.equals("vm.vmtotal") || $0.equals("vm.vmtotal.") }) == true
+            else { return }
+        }
+
+        // runSlice has removed the current task from slots. During
+        // RFSPAWN the borrower holds the current copy of the address map.
+        var sample = TopMemory.Tasks()
+        sample.virtualPages = current.process.memory.virtual / 4096
+        sample.thread(ready: true, priority: current.process.resources.scheduling.rank)
+        func add(_ state: State, priority: UInt8, lending: Bool) {
+            if case .ready = state, !lending { sample.thread(ready: true, priority: priority) }
+            else { sample.thread(ready: false, priority: priority) }
+        }
+        for i in 0..<slots.count {
+            guard let task = slots.span[i] else { continue }
+            if case .zombie = task.state { continue }
+            if !task.lendingVM { sample.virtualPages += task.process.memory.virtual / 4096 }
+            if !task.stopped {
+                add(task.state, priority: task.process.resources.scheduling.rank, lending: task.lendingVM)
+            }
+        }
+        for i in 0..<peerBound {
+            guard let peer = threads.span[i] else { continue }
+            let owner = Int(peer.pid) - 1
+            if slots.span[owner]?.stopped == true { continue }
+            add(peer.state, priority: peer.priority.rank, lending: slots.span[owner]?.lendingVM == true)
+        }
+        unsafe TopMemory.tasks = sample
+    }
+
     private mutating func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
         ProcessInfo.call(r, pathname: { pid in
             if pid == 0xffff_ffff || pid == current.process.pid { return current.process.info.image }
@@ -1847,6 +1886,7 @@ struct Scheduler {
             case 165:
                 result = Process.sysarch(&task.frame)
             case 202, 570:
+                sampleVMTotal(r, current: task)
                 if task.process.fs.fileGroup != 0 { publishFiles(task) }
                 if r.x8 == 202, let reply = processInfo(r, current: task) { result = reply }
                 else if task.process.jid != 0 { result = jails.sysctl(r, jid: task.process.jid) }
