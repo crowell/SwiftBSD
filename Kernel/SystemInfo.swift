@@ -1733,11 +1733,11 @@ struct SystemInfo {
         #endif
         case .pageBytes: return number(4096)
         case .pageCache: return number(0)
-        case .userWire: return number(TopMemory.userWired, 8)
+        case .userWire: return number(r.x2 == 0 ? 0 : TopMemory.userWired, 8)
         case .vmTotal: return reply(88) { TopMemory.writeTotal(&$0) }
         case .swapReserved:
             #if hasFeature(Embedded)
-            return number(UserSpace.reservedBytes, 8)
+            return number(r.x2 == 0 ? 0 : UserSpace.reservedBytes, 8)
             #else
             return number(UInt64(SwapDevice.used) * 4096, 8)
             #endif
