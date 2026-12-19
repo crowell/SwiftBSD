@@ -18,12 +18,42 @@ enum BootIdentity {
 
 private struct RootPartition: UFSWritableDevice {
     let sectors: UInt64
+    #if hasFeature(Embedded)
+    var independent = false
+    private static let cache = SMP.Gate()
+    private nonisolated(unsafe) static var epoch: UInt64 = 0
+    private nonisolated(unsafe) static var writers = 0
+    #endif
     #if !XFCE
     private nonisolated(unsafe) static var sectorsRead = NativeSectorCache()
     static var bufferBytes: UInt64 { unsafe sectorsRead.bufferBytes }
     #endif
 
     func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        #if hasFeature(Embedded)
+        if independent {
+            #if !XFCE
+            // A cache miss may straddle an invalidation. Publish the fill
+            // only when its entire read was outside every write interval.
+            var generation: UInt64?
+            if Self.cache.read({
+                if unsafe Self.writers == 0 { generation = unsafe Self.epoch }
+                return unsafe Self.sectorsRead.read(sector, into: &bytes)
+            }) { return true }
+            guard VirtioBlock.independentRead(sector, into: &bytes) else { return false }
+            if let generation {
+                Self.cache.write {
+                    if unsafe generation == Self.epoch {
+                        unsafe Self.sectorsRead.insert(sector, bytes.span)
+                    }
+                }
+            }
+            return true
+            #else
+            return VirtioBlock.independentRead(sector, into: &bytes)
+            #endif
+        }
+        #endif
         #if !XFCE
         guard VirtioBlock.attachRoot() != nil else { return false }
         if unsafe Self.sectorsRead.read(sector, into: &bytes) { return true }
@@ -36,6 +66,19 @@ private struct RootPartition: UFSWritableDevice {
     }
 
     func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
+        #if hasFeature(Embedded)
+        if independent {
+            #if !XFCE
+            Self.cache.write {
+                unsafe Self.writers += 1
+                unsafe Self.epoch &+= 1
+                unsafe Self.sectorsRead.invalidate(sector, count: bytes.count)
+            }
+            defer { Self.cache.write { unsafe Self.writers -= 1 } }
+            #endif
+            return VirtioBlock.independentWrite(sector, from: bytes)
+        }
+        #endif
         #if !XFCE
         // Invalidate before submission, including on a partial I/O failure.
         unsafe Self.sectorsRead.invalidate(sector, count: bytes.count)
@@ -43,7 +86,12 @@ private struct RootPartition: UFSWritableDevice {
         return VirtioBlock.writeRoot(sector, from: bytes)
     }
 
-    func flush() -> Bool { VirtioBlock.flushRoot() }
+    func flush() -> Bool {
+        #if hasFeature(Embedded)
+        if independent { return VirtioBlock.independentFlush() }
+        #endif
+        return VirtioBlock.flushRoot()
+    }
 }
 
 // One serialized VFS execution path, one root, no concurrent block requests.
@@ -582,7 +630,10 @@ extension NativeFiles {
     // Only the distribution installer replaces boot files. A second name
     // for a pinned binary must not bypass the immutable executable cache.
     static func editable(_ i: Int, directory: Bool, metadataOnly: Bool = false) -> Bool {
-        guard writable else { return false }
+        writable && editablePath(i, directory: directory, metadataOnly: metadataOnly)
+    }
+
+    private static func editablePath(_ i: Int, directory: Bool, metadataOnly: Bool) -> Bool {
         if !directory {
             guard let info = stat(i) else { return false }
             #if !XFCE
@@ -827,6 +878,236 @@ extension NativeFiles {
         #endif
         return n
     }
+
+    #if hasFeature(Embedded)
+    private typealias Root = UFS2<RootPartition>
+    struct Transfer {
+        let number: UInt64
+        let index: Int
+        let offset: UInt64
+        let count: Int
+        let generation: UInt64
+        let size: UInt64
+    }
+
+    // Under the metadata ticket. Only existing, single-link extents are
+    // writable here. Allocation and namespace operations need the writer.
+    static func claim(_ i: Int, incarnation id: UInt64, cpu: Int, position: Int, length: Int,
+                      writing: Bool) -> Transfer? {
+        guard let info = stat(i), position >= 0, info.size > 256,
+              info.size <= Int.max, writing || position < Int(info.size), id != 0, incarnation(i) == id,
+              info.mode & 0o170000 == 0o100000, VirtioBlock.independentRoot,
+              !PosixSHM.access({ $0.hasNative(info.inode) }) else { return nil }
+        #if !XFCE
+        if retired(i) { return nil }
+        #endif
+        let count = writing ? length : min(length, Int(info.size) - position)
+        if writing {
+            guard unsafe readWrite, info.links == 1, position <= Int.max - count,
+                  editablePath(i, directory: false, metadataOnly: false) else { return nil }
+        }
+        guard SMP.claim(.native(info.inode), cpu: cpu) else { return nil }
+        return unsafe Transfer(number: info.inode, index: i, offset: UInt64(position),
+                               count: count, generation: entries[i - first].generation, size: info.size)
+    }
+
+    // A single mounted volume. Only operations which change UFS allocation
+    // or append to the pool's single ZIL need its exclusive grant.
+    private static let volume = SMP.Gate()
+
+    static func transfer(_ t: Transfer, cpu: Int, vm: Int, address: UInt64, writing: Bool) -> ResultCode? {
+        guard let fs = unsafe ufs?.usingQueue({ $0.independent = true }) else {
+            return zfsTransfer(t, vm: vm, address: address, writing: writing)
+        }
+        let count = UInt64(t.count)
+        let existing = t.offset % 512 == 0 && count % 512 == 0 &&
+            count <= fs.blockSize - t.offset % fs.blockSize && t.offset + count <= t.size
+        if writing && !existing {
+            return volume.write {
+                transferUFS(fs, t, cpu: cpu, vm: vm, address: address, writing: true, allocate: true)
+            }
+        }
+        return volume.read {
+            transferUFS(fs, t, cpu: cpu, vm: vm, address: address, writing: writing, allocate: false)
+        }
+    }
+
+    private static func transferUFS(_ fs: Root, _ t: Transfer, cpu: Int, vm: Int, address: UInt64,
+                                    writing: Bool, allocate: Bool) -> ResultCode? {
+        guard let file = fs.stat(t.number - (1 << 32)), file.generation == t.generation, file.regular,
+              file.size == t.size else { return .error(5) }
+        if !writing {
+            var count: Int?
+            guard UserSpace.residentOutput(vm, address, t.count, { bytes in
+                SMP.started(.fileRead)
+                count = fs.read(file, offset: t.offset, into: &bytes)
+                SMP.finished(.fileRead)
+            }) else { return nil }
+            guard let count else { return .error(5) }
+            return .value(UInt64(count))
+        }
+        guard SMP.metadata({ unsafe readWrite }) else { return .error(5) }
+        var outcome = Root.SectorPairResult.unavailable
+        guard UserSpace.residentInput(vm, address, t.count, { bytes in
+            if allocate {
+                outcome = fs.write(file, offset: t.offset, from: bytes, now: now) == t.count ?
+                    .committed : .failed
+            } else {
+                outcome = overwrite(fs, cpu, .init(file: file, offset: t.offset, count: UInt64(t.count)), bytes)
+            }
+        }) else { return nil }
+        switch outcome {
+        case .unavailable: return nil
+        case .failed:
+            if allocate && !fs.writable() { SMP.metadata { unsafe readWrite = false } }
+            return .error(5)
+        case .committed:
+            guard let updated = fs.stat(file.inode), updated.generation == t.generation else {
+                SMP.metadata { unsafe readWrite = false }
+                return .error(5)
+            }
+            SMP.metadata {
+                let parent = unsafe entries[t.index - first].file!.parent
+                unsafe entries[t.index - first].file = metadata(updated, parent)
+            }
+            return .value(UInt64(t.count))
+        }
+    }
+
+    // OpenZFS readers need independent mutable node caches but may share
+    // a frozen replay index. No pool append, rotation or index reclamation
+    // can occur during the read grant. Never retain a path into the registry.
+    @inline(never)
+    private static func zfsTransfer(_ t: Transfer, vm: Int, address: UInt64, writing: Bool) -> ResultCode? {
+        var storage = InlineArray<1024, UInt8>(repeating: 0)
+        guard let length = SMP.metadata({
+            path(t.index) { name in
+                for i in 0..<name.count { storage[i] = name[i] }
+                return name.count
+            }
+        }) else { return .error(5) }
+        let name = storage.span.extracting(0..<length)
+        if !writing {
+            return volume.read {
+                guard var view = unsafe pool,
+                      let file = view.info(name, read: VirtioBlock.independentRead),
+                      file.object + (1 << 48) == t.number, file.size == t.size else { return .error(5) }
+                var count: Int?
+                guard UserSpace.residentOutput(vm, address, t.count, { bytes in
+                    SMP.started(.fileRead)
+                    count = view.read(file, offset: t.offset, into: &bytes, read: VirtioBlock.independentRead)
+                    SMP.finished(.fileRead)
+                }) else { return nil }
+                guard let count else { return .error(5) }
+                return .value(UInt64(count))
+            }
+        }
+        return volume.write {
+            guard SMP.metadata({ unsafe readWrite }),
+                  let file = unsafe pool?.info(name, read: VirtioBlock.independentRead),
+                  file.object + (1 << 48) == t.number, file.size == t.size else { return .error(5) }
+            var count: Int?
+            guard UserSpace.residentInput(vm, address, t.count, { bytes in
+                count = unsafe pool?.writeSome(file, offset: t.offset, from: bytes,
+                    read: VirtioBlock.independentRead, write: VirtioBlock.independentWrite,
+                    flush: VirtioBlock.independentFlush)
+            }) else { return nil }
+            guard let count else { return .error(5) }
+            guard let updated = unsafe pool?.info(name, read: VirtioBlock.independentRead),
+                  updated.object == file.object else {
+                SMP.metadata { unsafe readWrite = false }
+                return .error(5)
+            }
+            SMP.metadata {
+                let parent = unsafe entries[t.index - first].file!.parent
+                unsafe entries[t.index - first].file = metadata(updated, parent)
+            }
+            return .value(UInt64(count))
+        }
+    }
+
+    // All participants hold a shared directory grant and their own inode.
+    // No participant can be descheduled or require a writer to make progress.
+    // A coordinator only shares sector numbers. The user span stays on the
+    // originating CPU through completion and the last clean-marker flush.
+    private enum Phase {
+        case waiting, ready(UInt64), done(Bool), committed, failed
+    }
+    private static let batch = SMP.Ticket()
+    nonisolated(unsafe) private static var offers = Root.Overwrites(repeating: nil)
+    nonisolated(unsafe) private static var phases = InlineArray<4, Phase>(repeating: .waiting)
+    nonisolated(unsafe) private static var coordinating = false
+    nonisolated(unsafe) private static var poisoned = false
+
+    private static func overwrite(_ fs: Root, _ cpu: Int, _ request: Root.Overwrite,
+                                  _ data: Span<UInt8>) -> Root.SectorPairResult {
+        batch {
+            unsafe offers[cpu] = request
+            unsafe phases[cpu] = .waiting
+        }
+        while true {
+            var leader = false
+            let state: Phase = batch {
+                let phase = unsafe phases[cpu]
+                if case .waiting = phase {
+                    if unsafe poisoned {
+                        unsafe offers[cpu] = nil
+                        return .failed
+                    }
+                    if unsafe !coordinating {
+                        unsafe coordinating = true
+                        leader = true
+                    }
+                }
+                return phase
+            }
+            if leader { break }
+            switch state {
+            case .ready(let sector):
+                let ok = fs.writePayload(sector, data)
+                batch { unsafe phases[cpu] = .done(ok) }
+            case .committed: return .committed
+            case .failed: return .failed
+            default:
+                // A polling follower must not monopolize the ticket while
+                // the coordinator is checking allocation or waiting for I/O.
+                for _ in 0..<32 { smp_relax() }
+            }
+        }
+        var members = Root.Sectors(repeating: 0)
+        let result = fs.overwriteBatch(leader: cpu, first: request, now: now, gather: {
+            batch { unsafe offers }
+        }, transfer: { sectors in
+            members = sectors
+            batch {
+                for i in 0..<4 where i != cpu && sectors[i] != 0 {
+                    unsafe phases[i] = .ready(sectors[i])
+                }
+            }
+            var ok = fs.writePayload(sectors[cpu], data)
+            for i in 0..<4 where i != cpu && sectors[i] != 0 {
+                while true {
+                    if case .done(let success) = batch({ unsafe phases[i] }) {
+                        if !success { ok = false }
+                        break
+                    }
+                    for _ in 0..<16 { smp_relax() }
+                }
+            }
+            return ok
+        })
+        if result == .failed { SMP.metadata { unsafe readWrite = false } }
+        batch {
+            if result == .failed { unsafe poisoned = true }
+            for i in 0..<4 where members[i] != 0 || i == cpu {
+                unsafe offers[i] = nil
+                unsafe phases[i] = result == .committed ? .committed : .failed
+            }
+            unsafe coordinating = false
+        }
+        return result
+    }
+    #endif
 
     enum PairedSectorResult { case unavailable, committed, failed }
 

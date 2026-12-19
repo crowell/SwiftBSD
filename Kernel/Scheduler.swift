@@ -3021,6 +3021,9 @@ struct Scheduler {
             return .value(result)
         }
         guard !ThreadHandle.observesRegularFile() else { return nil }
+        #if NATIVE_DISK && !MAC_BIBA
+        if let result = entry.task.process.fs.concurrentNative(frame, cpu: cpu, vm: vm) { return result }
+        #endif
         return entry.task.process.fs.concurrentIO(frame, cpu: cpu, vm: vm,
                                                    allowChannels: !ThreadHandle.hasWaiters).map { .value($0) }
     }

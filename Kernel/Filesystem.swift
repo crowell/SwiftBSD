@@ -5581,6 +5581,39 @@ struct Filesystem {
     }
 
     #if hasFeature(Embedded)
+    #if NATIVE_DISK && !MAC_BIBA
+    func concurrentNative(_ r: UserFrame, cpu: Int, vm: Int) -> ResultCode? {
+        guard r.x8 == 3 || r.x8 == 4 || r.x8 == 475 || r.x8 == 476,
+              fileGroup == 0, r.x0 < descriptors.count, let handle = descriptors[Int(r.x0)],
+              r.x2 > 0, r.x2 <= 131072 else { return nil }
+        let writing = r.x8 == 4 || r.x8 == 476
+        let positioned = r.x8 >= 475
+        if positioned && r.x3 > Int.max { return nil }
+        let slot = handle.slot
+        let t: NativeFiles.Transfer? = SMP.metadata {
+            Table.access { table in
+                guard let file = table.files[slot], case .base(let i) = file.node,
+                      table.notify.active == 0, !file.pathOnly, file.fifo == nil,
+                      writing ? file.flags & 3 != 0 && file.flags & 8 == 0 : file.readable
+                else { return nil }
+                let offset = positioned ? Int(r.x3) : file.offset
+                guard offset >= 0, !writing || UInt64(offset) + r.x2 <= fileSize.bytes else { return nil }
+                return NativeFiles.claim(i, incarnation: file.nativeIncarnation, cpu: cpu,
+                                         position: offset, length: Int(r.x2), writing: writing)
+            }
+        }
+        guard let t else { return nil }
+        let result = NativeFiles.transfer(t, cpu: cpu, vm: vm, address: r.x1, writing: writing)
+        SMP.metadata {
+            if !positioned, case .value(let n) = result {
+                Table.access { $0.files[slot]!.offset = Int(t.offset + n) }
+            }
+            SMP.release(.native(t.number), cpu: cpu)
+        }
+        return result
+    }
+    #endif
+
     private struct Transfer {
         let inode, offset, payload, count: Int
     }

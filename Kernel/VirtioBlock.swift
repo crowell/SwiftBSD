@@ -357,7 +357,7 @@ enum VirtioBlock {
         while true {
             for _ in 0..<1024 {
                 if let result = ring({ reap(cpu) }) { return result }
-                virtio_pause()
+                for _ in 0..<8 { virtio_pause() }
             }
             let now = clock_ticks()
             stalled = now == last || limit == 0 ? stalled + 1 : 0

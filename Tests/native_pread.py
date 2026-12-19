@@ -64,6 +64,15 @@ def reference(args, work, media, runtime, token, *, prepare):
     if args.fs == "ufs":
         script += "umount /mnt\n"
     elif prepare:
+        if args.probe_mode == "smp":
+            # The synchronous workload can leave a large OpenZFS log
+            # block. Reimport and seed the same small head as bsdinstall.
+            script += "zpool export zroot\n" + ZFS
+            script += """tmp="$(mktemp /mnt/.swiftbsd-log.XXXXXX)"
+echo renew > "$tmp"
+fsync "$tmp"
+rm "$tmp"
+"""
         script += "zpool export zroot\n"
     else:
         script += SCRUB
@@ -119,6 +128,8 @@ def swiftbsd(args, work, runtime, token):
         def wait(marker, start=0, timeout=180):
             deadline = time.monotonic() + timeout
             while data.find(marker, start) < 0:
+                if b"read/write" in marker and b"read-only)" in data[start:]:
+                    raise RuntimeError(f"SwiftBSD mounted the test root read-only: {log}")
                 if time.monotonic() > deadline or len(data) > 4 << 20:
                     raise RuntimeError(f"SwiftBSD missing {marker!r}: {log}")
                 if not select.select([guest.stdout], [], [], 1)[0]:
@@ -143,7 +154,7 @@ def swiftbsd(args, work, runtime, token):
             send("root")
             mode = " core" if args.core_only and args.probe_mode == "pread" else ""
             if args.probe_mode == "smp":
-                mode = " swift"
+                mode = f" swift-{args.fs}"
             label = args.probe_mode.upper().replace("-", "")
             result = send(f"(cd /root/native-pread-{token} && ./probe{mode}) && echo {label}-''OK")
             if args.success_marker not in result or f"{label}-OK".encode() not in result:
@@ -152,6 +163,11 @@ def swiftbsd(args, work, runtime, token):
                 raise RuntimeError(f"No native AP execution: {log}")
             if args.probe_mode == "smp":
                 report_smp(result, args.cpus, "SwiftBSD")
+                if args.cpus > 1 and not args.allow_serial_baseline:
+                    flags = re.search(rb"^native-smp overlap=(\d+)$", result, re.M)
+                    if not flags:
+                        raise RuntimeError("missing overlap evidence")
+                    print("SwiftBSD overlap mask", int(flags[1]), flush=True)
             if args.expect_pair_marker and b"UFS paired sector write committed" not in result:
                 raise RuntimeError(f"UFS pair path was not executed: {log}")
             if args.pkg_archive:

@@ -98,6 +98,36 @@ worker(int id, enum phase phase, int ready, int gate, int report)
     CHECK(write(report, interval, sizeof(interval)) == sizeof(interval));
     CHECK(lseek(fd, 0, SEEK_CUR) == 0);
     CHECK(pread(fd, buf, chunk, 0) == chunk && !memcmp(buf, data, chunk));
+    if (phase == store) {
+        // Exercise shared description offsets and partial sectors outside
+        // the timed region. Leave the bytes unchanged for cold verification.
+        int other = dup(fd);
+        CHECK(other >= 0 && lseek(fd, 7, SEEK_SET) == 7);
+        CHECK(write(other, data + 7, chunk - 17) == chunk - 17);
+        CHECK(lseek(fd, 0, SEEK_CUR) == chunk - 10);
+        CHECK(lseek(other, 0, SEEK_SET) == 0 && read(fd, buf, chunk) == chunk);
+        CHECK(lseek(other, 0, SEEK_CUR) == chunk && !memcmp(buf, data, chunk));
+        CHECK(write(fd, data, 512) == 512);
+        struct stat st;
+        CHECK(fstat(other, &st) == 0 && st.st_size == chunk + 512);
+        CHECK(pread(other, buf, 512, chunk) == 512 && !memcmp(data, buf, 512));
+        CHECK(ftruncate(fd, chunk) == 0 && fsync(fd) == 0 && close(other) == 0);
+    }
+    // A forked read-only alias must not become writable through an
+    // independent promotion in the child.
+    if (phase == map) {
+        CHECK(mprotect(p, arena, PROT_READ) == 0);
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            CHECK(mprotect(p, arena, PROT_READ | PROT_WRITE) == 0);
+            p[0] = 99;
+            _exit(p[0] == 99 ? 0 : 1);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+        CHECK(*(volatile unsigned char *)p == id + 1);
+    }
     CHECK(munmap(p, arena) == 0 && close(fd) == 0);
     _exit(0);
 }
@@ -163,7 +193,10 @@ main(int argc, char **argv)
         len = sizeof(overlap);
         CHECK(sysctlbyname("kern.swiftbsd.smp_overlap", &overlap, &len, NULL, 0) == 0);
         printf("native-smp overlap=%u\n", overlap);
-        CHECK(len == sizeof(overlap) && (overlap & 1) != 0);
+        unsigned required = 1 | 8 | 16;  // VM, VM with I/O, two file reads
+        if (!strcmp(argv[1], "swift-ufs")) required |= 4;  // concurrent write heads
+        else required |= 2;  // ZIL appends are ordered, reads can overlap
+        CHECK(len == sizeof(overlap) && (overlap & required) == required);
     }
 #endif
     puts("Native SMP passed");

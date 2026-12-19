@@ -163,7 +163,9 @@ struct ZFSIntent {
             #if NATIVE_DISK
             if runtime {
                 let required = (end + 4095) / 4096
-                return required <= pages.count || pages.resize(required)
+                // A ZIL appender may now run beside a private VM edit.
+                // Only growth of the replay index consumes physical pages.
+                return required <= pages.count || SMP.framePool { pages.resize(required) }
             }
             #endif
             return true

@@ -105,6 +105,27 @@ extension SMP {
         }
     }
 
+    // For an object with concurrent readers and ordered publication.
+    // A reader never reacquires the turnstile to leave. A queued writer
+    // can therefore close admission and wait for existing readers.
+    struct Gate: ~Copyable, Sendable {
+        private let turn = Ticket()
+        private let readers = Atomic<Int>(0)
+
+        borrowing func read<T>(_ body: () -> T) -> T {
+            turn { _ = readers.wrappingAdd(1, ordering: .acquiringAndReleasing) }
+            defer { _ = readers.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
+            return body()
+        }
+
+        borrowing func write<T>(_ body: () -> T) -> T {
+            turn {
+                while readers.load(ordering: .acquiring) != 0 { smp_relax() }
+                return body()
+            }
+        }
+    }
+
     static let metadata = Ticket()
     static let framePool = Ticket()
 
@@ -115,14 +136,14 @@ extension SMP {
     static var observedOverlap: UInt64 { UInt64(overlap.load(ordering: .relaxed)) }
 
     enum Work: UInt {
-        case translations = 1, diskRead = 16, diskWrite = 256
+        case translations = 1, diskRead = 16, diskWrite = 256, fileRead = 4096
     }
 
     static func started(_ work: Work) {
         let n = active.wrappingAdd(work.rawValue, ordering: .acquiringAndReleasing).oldValue
         var flags: UInt = 0
         if n & (15 * work.rawValue) != 0 {
-            flags = work == .translations ? 1 : work == .diskRead ? 2 : 4
+            flags = work == .translations ? 1 : work == .diskRead ? 2 : work == .diskWrite ? 4 : 16
         }
         if work == .translations ? n >= 16 : n & 15 != 0 { flags |= 8 }
         if flags != 0 && overlap.load(ordering: .relaxed) & flags != flags {
@@ -138,6 +159,7 @@ extension SMP {
     // operation redispatches before changing offsets or queue state.
     enum Object: Equatable {
         case inode(Int)
+        case native(UInt64)
         case pair(Int)
     }
     private nonisolated(unsafe) static var owners = InlineArray<4, Object?>(repeating: nil)
