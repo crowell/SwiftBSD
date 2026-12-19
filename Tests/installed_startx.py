@@ -45,7 +45,8 @@ def scanout(session):
 
 
 def ready(c, check, label, *, painting=False):
-    deadline = min(c.session.deadline, time.monotonic() + 240)
+    # TCG can spend several minutes loading the full Xfce package graph.
+    deadline = min(c.session.deadline, time.monotonic() + (600 if painting else 240))
     while time.monotonic() < deadline:
         # On a single emulated CPU, polling Xorg during startup competes
         # with the session. Wait for more than the console palette.
@@ -138,7 +139,7 @@ def test(args):
         raise ValueError(f"Refusing to overwrite existing capture {args.capture}")
     qemu, fw, accel = boot.runtime(args.arch, firmware=os.getenv("QEMU_FIRMWARE"), accel=args.accel)
     command = boot.boot_command(args.arch, qemu, fw, disk, accel, writable=True, graphics=True,
-                                controller=args.controller)
+                                controller=args.controller, usb=args.usb)
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
 
@@ -155,6 +156,8 @@ def test(args):
         guest = stack.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
         session = Session(guest, work, work / "console.log")
+        if accel == "tcg":
+            session.deadline = start + (1800 if args.repeat else 1000)
         c = Console(session, reader, sender, start)
         try:
             exercise(c, args.fs, args.capture, args.repeat)
@@ -179,6 +182,7 @@ if __name__ == "__main__":
     parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
     parser.add_argument("--accel", choices=("hvf", "tcg"))
     parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio")
+    parser.add_argument("--usb", choices=("utm", "xhci"), help="exercise USB without PS/2 or VirtIO input")
     parser.add_argument("--repeat", action="store_true", help="log out and run startx a second time")
     parser.add_argument("--capture", type=Path, help="save a new PPM screenshot of Xfce Terminal")
     parser.add_argument("image", type=Path)
