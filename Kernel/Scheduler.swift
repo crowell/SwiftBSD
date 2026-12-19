@@ -105,6 +105,7 @@ struct Scheduler {
         var workerAffinity: UInt8 {
             guard case .ready = state, !retry, !stopped, !traced,
                   !lendingVM, borrowedVM == nil, cpu.pending == nil, !cpu.retryFault,
+                  !debug.resumeEntry, !debug.resumeSignal,
                   sending == nil, !extended.deferredClear, interruptedSleep == 0,
                   virtualAlarm.deadline == nil, profileAlarm.deadline == nil,
                   !process.resources.profiling, !process.resources.scheduling.realtime,
@@ -1520,10 +1521,10 @@ struct Scheduler {
         let began = since
         var parked: UInt64 = 0
         let initialThread = task.tid
-        let savedExit = task.cpu.pending != nil
+        let savedExit = task.cpu.pending != nil || task.debug.resumeEntry
         var yielded = false
         defer {
-            // A signal can arrive after a worker traps but before its
+            // A signal can arrive after a worker trap or trace stop, before its
             // saved syscall runs. Re-check it after that syscall installs
             // its wait, just as if the signal had arrived one step later.
             if savedExit && task.tid == initialThread && task.process.signals.ready {
