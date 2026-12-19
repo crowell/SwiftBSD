@@ -589,6 +589,7 @@ struct SystemInfo {
         case openFiles
         case disks
         case nodeVm
+        case vmTotal
         case loadavg
         case swapTotal
         case swapCount
@@ -818,6 +819,7 @@ struct SystemInfo {
             case .openFiles: body(0x001_445, "kern.openfiles", "Allocated open file descriptions")
             case .disks: body(0x001_446, "kern.disks", "Attached block device names")
             case .nodeVm: body(0x002, "vm", "Virtual memory")
+            case .vmTotal: body(0x002_001, "vm.vmtotal", "Virtual memory totals and scheduler queues")
             case .loadavg: body(0x002_002, "vm.loadavg", "Load averages over 1, 5 and 15 minutes")
             case .swapTotal: body(0x002_400, "vm.swap_total", "Configured swap space in bytes")
             case .swapCount: body(0x002_401, "vm.nswapdev", "Number of swap devices")
@@ -1120,6 +1122,7 @@ struct SystemInfo {
             case .bufspace: body(7, "L")
             case .swapMax: body(8, "LU")
             case .clockrate: body(5, "S,clockinfo")
+            case .vmTotal: body(5, "S,vmtotal")
             case .loadavg: body(5, "S,loadavg")
             case .swapCount, .dmmax, .lastPID, .fscale: body(2, "I")
             case .ifoffEnabled, .ifoffLoop, .ifoffOther, .ifoffBPF: body(2, "I")
@@ -1381,7 +1384,13 @@ struct SystemInfo {
         case .pageBytes: return number(4096)
         case .pageCache: return number(0)
         case .userWire: return number(TopMemory.userWired, 8)
-        case .swapReserved: return number(UInt64(SwapDevice.used) * 4096, 8)
+        case .vmTotal: return reply(88) { TopMemory.writeTotal(&$0) }
+        case .swapReserved:
+            #if hasFeature(Embedded)
+            return number(UserSpace.reservedBytes, 8)
+            #else
+            return number(UInt64(SwapDevice.used) * 4096, 8)
+            #endif
         case .mac, .ifoff: return .error(21) // nodes used by libc mac_is_present
         case .ifoffEnabled, .ifoffLoop, .ifoffOther, .ifoffBPF:
             guard var policy = MACInterface.active else { return .error(2) }

@@ -92,7 +92,7 @@ struct SystemInfoTests {
         for (key, length) in [
             ("kern.ccpu", 4), ("kern.lastpid", 4), ("kern.fscale", 4),
             ("kern.cp_time", 40), ("kern.cp_times", 40), ("kern.clockrate", 20),
-            ("kern.smp.maxcpus", 4), ("vm.loadavg", 24), ("vfs.bufspace", 8),
+            ("kern.smp.maxcpus", 4), ("vm.loadavg", 24), ("vm.vmtotal", 88), ("vm.swap_reserved", 8), ("vfs.bufspace", 8),
             ("vm.stats.vm.v_active_count", 4), ("vm.stats.vm.v_inactive_count", 4),
             ("vm.stats.vm.v_laundry_count", 4), ("vm.stats.vm.v_wire_count", 4),
             ("vm.stats.vm.v_free_count", 4), ("vm.stats.vm.v_page_count", 4),

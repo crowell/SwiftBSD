@@ -2931,7 +2931,39 @@ enum UserSpace {
         return actual <= maximum - pages
     }
 
+    // vm.swap_reserved measures commitments, including untouched zero
+    // pages and private COW copies, rather than just occupied swap slots.
+    // Each address space owes its own backing after a fork. Exclude
+    // shared device aliases, immutable file text and unfunded guard pages.
+    static var reservedBytes: UInt64 {
+        var pages: UInt64 = 0
+        func include(_ start: UInt64, _ count: UInt64) {
+            for i in 0..<count {
+                let leaf = start + i * 8
+                let backing = RAM.get(leaf + tableBytes)
+                if backing == 0 { continue }
+                let pa = backing & addressMask
+                if backing & (anonymous | heap) != 0 || pa == zeroPage || onSwap(pa) {
+                    pages += 1
+                } else if charged(backing) {
+                    let bits = RAM.get(leaf)
+                    if permits(bits, writing: true) || bits & copyOnWrite != 0 { pages += 1 }
+                }
+            }
+        }
+        for i in 0..<Int(pidMax) {
+            let table = base(i)
+            if !hasTables(table) { continue }
+            include(table, pageCount(table))
+            #if XFCE && PACKAGES
+            eachPair(table) { pair, _ in include(pair, 512) }
+            #endif
+        }
+        return pages * page
+    }
+
     static var userWiredPages: UInt64 {
+        if unsafe frames.wireUpperBound == 0 { return 0 }
         var actual: UInt64 = 0
         for i in 0..<Int(pidMax) {
             let table = base(i)
