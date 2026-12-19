@@ -3,12 +3,24 @@
 // never share a DMA buffer. The kernel keeps all packet parsing off the DMA
 // region and gives a descriptor back only after copying its completed frame.
 struct NetworkDriver {
+    #if arch(x86_64) && NATIVE_DISK && !XFCE
+    private var intel = IntelE1000()
+    var usingE1000: Bool { intel.attached }
+    #endif
     private var device = VirtioDevice()
     private var rx = VirtQueue()
     private var tx = VirtQueue()
     private var busy = InlineArray<256, Bool>(repeating: false)
     private(set) var mac: UInt64 = 0
     private(set) var online = false
+
+    mutating func markOffline() {
+        #if arch(x86_64) && NATIVE_DISK && !XFCE
+        if intel.attached { intel.stop() }
+        #endif
+        device.stop()
+        online = false
+    }
 
     private static let header = 10
     private static func buffer(_ id: UInt16, tx: Bool) -> UInt64 {
@@ -17,8 +29,17 @@ struct NetworkDriver {
 
     mutating func start() -> Bool {
         let address: UInt32 = 1 << 5 // VIRTIO_NET_F_MAC
-        guard device.open(kind: .network, supported: address, required: address),
-              rx.setup(device, index: 0, dma: VirtioDMA.network),
+        guard device.open(kind: .network, supported: address, required: address) else {
+            #if arch(x86_64) && NATIVE_DISK && !XFCE
+            guard let physical = intel.start() else { return false }
+            mac = physical
+            online = true
+            return true
+            #else
+            return false
+            #endif
+        }
+        guard rx.setup(device, index: 0, dma: VirtioDMA.network),
               tx.setup(device, index: 1, dma: VirtioDMA.network + 65536),
               rx.count > 0, rx.count <= 256, tx.count > 0, tx.count <= 256 else { return false }
         for i in UInt32(0)..<6 { mac = mac << 8 | UInt64(device.configByte(i)) }
@@ -34,6 +55,9 @@ struct NetworkDriver {
     }
 
     mutating func receive(_ packet: inout NetworkFrame) -> Bool {
+        #if arch(x86_64) && NATIVE_DISK && !XFCE
+        if intel.attached { return online && intel.receive(&packet) }
+        #endif
         guard online, let completion = rx.pop() else {
             if rx.failed { online = false }
             return false
@@ -56,10 +80,19 @@ struct NetworkDriver {
 
     // Each descriptor is already published. Notify the device once for
     // all buffers returned during this bounded receive pass.
-    func replenish() { if online { rx.notify(device) } }
+    func replenish() {
+        guard online else { return }
+        #if arch(x86_64) && NATIVE_DISK && !XFCE
+        if intel.attached { intel.replenish(); return }
+        #endif
+        rx.notify(device)
+    }
 
     mutating func transmit(_ packet: NetworkFrame) -> Bool {
         guard online, packet.count >= 14, packet.count <= packet.bytes.count else { return false }
+        #if arch(x86_64) && NATIVE_DISK && !XFCE
+        if intel.attached { return intel.transmit(packet) }
+        #endif
         while let completion = tx.pop() {
             guard completion.id < tx.count, busy[Int(completion.id)] else { online = false; return false }
             busy[Int(completion.id)] = false

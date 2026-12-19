@@ -310,6 +310,24 @@ enum UserSpace {
         RAM.read(0x1600_6000, 128) { IntelDiskPath($0) }
     }
 
+    #if NETWORK && !XFCE
+    // An E1000 has a 128 KiB BAR0. Only the first six pages contain
+    // registers we use. They occupy a private UC/NX window immediately
+    // after the storage slot in the supervisor-only APIC directory.
+    static func mapEthernet(_ bar: UInt32) -> UInt64? {
+        guard bar >= 0x8000_0000, bar < 0xfec0_0000, bar & 0x1ffff == 0 else { return nil }
+        let window = IntelDiskPath.window + block
+        let leaf: UInt64 = 0x1600_8000
+        let slot = scratch + ((window / block) & 511) * 8
+        guard RAM.get(slot) == 0 else { return nil }
+        RAM.zero(leaf, page)
+        for i in UInt64(0)..<6 { RAM.set(leaf + i * 8, (UInt64(bar) + i * page) | nx | 0x1b) }
+        RAM.set(slot, leaf | nx | 3)
+        flush_tlb()
+        return window
+    }
+    #endif
+
     // One supervisor-only UC/NX leaf table follows the bootstrap handoff.
     // Share the LAPIC directory, beyond the optional 64 MiB GOP window.
     private static func mapStorage(_ directory: UInt64) {
