@@ -650,7 +650,12 @@ struct Process {
             #if arch(x86_64)
             let readFault = esr == 0x8000_0000_0000_050e
             #else
-            let readFault = (esr >> 26) & 0x3f == 0x24 && esr & 0x7ff == 0xf
+            // Cache maintenance needs read access even when ESR.WnR is set.
+            // Firefox touches lazily backed pages with a cache operation,
+            // reporting a level-3 permission fault with CM and WnR set.
+            let syndrome = esr & 0x7ff
+            let readFault = (esr >> 26) & 0x3f == 0x24 &&
+                (syndrome == 0xf || syndrome & 0x7bf == 0x10f)
             #endif
             if readFault && UserSpace.faultZeroRead(r.far) { return .retry }
             #endif
