@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise stock startx on a powered-off native disk after pkg install xorg xfce.
 
-python3 -B Tests/installed_startx.py --arch arm64 --fs ufs --accel hvf --cpus 4 disk.raw
+python3 -B Tests/installed_startx.py --arch arm64 --fs ufs --accel hvf --cpus 4 --usb utm disk.raw
 python3 -B Tests/installed_startx.py --arch amd64 --fs ufs --controller ahci disk.qcow2
 
 Use a fresh root account with the installer dotfiles and default keyboard
@@ -65,6 +65,12 @@ def ready(c, check, label, *, painting=False):
     raise TimeoutError(f"waiting for {label}")
 
 
+def focused(c, tree, app):
+    active = c.run("xprop -root _NET_ACTIVE_WINDOW", quiet=True)
+    match = re.search(rb'window id # (0x[0-9a-f]+)', active)
+    return match and re.search(rb"\b" + match[1] + rb' .*"' + app + rb'"\)', tree)
+
+
 def usb_pointers(c):
     session = c.session
     devices = session.send("query-mice")
@@ -116,6 +122,30 @@ def usb_pointers(c):
                 raise RuntimeError(f"Incorrect {event!r} at x={target}: {events!r}")
     c.run('kill "$probe"')
     print("PASS Xorg USB tablet, captured mouse and tablet resynchronization", flush=True)
+
+    # Use the stock panel launch path, including the extra fork for
+    # libgtop_server2. Select the penultimate item so different package
+    # categories and font sizes do not shift the target.
+    for down in (False, True, False):
+        pointer("abs", 40 * 32768 // width, 13 * 32768 // height, down)
+    ready(c, lambda tree: re.search(rb'"Xfce4-panel"\)\s+\d{3,}x\d{3,}\+', tree),
+          "Applications menu")
+    for key in ("end", "up", "ret"):
+        session.send("send-key", keys=[dict(type="qcode", data=key)], **{"hold-time": 100})
+        time.sleep(.25)
+
+    # A deadlock during startup already creates a 10x10 hidden window.
+    # Require the focused dialog and a successful helper handshake.
+    def about(tree):
+        return (re.search(rb'"Xfce4-about"\)\s+\d{3,}x\d{3,}\+', tree) and
+                focused(c, tree, b"Xfce4-about"))
+
+    ready(c, about, "About Xfce dialog")
+    session.send("send-key", keys=[dict(type="qcode", data=k) for k in ("alt", "f4")],
+                 **{"hold-time": 120})
+    ready(c, lambda tree: b'"Xfce4-about"' not in tree and b'"Xfce4-panel"' in tree,
+          "About Xfce exit")
+    print("PASS Applications menu, About Xfce and dialog close", flush=True)
 
 
 def exercise(c, fs, capture, repeat, pointers, cpus=1):
@@ -171,9 +201,7 @@ def launch(c, capture, pointers=False):
                  **{"hold-time": 120})
 
     def terminal(tree):
-        active = c.run("xprop -root _NET_ACTIVE_WINDOW", quiet=True)
-        match = re.search(rb'window id # (0x[0-9a-f]+)', active)
-        if not match or not re.search(rb"\b" + match[1] + rb' .*"Xfce4-terminal"\)', tree):
+        if not focused(c, tree, b"Xfce4-terminal"):
             return False
         processes = c.run("ps -axo pid,ppid,comm", quiet=True)
         owner = re.search(rb"(?m)^ *([0-9]+) +[0-9]+ +xfce4-terminal *$", processes)
@@ -247,7 +275,7 @@ if __name__ == "__main__":
     parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
     parser.add_argument("--accel", choices=("hvf", "tcg"))
     parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio")
-    parser.add_argument("--usb", choices=("utm", "xhci"), help="exercise USB without PS/2 or VirtIO input")
+    parser.add_argument("--usb", choices=("utm", "xhci"), help="exercise USB and launch About Xfce from Applications")
     parser.add_argument("--repeat", action="store_true", help="log out and run startx a second time")
     parser.add_argument("--capture", type=Path, help="save a new PPM screenshot of Xfce Terminal")
     parser.add_argument("image", type=Path)
