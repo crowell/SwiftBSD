@@ -1111,6 +1111,78 @@ enum UserSpace {
         return true
     }
 
+    // Read a small resident private buffer using the selected process's
+    // leaves, without consulting the boot CPU's mutable supervisor alias.
+    // The caller must hold the same SMP round that froze these leaves. A
+    // pending-zero, shared, file-backed or unmapped page asks the boot CPU
+    // to take its normal fault/copyin path instead.
+    private static func workerReadableFrame(_ table: UInt64, _ address: UInt64,
+                                            stack: Bool) -> UInt64? {
+        let leaf = table + address / page * 8
+        let bits = RAM.get(leaf)
+        #if arch(x86_64)
+        guard bits & 1 != 0 else { return nil }
+        #else
+        guard bits & 3 == 3 else { return nil }
+        #endif
+        guard !pendingZero(bits), permits(bits, writing: false) else { return nil }
+        let physical = bits & addressMask
+        guard inPool(physical), physical & mask == 0 else { return nil }
+        let backing = RAM.get(leaf + tableBytes)
+        let policy = anonymous | heap | external | UserPage.executable | UserPage.zeroOnFork
+        let expected = stack ? UInt64(0) : anonymous
+        guard backing & addressMask == physical,
+              backing & policy == expected else { return nil }
+        return physical
+    }
+
+    static func workerReadPrivate(_ index: Int, stackBytes: UInt64, at address: UInt64,
+                                  count: Int, into output: inout InlineArray<256, UInt8>) -> Bool {
+        guard index >= 0 && index < pidMax, count >= 0 && count <= output.count,
+              address >= AnonymousMemory.lowerBound, address < stackTop,
+              UInt64(count) <= stackTop - address,
+              stackBytes >= UInt64(InitialStack.maximumBytes),
+              stackBytes <= ProcessResources.maximumStack,
+              stackBytes <= stackTop - trampoline else { return false }
+        let table = base(index)
+        guard hasTables(table) else { return false }
+        // A zero-byte read succeeds for a bounded user address without
+        // touching its leaf or the destination, even if that page is absent.
+        // The caller must keep the SMP round held through both passes below:
+        // otherwise a second-page fault could leave a partial result.
+        let stack = address >= stackTop - stackBytes
+        var offset = 0
+        // Validate the entire range before exposing even the first byte.
+        while offset < count {
+            let va = address + UInt64(offset)
+            guard workerReadableFrame(table, va, stack: stack) != nil else { return false }
+            offset += min(count - offset, Int(page - (va & mask)))
+        }
+        offset = 0
+        while offset < count {
+            let va = address + UInt64(offset)
+            let length = min(count - offset, Int(page - (va & mask)))
+            guard let physical = workerReadableFrame(table, va, stack: stack) else { return false }
+            RAM.read(physical + (va & mask), length) { bytes in
+                for i in 0..<length { output[offset + i] = bytes[i] }
+            }
+            offset += length
+        }
+        return true
+    }
+
+    #if VM_CHECKS && XFCE && PACKAGES
+    // The VM fixture runs before an executable has installed its main stack.
+    // Map one real stack leaf so it can check the worker's no-tag stack path.
+    static func vmMapWorkerStackPage() -> UInt64 {
+        let address = stackTop - page
+        precondition(RAM.get(slot(address)) == 0 && free > 0)
+        map(address, stackTop, 3)
+        flush_tlb()
+        return address
+    }
+    #endif
+
     static func activate(_ index: Int) {
         let next = base(index)
         precondition(hasTables(next))

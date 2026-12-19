@@ -3,6 +3,75 @@
 // These checks use the guest's real leaf tables, physical frames and MMU.
 enum MemoryChecks {
     #if XFCE && PACKAGES
+    private static func workerCopyin(initial: Int) {
+        let base = AnonymousMemory.lowerBound, page: UInt64 = 4096
+        let edge = base + page - 2
+        let stack = UInt64(InitialStack.maximumBytes)
+        var bytes = InlineArray<256, UInt8>(repeating: 0xaa)
+        guard UserSpace.populate(base, 2 * page, 3),
+              UserSpace.write(edge, 4, { $0[0] = 0x41; $0[1] = 0x42; $0[2] = 0x43; $0[3] = 0x44 }),
+              UserSpace.workerReadPrivate(0, stackBytes: stack, at: edge, count: 4, into: &bytes),
+              bytes[0] == 0x41 && bytes[1] == 0x42 && bytes[2] == 0x43 && bytes[3] == 0x44,
+              UserSpace.clone(into: 1) else { Console.failure("VM worker copyin setup") }
+        // The parent alias stays active while copyin walks the child's COW
+        // tables. A child split must change only that child's result.
+        guard UserSpace.workerReadPrivate(1, stackBytes: stack, at: edge, count: 4, into: &bytes),
+              bytes[0] == 0x41 else { Console.failure("VM worker copyin COW") }
+        UserSpace.activate(1)
+        guard UserSpace.write(edge, 1, { $0[0] = 0x77 }) else { Console.failure("VM worker split") }
+        UserSpace.activate(0)
+        guard UserSpace.workerReadPrivate(1, stackBytes: stack, at: edge, count: 4, into: &bytes),
+              bytes[0] == 0x77,
+              UserSpace.workerReadPrivate(0, stackBytes: stack, at: edge, count: 4, into: &bytes),
+              bytes[0] == 0x41 else { Console.failure("VM worker process isolation") }
+        let stackPage = UserSpace.vmMapWorkerStackPage()
+        guard UserSpace.write(stackPage + 7, 1, { $0[0] = 0x5a }),
+              UserSpace.workerReadPrivate(0, stackBytes: stack, at: stackPage + 7,
+                                          count: 1, into: &bytes), bytes[0] == 0x5a,
+              UserSpace.change(stackPage, page, nil, stack: true)
+        else { Console.failure("VM worker main stack") }
+        UserSpace.activate(1)
+        guard UserSpace.change(base + page, page, 0) else { Console.failure("VM worker protect") }
+        UserSpace.activate(0)
+        for i in 0..<4 { bytes[i] = 0xaa }
+        guard !UserSpace.workerReadPrivate(1, stackBytes: stack, at: edge, count: 4, into: &bytes),
+              bytes[0] == 0xaa && bytes[1] == 0xaa && bytes[2] == 0xaa && bytes[3] == 0xaa,
+              !UserSpace.workerReadPrivate(0, stackBytes: stack, at: .max, count: 1, into: &bytes),
+              !UserSpace.workerReadPrivate(0, stackBytes: stack, at: edge, count: 257, into: &bytes)
+        else { Console.failure("VM worker copyin rejection") }
+        UserSpace.destroy(1)
+        let secondEdge = base + 2 * page - 2
+        for i in 0..<4 { bytes[i] = 0xaa }
+        guard UserSpace.write(secondEdge, 2, { $0[0] = 0x61; $0[1] = 0x62 }),
+              !UserSpace.workerReadPrivate(0, stackBytes: stack, at: secondEdge,
+                                           count: 4, into: &bytes),
+              bytes[0] == 0xaa && bytes[1] == 0xaa && bytes[2] == 0xaa && bytes[3] == 0xaa,
+              UserSpace.workerReadPrivate(0, stackBytes: stack, at: base + 3 * page,
+                                          count: 0, into: &bytes), bytes[0] == 0xaa,
+              UserSpace.populate(base + 2 * page, page, 3),
+              !UserSpace.workerReadPrivate(0, stackBytes: stack, at: secondEdge,
+                                           count: 4, into: &bytes),
+              bytes[0] == 0xaa && bytes[1] == 0xaa && bytes[2] == 0xaa && bytes[3] == 0xaa,
+              !UserSpace.workerReadPrivate(0, stackBytes: stack, at: base + 2 * page,
+                                           count: 1, into: &bytes),
+              UserSpace.read(base + 2 * page, 1, { $0[0] }) == 0,
+              UserSpace.workerReadPrivate(0, stackBytes: stack, at: secondEdge,
+                                          count: 4, into: &bytes),
+              bytes[0] == 0x61 && bytes[1] == 0x62 && bytes[2] == 0 && bytes[3] == 0,
+              UserSpace.workerReadPrivate(0, stackBytes: stack, at: base + 2 * page,
+                                          count: 1, into: &bytes), bytes[0] == 0,
+              UserSpace.change(base, 3 * page, nil), UserSpace.availableFrames == initial
+        else { Console.failure("VM worker deferred zero") }
+        var shared = UserSpace.SharedPages()
+        guard shared.resize(1),
+              shared.map(base, start: 0, count: 1, prot: 3, writable: true, shared: true),
+              !UserSpace.workerReadPrivate(0, stackBytes: stack, at: base, count: 1, into: &bytes)
+        else { Console.failure("VM worker shared fallback") }
+        UserSpace.detachShared(base, length: page)
+        shared.destroy()
+        guard UserSpace.availableFrames == initial else { Console.failure("VM worker copyin cleanup") }
+    }
+
     private static func residency(initial: Int) {
         let base = AnonymousMemory.highStart
         let page: UInt64 = 4096
@@ -506,6 +575,7 @@ enum MemoryChecks {
         swap(base: AnonymousMemory.highStart, initial: initial)
         text(base: AnonymousMemory.highStart, initial: initial)
         #if PACKAGES
+        workerCopyin(initial: initial)
         residency(initial: initial)
         sharedObject(initial: initial)
         library(initial: initial)
