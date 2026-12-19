@@ -335,6 +335,16 @@ worker job while the boot CPU owns the filesystem. Its output must be a
 resident private page. Mutable mappings, capped descriptors, ZFS and larger
 native files fall back to the boot CPU. Ordinary package extraction and all
 native writes still use the boot CPU.
+Build a private native-login EFI app, install a fresh UFS disk with
+`Tools/distribution/bsdinstall.py`, then run the installed-root probe with
+`--core-only --arch arm64 --fs ufs --accel hvf --cpus 4 --app APP DISK`
+(or `--arch amd64 --accel tcg`). The probe copies the source disk, compares
+the same binary on stock FreeBSD, requires per-CPU worker calls on SwiftBSD,
+and cold-checks the copy with FreeBSD. Add `--pkg-archive PKG.PKG` to stage a
+cached official FreeBSD `pkg` archive and measure an offline `pkg-static add`
+on that installed root. The full probe without `--core-only` retains the
+open-target rename test, which currently exposes a native filesystem parity
+gap.
 Four-worker runs require repeated fast calls on secondary CPUs and report
 worker overlap and per-core counters. Both source images and stock media are
 disposable; omit `--fetch` after the release media is cached.
