@@ -83,6 +83,7 @@ void smp_relax(void);
 // Scheduler sleep and wake for a registered secondary. One outstanding
 // notification per CPU, serialized by Giant.
 void smp_park(word cpu);
+void smp_prepare_idle(word peers);
 void smp_kick(word cpu);
 // Zero for a stack belonging to another CPU. Call on the normal kernel
 // stack, never on an exception/interrupt stack.

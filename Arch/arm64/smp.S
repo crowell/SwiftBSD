@@ -69,6 +69,19 @@ smp_kick:
     sev
     ret
 
+// Arm the boot CPU's timed wait while Giant still excludes publishers.
+.global smp_prepare_idle
+smp_prepare_idle:
+    ldr x1, =.Lslots+96
+    cmp x0, #0
+    cset w0, ne
+    lsl w0, w0, #1
+    stlr w0, [x1]
+    ret
+
+.global smp_boot_notice
+.set smp_boot_notice, .Lslots+96
+
 .global smp_park
 smp_park:
     ldr x1, =.Lslots+96

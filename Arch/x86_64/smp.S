@@ -507,10 +507,21 @@ smp_stack_remaining:
 // IF stays clear from idle registration until STI's interrupt shadow.
 .global smp_kick
 smp_kick:
-    shl $6, %edi
+    test %edi, %edi
+    jnz 1f
+    movl $1, ap_slots+AP_NOTIFIED(%rip)
+1:  shl $6, %edi
     mov ap_slots+AP_ID(%rdi), %edx
     mov $(0x4000 + AP_WAKE), %eax
     jmp ap_send
+
+.global smp_prepare_idle
+smp_prepare_idle:
+    movl $0, ap_slots+AP_NOTIFIED(%rip)
+    ret
+
+.global smp_boot_notice
+.set smp_boot_notice, ap_slots+AP_NOTIFIED
 
 .global smp_park
 smp_park:

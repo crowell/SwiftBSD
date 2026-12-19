@@ -611,7 +611,16 @@ main(int argc, char **argv)
     CHECK(pthread_kill(threads[0], SIGUSR1) == 0);
     CHECK(thr_wake(parked_tid) == 0);
     CHECK(pthread_join(threads[0], NULL) == 0 && received == 0);
-    CHECK(thr_set_name(parked_tid, "gone") == -1 && errno == ESRCH);
+    // On SMP libthr can signal the joiner before the exiting kernel
+    // thread has been removed from the TID lookup table.
+    for (int i = 0; ; i++) {
+        if (thr_set_name(parked_tid, "gone") == -1) {
+            CHECK(errno == ESRCH);
+            break;
+        }
+        CHECK(i < 1000);
+        usleep(1000);
+    }
     sigemptyset(&set);
     sigaddset(&set, SIGUSR1);
     CHECK(pthread_sigmask(SIG_BLOCK, &set, NULL) == 0);

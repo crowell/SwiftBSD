@@ -214,6 +214,7 @@ check_apic:
     // A timer can expire just as SYSCALL masks IF. Its pending vector
     // is safe to consume in the wait loop, which rechecks the deadline.
     btr $30, %eax
+    btr $29, %eax                // directed scheduler wakeup IPI
 1:  test $0xffff0000, %eax
     jnz wait_done
     .irp offset,0x330,0x340,0x370
@@ -272,7 +273,14 @@ check_apic:
     lapic_read 0x380
     mov %eax, OLD_COUNT(%rsp)
 
-    mov $500000, %r9d
+    // Calibration at boot already measured the LAPIC/TSC ratio.
+    // Reuse it instead of measuring another 500k TSC ticks per sleep.
+    mov x86_quantum_ticks(%rip), %r14d
+    test %r14d, %r14d
+    jz 6f
+    mov quantum_tsc(%rip), %r13
+    jmp calibrated
+6:  mov $500000, %r9d
     cmpl $0, CALIBRATE(%rsp)
     je 1f
     call clock_frequency
@@ -314,9 +322,12 @@ check_apic:
     lapic_write 0x380
     cmpl $0, CALIBRATE(%rsp)
     jne save_quantum
+calibrated:
     mov $0xfe, %eax
     lapic_write 0x320
 arm_timer:
+    cmpl $0, smp_boot_notice(%rip)
+    jne elapsed
     call clock_ticks
     mov %r12, %r8
     sub %rax, %r8
@@ -342,7 +353,7 @@ arm_timer:
 wakeup:
     andq $-513, 16(%rsp)         // return with IF clear
     lapic_read 0x170
-    test $0x40000000, %eax       // only EOI the in-service timer
+    test $0x60000000, %eax       // EOI the timer or the scheduler IPI
     jz 5f
     xor %eax, %eax
     lapic_write 0xb0
@@ -424,6 +435,7 @@ save_quantum:
     mov $-1, %ecx
     cmp %rcx, %rax
     ja restore
+    mov %r12, quantum_tsc(%rip)
     mov %r15, quantum_apic(%rip)
     mov %eax, x86_quantum_ticks(%rip)
     lidt OLD_IDTR(%rsp)
@@ -477,5 +489,6 @@ x86_stop_quantum:
 .balign 8
 tsc_hz: .zero 8
 quantum_apic: .zero 8
+quantum_tsc: .zero 8
 .global x86_quantum_ticks
 x86_quantum_ticks: .zero 4

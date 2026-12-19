@@ -2904,9 +2904,9 @@ struct Scheduler {
             // all runnable threads are pinned to other CPUs.
             if cpu == 0 {
                 idleDeadline = min(earliest ?? .max, now &+ max(1, SystemInfo.frequency / 1000))
-            } else {
-                sleeping |= 1 << cpu
+                smp_prepare_idle(UInt64(busy | ready.targets))
             }
+            sleeping |= 1 << cpu
             return -1
         }
         select(item.process, thread: item.thread)
@@ -3041,6 +3041,7 @@ struct Scheduler {
                                environment: inout KernelEnvironment) -> Action {
         let core = Int(cpu)
         busy &= ~(1 << cpu)
+        sleeping &= ~(1 << cpu)
         if stopping { return .stop }
         let active: Int
         if let owner = job.identity {

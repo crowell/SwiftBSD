@@ -329,8 +329,16 @@ idle_timer:
     mrs x1, cntvct_el0
     cmp x1, x0
     b.hs 2f
+    // An AP can make a CPU 0 continuation runnable before the next
+    // clock tick. SEV also covers a publication between LDAR and WFE.
+    ldr x3, =smp_boot_notice
+    ldar w4, [x3]
+    tbnz w4, #0, 2f
     dsb sy
-    wfi
+    tbz w4, #1, 3f
+    wfe
+    b 1b
+3:  wfi                      // no work on other CPUs
     b 1b
 2:  mov x8, x30
     mov x0, xzr
