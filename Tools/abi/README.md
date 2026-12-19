@@ -297,6 +297,27 @@ skips some entries and includes multiline values. To repeat a comparison
 after a kernel change, pass `--reference-log` with the matching
 `sysctls-<arch>-freebsd.log`. Use `--only swiftbsd` for a smoke test.
 
+The optional [VM pressure check](vm_pressure.py) uses the same kernels
+and pinned base archives. Each run builds [one probe](../../Tests/vm-pressure.c)
+for the target architecture and runs it in two disposable single-user guests.
+The FreeBSD guest verifies the probe's SHA-256 before execution.
+
+```sh
+python3 -B Tools/abi/vm_pressure.py --arch amd64 --fetch
+python3 -B Tools/abi/vm_pressure.py --arch arm64 --fetch
+```
+
+The probe checks the `vm.vmtotal` ABI, charges for 32 MiB mappings,
+system calls, context switches, faults, fork counters and legacy four-byte
+counter reads. It tries up to five concurrent children for each mapping
+state, first untouched, then written and finally released with `MADV_FREE`.
+Strict reservations can cause `fork` to return `ENOMEM`. At least one child
+must start, the counter must match the number started, and another fork
+must succeed after unmapping while the earlier children are alive.
+The logs in `.build/reference/vm-pressure-<arch>-{freebsd,swiftbsd}.log`
+include page totals, reservations in bytes, event deltas and the interrupt
+count during a CPU-bound loop.
+
 The [socket path probe](../../Tests/socketpaths.c) runs in the IPC suite with
 AF_LOCAL enabled. It compares listener and accepted socket flags, short
 address buffers, directory-relative names, peer close and SIGPIPE behavior
