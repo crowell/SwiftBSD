@@ -28,7 +28,7 @@ static int cpus, core_mib[2], total_mib[2];
 static int
 resolution(int mode, struct timespec *output)
 {
-    return mode == 6 ? (int)syscall(SYS_clock_getres, CLOCK_MONOTONIC, output)
+    return mode == 6 || mode == 8 ? (int)syscall(SYS_clock_getres, CLOCK_MONOTONIC, output)
                      : clock_getres(CLOCK_MONOTONIC, output);
 }
 
@@ -59,7 +59,8 @@ sample(struct sample *s)
 }
 
 static void
-worker(int id, int gate, int ready, pid_t parent, int mode, char *cow)
+worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
+    char *stack_cow)
 {
     cpuset_t set, got;
     char token;
@@ -131,6 +132,18 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow)
                 puts("file-backed MAP_SHARED verified");
             }
             CHECK(close(file) == 0);
+            if (mode >= 7) {
+                uint64_t fast[4];
+                size_t size = sizeof(fast);
+                if (sysctlbyname("kern.swiftbsd.smp_fastcalls", fast, &size, NULL, 0) == 0) {
+                    // The main stack is a reserved VM interval. Fixed mmap
+                    // must never install a file or shared frame over it.
+                    errno = 0;
+                    CHECK(mmap(stack_cow, 4096, PROT_READ | PROT_WRITE,
+                        MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) == MAP_FAILED && errno == EINVAL);
+                    puts("main-stack MAP_FIXED rejected");
+                } else CHECK(errno == ENOENT);
+            }
         } else {
             CHECK(setresgid(real_gid, effective_gid, 0) == 0);
             CHECK(setresuid(real_uid, effective_uid, 0) == 0);
@@ -138,18 +151,26 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow)
     }
     int sink = mode == 2 ? open("/dev/null", O_WRONLY) : -1;
     if (mode == 2) CHECK(sink >= 0);
-    struct timespec *output = NULL;
-    if (mode >= 5) {
+    struct timespec stack_output;
+    memset(&stack_output, 0, sizeof(stack_output));
+    struct timespec *output = mode >= 7 ? &stack_output : NULL;
+    if (mode >= 5 && mode < 7) {
         output = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         CHECK(output != MAP_FAILED);
         memset(output, 0, 4096);
     }
     pid_t self = getpid();
+    if (mode >= 7) {
+        CHECK(stack_cow != NULL && stack_cow[0] == 0x5a);
+        CHECK(resolution(mode, (struct timespec *)stack_cow) == 0);
+        puts("main-stack fork copyout verified");
+    }
     int iterations = mode >= 5 ? RES_ITERATIONS : mode >= 3 ? ITERATIONS / 2 : ITERATIONS;
     for (int i = 0; i < iterations; i++) {
         errno = EBUSY;
         if (mode >= 5) {
-            struct timespec *target = i & 1 ? (struct timespec *)(cross + 4096 - 8) : output;
+            struct timespec *target = mode >= 7 ? output :
+                (i & 1 ? (struct timespec *)(cross + 4096 - 8) : output);
             CHECK(resolution(mode, target) == 0);
             CHECK(target->tv_sec == 0 && target->tv_nsec > 0 && target->tv_nsec < 1000000000);
         } else if (mode >= 3) {
@@ -171,7 +192,7 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow)
         if (mode == 2 && i % 256 == 0) CHECK(write(sink, &token, 1) == 1);
     }
     if (mode == 2) CHECK(close(sink) == 0);
-    if (mode >= 5) CHECK(munmap(output, 4096) == 0);
+    if (mode >= 5 && mode < 7) CHECK(munmap(output, 4096) == 0);
     if (cross != NULL) CHECK(munmap(cross, 8192) == 0);
     _exit(id + 1);
 }
@@ -183,6 +204,12 @@ run(int count, int mode)
     pid_t children[4], parent = getpid();
     struct sample a, b;
     char *cow = NULL;
+    char *stack_cow = NULL;
+    if (mode >= 7) {
+        char *buffer = __builtin_alloca(3 * 4096);
+        stack_cow = (char *)((((uintptr_t)buffer + 4095) & ~(uintptr_t)4095) + 4096);
+        memset(stack_cow, 0x5a, 16);
+    }
     if (mode >= 5) {
         cow = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         CHECK(cow != MAP_FAILED);
@@ -196,7 +223,7 @@ run(int count, int mode)
         CHECK(children[i] >= 0);
         if (children[i] == 0) {
             CHECK(close(gate[1]) == 0 && close(ready[0]) == 0);
-            worker(i, gate[0], ready[1], parent, mode, cow);
+            worker(i, gate[0], ready[1], parent, mode, cow, stack_cow);
         }
     }
     CHECK(close(gate[0]) == 0 && close(ready[1]) == 0);
@@ -216,11 +243,15 @@ run(int count, int mode)
         for (int i = 4096 - 8; i < 4096 + 8; i++) CHECK(cow[i] == (char)0x5a);
         CHECK(munmap(cow, 8192) == 0);
     }
+    if (stack_cow != NULL) {
+        for (int i = 0; i < 16; i++) CHECK(stack_cow[i] == (char)0x5a);
+    }
     CHECK(b.usec > a.usec);
     printf("syscall SMP variant=%s workers=%d calls=%d wall-us=%ju system-us=%ju\n",
         mode == 0 ? "direct" : mode == 1 ? "indirect" :
         mode == 2 ? "mixed" : mode == 3 ? "cred-direct" : mode == 4 ? "cred-indirect" :
-        mode == 5 ? "res-direct" : "res-indirect",
+        mode == 5 ? "res-direct" : mode == 6 ? "res-indirect" :
+        mode == 7 ? "res-stack-direct" : "res-stack-indirect",
         count, (mode >= 5 ? RES_ITERATIONS : 2 * ITERATIONS) * count,
         (uintmax_t)(b.usec - a.usec), (uintmax_t)system);
     for (int i = 0; i <= cpus; i++) {
@@ -259,7 +290,7 @@ main(void)
     len = 2;
     CHECK(sysctlnametomib("kern.cp_time", total_mib, &len) == 0 && len == 2);
     printf("syscall SMP cpus=%d\n", cpus);
-    for (int mode = 0; mode <= 6; mode++) {
+    for (int mode = 0; mode <= 8; mode++) {
         run(1, mode);
         if (cpus >= 2) run(2, mode);
         if (cpus >= 4) run(4, mode);

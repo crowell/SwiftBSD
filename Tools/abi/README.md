@@ -266,11 +266,14 @@ TCG. A 120-second timeout bounds each workload. Use `--cpus 4` or
 The [syscall SMP probe](smp_syscalls.py) checks direct and indirect
 getpid/getppid, credential IDs and clock_getres on independent pinned
 processes. Its clock test alternates a private page and a 16-byte result
-crossing two pages. The SwiftBSD runner verifies per-core fast-call counters,
-including enough AP calls to prove the cross-page path ran there. COW pages,
-unmapped second pages and file-backed MAP_SHARED mappings exercise the
-fallback. Use the package kernel to require the shared-file case; the small
-base kernel does not implement file mmap.
+crossing two pages, then writes an ordinary main-stack result. The SwiftBSD
+runner verifies per-core fast-call counters, including the AP cross-page path
+and repeated main-stack copyouts on every core with four pinned workers.
+COW pages, an inherited stack page, unmapped second pages and file-backed
+MAP_SHARED mappings exercise the fallback. The stack test also verifies that
+MAP_FIXED cannot overlay the reserved main stack. Use the package kernel to
+require the shared-file case; the small base kernel does not implement file
+mmap.
 
 ```sh
 python3 -B Tools/abi/smp_syscalls.py --arch arm64 --cpus 1 4 --require-fast --fetch

@@ -60,9 +60,10 @@ extension SMP {
         var effectiveUID: UInt64 = 0
         var realGID: UInt64 = 0
         var effectiveGID: UInt64 = 0
-        // Only independent-process workers receive a copyout slot. Jobs
-        // sharing the active process VM must return pointer syscalls to BSP.
+        // Only jobs with an exclusive process VM receive a copyout slot.
+        // Sibling threads still return pointer syscalls to the BSP.
         var copyoutSlot: Int = -1
+        var stackBytes: UInt64 = 0
         var clockFrequency: UInt64 = 0
         var batchTicks: UInt64 = 0
         var start: UInt64 = 0
@@ -133,7 +134,7 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         let fastCalls = unsafe job.pointee.fastCalls
         let budget = unsafe job.pointee.batchTicks
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
-        if syscall && cpu != 0 && fastCalls < 1023 && withinBudget && number == 234,
+        if syscall && fastCalls < 1023 && withinBudget && number == 234,
            unsafe job.pointee.copyoutSlot >= 0 {
             let indirect = entry == 0 || entry == 198
             let id = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
@@ -141,6 +142,7 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
             let hz = unsafe job.pointee.clockFrequency
             if id & 0xffff_ffff == 4 && (1000...16_000_000_000).contains(hz) &&
                (output == 0 || UserSpace.workerWriteTimespec(unsafe job.pointee.copyoutSlot,
+                                                              stackBytes: unsafe job.pointee.stackBytes,
                                                               at: output, seconds: 0,
                                                               nanos: 1_000_000_000 / hz + 1)) {
                 if indirect { unsafe job.pointee.frame.x8 = number }

@@ -31,7 +31,7 @@ def report(log, cpus, require_fast=False, require_shared=False):
     text = log.read_text(errors="replace").replace("\r", "")
     if f"syscall SMP cpus={cpus}\n" not in text or "syscall SMP probe passed\n" not in text:
         raise ValueError(f"incomplete syscall SMP result in {log}")
-    cases = 2 * sum(n for n in (1, 2, 4) if n <= cpus)
+    cases = 4 * sum(n for n in (1, 2, 4) if n <= cpus)
     partial = text.count("missing-page-partial=1")
     intact = text.count("missing-page-partial=0")
     if partial + intact != cases:
@@ -42,10 +42,15 @@ def report(log, cpus, require_fast=False, require_shared=False):
         raise ValueError(f"file-backed MAP_SHARED copyout did not run in {log}")
     if require_fast and partial:
         raise ValueError(f"SwiftBSD modified the first page of a failed copyout in {log}")
+    if text.count("main-stack fork copyout verified") != 2 * sum(n for n in (1, 2, 4) if n <= cpus):
+        raise ValueError(f"main-stack fork copyout did not complete in {log}")
+    if require_fast and text.count("main-stack MAP_FIXED rejected") != \
+            2 * sum(n for n in (1, 2, 4) if n <= cpus):
+        raise ValueError(f"main-stack fixed mapping was not rejected in {log}")
     print(f"{log.name}: missing-second-page partial writes={partial}", flush=True)
-    rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed|cred-direct|cred-indirect|res-direct|res-indirect) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
+    rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed|cred-direct|cred-indirect|res-direct|res-indirect|res-stack-direct|res-stack-indirect) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
                       text, re.M)
-    expected = [(variant, n) for variant in ("direct", "indirect", "mixed", "cred-direct", "cred-indirect", "res-direct", "res-indirect")
+    expected = [(variant, n) for variant in ("direct", "indirect", "mixed", "cred-direct", "cred-indirect", "res-direct", "res-indirect", "res-stack-direct", "res-stack-indirect")
                 for n in (1, 2, 4) if n <= cpus]
     if [(r[0], int(r[1])) for r in rows] != expected:
         raise ValueError(f"incorrect worker counts in {log}")
@@ -82,6 +87,9 @@ def report(log, cpus, require_fast=False, require_shared=False):
             if require_fast and variant.startswith("res-") and count >= 4 and \
                     max(values[1:]) * 4 < (calls // count) * 3:
                 raise ValueError(f"cross-page clock_getres did not repeatedly copy out on APs in {log}")
+            if require_fast and variant.startswith("res-stack-") and count >= 4 and \
+                    min(values) * 4 < (calls // count) * 3:
+                raise ValueError(f"main-stack clock_getres did not repeatedly copy out on every CPU in {log}")
             print(f"{log.name}: per-core fastcalls {values}", flush=True)
         elif require_fast:
             raise ValueError(f"missing per-core fast-call counts in {log}")

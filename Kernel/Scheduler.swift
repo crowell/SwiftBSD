@@ -1454,7 +1454,8 @@ struct Scheduler {
     private var observedProcesses = false
     #endif
 
-    private mutating func runRound(_ task: inout Task, userTicks: inout UInt64?, joined: inout UInt64,
+    private mutating func runRound(_ task: inout Task, slot activeSlot: Int,
+                                    userTicks: inout UInt64?, joined: inout UInt64,
                                     rotate: inout Bool, scan: inout Bool) -> UInt64 {
         if let exit = task.cpu.pending {
             task.cpu.pending = nil
@@ -1531,6 +1532,7 @@ struct Scheduler {
             jobs[cpu].realGID = slots.span[slot]!.process.credentials.realGID
             jobs[cpu].effectiveGID = slots.span[slot]!.process.credentials.groups.effective
             jobs[cpu].copyoutSlot = slot
+            jobs[cpu].stackBytes = slots.span[slot]!.process.memory.stack
             jobs[cpu].clockFrequency = SystemInfo.frequency
             jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
         }
@@ -1541,6 +1543,11 @@ struct Scheduler {
         jobs[primary].effectiveUID = task.process.credentials.uid
         jobs[primary].realGID = task.process.credentials.realGID
         jobs[primary].effectiveGID = task.process.credentials.groups.effective
+        if !solo && task.peers == 0 {
+            jobs[primary].copyoutSlot = activeSlot
+            jobs[primary].stackBytes = task.process.memory.stack
+            jobs[primary].clockFrequency = SystemInfo.frequency
+        }
         jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
         for cpu in 0..<4 where indices[cpu] >= 0 {
             jobs[cpu].frame = threads.span[indices[cpu]]!.frame
@@ -1637,7 +1644,7 @@ struct Scheduler {
         return jobs[primary].exit
     }
 
-    private mutating func runSlice(_ task: inout Task, aio: inout AsyncIO,
+    private mutating func runSlice(_ task: inout Task, slot activeSlot: Int, aio: inout AsyncIO,
                                    environment: inout KernelEnvironment) {
         // Count only time in this slice. A sleeping task never receives
         // another process's ticks. The trap interval includes the switch
@@ -1753,7 +1760,8 @@ struct Scheduler {
                 var userTicks: UInt64?
                 var joined: UInt64 = 0
                 let exit = SMP.userCount == 1 ? unsafe run_user(&task.frame) :
-                    runRound(&task, userTicks: &userTicks, joined: &joined, rotate: &rotate, scan: &scan)
+                    runRound(&task, slot: activeSlot, userTicks: &userTicks,
+                             joined: &joined, rotate: &rotate, scan: &scan)
                 since = clock_ticks()
                 let elapsed = since &- before
                 let user = min(userTicks ?? elapsed, elapsed)
@@ -2712,7 +2720,7 @@ struct Scheduler {
             UserSpace.activate(slots[active]!.borrowedVM ?? active)
             var task = slots[active]!
             slots[active] = nil
-            runSlice(&task, aio: &queues[active], environment: &environment)
+            runSlice(&task, slot: active, aio: &queues[active], environment: &environment)
             if case .zombie = task.state { queues[active].discard() }
             #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
             if task.desktopSession && task.process.uid != 0 {

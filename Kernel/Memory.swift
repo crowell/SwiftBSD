@@ -1029,7 +1029,8 @@ enum UserSpace {
     // tables before dispatch and cannot mutate them or the frame owners
     // before joining every worker. Never use the active supervisor alias:
     // it belongs to whichever process the BSP currently runs.
-    private static func workerWritableFrame(_ table: UInt64, _ address: UInt64) -> UInt64? {
+    private static func workerWritableFrame(_ table: UInt64, _ address: UInt64,
+                                            stack: Bool) -> UInt64? {
         let leaf = table + address / page * 8
         let bits = RAM.get(leaf)
         #if arch(x86_64)
@@ -1048,28 +1049,36 @@ enum UserSpace {
         #else
         guard backing & 3 == 3, backing & readOnly == 0 else { return nil }
         #endif
-        // Only private anonymous storage is eligible. A file or shared
-        // object can have one current mapping and still be observed through
-        // a new mapping while these worker jobs are in flight.
+        // Only private anonymous storage or a page in the main stack is
+        // eligible. The main stack has no anonymous tag, but mmap/MAP_FIXED,
+        // mprotect and munmap cannot replace it. A file or shared object can
+        // have one current mapping and still be observed through a new one.
+        let policy = anonymous | heap | external | UserPage.executable | UserPage.zeroOnFork
+        let expected = stack ? UInt64(0) : anonymous
         guard backing & addressMask == physical,
-              backing & (anonymous | external | UserPage.executable) == anonymous,
+              backing & policy == expected,
               unsafe frames.exclusiveWritable(frameIndex(physical)) else { return nil }
         return physical
     }
 
-    static func workerWriteTimespec(_ index: Int, at address: UInt64,
+    static func workerWriteTimespec(_ index: Int, stackBytes: UInt64, at address: UInt64,
                                     seconds: UInt64, nanos: UInt64) -> Bool {
         // Restrict workers to the permanently allocated lower leaf tables.
         // Sparse, high, guard and unmapped ranges use the BSP's fault path.
         guard index >= 0 && index < pidMax, address >= AnonymousMemory.lowerBound,
               address < stackTop && 16 <= stackTop - address else { return false }
+        guard stackBytes >= UInt64(InitialStack.maximumBytes),
+              stackBytes <= ProcessResources.maximumStack,
+              stackBytes <= stackTop - trampoline else { return false }
+        let stack = address >= stackTop - stackBytes
         let table = base(index)
         let first = Int(min(16, page - (address & mask)))
-        guard let physical = workerWritableFrame(table, address) else { return false }
+        guard let physical = workerWritableFrame(table, address, stack: stack) else { return false }
         let second: UInt64?
         if first < 16 {
             // Validate the second page before writing any byte to the first.
-            guard let next = workerWritableFrame(table, address + UInt64(first)) else { return false }
+            guard let next = workerWritableFrame(table, address + UInt64(first), stack: stack)
+            else { return false }
             second = next
         } else { second = nil }
         func copy(_ pa: UInt64, offset: Int, count: Int, start: Int) {
