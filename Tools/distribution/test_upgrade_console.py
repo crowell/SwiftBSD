@@ -3,6 +3,7 @@ from argparse import Namespace
 from contextlib import redirect_stdout
 import io
 from pathlib import Path
+import plistlib
 import tarfile
 import tempfile
 import unittest
@@ -97,6 +98,34 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"updated")
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.disk.read_bytes(), self.data)
+
+    def test_utm_input_keeps_bundle_intact(self):
+        bundle = self.root / "Virtual Machine.utm"
+        data = bundle / "Data"
+        data.mkdir(parents=True)
+        self.disk = self.disk.rename(data / self.disk.name)
+        config = tool.utm.installer_configuration("amd64", "Virtual Machine", installed=True)
+        drive, = [d for d in config["Drive"] if d["ImageType"] == "Disk"]
+        drive["ImageName"] = self.disk.name
+        original = plistlib.dumps(config)
+        (bundle / "config.plist").write_bytes(original)
+        self.args.image = bundle
+        self.run_upgrade()
+        self.assertEqual(self.output.read_bytes(), b"updated")
+        self.assertEqual(self.disk.read_bytes(), self.data)
+        self.assertEqual((bundle / "config.plist").read_bytes(), original)
+
+    def test_utm_refuses_multiple_disks_before_staging(self):
+        bundle = self.root / "Ambiguous.utm"
+        (bundle / "Data").mkdir(parents=True)
+        config = tool.utm.installer_configuration("amd64", "Ambiguous", installed=True)
+        config["Drive"].append({"ImageType": "Disk", "ImageName": "extra.qcow2"})
+        (bundle / "config.plist").write_bytes(plistlib.dumps(config))
+        self.args.image = bundle
+        with patch.object(tool.images, "stage") as stage, self.assertRaises(ValueError):
+            tool.upgrade(self.args)
+        stage.assert_not_called()
+        self.assertFalse(self.output.exists())
 
     def test_failed_boot_and_racing_destinations(self):
         with self.assertRaises(RuntimeError):

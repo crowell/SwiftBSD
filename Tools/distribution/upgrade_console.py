@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Upgrade a powered-off SwiftBSD amd64 console disk to a new file.
 
-Start with a trusted raw or standalone qcow2 disk from the 51b3d85 installer.
+Start with a trusted raw, standalone qcow2 or UTM console from the 51b3d85 installer.
 Power off the VM completely before copying. Never use a suspended guest.
 Build with make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1, then run
 
@@ -142,7 +142,12 @@ def replace(args, disk, work, previous, app):
 
 
 def upgrade(args):
-    src = images.source(args.image)
+    source = args.image.expanduser()
+    if source.suffix.lower() == ".utm":
+        # Read only the managed disk name. Keep the same idle, standalone,
+        # copy and integrity checks as for a directly selected disk.
+        source = utm.bundle_disk(source)
+    src = images.source(source)
     src_fmt, dst_fmt = images.image_format(src), images.image_format(args.output)
     folder = args.output.expanduser().parent.resolve()
     if any(p.suffix.lower() == ".utm" for p in (folder, *folder.parents)):
@@ -186,7 +191,7 @@ def upgrade(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("image", type=Path)
+    parser.add_argument("image", type=Path, help="powered-off .utm, .qcow2 or .raw source")
     parser.add_argument("--output", type=Path, required=True, help="new .raw or .qcow2 image")
     parser.add_argument("--fs", required=True, choices=("ufs", "zfs"))
     parser.add_argument("--app", type=Path, default=APP)
