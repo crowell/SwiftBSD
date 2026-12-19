@@ -562,14 +562,16 @@ temporary services to host loopback and resolve a test name inside the guest.
   DMA, page tables and serialized shared state remain trusted. See
   [the design notes](DESIGN.md).
 * One CPU runs up to 17 processes with 19 descriptors each in ordinary
-  profiles, 32 processes in Xfce and 64 in Xfce with packages. Both
-  desktops allow 384 descriptors per process and share 768 open file
-  descriptions. The frame pools are 256 MiB for ordinary boots, 1,088 MiB
-  for installed UFS2 and ZFS consoles, 640 MiB for Xfce and 3,840 MiB
-  for Xfce with packages at the launcher's default
-  RAM size. On amd64, PIDs above 32 need a free 4 MiB table region each
-  from the latter pool. Ordinary profiles have 64 extra thread contexts
-  and Xfce has 384.
+  profiles, 32 processes in the small Xfce image and 64 in installed
+  systems or the Xfce package image. Installed systems and desktop images
+  allow 384 descriptors per process, share 768 open file descriptions
+  and have 384 extra thread contexts. Ordinary profiles have 64 extra
+  thread contexts and 256 MiB of user frames. Installed systems manage
+  1,088 to 3,136 MiB of user frames on amd64 and up to 2,112 MiB on
+  ARM64, depending on EFI reservations. The small Xfce image has 640 MiB
+  of frames. The Xfce package image has 3,840 MiB at the launcher's
+  default RAM size. On amd64, PIDs above 32 on that image need a free
+  4 MiB table region each from its pool.
   Fork reserves capacity and shares pages until a write.
 * The custom data filesystem has 96 file or directory slots, 64 KiB per
   file and 6 MiB of payload in ordinary boots. Package profiles use larger

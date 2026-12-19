@@ -73,6 +73,11 @@ def exercise(c, fs, capture, repeat):
     c.send("root")
     c.until(b"root@swiftbsd:~ # ")
     c.run("test -c /dev/ttyv8 && test -c /dev/sysmouse && test -c /dev/fb0")
+    pages = c.run("sysctl -n hw.availpages")
+    count = re.search(rb"(?m)^([0-9]+)$", pages)
+    if not count:
+        raise RuntimeError("Missing guest memory size")
+    print(f"Guest frame pool: {int(count[1]) // 256} MiB", flush=True)
     check_packages(c)
     if repeat:
         launch(c, None)

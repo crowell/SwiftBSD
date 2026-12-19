@@ -171,10 +171,15 @@ The [FreeBSD installer profile](BSDINSTALL.md) produces an experimental
 amd64 USB installer and UFS2 or ZFS login disks. It uses the same GOP,
 PS/2 and serial console support as these text images. The installed
 kernel also supports [direct USB input in UTM](BSDINSTALL.md#if-the-installed-vm-stops-at-the-console-check)
-and can run `startx` from the normal UFS login. It reserves RAM from 256 MiB up to 1 GiB for the kernel, page tables
+and can run `startx` from the normal UFS login.
+It reserves RAM from 256 MiB up to 1 GiB for the kernel, page tables
 and user frames. A second reservation from 1 GiB to 1792 MiB holds
 the 256 MiB login image window and another 512 MiB of user frames.
 If firmware grants it, that bank grows by up to 1 GiB in 128 MiB steps.
+On amd64, the loader can also reserve frames starting at 4 GiB. This
+uses RAM Q35 places above the PCI memory gap, even in a 3584 MiB VM.
+The two optional reservations together can add up to 2 GiB. Check
+`sysctl hw.availpages` for the actual number of managed 4 KiB frames.
 
 These instructions have been tested in QEMU with OVMF. A physical PC
 still needs validation. Use x64 UEFI firmware that permits unsigned

@@ -168,7 +168,7 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             sys.exit("Long execve argument did not survive page boundaries")
         if native_login:
             if not any(b"hw.availpages: " + str(278528 + extra * 32768).encode() in lines
-                       for extra in range(9)):
+                       for extra in range(17)):
                 sys.exit("Invalid native EFI frame bank size")
         else:
             required += [b"hw.availpages: 65536"]

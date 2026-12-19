@@ -12,7 +12,7 @@
 // The login image and its first 512 MiB of frames are mandatory. Grow
 // the contiguous bank in 128 MiB steps only when EFI actually grants it.
 // The arm64 loader already owns [0xb0000000, 0xc0000000).
-static size_t native_extension;
+static size_t native_extension, native_high;
 static uint64_t usb_bar, usb_selector;
 #if defined(FULL_BASE) && !defined(XFCE_PACKAGES)
 #ifdef __x86_64__
@@ -26,12 +26,22 @@ static void grow_frames(BootServices *bs) {
     size_t n = 1024 * 256 - included_pages;
     while (n && !reserve(bs, EXTENSION_BASE, n)) n -= 128 * 256;
     native_extension = included_pages + n;
+#ifdef __x86_64__
+    // Q35 can move RAM above the PCI hole even for a 3.5 GiB guest.
+    // Stay below the supervisor alias at 6 GiB. Never infer the bank
+    // size from installed RAM or touch pages EFI has not granted.
+    n = 2048 * 256 - native_extension;
+    while (n && !reserve(bs, 4ULL << 30, n)) n -= 128 * 256;
+    native_high = n;
+#endif
 }
 
 static void release_frames(BootServices *bs) {
     if (native_extension > included_pages)
         bs->release(EXTENSION_BASE, native_extension - included_pages);
     native_extension = 0;
+    if (native_high) bs->release(4ULL << 30, native_high);
+    native_high = 0;
 }
 #endif
 
@@ -43,7 +53,7 @@ typedef struct {
 } Partition;
 
 typedef uint64_t (ELF_ABI *Transfer)(uint64_t, uint64_t, uint64_t, uint64_t);
-typedef uint64_t (ELF_ABI *Populate)(uint64_t, uint64_t, Transfer, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (ELF_ABI *Populate)(uint64_t, uint64_t, Transfer, uint64_t, uint64_t, uint64_t, uint64_t);
 extern uint64_t on_boot_stack(uintptr_t, uint64_t (*)(Partition *), Partition *);
 
 static uint64_t ELF_ABI transfer(uint64_t context, uint64_t sector, uint64_t dst, uint64_t bytes) {
@@ -75,7 +85,7 @@ static uint64_t ELF_ABI transfer(uint64_t context, uint64_t sector, uint64_t dst
 }
 
 static uint64_t populate(Partition *p) {
-    return ((Populate)NATIVE_ENTRY)((uintptr_t)p, p->sectors, transfer, native_extension, usb_bar, usb_selector);
+    return ((Populate)NATIVE_ENTRY)((uintptr_t)p, p->sectors, transfer, native_extension, usb_bar, usb_selector, native_high);
 }
 
 typedef struct PciIO {

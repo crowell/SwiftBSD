@@ -499,10 +499,23 @@ enum UserSpace {
         let extensionTable = scratch + 37 * page
         RAM.zero(extensionTable, page)
         RAM.set(low + 16, extensionTable | 3 | nx)
-        for i in 0..<(UInt64(upperCount) * page / block) {
+        for i in 0..<(UInt64(contiguousPages) * page / block) {
             let pa = upperPool + i * block
             let directory = pa < 2 << 30 ? volume : extensionTable
             RAM.set(directory + ((pa / block) & 511) * 8, pa | 0x83 | nx)
+        }
+        // Slot 3 is MMIO. Map only the EFI-owned high pages in slots
+        // 4 and 5. Scratch page 38 belongs to the USB controller.
+        let highBlocks = UInt64(highPages) * page / block
+        for bank in 0..<((highBlocks + 511) / 512) {
+            let directory = scratch + (39 + bank) * page
+            precondition(directory + page <= current)
+            RAM.zero(directory, page)
+            RAM.set(low + (4 + bank) * 8, directory | 3 | nx)
+            for i in 0..<min(512, highBlocks - bank * 512) {
+                let pa = highRAM + (bank * 512 + i) * block
+                RAM.set(directory + i * 8, pa | 0x83 | nx)
+            }
         }
         #else
         RAM.set(low + 8, volume | 1)
@@ -672,6 +685,13 @@ enum UserSpace {
     private static let poolEnd = pool + (768 << 20)
     #elseif NATIVE_DISK && !XFCE
     private static var upperPool: UInt64 { Platform.imageEnd }
+    #if arch(x86_64)
+    private static let highRAM: UInt64 = 4 << 30
+    private static var highPages: Int { Int(unsafe BootIdentity.highFrames) }
+    #else
+    private static let highPages = 0
+    #endif
+    private static var contiguousPages: Int { upperCount - highPages }
     private static var upperCount: Int { FrameAllocator.highCount }
     private static let poolEnd = pool + (576 << 20)
     #else
@@ -819,8 +839,11 @@ enum UserSpace {
         RAM.zero(current, page)
         setupPairs()
         #elseif NATIVE_DISK && !XFCE
-        precondition(upperCount >= 131072 && upperCount <= 393216 && upperCount % 32768 == 0)
-        precondition(upperPool + UInt64(upperCount) * page <= Platform.imageStart + (2 << 30))
+        precondition(contiguousPages >= 131072 && contiguousPages <= 393216 && contiguousPages % 32768 == 0)
+        precondition(upperPool + UInt64(contiguousPages) * page <= Platform.imageStart + (2 << 30))
+        #if arch(x86_64)
+        precondition(upperCount <= 655360 && highRAM + UInt64(highPages) * page <= alias)
+        #endif
         precondition(end + 2 * tableBytes * (pidMax - fixedSlots) <= poolEnd)
         precondition(tables + 2 * tableBytes * fixedSlots <= Platform.imageStart)
         precondition(boundWord(base(Int(pidMax) - 1)) + 8 <= zeroPage)
@@ -2067,7 +2090,10 @@ enum UserSpace {
     // Allocate from the upper bank first so ordinary desktop operations
     // exercise the extended physical addresses, including fork and swap.
     private static func inPool(_ pa: UInt64) -> Bool {
-        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
+        #if NATIVE_DISK && !XFCE && arch(x86_64)
+        if pa >= highRAM { return pa < highRAM + UInt64(highPages) * page }
+        if pa >= upperPool { return pa < upperPool + UInt64(contiguousPages) * page }
+        #elseif (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if pa >= upperPool { return pa < upperPool + UInt64(upperCount) * page }
         #endif
         return pa >= pool && pa < poolEnd
@@ -2075,7 +2101,10 @@ enum UserSpace {
 
     private static func frameAddress(_ index: Int) -> UInt64 {
         precondition(index >= 0 && index < FrameAllocator.capacity)
-        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
+        #if NATIVE_DISK && !XFCE && arch(x86_64)
+        if index < highPages { return highRAM + UInt64(index) * page }
+        if index < upperCount { return upperPool + UInt64(index - highPages) * page }
+        #elseif (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if index < upperCount { return upperPool + UInt64(index) * page }
         #endif
         return pool + UInt64(index - upperCount) * page
@@ -2083,7 +2112,14 @@ enum UserSpace {
 
     #if NATIVE_DISK
     private static func reserveNativeBuffer(_ count: Int) -> Int? {
-        if let first = unsafe frames.reserveBuffer(count: count, in: 0..<upperCount) { return first }
+        // A contiguous ELF snapshot cannot span the PCI hole.
+        #if !XFCE && arch(x86_64)
+        let split = highPages
+        if split >= count, let first = unsafe frames.reserveBuffer(count: count, in: 0..<split) { return first }
+        #else
+        let split = 0
+        #endif
+        if let first = unsafe frames.reserveBuffer(count: count, in: split..<upperCount) { return first }
         #if XFCE && PACKAGES && arch(x86_64)
         // RAM.direct switches from the supervisor alias to an identity
         // mapping at the end of the user range. Never straddle that switch.
@@ -2110,7 +2146,10 @@ enum UserSpace {
 
     private static func frameIndex(_ pa: UInt64) -> Int {
         precondition(inPool(pa) && pa & mask == 0)
-        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
+        #if NATIVE_DISK && !XFCE && arch(x86_64)
+        if pa >= highRAM { return Int((pa - highRAM) / page) }
+        if pa >= upperPool { return highPages + Int((pa - upperPool) / page) }
+        #elseif (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if pa >= upperPool { return Int((pa - upperPool) / page) }
         #endif
         return upperCount + Int((pa - pool) / page)
