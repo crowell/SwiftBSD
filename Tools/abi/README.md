@@ -232,7 +232,9 @@ first. The stock runner reuses their ELF binaries and checks that FreeBSD
 actually brought up the requested CPU count. Both guests get 2 GiB of RAM.
 The elapsed time in microseconds covers the threaded workload. A separate
 file and pipe test exercises the ordinary dispatcher on pinned CPUs.
-SwiftBSD verifies per-CPU syscall counts. The GENERIC run checks the same
+SwiftBSD verifies per-CPU syscall counts. On two or more CPUs the
+single-user SwiftBSD test also requires a secondary file handler to begin
+and finish within a single CPU 0 user interval. The GENERIC run checks the same
 results without the SwiftBSD diagnostic. The final file loop reports
 nanoseconds per open, write, seek, read, close and byte comparison together.
 Keep the acceleration mode and CPU count the same when comparing kernels.
@@ -316,8 +318,9 @@ The [realtime SMP probe](smp_wallclock.py) compares raw `gettimeofday` and
 `clock_gettime` with stock FreeBSD on one and four CPUs. It also checks the
 optional timezone output, invalid pointers, `CLOCK_SECOND`, unpinned workers,
 per-core fast-call counts, overlapping execution and agreement with the
-guest's wall clock. A worker uses a boot-CPU snapshot of the guest's complete
-time mapping for each joined round; clock adjustments remain serialized.
+guest's wall clock. Each CPU takes a private snapshot of the guest's time
+mapping under Giant. A subsequent Giant ticket invalidates the snapshot
+so a clock adjustment forces ordinary dispatch.
 `--require-fast` verifies that repeated raw calls execute on secondary CPUs
 and that the one-CPU realtime fallback stays within four times the same
 guest's `gettimeofday` duration. Omit it with a pre-feature kernel for an A/B
@@ -337,10 +340,10 @@ reuse and COW fallback. The SwiftBSD AP path is limited to a regular file
 in the immutable boot image and a resident private destination of at most
 256 bytes. A separate [installed UFS probe](../../Tests/native_pread.py)
 checks an entire native regular file of at most 256 bytes copied into the
-worker job while the boot CPU owns the filesystem. Its output must be a
-resident private page. Mutable mappings, capped descriptors, ZFS and larger
-native files fall back to the boot CPU. Ordinary package extraction and all
-native writes still use the boot CPU.
+worker job while the caller owns Giant. Its output must be a resident
+private page. Mutable mappings, capped descriptors, ZFS and larger
+native files use ordinary dispatch on the calling CPU. Native writes and
+package extraction still serialize under Giant.
 Build a private native-login EFI app, install a fresh UFS disk with
 `Tools/distribution/bsdinstall.py`, then run the installed-root probe with
 `--core-only --arch arm64 --fs ufs --accel hvf --cpus 4 --app APP DISK`
@@ -368,8 +371,8 @@ The [fstat SMP probe](smp_fstat.py) compares the exact 224-byte FreeBSD
 rights reduction, invalid and COW destinations, descriptor reuse and exec.
 It compares complete stat bytes after chmod and truncate on `/root` when
 writable, falling back to `/tmp` on read-only installer media.
-SwiftBSD's worker receives a boot-CPU snapshot and may copy it only into
-resident private pages; special nodes retain the serialized path. The
+SwiftBSD checks a private snapshot against Giant's next ticket and may
+copy it only into resident private pages. Special nodes use ordinary dispatch. The
 runner checks worker overlap and per-core fast-call counts. Use disposable
 base images and stock FreeBSD guests, with equal CPU count and acceleration
 for each comparison.

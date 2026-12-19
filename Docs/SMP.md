@@ -18,11 +18,10 @@ kernel concurrency.
 
 ## Current implementation
 
-2A through 2E are in place. Ordinary handlers run on the CPU that trapped.
-CPU 0 still chooses runnable threads, joins each round and waits for the
-handler to finish. Giant still serializes ordinary kernel execution. Step 2F
-removes the global scheduling rendezvous once the VM lifetime constraints
-below are met.
+2A through 2F are in place. Each online user CPU selects work, enters
+user mode and handles its own traps. Ordinary handlers still take Giant.
+The [2F results](#2f-independent-scheduling) distinguish progress during
+another CPU's user interval from simultaneous kernel execution.
 
 ## FreeBSD 15.2 reference
 
@@ -40,8 +39,9 @@ below are met.
 
 ## Implementation order and acceptance criteria
 
-Each change must keep the one-CPU path usable. Keep the existing join as
-the lifetime boundary until VM invalidation and synchronization are in place.
+The earlier steps describe the intermediate kernels and their acceptance
+tests. The shared dispatcher and global join in 2A through 2E were
+temporary. The one-CPU path continues to run directly.
 
 ### 2A. CPU-local execution context
 
@@ -59,9 +59,9 @@ executing CPU, thread identity, stack isolation and teardown after migration.
 
 [CPUContext.swift](../Kernel/CPUContext.swift) keeps a separate context
 per hardware CPU. Each CPU checks its own stack pointer at initialization,
-binding and release. These samples do not bound peak stack usage. CPU 0
-temporarily releases the dispatcher binding during a worker round, because
-it can run a different job. After a successful exec the dispatcher rebinds
+binding and release. These samples do not bound peak stack usage. Each CPU
+releases its dispatcher binding before entering a private user job.
+After a successful exec the dispatcher rebinds
 the thread and its new address space.
 
 ### 2B. Stable process and thread ownership
@@ -106,15 +106,12 @@ unlock and inversion. arm64 waits with WFE and signals with SEV. amd64
 waits with PAUSE. Giant is a transitional busy-wait lock until the scheduler
 can park a kernel continuation.
 
-After single-CPU initialization the dispatcher acquires Giant before
-entering shared kernel code. Before returning to user mode it reserves
-every executing thread under the scheduler lock, then drops both locks.
-Ordinary kernel entries must release Giant and retry outside both locks if
-a user round is outstanding. The joining dispatcher reacquires Giant and
-clears the reservations only after every worker returns. The idle timer
-also runs outside both locks. A secondary CPU needs the explicit handoff
-in 2E as well as Giant to use scheduler storage, the active Task borrow
-and the environment.
+Before 2F, the boot CPU held a group of execution reservations until
+the last worker returned. The exclusive handoff fixture still exercises
+this constraint under `VM_CHECKS`. The production scheduler now takes
+Giant independently of the user mask. Each CPU clears only its own
+reservation before it queues for Giant. User execution and idle waits
+hold neither ticket.
 
 `make check-vm-smp SMP_CPUS=4` forces all three APs to take waiting
 tickets before the boot CPU releases Giant. Every CPU increments a shared
@@ -126,34 +123,21 @@ architecture. Repeat with one CPU to check the uncontended case.
 
 [UserSpace](../Kernel/Memory.swift) reads TTBR0_EL1 or CR3 to locate the
 executing CPU's user leaf tables, supervisor alias and arm64 guard bitmap.
-The boot root serves the selected dispatcher's VM on CPU 0. The other
-CPUs and CPU 0 when running an independent process use private upper
-tables. Each window retains the kernel and device mappings. Threads sharing
-a VM share the same leaf tables. Each window maps the full package guest
-sparse range in both views. The four private directory banks use 2.125 MiB
-of previously reserved RAM in the package profile.
+CPU 0 uses the boot root. Each secondary uses private upper tables
+with the same kernel and device mappings. Threads sharing a VM share
+the same leaves. Each window maps the full package guest sparse range
+in both views. The four private directory banks use 2.125 MiB of
+previously reserved RAM in the package profile.
 
-The dispatcher prepares inactive windows under Giant. Each worker installs
-its root before entering user mode and retains it through trap returns
-and Swift handling. It restores the idle root and invalidates local
-translations before publishing its result. arm64 also synchronizes the
-instruction cache. A CPU acquiring Giant after a different CPU invalidates
-its local translations before touching the boot alias.
-
-A VM's active CPU mask records reservations from departure through join,
-including siblings and borrowers. During that interval the dispatcher
-may use only the existing bounded worker operations. VM writers wait for
-**all** participants to quiesce. This protects frame reuse, copy-on-write,
-file view relocation and changes to executable mappings. The scheduler
-checks reservations before granting kernel entry. VM slot allocation and
-teardown also check that the target's mask is empty. Sparse changes update
-all referencing windows. Teardown disconnects borrowed table frames from
-cached roots before returning them to the allocator.
-
-The global join is conservative. Before removing it, provide an independent
-quiescence or acknowledged invalidation protocol for every affected VM,
-including all aliases of a shared file. Never wait in Giant for a worker
-that needs Giant to finish.
+Each secondary activates its private root under Giant, keeps it through
+user entry and switches back to the idle root before releasing the
+reservation. CPU 0 refreshes its boot window after a handoff. A reserved
+VM includes its borrowers. Changes to the leaf tables wait for active
+users of that VM. Changes to shared file views must also retire users
+of affected aliases. Sparse changes update all referencing windows.
+Teardown disconnects borrowed table frames before returning them to
+the allocator. A generation change tells a returning CPU to retry a
+stale page fault against the new translation.
 
 [MemoryChecks.swift](../Tests/MemoryChecks.swift) makes a second CPU wait
 to split a live COW mapping. It checks that the writer retried, then
@@ -171,7 +155,7 @@ indirect arguments, jail, Capsicum, audit, tracing, signals, errors and partial
 I/O. Charge actual user, kernel, interrupt and idle intervals to each CPU.
 Test ordinary openat, read, write and close on a nonzero CPU with CPU 0 busy.
 
-[Scheduler.swift](../Kernel/Scheduler.swift) keeps round selection, signal
+At 2E, [Scheduler.swift](../Kernel/Scheduler.swift) kept round selection, signal
 delivery and user return in `runSlice`. The trap stub returns to a worker
 that reads its hardware CPU ID. The thread keeps that ID with its saved
 exit, including across a trace stop or blocked syscall. The scheduler can
@@ -208,20 +192,48 @@ blocked retries do not increment it. The counts are cumulative across
 tasks. They establish which CPU executed a call in an isolated test,
 without relying on the user's affinity mask or the CPU meter.
 
-The scheduler still prefers the lowest eligible primary CPU and excludes
-workers after repeated short calls. A runnable CPU 0 spinner can advance between
-file operations, but no CPU runs user code through an ordinary handler.
-The join protects shared translations and snapshots until 2F provides an
-alternative. A secondary call currently pays for both the user round and
-the dispatch round trip.
+The 2E scheduler preferred the lowest eligible primary CPU and excluded
+workers after repeated short calls. A CPU 0 spinner could advance between
+file operations. It had to stop for every ordinary handler.
 
 ### 2F. Independent scheduling
 
-Replace per-round submit/join with a persistent loop on each CPU. Start with
-a synchronized ready queue and enforce one execution owner per thread. Remove
-the short-call exclusion. Preserve affinity, priorities, timers and preemption.
-Then add CPU-local queues, locality and work stealing. Verify progress without
-a global rendezvous, including when CPU 0 has no runnable work.
+[Scheduler.parallel](../Kernel/Scheduler.swift) starts one persistent
+loop per CPU. The only joins in that function are at shutdown, before
+the scheduler storage goes out of scope. A thread owns a stable cell with
+a generation number while its CPU carries a private frame through user mode.
+On return the scheduler finds the original cell even if another thread
+of the process ran in the meantime. It discards retired sibling results
+after exit or exec. Blocked continuations resume on the original trap CPU
+and recheck affinity before returning to user mode.
+
+[ReadyQueues](../Kernel/ReadyQueues.swift) rebuilds CPU lists under Giant
+from runnable cells, keeping FIFO tickets across scans. An executing
+thread cannot be picked twice. Placement counts busy CPUs and prefers
+the previous CPU on ties. Idle CPUs can steal eligible work. Realtime
+priority wins over locality. FIFO keeps its place through timer traps
+and round-robin rotates on expiry. A secondary registers for wakeup before
+releasing Giant, then parks using WFE on arm64 or HLT on amd64. CPU 0
+continues polling devices and deadlines when it has no runnable work.
+A single CPU uses direct dispatch without a scheduling barrier.
+
+The short scheduler lock protects user reservations. A writer can wait
+while holding Giant because returning readers never need Giant to release
+their leases. Other address spaces can stay in user mode. This is a
+wait for the next bounded trap return. The wait still delays
+unrelated kernel entries queued for Giant. The same protocol protects
+libthr word updates, shared semaphore aliases and changes to a child's
+parent ID. A mutable fast-call snapshot is checked against Giant's next
+ticket at the trap. A possible intervening writer forces regular dispatch.
+A private copy that passed the check can complete while a later writer runs.
+
+The single-user test kernel records user entry and trap times, plus start
+and finish times for secondary file handlers. With multiple CPUs,
+`Tests/threads.py` requires `SMP independent file dispatch`. The marker
+requires a whole secondary handler interval strictly inside a CPU 0 user
+interval. [MemoryChecks](../Tests/MemoryChecks.swift) also keeps a CPU 0
+reservation live while a secondary changes an unrelated mapping. Neither
+check requires two handlers to hold Giant at once.
 
 ### 2G. Blocking and wakeups
 
@@ -247,7 +259,83 @@ outside lock waits on different CPUs. Validate with pkg, parallel builds and
 desktop responsiveness after that gate. A single runnable thread cannot
 consume four CPUs at once. Keep benchmark images disposable.
 
-## Reproducing the 2E checks
+## 2F measurements
+
+At `35e8812` the SMP program passed at 1, 2 and 4 CPUs on SwiftBSD
+and FreeBSD 15.2-RELEASE GENERIC in QEMU. Both kernels ran the same
+FreeBSD ELF for each architecture, with 2 GiB and the same CPU count
+and acceleration within each pair. ARM64 ran under both HVF and TCG.
+amd64 ran under TCG. The boot devices and in-memory filesystems differ.
+
+### Compute scaling
+
+Pinned processes divide a fixed amount of arithmetic. Each cell gives
+elapsed milliseconds for SwiftBSD / FreeBSD. These are separate single
+runs per configuration. Some host work overlapped. Both kernels used
+all four CPUs in the pinned four-worker case with zero observed migrations.
+The unpinned workload also covered all four CPUs.
+
+| Guest | 1 CPU, 1 worker | 2 CPUs, 2 workers | 4 CPUs, 4 workers |
+| --- | ---: | ---: | ---: |
+| arm64 HVF | 159.4 / 156.6 | 83.4 / 86.3 | 48.6 / 43.3 |
+| arm64 TCG | 1339.4 / 1302.9 | 697.5 / 681.9 | 411.6 / 369.4 |
+| amd64 TCG | 3304.6 / 3294.1 | 1690.2 / 1706.5 | 877.9 / 902.7 |
+
+### File latency
+
+The CPU 0 spinner has exited for this test. One caller runs 64 warm
+iterations of open, 8 KiB write, seek, 8 KiB read, close and byte
+comparison on a mutable file. Times are microseconds per iteration.
+The 2F column uses the median of three boot means. The FreeBSD column
+uses one boot mean. The final tests ran sequentially. The older 2E
+baseline below was a single sample under different host load.
+
+| Four CPUs | 2E CPU 0 / 3 | 2F CPU 0 / 3 | GENERIC CPU 0 / 3 |
+| --- | ---: | ---: | ---: |
+| arm64 HVF | 7.60 / 50.22 | 12.07 / 20.17 | 2.07 / 2.10 |
+| arm64 TCG | 207.25 / 684.36 | 346.52 / 443.38 | 71.47 / 71.38 |
+| amd64 TCG | 198.62 / 648.58 | 256.90 / 374.87 | 133.06 / 165.13 |
+
+CPU 3 improved on all three configurations. CPU 0 regressed across the
+same comparisons. On a single CPU, the 2F direct path measured 5.16,
+135.70 and 145.26 microseconds respectively. These timings include VM
+and scheduling costs. They do not isolate lock wait time.
+
+### Syscalls and regression checks
+
+The scalar and clock tests passed with `--require-fast` at 1 and 4
+CPUs on both architectures under TCG. In the direct identity loop,
+four workers made 480,000 getpid/getppid calls. SwiftBSD and GENERIC
+took 7.796 and 1.537 seconds on arm64, 3.226 and 0.075 seconds on
+amd64. These single samples overlapped other host work. This workload
+includes bounded fast calls. Ordinary mutable handlers still serialize.
+
+* Both architectures passed the 99 single-CPU ABI probes, along with
+  a separate four-CPU orphan test and 11 probes pinned to CPU 3.
+* All three configurations passed the base and package VM tests at
+  1, 2 and 4 CPUs. The four-CPU package kernels reached multiuser login
+  with 4 GiB and a disposable probe volume and passed the file, pipe and
+  pthread tests. These runs did not start Xfce or use an installed disk.
+* The largest fixed stack frame measured 912,576 bytes. The size of an
+  individual frame does not establish peak stack depth.
+
+Use the commands below for the SMP program, VM tests and ABI checks.
+For the additional measurements, run the following from a built tree
+with cached release media. Add `--fetch` on first use.
+
+```sh
+for arch in arm64 amd64; do
+    python3 -B Tools/abi/smp_processes.py --arch "$arch" --cpus 1 2 4 --accel tcg || exit 1
+    python3 -B Tools/abi/smp_syscalls.py --arch "$arch" --cpus 1 4 --require-fast || exit 1
+done
+for n in 1 2 4; do
+    make check-smp-hvf SMP_CPUS="$n" || exit 1
+    python3 -B Tools/abi/smp_reference.py --arch arm64 --accel hvf --cpus "$n" || exit 1
+done
+python3 -B Tools/abi/smp_processes.py --arch arm64 --accel hvf --cpus 1 2 4 --log-dir .build/smp-hvf
+```
+
+## Reproducing the 2E and 2F checks
 
 Run from the SwiftBSD repository. The stock runner boots a disposable
 FreeBSD 15.2-RELEASE GENERIC guest with the same compiled probe from the
@@ -311,7 +399,7 @@ filesystems differ. Host work overlapped some runs.
 | arm64 TCG | 207.25 | 684.36 | 71.25 | 65.78 |
 | amd64 TCG | 198.62 | 648.58 | 129.09 | 121.61 |
 
-Use this as a latency baseline for 2F. It includes scheduler, VM, filesystem
+The 2F table uses these SwiftBSD values as a latency baseline. It includes scheduler, VM, filesystem
 and user costs. It does not isolate mailbox time or measure concurrent
 handler throughput. In particular, CPU 3 is substantially slower than
 CPU 0 on SwiftBSD even with no competing work.

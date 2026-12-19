@@ -37,17 +37,15 @@ for i in 1 2 3 4; do python3.12 -c 'sum(i*i for i in range(100000000))' & done
 wait
 ```
 
-Ordinary syscalls run on the CPU that took the trap. CPU 0 still schedules
-each user round and waits for all workers to return before handing the
-dispatcher to one CPU at a time under Giant. Workers can also answer
-selected process-local calls and read immutable base-image files during
-a round. A single busy process or an operation such as `pkg update` can
-still spend most of its time on CPU 0. See the [SMP plan](Docs/SMP.md)
-for the remaining scheduling and concurrency work.
+Each CPU schedules threads and handles ordinary syscalls locally. The
+scheduler respects affinity, prefers the previous CPU at equal load and
+steals eligible work. A CPU can finish a file syscall while another stays
+in user mode. Giant still serializes ordinary handlers. Editing a mapping
+also waits for active users of the affected address space. A single busy
+thread can still occupy just one CPU. See the [SMP results](Docs/SMP.md#2f-independent-scheduling)
+for measured scaling and file latency.
 
-The scheduler keeps real-time and traced tasks on a serial path. A worker
-that cannot fit its sparse mappings in the temporary page tables runs on
-its next ordinary turn. ARM64 uses PSCI on QEMU virt.
+ARM64 uses PSCI on QEMU virt.
 amd64 currently requires QEMU TCG with firmware CPU discovery and working
 local APIC timers. Guests without secondary timer support expose one user CPU.
 
