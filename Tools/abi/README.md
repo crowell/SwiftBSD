@@ -263,6 +263,23 @@ TCG. A 120-second timeout bounds each workload. Use `--cpus 4` or
 `--only swiftbsd` for a shorter run. Logs go to
 `.build/reference/smp-processes-<arch>-<cpus>-{freebsd,swiftbsd}.log`.
 
+The optional [truss(1) comparison](truss.py) runs the same unmodified
+FreeBSD 15.2 executable on both kernels. Use the single-user kernels
+and base images from `make check-smp`. Omit `--fetch` with cached media.
+
+```sh
+python3 -B Tools/abi/truss.py --arch amd64 --fetch
+python3 -B Tools/abi/truss.py --arch arm64 --fetch
+```
+
+The checks cover decoded `writev` data and results, a shell pipeline
+with two followed children and their wait statuses, a handled signal,
+and syscall summary counts. Each command has a 60-second timeout.
+Only programs launched by the tracer are inspected. SwiftBSD supports
+single-threaded tracees that opt in with `PT_TRACE_ME` and their
+followed children. Use `--cpus 4` for SMP or `--only swiftbsd` for a smoke
+test. Logs go to `.build/reference/truss-<arch>-{freebsd,swiftbsd}.log`.
+
 To compare stock [top(1)](top.py) on the same CPU count, build the
 single-user kernels and pinned base archives with `make check-smp`.
 Run these commands from the repository root. Omit `--fetch` once the
