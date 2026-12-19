@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--tmux", action="store_true")
     parser.add_argument("--visual", action="store_true")
+    parser.add_argument("--apps", action="store_true")
     args = parser.parse_args()
     source = args.disk.resolve()
     if not source.is_file() or not args.kernel.is_file() or not args.qemu:
@@ -49,6 +50,8 @@ def main():
         session.prepare(console, persistent=True)
         smoke.start_xorg(console)
         session.launch(console, directory)
+        if args.apps:
+            session.open_desktop_apps(console, directory)
         console.run("pkg info -e firefox")
         console.run("firefox --version")
         if args.visual:
