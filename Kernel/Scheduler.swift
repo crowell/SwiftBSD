@@ -1554,6 +1554,14 @@ struct Scheduler {
         return result
     }
 
+    // A user job can answer getppid without taking Giant. Retire only
+    // the affected child's snapshot before publishing its new parent.
+    private mutating func reparent(_ index: Int, to adopter: UInt64) {
+        guard let child = slots[index], child.task.process.ppid != adopter else { return }
+        SMP.waitForReaders(child.task.borrowedVM ?? index)
+        slots[index]?.task.process.ppid = adopter
+    }
+
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
         SMP.quiesce(task.execution.vmSlot)
         if task.process.jid != 0 { jails.leave(task.process.jid) }
@@ -1603,14 +1611,14 @@ struct Scheduler {
             let orphaned = slots[i]?.task.process.ppid == pid
             if orphaned {
                 guard let adopter = slots[i]?.task.reaper, adopter != 0 else { continue }
-                slots[i]?.task.process.ppid = adopter
+                reparent(i, to: adopter)
             }
             if orphaned || lostDebugger, case .zombie(let code) = slots[i]?.task.state {
                 // FreeBSD 15.2 clears P_TRACED on exit. A debugger dying
                 // with an unreaped zombie therefore leaves it to the
                 // reaper, even when the original parent is still alive.
                 if lostDebugger, let adopter = slots[i]?.task.reaper, adopter != 0 {
-                    slots[i]?.task.process.ppid = adopter
+                    reparent(i, to: adopter)
                 }
                 // A live debugger gets the first wait and has already
                 // received SIGCHLD. Defer any new parent's notice until then.
@@ -4237,7 +4245,7 @@ extension Scheduler {
             }
             if slots[i]?.task.waitByPID == false {
                 let adopter = slots[i]?.task.reaper ?? UInt64(root + 1)
-                slots[i]?.task.process.ppid = adopter
+                reparent(i, to: adopter)
                 slots[i]?.task.waitByPID = true
             }
             if event.kill { _ = sendToSlot(9, i) }

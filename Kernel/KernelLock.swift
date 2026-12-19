@@ -148,13 +148,11 @@ extension SMP {
     #endif
 
     static func runSolo(_ frame: inout UserFrame) -> UInt64 {
-        let owner = current
-        reserveUser(0, owner.identity, vm: owner.vmSlot)
+        // No other user loop exists, so no reader needs to advertise
+        // a lease and there is no scheduler ticket to acquire.
+        precondition(userCount == 1)
         releaseKernel()
-        defer {
-            returned(0, owner.identity, vm: owner.vmSlot)
-            enterScheduler()
-        }
+        defer { enterScheduler() }
         return enterUser(&frame, on: 0)
     }
 

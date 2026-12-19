@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -451,10 +452,19 @@ main(void)
     len = 2;
     CHECK(sysctlnametomib("kern.cp_time", total_mib, &len) == 0 && len == 2);
     printf("syscall SMP cpus=%d\n", cpus);
+    // These two transition checks compare the CPU 0 fast-call counter.
+    // Independent scheduling can start the unpinned parent on any CPU.
+    cpuset_t original, boot;
+    CHECK(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(original), &original) == 0);
+    CPU_ZERO(&boot);
+    CPU_SET(0, &boot);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(boot), &boot) == 0);
+    CHECK(sched_getcpu() == 0);
     clock_burst_transitions();
     #if defined(__aarch64__)
     time_burst_transitions();
     #endif
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(original), &original) == 0);
     for (int mode = 0; mode <= (
 #if defined(__aarch64__)
         10

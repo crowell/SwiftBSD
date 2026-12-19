@@ -230,11 +230,23 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         // A queued Giant acquisition conservatively invalidates mutable
         // snapshots. Check after the trap, before copying any bytes. A
         // later writer can overlap the copy of the CPU-private result.
-        let withinBudget = trapped &- (unsafe job.pointee.start) < budget &&
-            (number == 20 || number == 581 || number == 432 ||
-             smp_ticket_tail(SMP.Lock.giant.rawValue) == (unsafe job.pointee.ticket))
+        let withinBudget = trapped &- (unsafe job.pointee.start) < budget
+        let valid: Bool
+        switch number {
+        case 3, 475, 551:
+            valid = smp_ticket_tail(SMP.Lock.giant.rawValue) == (unsafe job.pointee.ticket)
+        case 24, 25, 43, 47, 253:
+            // A single thread cannot change its own credentials between
+            // fast calls. A sibling might have changed them under Giant.
+            valid = (unsafe job.pointee.copyoutSlot) >= 0 ||
+                smp_ticket_tail(SMP.Lock.giant.rawValue) == (unsafe job.pointee.ticket)
+        default:
+            // Reparenting drains the child's lease before changing ppid.
+            // PID, TID, clock resolution and monotonic origin are stable.
+            valid = true
+        }
         #if FULL_BASE
-        if mode.enabled && syscall && fastCalls < 1023 && withinBudget && number == 3,
+        if mode.enabled && syscall && fastCalls < 1023 && withinBudget && number == 3 && valid,
            unsafe job.pointee.copyoutSlot >= 0,
            unsafe fastSequentialRead(job, entry, number) { continue }
         #endif
@@ -255,7 +267,9 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
             let timezone = number == 116
                 ? (indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1) : 0
             if (id == 0 || id == 9 || id == 10 || id == 13),
-               output != 0, timezone == 0, let stamp = wall.at(clock_ticks()),
+               output != 0, timezone == 0,
+               smp_ticket_tail(SMP.Lock.giant.rawValue) == (unsafe job.pointee.ticket),
+               let stamp = wall.at(trapped),
                UserSpace.workerWriteTimespec(unsafe job.pointee.copyoutSlot,
                                              stackBytes: unsafe job.pointee.stackBytes,
                                              at: output, seconds: stamp.seconds,
@@ -271,7 +285,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         // complete tiny native-file copy is frozen in this Job until the
         // next ordinary trap. Different fds, restricted capabilities, long reads
         // and non-private destinations use ordinary dispatch under Giant.
-        if syscall && fastCalls < 1023 && withinBudget && number == 475,
+        if syscall && fastCalls < 1023 && withinBudget && number == 475 && valid,
            unsafe job.pointee.copyoutSlot >= 0 {
             let indirect = entry == 0 || entry == 198
             let fd = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
@@ -308,7 +322,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         }
         // The descriptor table was stable while encoding this private
         // FreeBSD stat. The ticket check above orders it before writers.
-        if syscall && fastCalls < 1023 && withinBudget && number == 551,
+        if syscall && fastCalls < 1023 && withinBudget && number == 551 && valid,
            unsafe job.pointee.copyoutSlot >= 0,
            let snapshot = unsafe job.pointee.stat {
             let indirect = entry == 0 || entry == 198
@@ -405,7 +419,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         case 581: value = cpu
         default: value = nil
         }
-        if syscall && fastCalls < 1023 && withinBudget, let value {
+        if syscall && fastCalls < 1023 && withinBudget && valid, let value {
             if entry == 0 || entry == 198 {
                 unsafe job.pointee.frame.x8 = number
             }
