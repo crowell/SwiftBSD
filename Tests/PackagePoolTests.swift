@@ -146,6 +146,8 @@ struct PackagePoolTests {
             precondition(call(5, path("/data/local.sqlite-shm"), 0x202, 0o600) == .value(3))
             UserSpace.memory[256] = 0x41
             precondition(call(476, 3, 256, 1, first - 1) == .value(1))
+            let occupied = Filesystem.diskBufferBytes
+            precondition(occupied >= first)
             let old = fs.packageFile(3)!.index
             UserSpace.pinned = old
             precondition(call(5, path("/data/other"), 0x202, 0o600) == .value(4))
@@ -156,6 +158,7 @@ struct PackagePoolTests {
             UserSpace.modified = old
             UserSpace.memory[256] = 0x43
             precondition(call(476, 3, 256, 1, size - 1) == .value(1))
+            precondition(Filesystem.diskBufferBytes == occupied + 2 * first)
             let moved = fs.packageFile(3)!
             precondition(moved.index != old && moved.size == size)
             precondition(UserSpace.pinned == moved.index && UserSpace.modified == moved.index)

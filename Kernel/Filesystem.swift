@@ -3653,6 +3653,23 @@ struct Filesystem {
 
     static var dataFailed: Bool { Table.access { $0.failed } }
 
+    static var diskBufferBytes: UInt64 {
+        Table.access { table in
+            #if PACKAGES && XFCE
+            return table.disk.pool.bufferBytes
+            #else
+            // The smaller snapshot formats retain every disk file in a
+            // dedicated slot. Count just its populated sectors.
+            guard table.disk.mounted else { return 0 }
+            var used = 0
+            for i in DataVolume.slots {
+                used += (table.volume[i].size + 511) & ~511
+            }
+            return UInt64(used)
+            #endif
+        }
+    }
+
     static func sync() -> Bool {
         #if PACKAGES
         Table.access { $0.flush() }

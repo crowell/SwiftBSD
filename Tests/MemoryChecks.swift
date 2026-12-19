@@ -47,6 +47,7 @@ enum MemoryChecks {
         var pages = UserSpace.SharedPages()
         let base = AnonymousMemory.highStart
         guard pages.resize(4097), UserSpace.availableFrames == initial - 4097 - 9,
+              TopMemory.wired == 4097 + 9, TopMemory.active == 0,
               !pages.resize(initial), pages.count == 4097,
               pages.map(base, start: 4095, count: 2, prot: 3, writable: true, shared: true),
               UserSpace.write(base + 4095, 2, { $0[0] = 1; $0[1] = 2 }),
@@ -61,7 +62,8 @@ enum MemoryChecks {
         else { Console.failure("VM shared object resize") }
         UserSpace.detachShared(base, length: 4096)
         pages.destroy()
-        guard UserSpace.availableFrames == initial else { Console.failure("VM shared index leak") }
+        guard UserSpace.availableFrames == initial, TopMemory.wired == 0,
+              TopMemory.free == initial else { Console.failure("VM shared index leak") }
     }
 
     // Independently started processes share exact R/RX file pages, but
@@ -849,7 +851,7 @@ enum MemoryChecks {
               case .value(0) = UserSpace.advise(base, page, behavior: 5),
               UserSpace.read(base, 1, { $0[0] }) == 0x55,
               UserSpace.clone(into: 1), !UserSpace.splitWrite(base),
-              UserSpace.lockedBytes == page else { Console.failure("VM mlock") }
+              UserSpace.lockedBytes == page, TopMemory.wired == 1 else { Console.failure("VM mlock") }
         let systemLimit = UserSpace.maxUserWired
         UserSpace.maxUserWired = 1
         guard case .value(0) = UserSpace.lock(base, page, limit: size),
@@ -865,9 +867,9 @@ enum MemoryChecks {
         else { Console.failure("VM unwired child") }
         UserSpace.activate(0)
         guard UserSpace.read(base, 1, { $0[0] }) == 0x55,
-              UserSpace.change(base, page, 0), UserSpace.lockedBytes == page,
+              UserSpace.change(base, page, 0), UserSpace.lockedBytes == page, TopMemory.wired == 1,
               !UserSpace.accessible(base, 1), UserSpace.change(base, page, 3),
-              UserSpace.lockedBytes == page, !UserSpace.splitWrite(base),
+              UserSpace.lockedBytes == page, TopMemory.wired == 1, !UserSpace.splitWrite(base),
               UserSpace.change(base + page, page, 0),
               case .error(12) = UserSpace.lock(base + page, page, limit: size)
         else { Console.failure("VM wired mprotect") }
@@ -877,7 +879,7 @@ enum MemoryChecks {
         else { Console.failure("VM mlockall") }
         UserSpace.lockAll(unlocking: true)
         UserSpace.destroy(1)
-        guard UserSpace.lockedBytes == 0, UserSpace.change(base, size + page, nil),
+        guard UserSpace.lockedBytes == 0, TopMemory.wired == 0, UserSpace.change(base, size + page, nil),
               UserSpace.availableFrames == initial else { Console.failure("VM munlockall") }
     }
 
@@ -942,11 +944,13 @@ enum MemoryChecks {
     private static func swap(base: UInt64, initial: Int) {
         let page: UInt64 = 4096
         let size = 3 * page
+        let reads = TopMemory.swapPagesIn, writes = TopMemory.swapPagesOut
         guard case .value = UserSpace.swap(enabling: true),
               UserSpace.populate(base, size, 3),
               UserSpace.write(base, size, { $0.update(repeating: 0xa5) }),
               case .value = UserSpace.advise(base, size, behavior: 4),
               SwapDevice.used == 3, UserSpace.availableFrames == initial,
+              TopMemory.free == initial, TopMemory.swapPagesOut == writes + 3,
               UserSpace.inheritZero(base, page),
               UserSpace.change(base + page, page, 1),
               UserSpace.clone(into: 1), UserSpace.availableFrames == initial - 3
@@ -962,6 +966,7 @@ enum MemoryChecks {
         guard UserSpace.read(base + 2 * page, 1, { $0[0] }) == 0xa5,
               case .value = UserSpace.advise(base, page, behavior: 3),
               SwapDevice.used == 2, UserSpace.availableFrames == initial - 1,
+              TopMemory.active == 1, TopMemory.swapPagesIn == reads + 1,
               UserSpace.change(base + page, page, 3),
               UserSpace.write(base + page, 1, { $0[0] = 0x5a }),
               UserSpace.change(base + page, page, 5), UserSpace.executable(base + page),
@@ -972,7 +977,8 @@ enum MemoryChecks {
               SwapDevice.used == 0, UserSpace.availableFrames == initial - 3,
               UserSpace.read(base + 2 * page, 1, { $0[0] }) == 0,
               UserSpace.change(base, size, nil), UserSpace.availableFrames == initial,
-              case .value = UserSpace.swap(enabling: false)
+              case .value = UserSpace.swap(enabling: false),
+              TopMemory.swapPagesIn == reads + 2, TopMemory.swapPagesOut == writes + 3
         else { Console.failure("VM swap promotion") }
     }
 

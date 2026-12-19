@@ -829,6 +829,7 @@ enum UserSpace {
     // IRQ handlers do not call into the VM, and no operation here yields.
     nonisolated(unsafe) private static var frames = FrameAllocator()
     static var free: Int { unsafe frames.free }
+    static var frameUsage: FrameAllocator.Usage { unsafe frames.usage }
     #if VM_CHECKS
     static var availableFrames: Int { free }
     #endif
@@ -1343,9 +1344,9 @@ enum UserSpace {
         return RAM.get(slot(va)) != 0
     }
 
-    private static func acquire() -> UInt64 {
+    private static func acquire(pinned: Bool = false) -> UInt64 {
         // Callers check the entire operation's budget before touching PTEs.
-        guard let index = unsafe frames.take() else { preconditionFailure() }
+        guard let index = unsafe frames.take(pinned: pinned) else { preconditionFailure() }
         return frameAddress(index)
     }
 
@@ -1451,17 +1452,19 @@ enum UserSpace {
             #endif
             while count > desired {
                 let index = frame(count - 1)
-                unsafe frames.release(index)
+                unsafe frames.release(index, pinned: true)
                 count -= 1
                 #if (XFCE && PACKAGES) || NATIVE_DISK
-                if count % 512 == 0 { unsafe frames.release(Int(roots[count / 512])) }
+                if count % 512 == 0 { unsafe frames.release(Int(roots[count / 512]), pinned: true) }
                 #endif
             }
             while count < desired {
-                let pa = acquire()
+                // Object pages and their private index must stay at the
+                // same PA until the object shrinks or is destroyed.
+                let pa = acquire(pinned: true)
                 RAM.zero(pa, page)
                 #if (XFCE && PACKAGES) || NATIVE_DISK
-                if count % 512 == 0 { roots[count / 512] = UInt32(frameIndex(acquire())) }
+                if count % 512 == 0 { roots[count / 512] = UInt32(frameIndex(acquire(pinned: true))) }
                 RAM.edit(entryAddress(count), 8) { $0.storeWord(UInt64(frameIndex(pa)), at: 0) }
                 #else
                 indices[count] = UInt32(frameIndex(pa))
@@ -1868,6 +1871,9 @@ enum UserSpace {
     private static func rebind(_ leaf: UInt64, to fresh: UInt64) {
         let bits = RAM.get(leaf)
         let backing = RAM.get(leaf + tableBytes)
+        // A locked swap or borrowed file page can become a managed
+        // frame. Page-out excludes locks, so no pin moves the other way.
+        if bits & wired != 0 && inPool(fresh) { unsafe frames.pin(frameIndex(fresh)) }
         var active = leaf >= leaves && leaf - leaves < tableBytes
         var va = active ? (leaf - leaves) / 8 * page : 0
         #if XFCE && PACKAGES
@@ -1900,7 +1906,7 @@ enum UserSpace {
 
     private static func pageIn(_ leaf: UInt64, _ pa: UInt64) {
         relocate(leaf, to: acquire())
-        SwapDevice.release(Int((pa - swapStart) / page), leaf: leaf)
+        SwapDevice.release(Int((pa - swapStart) / page), leaf: leaf, pagedIn: true)
     }
 
     // An allocation that would fail can reclaim private anonymous pages
@@ -1963,7 +1969,7 @@ enum UserSpace {
         if backing & addressMask == zeroPage {
             unsafe frames.releaseZero()
         } else if charged(backing) {
-            unsafe frames.release(frameIndex(backing & addressMask))
+            unsafe frames.release(frameIndex(backing & addressMask), pinned: RAM.get(slot) & wired != 0)
         } else if onSwap(backing & addressMask) {
             SwapDevice.release(Int(((backing & addressMask) - swapStart) / page), leaf: slot)
         } else {
@@ -2948,7 +2954,16 @@ enum UserSpace {
             guard splitWrite(va) else { preconditionFailure() }
         }
         unsafe frames.wireUpperBound += 1
+        if let index = privateFrame(leaf) { unsafe frames.pin(index) }
         RAM.set(leaf, RAM.get(leaf) | wired)
+    }
+
+    // External object pages are pinned once by SharedPages. The zero
+    // page, boot image, optional swap and device aliases live outside
+    // the managed frame pool reported by hw.physmem.
+    private static func privateFrame(_ leaf: UInt64) -> Int? {
+        let backing = RAM.get(leaf + tableBytes), pa = backing & addressMask
+        return backing & external == 0 && inPool(pa) ? frameIndex(pa) : nil
     }
 
     // Bulk wiring skips holes, guard reservations and PROT_NONE. A
@@ -2959,7 +2974,10 @@ enum UserSpace {
             let leaf = slot(va)
             let bits = RAM.get(leaf)
             if unlocking {
-                if bits & wired != 0 { RAM.set(leaf, bits & ~wired) }
+                if bits & wired != 0 {
+                    if let index = privateFrame(leaf) { unsafe frames.unpin(index) }
+                    RAM.set(leaf, bits & ~wired)
+                }
             } else if bits & wired == 0 && permits(bits, writing: false) {
                 wire(va)
             }
@@ -3241,6 +3259,9 @@ enum UserSpace {
                     let backing = RAM.get(slot(va) + tableBytes)
                     let pa = backing & addressMask
                     let locked = RAM.get(slot(va)) & wired != 0
+                    // Promotion can split a shared page. Drop the old
+                    // pin before wire() resolves and pins the new PA.
+                    if locked, let index = privateFrame(slot(va)) { unsafe frames.unpin(index) }
                     if pa == zeroPage && (prot == 1 || prot == 3) {
                         RAM.set(slot(va) + tableBytes, backing & ~UserPage.executable)
                         RAM.set(slot(va), zeroEntry(prot, backing))

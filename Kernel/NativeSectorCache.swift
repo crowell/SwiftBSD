@@ -8,6 +8,7 @@
 struct NativeSectorCache: ~Copyable {
     private var tags = InlineArray<4096, UInt64>(repeating: 0)
     private var bytes = InlineArray<2097152, UInt8>(repeating: 0)
+    private(set) var bufferBytes: UInt64 = 0
 
     private static func index(_ sector: UInt64) -> Int {
         // Mix in the cylinder group for alike offsets in different groups.
@@ -52,6 +53,7 @@ struct NativeSectorCache: ~Copyable {
                 let word = source.load(fromByteOffset: n * 512 + i, as: UInt128.self)
                 target.storeBytes(of: word, toByteOffset: base + i, as: UInt128.self)
             }
+            if tags[slot] == 0 { bufferBytes += 512 }
             tags[slot] = address + 1
         }
     }
@@ -61,7 +63,10 @@ struct NativeSectorCache: ~Copyable {
         for n in 0..<(count / 512) {
             let address = sector + UInt64(n)
             let slot = Self.index(address)
-            if tags[slot] == address + 1 { tags[slot] = 0 }
+            if tags[slot] == address + 1 {
+                tags[slot] = 0
+                bufferBytes -= 512
+            }
         }
     }
 }

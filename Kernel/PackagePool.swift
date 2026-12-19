@@ -15,12 +15,16 @@ struct PackagePool {
         var checksum: UInt32 = 0
     }
     var blocks = InlineArray<11776, Block>(repeating: Block())
+    // Only disk-backed inodes contribute to vfs.bufspace. Moving a
+    // resident run changes its address but never its charge.
+    private(set) var bufferBytes: UInt64 = 0
 
     static func count(_ bytes: Int) -> Int {
         (bytes + DataVolume.slotBytes - 1) / DataVolume.slotBytes
     }
 
     mutating func claim(_ index: Int, _ range: Range<Int>) {
+        if DataVolume.slots.contains(index) { bufferBytes += UInt64(range.count * DataVolume.slotBytes) }
         for i in range {
             precondition(blocks[i].owner == nil)
             blocks[i] = Block(slot: UInt32(index + 1), dirtyPages: .max)
@@ -28,6 +32,7 @@ struct PackagePool {
     }
 
     mutating func release(_ index: Int, _ range: Range<Int>) {
+        if DataVolume.slots.contains(index) { bufferBytes -= UInt64(range.count * DataVolume.slotBytes) }
         for i in range {
             precondition(blocks[i].owner == index)
             blocks[i] = Block()

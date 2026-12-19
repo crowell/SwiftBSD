@@ -10,6 +10,7 @@ enum SectorCacheTests {
         var one = sector.mutableSpan
         precondition(unsafe !cache.read(0, into: &one))
         unsafe cache.insert(0, data.span)
+        precondition(unsafe cache.bufferBytes == 131072)
         var output = InlineArray<131072, UInt8>(repeating: 0)
         var whole = output.mutableSpan
         precondition(unsafe cache.read(0, into: &whole))
@@ -20,6 +21,7 @@ enum SectorCacheTests {
             for i in 0..<512 { precondition(one[i] == data[n * 512 + i]) }
         }
         unsafe cache.invalidate(99, count: 1024)
+        precondition(unsafe cache.bufferBytes == 131072 - 1024)
         precondition(unsafe !cache.read(0, into: &whole))
         for n in 98...101 {
             let hit = unsafe cache.read(UInt64(n), into: &one)
@@ -30,6 +32,7 @@ enum SectorCacheTests {
         unsafe cache.insert(4097, data.span.extracting(512..<1024))
         precondition(unsafe !cache.read(0, into: &one))
         unsafe cache.invalidate(0, count: 512)
+        precondition(unsafe cache.bufferBytes == 131072 - 1024)
         precondition(unsafe cache.read(4097, into: &one) && one[0] == 1)
         unsafe cache.insert(UInt64.max, data.span)
         precondition(unsafe !cache.read(.max, into: &one))

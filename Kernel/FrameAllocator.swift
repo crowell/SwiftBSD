@@ -47,7 +47,19 @@ struct FrameAllocator {
     typealias Owners = InlineArray<65536, UInt8>
     #endif
     private var owners = Owners(repeating: 0)
+    // Count a private frame once even when several processes mlock the
+    // same read-only page. A pinned object owns one reference regardless
+    // of how many external mappings it backs.
+    private var pins = Owners(repeating: 0)
     private var cursor = 0
+
+    // Physical residency differs from the allocation budget below. Fork
+    // credits and deferred zero pages have no frame in the bitmap yet.
+    struct Usage {
+        var resident = 0
+        var wired = 0
+    }
+    private(set) var usage = Usage()
 
     // Each potentially writable owner reserves a future private frame.
     // A split releases one share immediately before taking a frame.
@@ -82,7 +94,7 @@ struct FrameAllocator {
         free += 1
     }
 
-    mutating func take() -> Int? {
+    mutating func take(pinned: Bool = false) -> Int? {
         guard free != 0 else { return nil }
         while available[cursor] == 0 { cursor = (cursor + 1) % (Self.capacity / 64) }
         let bit = available[cursor].trailingZeroBitCount
@@ -90,7 +102,21 @@ struct FrameAllocator {
         available[cursor] &= ~(1 << bit)
         owners[index] = 1
         free -= 1
+        usage.resident += 1
+        if pinned { pin(index) }
         return index
+    }
+
+    mutating func pin(_ index: Int) {
+        precondition(pins[index] < owners[index] & ~Self.readOnly)
+        if pins[index] == 0 { usage.wired += 1 }
+        pins[index] += 1
+    }
+
+    mutating func unpin(_ index: Int) {
+        precondition(pins[index] != 0)
+        pins[index] -= 1
+        if pins[index] == 0 { usage.wired -= 1 }
     }
 
     // Page tables and temporary file buffers borrow aligned runs of RAM.
@@ -107,6 +133,8 @@ struct FrameAllocator {
         guard runAvailable(first: first, count: count) else { return false }
         for i in (first / 64)..<((first + count) / 64) { available[i] = 0 }
         free -= count
+        usage.resident += count
+        usage.wired += count
         return true
     }
 
@@ -118,6 +146,8 @@ struct FrameAllocator {
             available[i] = .max
         }
         free += count
+        usage.resident -= count
+        usage.wired -= count
     }
 
     // Each bitmap word covers 64 frames. The caller supplies a single
@@ -165,8 +195,9 @@ struct FrameAllocator {
 
     func shared(_ index: Int) -> Bool { owners[index] & ~Self.readOnly > 1 }
 
-    mutating func release(_ index: Int) {
+    mutating func release(_ index: Int, pinned: Bool = false) {
         precondition(owners[index] > 0)
+        if pinned { unpin(index) }
         if sealed(index) {
             if shared(index) {
                 owners[index] -= 1
@@ -177,6 +208,8 @@ struct FrameAllocator {
         owners[index] -= 1
         free += 1
         if owners[index] == 0 {
+            precondition(pins[index] == 0)
+            usage.resident -= 1
             available[index / 64] |= 1 << (index % 64)
         }
     }
@@ -195,6 +228,12 @@ enum SwapDevice {
     nonisolated(unsafe) private static var cursor = 2
     nonisolated(unsafe) private static var enabled = false
     nonisolated(unsafe) private static var count = 0
+    // Boot-lifetime transfer counts survive swapoff. Discarding a slot
+    // during unmap or MADV_FREE never reads its contents back.
+    nonisolated(unsafe) private static var reads: UInt64 = 0
+    nonisolated(unsafe) private static var writes: UInt64 = 0
+    static var pagesIn: UInt64 { unsafe reads }
+    static var pagesOut: UInt64 { unsafe writes }
     static var active: Bool { unsafe enabled }
     static var used: Int { unsafe count }
     static var remaining: Int { active ? usable - used : 0 }
@@ -213,12 +252,14 @@ enum SwapDevice {
         unsafe owners[i] = leaf
         unsafe cursor = i + 1 < blocks ? i + 1 : 2
         unsafe count += 1
+        unsafe writes &+= 1
         return i
     }
 
-    static func release(_ index: Int, leaf: UInt64) {
+    static func release(_ index: Int, leaf: UInt64, pagedIn: Bool = false) {
         precondition(used > 0 && leaf != 0 && owner(index) == leaf)
         unsafe owners[index] = 0
         unsafe count -= 1
+        if pagedIn { unsafe reads &+= 1 }
     }
 }

@@ -22,6 +22,7 @@ private struct RootPartition: UFSWritableDevice {
     let sectors: UInt64
     #if !XFCE
     private nonisolated(unsafe) static var sectorsRead = NativeSectorCache()
+    static var bufferBytes: UInt64 { unsafe sectorsRead.bufferBytes }
     #endif
 
     func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
@@ -55,6 +56,9 @@ enum NativeFiles {
     nonisolated(unsafe) private static var readWrite = false
     static var active: Bool { unsafe mounted }
     static var zfs: Bool { unsafe pool != nil }
+    #if !XFCE
+    static var bufferBytes: UInt64 { RootPartition.bufferBytes }
+    #endif
     static var writable: Bool {
         guard unsafe readWrite && VirtioBlock.attachRoot() != nil else { return false }
         return unsafe pool?.writable ?? true
