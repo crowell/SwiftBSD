@@ -67,16 +67,44 @@ enum Pipes {
             drains &+= 1
         }
 
+        // The physical ring is a power of two, unlike an adjustable
+        // socket high-water mark. Each transfer needs at most two spans.
+        mutating func put(_ input: Span<UInt8>, offset: Int) {
+            let start = (head + used + offset) & (ringSize - 1)
+            let first = min(input.count, ringSize - start)
+            var target = bytes.mutableSpan
+            Pipes.copy(input.extracting(0..<first), into: &target, at: start)
+            if first < input.count {
+                Pipes.copy(input.extracting(first..<input.count), into: &target, at: 0)
+            }
+        }
+
+        // Project the ring in place. A by-value access through MutableSpan
+        // can copy the entire endpoint even for a short control message.
+        mutating func get(_ output: inout MutableSpan<UInt8>, skip: Int) {
+            let start = (head + skip) & (ringSize - 1)
+            let first = min(output.count, ringSize - start)
+            let source = bytes.span
+            Pipes.copy(source.extracting(start..<(start + first)), into: &output, at: 0)
+            if first < output.count {
+                Pipes.copy(source.extracting(0..<(output.count - first)), into: &output, at: first)
+            }
+        }
+
         mutating func stage(_ address: UInt64, _ length: Int, offset: Int) -> Bool {
-            let start = head + used + offset
-            // Physical rings are always a power of two. The socket's
-            // adjustable high-water mark need not be one.
-            let mask = ringSize - 1
-            return UserSpace.read(address, UInt64(length)) { input in
-                for i in 0..<length { bytes[(start + i) & mask] = input[i] }
+            UserSpace.read(address, UInt64(length)) { input in
+                put(input, offset: offset)
                 return true
             } ?? false
         }
+    }
+
+    private static func copy(_ data: Span<UInt8>, into output: inout MutableSpan<UInt8>, at offset: Int) {
+        #if hasFeature(Embedded)
+        UserSpace.copy(data, into: &output, at: offset)
+        #else
+        for i in 0..<data.count { output[offset + i] = data[i] }
+        #endif
     }
 
     #if XFCE || NATIVE_DISK
@@ -122,26 +150,16 @@ enum Pipes {
         let head = unsafe endpoints[target].head
         if writing {
             guard unsafe endpoints[target].space >= count else { return nil }
-            let start = (head + used) % capacity
-            let first = min(count, capacity - start)
             guard UserSpace.residentInput(vm, address, count, { data in
-                func store(_ ring: inout QueueBytes) {
-                    var bytes = ring.mutableSpan
-                    UserSpace.copy(data.extracting(0..<first), into: &bytes, at: start)
-                    if first < count { UserSpace.copy(data.extracting(first..<count), into: &bytes) }
-                }
-                unsafe store(&endpoints[target].bytes)
+                unsafe endpoints[target].put(data, offset: 0)
             }) else { return nil }
             unsafe endpoints[target].used += count
             unsafe endpoints[target].arrivals &+= 1
             return UInt64(count)
         }
         let n = min(count, used)
-        let first = min(n, capacity - head)
         guard n > 0, UserSpace.residentOutput(vm, address, n, { output in
-            let data = unsafe endpoints[target].bytes.span
-            UserSpace.copy(data.extracting(head..<(head + first)), into: &output)
-            if first < n { UserSpace.copy(data.extracting(0..<(n - first)), into: &output, at: first) }
+            unsafe endpoints[target].get(&output, skip: 0)
         }) else { return nil }
         unsafe endpoints[target].head = (head + n) % capacity
         unsafe endpoints[target].used -= n
@@ -463,7 +481,7 @@ enum Pipes {
             let capacity = entries[index].ringSize
             let head = entries[index].head
             let copied = n == 0 || UserSpace.write(address, UInt64(n), { output in
-                for i in 0..<n { output[i] = entries[index].bytes[(head + skip + i) & (capacity - 1)] }
+                entries[index].get(&output, skip: skip)
             })
             if datagram {
                 if !peek { entries[index].discardDatagram() }
