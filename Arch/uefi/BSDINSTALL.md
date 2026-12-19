@@ -133,8 +133,9 @@ The hostname file should contain `swiftbsd-native`. With the launcher,
 press Control-A then x to leave QEMU. The boot console identifies UFS2
 or ZFS. Check for `/dev/vtbd0p2 on / (ufs, ...)` or `zroot/ROOT/default on /
 (zfs, ...)`. If the root is `base on / (swiftbsd, ...)`, the kernel is
-using its read-only fallback. Earlier disk images require a fresh install
-with the new kernel and layout.
+using its read-only fallback. The amd64 console installer at `51b3d85`
+supports [upgrading a copy](#upgrade-a-copy-of-an-amd64-console). Older
+layouts may require a fresh install.
 
 ## Build a disk from the checkout
 
@@ -248,6 +249,72 @@ To test a separate copy, shut down the source VM completely, then use
 `python3 -B Tools/distribution/utm.py amd64 Copy.utm --recover "Virtual Machine.utm" --network`.
 This requires a single standalone disk and creates new EFI variables.
 The original VM stays untouched.
+
+### Upgrade a copy of an amd64 console
+
+Changing the network adapter restores DNS and HTTPS on the original
+`51b3d85` image. Its kernel can still fail while bootstrapping `pkg`,
+extracting the archive, or loading a repository catalogue. Those fixes
+are in the installed kernel. Booting the original disk again will still
+use its old `/boot/loader.efi`.
+
+In the running guest, use `mount` to identify the root filesystem. Save
+your files and run `sync && /sbin/reboot -pq`. Wait for a complete
+power-off. Keep the original as a backup. Use a stopped, trusted UTM
+bundle with one internal disk, or a standalone `.qcow2` or `.raw` image.
+A suspended guest is unsuitable.
+
+From the SwiftBSD checkout on macOS, use the development toolchain,
+QEMU and UTM. Supply the path to your original VM, choose new output
+names and substitute `--fs ufs` for a UFS2 installation.
+
+```sh
+make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1
+python3 -B Tools/distribution/upgrade_console.py --fs zfs --fetch \
+  "Virtual Machine.utm" --output Updated.qcow2
+python3 -B Tools/distribution/utm.py amd64 Updated.utm \
+  --recover Updated.qcow2 --network
+```
+
+The helper runs FreeBSD 15.2 against a private copy, verifies the old
+loader, replaces it and checks the filesystem. It requires a successful
+SwiftBSD login, writable root and shutdown in a snapshot before publishing
+the disk. Open `Updated.utm` in UTM without an ISO. The new machine uses
+its own disk and EFI variables. The original VM stays unchanged.
+
+To use a supplied matching build, skip `make` and pass
+`--app BOOTX64.EFI --manifest native-login.bin` to `upgrade_console.py`.
+Keep that EFI file. After the first upgrade, pass the previous version
+as `--previous-app` alongside the new one. The tool requires the original
+login manifest and console login settings.
+
+### Install packages on a networked console
+
+Check for `IPv4 online` and a writable UFS or ZFS root. As root, run the
+following in the guest. Skip the bootstrap step if `pkg -N` already
+reports installed packages.
+
+```sh
+pkg bootstrap -y
+pkg update
+pkg install -y tree
+/usr/local/bin/tree --version
+```
+
+The guest uses FreeBSD's HTTPS repositories and signing keys. The initial
+catalogue import can take several minutes in software emulation. Check
+for signature or fork errors even if the command exits successfully.
+Use `df -h /` to check available space. On ZFS, large updates also
+consume space in the [intent log](#persistence-tests-and-limits).
+
+To repeat the online check from the host, use a fresh, powered-off
+login disk. The test boots with outbound networking and discards all
+guest writes. Use `--bootstrap` for a shorter check.
+
+```sh
+python3 -B Tests/installed_packages.py --arch amd64 SwiftBSD-amd64-ufs.raw
+python3 -B Tests/installed_packages.py --arch arm64 --accel hvf SwiftBSD-arm64-hvf-zfs.raw
+```
 
 ### Build the ISO and a blank UTM machine
 
