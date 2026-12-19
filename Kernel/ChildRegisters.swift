@@ -45,10 +45,13 @@ enum ChildRegisters {
                 out.put(104, saved.x13) // rcx
                 out.put(112, saved.x8) // rax
                 out.put(136, saved.pc) // rip
-                out.put(144, 0x23)     // user CS
+                // Report FreeBSD's GUCODE_SEL selector.  SwiftBSD's GDT
+                // uses a different physical slot, but ptrace is an ABI:
+                // GDB selects its amd64 target from r_cs == 0x43.
+                out.put(144, 0x43)     // FreeBSD user CS
                 out.put(152, saved.pstate & 0x0dd5 | 0x202)
                 out.put(160, saved.sp) // rsp
-                out.put(168, 0x1b)     // user SS
+                out.put(168, 0x3b)     // FreeBSD user SS
             } ? .value(0) : .error(14)
         }
         if request == 35 { // PT_GETFPREGS: FreeBSD's 512-byte FXSAVE image.
@@ -97,8 +100,8 @@ enum ChildRegisters {
         if request == 34 { // PT_SETREGS
             return UserSpace.read(address, 176) { input -> ResultCode in
                 let flags = input.littleWord(at: 152)
-                guard input.littleWord(at: 144) == 0x23,
-                      input.littleWord(at: 168) == 0x1b,
+                guard input.littleWord(at: 144) == 0x43,
+                      input.littleWord(at: 168) == 0x3b,
                       flags & 0x202 == 0x202,
                       flags & ~UInt64(0x0fd7) == 0 else { return .error(22) }
                 frame.x12 = input.littleWord(at: 0)

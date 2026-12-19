@@ -2239,6 +2239,9 @@ struct Scheduler {
                     }
                     #endif
                     discardThreads(&task)
+                    #if arch(x86_64)
+                    task.debug.clearDBRegsOnExec()
+                    #endif
                     task.threadID = nil
                     task.threadName = nil
                     task.wakePending = false
@@ -3877,6 +3880,11 @@ extension Scheduler {
         let address = descriptor ? r.x3 : r.x2
         let data = (descriptor ? r.x4 : r.x3) & 0xffff_ffff
         switch request {
+        case 1, 2, 4, 5: // PT_READ_I/D and PT_WRITE_I/D: one 32-bit word.
+            guard task.process.fs.sameRoot(as: child.process.fs) else { return .error(1) }
+            return ChildTrace.transferWord(address, data: data, writing: request == 4 || request == 5,
+                                           child: child.borrowedVM ?? index,
+                                           parent: task.borrowedVM ?? Int(task.process.pid - 1))
         case 8: // PT_KILL: SIGKILL wins over debugger holds and queued signals.
             slots[index]?.process.signals.pending = PendingSignals()
             slots[index]?.debug.suspended = false
@@ -3930,6 +3938,22 @@ extension Scheduler {
             let result = ChildRegisters.set(request, address: address, frame: &changed)
             if case .value = result { slots[index]?.frame = changed }
             return result
+        #if arch(x86_64)
+        case 37: // PT_GETDBREGS: FreeBSD struct dbreg, 16 64-bit slots.
+            return child.debug.getDBRegs(address)
+        case 38: // PT_SETDBREGS: accept only genuinely unarmed images.
+            return slots[index]!.debug.setDBRegs(address)
+        case 71, 73: // PT_GETFSBASE, PT_GETGSBASE
+            let base = request == 71 ? child.frame.tls : child.frame.gsBase
+            return UserSpace.write(address, 8) { $0.put(0, base) } ? .value(0) : .error(14)
+        case 72, 74: // PT_SETFSBASE, PT_SETGSBASE
+            guard let base = UserSpace.read(address, 8, { $0.littleWord(at: 0) })
+            else { return .error(14) }
+            guard UserSpace.addressRange(base, 1) else { return .error(22) }
+            if request == 72 { slots[index]?.frame.tls = base }
+            else { slots[index]?.frame.gsBase = base }
+            return .value(0)
+        #endif
         case 23, 24: // PT_FOLLOW_FORK, PT_LWP_EVENTS
             let bit: UInt64 = request == 23 ? 8 : 16
             slots[index]?.traceMask = data == 0 ? mask & ~bit : mask | bit

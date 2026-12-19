@@ -19,6 +19,44 @@ struct ChildTrace {
     var suspended = false
     var executing = false
     var restoredFrame = false
+    #if arch(x86_64)
+    // FreeBSD's per-LWP PCB debug register image.  An unarmed image is
+    // faithful to the hardware: SwiftBSD does not enable DR7 watchpoints.
+    private var dbregs = InlineArray<8, UInt64>(repeating: 0)
+
+    func getDBRegs(_ address: UInt64) -> ResultCode {
+        UserSpace.write(address, 128) { out in
+            out.update(repeating: 0)
+            for i in 0..<4 { out.put(i * 8, dbregs[i]) }
+            out.put(48, dbregs[6])
+            out.put(56, dbregs[7])
+        } ? .value(0) : .error(14)
+    }
+
+    mutating func setDBRegs(_ address: UInt64) -> ResultCode {
+        var next = dbregs
+        guard UserSpace.read(address, 128, { input in
+            for i in 0..<4 { next[i] = input.littleWord(at: i * 8) }
+            next[6] = input.littleWord(at: 48)
+            next[7] = input.littleWord(at: 56)
+            return true
+        }) == true else { return .error(14) }
+        guard next[6] >> 32 == 0, next[7] >> 32 == 0 else { return .error(22) }
+        for i in 0..<4 {
+            if (next[7] >> (16 + i * 4)) & 3 == 2 { return .error(22) }
+        }
+        // Enabling a hardware breakpoint needs DR state in every CPU's
+        // switch path and a #DB trap.  Do not accept an armed image until
+        // those execution semantics exist; software INT3 remains usable.
+        guard next[7] & 0xff == 0 else { return .error(45) }
+        dbregs = next
+        return .value(0)
+    }
+
+    mutating func clearDBRegsOnExec() {
+        dbregs = InlineArray<8, UInt64>(repeating: 0)
+    }
+    #endif
     private var number: UInt64 = 0
     private var count = 0
     private var args = InlineArray<8, UInt64>(repeating: 0)
@@ -215,5 +253,43 @@ struct ChildTrace {
             offset += n
         }
         return UserSpace.write(address + 24, 8) { $0.put(0, offset) } ? .value(0) : .error(14)
+    }
+
+    // FreeBSD's legacy PT_READ_{I,D}/PT_WRITE_{I,D} move exactly one int,
+    // including an unaligned word crossing a page boundary. A short child
+    // transfer is ENOMEM; the tracer's address space is restored on every
+    // path before returning to the syscall dispatcher.
+    static func transferWord(_ address: UInt64, data: UInt64, writing: Bool,
+                             child: Int, parent: Int) -> ResultCode {
+        guard address <= UInt64.max - 4 else { return .error(12) }
+        var value: UInt64 = 0
+        var offset: UInt64 = 0
+        while offset < 4 {
+            let start = offset
+            let count = min(4 - start, 4096 - ((address + start) & 4095))
+            UserSpace.activate(child)
+            if writing {
+                let wrote = UserSpace.debugWrite(address + start, count) { out in
+                    for i in 0..<out.count {
+                        out[i] = UInt8(truncatingIfNeeded: data >> ((start + UInt64(i)) * 8))
+                    }
+                }
+                UserSpace.activate(parent)
+                guard wrote else { return .error(12) }
+            } else {
+                let read = UserSpace.read(address + start, count) { bytes in
+                    var part: UInt64 = 0
+                    for i in 0..<bytes.count {
+                        part |= UInt64(bytes[i]) << (UInt64(i) * 8)
+                    }
+                    return part
+                }
+                UserSpace.activate(parent)
+                guard let read else { return .error(12) }
+                value |= read << (start * 8)
+            }
+            offset += count
+        }
+        return .value(writing ? 0 : value)
     }
 }
