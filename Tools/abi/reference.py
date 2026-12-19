@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the exact ELF probes from a SwiftBSD test image on FreeBSD 15.2 GENERIC."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import io
 import lzma
@@ -66,7 +67,7 @@ def media(cpu, fetch, work):
     return disk
 
 
-def programs(image, cpu):
+def programs(image, cpu, *, include=()):
     # Use bytes already linked for the Swift guest, not a second compilation.
     base = runpy.run_path(str(ROOT / "Tools/pack-base.py"))
     header, entry = base["HEADER"], base["ENTRY"]
@@ -80,9 +81,12 @@ def programs(image, cpu):
             start, length = record[7:9]
             path = data[start:start + length]
             match = re.fullmatch(rb"/usr/bin/([A-Za-z0-9]+)-probe", path)
-            if not match:
+            if match:
+                name = match[1].decode("ascii")
+            elif path in include:
+                name = path.decode("ascii")
+            else:
                 continue
-            name = match[1].decode("ascii")
             offset, length = record[10], record[12]
             if (offset + length > table or length > 4 << 20 or data[offset:offset+4] != b"\x7fELF"
                     or name in result):
@@ -195,15 +199,17 @@ def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False, mem
     return argv
 
 
-def run(cpu, argv, log, *, racct=False, biba=False, volume_mib=64, timeout=300):
+@contextmanager
+def console(argv, log, timeout=300):
     deadline = time.monotonic() + timeout
     buf = bytearray()
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as guest, log.open("wb") as output:
-        def until(marker):
+        def until(marker, seconds=None):
             start = len(buf)
+            end = min(deadline, time.monotonic() + seconds) if seconds else deadline
             while marker not in buf[start:]:
-                if time.monotonic() >= deadline or len(buf) > 4 << 20:
+                if time.monotonic() >= end or len(buf) > 4 << 20:
                     raise RuntimeError(f"timeout or excessive output awaiting {marker!r} in {log}")
                 if not select.select([guest.stdout], [], [], 1)[0]:
                     continue
@@ -214,47 +220,55 @@ def run(cpu, argv, log, *, racct=False, biba=False, volume_mib=64, timeout=300):
                 output.write(block)
                 output.flush()
                 if b"SETUP-FAILED" in buf[start:]:
-                    raise RuntimeError(f"setting up {cpu} probes failed, see {log}")
+                    raise RuntimeError(f"setting up guest probes failed, see {log}")
         def send(text):
-            guest.stdin.write(text.encode("ascii") + b"\r")
+            # Strings are shell commands, bytes are raw console keystrokes.
+            guest.stdin.write(text if isinstance(text, bytes) else text.encode("ascii") + b"\r")
             guest.stdin.flush()
         try:
-            until(b"Autoboot in")
-            guest.stdin.write(b"3" if racct or biba else b"2")
-            guest.stdin.flush()
-            if racct or biba:
-                if racct:
-                    until(b"OK ")
-                    send("set kern.racct.enable=1")
-                if biba:
-                    until(b"OK ")
-                    send("load /boot/kernel/kernel")
-                    until(b"OK ")
-                    send("load /boot/kernel/mac_biba.ko")
-                until(b"OK ")
-                send("boot -s")
-            until(b"RETURN for /bin/sh:")
-            if b"188a89823921 GENERIC " + cpu.encode() not in buf:
-                raise RuntimeError(f"expected FreeBSD 15.2 RELEASE GENERIC {cpu}, see {log}")
-            send("")
-            until(b" # ")
-            # The only newfs target is a freshly allocated, guest-only memory
-            # disk. The installer stays read-only and all writes are disposable.
-            send("stty -echo; uname -mrs")
-            until(b"FreeBSD 15.2-RELEASE " + cpu.encode())
-            size = f"{volume_mib:d}m"
-            labels = "tunefs -l enable /dev/md0 && " if biba else ""
-            send(f"mdconfig -a -t swap -s {size} -u 0 && newfs -O 2 /dev/md0 && "
-                 f"{labels}mount -o acls /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")
-            until(b"FS-READY")
-            send("tar -xf /dev/vtbd1 -C /tmp && /bin/sh /tmp/run.sh || echo SETUP-''FAILED")
-            until(b"REFERENCE-DONE")
-            send("/sbin/halt -p")
-            if guest.wait(timeout=25):
-                raise RuntimeError(f"reference shutdown failed, see {log}")
+            yield guest, buf, send, until
         finally:
             if guest.poll() is None:
                 guest.kill()
+
+
+def run(cpu, argv, log, *, racct=False, biba=False, volume_mib=64, timeout=300, exercise=None):
+    with console(argv, log, timeout) as (guest, buf, send, until):
+        until(b"Autoboot in")
+        send(b"3" if racct or biba else b"2")
+        if racct or biba:
+            if racct:
+                until(b"OK ")
+                send("set kern.racct.enable=1")
+            if biba:
+                until(b"OK ")
+                send("load /boot/kernel/kernel")
+                until(b"OK ")
+                send("load /boot/kernel/mac_biba.ko")
+            until(b"OK ")
+            send("boot -s")
+        until(b"RETURN for /bin/sh:")
+        if b"188a89823921 GENERIC " + cpu.encode() not in buf:
+            raise RuntimeError(f"expected FreeBSD 15.2 RELEASE GENERIC {cpu}, see {log}")
+        send("")
+        until(b" # ")
+        # The only newfs target is a freshly allocated, guest-only memory
+        # disk. The installer stays read-only and all writes are disposable.
+        send("stty -echo; uname -mrs")
+        until(b"FreeBSD 15.2-RELEASE " + cpu.encode())
+        size = f"{volume_mib:d}m"
+        labels = "tunefs -l enable /dev/md0 && " if biba else ""
+        send(f"mdconfig -a -t swap -s {size} -u 0 && newfs -O 2 /dev/md0 && "
+             f"{labels}mount -o acls /dev/md0 /tmp && echo FS-''READY || echo SETUP-''FAILED")
+        until(b"FS-READY")
+        if exercise:
+            exercise(send, until)
+        else:
+            send("tar -xf /dev/vtbd1 -C /tmp && /bin/sh /tmp/run.sh || echo SETUP-''FAILED")
+            until(b"REFERENCE-DONE")
+        send("/sbin/halt -p")
+        if guest.wait(timeout=25):
+            raise RuntimeError(f"reference shutdown failed, see {log}")
     return bytes(buf).replace(b"\r", b"")
 
 

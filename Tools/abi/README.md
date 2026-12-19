@@ -240,8 +240,35 @@ python3 -B Tools/abi/smp_reference.py --arch amd64 --cpus 4 --fetch
 ```
 
 Use 1 through 4 CPUs. Omit `--fetch` with cached release media. Logs go
-to `.build/reference/smp-<arch>-<cpus>.log`. Other reference suites
-continue to boot with one CPU.
+to `.build/reference/smp-<arch>-<cpus>.log`.
+
+To compare stock [top(1)](top.py) on the same CPU count, build the
+single-user kernels and pinned base archives with `make check-smp`.
+Run these commands from the repository root. Omit `--fetch` once the
+FreeBSD mini-memstick images are cached.
+
+```sh
+python3 -B Tools/abi/top.py --arch arm64 --fetch
+python3 -B Tools/abi/top.py --arch amd64 --fetch
+```
+
+Each command runs two isolated QEMU guests using TCG and four CPUs by
+default. Use `--cpus` for two to four CPUs. The runner verifies that the
+release's `/usr/bin/top` in the SwiftBSD test image and on the GENERIC
+installer have identical SHA-256 digests. It cross-links a [two-thread
+workload](../../Tests/hot.c) once and runs that same ELF in both guests.
+No network device or installed system disk is attached.
+
+The test records the clock and CPU sysctls, checks the size of the serial
+terminal across exec, then runs three one-second batch samples per view.
+It checks the process view and `-H -T -P` thread view at idle and with one
+busy thread pinned to CPU 1. After the first sample, one busy CPU should
+account for roughly 25% user time on a four-CPU guest. The remaining CPUs
+should stay mostly idle. Interactive runs wait for timer updates and send
+`P`, `H` and `q` through the serial console to verify both redraws and a clean
+exit. Logs including the terminal escape sequences go to
+`.build/reference/top-<arch>-{freebsd,swiftbsd}.log`. Use `--log-dir` for a
+separate run or `--only swiftbsd` for a single-kernel smoke test.
 
 The [socket path probe](../../Tests/socketpaths.c) runs in the IPC suite with
 AF_LOCAL enabled. It compares listener and accepted socket flags, short
