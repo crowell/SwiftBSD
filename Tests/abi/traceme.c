@@ -1,5 +1,4 @@
-// Inspect only our own opted-in, stopped children. No attachment,
-// memory writes, register access, stepping, injected signals or PC changes.
+// Inspect only our own opted-in, stopped children.
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -130,6 +129,16 @@ inspect_write(void)
     struct ptrace_io_desc io = { PIOD_READ_D, word, copy, sizeof(copy) };
     CHECK(ptrace(PT_IO, child, (caddr_t)&io, 0) == 0 && io.piod_len == sizeof(copy));
     CHECK(memcmp(copy, "Parent", sizeof(copy)) == 0 && strcmp(word, "parent") == 0);
+    char changed[] = "Child!";
+    io.piod_op = PIOD_WRITE_D;
+    io.piod_addr = changed;
+    io.piod_len = sizeof(changed);
+    CHECK(ptrace(PT_IO, child, (caddr_t)&io, 0) == 0 && io.piod_len == sizeof(changed));
+    io.piod_op = PIOD_READ_D;
+    io.piod_addr = copy;
+    io.piod_len = sizeof(copy);
+    CHECK(ptrace(PT_IO, child, (caddr_t)&io, 0) == 0 && io.piod_len == sizeof(copy));
+    CHECK(memcmp(copy, changed, sizeof(copy)) == 0 && strcmp(word, "parent") == 0);
     CHECK(ptrace(PT_SYSCALL, child, (caddr_t)1, 0) == 0);
     CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
     CHECK(ptrace(PT_LWPINFO, child, (caddr_t)&pl, sizeof(pl)) == 0);
@@ -139,7 +148,7 @@ inspect_write(void)
     CHECK(ptrace(PT_DETACH, child, (caddr_t)1, 0) == 0);
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     close(fd[1]);
-    CHECK(read(fd[0], copy, sizeof(copy)) == sizeof(copy) && !memcmp(copy, "Parent", sizeof(copy)));
+    CHECK(read(fd[0], copy, sizeof(copy)) == sizeof(copy) && !memcmp(copy, changed, sizeof(copy)));
     close(fd[0]);
     return 0;
 }

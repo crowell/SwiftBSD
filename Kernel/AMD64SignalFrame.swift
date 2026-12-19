@@ -21,7 +21,7 @@ enum SignalFrame {
 
     // Use the same mapping for copyin and copyout. A timer can interrupt
     // with live RCX and R11. FXSAVE64 bytes 416...511 are reserved or software-only.
-    private static func registers(_ r: inout UserFrame, fp: Bool,
+    static func registers(_ r: inout UserFrame, fp: Bool,
                                   _ visit: (inout UInt64, Int) -> Void) {
         visit(&r.x0, 24)  // rdi
         visit(&r.x1, 32)  // rsi

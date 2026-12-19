@@ -3505,6 +3505,51 @@ enum UserSpace {
         RAM.edit(alias + va, Int(count), body)
         return true
     }
+
+    // ptrace(PT_IO) writes to a stopped child's mapped page. A debugger may
+    // replace an instruction in RX text, but the release image and another
+    // process's library snapshot must never be changed. Make a private page
+    // first and keep its original user protection. The caller splits writes
+    // at page boundaries and restores the tracer's address space afterward.
+    static func debugWrite(_ va: UInt64, _ count: UInt64,
+                           _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
+        guard count > 0, count <= page - (va & mask),
+              accessible(va, count, reading: true) else { return false }
+        let pageVA = va & ~mask
+        let leaf = slot(pageVA)
+        let bits = RAM.get(leaf)
+        let backing = RAM.get(leaf + tableBytes)
+        let old = backing & addressMask
+        guard backing & external == 0 || privateFile(backing) else { return false }
+        var local = false
+        if inPool(old), backing & anonymous != 0, !sealed(old) {
+            local = unsafe !frames.shared(frameIndex(old))
+        }
+        let target: UInt64
+        if local {
+            target = old
+        } else {
+            guard free > 0 else { return false }
+            let fresh = acquire()
+            RAM.copy(from: old, to: fresh, count: page)
+            let prot: UInt64 = executable(pageVA) ? 5 :
+                (permits(bits, writing: true) || bits & copyOnWrite != 0 ? 3 : 1)
+            let locked = bits & wired != 0
+            release(leaf)
+            flush_page(pageVA, alias + pageVA)
+            bind(leaf, fresh, prot, inherit: anonymous)
+            if codeTag(bits) != 0 { RAM.set(leaf, RAM.get(leaf) | codeTag(bits)) }
+            if locked { wire(pageVA) }
+            flush_page(pageVA, alias + pageVA)
+            target = fresh
+        }
+        RAM.edit(target + (va & mask), Int(count), body)
+        #if arch(arm64)
+        clean_code(alias + pageVA, page)
+        #endif
+        sync_code()
+        return true
+    }
 }
 
 extension Span where Element == UInt8 {

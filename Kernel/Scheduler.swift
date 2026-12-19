@@ -3676,8 +3676,8 @@ extension Scheduler {
 #endif
 
 // Cooperative ptrace(2) and pdptrace(2). Only the opted-in child's parent
-// can trace the child and its followed descendants. No external attach,
-// arbitrary signal injection, memory writes or register changes.
+// can trace the child and its followed descendants. External attach and
+// arbitrary signal injection still need separate lifecycle support.
 extension Scheduler {
     // SwiftBSD currently loads PIE and the runtime linker at fixed bases.
     // FreeBSD's PROC_ASLR_NOFORCE is therefore the truthful status: no
@@ -3778,7 +3778,7 @@ extension Scheduler {
             return .value(0)
         case 12: // PT_IO
             guard task.process.fs.sameRoot(as: child.process.fs) else { return .error(1) }
-            return ChildTrace.readData(address, child: child.borrowedVM ?? index,
+            return ChildTrace.transferData(address, child: child.borrowedVM ?? index,
                                        parent: task.borrowedVM ?? Int(task.process.pid - 1))
         case 13: // PT_LWPINFO
             return child.debug.lwpInfo(address, size: data, tid: child.tid,
@@ -3789,6 +3789,13 @@ extension Scheduler {
             guard data > 0 && data <= Int32.max else { return .error(22) }
             let tid = child.tid
             return UserSpace.write(address, 4) { $0.put(0, tid, width: 4) } ? .value(1) : .error(14)
+        case 33, 35: // PT_GETREGS and PT_GETFPREGS
+            return ChildRegisters.get(request, address: address, frame: child.frame)
+        case 34, 36: // PT_SETREGS and PT_SETFPREGS
+            guard var changed = slots[index]?.frame else { return .error(3) }
+            let result = ChildRegisters.set(request, address: address, frame: &changed)
+            if case .value = result { slots[index]?.frame = changed }
+            return result
         case 23, 24: // PT_FOLLOW_FORK, PT_LWP_EVENTS
             let bit: UInt64 = request == 23 ? 8 : 16
             slots[index]?.traceMask = data == 0 ? mask & ~bit : mask | bit

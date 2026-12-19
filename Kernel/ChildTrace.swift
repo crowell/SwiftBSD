@@ -163,30 +163,45 @@ struct ChildTrace {
         } ? .value(0) : .error(14)
     }
 
-    // PT_IO read requests from the authorized parent. The child is stopped
-    // and all workers have joined. Never retain an alias or user span across
-    // address-space switches. Copyout performs the parent's usual COW check.
-    static func readData(_ address: UInt64, child: Int, parent: Int) -> ResultCode {
+    // PT_IO requests from the authorized tracer. The child is stopped and
+    // all workers have joined. Never retain an alias or user span across an
+    // address-space switch; always restore the tracer's active tables.
+    static func transferData(_ address: UInt64, child: Int, parent: Int) -> ResultCode {
         guard let io = UserSpace.read(address, 32, { input in
             (input.littleWord(at: 0) & 0xffff_ffff, input.littleWord(at: 8),
              input.littleWord(at: 16), input.littleWord(at: 24))
         }) else { return .error(14) }
-        guard io.0 == 1 || io.0 == 3 else { return .error(45) }
+        guard (1...4).contains(io.0) else { return .error(22) }
+        let writing = io.0 == 2 || io.0 == 4
         let source = io.1, destination = io.2, size = io.3
         guard source <= UInt64.max - size, destination <= UInt64.max - size else { return .error(14) }
         var buffer = InlineArray<4096, UInt8>(repeating: 0)
         var offset: UInt64 = 0
         while offset < size {
-            let n = min(size - offset, 4096 - ((source + offset) & 4095))
-            UserSpace.activate(child)
-            let ok = UserSpace.read(source + offset, n) { data in
-                for i in 0..<data.count { buffer[i] = data[i] }
-                return true
+            let n = min(min(size - offset, 4096 - ((source + offset) & 4095)),
+                        4096 - ((destination + offset) & 4095))
+            if writing {
+                guard UserSpace.read(destination + offset, n, { data in
+                    for i in 0..<data.count { buffer[i] = data[i] }
+                    return true
+                }) == true else { return .error(14) }
+                UserSpace.activate(child)
+                let wrote = UserSpace.debugWrite(source + offset, n) { out in
+                    for i in 0..<out.count { out[i] = buffer[i] }
+                }
+                UserSpace.activate(parent)
+                guard wrote else { return .error(14) }
+            } else {
+                UserSpace.activate(child)
+                let ok = UserSpace.read(source + offset, n) { data in
+                    for i in 0..<data.count { buffer[i] = data[i] }
+                    return true
+                }
+                UserSpace.activate(parent)
+                guard ok == true, UserSpace.write(destination + offset, n, { out in
+                    for i in 0..<out.count { out[i] = buffer[i] }
+                }) else { return .error(14) }
             }
-            UserSpace.activate(parent)
-            guard ok == true, UserSpace.write(destination + offset, n, { out in
-                for i in 0..<out.count { out[i] = buffer[i] }
-            }) else { return .error(14) }
             offset += n
         }
         return UserSpace.write(address + 24, 8) { $0.put(0, offset) } ? .value(0) : .error(14)

@@ -17,7 +17,7 @@ enum SignalFrame {
 
     // The C frame exposes vectors as a tuple. Visit the named fields in ABI
     // order in both directions, keeping TLS, FAR and all padding private.
-    private static func registers(_ r: inout UserFrame, fp: Bool,
+    static func registers(_ r: inout UserFrame, fp: Bool,
                                   _ visit: (inout UInt64, Int) -> Void) {
         var offset = 16
         func word(_ value: inout UInt64) {
