@@ -103,7 +103,7 @@ struct Scheduler {
         // action is an ordinary user return. Deferred copyout, signal
         // delivery and accounting timers need its own kernel context.
         var workerAffinity: UInt8 {
-            guard case .ready = state, !retry, !stopped, !traced,
+            guard case .ready = state, cpu.workerHint, !retry, !stopped, !traced,
                   !lendingVM, borrowedVM == nil, cpu.pending == nil, !cpu.retryFault,
                   !debug.resumeEntry, !debug.resumeSignal,
                   sending == nil, !extended.deferredClear, interruptedSleep == 0,
@@ -116,6 +116,13 @@ struct Scheduler {
         mutating func collectWorker(_ job: borrowing SMP.Job, on core: Int) {
             frame = job.frame
             cpu.last = UInt8(core)
+            let calls = job.fastCalls
+            let ticks = job.ticks
+            let exited = job.exit
+            let fault = job.pageFault
+            let productive = calls > 1 || ticks >= max(1, SystemInfo.frequency / 1000)
+            if productive { noteUserWork(true) }
+            else if exited != .max && !fault { noteUserWork(false) }
             threadUsage.user &+= job.ticks
             threadUsage.system &+= job.systemTicks
             processUsage.user &+= job.ticks
@@ -137,6 +144,16 @@ struct Scheduler {
                 cpu.retryFault = true
             } else {
                 cpu.pending = job.exit
+            }
+        }
+
+        mutating func noteUserWork(_ productive: Bool) {
+            if productive {
+                cpu.shortCalls = 0
+                cpu.workerHint = true
+            } else {
+                cpu.shortCalls = min(8, cpu.shortCalls &+ 1)
+                cpu.workerHint = cpu.shortCalls < 8
             }
         }
 
@@ -1771,6 +1788,7 @@ struct Scheduler {
                 task.threadUsage.system &+= before &- since
                 var userTicks: UInt64?
                 var joined: UInt64 = 0
+                let resolvingPending = task.cpu.pending != nil
                 let exit = SMP.userCount == 1 ? unsafe run_user(&task.frame) :
                     runRound(&task, slot: activeSlot, userTicks: &userTicks,
                              joined: &joined, rotate: &rotate, scan: &scan)
@@ -1785,6 +1803,20 @@ struct Scheduler {
                 task.processUsage.system &+= elapsed - user - stall
                 task.threadUsage.system &+= elapsed - user - stall
                 let trap = Process.trap(&task.frame, esr: exit, isChild: task.process.pid != root + 1)
+                // The boot CPU must serialize ordinary filesystem syscalls.
+                // Sampling the actual user interval avoids a cross-core
+                // rendezvous for each short open, write or close while a
+                // process is one of several independent ready tasks. A timer
+                // quantum or AP-safe syscall makes it eligible again.
+                let longUser = user >= max(1, SystemInfo.frequency / 1000)
+                if !resolvingPending {
+                    if case .syscall = trap {
+                        switch task.frame.x8 {
+                        case 20, 24, 25, 39, 43, 47, 234: task.noteUserWork(true)
+                        default: task.noteUserWork(longUser)
+                        }
+                    } else if longUser { task.noteUserWork(true) }
+                }
                 switch trap {
                 case .syscall: break
                 #if ABI_OBSERVE
@@ -2250,6 +2282,8 @@ struct Scheduler {
                     task.threadName = nil
                     task.wakePending = false
                     task.extended = ExtendedError()
+                    task.cpu.workerHint = true
+                    task.cpu.shortCalls = 0
                     task.enforceOnExec = false
                     task.barrier = MemoryBarrier()
                     task.process.resources.stopProfiling()
@@ -2494,6 +2528,13 @@ struct Scheduler {
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif
             task.complete(result, r)
+            // A process resuming a blocked read may enter a long compute
+            // phase immediately, as with workers released through a pipe.
+            // Give it a bounded AP chance after the deferred read completes.
+            if retrying && r.x8 == 3, case .value = result {
+                task.cpu.shortCalls = 0
+                task.cpu.workerHint = true
+            }
             #if arch(arm64)
             let clockBurstCall = r.x8 == 234 || r.x8 == 232
             #else

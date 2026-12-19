@@ -13,6 +13,11 @@ enum SMP {
     struct Context {
         var affinity = SMP.userMask
         var last: UInt8 = 0
+        // Give a new process a bounded chance to run on another CPU. Once
+        // it demonstrates a short syscall loop, keep it on the boot CPU
+        // until it spends a measurable interval in user mode again.
+        var workerHint = true
+        var shortCalls: UInt8 = 0
         var usage = CPUAccounting.Window(at: clock_ticks())
         var pending: UInt64?
         var retryFault = false
