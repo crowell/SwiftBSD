@@ -61,12 +61,27 @@ worker(int id, int gate, int ready, pid_t parent, int mode)
     CHECK(CPU_CMP(&set, &got) == 0);
     CHECK(write(ready, "r", 1) == 1);
     CHECK(read(gate, &token, 1) == 0);
+    uid_t real_uid = (uid_t)(1100 + id), effective_uid = (uid_t)(2100 + id);
+    gid_t real_gid = (gid_t)(3100 + id), effective_gid = (gid_t)(4100 + id);
+    if (mode >= 3) {
+        CHECK(setresgid(real_gid, effective_gid, 0) == 0);
+        CHECK(setresuid(real_uid, effective_uid, 0) == 0);
+    }
     int sink = mode == 2 ? open("/dev/null", O_WRONLY) : -1;
     if (mode == 2) CHECK(sink >= 0);
     pid_t self = getpid();
-    for (int i = 0; i < ITERATIONS; i++) {
+    int iterations = mode >= 3 ? ITERATIONS / 2 : ITERATIONS;
+    for (int i = 0; i < iterations; i++) {
         errno = EBUSY;
-        if (mode != 0) {
+        if (mode >= 3) {
+            if (mode == 3) {
+                CHECK(getuid() == real_uid && geteuid() == effective_uid);
+                CHECK(getgid() == real_gid && getegid() == effective_gid);
+            } else {
+                CHECK(syscall(SYS_getuid) == real_uid && syscall(SYS_geteuid) == effective_uid);
+                CHECK(syscall(SYS_getgid) == real_gid && syscall(SYS_getegid) == effective_gid);
+            }
+        } else if (mode != 0) {
             CHECK(syscall(SYS_getpid) == self);
             CHECK(syscall(SYS_getppid) == parent);
         } else {
@@ -111,7 +126,8 @@ run(int count, int mode)
     sample(&b);
     CHECK(b.usec > a.usec);
     printf("syscall SMP variant=%s workers=%d calls=%d wall-us=%ju system-us=%ju\n",
-        mode == 0 ? "direct" : mode == 1 ? "indirect" : "mixed",
+        mode == 0 ? "direct" : mode == 1 ? "indirect" :
+        mode == 2 ? "mixed" : mode == 3 ? "cred-direct" : "cred-indirect",
         count, 2 * ITERATIONS * count,
         (uintmax_t)(b.usec - a.usec), (uintmax_t)system);
     for (int i = 0; i <= cpus; i++) {
@@ -150,7 +166,7 @@ main(void)
     len = 2;
     CHECK(sysctlnametomib("kern.cp_time", total_mib, &len) == 0 && len == 2);
     printf("syscall SMP cpus=%d\n", cpus);
-    for (int mode = 0; mode <= 2; mode++) {
+    for (int mode = 0; mode <= 4; mode++) {
         run(1, mode);
         if (cpus >= 2) run(2, mode);
         if (cpus >= 4) run(4, mode);

@@ -125,8 +125,9 @@ filesystem state. Secondary CPUs run independent user threads and processes
 on private kernel stacks. A scheduler slot holds the process, its active
 thread and any blocking operation. The boot CPU joins workers before
 mutating shared kernel state and does not schedule while borrowing a buffer.
-Secondary CPUs can answer bounded batches of `getpid` and `getppid` from
-immutable per-job snapshots. Other syscalls still return to the boot CPU.
+Secondary CPUs can answer bounded batches of `getpid`, `getppid`, `getuid`,
+`geteuid`, `getgid` and `getegid` from immutable per-job snapshots. Other
+syscalls still return to the boot CPU.
 Interrupt code saves the user context and returns to the scheduler. It never
 runs the Swift allocator or filesystem. A timer can preempt a user loop.
 A syscall budget also rotates runnable processes. Nice changes the budget.

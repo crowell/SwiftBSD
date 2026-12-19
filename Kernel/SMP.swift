@@ -56,6 +56,10 @@ extension SMP {
         // these calls without touching the boot CPU's scheduler or VM state.
         var pid: UInt64 = 0
         var ppid: UInt64 = 0
+        var realUID: UInt64 = 0
+        var effectiveUID: UInt64 = 0
+        var realGID: UInt64 = 0
+        var effectiveGID: UInt64 = 0
         var batchTicks: UInt64 = 0
         var start: UInt64 = 0
         var stop: UInt64 = 0
@@ -118,18 +122,25 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         // FreeBSD's libc syscall(2) enters with SYS_syscall (0) in the
         // service register and the requested number in the first argument.
         // __syscall(2) uses 198. Direct libc stubs use the requested number
-        // in the service register. All three forms are equivalent here
-        // because getpid/getppid have no arguments.
+        // in the service register. All three forms are equivalent for these
+        // scalar identity calls because none takes a user pointer or args.
         let entry = unsafe job.pointee.frame.x8
         let number = entry == 0 || entry == 198
             ? unsafe job.pointee.frame.x0 : entry
         let fastCalls = unsafe job.pointee.fastCalls
         let budget = unsafe job.pointee.batchTicks
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
-        if syscall && fastCalls < 1023 && withinBudget && (number == 20 || number == 39) {
-            let pid = unsafe job.pointee.pid
-            let ppid = unsafe job.pointee.ppid
-            let value = number == 20 ? pid : ppid
+        let value: UInt64?
+        switch number {
+        case 20: value = unsafe job.pointee.pid
+        case 39: value = unsafe job.pointee.ppid
+        case 24: value = unsafe job.pointee.realUID
+        case 25: value = unsafe job.pointee.effectiveUID
+        case 43: value = unsafe job.pointee.effectiveGID
+        case 47: value = unsafe job.pointee.realGID
+        default: value = nil
+        }
+        if syscall && fastCalls < 1023 && withinBudget, let value {
             if entry == 0 || entry == 198 {
                 unsafe job.pointee.frame.x8 = number
             }

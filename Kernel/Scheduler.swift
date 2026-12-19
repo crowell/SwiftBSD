@@ -1526,16 +1526,28 @@ struct Scheduler {
             jobs[cpu].translationRoot = roots[cpu]
             jobs[cpu].pid = slots.span[slot]!.process.pid
             jobs[cpu].ppid = slots.span[slot]!.process.ppid
+            jobs[cpu].realUID = slots.span[slot]!.process.credentials.realUID
+            jobs[cpu].effectiveUID = slots.span[slot]!.process.credentials.uid
+            jobs[cpu].realGID = slots.span[slot]!.process.credentials.realGID
+            jobs[cpu].effectiveGID = slots.span[slot]!.process.credentials.groups.effective
             jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
         }
         jobs[primary].frame = task.frame
         jobs[primary].pid = task.process.pid
         jobs[primary].ppid = task.process.ppid
+        jobs[primary].realUID = task.process.credentials.realUID
+        jobs[primary].effectiveUID = task.process.credentials.uid
+        jobs[primary].realGID = task.process.credentials.realGID
+        jobs[primary].effectiveGID = task.process.credentials.groups.effective
         jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
         for cpu in 0..<4 where indices[cpu] >= 0 {
             jobs[cpu].frame = threads.span[indices[cpu]]!.frame
             jobs[cpu].pid = task.process.pid
             jobs[cpu].ppid = task.process.ppid
+            jobs[cpu].realUID = task.process.credentials.realUID
+            jobs[cpu].effectiveUID = task.process.credentials.uid
+            jobs[cpu].realGID = task.process.credentials.realGID
+            jobs[cpu].effectiveGID = task.process.credentials.groups.effective
             jobs[cpu].batchTicks = batch
         }
         SMP.run(&jobs, mask: mask)

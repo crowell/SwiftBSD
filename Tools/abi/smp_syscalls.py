@@ -31,9 +31,9 @@ def report(log, cpus, require_fast=False):
     text = log.read_text(errors="replace").replace("\r", "")
     if f"syscall SMP cpus={cpus}\n" not in text or "syscall SMP probe passed\n" not in text:
         raise ValueError(f"incomplete syscall SMP result in {log}")
-    rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
+    rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed|cred-direct|cred-indirect) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
                       text, re.M)
-    expected = [(variant, n) for variant in ("direct", "indirect", "mixed")
+    expected = [(variant, n) for variant in ("direct", "indirect", "mixed", "cred-direct", "cred-indirect")
                 for n in (1, 2, 4) if n <= cpus]
     if [(r[0], int(r[1])) for r in rows] != expected:
         raise ValueError(f"incorrect worker counts in {log}")
