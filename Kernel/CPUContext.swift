@@ -25,7 +25,6 @@ extension SMP {
         var current: Execution?
         var inUser = false
         var giant: UInt64?
-        var scheduler: UInt64?
         var traps: UInt64 = 0
         var minimumStack: UInt64 = .max
 
@@ -56,33 +55,23 @@ extension SMP {
         }
     }
 
-    enum Lock: UInt64 { case giant, scheduler }
+    enum Lock: UInt64 { case giant }
 
     // Interrupt entry never takes these locks and a CPU cannot migrate
     // while running kernel code. Reject recursion before taking a ticket.
     static func take(_ lock: Lock) {
         let id = smp_cpu_id()
         local(id) { cpu in
-            precondition(cpu.id == id && !cpu.inUser && cpu.scheduler == nil)
-            precondition(lock == .scheduler || cpu.giant == nil)
+            precondition(cpu.id == id && !cpu.inUser && cpu.giant == nil)
         }
         let ticket = smp_ticket_take(lock.rawValue)
-        local(id) { cpu in
-            if lock == .giant { cpu.giant = ticket }
-            else { cpu.scheduler = ticket }
-        }
+        local(id) { $0.giant = ticket }
     }
 
     static func drop(_ lock: Lock) {
         let id = smp_cpu_id()
         let ticket = local(id) { cpu -> UInt64 in
             precondition(cpu.id == id && !cpu.inUser)
-            if lock == .scheduler {
-                let result = cpu.scheduler!
-                cpu.scheduler = nil
-                return result
-            }
-            precondition(cpu.scheduler == nil)
             let result = cpu.giant!
             cpu.giant = nil
             return result
@@ -98,11 +87,11 @@ extension SMP {
     }
 
     static func requireGiant() {
-        local(smp_cpu_id()) { precondition($0.giant != nil && $0.scheduler == nil) }
+        local(smp_cpu_id()) { precondition($0.giant != nil) }
     }
 
     static func requireUnlocked() {
-        local(smp_cpu_id()) { precondition($0.giant == nil && $0.scheduler == nil) }
+        local(smp_cpu_id()) { precondition($0.giant == nil) }
     }
 
     static func initializeCPU(_ id: UInt64) {
@@ -140,7 +129,7 @@ extension SMP {
     @inline(__always)
     static func enterUser(_ frame: inout UserFrame, on id: UInt64, retry: Bool = false) -> UInt64 {
         let root = local(id) { cpu in
-            precondition(!cpu.inUser && cpu.scheduler == nil && cpu.giant == nil)
+            precondition(!cpu.inUser && cpu.giant == nil)
             cpu.inUser = true
             return cpu.current!.translationRoot
         }

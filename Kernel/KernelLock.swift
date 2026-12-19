@@ -1,38 +1,40 @@
 #if hasFeature(Embedded)
-extension SMP {
-    // Giant protects the legacy VM, filesystem and device state. The
-    // scheduler lock protects the execution reservations. Order is always
-    // Giant then scheduler. Neither crosses a user entry, join or idle wait.
-    private struct Reservations {
-        var owners = InlineArray<4, Identity?>(repeating: nil)
-        var vmSlots = InlineArray<4, Int>(repeating: -1)
-        var active = ProcessSlots<UInt8>(repeating: 0)
-        var mask: UInt8 = 0
+import Synchronization
 
-        mutating func reserve(_ cpu: Int, _ owner: Identity, vm: Int) {
-            precondition(owners[cpu] == nil)
-            for i in 0..<4 { precondition(owners[i]?.slot != owner.slot) }
-            owners[cpu] = owner
-            vmSlots[cpu] = vm
-            precondition(active[vm] & (1 << cpu) == 0)
-            active[vm] |= 1 << cpu
-            mask |= 1 << cpu
+extension SMP {
+    // Giant serializes grants. Each CPU alone retires its translation
+    // lease before requesting Giant again. A writer holding Giant can
+    // observe leases draining without taking a second lock on every poll.
+    // Encode the stable thread cell and VM together. Zero denotes idle.
+    private static let bootLease = Atomic<Int>(0)
+    private static let lease1 = Atomic<Int>(0)
+    private static let lease2 = Atomic<Int>(0)
+    private static let lease3 = Atomic<Int>(0)
+
+    @inline(__always)
+    private static func withLease<T>(_ cpu: Int, _ body: (borrowing Atomic<Int>) -> T) -> T {
+        switch cpu {
+        case 0: return body(bootLease)
+        case 1: return body(lease1)
+        case 2: return body(lease2)
+        case 3: return body(lease3)
+        default: preconditionFailure()
         }
     }
 
-    nonisolated(unsafe) private static var running = Reservations()
-
-    // Take the lock before forming a Swift inout access to shared storage.
-    // Callbacks must neither wait nor call another lock-taking operation.
     @inline(__always)
-    private static func scheduler<T>(_ body: (inout Reservations) -> T) -> T {
-        take(.scheduler)
-        defer { drop(.scheduler) }
-        return unsafe body(&running)
+    private static func token(_ identity: Identity, vm: Int) -> Int {
+        precondition(vm >= 0 && vm < 256 && identity.slot >= 0)
+        return ((identity.slot + 1) << 8) | vm
     }
 
     static func activeCPUs(_ vmSlot: Int) -> UInt8 {
-        scheduler { $0.active[vmSlot] }
+        var mask: UInt8 = 0
+        for cpu in 0..<Int(count) {
+            let value = withLease(cpu) { $0.load(ordering: .acquiring) }
+            if value != 0 && value & 255 == vmSlot { mask |= 1 << cpu }
+        }
+        return mask
     }
 
     // Access only under Giant. No CPU touches the idle root's user
@@ -49,17 +51,26 @@ extension SMP {
 
     static func reserveUser(_ cpu: Int, _ identity: Identity, vm: Int) {
         requireGiant()
-        scheduler { $0.reserve(cpu, identity, vm: vm) }
+        let value = token(identity, vm: vm)
+        // With Giant held no new reader can appear between these loads.
+        for other in 0..<Int(count) where other != cpu {
+            let present = withLease(other) { $0.load(ordering: .acquiring) }
+            precondition(present >> 8 != value >> 8)
+        }
+        withLease(cpu) { cell in
+            precondition(cell.load(ordering: .relaxed) == 0)
+            cell.store(value, ordering: .releasing)
+        }
     }
 
     static func returned(_ cpu: Int, _ identity: Identity, vm: Int) {
         requireUnlocked()
-        scheduler { state in
-            precondition(state.owners[cpu] == identity && state.vmSlots[cpu] == vm)
-            state.active[vm] &= ~(1 << cpu)
-            state.mask &= ~(1 << cpu)
-            state.owners[cpu] = nil
-            state.vmSlots[cpu] = -1
+        precondition(cpu == smp_cpu_id())
+        // execute() checked the complete identity (including generation)
+        // and switched away from the private root before reaching here.
+        withLease(cpu) { cell in
+            precondition(cell.load(ordering: .relaxed) == token(identity, vm: vm))
+            cell.store(0, ordering: .releasing)
         }
     }
 
@@ -95,7 +106,7 @@ extension SMP {
         // the global mask, including at startup and shutdown.
         while true {
             take(.giant)
-            if scheduler({ $0.mask == 0 }) {
+            if reservedCPUs == 0 {
                 let cpu = smp_cpu_id()
                 if unsafe lastCPU != cpu {
                     UserSpace.refreshWindow()
@@ -117,34 +128,31 @@ extension SMP {
     }
 
     #if VM_CHECKS
+    private static var reservedCPUs: UInt8 {
+        var mask: UInt8 = 0
+        for cpu in 0..<Int(count) where withLease(cpu, { $0.load(ordering: .acquiring) }) != 0 {
+            mask |= 1 << cpu
+        }
+        return mask
+    }
+
     static func depart(_ jobs: Span<Job>, mask: UInt8) {
         requireGiant()
-        scheduler { state in
-            precondition(state.mask == 0 && mask != 0 && mask >> count == 0)
-            for cpu in 0..<4 where mask & (1 << cpu) != 0 {
-                state.reserve(cpu, jobs[cpu].identity!, vm: jobs[cpu].vmSlot)
-            }
+        precondition(reservedCPUs == 0 && mask != 0 && mask >> count == 0)
+        for cpu in 0..<4 where mask & (1 << cpu) != 0 {
+            reserveUser(cpu, jobs[cpu].identity!, vm: jobs[cpu].vmSlot)
         }
         releaseKernel()
     }
 
-    // Only the original dispatcher calls this, after every AP has published
-    // its result. Reacquire before dropping reservations or using snapshots.
+    // Only the VM fixture holds multiple reservations through a join.
     static func resumeKernel(_ mask: UInt8) {
         take(.giant)
-        scheduler { state in
-            precondition(state.mask == mask)
-            for cpu in 0..<4 where mask & (1 << cpu) != 0 {
-                let vm = state.vmSlots[cpu]
-                precondition(state.owners[cpu] != nil && state.active[vm] & (1 << cpu) != 0)
-                state.active[vm] &= ~(1 << cpu)
-                state.vmSlots[cpu] = -1
-                state.owners[cpu] = nil
-            }
-            state.mask = 0
+        precondition(reservedCPUs == mask)
+        for cpu in 0..<4 where mask & (1 << cpu) != 0 {
+            withLease(cpu) { $0.store(0, ordering: .releasing) }
         }
     }
-
     #endif
 
     static func runSolo(_ frame: inout UserFrame) -> UInt64 {

@@ -2804,7 +2804,7 @@ struct Scheduler {
     }
 
     // Giant protects the process directory, wait conditions and run queues.
-    // The scheduler ticket protects only the much shorter translation leases.
+    // Per-CPU translation leases expire before a CPU requests Giant again.
     private var ready = ReadyQueues()
     private var busy: UInt8 = 0
     private var sleeping: UInt8 = 0

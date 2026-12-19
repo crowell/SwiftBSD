@@ -75,7 +75,7 @@ word smp_start(void);
 void smp_submit(word cpu, smp_work work, word a, word b, word c, word d);
 word smp_join(word cpu);
 word smp_cpu_id(void);
-// Two kernel ticket locks. Only the Swift lock implementation names them.
+// Giant ticket operations. CPU-local translation leases use Swift atomics.
 word smp_ticket_take(word lock);
 void smp_ticket_drop(word lock, word ticket);
 word smp_ticket_tail(word lock);

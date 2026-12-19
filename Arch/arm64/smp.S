@@ -15,8 +15,9 @@ smp_cpu_id:
     and x0, x0, #255
     ret
 
-// Separate cache lines for Giant and the scheduler. Each holds the next
-// ticket and the ticket being served. STLR publishes the protected writes.
+// Giant has a next-ticket word and the ticket being served. Order
+// allocation before the first check, paired with the release-side DSB.
+// A waiter either sees the handoff or is counted by the notification.
 .global smp_ticket_take
 smp_ticket_take:
     ldr x1, =.Llocks
@@ -26,12 +27,13 @@ smp_ticket_take:
     stxr w3, x2, [x1]
     cbnz w3, 1b
     add x1, x1, #8
-    sevl
-2:  wfe
-    ldar x2, [x1]
+    dmb ish
+2:  ldar x2, [x1]
     cmp x2, x0
-    b.ne 2b
-    ret
+    b.eq 3f
+    wfe
+    b 2b
+3:  ret
 
 .global smp_ticket_drop
 smp_ticket_drop:
@@ -40,9 +42,13 @@ smp_ticket_drop:
     add x2, x2, #8
     add x1, x1, #1
     stlr x1, [x2]
-    dsb ishst
+    // Do not wake every parked CPU on an uncontended syscall.
+    dsb ish
+    ldur x3, [x2, #-8]
+    cmp x3, x1
+    b.eq 1f
     sev
-    ret
+1:  ret
 
 .global smp_ticket_tail
 smp_ticket_tail:
