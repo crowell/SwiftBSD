@@ -159,6 +159,10 @@ extension NativeFiles {
         var leaf = TemporaryFile.Name()
         var file: BaseImage.Metadata?
         var generation: UInt64 = 0
+        // A registry slot can be recycled while an old descriptor still
+        // carries its numeric index. Never treat that descriptor as the new
+        // vnode when preparing an SMP read snapshot.
+        var incarnation: UInt64 = 0
         var next = 0
         var nextInode = 0
         var pins = 0
@@ -204,6 +208,7 @@ extension NativeFiles {
     nonisolated(unsafe) private static var listing: (parent: Int, slots: Range<Int>)?
     nonisolated(unsafe) private static var used = 0
     nonisolated(unsafe) private static var free = 0
+    nonisolated(unsafe) private static var nextIncarnation: UInt64 = 0
     nonisolated(unsafe) private static var misses = NativeMissCache()
 
     static func owns(_ i: Int) -> Bool { unsafe i >= first && i - first < used }
@@ -212,6 +217,12 @@ extension NativeFiles {
     static func stat(_ i: Int) -> BaseImage.Metadata? {
         guard owns(i) else { return nil }
         return unsafe entries[i - first].file
+    }
+
+    static func incarnation(_ i: Int) -> UInt64 {
+        guard owns(i) else { return 0 }
+        let item = unsafe entries[i - first]
+        return item.file == nil ? 0 : item.incarnation
     }
 
     static func name(_ i: Int) -> TemporaryFile.Name? {
@@ -302,7 +313,10 @@ extension NativeFiles {
     }
 
     private static func register(_ name: Span<UInt8>, _ info: BaseImage.Metadata, generation: UInt64 = 0) -> Int? {
-        guard space, !name.isEmpty, name.count <= 255, info.size <= Int.max else { return nil }
+        guard space, !name.isEmpty, name.count <= 255, info.size <= Int.max,
+              unsafe nextIncarnation < UInt64.max else { return nil }
+        unsafe nextIncarnation += 1
+        let incarnation = unsafe nextIncarnation
         let slot = bucket(info.parent, name)
         let i: Int
         if unsafe free != 0 {
@@ -315,7 +329,7 @@ extension NativeFiles {
         let key = inodeBucket(info.inode)
         let next = unsafe buckets[slot], nextInode = unsafe inodes[key]
         unsafe entries[i - first] = Entry(leaf: TemporaryFile.Name(name), file: info, generation: generation,
-                                         next: next, nextInode: nextInode)
+                                         incarnation: incarnation, next: next, nextInode: nextInode)
         unsafe buckets[slot] = i
         unsafe inodes[key] = i
         unsafe listing = nil

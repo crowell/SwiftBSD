@@ -1569,6 +1569,9 @@ struct Filesystem {
     private struct File {
         var node: Node
         var flags: UInt32
+        #if NATIVE_DISK
+        var nativeIncarnation: UInt64 = 0
+        #endif
         // O_SEARCH and O_EXEC are the same bit. Neither grants read
         // access even though O_ACCMODE alone looks like O_RDONLY.
         var pathOnly: Bool { flags & Filesystem.pathFlag != 0 }
@@ -2854,7 +2857,8 @@ struct Filesystem {
               case .base(let index) = file.node, NativeFiles.owns(index),
               let info = NativeFiles.stat(index),
               info.mode & 0o170000 == 0o100000, info.size <= 256,
-              info.inode == file.node.inode, info.size == file.node.size,
+              file.nativeIncarnation != 0,
+              file.nativeIncarnation == NativeFiles.incarnation(index),
               !PosixSHM.access({ $0.hasNative(info.inode) })
         else { return nil }
         #if !XFCE
@@ -2932,8 +2936,12 @@ struct Filesystem {
                 serialGeneration = table.serialGeneration
             }
             let status = (flags & (Self.pathFlag | 0x4000f)) | (pathEvents ? 0x0080_0000 : 0)
-            table.files[slot] = File(node: node, flags: status,
-                                     chargeUID: UInt32(truncatingIfNeeded: chargeUID), lock: lock)
+            var opened = File(node: node, flags: status,
+                              chargeUID: UInt32(truncatingIfNeeded: chargeUID), lock: lock)
+            #if NATIVE_DISK
+            if case .base(let i) = node { opened.nativeIncarnation = NativeFiles.incarnation(i) }
+            #endif
+            table.files[slot] = opened
         }
         descriptors[fd] = Descriptor(slot: slot, closeOnExec: flags & Self.closeOnExec != 0,
                                      closeOnFork: flags & Self.closeOnFork != 0)

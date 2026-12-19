@@ -110,7 +110,7 @@ def swiftbsd(args, work, runtime, token):
             result = send(f"(cd /root/native-pread-{token} && ./probe) && echo PREAD-''OK")
             if b"Native tiny pread passed" not in result or b"PREAD-OK" not in result:
                 raise RuntimeError(f"SwiftBSD native pread failed: {log}")
-            if args.cpus > 1 and b"native pread AP fastcalls=" not in result:
+            if args.cpus > 1 and b"native pread CPU1 fastcalls=" not in result:
                 raise RuntimeError(f"No native AP execution: {log}")
             send("/sbin/reboot -pq", b"System halted", 30)
             if guest.wait(timeout=20):
