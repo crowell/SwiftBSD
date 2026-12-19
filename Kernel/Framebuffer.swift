@@ -44,6 +44,7 @@ enum Framebuffer {
         var owner: Int?
         var mouse = SystemMouse()
         #if GOP
+        var lastKeyPoll: UInt64 = 0
         mutating func scan(_ byte: UInt8) {
             if vt.controller != nil { vt.scan(byte) }
             else { VideoConsole.scan(byte) }
@@ -171,7 +172,16 @@ enum Framebuffer {
     static func poll() -> Bool {
         access { state in
             guard state.attached else { return false }
-            #if !(arch(arm64) && NATIVE_DISK && !XFCE)
+            #if GOP
+            // The controller has a small FIFO. Drain it even while a
+            // foreground program has no reader, without doing port I/O
+            // on every syscall. Explicit console reads also poll directly.
+            if state.vt.controller == nil && state.owner == nil {
+                let now = clock_ticks()
+                guard now &- state.lastKeyPoll >= SystemInfo.frequency / 500 else { return false }
+                state.lastKeyPoll = now
+            }
+            #elseif !(arch(arm64) && NATIVE_DISK && !XFCE)
             guard state.vt.controller != nil || state.owner != nil else { return false }
             #endif
             let before = state.vt.count + state.mouse.count
@@ -231,6 +241,14 @@ private struct VideoTerminal {
     private(set) var graphics = false
     private var mode: UInt64 = 0
     private var raw = false
+    // The graphics VT is a byte-stream device. Keep its noncanonical
+    // termios separate from the serial/login line. FreeBSD LP64 offsets
+    // are four flag words, 20 control characters and two speed words.
+    private var termios: InlineArray<44, UInt8> = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b, 0, 0, 0, 0, 0, 0,
+        4, 255, 255, 127, 23, 21, 18, 8, 3, 28, 26, 25, 17, 19, 22, 15, 1, 0, 20, 255,
+        0x80, 0x25, 0, 0, 0x80, 0x25, 0, 0
+    ]
     private var translation = DisplayKeyboard()
     private var bytes = InlineArray<256, UInt8>(repeating: 0)
     private var head = 0
@@ -246,12 +264,30 @@ private struct VideoTerminal {
         case 0x4008_7603: return Framebuffer.number(argument, mode, bytes: 8) // VT_GETMODE
         case 0x4004_4b09: return Framebuffer.number(argument, graphics ? 1 : 0) // KDGETMODE
         case 0x4004_4b06: return Framebuffer.number(argument, raw ? 0 : 1) // KDGKBMODE
+        case 0x402c_7413: // TIOCGETA
+            return UserSpace.write(argument, 44) { output in
+                for i in 0..<44 { output[i] = termios[i] }
+            } ? .value(0) : .error(14)
+        case 0x802c_7414, 0x802c_7415, 0x802c_7416: break
         case 0x8008_7602, 0x2004_4b0a, 0x2004_4b07: break
         default: return .error(25)
         }
         guard writable else { return .error(9) }
         guard controller == nil || controller == slot else { return .error(1) }
         switch command {
+        case 0x802c_7414, 0x802c_7415, 0x802c_7416: // TIOCSETA, TIOCSETAW, TIOCSETAF
+            return UserSpace.read(argument, 44) { data -> ResultCode in
+                // No canonical reader or timed reads on this VT. Xorg
+                // uses raw, nonblocking input and a synchronous display.
+                guard data[13] & 1 == 0, data[32] <= 1, data[33] == 0 else { return .error(22) }
+                let ignoreControl = data[8] & 1 != 0 // CIGNORE
+                for i in 0..<44 {
+                    if ignoreControl && ((8..<12).contains(i) || i >= 36) { continue }
+                    termios[i] = data[i]
+                }
+                if command == 0x802c_7416 { count = 0 }
+                return .value(0)
+            } ?? .error(14)
         case 0x8008_7602: // VT_SETMODE
             guard let proposed = UserSpace.read(argument, 8, { data -> UInt64 in
                 var value: UInt64 = 0
@@ -277,7 +313,12 @@ private struct VideoTerminal {
         return .value(0)
     }
 
-    private mutating func enqueue(_ byte: UInt8) {
+    private mutating func enqueue(_ input: UInt8) {
+        var byte = termios[0] & 0x20 == 0 ? input : input & 127 // ISTRIP
+        if byte == 13 {
+            if termios[0] & 0x80 != 0 { return } // IGNCR
+            if termios[1] & 1 != 0 { byte = 10 } // ICRNL
+        } else if byte == 10 && termios[0] & 0x40 != 0 { byte = 13 } // INLCR
         bytes[(head + count) % bytes.count] = byte
         count += 1
     }

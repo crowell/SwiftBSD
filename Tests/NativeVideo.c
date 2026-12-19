@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define CHECK(test) do {                                                     \
@@ -32,6 +33,18 @@ main(void)
     CHECK(ioctl(vt, VT_WAITACTIVE, index) == 0);
     CHECK(ioctl(vt, KDSETMODE, KD_GRAPHICS) == 0);
     CHECK(ioctl(vt, KDSKBMODE, K_RAW) == 0);
+    struct termios saved, raw, actual;
+    CHECK(tcgetattr(vt, &saved) == 0);
+    raw = saved;
+    cfmakeraw(&raw);
+    raw.c_iflag |= IGNBRK | IGNPAR;
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    CHECK(tcsetattr(vt, TCSAFLUSH, &raw) == 0);
+    CHECK(tcgetattr(vt, &actual) == 0 && actual.c_iflag == raw.c_iflag);
+    CHECK(actual.c_lflag == raw.c_lflag && actual.c_cc[VMIN] == 1);
+    CHECK(tcsetattr(vt, TCSADRAIN, &saved) == 0);
+    CHECK(tcsetattr(vt, TCSANOW, &raw) == 0);
     struct fbtype fb;
     struct fb_rgboffs rgb;
     unsigned int stride;
