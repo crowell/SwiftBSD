@@ -54,9 +54,9 @@ func kernelMain() {
     #if DRIVER_CHECKS
     guard DriverBusChecks.run() else { Console.failure("driver bus checks") }
     Console.write("Driver bus checks passed\n")
-    #if arch(x86_64)
-    IntelPCI.discover()
     #endif
+    #if arch(x86_64) && (DRIVER_CHECKS || INTEL_DRIVERS)
+    IntelPCI.discover()
     #endif
     #if VM_CHECKS
     MemoryChecks.run()

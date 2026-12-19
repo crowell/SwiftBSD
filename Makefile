@@ -848,3 +848,7 @@ check-driver-arm64: .build/drivers/kernel.elf $(QEMU_DEP)
 
 check-driver-amd64: $(DRIVER_AMD64_OBJ)
 	$(MAKE) -f Arch/x86_64/Makefile check-driver-amd64
+
+.PHONY: intel-efi
+intel-efi: $(DRIVER_AMD64_OBJ)
+	$(MAKE) -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1 INTEL_DRIVERS=1

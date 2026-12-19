@@ -1,4 +1,4 @@
-#if arch(x86_64) && DRIVER_CHECKS
+#if arch(x86_64) && (DRIVER_CHECKS || INTEL_DRIVERS)
 // Read-only inventory for the optional upstream device-table checks.
 // The boot CPU owns the PCI selector throughout this early-boot call.
 // Only segment 0 is addressable through configuration mechanism #1.

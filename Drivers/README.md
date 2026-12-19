@@ -112,3 +112,23 @@ covers only selected MVM runtime metadata. Debug, initialization and wake
 images are among the omitted cases. A successful result cannot establish
 device compatibility, image authenticity or completeness. The code does
 not load or execute firmware, set up DMA or communicate with an adapter.
+
+## Swift integration
+
+From the repository root, `make check-drivers` also builds a host Swift
+test and two bootable SwiftBSD kernels. The same checks run through
+[DriverBus](../Kernel/DriverBus.swift) before the FreeBSD shell on both
+architectures. The Swift layer owns eight attachment slots with generation
+checks, separates register and AUX transports, and restricts AX200 metadata
+inspection to the matching function. These tests supply synthetic register
+and AUX responses. On amd64 a separate QEMU fixture enumerates three
+unrelated Intel Ethernet functions across a PCI bridge and verifies that
+none match either driver.
+
+After `make fetch-driver-sources`, `make intel-efi` builds an opt-in amd64
+login image at `.build/uefi/NativeLoginIntel/EFI/BOOT/BOOTX64.EFI`. It includes
+the read-only PCI scan and the upstream ID tables. The scan prints
+`PCI candidate i915` or `PCI candidate iwlwifi` for a match. It does not
+map a BAR, enable bus mastering, load firmware or change the current
+framebuffer or network driver. Normal images omit the scan. Physical Intel
+hardware, GPU acceleration, and wireless association remain unverified.

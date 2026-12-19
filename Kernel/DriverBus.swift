@@ -1,4 +1,4 @@
-#if DRIVER_CHECKS
+#if DRIVER_CHECKS || INTEL_DRIVERS
 // Only the serialized kernel owns PCI resources. Matching an ID never
 // grants access. A platform attachment must supply a bounded BAR transport
 // or a display controller's AUX channel separately.
@@ -88,6 +88,21 @@ struct DriverBus {
         return sbd_iwl_hw_revision(io)
     }
 
+    func inspectAX200(_ handle: Handle, image: Span<UInt8>) -> SBDFirmwareInfo {
+        var error = SBDFirmwareInfo()
+        guard case .radio = resource(handle), devices[handle.slot]?.function.device == 0x2723 else {
+            error.error = -6
+            return error
+        }
+        guard image.count <= 4 << 20 else {
+            error.error = -7
+            return error
+        }
+        return image.withUnsafeBufferPointer { bytes in
+            unsafe sbd_iwl_firmware(bytes.baseAddress, UInt32(bytes.count))
+        }
+    }
+
     func poll(_ handle: Handle, register: UInt32, bits: UInt32,
               mask: UInt32, microseconds: UInt32) -> Int32 {
         guard case .radio(let io) = resource(handle) else { return -6 }
@@ -98,6 +113,15 @@ struct DriverBus {
         guard case .radio(let io) = resource(handle) else { return -6 }
         guard io.write != nil else { return -1 }
         return sbd_iwl_write(io, register, width, value)
+    }
+
+    func receiver(_ handle: Handle) -> SBDReceiverCaps {
+        guard case .display(let aux) = resource(handle) else {
+            var result = SBDReceiverCaps()
+            result.error = -6
+            return result
+        }
+        return sbd_i915_receiver_caps(aux)
     }
 
     func link(_ handle: Handle, lanes: UInt32) -> SBDLinkStatus {

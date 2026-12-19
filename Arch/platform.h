@@ -78,7 +78,7 @@ void virtio_write8(unsigned int reg, unsigned char value);
 
 #include "display.h"
 
-#ifdef DRIVER_CHECKS
+#if defined(DRIVER_CHECKS) || defined(INTEL_DRIVERS)
 #include "../Drivers/SwiftBSDDrivers.h"
 #ifdef __x86_64__
 unsigned int x86_pci_selector(void);

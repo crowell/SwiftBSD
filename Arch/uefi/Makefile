@@ -240,16 +240,17 @@ check-intel-console: $(OUT)/SwiftBSD.img $(OUT)/Multi.img $(filter $(OUT)/utm-qe
 
 # FreeBSD boot1.efi starts this app from /boot/loader.efi on UFS2 or ZFS.
 LOGIN := $(if $(filter 1,$(NATIVE_LOGIN)),Login)
-X_NATIVE := $(OUT)/Native$(LOGIN)
+X_PROFILE := Native$(LOGIN)$(if $(filter 1,$(INTEL_DRIVERS)),Intel)
+X_NATIVE := $(OUT)/$(X_PROFILE)
 ARM_NATIVE := $(OUT)/Native$(LOGIN)ARM64$(ARM_SUFFIX)
 .PHONY: native-efi native-arm64-efi
 native-efi: $(X_NATIVE)/$(APP)
 native-arm64-efi: $(ARM_NATIVE)/$(ARM_APP)
-.build/x86_64/Native$(LOGIN).elf: refresh
+.build/x86_64/$(X_PROFILE).elf: refresh
 	$(MAKE) -f Arch/x86_64/Makefile $@
 .build/native$(if $(LOGIN),-login)$(ARM_SUFFIX).elf: refresh
 	$(MAKE) $@
-$(X_NATIVE).bin: .build/x86_64/Native$(LOGIN).elf
+$(X_NATIVE).bin: .build/x86_64/$(X_PROFILE).elf
 $(ARM_NATIVE).bin: .build/native$(if $(LOGIN),-login)$(ARM_SUFFIX).elf
 $(X_NATIVE).bin $(ARM_NATIVE).bin: | $(OUT)
 	$(OBJCOPY) -O binary $< $@
@@ -257,7 +258,7 @@ $(ARM_NATIVE).obj: Arch/uefi/arm64.S $(ARM_NATIVE).bin Arch/uefi/Makefile
 	$(CLANG) $(ARM_TARGET) -DPAYLOAD='"$(ARM_NATIVE).bin"' -c $< -o $@
 
 $(X_NATIVE).loader.obj: MANIFEST = -DNATIVE_WORLD=0x$$($(SWIFTBIN)llvm-nm $(filter %.elf,$^) | awk '$$3=="world_begin"{print $$1}')
-$(X_NATIVE).loader.obj: Arch/uefi/loader.c .build/x86_64/Native$(LOGIN).elf
+$(X_NATIVE).loader.obj: Arch/uefi/loader.c .build/x86_64/$(X_PROFILE).elf
 $(ARM_NATIVE).loader.obj: Arch/uefi/arm64.c .build/native$(if $(LOGIN),-login)$(ARM_SUFFIX).elf
 $(X_NATIVE).loader.obj $(X_NATIVE).stack.obj: ARCH_FLAGS = $(TARGET) -mno-red-zone
 $(ARM_NATIVE).loader.obj $(ARM_NATIVE).stack.obj: ARCH_FLAGS = $(ARM_TARGET) -DBASE_BYTES=0
