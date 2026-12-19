@@ -45,6 +45,10 @@ int main(void)
               WSTOPSIG(status) == SIGSTOP);
         struct reg regs;
         CHECK(ptrace(PT_GETREGS, target, (caddr_t)&regs, 0) == 0);
+        struct ptrace_lwpinfo info = {0};
+        CHECK(ptrace(PT_LWPINFO, target, (caddr_t)&info, sizeof(info)) == 0);
+        CHECK(info.pl_lwpid != 0 && info.pl_event == PL_EVENT_NONE &&
+              info.pl_flags == 0);
         errno = 0;
         CHECK(ptrace(PT_ATTACH, target, NULL, 0) == -1 && errno == EBUSY);
         CHECK(ptrace(PT_DETACH, target, (caddr_t)1, 0) == 0);

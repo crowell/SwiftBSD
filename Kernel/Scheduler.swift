@@ -3904,9 +3904,11 @@ extension Scheduler {
         return UserSpace.write(r.x3, 4) { $0.put(0, policy, width: 4) } ? .value(0) : .error(14)
     }
 
-    private mutating func traceStop(_ task: inout Task, flags: UInt64, signal: UInt16 = 5) {
+    private mutating func traceStop(_ task: inout Task, flags: UInt64, signal: UInt16 = 5,
+                                    signalEvent: Bool = true) {
         task.debug.flags = flags
         task.debug.signal = flags == 0 ? UInt64(signal) : 0
+        task.debug.hasSignalEvent = signalEvent
         task.stop(signal)
         if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
         notifyJobParent(task.debug.owner)
@@ -3973,7 +3975,7 @@ extension Scheduler {
             var target = child
             target.traceMask = 1 // PTRACE_DEFAULT = PTRACE_EXEC
             target.debug.owner = task.process.pid
-            traceStop(&target, flags: 0, signal: 17) // SIGSTOP
+            traceStop(&target, flags: 0, signal: 17, signalEvent: false) // PT_ATTACH stop
             slots[index] = target
             return .value(0)
         }

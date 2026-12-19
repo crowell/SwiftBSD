@@ -12,6 +12,9 @@ struct ChildTrace {
     var flags: UInt64 = 0
     var childPID: UInt64 = 0
     var signal: UInt64 = 0
+    // An external PT_ATTACH stop is reported by wait4 but has no TDB_XSIG.
+    // Its PT_LWPINFO event is PL_EVENT_NONE, unlike a delivered signal stop.
+    var hasSignalEvent = true
     var resumeSignal = false
     var resumeEntry = false
     // PT_SUSPEND is a debugger hold on this thread, independent of the
@@ -181,9 +184,7 @@ struct ChildTrace {
         do {
             var out = buffer.mutableSpan
             out.put(0, tid, width: 4)
-            // The traced signal, exec and syscall stops represented here all
-            // carry TDB_XSIG on stock FreeBSD, including synthetic SIGTRAP.
-            out.put(4, 1, width: 4)
+            out.put(4, hasSignalEvent ? 1 : 0, width: 4)
             out.put(8, flags, width: 4)
             out.put(12, signals.block.lo)
             out.put(20, signals.block.hi)
