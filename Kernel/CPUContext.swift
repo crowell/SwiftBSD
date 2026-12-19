@@ -2,7 +2,16 @@
 extension SMP {
     // A CPU owns its execution context. A schedulable thread carries
     // SMP.Context across migrations, including its affinity and usage.
+    // PID and TID are user-visible and reusable. Keep a distinct identity
+    // for a saved thread and the lifetime of the process that owns it.
+    struct Identity: Equatable {
+        let process: UInt64
+        let slot: Int
+        let generation: UInt64
+    }
+
     struct Execution: Equatable {
+        let identity: Identity
         let pid: UInt64
         let tid: UInt64
         // RFSPAWN may use the parent's VM. A zero root means the currently
@@ -57,6 +66,7 @@ extension SMP {
     static func bind(_ id: UInt64, _ owner: Execution) {
         local(id) { cpu in
             precondition(cpu.id == id && cpu.current == nil && !cpu.inUser)
+            precondition(owner.identity.process != 0 && owner.identity.generation != 0)
             precondition(owner.pid > 0 && owner.tid > 0 && owner.vmSlot >= 0 &&
                          owner.vmSlot < ProcessCapacity.count)
             cpu.checkStack()

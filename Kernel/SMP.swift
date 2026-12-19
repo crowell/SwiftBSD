@@ -101,6 +101,7 @@ private func probeCPU(_ cpu: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> U
 
 extension SMP {
     struct Job {
+        var identity: Identity?
         var frame = UserFrame()
         var translationRoot: UInt64 = 0
         var vmSlot: Int = -1
@@ -206,7 +207,8 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                                                     _ address: UInt64, _ cpu: UInt64,
                                                     _ c: UInt64, _ d: UInt64) -> UInt64 {
     let job = unsafe UnsafeMutablePointer<SMP.Job>(bitPattern: UInt(address))!
-    let owner = unsafe SMP.Execution(pid: job.pointee.pid, tid: job.pointee.tid,
+    let owner = unsafe SMP.Execution(identity: job.pointee.identity!,
+                                     pid: job.pointee.pid, tid: job.pointee.tid,
                                      vmSlot: job.pointee.vmSlot,
                                      translationRoot: job.pointee.translationRoot)
     SMP.bind(cpu, owner)

@@ -889,6 +889,7 @@ enum MemoryChecks {
               UserSpace.installMapping(extra, page, 3, nil, replacing: true, removed: { removed += $0 }),
               removed == 2 * page, UserSpace.availableFrames == initial - 3
         else { Console.failure("VM overlay") }
+        guard Scheduler.checkThreadOwnership() else { Console.failure("scheduler thread ownership") }
         guard Scheduler.checkClockFailure(data) else { Console.failure("VM failed clock wait") }
 
         // Unmapping drops both the data and its zero-on-fork policy.
