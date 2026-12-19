@@ -240,6 +240,32 @@ struct Scheduler {
         }
         var timeout: UInt64?
 
+        func detail(_ kind: ProcessInfo.Detail, _ r: UserFrame) -> ResultCode {
+            switch kind {
+            case .groups:
+                // Unlike kinfo_proc, this returns every supplementary GID.
+                // FreeBSD 15 prefixes them with the separate effective GID.
+                let ids = process.credentials.groups
+                return ids.withSupplementary { list in
+                    ProcessInfo.Detail.reply(r, size: UInt64(4 * (list.count + 1))) { out in
+                        for i in 0..<out.count {
+                            let group = i < 4 ? ids.effective : UInt64(list[i / 4 - 1])
+                            out[i] = UInt8(truncatingIfNeeded: group >> (8 * (i % 4)))
+                        }
+                    }
+                }
+            case .umask: return ProcessInfo.Detail.number(r, process.fs.creationMask, size: 2)
+            case .nfds: return ProcessInfo.Detail.number(r, process.fs.openCount, size: 4)
+            case .psStrings: return ProcessInfo.Detail.number(r, UserSpace.psStrings, size: 8)
+            case .vector:
+                // The only syscall vector loaded on either architecture.
+                let name = "FreeBSD ELF64".utf8Span.span
+                return ProcessInfo.Detail.reply(r, size: UInt64(name.count + 1)) { out in
+                    for i in 0..<out.count { out[i] = i == name.count ? 0 : name[i] }
+                }
+            }
+        }
+
         func record(running: Bool, includeThreads: Bool, at now: UInt64) -> ProcessInfo.Record {
             let status: ProcessInfo.State
             switch state {
@@ -333,6 +359,47 @@ struct Scheduler {
         unsafe TopMemory.tasks = sample
     }
 
+    // pget accepts a process ID or a live thread ID above PID_MAX. The
+    // three selectors with special arguments must resolve those first.
+    private func processDetail(_ r: UserFrame, _ kind: ProcessInfo.Detail, _ id: UInt64,
+                               current: borrowing Task) -> ResultCode {
+        if kind == .nfds {
+            guard id == 0 else { return .error(22) }
+            return current.detail(kind, r)
+        }
+        var pid = id
+        if id == current.tid || (kind == .groups && id == 0xffff_ffff) || (kind == .umask && id == 0) {
+            pid = current.process.pid
+        } else if id > 99999 && id <= Int32.max {
+            for i in 0..<slots.count where slots.span[i]?.tid == id {
+                if case .zombie = slots.span[i]?.state { return .error(3) }
+                pid = UInt64(i + 1)
+                break
+            }
+            if pid == id {
+                for i in 0..<peerBound where threads.span[i]?.tid == id {
+                    pid = threads.span[i]!.pid
+                    break
+                }
+            }
+        }
+        if pid == current.process.pid { return current.detail(kind, r) }
+        let jail = current.process.jid
+        guard pid > 0, pid <= slots.count, let target = slots.span[Int(pid) - 1],
+              jail == 0 || jail == target.process.jid else { return .error(3) }
+        if kind == .umask, case .zombie = target.state { return .error(3) }
+        let debug = kind == .umask || kind == .psStrings
+        #if MAC_BIBA
+        let subject = current.process.credentials.groups.biba
+        if let error = subject.signalError(target.process.credentials.groups.biba),
+           debug || error == 3 { return .error(error) }
+        #endif
+        if debug {
+            guard current.process.credentials.canDebug(target.process.credentials) else { return .error(1) }
+        }
+        return target.detail(kind, r)
+    }
+
     private mutating func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
         let selector = SystemInfo.namedProcessTable(r)
         if r.x8 == 570 && selector == nil { return nil }
@@ -349,6 +416,8 @@ struct Scheduler {
             guard current.process.credentials.canDebug(target.process.credentials),
                   current.process.fs.sameRoot(as: target.process.fs) else { return .error(1) }
             return target.process.fs.processFiles(r, cwdOnly: cwdOnly)
+        }, detail: { kind, id in
+            processDetail(r, kind, id, current: current)
         }) { rows, peers, includeThreads in
             let now = clock_ticks()
             for i in 0..<slots.count where current.process.jid == 0 || slots.span[i]?.process.jid == current.process.jid {

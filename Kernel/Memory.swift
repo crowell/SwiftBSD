@@ -299,6 +299,7 @@ enum UserSpace {
     private static let high = low + 4096
     private static let scratch = high + 4096
     private static let stackTop: UInt64 = 0x0800_0000
+    static var psStrings: UInt64 { stackTop - 32 } // InitialStack.make, AT_PS_STRINGS
     static let trampoline: UInt64 = 0x0700_0000
     static let end = max(stackTop, AnonymousMemory.upperBound)
     private static let block: UInt64 = 2 << 20

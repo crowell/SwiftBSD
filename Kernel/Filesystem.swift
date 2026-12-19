@@ -2835,6 +2835,7 @@ struct Filesystem {
 
     private var descriptors = DescriptorSlots<Descriptor?>(repeating: nil)
     private var mask: UInt64 = 0o022
+    var creationMask: UInt64 { mask }
     private var cwd: Directory = .root
     // FreeBSD pwd_rdir and pwd_jdir. The first chroot also establishes
     // a persistent upper boundary for ".." after subsequent root changes.

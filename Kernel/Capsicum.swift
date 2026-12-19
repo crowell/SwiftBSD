@@ -216,7 +216,17 @@ extension Filesystem {
         case 133: return r.x4 == 0
         case 472, 473: return UInt32(truncatingIfNeeded: r.x4) == 0
         case 202: // permit scalar OS/hardware identity queries, never process listings
-            guard r.x4 == 0, r.x1 == 2 else { return false }
+            guard r.x4 == 0 else { return false }
+            if r.x1 == 4 { // CTLFLAG_CAPRD: kern.proc.nfds.0, caller's descriptor count
+                return UserSpace.read(r.x0, 16, { data in
+                    for i in 0..<16 {
+                        let expected: UInt8 = i == 0 ? 1 : i == 4 ? 14 : i == 8 ? 43 : 0
+                        if data[i] != expected { return false }
+                    }
+                    return true
+                }) == true
+            }
+            guard r.x1 == 2 else { return false }
             return UserSpace.read(r.x0, 8, { data in
                 var key: UInt64 = 0
                 for i in 0..<8 { key |= UInt64(data[i]) << (i * 8) }

@@ -329,8 +329,35 @@ struct ProcessInfo {
                       groups: ids, groupCount: 1 + copied, groupOverflow: copied < groups.count)
     }
 
+    // These KERN_PROC nodes take exactly one more MIB component. They
+    // return LP64 scalars, a string or an array, never kinfo_proc records.
+    enum Detail: UInt64 {
+        case vector = 9, groups = 34, psStrings = 38, umask = 39, nfds = 43
+
+        static func reply(_ r: UserFrame, size: UInt64,
+                          _ fill: (inout MutableSpan<UInt8>) -> Void) -> ResultCode {
+            var count = size
+            if r.x2 != 0 {
+                if r.x3 != 0 {
+                    guard let capacity = UserSpace.read(r.x3, 8, { $0.littleWord(at: 0) }) else { return .error(14) }
+                    count = min(count, capacity)
+                } else { count = 0 }
+                if count != 0 && !UserSpace.write(r.x2, count, fill) { return .error(14) }
+            }
+            if r.x3 != 0 && !UserSpace.write(r.x3, 8, { $0.storeWord(count, at: 0) }) { return .error(14) }
+            return count == size ? .value(0) : .error(12)
+        }
+
+        static func number(_ r: UserFrame, _ value: UInt64, size: UInt64) -> ResultCode {
+            reply(r, size: size) { out in
+                for i in 0..<out.count { out[i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+            }
+        }
+    }
+
     static func call(_ r: UserFrame, namedTable: UInt64? = nil, pathname: (UInt64) -> Image? = { _ in nil },
                      files: (UInt64, Bool) -> ResultCode = { _, _ in .error(2) },
+                     detail: (Detail, UInt64) -> ResultCode = { _, _ in .error(2) },
                      populate: (inout Rows, inout ThreadSlots<Thread?>, Bool) -> Void) -> ResultCode? {
         let n: UInt64
         let mib: (UInt64, UInt64, UInt64)
@@ -341,7 +368,7 @@ struct ProcessInfo {
         } else {
             guard r.x8 == 202 else { return nil }
             n = r.x1 & 0xffff_ffff
-            guard n == 3 || n == 4 else { return nil }
+            guard n >= 3 && n <= 24 else { return nil }
             guard let input = UserSpace.read(r.x0, n * 4, { bytes in
                 (bytes.littleWord(at: 0), bytes.littleWord(at: 4) >> 32,
                  n == 4 ? bytes.littleWord(at: 8) >> 32 : 0)
@@ -349,6 +376,12 @@ struct ProcessInfo {
             guard input.0 == (14 << 32 | 1) else { return nil } // CTL_KERN, KERN_PROC
             mib = input
         }
+        if let kind = Detail(rawValue: mib.1) {
+            guard r.x4 == 0 else { return .error(1) }
+            guard n == 4 else { return .error(22) }
+            return detail(kind, mib.2)
+        }
+        guard n <= 4 else { return nil }
         if mib.1 == 33 || mib.1 == 42 { // KERN_PROC_FILEDESC, KERN_PROC_CWD
             guard n == 4 else { return .error(22) }
             guard r.x4 == 0 else { return .error(1) }
