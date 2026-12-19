@@ -72,20 +72,26 @@ extension SMP {
             let base = UInt64(UInt(bitPattern: bytes.baseAddress!))
             for i in 1..<userCount where mask & (1 << i) != 0 {
                 let address = base + i * UInt64(MemoryLayout<Job>.stride)
-                smp_submit(i, runSecondary, address, i, 0, 0)
+                smp_submit(i, runWorker, address, i, 0, 0)
             }
             if mask & 1 != 0 {
                 let job = unsafe bytes.baseAddress!.assumingMemoryBound(to: Job.self)
-                unsafe job.pointee.start = clock_ticks()
-                unsafe job.pointee.exit = run_user(&job.pointee.frame)
-                unsafe job.pointee.stop = clock_ticks()
+                if unsafe job.pointee.translationRoot != 0 {
+                    // A primary pinned to a secondary may leave CPU 0
+                    // available to run an independent process.
+                    _ = runWorker(base, 0, 0, 0)
+                } else {
+                    unsafe job.pointee.start = clock_ticks()
+                    unsafe job.pointee.exit = run_user(&job.pointee.frame)
+                    unsafe job.pointee.stop = clock_ticks()
+                }
             }
             for i in 1..<userCount where mask & (1 << i) != 0 { _ = smp_join(i) }
         }
     }
 }
 
-private func runSecondary(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
+private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
     let job = unsafe UnsafeMutablePointer<SMP.Job>(bitPattern: UInt(address))!
     unsafe job.pointee.start = clock_ticks()
     let root = unsafe job.pointee.translationRoot

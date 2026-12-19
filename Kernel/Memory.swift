@@ -954,16 +954,16 @@ enum UserSpace {
         return true
     }
 
-    // Each application processor gets its own upper translation tables.
+    // Each CPU gets its own temporary upper translation tables.
     // The boot CPU owns the leaves, including changes for faults, until all
     // jobs have joined. Workers save traps but never walk supervisor aliases.
-    // Pages 176..<248 are after the sparse directories, before current.
+    // Pages 168..<256 follow the sparse lists and end before current.
     static func workerRoot(_ index: Int, cpu: Int) -> UInt64? {
-        precondition(cpu > 0 && cpu < 4 && end <= 1 << 30)
+        precondition(cpu >= 0 && cpu < 4 && end <= 1 << 30)
         let next = base(index)
         precondition(hasTables(next) && next != leaves)
-        let worker = root + (176 + UInt64(cpu - 1) * 24) * page
-        precondition(worker + 24 * page <= current)
+        let worker = root + (168 + UInt64(cpu) * 22) * page
+        precondition(worker + 22 * page <= current)
         #if arch(x86_64)
         let top = worker + page
         let directory = worker + 2 * page
@@ -989,7 +989,7 @@ enum UserSpace {
         #if XFCE && PACKAGES
         // No sparse directory belonging to the active process may be
         // visible to the worker. Allocate only populated GiB slices.
-        precondition(sparseLists + pidMax * sparseSlots * 8 <= root + 176 * page)
+        precondition(sparseLists + pidMax * sparseSlots * 8 <= root + 168 * page)
         RAM.zero(top + (AnonymousMemory.sparseStart >> 30) * 8, sparseDirectories * 8)
         var fresh = worker + 3 * page
         var fits = true
@@ -997,7 +997,7 @@ enum UserSpace {
             let entry = top + (address >> 30) * 8
             var bank = RAM.get(entry) & addressMask
             if bank == 0 {
-                guard fresh < worker + 24 * page else { return false }
+                guard fresh < worker + 22 * page else { return false }
                 bank = fresh
                 fresh += page
                 RAM.zero(bank, page)
@@ -1018,7 +1018,7 @@ enum UserSpace {
         #endif
         #if arch(arm64)
         // A distinct ASID per worker pairs with non-global user pages.
-        return worker | (UInt64(cpu) << 48)
+        return worker | (UInt64(cpu + 1) << 48)
         #else
         return worker
         #endif

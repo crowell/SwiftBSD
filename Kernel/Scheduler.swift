@@ -107,7 +107,8 @@ struct Scheduler {
                   !lendingVM, borrowedVM == nil, cpu.pending == nil, !cpu.retryFault,
                   sending == nil, !extended.deferredClear, interruptedSleep == 0,
                   virtualAlarm.deadline == nil, profileAlarm.deadline == nil,
-                  !process.resources.scheduling.realtime, !process.signals.ready else { return 0 }
+                  !process.resources.profiling, !process.resources.scheduling.realtime,
+                  !process.signals.ready else { return 0 }
             return cpu.affinity
         }
 
@@ -120,7 +121,9 @@ struct Scheduler {
             unsafe SystemInfo.accounting.user(job.ticks, on: core, nice: process.resources.nice > 0)
             if job.exit == .max {
                 unsafe TopMemory.events.interrupts &+= 1
-                process.resources.sample(frame.pc)
+                // profil(2) writes through the active user mappings. Only
+                // the selected process can safely receive those samples.
+                precondition(!process.resources.profiling)
                 processUsage.involuntary &+= 1
                 threadUsage.involuntary &+= 1
             } else if job.pageFault {
@@ -1348,6 +1351,10 @@ struct Scheduler {
         let primary = task.cpu.affinity.trailingZeroBitCount
         let solo = task.cpu.retryFault || hasRealtime || task.traced ||
             task.lendingVM || task.borrowedVM != nil
+        // A worker fault needs the process's own mappings for one
+        // serial retry. Give the other faulting workers a turn before
+        // this thread can consume a whole slice on the boot CPU.
+        if task.cpu.retryFault { rotate = true }
         task.cpu.retryFault = false
         task.cpu.last = UInt8(primary)
         var mask: UInt8 = 1 << primary
@@ -1373,7 +1380,7 @@ struct Scheduler {
         // syscall loop should not pay for a full PID scan on every exit.
         var processes = InlineArray<4, Int>(repeating: -1)
         var roots = InlineArray<4, UInt64>(repeating: 0)
-        var spare = SMP.userMask & ~mask & ~UInt8(1)
+        var spare = SMP.userMask & ~mask
         if !solo && scan && spare != 0 {
             scan = false
             let first = Int(task.process.pid) % slots.count
@@ -1393,7 +1400,7 @@ struct Scheduler {
         }
         if mask == 1 { return unsafe run_user(&task.frame) }
         var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
-        for cpu in 1..<4 where processes[cpu] >= 0 {
+        for cpu in 0..<4 where processes[cpu] >= 0 {
             jobs[cpu].frame = slots.span[processes[cpu]]!.frame
             jobs[cpu].translationRoot = roots[cpu]
         }
@@ -1426,7 +1433,7 @@ struct Scheduler {
             }
         }
         if !observedProcesses {
-            for cpu in 1..<4 where processes[cpu] >= 0 {
+            for cpu in 0..<4 where processes[cpu] >= 0 {
                 if jobs[cpu].start < jobs[primary].stop && jobs[primary].start < jobs[cpu].stop {
                     observedProcesses = true
                     Console.write("\nSMP parallel user processes\n")
@@ -1435,7 +1442,7 @@ struct Scheduler {
             }
         }
         #endif
-        for cpu in 1..<4 where processes[cpu] >= 0 {
+        for cpu in 0..<4 where processes[cpu] >= 0 {
             slots[processes[cpu]]!.collectWorker(jobs[cpu], on: cpu)
             if jobs[cpu].exit != .max { rotate = true }
         }
@@ -1485,8 +1492,17 @@ struct Scheduler {
         let began = since
         var parked: UInt64 = 0
         let initialThread = task.tid
+        let savedExit = task.cpu.pending != nil
         var yielded = false
         defer {
+            // A signal can arrive after a worker traps but before its
+            // saved syscall runs. Re-check it after that syscall installs
+            // its wait, just as if the signal had arrived one step later.
+            if savedExit && task.tid == initialThread && task.process.signals.ready {
+                var t = task.thread
+                Self.notify(&t, using: task.process.signals)
+                task.thread = t
+            }
             if task.process.fs.fileGroup != 0 { publishFiles(task) }
             let end = clock_ticks()
             let ticks = end &- since
@@ -2238,6 +2254,15 @@ struct Scheduler {
                 if hasRealtime { return }
             }
             if task.lendingVM { yielded = true; return }
+            // A pipe close can make many reads runnable at once. Finish
+            // their deferred copyouts before a short CPU-bound reader
+            // consumes its entire slice while every peer is ineligible.
+            if retrying && r.x8 == 3 && SMP.userCount > 1 && !hasRealtime {
+                for i in 0..<slots.count where slots.span[i]?.retry == true {
+                    if case .ready = slots.span[i]?.state, slots.span[i]?.frame.x8 == 3,
+                       slots.span[i]?.stopped == false { return }
+                }
+            }
         }
     }
 

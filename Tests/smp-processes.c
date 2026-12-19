@@ -6,7 +6,9 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <poll.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
@@ -132,6 +134,105 @@ run(int count, int pinned)
     }
 }
 
+// A timer sample is a write through the profiled process's user address
+// space. The parent has an independent buffer at exactly the same address.
+static volatile uint16_t counts[8192] __aligned(4096);
+
+__attribute__((noinline)) static void
+spin(void)
+{
+    for (unsigned i = 0; i < 5000000; i++)
+        pages[0][0]++;
+}
+
+static unsigned
+samples(void)
+{
+    unsigned total = 0;
+    for (unsigned i = 0; i < nitems(counts); i++)
+        total += counts[i];
+    return total;
+}
+
+static void
+check_profile(void)
+{
+    int pipefd[2], status;
+    char token;
+    CHECK(pipe(pipefd) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(profil((char *)counts, sizeof(counts),
+            (uintptr_t)spin & ~(uintptr_t)4095, 32768) == 0);
+        CHECK(write(pipefd[1], "r", 1) == 1);
+        for (int i = 0; i < 8; i++)
+            spin();
+        CHECK(profil(NULL, 0, 0, 0) == 0);
+        CHECK(samples() > 0);
+        _exit(0);
+    }
+    CHECK(close(pipefd[1]) == 0);
+    CHECK(read(pipefd[0], &token, 1) == 1);
+    CHECK(close(pipefd[0]) == 0);
+    for (int i = 0; i < 8; i++)
+        spin();
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(samples() == 0);
+}
+
+// The sender can trap into kill while the receiver's read is still a
+// saved exit on a different CPU. The handler must run before anyone
+// writes to the data pipe, even if the kernel restarts that read.
+static volatile sig_atomic_t notice;
+
+static void
+acknowledge(int sig)
+{
+    if (sig != SIGUSR1 || write(notice, "s", 1) != 1)
+        _exit(98);
+}
+
+static void
+check_signal(void)
+{
+    int gate[2], ready[2], data[2], status;
+    char token;
+    CHECK(pipe(gate) == 0 && pipe(ready) == 0 && pipe(data) == 0);
+    pid_t receiver = fork();
+    CHECK(receiver >= 0);
+    if (receiver == 0) {
+        struct sigaction sa = {.sa_handler = acknowledge, .sa_flags = SA_RESTART};
+        notice = ready[1];
+        CHECK(sigemptyset(&sa.sa_mask) == 0 && sigaction(SIGUSR1, &sa, NULL) == 0);
+        CHECK(close(gate[1]) == 0 && write(ready[1], "r", 1) == 1);
+        CHECK(read(gate[0], &token, 1) == 0);
+        CHECK(read(data[0], &token, 1) == 1 && token == 'd');
+        _exit(0);
+    }
+    pid_t sender = fork();
+    CHECK(sender >= 0);
+    if (sender == 0) {
+        CHECK(kill(receiver, 0) == 0); // Resolve the libc symbol before the gate.
+        CHECK(close(gate[1]) == 0 && write(ready[1], "r", 1) == 1);
+        CHECK(read(gate[0], &token, 1) == 0);
+        CHECK(kill(receiver, SIGUSR1) == 0);
+        _exit(0);
+    }
+    for (int i = 0; i < 2; i++)
+        CHECK(read(ready[0], &token, 1) == 1 && token == 'r');
+    CHECK(close(gate[1]) == 0);
+    CHECK(waitpid(sender, &status, 0) == sender && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    struct pollfd pfd = {.fd = ready[0], .events = POLLIN};
+    int n = poll(&pfd, 1, 1000);
+    CHECK(write(data[1], "d", 1) == 1);
+    CHECK(waitpid(receiver, &status, 0) == receiver && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(n == 1 && (pfd.revents & POLLIN) && read(ready[0], &token, 1) == 1 && token == 's');
+    CHECK(close(gate[0]) == 0 && close(ready[0]) == 0 && close(ready[1]) == 0);
+    CHECK(close(data[0]) == 0 && close(data[1]) == 0);
+}
+
 int
 main(void)
 {
@@ -148,6 +249,8 @@ main(void)
     for (int n = 1; n <= cpus; n *= 2)
         run(n, 0);
     run(cpus, 1);
+    check_profile();
+    check_signal();
     puts("process SMP probe passed");
     return 0;
 }

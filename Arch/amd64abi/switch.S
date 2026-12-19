@@ -413,9 +413,13 @@ smp_user_run:
     pop %rdi
     cmp %rsi, %rax
     jne 9f
+    cmp $3, %eax
+    ja 9f
+    test %eax, %eax
+    jz 2f                       // CPU 0 already initialized by boot
     cmpb $1, user_online(%rax)
     jne 9f
-    mov %cr3, %rcx
+2:  mov %cr3, %rcx
     test %rdx, %rdx
     jz 1f
     // The private kernel stack is mapped in both roots. Keep the old
@@ -436,5 +440,5 @@ user_online: .zero 4
 .section .rodata,"a",@progbits
 .balign 8
 user_init: .quad 0, initialize_user_1, initialize_user_2, initialize_user_3
-user_entry: .quad 0, run_user_1, run_user_2, run_user_3
+user_entry: .quad run_user_0, run_user_1, run_user_2, run_user_3
 .section .note.GNU-stack,"",@progbits

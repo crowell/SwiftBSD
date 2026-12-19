@@ -35,6 +35,7 @@ struct ProcessResources {
         let address, size, offset, scale: UInt64
     }
     private var profile: Profile?
+    var profiling: Bool { profile != nil }
 
     private mutating func configureProfile(_ r: UserFrame) -> ResultCode {
         let scale = r.x3 & 0xffff_ffff

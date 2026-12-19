@@ -13,10 +13,10 @@ distinguishes entry coverage, successful returns and known limitations.
 
 ## Multiple CPUs and Intel driver work
 
-Current kernels can run up to four FreeBSD threads from one process
-simultaneously. For an installed console with Xfce, on a disposable disk,
-use the matching architecture and accelerator. The commands below permit
-writes to the named disk.
+Up to four user threads can run simultaneously on separate CPUs. They
+can belong to one process or to independent processes. To boot an installed
+Xfce system, use the matching architecture and accelerator with a disposable
+disk. The commands below permit writes to that disk.
 
 ```sh
 python3 -B Tools/distribution/boot_installed.py --arch amd64 --cpus 4 --graphics --usb utm --writable SwiftBSD-amd64-ufs.raw
@@ -29,16 +29,41 @@ updated kernel. Check `sysctl hw.ncpu kern.smp.cpus kern.smp.active`.
 Older installations need a [kernel update](Arch/uefi/BSDINSTALL.md#upgrade-the-console-in-an-existing-utm-machine).
 The desktop launchers also accept `--cpus 4`. The default is one.
 
-The bootstrap CPU retains kernel and device ownership. All user CPUs
-return before a syscall or mapping change. Separate address spaces and
-real-time scheduling still run serially. ARM64 uses PSCI on QEMU virt.
+Run `htop` or `top -P` in one terminal. In a second terminal, try this
+fixed amount of user-mode work on an Xfce image with Python 3.12 installed.
+
+```sh
+for i in 1 2 3 4; do python3.12 -c 'sum(i*i for i in range(100000000))' & done
+wait
+```
+
+The bootstrap CPU handles system calls, devices and mapping changes after
+the other CPUs return. A single busy process or a kernel-heavy operation
+such as `pkg update` can still spend most of its time on CPU 0. The scheduler
+keeps real-time and traced tasks on a serial path. A worker that cannot
+fit its sparse mappings in the temporary page tables runs on its next
+ordinary turn. ARM64 uses PSCI on QEMU virt.
 amd64 currently requires QEMU TCG with firmware CPU discovery and working
 local APIC timers. Guests without secondary timer support expose one user CPU.
 
 `make check-smp` runs a pinned pthread workload and the normal thread
 suite on both architectures. Use `SMP_CPUS=1` or `SMP_CPUS=2` to compare
 against the four-CPU default for this test. See the [reference tests](Tools/abi/README.md)
-to run the identical workload under FreeBSD.
+to run the identical workload under FreeBSD. The separate
+[process benchmark](Tools/abi/smp_processes.py) compares pinned and unpinned
+forked workers on two and four CPUs. It checks private memory, elapsed
+time, child CPU time and per-core counters against the same workload on
+FreeBSD GENERIC.
+
+```sh
+python3 -B Tools/abi/smp_processes.py --arch arm64 --fetch
+python3 -B Tools/abi/smp_processes.py --arch amd64 --fetch
+```
+
+The [sysctl inventory](Tools/abi/sysctl_coverage.md) compares names and
+types from both base images with GENERIC. The installed system exposes
+additional device and network entries. Check the running kernel with
+`sysctl -aN | wc -l` and `sysctl hw.pagesize vm.stats.vm.v_page_size kern.cp_times`.
 
 The optional [Intel driver source layer](Drivers/README.md) reuses
 selected FreeBSD iwlwifi and drm-kmod routines. PCI matching and transport
