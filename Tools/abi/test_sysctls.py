@@ -33,6 +33,15 @@ def serial():
     return "\r\n".join(lines).encode()
 
 
+def with_identity():
+    lines = []
+    for tag, (_, expected) in sysctls.IDENTITY.items():
+        status = int(tag == "toolong")
+        output = expected or ["Format: Length:16 Dump:0x" + "3c" * 16]
+        lines.extend([f"BEGIN-{tag}", *output, f"EXIT-{tag}-{status}", f"DONE-{tag}"])
+    return serial() + b"\r\n" + "\r\n".join(lines).encode()
+
+
 class SysctlTests(unittest.TestCase):
     def test_small_inventory(self):
         results = sysctls.transcript(serial())
@@ -44,6 +53,17 @@ class SysctlTests(unittest.TestCase):
                     serial().replace(b"EXIT-unknown-1", b"EXIT-unknown-0")):
             with self.assertRaises(ValueError):
                 sysctls.transcript(bad)
+
+    def test_optional_identity(self):
+        data = with_identity()
+        self.assertEqual(sysctls.transcript(data), example())
+        result = sysctls.transcript(data, identity=True)
+        self.assertEqual(result["changed"], ["4294967304", "test.invalid", "nothex"])
+        self.assertEqual(result["cleared"], [""])
+        for invalid in (serial(), data.replace(b"3c", b"4d", 1), data.replace(b"Length:16", b"Length:8"),
+                        data.replace(b"4294967304", b"8"), data.replace(b"EXIT-toolong-1", b"EXIT-toolong-0")):
+            with self.assertRaises(ValueError):
+                sysctls.transcript(invalid, identity=True)
 
     def test_broken_views(self):
         for tag in ("names", "types", "all", "direct", "typed", "named", "subtree", "number",

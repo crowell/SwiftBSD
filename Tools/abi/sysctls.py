@@ -46,31 +46,67 @@ COMMANDS = {
 }
 
 
-def exercise(send, until, stock=False):
+# These writes only run in fresh, disposable single-user guests, after
+# inventory capture. Hex output avoids sending binary data over the tty.
+HOST = "kern.hostid kern.domainname kern.hostuuid"
+ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+LONG_UUID = "kern.hostuuid=" + "a" * 64
+IDENTITY = {
+    "defaults": ("-n " + HOST, ["0", "", ZERO_UUID]),
+    "hostfmt": ("-F " + HOST + " kern.boot_id",
+                ["kern.hostid: LU", "kern.domainname: A", "kern.hostuuid: A", "kern.boot_id: "]),
+    "boot1": ("-xn kern.boot_id", None),
+    "boot2": ("-xn kern.boot_id", None),
+    "setid": ("kern.hostid=4294967304", ["kern.hostid: 0 -> 4294967304"]),
+    "setuuid": ("kern.hostuuid=nothex", [f"kern.hostuuid: {ZERO_UUID} -> nothex"]),
+    "setdomain": ("kern.domainname=test.invalid", ["kern.domainname:  -> test.invalid"]),
+    "changed": ("-n " + HOST, ["4294967304", "test.invalid", "nothex"]),
+    "clear": ("kern.domainname=", ["kern.domainname: test.invalid -> "]),
+    "cleared": ("-n kern.domainname", [""]),
+    "toolong": (LONG_UUID, ["kern.hostuuid: nothex", f"sysctl: {LONG_UUID}: Invalid argument"]),
+}
+
+
+def commands(identity):
+    yield from COMMANDS.items()
+    if identity:
+        for name, (args, _) in IDENTITY.items():
+            yield name, args
+
+
+def exercise(send, until, stock=False, *, identity=False):
     if stock:
         send("sha256 /sbin/sysctl; echo SHA-''OK")
         until(b"SHA-OK")
     send("stty -echo; echo SYS-''READY")
     until(b"SYS-READY")
-    for tag, args in COMMANDS.items():
+    for tag, args in commands(identity):
         # Split sentinel literals so a shell echo cannot satisfy until().
         send(f"echo BEGIN-''{tag}; /sbin/sysctl {args}; echo EXIT-''{tag}-$?; echo DONE-''{tag}")
         until(f"DONE-{tag}".encode(), 240)
 
 
-def transcript(data):
+def transcript(data, *, identity=False):
     data = data.replace(b"\r", b"").decode("utf-8", "replace")
     results = {}
-    for tag, args in COMMANDS.items():
+    for tag, args in commands(identity):
         _, begin, tail = data.partition(f"\nBEGIN-{tag}\n")
         body, end, data = tail.partition(f"EXIT-{tag}-")
         status, _, data = data.partition("\n")
         if not begin or not end or not data.startswith(f"DONE-{tag}"):
             raise ValueError(f"incomplete command sysctl {args}")
-        expected = "1" if tag in ("unknown", "no-name", "no-type") else "0"
+        expected = "1" if tag in ("unknown", "no-name", "no-type", "toolong") else "0"
         if status != expected:
             raise ValueError(f"sysctl {args} exited {status}, expected {expected}: {body[-300:]}")
         results[tag] = body.splitlines()
+    if identity:
+        for tag, (args, expected) in IDENTITY.items():
+            if expected is not None and results[tag] != expected:
+                raise ValueError(f"unexpected sysctl {args} response: {results[tag]!r}")
+        boot = results["boot1"]
+        if len(boot) != 1 or boot != results["boot2"] or not re.fullmatch(
+                r"Format: Length:16 Dump:0x[0-9a-f]{32}", boot[0]):
+            raise ValueError("kern.boot_id must return 16 stable bytes")
     return results
 
 
@@ -125,13 +161,18 @@ def verify(results, cpu, cpus):
             raise ValueError(f"invalid vm.loadavg {values['vm.loadavg']!r}")
 
 
-def inventory(log, cpu, cpus, output, digest=None):
+def inventory(log, cpu, cpus, output, digest=None, *, identity=False, reused=False):
     data = log.read_bytes()
     if digest:
         observed = re.findall(rb"^SHA256 \(/sbin/sysctl\) = ([a-f0-9]{64})\r?$", data, re.M)
         if observed != [digest.encode()]:
             raise ValueError("different /sbin/sysctl binaries on FreeBSD and SwiftBSD")
-    results = transcript(data)
+    if identity and reused and b"BEGIN-defaults" not in data:
+        print("Reused stock log lacks identity checks. Testing identity on SwiftBSD only.")
+        identity = False
+    results = transcript(data, identity=identity)
+    if identity:
+        print(f"{log.stem} host identity reads, writes and boot ID checks passed")
     names = results["names"]
     output.write_text("".join(name + "\n" for name in names))
     types = fields(results["types"])
@@ -165,6 +206,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=reference.RELEASE, required=True)
     parser.add_argument("--cpus", type=int, choices=range(1, 5), default=1)
+    parser.add_argument("--identity", action="store_true",
+                        help="also test host identity reads and writes in disposable guests")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--only", choices=("swiftbsd", "freebsd"))
     mode.add_argument("--reference-log", type=Path, help="reuse a previous FreeBSD serial log")
@@ -207,8 +250,9 @@ def main():
                 argv = reference.command(cpu, qemu, firmware, media, payload, args.accel, cpus=args.cpus)
                 print(f"Booting FreeBSD GENERIC, log {log}", flush=True)
                 reference.run(cpu, argv, log, timeout=600,
-                              exercise=lambda send, until: exercise(send, until, True))
-        stock = inventory(log, cpu, args.cpus, args.log_dir / f"sysctls-{cpu}-freebsd.names", digest)
+                              exercise=lambda send, until: exercise(send, until, True, identity=args.identity))
+        stock = inventory(log, cpu, args.cpus, args.log_dir / f"sysctls-{cpu}-freebsd.names", digest,
+                          identity=args.identity, reused=args.reference_log is not None)
     if args.only != "freebsd":
         log = args.log_dir / f"sysctls-{cpu}-swiftbsd.log"
         argv = top.swift_command(arm, qemu, kernel, image, args.cpus)
@@ -217,11 +261,11 @@ def main():
             until(b"RETURN for /bin/sh:")
             send("")
             until(b" # ")
-            exercise(send, until)
+            exercise(send, until, identity=args.identity)
             send("/sbin/reboot -pq")
             if guest.wait(timeout=25):
                 raise RuntimeError(f"SwiftBSD shutdown failed, see {log}")
-        swift = inventory(log, cpu, args.cpus, log.with_suffix(".names"))
+        swift = inventory(log, cpu, args.cpus, log.with_suffix(".names"), identity=args.identity)
     if not args.only:
         compare(stock, swift, args.log_dir / f"sysctls-{cpu}.tsv")
     print(f"{cpu} sysctl CLI checks passed")
