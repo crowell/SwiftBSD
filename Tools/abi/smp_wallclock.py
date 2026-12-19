@@ -31,9 +31,11 @@ def report(log, cpus, swiftbsd, require_fast=False):
     data = log.read_text(errors="replace").replace("\r", "")
     if data.count("wallclock SMP probe passed") != 1:
         raise ValueError(f"incomplete wallclock probe in {log}")
-    rows = re.findall(r"^wallclock mode=(gettimeofday-raw|realtime-raw|second-raw|gettimeofday-libc) "
+    rows = re.findall(r"^wallclock mode=(gettimeofday-raw|gettimeofday-unpinned|realtime-raw|realtime-unpinned|second-raw|gettimeofday-libc) "
                       r"workers=(\d+) calls=(\d+) wall-us=(\d+) overlap-us=(\d+)$", data, re.M)
     variants = ("gettimeofday-raw", "realtime-raw", "second-raw", "gettimeofday-libc")
+    if cpus > 1:
+        variants += ("gettimeofday-unpinned", "realtime-unpinned")
     if [(mode, int(workers)) for mode, workers, *_ in rows] != [(mode, cpus) for mode in variants]:
         raise ValueError(f"missing wallclock syscall result in {log}")
     for mode, workers, calls, wall, overlap in rows:
@@ -49,8 +51,9 @@ def report(log, cpus, swiftbsd, require_fast=False):
             raise ValueError(f"missing per-CPU fastcall counts in {log}")
         for mode, row in zip(variants, fast):
             values = [int(item) for item in row.split()]
+            minimum = 1000 if mode.endswith("unpinned") else 18000
             if len(values) != cpus or (require_fast and cpus > 1 and mode != "gettimeofday-libc" and
-                                      any(n <= 18000 for n in values[1:])):
+                                      any(n <= minimum for n in values[1:])):
                 raise ValueError(f"{mode} did not execute on each AP in {log}")
             print(f"{log.name}: {mode} per-CPU fastcalls {values}", flush=True)
     elif fast:

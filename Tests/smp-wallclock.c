@@ -72,7 +72,7 @@ edge_cases(void)
 static void
 child(int cpu, int mode, int gate, int ready, int report)
 {
-    pin(cpu);
+    if (mode < 4) pin(cpu);
     edge_cases();
     char token;
     CHECK(write(ready, "r", 1) == 1);
@@ -82,9 +82,9 @@ child(int cpu, int mode, int gate, int ready, int report)
     for (int i = 0; i < LOOPS; ++i) {
         errno = EBUSY;
         uint64_t instant;
-        if (mode == 0 || mode == 3) {
+        if (mode == 0 || mode == 3 || mode == 4) {
             struct timeval tv;
-            CHECK((mode == 0 ? syscall(SYS_gettimeofday, &tv, NULL) : gettimeofday(&tv, NULL)) == 0);
+            CHECK((mode == 3 ? gettimeofday(&tv, NULL) : syscall(SYS_gettimeofday, &tv, NULL)) == 0);
             CHECK(tv.tv_usec >= 0 && tv.tv_usec < 1000000);
             instant = (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec;
         } else {
@@ -151,7 +151,8 @@ run(int cpus, int mode)
     }
     CHECK(seen == (1U << cpus) - 1 && close(report[0]) == 0 && close(ready[0]) == 0);
     CHECK(cpus == 1 || overlap_last > overlap_first);
-    static const char *names[] = {"gettimeofday-raw", "realtime-raw", "second-raw", "gettimeofday-libc"};
+    static const char *names[] = {"gettimeofday-raw", "realtime-raw", "second-raw",
+                                  "gettimeofday-libc", "gettimeofday-unpinned", "realtime-unpinned"};
     printf("wallclock mode=%s workers=%d calls=%d wall-us=%ju overlap-us=%ju\n", names[mode],
            cpus, LOOPS * cpus, (uintmax_t)(last - first),
            (uintmax_t)(overlap_last > overlap_first ? overlap_last - overlap_first : 0));
@@ -162,8 +163,6 @@ run(int cpus, int mode)
             printf(" %ju", (uintmax_t)(after[i] - before[i]));
         }
         putchar('\n');
-        if (cpus > 1 && mode != 3)
-            for (int i = 1; i < cpus; ++i) CHECK(after[i] - before[i] > LOOPS * 9 / 10);
     }
 }
 
@@ -175,6 +174,7 @@ main(void)
     CHECK(sysctlbyname("kern.smp.cpus", &cpus, &length, NULL, 0) == 0 && length == sizeof(cpus));
     CHECK(cpus == 1 || cpus == 4);
     for (int mode = 0; mode < 4; ++mode) run(cpus, mode);
+    if (cpus > 1) for (int mode = 4; mode < 6; ++mode) run(cpus, mode);
     puts("wallclock SMP probe passed");
     return 0;
 }
