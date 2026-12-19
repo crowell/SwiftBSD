@@ -76,7 +76,8 @@ void smp_submit(word cpu, smp_work work, word a, word b, word c, word d);
 word smp_join(word cpu);
 word smp_cpu_id(void);
 word smp_user_init(word cpu, word, word, word);
-word smp_user_run(word frame, word cpu, word, word);
+// root is a complete TTBR0_EL1 (including ASID) or CR3. Zero keeps the shared root.
+word smp_user_run(word frame, word cpu, word root, word reserved);
 
 // Polled, legacy virtio. The queue indices are 16-bit DMA fields.
 unsigned short virtio_acquire(word address);

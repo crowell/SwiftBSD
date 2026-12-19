@@ -65,6 +65,27 @@ fatal_vector:
 .global smp_user_run
 smp_user_run:
     clrex
+    cbz x2, .Lrefresh_user
+    // x2 includes this AP's ASID. Both roots have identical privileged
+    // mappings, including the private stack and the shared frame.
+    mrs x3, ttbr0_el1
+    stp x3, x30, [sp, #-16]!
+    dsb ish
+    msr ttbr0_el1, x2
+    isb
+    bl .Lrefresh_user
+    // Preserve x0 (ESR or timer result). Complete user accesses before
+    // the BSP can reclaim the isolated tables or reuse the worker ASID.
+    ldp x2, x30, [sp], #16
+    dsb ish
+    msr ttbr0_el1, x2
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+    ret
+
+.Lrefresh_user:
     dsb ish
     tlbi vmalle1
     dsb ish

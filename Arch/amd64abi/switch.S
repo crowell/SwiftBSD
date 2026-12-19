@@ -403,15 +403,30 @@ smp_user_run:
     // Only the BSP changes PTEs, after all participants have returned.
     // Reload CR3 to pick up its changes before the next user instruction.
     // The worker's own ID selects its gates even if the argument is stale.
+    // smp_cpu_id uses CPUID, which overwrites the job's root in RDX.
     push %rdi
+    push %rsi
+    push %rdx
     call smp_cpu_id
+    pop %rdx
+    pop %rsi
     pop %rdi
     cmp %rsi, %rax
     jne 9f
     cmpb $1, user_online(%rax)
     jne 9f
-    mov %cr3, %rdx
+    mov %cr3, %rcx
+    test %rdx, %rdx
+    jz 1f
+    // The private kernel stack is mapped in both roots. Keep the old
+    // CR3 there across every user exit and leave RAX intact on return.
+    push %rcx
     mov %rdx, %cr3
+    call *user_entry(,%rax,8)
+    pop %rdx
+    mov %rdx, %cr3
+    ret
+1:  mov %rcx, %cr3
     jmp *user_entry(,%rax,8)
 9:  mov $-1, %rax
     ret
