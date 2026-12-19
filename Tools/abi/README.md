@@ -285,7 +285,9 @@ python3 -B Tools/abi/smp_syscalls.py --arch amd64 --cpus 1 4 --only swiftbsd --p
 ```
 
 The package run needs the matching Xfce package kernel and 4 GiB of guest
-RAM. The guest image and reference media are disposable. Both kernels return
+RAM. On ARM64 with `--accel hvf`, the runner selects the GICv3
+`.build/xfce-packages-hvf.elf`; an explicit `--kernel` must match the chosen
+timer profile. The guest image and reference media are disposable. Both kernels return
 EFAULT for a result crossing an unmapped page; stock FreeBSD can already have
 modified the first page, while SwiftBSD validates the whole result first.
 

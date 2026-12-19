@@ -119,8 +119,16 @@ def main():
     if not qemu:
         parser.error("Install the matching QEMU emulator")
     build = reference.BUILD if arm else reference.BUILD / "x86_64"
+    if args.only != "freebsd" and arm and args.accel == "hvf" and \
+            args.kernel is None and not args.packages_kernel:
+        parser.error("ARM64 HVF needs a GICv3 kernel; pass --packages-kernel or --kernel *-hvf.elf")
+    if args.only != "freebsd" and arm and args.kernel is not None and \
+            (args.kernel.stem.endswith("-hvf") != (args.accel == "hvf")):
+        parser.error("ARM64 kernel timer profile must match --accel (GICv3 HVF or GICv2 TCG)")
     kernel = args.kernel or build / (("xfce-packages.elf" if arm else "XfcePackages.img")
                                      if args.packages_kernel else ("base.elf" if arm else "Full.img"))
+    if arm and args.accel == "hvf" and args.kernel is None:
+        kernel = build / "xfce-packages-hvf.elf"
     if args.only != "freebsd" and not kernel.is_file():
         parser.error(f"Build {kernel} or pass --kernel")
     args.log_dir.mkdir(exist_ok=True, parents=True)
