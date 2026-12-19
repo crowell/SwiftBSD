@@ -137,8 +137,18 @@ def standalone(path, expected):
     raise ValueError("Incomplete qcow2 header extensions")
 
 
+CPU_COUNTS = range(1, 5)
+
+
+def add_cpu_argument(parser):
+    parser.add_argument("--cpus", type=int, choices=CPU_COUNTS, default=1,
+                        help="number of virtual CPUs (default 1)")
+
+
 def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, network=False, writable=False,
-                 controller="virtio", graphics=False, usb=None):
+                 controller="virtio", graphics=False, usb=None, cpus=1):
+    if type(cpus) is not int or cpus not in CPU_COUNTS:
+        raise ValueError("Expected 1 to 4 virtual CPUs")
     if usb is not None and (not graphics or usb not in ("utm", "xhci")):
         raise ValueError("USB input needs --graphics and a supported USB controller")
     if controller not in ("virtio", "ahci", "nvme"):
@@ -153,7 +163,7 @@ def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, networ
     arm = arch == "arm64"
     cmd = [qemu, "-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot",
            "-serial", "mon:stdio" if interactive else "stdio", "-m", "3G" if arm else ("3584M" if graphics else "2560M"),
-           "-smp", "1", "-accel", accel]
+           "-smp", str(cpus), "-accel", accel]
     if graphics:
         # Headless validation uses the same devices as an interactive
         # launch. Leave serial connected for rc and Xorg diagnostics.
@@ -219,11 +229,12 @@ def main():
     parser.add_argument("--qemu", help="path to the QEMU system emulator")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"),
                         help="directory containing QEMU's edk2-*.fd files")
+    add_cpu_argument(parser)
     args = parser.parse_args()
     qemu, firmware, accel = runtime(args.arch, args.qemu, args.firmware, args.accel)
     cmd = boot_command(args.arch, qemu, firmware, args.image, accel, interactive=True,
                        network=args.network, writable=args.writable, controller=args.controller,
-                       graphics=args.graphics, usb=args.usb)
+                       graphics=args.graphics, usb=args.usb, cpus=args.cpus)
     mode = "writable" if args.writable else "read-only"
     net = "outbound IPv4" if args.network else "no network"
     print(f"Starting SwiftBSD with a {mode} disk and {net}. Press Ctrl-A then X to quit.",

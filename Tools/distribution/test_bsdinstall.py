@@ -136,6 +136,20 @@ class InstallTests(unittest.TestCase):
                     self.assertNotIn(device, cli)
                     self.assertEqual(device in gui, (device == "VGA") == (arch == "amd64"))
 
+    def test_installed_cpu_count(self):
+        self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
+        for arch, accel in (("amd64", "tcg"), ("arm64", "tcg"), ("arm64", "hvf")):
+            args = arch, "qemu", self.root, self.output, accel
+            default = launcher.boot_command(*args)
+            self.assertEqual(default[default.index("-smp") + 1], "1")
+            for n in range(1, 5):
+                cmd = launcher.boot_command(*args, writable=True, graphics=True, cpus=n)
+                self.assertEqual(cmd.count("-smp"), 1)
+                self.assertEqual(cmd[cmd.index("-smp") + 1], str(n))
+            for n in (0, -1, 5, 1.0, True, "2"):
+                with self.assertRaises(ValueError):
+                    launcher.boot_command(*args, cpus=n)
+
     def test_usb_only_graphics_on_installed_disk(self):
         self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
         for arch in ("amd64", "arm64"):

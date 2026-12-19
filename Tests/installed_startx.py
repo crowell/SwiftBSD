@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise stock startx on a powered-off native disk after pkg install xorg xfce.
 
-python3 -B Tests/installed_startx.py --arch arm64 --fs ufs --accel hvf disk.raw
+python3 -B Tests/installed_startx.py --arch arm64 --fs ufs --accel hvf --cpus 4 disk.raw
 python3 -B Tests/installed_startx.py --arch amd64 --fs ufs --controller ahci disk.qcow2
 
 Use a fresh root account with the installer dotfiles and default keyboard
@@ -118,11 +118,16 @@ def usb_pointers(c):
     print("PASS Xorg USB tablet, captured mouse and tablet resynchronization", flush=True)
 
 
-def exercise(c, fs, capture, repeat, pointers):
+def exercise(c, fs, capture, repeat, pointers, cpus=1):
     session = c.session
     c.until(b"login: ")
     if f" on / ({fs}, read/write)".encode() not in c.log or b"SwiftBSD |" not in c.log:
         raise RuntimeError("Missing native read/write root")
+    if cpus > 1:
+        for label in ("SMP online", "SMP user CPUs"):
+            if f"{label}={cpus:#x}".encode() not in c.log.splitlines():
+                raise RuntimeError(f"Expected {cpus} CPUs at {label}")
+        print(f"PASS {cpus} CPUs online for user threads", flush=True)
     c.send("root")
     c.until(b"root@swiftbsd:~ # ")
     c.run("test -c /dev/ttyv8 && test -c /dev/sysmouse && test -c /dev/fb0")
@@ -199,7 +204,7 @@ def test(args):
         raise ValueError(f"Refusing to overwrite existing capture {args.capture}")
     qemu, fw, accel = boot.runtime(args.arch, firmware=os.getenv("QEMU_FIRMWARE"), accel=args.accel)
     command = boot.boot_command(args.arch, qemu, fw, disk, accel, writable=True, graphics=True,
-                                controller=args.controller, usb=args.usb)
+                                controller=args.controller, usb=args.usb, cpus=args.cpus)
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
 
@@ -220,7 +225,7 @@ def test(args):
             session.deadline = start + (1800 if args.repeat else 1000)
         c = Console(session, reader, sender, start)
         try:
-            exercise(c, args.fs, args.capture, args.repeat, args.usb)
+            exercise(c, args.fs, args.capture, args.repeat, args.usb, args.cpus)
         except (RuntimeError, TimeoutError, OSError):
             print(c.log[-4000:].decode("utf-8", "replace"), file=sys.stderr)
             # A failed X client can leave a runnable shell even if the
@@ -246,4 +251,5 @@ if __name__ == "__main__":
     parser.add_argument("--repeat", action="store_true", help="log out and run startx a second time")
     parser.add_argument("--capture", type=Path, help="save a new PPM screenshot of Xfce Terminal")
     parser.add_argument("image", type=Path)
+    boot.add_cpu_argument(parser)
     test(parser.parse_args())
