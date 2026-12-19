@@ -312,8 +312,10 @@ optional timezone output, invalid pointers, `CLOCK_SECOND`, unpinned workers,
 per-core fast-call counts, overlapping execution and agreement with the
 guest's wall clock. A worker uses a boot-CPU snapshot of the guest's complete
 time mapping for each joined round; clock adjustments remain serialized.
-`--require-fast` verifies that the repeated raw calls actually execute on
-secondary CPUs. Omit it with a pre-feature kernel for an A/B timing control.
+`--require-fast` verifies that repeated raw calls execute on secondary CPUs
+and that the one-CPU realtime fallback stays within four times the same
+guest's `gettimeofday` duration. Omit it with a pre-feature kernel for an A/B
+timing control.
 
 ```sh
 make .build/xfce-packages-hvf.elf ACCEL=hvf
