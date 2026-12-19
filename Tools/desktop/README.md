@@ -90,7 +90,7 @@ networking has no port forwards. The disk defaults to `.local/data.raw`
 and can be changed with `--data-disk PATH` or `DATA_DISK=path`. Only `/data`
 persists, with 96 entries and up to 64 KiB per file. Use one VM at a time per disk.
 
-For the 6 GiB [package desktop](../../README.md#install-from-xfce-terminal),
+For the 6 GiB [package desktop](../../Docs/Running.md#package-disks),
 use `python3 Tools/run.py --packages --apps --fetch`. It has a dedicated
 disk per architecture, writable additions to `/usr/local` and a persistent
 package database. In Xfce Terminal try `pkg update -f` and

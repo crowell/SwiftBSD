@@ -56,8 +56,8 @@ No row implies full conformance.
   the extracted index can exceed the temporary filesystem's budget.
   Fetching a catalogue for kernel modules does not enable loading them.
 * Ordinary image boots keep the base read-only and persist only `/data`.
-  [Serial package boots](README.md#install-freebsd-packages-in-a-serial-guest)
-  link `/usr/local` to `/data/local`. [Desktop package boots](README.md#install-from-xfce-terminal)
+  [Serial package boots](Docs/Running.md#offline-serial-packages)
+  link `/usr/local` to `/data/local`. [Desktop package boots](Docs/Running.md#package-disks)
   merge new files into the existing `/usr/local` tree. The installation
   database, cache, service accounts and added files survive shutdown.
   Atomic replacements can cover bundled files. Unlinking a replacement

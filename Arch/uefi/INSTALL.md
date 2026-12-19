@@ -38,7 +38,7 @@ a new install. There is no upgrade or erase option.
 
 ## Build from the SwiftBSD source tree
 
-Start with the [desktop build prerequisites](../../README.md#boot-xfce-with-a-browser-and-terminal).
+Start with the [desktop build prerequisites](../../README.md#run-xfce-in-qemu).
 Run the commands below in the project root. To build only one architecture,
 use the matching pair of commands. The VM generator needs macOS, UTM and
 `qemu-img`. Users with a ready-made bundle and ISO only need UTM.
