@@ -14,6 +14,11 @@ enum BaseImage {
     struct Metadata {
         let mode, uid, gid, size, inode, links, mtime: UInt64
         let parent: Int
+        #if NATIVE_DISK
+        // Native vnode snapshots can report allocation in 512-byte units.
+        // The boot manifest itself contains logical lengths only.
+        var allocatedBlocks: UInt64?
+        #endif
     }
 
     private struct Header {

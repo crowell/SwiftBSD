@@ -62,6 +62,15 @@ enum NativeDesktop {
         unsafe slots[i].recycled ? 0 : node(i)
     }
 
+    // Streaming writes already refreshed the vnode even if its metadata
+    // is dirty. A resident file may still have unpublished dirty pages.
+    static func allocatedBlocks(_ i: Int, _ file: TemporaryFile) -> UInt64? {
+        guard active, DataVolume.slots.contains(i),
+              file.extent < 0 || (unsafe !slots[i].dirty),
+              let info = NativeFiles.stat(bound(i)), info.size == file.size else { return nil }
+        return info.allocatedBlocks
+    }
+
     private static func directory(_ node: Int) -> Bool {
         NativeFiles.stat(node).map { $0.mode & 0o170000 == 0o040000 } == true
     }

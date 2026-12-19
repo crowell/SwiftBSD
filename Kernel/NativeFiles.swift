@@ -273,12 +273,14 @@ extension NativeFiles {
 
     private static func metadata(_ file: UFSInode, _ parent: Int) -> BaseImage.Metadata {
         .init(mode: file.mode, uid: file.uid, gid: file.gid, size: file.size,
-              inode: (1 << 32) + file.inode, links: file.links, mtime: file.mtime, parent: parent)
+              inode: (1 << 32) + file.inode, links: file.links, mtime: file.mtime,
+              parent: parent, allocatedBlocks: file.blocks)
     }
 
     private static func metadata(_ file: ZFSFile, _ parent: Int) -> BaseImage.Metadata {
         .init(mode: file.mode, uid: file.uid, gid: file.gid, size: file.size,
-              inode: (1 << 48) + file.object, links: file.links, mtime: file.mtime, parent: parent)
+              inode: (1 << 48) + file.object, links: file.links, mtime: file.mtime,
+              parent: parent, allocatedBlocks: file.allocatedBlocks)
     }
 
     private static func inode(_ i: Int, on fs: UFS2<RootPartition>) -> UFSInode? {
@@ -534,7 +536,8 @@ extension NativeFiles {
         let slot = bucket(destination, to)
         let next = unsafe buckets[slot]
         unsafe entries[i - first].file = .init(mode: info.mode, uid: info.uid, gid: info.gid, size: info.size,
-            inode: info.inode, links: info.links, mtime: info.mtime, parent: destination)
+            inode: info.inode, links: info.links, mtime: info.mtime, parent: destination,
+            allocatedBlocks: info.allocatedBlocks)
         unsafe entries[i - first].leaf = leaf
         unsafe entries[i - first].next = next
         unsafe buckets[slot] = i

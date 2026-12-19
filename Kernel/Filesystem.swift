@@ -1264,11 +1264,20 @@ struct Filesystem {
             if self == .video { links = 2 }
             #endif
             if case .temporary(let index) = self {
-                links = Table.withVolume { UInt64($0[index].links) }
+                links = Table.withVolume { volume in
+                    let file = volume[index]
+                    #if NATIVE_DISK && PACKAGES && XFCE
+                    if let count = NativeDesktop.allocatedBlocks(index, file) { blocks = count }
+                    #endif
+                    return UInt64(file.links)
+                }
             } else if let i = temporaryIndex, Table.withVolume({ $0[i].name.count }) == 0 {
                 links = 0
             }
             let info = metadata
+            #if NATIVE_DISK
+            if let count = info?.allocatedBlocks { blocks = count }
+            #endif
             let attributes = permissions
             let local = temporaryIndex.map { index in
                 Table.withVolume { ($0[index].times, $0[index].userFlags) }
