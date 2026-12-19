@@ -263,6 +263,8 @@ enum VirtioBlock {
         #endif
         return .virtio
     }
+    // A native disk can have a root without a separate data volume.
+    static var rootAttached: Bool { unsafe disk.root != nil }
     static func attachRoot() -> NativeGPT? { unsafe disk.attach() }
     static func start() -> Bool { attachRoot() != nil && sectors != 0 }
     static func disconnect() { _ = unsafe disk.fail("root identity mismatch") }

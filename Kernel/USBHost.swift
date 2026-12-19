@@ -24,6 +24,15 @@ enum USBHost {
     private nonisolated(unsafe) static var xhci = XHCI()
     private nonisolated(unsafe) static var active = false
 
+    enum Controller { case xhci, ehci }
+    static var controller: Controller? {
+        guard unsafe active else { return nil }
+        #if arch(x86_64)
+        if unsafe ehci.attached { return .ehci }
+        #endif
+        return .xhci
+    }
+
     @discardableResult
     static func start() -> Bool {
         let bar = unsafe BootIdentity.usbBar
