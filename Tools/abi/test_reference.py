@@ -7,9 +7,32 @@ import unittest
 from unittest.mock import patch
 
 import reference
+import smp_reference
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_cpu_count_is_opt_in(self):
+        for arch in reference.RELEASE:
+            args = (arch, "qemu", Path("fw"), Path("disk"), Path("tar"), "tcg")
+            default = reference.command(*args)
+            self.assertEqual(default[default.index("-smp") + 1], "1")
+            for n in range(1, 5):
+                command = reference.command(*args, cpus=n)
+                self.assertEqual(command[command.index("-smp") + 1], str(n))
+                self.assertEqual(command[command.index("-nic") + 1], "none")
+            for n in (0, 5):
+                with self.assertRaises(ValueError):
+                    reference.command(*args, cpus=n)
+
+    def test_smp_result(self):
+        log = b"smp available=4\nsmp elapsed-us=42\nsmp probe passed\n"
+        self.assertEqual(smp_reference.elapsed(log, 4), 42)
+        with self.assertRaisesRegex(RuntimeError, "2 CPUs"):
+            smp_reference.elapsed(log, 2)
+        for bad in (log + log, log.replace(b"42", b"0"), log.replace(b"42", b"bad")):
+            with self.assertRaises(RuntimeError):
+                smp_reference.elapsed(bad, 4)
+
     def test_network_is_opt_in(self):
         for cpu in reference.RELEASE:
             args = (cpu, "qemu", Path("firmware"), Path("disk"), Path("payload"), "tcg")

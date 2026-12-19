@@ -226,6 +226,23 @@ python3 -B Tools/abi/reference.py amd64 --only notify ksem
 python3 -B Tools/abi/reference.py arm64 --image .build/ipc.img --only socketat socketpaths
 ```
 
+For an SMP comparison, run the same [thread affinity and arithmetic
+probe](../../Tests/smp.c) on both kernels. Build the SwiftBSD test images
+first. The stock runner reuses their ELF binaries and checks that FreeBSD
+actually brought up the requested CPU count. The elapsed time in microseconds
+covers the threaded workload. Keep the acceleration mode and CPU count
+the same when comparing kernels.
+
+```sh
+make check-smp SMP_CPUS=4
+python3 -B Tools/abi/smp_reference.py --arch arm64 --cpus 4 --accel tcg --fetch
+python3 -B Tools/abi/smp_reference.py --arch amd64 --cpus 4 --fetch
+```
+
+Use 1 through 4 CPUs. Omit `--fetch` with cached release media. Logs go
+to `.build/reference/smp-<arch>-<cpus>.log`. Other reference suites
+continue to boot with one CPU.
+
 The [socket path probe](../../Tests/socketpaths.c) runs in the IPC suite with
 AF_LOCAL enabled. It compares listener and accepted socket flags, short
 address buffers, directory-relative names, peer close and SIGPIPE behavior

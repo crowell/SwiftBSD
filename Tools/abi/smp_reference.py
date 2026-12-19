@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Run the SMP probe from make check-smp on FreeBSD 15.2 GENERIC."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import reference
+
+
+def elapsed(data, cpus):
+    # A guest that silently fell back to one CPU can pass all single-CPU
+    # checks. Require exactly one result for the requested CPU count.
+    if re.findall(rb"^smp available=(\d+)$", data, re.M) != [str(cpus).encode()]:
+        raise RuntimeError(f"Expected the SMP probe to see {cpus} CPUs")
+    times = re.findall(rb"^smp elapsed-us=(\d+)$", data, re.M)
+    if len(times) != 1 or not int(times[0]):
+        raise RuntimeError("Expected one positive SMP elapsed time")
+    return int(times[0])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", required=True, choices=reference.RELEASE)
+    parser.add_argument("--cpus", type=int, choices=range(1, 5), default=4)
+    parser.add_argument("--image", type=Path, help="override the architecture's smp.img")
+    parser.add_argument("--fetch", action="store_true", help="allow verified mini-memstick download")
+    parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
+    parser.add_argument("--qemu")
+    parser.add_argument("--accel", choices=("auto", "hvf", "tcg"), default="auto")
+    args = parser.parse_args()
+    arm = args.arch == "arm64"
+    qemu = shutil.which(args.qemu or ("qemu-system-aarch64" if arm else "qemu-system-x86_64"))
+    if not qemu:
+        parser.error("Install the matching QEMU emulator")
+    firmware = args.firmware or Path(qemu).resolve().parents[1] / "share/qemu"
+    image = args.image or (reference.BUILD if arm else reference.BUILD / "x86_64") / "smp.img"
+    if not image.is_file():
+        parser.error(f"Missing {image}. Run make check-smp or pass --image.")
+    probes = reference.select_probes(args.arch, [image], ["smp"])
+    reference.CACHE.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=reference.CACHE) as temp:
+        work = Path(temp)
+        disk = reference.media(args.arch, args.fetch, work)
+        path = work / "smp.tar"
+        reference.payload(path, probes)
+        argv = reference.command(args.arch, qemu, firmware, disk, path, args.accel, cpus=args.cpus)
+        log = reference.CACHE / f"smp-{args.arch}-{args.cpus}.log"
+        print(f"Booting FreeBSD {args.arch} with {args.cpus} CPUs, log {log}", flush=True)
+        data = reference.run(args.arch, argv, log)
+        if not reference.results(args.arch, data, probes):
+            return 1
+        print(f"{args.arch} cpus={args.cpus} smp elapsed-us={elapsed(data, args.cpus)}")
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

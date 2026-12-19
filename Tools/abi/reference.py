@@ -169,8 +169,10 @@ def payload(path, probes, *, workers=0):
         add("run.sh", ("\n".join(script) + "\n").encode("ascii"))
 
 
-def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False, memory_mib=1536):
+def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False, memory_mib=1536, cpus=1):
     arm = cpu == "arm64"
+    if cpus not in range(1, 5):
+        raise ValueError("Expected 1 to 4 virtual CPUs")
     if any("," in str(p) for p in (firmware, disk, payload_path)):
         raise ValueError("QEMU drive paths cannot contain commas")
     if accel == "auto":
@@ -179,7 +181,7 @@ def command(cpu, qemu, firmware, disk, payload_path, accel, *, online=False, mem
     if not arm and accel == "hvf":
         raise ValueError("Use TCG for the amd64 reference")
     network = "user,model=virtio-net-pci" if online else "none"
-    argv = [qemu, "-accel", accel, "-m", f"{memory_mib:d}M", "-smp", "1", "-nographic",
+    argv = [qemu, "-accel", accel, "-m", f"{memory_mib:d}M", "-smp", str(cpus), "-nographic",
             "-monitor", "none", "-nic", network, "-no-reboot", "-device", "virtio-rng-pci"]
     if arm:
         argv += ["-machine", "virt,gic-version=3", "-cpu", "host" if accel == "hvf" else "max",
