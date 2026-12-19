@@ -1493,6 +1493,7 @@ struct Scheduler {
         SMP.run(&jobs, mask: mask)
         for cpu in 0..<4 where mask & (1 << cpu) != 0 {
             unsafe TopMemory.events.syscalls &+= jobs[cpu].fastCalls
+            unsafe TopMemory.events.smpFastCalls[cpu] &+= jobs[cpu].fastCalls
             if cpu != 0 {
                 unsafe SystemInfo.accounting.system(jobs[cpu].systemTicks, on: cpu)
             }

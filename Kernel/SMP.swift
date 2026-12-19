@@ -115,7 +115,14 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         #else
         let syscall = exit >> 26 == 0x15 && exit & 0xffff == 0
         #endif
-        let number = unsafe job.pointee.frame.x8
+        // FreeBSD's libc syscall(2) enters with SYS_syscall (0) in the
+        // service register and the requested number in the first argument.
+        // __syscall(2) uses 198. Direct libc stubs use the requested number
+        // in the service register. All three forms are equivalent here
+        // because getpid/getppid have no arguments.
+        let entry = unsafe job.pointee.frame.x8
+        let number = entry == 0 || entry == 198
+            ? unsafe job.pointee.frame.x0 : entry
         let fastCalls = unsafe job.pointee.fastCalls
         let budget = unsafe job.pointee.batchTicks
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
@@ -123,6 +130,9 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
             let pid = unsafe job.pointee.pid
             let ppid = unsafe job.pointee.ppid
             let value = number == 20 ? pid : ppid
+            if entry == 0 || entry == 198 {
+                unsafe job.pointee.frame.x8 = number
+            }
             unsafe ResultCode.value(value).apply(to: &job.pointee.frame)
             unsafe job.pointee.fastCalls &+= 1
             continue
@@ -131,6 +141,9 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         break
     }
     unsafe job.pointee.stop = clock_ticks()
+    // This is the time spent in the Swift fast path between user entries.
+    // The low-level trap and eret stubs remain inside `ticks`; a precise
+    // FreeBSD-style user/system split needs timestamps in those stubs.
     unsafe job.pointee.systemTicks = job.pointee.stop &- job.pointee.start &- job.pointee.ticks
     return cpu
 }

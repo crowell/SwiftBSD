@@ -120,9 +120,13 @@ before instruction-cache invalidation.
 
 ## Scheduling and kernel ownership
 
-There is one CPU. A scheduler slot holds
-the process, its active thread and any blocking operation. The
-kernel does not schedule while borrowing a buffer or mutating shared state.
+The boot CPU owns scheduler slots, VM allocation, devices and mutable
+filesystem state. Secondary CPUs run independent user threads and processes
+on private kernel stacks. A scheduler slot holds the process, its active
+thread and any blocking operation. The boot CPU joins workers before
+mutating shared kernel state and does not schedule while borrowing a buffer.
+Secondary CPUs can answer bounded batches of `getpid` and `getppid` from
+immutable per-job snapshots. Other syscalls still return to the boot CPU.
 Interrupt code saves the user context and returns to the scheduler. It never
 runs the Swift allocator or filesystem. A timer can preempt a user loop.
 A syscall budget also rotates runnable processes. Nice changes the budget.
@@ -141,9 +145,9 @@ arithmetic and fixed storage. The following boundaries require manual review.
   validated addresses and lengths. Static literal buffers and the assembly
   call that runs a saved user frame also need explicit unsafe operations.
 * The frame bitmap, open file table and pipe queues use
-  `nonisolated(unsafe)` storage in Embedded Swift. Their exclusivity depends
-  on the single-CPU execution model. SMP needs synchronization before a
-  second processor can enter this code.
+  `nonisolated(unsafe)` storage in Embedded Swift. Only the boot CPU touches
+  them. General concurrent syscall execution needs synchronized ownership
+  before secondary CPUs can enter these paths.
 * The boot loaders, register save and restore paths, MMU, interrupt
   controllers, serial I/O and cache maintenance are trusted machine code.
   Compiler checking cannot establish the correctness of those contracts.

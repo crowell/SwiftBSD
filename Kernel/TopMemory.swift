@@ -40,6 +40,9 @@ enum TopMemory {
     struct Events {
         var switches: UInt64 = 0
         var syscalls: UInt64 = 0
+        // Published only by the boot CPU after all secondary jobs join.
+        // The diagnostic sysctl makes the AP fast path observable in tests.
+        var smpFastCalls = InlineArray<4, UInt64>(repeating: 0)
         var interrupts: UInt64 = 0
         var traps: UInt64 = 0
         var faults: UInt64 = 0

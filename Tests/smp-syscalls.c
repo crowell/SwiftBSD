@@ -1,6 +1,6 @@
 // Measure actual syscall execution on independent FreeBSD processes. The
 // parent starts workers behind a pipe gate and samples per-core CPU states
-// before and after their direct getpid/getppid syscalls.
+// before and after their indirect syscall(2) getpid/getppid calls.
 #include <sys/param.h>
 #include <sys/cpuset.h>
 #include <sys/resource.h>
@@ -8,6 +8,7 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,8 @@ static int cpus, core_mib[2], total_mib[2];
 struct sample {
     unsigned long core[4][CPUSTATES];
     unsigned long total[CPUSTATES];
+    uint64_t fast[4];
+    int has_fast;
     uint64_t usec;
 };
 
@@ -37,12 +40,17 @@ sample(struct sample *s)
     CHECK(sysctl(core_mib, 2, s->core, &len, NULL, 0) == 0 && len == want);
     len = sizeof(s->total);
     CHECK(sysctl(total_mib, 2, s->total, &len, NULL, 0) == 0 && len == sizeof(s->total));
+    len = sizeof(s->fast);
+    int rc = sysctlbyname("kern.swiftbsd.smp_fastcalls", s->fast, &len, NULL, 0);
+    s->has_fast = rc == 0;
+    CHECK((s->has_fast && len == sizeof(uint64_t) * cpus) ||
+        (!s->has_fast && errno == ENOENT));
     CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
     s->usec = ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
 }
 
 static void
-worker(int id, int gate, int ready, pid_t parent)
+worker(int id, int gate, int ready, pid_t parent, int mode)
 {
     cpuset_t set, got;
     char token;
@@ -53,16 +61,27 @@ worker(int id, int gate, int ready, pid_t parent)
     CHECK(CPU_CMP(&set, &got) == 0);
     CHECK(write(ready, "r", 1) == 1);
     CHECK(read(gate, &token, 1) == 0);
+    int sink = mode == 2 ? open("/dev/null", O_WRONLY) : -1;
+    if (mode == 2) CHECK(sink >= 0);
     pid_t self = getpid();
     for (int i = 0; i < ITERATIONS; i++) {
-        CHECK(syscall(SYS_getpid) == self);
-        CHECK(syscall(SYS_getppid) == parent);
+        errno = EBUSY;
+        if (mode != 0) {
+            CHECK(syscall(SYS_getpid) == self);
+            CHECK(syscall(SYS_getppid) == parent);
+        } else {
+            CHECK(getpid() == self);
+            CHECK(getppid() == parent);
+        }
+        CHECK(errno == EBUSY);
+        if (mode == 2 && i % 256 == 0) CHECK(write(sink, &token, 1) == 1);
     }
+    if (mode == 2) CHECK(close(sink) == 0);
     _exit(id + 1);
 }
 
 static void
-run(int count)
+run(int count, int mode)
 {
     int gate[2], ready[2], status;
     pid_t children[4], parent = getpid();
@@ -75,7 +94,7 @@ run(int count)
         CHECK(children[i] >= 0);
         if (children[i] == 0) {
             CHECK(close(gate[1]) == 0 && close(ready[0]) == 0);
-            worker(i, gate[0], ready[1], parent);
+            worker(i, gate[0], ready[1], parent, mode);
         }
     }
     CHECK(close(gate[0]) == 0 && close(ready[1]) == 0);
@@ -91,8 +110,10 @@ run(int count)
     }
     sample(&b);
     CHECK(b.usec > a.usec);
-    printf("syscall SMP workers=%d calls=%d wall-us=%ju system-us=%ju\n",
-        count, 2 * ITERATIONS * count, (uintmax_t)(b.usec - a.usec), (uintmax_t)system);
+    printf("syscall SMP variant=%s workers=%d calls=%d wall-us=%ju system-us=%ju\n",
+        mode == 0 ? "direct" : mode == 1 ? "indirect" : "mixed",
+        count, 2 * ITERATIONS * count,
+        (uintmax_t)(b.usec - a.usec), (uintmax_t)system);
     for (int i = 0; i <= cpus; i++) {
         unsigned long *before = i == cpus ? a.total : a.core[i];
         unsigned long *after = i == cpus ? b.total : b.core[i];
@@ -102,6 +123,19 @@ run(int count)
             printf(" %lu", after[j] - before[j]);
         }
         putchar('\n');
+    }
+    if (a.has_fast) {
+        CHECK(b.has_fast);
+        uint64_t ap_calls = 0;
+        printf("fastcalls");
+        for (int i = 0; i < cpus; i++) {
+            CHECK(b.fast[i] >= a.fast[i]);
+            uint64_t delta = b.fast[i] - a.fast[i];
+            printf(" %ju", (uintmax_t)delta);
+            if (i > 0) ap_calls += delta;
+        }
+        putchar('\n');
+        if (count > 1) CHECK(ap_calls > 0);
     }
 }
 
@@ -116,9 +150,11 @@ main(void)
     len = 2;
     CHECK(sysctlnametomib("kern.cp_time", total_mib, &len) == 0 && len == 2);
     printf("syscall SMP cpus=%d\n", cpus);
-    run(1);
-    if (cpus >= 2) run(2);
-    if (cpus >= 4) run(4);
+    for (int mode = 0; mode <= 2; mode++) {
+        run(1, mode);
+        if (cpus >= 2) run(2, mode);
+        if (cpus >= 4) run(4, mode);
+    }
     puts("syscall SMP probe passed");
     return 0;
 }

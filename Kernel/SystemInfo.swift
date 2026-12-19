@@ -638,6 +638,8 @@ struct SystemInfo {
         case openFiles
         case disks
         case bootID
+        case nodeKernSwiftBSD
+        case smpFastCalls
         case nodeVm
         case vmTotal
         case loadavg
@@ -981,6 +983,8 @@ struct SystemInfo {
             case .openFiles: body(0x001_445, "kern.openfiles", "Allocated open file descriptions")
             case .disks: body(0x001_446, "kern.disks", "Attached block device names")
             case .bootID: body(0x001_447, "kern.boot_id", "Random boot ID")
+            case .nodeKernSwiftBSD: body(0x001_ff0, "kern.swiftbsd", "SwiftBSD diagnostics")
+            case .smpFastCalls: body(0x001_ff0_400, "kern.swiftbsd.smp_fastcalls", "Per-CPU identity syscalls handled in parallel")
             case .nodeVm: body(0x002, "vm", "Virtual memory")
             case .vmTotal: body(0x002_001, "vm.vmtotal", "Virtual memory totals and scheduler queues")
             case .loadavg: body(0x002_002, "vm.loadavg", "Load averages over 1, 5 and 15 minutes")
@@ -1187,6 +1191,7 @@ struct SystemInfo {
             case .nodeKernSysclockFfclock: true
             #endif
             case .nodeKernSmp: true
+            case .nodeKernSwiftBSD: true
             case .nodeKernThreads: true
             case .nodeKernTimecounter, .nodeCounters, .nodeClock, .nodeMachdep: true
             case .nodeVm: true
@@ -1426,6 +1431,7 @@ struct SystemInfo {
                  .mapAtZero, .pidMax, .osreldate, .maxProc, .maxFiles,
                  .msgmni, .msgmnb, .msgtql, .msgmax, .msgssz, .msgseg,
                  .inotifyEvents, .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
+            case .smpFastCalls: body(5, "S,swiftbsd_smp_fastcalls")
             case .rtAsynchronousIo, .rtMappedFiles, .rtMemlock, .rtMemlockRange,
                  .rtMemoryProtection, .rtMessagePassing, .rtPrioritizedIo, .rtPriorityScheduling,
                  .rtRealtimeSignals, .rtSemaphores, .rtFsync, .rtSharedMemoryObjects,
@@ -1593,7 +1599,7 @@ struct SystemInfo {
             }
         }
         switch key {
-        case .nodeKern, .nodeProc: return .error(21)
+        case .nodeKern, .nodeProc, .nodeKernSwiftBSD: return .error(21)
         // The scheduler handles process table reads and PID arguments.
         // A handler reached here lacks its required numeric selector.
         case .procAll, .procPid, .procPgrp, .procSid, .procTty, .procUid,
@@ -2044,6 +2050,18 @@ struct SystemInfo {
         case .cpuSetSize: return number(128)
         case .cpuSetMinimum, .smpThreads: return number(1)
         case .smpMaxCPUs: return number(4) // compiled worker slots including the boot CPU
+        case .smpFastCalls:
+            #if hasFeature(Embedded)
+            let cpus = Int(SMP.userCount)
+            #else
+            let cpus = 1
+            #endif
+            return reply(UInt64(cpus * 8)) { bytes in
+                for i in 0..<bytes.count {
+                    let value = unsafe TopMemory.events.smpFastCalls[i / 8]
+                    bytes[i] = UInt8(truncatingIfNeeded: value >> (8 * (i % 8)))
+                }
+            }
         case .ncpu, .smpCPUs, .smpCores, .smpMaxID, .smpActive:
             #if hasFeature(Embedded)
             let count = SMP.userCount
@@ -2245,7 +2263,7 @@ extension SystemInfo {
     }
 
     #if hasFeature(Embedded)
-    // The boot CPU handles syscalls after joining all guest workers.
+    // The boot CPU handles sysctl after joining all guest workers.
     private nonisolated(unsafe) static var identity = HostIdentity()
     #else
     private static let identity = Mutex(HostIdentity())

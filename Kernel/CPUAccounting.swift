@@ -17,8 +17,9 @@ struct CPUAccounting {
         else { cores[cpu].user &+= ticks }
     }
 
-    // Worker-local syscall batches report their elapsed privileged time
-    // after the BSP joins them. Other shared kernel work still runs on CPU 0.
+    // Worker-local syscall batches report their Swift handler time after
+    // the BSP joins them. Trap entry/exit time is still charged as user.
+    // Other shared kernel work still runs on CPU 0.
     mutating func system(_ ticks: UInt64, on cpu: Int) { cores[cpu].system &+= ticks }
 
     mutating func idle(_ ticks: UInt64) { waiting &+= ticks }

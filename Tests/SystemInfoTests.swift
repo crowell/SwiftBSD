@@ -394,7 +394,8 @@ struct SystemInfoTests {
             UserSpace.put(64, space)
             let r = UserFrame(x0: 128, x1: UInt64(mib.count), x2: 1024, x3: 64,
                               x4: input == nil ? 0 : 256, x5: UInt64(name.count), x8: 202)
-            precondition(SystemInfo.sysctl(r, uid: 1001) == expect)
+            let result = SystemInfo.sysctl(r, uid: 1001)
+            precondition(result == expect, "sysctl MIB \(mib) expected \(expect), got \(result)")
             return UserSpace.read(1024, UserSpace.word(64)) { bytes in (0..<bytes.count).map { bytes[$0] } }!
         }
         func path(_ bytes: [UInt8]) -> [UInt32] {
@@ -449,6 +450,9 @@ struct SystemInfoTests {
         precondition(call(resolve("kern.ipc.semopm")) == [100, 0, 0, 0])
         precondition(call(resolve("kern.ipc.somaxconn")) == [8, 0, 0, 0])
         precondition(resolve("kern.clockrate") == [1, 12])
+        let fast = resolve("kern.swiftbsd.smp_fastcalls")
+        precondition(fast == [1, 0xff0, 0x400])
+        precondition(call(fast) == Array(repeating: 0, count: 8))
         precondition(call(resolve("kern.hz")) == [100, 0, 0, 0])
         precondition(call(resolve("kern.iov_max")) == [0, 4, 0, 0])
         // Walk the complete inventory, round-tripping all numeric paths,

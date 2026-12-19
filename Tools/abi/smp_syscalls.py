@@ -27,26 +27,29 @@ def exercise(send, until, digest=None):
     until(b"SMP-OK", 180)
 
 
-def report(log, cpus):
+def report(log, cpus, require_fast=False):
     text = log.read_text(errors="replace").replace("\r", "")
     if f"syscall SMP cpus={cpus}\n" not in text or "syscall SMP probe passed\n" not in text:
         raise ValueError(f"incomplete syscall SMP result in {log}")
-    rows = re.findall(r"^syscall SMP workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
+    rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
                       text, re.M)
-    if [int(r[0]) for r in rows] != [n for n in (1, 2, 4) if n <= cpus]:
+    expected = [(variant, n) for variant in ("direct", "indirect", "mixed")
+                for n in (1, 2, 4) if n <= cpus]
+    if [(r[0], int(r[1])) for r in rows] != expected:
         raise ValueError(f"incorrect worker counts in {log}")
-    for workers, calls, wall, system in rows:
+    for variant, workers, calls, wall, system in rows:
         workers, calls, wall, system = map(int, (workers, calls, wall, system))
         if calls != 120000 * workers or wall <= 0:
             raise ValueError(f"invalid calls or time in {log}")
-        print(f"{log.name}: workers={workers} calls={calls} wall={wall/1e6:.3f}s "
+        print(f"{log.name}: {variant} workers={workers} calls={calls} wall={wall/1e6:.3f}s "
               f"throughput={calls*1e6/wall:.0f}/s child-system={system/1e6:.3f}s", flush=True)
     lines = text.splitlines()
     start = lines.index(f"syscall SMP cpus={cpus}")
     end = lines.index("syscall SMP probe passed")
     section = lines[start:end]
-    positions = [i for i, line in enumerate(section) if line.startswith("syscall SMP workers=")]
+    positions = [i for i, line in enumerate(section) if line.startswith("syscall SMP variant=")]
     for position in positions:
+        count = int(re.search(r"workers=(\d+)", section[position]).group(1))
         ticks = []
         for i in range(cpus + 1):
             match = re.fullmatch(r"ticks (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)", section[position + i + 1])
@@ -56,6 +59,14 @@ def report(log, cpus):
         if abs(sum(c[2] for c in ticks[:-1]) - ticks[-1][2]) > cpus * 2:
             raise ValueError(f"aggregate system ticks disagree in {log}")
         print(f"{log.name}: per-core system ticks {[c[2] for c in ticks[:-1]]}", flush=True)
+        next_line = position + cpus + 2
+        if next_line < len(section) and section[next_line].startswith("fastcalls"):
+            values = [int(n) for n in section[next_line].split()[1:]]
+            if len(values) != cpus or (count > 1 and sum(values[1:]) == 0):
+                raise ValueError(f"invalid AP fast-call counts in {log}")
+            print(f"{log.name}: per-core fastcalls {values}", flush=True)
+        elif require_fast:
+            raise ValueError(f"missing per-core fast-call counts in {log}")
 
 
 def main():
@@ -67,8 +78,10 @@ def main():
     parser.add_argument("--image", type=Path)
     parser.add_argument("--clang", default=".tools/swift/usr/bin/clang")
     parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--require-fast", action="store_true")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
     parser.add_argument("--qemu")
+    parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--log-dir", type=Path, default=reference.CACHE)
     args = parser.parse_args()
     cpu = args.arch
@@ -97,8 +110,9 @@ def main():
             firmware = args.firmware or Path(qemu).resolve().parents[1] / "share/qemu"
             for cpus in args.cpus:
                 log = args.log_dir / f"smp-syscalls-{cpu}-{cpus}-freebsd.log"
+                accel = "tcg,thread=multi" if args.accel == "tcg" else "hvf"
                 argv = reference.command(cpu, qemu, firmware, disk, payload,
-                                         "tcg,thread=multi", memory_mib=2048, cpus=cpus)
+                                         accel, memory_mib=2048, cpus=cpus)
                 reference.run(cpu, argv, log, volume_mib=8,
                               exercise=lambda send, until: exercise(send, until, digest))
                 report(log, cpus)
@@ -106,7 +120,10 @@ def main():
             for cpus in args.cpus:
                 log = args.log_dir / f"smp-syscalls-{cpu}-{cpus}-swiftbsd.log"
                 argv = top.swift_command(arm, qemu, kernel, image, cpus)
-                argv[argv.index("-accel") + 1] = "tcg,thread=multi"
+                argv[argv.index("-accel") + 1] = "tcg,thread=multi" if args.accel == "tcg" else "hvf"
+                if args.accel == "hvf" and arm:
+                    argv[argv.index("-machine") + 1] = "virt,gic-version=3"
+                    argv[argv.index("-cpu") + 1] = "host"
                 with reference.console(argv, log) as (guest, _, send, until):
                     until(b"RETURN for /bin/sh:")
                     send("")
@@ -115,7 +132,7 @@ def main():
                     send("/sbin/reboot -pq")
                     if guest.wait(timeout=25):
                         raise RuntimeError(f"SwiftBSD shutdown failed, see {log}")
-                report(log, cpus)
+                report(log, cpus, args.require_fast)
 
 
 if __name__ == "__main__":
