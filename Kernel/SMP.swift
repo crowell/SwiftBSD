@@ -276,6 +276,9 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         unsafe job.pointee.exit = exit
         break
     }
+    #if arch(x86_64)
+    if root != 0 { smp_user_finish(cpu, root) }
+    #endif
     unsafe job.pointee.stop = clock_ticks()
     // This is the time spent in the Swift fast path between user entries.
     // The low-level trap and eret stubs remain inside `ticks`; a precise

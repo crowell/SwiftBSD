@@ -422,37 +422,46 @@ smp_user_run:
 2:  mov %cr3, %rcx
     test %rdx, %rdx
     jz 1f
-    // The private kernel stack is mapped in both roots. Keep the old
-    // CR3 there across every user exit and leave RAX intact on return.
-    push %rcx
+    // The private kernel stack and kernel identity mappings exist in both
+    // roots. Save the dispatcher root once per job. Swift's bounded worker
+    // handlers use physical pages and never the BSP's mutable user alias.
+    // Keep the worker root installed until smp_user_finish after join.
+    mov %rcx, worker_kernel_cr3(,%rax,8)
     mov %rdx, %cr3
-    call *user_entry(,%rax,8)
-    pop %rdx
-    mov %rdx, %cr3
-    ret
+    jmp *user_entry(,%rax,8)
 1:  mov %rcx, %cr3
     jmp *user_entry(,%rax,8)
 9:  mov $-1, %rax
     ret
 
 // Only the first user entry in a job needs the BSP's fresh translations.
-// The BSP cannot edit page tables before joining this worker, so direct
-// retries avoid a CR3 reload for a process sharing the active root.
+// The BSP cannot edit page tables before joining this worker. All retries
+// stay under the same root, including independent-process workers.
 .global smp_user_retry
 smp_user_retry:
-    test %rdx, %rdx
-    jnz 1f
     jmp *user_entry(,%rsi,8)
-1:  mov %cr3, %rcx
-    push %rcx
-    mov %rdx, %cr3
-    call *user_entry(,%rsi,8)
-    pop %rdx
-    mov %rdx, %cr3
+
+// The job is complete before the dispatcher may mutate its process tables.
+// Restore the original root before returning to the AP command loop.
+.global smp_user_finish
+smp_user_finish:
+    cmp $3, %rdi
+    ja 9f
+    mov %cr3, %rdx
+    cmp %rsi, %rdx
+    jne 9f
+    mov worker_kernel_cr3(,%rdi,8), %rax
+    test %rax, %rax
+    jz 9f
+    movq $0, worker_kernel_cr3(,%rdi,8)
+    mov %rax, %cr3
     ret
+9:  ud2
 
 .bss
 user_online: .zero 4
+.balign 8
+worker_kernel_cr3: .zero 32
 .section .rodata,"a",@progbits
 .balign 8
 user_init: .quad 0, initialize_user_1, initialize_user_2, initialize_user_3
