@@ -11,14 +11,14 @@ import sys
 import tempfile
 
 if __package__:
-    from .boot_installed import disk_format, runtime
+    from .boot_installed import add_cpu_argument, disk_format, runtime
 else:
-    from boot_installed import disk_format, runtime
+    from boot_installed import add_cpu_argument, disk_format, runtime
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def verify(arch, fs, qemu, firmware, disk, accel, *, online=False, capture=None, controller="virtio"):
+def verify(arch, fs, qemu, firmware, disk, accel, *, online=False, capture=None, controller="virtio", cpus=1):
     """Boot twice using a private overlay, preserving the installed image."""
     disk = disk.resolve(strict=True)
     fmt = disk_format(disk)
@@ -32,7 +32,7 @@ def verify(arch, fs, qemu, firmware, disk, accel, *, online=False, capture=None,
         overlay = work / "test.qcow2"
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", fmt,
                         "-b", disk, overlay], check=True)
-        args = options(arch, fs, qemu, firmware, overlay, accel, "qcow2", controller=controller)
+        args = options(arch, fs, qemu, firmware, overlay, accel, "qcow2", controller=controller, cpus=cpus)
         args.test_online = online
         token = secrets.token_hex(12)
         smoke(args, overlay, token=token)
@@ -43,9 +43,9 @@ def verify(arch, fs, qemu, firmware, disk, accel, *, online=False, capture=None,
         print("PASS installed Xfce, terminal pkg install and cold boot persistence")
 
 
-def options(arch, fs, qemu, firmware, disk, accel, fmt, *, controller="virtio"):
+def options(arch, fs, qemu, firmware, disk, accel, fmt, *, controller="virtio", cpus=1):
     arm = arch == "arm64"
-    return argparse.Namespace(arm64=arm, accel=accel, qemu=qemu, controller=controller,
+    return argparse.Namespace(arm64=arm, accel=accel, qemu=qemu, controller=controller, cpus=cpus,
                               image=disk, installed=fmt, fs=fs, system=False, cron=False,
                               autostart=True, format="raw", variables=firmware / "edk2-i386-vars.fd",
                               code=firmware / ("edk2-aarch64-code.fd" if arm else "edk2-x86_64-code.fd"))
@@ -53,6 +53,7 @@ def options(arch, fs, qemu, firmware, disk, accel, fmt, *, controller="virtio"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_cpu_argument(parser)
     parser.add_argument("--arch", required=True, choices=("amd64", "arm64"))
     parser.add_argument("image", type=Path, help="installed raw or standalone qcow2 image")
     parser.add_argument("--accel", choices=("tcg", "hvf"), help="match the installed ARM64 kernel")
@@ -73,13 +74,13 @@ def main():
     disk = args.image.expanduser().resolve(strict=True)
     if args.test or args.test_online:
         verify(args.arch, args.fs, qemu, firmware, disk, accel,
-               online=args.test_online, capture=args.capture, controller=args.controller)
+               online=args.test_online, capture=args.capture, controller=args.controller, cpus=args.cpus)
         return 0
     if args.fs or args.capture:
         parser.error("--fs and --capture apply to tests only")
     command = runpy.run_path(str(ROOT / "Arch/uefi/smoke-packages.py"))["command"]
     profile = options(args.arch, None, qemu, firmware, disk, accel, disk_format(disk),
-                      controller=args.controller)
+                      controller=args.controller, cpus=args.cpus)
     profile.offline = args.offline
     cmd = command(profile, disk.parent, disk, interactive=True)
     net = "isolated networking" if args.offline else "outbound IPv4"

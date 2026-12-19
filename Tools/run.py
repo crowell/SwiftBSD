@@ -62,6 +62,7 @@ def parse(argv):
                         help="allow the pinned macOS Swift toolchain download into .tools")
     parser.add_argument("--arch", choices=("arm64", "x86_64"),
                         help="guest CPU (default arm64 on Apple silicon, otherwise x86_64)")
+    smoke.cpu_option(parser)
     parser.add_argument("--accel", default="auto", choices=("auto", "hvf", "tcg"),
                         help="use HVF on Apple silicon when available, otherwise TCG")
     parser.add_argument("--qemu", metavar="PATH", help="standalone QEMU system executable")
@@ -244,7 +245,8 @@ def boot(args, qemu, make):
         image = "XfcePackages.img" if args.packages else "XfceSystem.img" if args.system else "Xfce.img"
         build = [make, "-f", "Arch/x86_64/Makefile", ".build/x86_64/" + image]
     launch = [sys.executable, "-u", "Tools/desktop/smoke.py", args.arch,
-              "--system" if args.system else "--xfce", "--accel", args.accel, "--qemu", qemu]
+              "--system" if args.system else "--xfce", "--accel", args.accel, "--qemu", qemu,
+              "--cpus", str(args.cpus)]
     if args.packages:
         launch.append("--packages")
         if args.disk_gib:

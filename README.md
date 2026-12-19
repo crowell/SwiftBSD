@@ -11,6 +11,39 @@ FreeBSD 15.2 syscall slots on both CPUs and compares the same probe
 executables against stock FreeBSD. The [compatibility report](COMPATIBILITY.md)
 distinguishes entry coverage, successful returns and known limitations.
 
+## Multiple CPUs and Intel driver work
+
+Current kernels can run up to four FreeBSD threads from one process
+simultaneously. For an installed console with Xfce, on a disposable disk,
+use the matching architecture and accelerator. The commands below permit
+writes to the named disk.
+
+```sh
+python3 -B Tools/distribution/boot_installed.py --arch amd64 --cpus 4 --graphics --usb utm --writable SwiftBSD-amd64-ufs.raw
+python3 -B Tools/distribution/boot_installed.py --arch arm64 --accel hvf --cpus 4 --graphics --usb utm --writable SwiftBSD-arm64-ufs.raw
+```
+
+For UTM, shut the VM down, assign two or four virtual CPUs and boot the
+updated kernel. Check `sysctl hw.ncpu kern.smp.cpus kern.smp.active`.
+Older installations need a [kernel update](Arch/uefi/BSDINSTALL.md#upgrade-the-console-in-an-existing-utm-machine).
+The desktop launchers also accept `--cpus 4`. The default is one.
+
+The bootstrap CPU retains kernel and device ownership. All user CPUs
+return before a syscall or mapping change. Separate address spaces and
+real-time scheduling still run serially. ARM64 uses PSCI on QEMU virt.
+amd64 currently requires QEMU TCG with firmware CPU discovery and working
+local APIC timers. Guests without secondary timer support expose one user CPU.
+
+`make check-smp` runs a pinned pthread workload and the normal thread
+suite on both architectures. Use `SMP_CPUS=1` or `SMP_CPUS=2` to compare
+against the four-CPU default for this test. See the [reference tests](Tools/abi/README.md)
+to run the identical workload under FreeBSD.
+
+The optional [Intel driver source layer](Drivers/README.md) reuses
+selected FreeBSD iwlwifi and drm-kmod routines. PCI matching and transport
+tests work. Physical Wi-Fi, i915 accelerated rendering and loading arbitrary
+FreeBSD kernel modules are unsupported.
+
 ## Install with FreeBSD bsdinstall
 
 The [native installer](Arch/uefi/BSDINSTALL.md) creates a FreeBSD GPT disk

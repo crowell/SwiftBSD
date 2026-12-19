@@ -20,6 +20,9 @@ def command(args, work, disk=None, *, interactive=False, online=False, insert=Fa
     disk = disk or work / "data.raw"
     if any("," in str(path) for path in (args.image, args.code, args.variables, work, disk)):
         raise ValueError("QEMU drive paths cannot contain commas")
+    cpus = getattr(args, "cpus", 1)
+    if type(cpus) is not int or cpus not in range(1, 5):
+        raise ValueError("Expected 1 to 4 virtual CPUs")
     single = getattr(args, "iso", False)
     installed = getattr(args, "installed", None)
     controller = getattr(args, "controller", "virtio")
@@ -71,14 +74,14 @@ def command(args, work, disk=None, *, interactive=False, online=False, insert=Fa
         display = [] if args.system else ["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
                                           "-device", "ramfb"]
         return [args.qemu, "-machine", machine, "-nodefaults", "-cpu", "host" if hvf else "max",
-                "-accel", args.accel, "-m", "3G" if args.system else "7G", "-smp", "1",
+                "-accel", args.accel, "-m", "3G" if args.system else "7G", "-smp", str(cpus),
                 *display_mode, "-monitor", "none", *control, "-no-reboot",
                 "-bios", args.code, "-global", "virtio-mmio.force-legacy=true",
                 *boot, *storage,
                 "-netdev", net, "-device", "virtio-net-device,netdev=net0",
                 "-device", "virtio-rng-device", *display]
     return [args.qemu, "-machine", "pc,max-ram-below-4g=3G", "-nodefaults", "-cpu", "max,-avx,-fsgsbase",
-            "-accel", "tcg", "-m", "6G", "-smp", "1", *display_mode, "-monitor", "none",
+            "-accel", "tcg", "-m", "6G", "-smp", str(cpus), *display_mode, "-monitor", "none",
             *control, "-no-reboot",
             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={args.code}",
             "-drive", f"if=pflash,unit=1,format={args.format},snapshot=on,file={args.variables}",

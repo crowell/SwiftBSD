@@ -106,6 +106,10 @@ class DesktopTests(unittest.TestCase):
             disk = Path("installed.raw")
             args = desktop_boot.options(arch, None, "qemu", Path("fw"), disk, accel, "raw")
             cmd = command(args, Path("."), disk)
+            self.assertEqual(cmd[cmd.index("-smp") + 1], "1")
+            args.cpus = 4
+            cmd = command(args, Path("."), disk)
+            self.assertEqual(cmd[cmd.index("-smp") + 1], "4")
             self.assertIn("user,id=net0,restrict=on", cmd)
             self.assertIn("if=none,id=storage,format=raw,file=installed.raw", cmd)
             self.assertIn("ramfb", cmd)

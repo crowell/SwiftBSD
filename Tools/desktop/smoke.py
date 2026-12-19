@@ -30,6 +30,11 @@ CHECKS = (
 DISK_TOOL = PROJECT / "Tools" / "data-disk.py"
 
 
+def cpu_option(parser):
+    parser.add_argument("--cpus", type=int, choices=range(1, 5), default=1,
+                        help="number of virtual CPUs (default 1)")
+
+
 def disk_option(parser):
     parser.add_argument("--disk-gib", type=int, metavar="N",
                         help="new package disk size in GiB (4-64, default 16 for online and smoke boots)")
@@ -106,7 +111,7 @@ def command(args, directory, serial, http=None):
     for path in (kernel, volume):
         if not path.is_file() or "," in str(path):
             raise ValueError(f"missing or unsupported path: {path}")
-    flags = [qemu, "-accel", args.accel, "-smp", "1", "-m", "6G" if args.packages else "2G",
+    flags = [qemu, "-accel", args.accel, "-smp", str(getattr(args, "cpus", 1)), "-m", "6G" if args.packages else "2G",
              "-no-reboot", "-monitor", "none", "-qmp", "stdio", "-serial", "pipe:" + str(serial)]
     if not args.hold or args.vnc is not None or getattr(args, "boot_check", None):
         flags += ["-display", "none"]
@@ -614,6 +619,7 @@ def smoke(args, directory, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=repository.ABI)
+    cpu_option(parser)
     parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--xfce", action="store_true", help="boot the staged Xfce session and verify its windows")
     parser.add_argument("--x11", action="store_true", help="start Xorg and verify real client pixels")
