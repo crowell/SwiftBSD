@@ -11,7 +11,9 @@ include Arch/x86_64/Makefile
 DESKTOP_DIR := .build/natdesk/amd64
 DESKTOP_PLATFORM := $(filter-out $(OUT)/base-guest.o,$(DEVICE_OBJS)) $(OUT)/display.o
 DESKTOP_VOLUME := .build/xfce/amd64/xfce-boot.img
-DESKTOP_FLAGS := -DUEFI_PACKAGES
+# Keep -O and let --gc-sections discard unused Swift functions. The
+# firmware and kernel reserve one 2 MiB executable block on amd64.
+DESKTOP_FLAGS := -DUEFI_PACKAGES -Xfrontend -function-sections
 GUEST_ARCH := x86_64-none-none-elf
 DESKTOP_GUEST := Arch/x86_64/guest.S
 DESKTOP_LINK := Arch/x86_64/kernel.ld
