@@ -1,6 +1,6 @@
 // FreeBSD LP64 _umtx_op (454). One waiter per thread, owned by Scheduler.
-// On a single core, compare, modify and enqueue run without a user-mode
-// interleaving. No user address or span is dereferenced by the wake callback.
+// Scheduler stabilizes the caller's VM for compare, modify and enqueue.
+// No user address or span is dereferenced by the wake callback.
 struct UserMutex {
     fileprivate enum Queue { case word, mutex, condition, semaphore, reader, writer }
     struct Key: Equatable {

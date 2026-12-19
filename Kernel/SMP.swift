@@ -125,6 +125,10 @@ extension SMP {
         var batchTicks: UInt64 = 0
         var start: UInt64 = 0
         var stop: UInt64 = 0
+        #if SINGLE_USER && !MULTIUSER
+        var entered: UInt64 = 0
+        var trapped: UInt64 = 0
+        #endif
         var ticks: UInt64 = 0
         var systemTicks: UInt64 = 0
         var fastCalls: UInt64 = 0
@@ -183,7 +187,6 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                                      pid: job.pointee.pid, tid: job.pointee.tid,
                                      vmSlot: job.pointee.vmSlot,
                                      translationRoot: job.pointee.translationRoot)
-    UserSpace.enterWindow(owner.translationRoot, slot: owner.vmSlot, cpu: cpu)
     defer {
         if owner.translationRoot != 0 { precondition(smp_vm_root() == owner.translationRoot) }
         UserSpace.leaveWindow()
@@ -203,6 +206,10 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         let retry = unsafe job.pointee.fastCalls != 0
         let exit = unsafe SMP.enterUser(&job.pointee.frame, on: cpu, retry: retry)
         let trapped = clock_ticks()
+        #if SINGLE_USER && !MULTIUSER
+        unsafe job.pointee.entered = entered
+        unsafe job.pointee.trapped = trapped
+        #endif
         unsafe job.pointee.ticks &+= trapped &- entered
         #if arch(x86_64)
         let syscall = exit == 0

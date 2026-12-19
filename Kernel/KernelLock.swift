@@ -67,6 +67,15 @@ extension SMP {
         guard count > 1 else { return }
         requireGiant()
         unsafe versions[vm] &+= 1
+        waitForReaders(vm)
+    }
+
+    // Also used for short critical sections over libthr words. Giant
+    // excludes new readers. Existing readers drop their leases before
+    // acquiring Giant, and a data update does not invalidate saved faults.
+    static func waitForReaders(_ vm: Int) {
+        guard count > 1 else { return }
+        requireGiant()
         while activeCPUs(vm) != 0 { smp_relax() }
     }
 

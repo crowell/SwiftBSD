@@ -526,8 +526,10 @@ main(int argc, char **argv)
     }
     puts("pthread probe started");
     thread_arguments();
+    puts("pthread arguments passed");
     if (geteuid() == 0)
         wake_realtime_io();
+    puts("pthread realtime IO passed");
     local = 99;
     CHECK(sem_init(&ready, 0, 0) == 0);
     CHECK(pthread_rwlock_wrlock(&access_lock) == 0);
@@ -548,6 +550,7 @@ main(int argc, char **argv)
         CHECK(result == &args[i]);
     }
     CHECK(local == 99 && count == 2);
+    puts("pthread workers passed");
     sigemptyset(&action.sa_mask);
     CHECK(sigaction(SIGUSR1, &action, NULL) == 0);
     CHECK(pthread_create(&threads[0], NULL, parked, NULL) == 0);
@@ -568,6 +571,7 @@ main(int argc, char **argv)
     CHECK(kill(getpid(), SIGUSR1) == 0);
     CHECK(pthread_join(threads[0], NULL) == 0);
     CHECK(pthread_sigmask(SIG_UNBLOCK, &set, NULL) == 0 && received == 0);
+    puts("pthread signals passed");
     CHECK(clock_gettime(CLOCK_REALTIME, &limit) == 0);
     limit.tv_nsec += 20000000;
     if (limit.tv_nsec >= 1000000000) {
@@ -579,7 +583,9 @@ main(int argc, char **argv)
     CHECK(pthread_cond_timedwait(&gate, &lock, &limit) == ETIMEDOUT);
     CHECK(pthread_mutex_unlock(&lock) == 0);
     pipe_progress();
+    puts("pthread pipe passed");
     queue_pipes();
+    puts("pthread kqueue pipes passed");
     queue_events();
     CHECK(sem_destroy(&ready) == 0);
     puts("pthread probe passed");

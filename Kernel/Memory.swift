@@ -1061,6 +1061,17 @@ enum UserSpace {
         precondition(leaves == base(index))
     }
 
+    // The dispatcher has already activated the correct root on this CPU.
+    // CPU 0 alone uses the boot root for user mode. Other CPUs only use
+    // its immutable supervisor mappings on the way to a private window.
+    static func returnRoot(_ index: Int, cpu: UInt64) -> UInt64 {
+        let address = smp_vm_root()
+        let window = Window(address & addressMask)
+        precondition(window.table == base(index))
+        precondition(window.address == (cpu == 0 ? root : Window.worker(Int(cpu)).address))
+        return cpu == 0 ? 0 : address
+    }
+
     static func leaveWindow() {
         if installed.address != root { smp_vm_switch(root) }
     }
@@ -2206,6 +2217,23 @@ enum UserSpace {
     }
 
     // Resolve a process-shared semaphore by tmpfs inode and byte offset.
+    // Only process-shared semaphores have wait keys outside the caller's
+    // address space. Stabilize other live views of that page as well.
+    static func waitForSharedWord(_ va: UInt64) {
+        guard SMP.count > 1, temporaryWord(va) != nil else { return }
+        let page = RAM.get(slot(va) + tableBytes) & addressMask
+        for vm in 0..<Int(pidMax) where SMP.activeCPUs(vm) != 0 {
+            let table = base(vm)
+            for i in 0..<pageCount(table) {
+                let entry = RAM.get(table + i * 8 + tableBytes)
+                if entry & external != 0 && entry & addressMask == page {
+                    SMP.waitForReaders(vm)
+                    break
+                }
+            }
+        }
+    }
+
     // A private mapping, supervisor alias, disk cache or anonymous frame
     // must never select another process's waiters by virtual address.
     static func temporaryWord(_ va: UInt64) -> (index: Int, offset: UInt64)? {

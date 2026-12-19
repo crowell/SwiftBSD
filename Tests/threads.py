@@ -107,6 +107,7 @@ def run(argv, probes=THREADS, *, workers=0, timeout=180):
         expected.append(f"smp pipe dispatch cpu={cpus-1} counters=1 passed".encode())
         if cpus > 1:
             expected.append(b"SMP parallel user threads")
+            expected.append(b"SMP independent file dispatch")
     if probes is FFCLOCK:
         expected.append(b"ffclock calibration and shared estimate passed")
     for name, _ in probes:

@@ -53,7 +53,7 @@ struct Scheduler {
     }
 
     // Only the dispatcher resolves handles. Jobs carry an immutable identity
-    // and a frame until join. Only the serialized dispatcher borrows a Process.
+    // and a frame during user mode. Only the holder of Giant borrows a Process.
     private struct ThreadHandle {
         private struct Cell {
             var generation: UInt64 = 0
@@ -1033,8 +1033,8 @@ struct Scheduler {
         return .value(0)
     }
 
-    // No other task can enter an I/O wait until we put the running task
-    // back. Repeated reads and writes in one slice only need one wake scan.
+    // Coalesce wakes only within one uninterrupted critical section.
+    // Before dropping Giant a new waiter must be able to request a scan.
     private var didWakeIO = false
     private var wokePipe = InlineArray<6, UInt64>(repeating: 0)
 
@@ -1786,6 +1786,8 @@ struct Scheduler {
             }
         }
         if returning {
+            let peersBefore = task.peers
+            let forkedBefore = unsafe SystemInfo.accounting.lastPID
             // A sibling may have resolved the same COW fault or replaced
             // the mapping while we waited. Retry through a fresh window.
             if !staleFault {
@@ -1795,7 +1797,8 @@ struct Scheduler {
                 case .yield: yielded = true; return
                 }
             }
-            if task.cpu.budget <= 1 || task.stopped || hasRealtime ||
+            if task.cpu.budget <= 1 || task.stopped || hasRealtime || peersBefore < task.peers ||
+               forkedBefore != (unsafe SystemInfo.accounting.lastPID) ||
                task.cpu.affinity & (1 << cpu) == 0 || task.tid != initialThread { return }
             task.cpu.budget -= 1
         }
@@ -2246,6 +2249,16 @@ struct Scheduler {
         case 430, 455:
             result = startThread(&task)
         case 454:
+            // libthr also updates these words from user mode. Serialize
+            // the byte-wise read/modify/enqueue with those updates, but
+            // let unrelated VMs and pure wake operations run independently.
+            let op = r.x1 & 0xffff_ffff
+            if op != 3 && op != 16 && op != 21 && SMP.userCount > 1 {
+                SMP.waitForReaders(task.execution.vmSlot)
+                #if PACKAGES
+                if op == 23 || op == 24 { UserSpace.waitForSharedWord(r.x0) }
+                #endif
+            }
             let pid = task.process.pid, tid = task.tid
             guard let status = task.umtx.call(r, tid: tid, wake: { key, count in
                 wake(pid, key, count)
@@ -2905,10 +2918,18 @@ struct Scheduler {
             SMP.enterScheduler()
             let start = clock_ticks()
             if cpu == 0 { unsafe SystemInfo.accounting.idle(start &- waiting) }
+            let interrupts = unsafe SystemInfo.accounting.interruptTicks(on: Int(cpu))
             let action = unsafe runtime.scheduler.pointee.turn(cpu, job: &job, queues: &runtime.queues.pointee,
                                                               environment: &runtime.environment.pointee)
-            if cpu != 0 { unsafe SystemInfo.accounting.system(clock_ticks() &- start, on: Int(cpu)) }
-            SMP.releaseKernel()
+            if cpu != 0 {
+                let intr = unsafe SystemInfo.accounting.interruptTicks(on: Int(cpu)) &- interrupts
+                unsafe SystemInfo.accounting.system(clock_ticks() &- start &- intr, on: Int(cpu))
+            }
+            if case .run = action {
+                // Keep the verified translation root from dispatch installed.
+                // The lease pins its tables until this CPU leaves user mode.
+                SMP.drop(.giant)
+            } else { SMP.releaseKernel() }
             switch action {
             case .stop: return cpu
             case .run: SMP.execute(&job, on: cpu)
@@ -2939,7 +2960,7 @@ struct Scheduler {
     private var observedDispatch = false
 
     private mutating func observe(_ job: borrowing SMP.Job, on cpu: Int) {
-        let start = job.start, stop = job.stop, pid = job.pid, fastCalls = job.fastCalls
+        let start = job.entered, stop = job.trapped, pid = job.pid
         for i in 0..<4 where i != cpu {
             let previous = intervals[i]
             if start < previous.end && previous.start < stop {
@@ -2952,7 +2973,7 @@ struct Scheduler {
                     Console.write("\nSMP parallel user processes\n")
                 }
             }
-            if cpu == 0 && !observedDispatch && fastCalls == 0 &&
+            if cpu == 0 && !observedDispatch &&
                 start < previous.ioStart && previous.ioEnd < stop {
                 observedDispatch = true
                 Console.write("\nSMP independent file dispatch\n")
@@ -2969,6 +2990,7 @@ struct Scheduler {
                                environment: inout KernelEnvironment) -> Action {
         let core = Int(cpu)
         busy &= ~(1 << cpu)
+        didWakeIO = false
         if stopping { return .stop }
         let active: Int
         if let owner = job.identity {
@@ -2991,8 +3013,10 @@ struct Scheduler {
         UserSpace.activate(slots[active]!.task.borrowedVM ?? active)
         Directory.dispatch(&self, active, cpu: cpu, job: &job, aio: &queues[active], environment: &environment)
         if let owner = job.identity {
-            UserSpace.leaveWindow()
-            job.translationRoot = UserSpace.workerRoot(job.vmSlot, cpu: core)
+            flushPipeWakes()
+            didWakeIO = false
+            wokePipe = InlineArray<6, UInt64>(repeating: 0)
+            job.translationRoot = UserSpace.returnRoot(job.vmSlot, cpu: cpu)
             SMP.reserveUser(core, owner, vm: job.vmSlot)
             busy |= 1 << cpu
             return .run
@@ -3597,8 +3621,8 @@ extension Scheduler {
         return .error(35)
     }
 
-    // Every guest CPU has returned before we inspect the futex word.
-    // The active task is never present in the parked peer table.
+    // Wait registration and wakeup both hold Giant. The active task
+    // is never present in the parked peer table.
     private mutating func wake(_ pid: UInt64, _ key: UserMutex.Key, _ count: Int) -> Int {
         var found = 0
         // Each process keeps one thread in its own slot. Include it for

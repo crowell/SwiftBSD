@@ -22,6 +22,8 @@ struct CPUAccounting {
     mutating func system(_ ticks: UInt64, on cpu: Int) { cores[cpu].system &+= ticks }
     mutating func idle(_ ticks: UInt64) { waiting &+= ticks }
 
+    func interruptTicks(on cpu: Int) -> UInt64 { cores[cpu].interrupts }
+
     mutating func interrupt(_ ticks: UInt64, on cpu: Int = 0) {
         cores[cpu].interrupts &+= ticks
     }
