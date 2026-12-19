@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired native pread or UFS AIO probe on a private installed disk.
+"""Paired native I/O and VM probes on a private installed disk.
 
 The source disk is never attached to QEMU. Stock FreeBSD prepares a copy,
 SwiftBSD runs the same executable on its native root, then FreeBSD checks it.
@@ -53,7 +53,7 @@ def reference(args, work, media, runtime, token, *, prepare):
                        "cmp /tmp/loader /mnt/boot/loader.efi\n")
     else:
         script += f"test -x {folder}/probe\n"
-        if args.probe_mode == "aio-pair":
+        if args.probe_mode in ("aio-pair", "smp"):
             script += (f"chroot /mnt /bin/sh -c 'cd /root/native-pread-{token} && "
                        "./probe verify'\n")
         if args.pkg_archive:
@@ -91,8 +91,20 @@ def reference(args, work, media, runtime, token, *, prepare):
         raise RuntimeError(f"FreeBSD native probe failed: {log}")
     if prepare and args.success_marker not in output:
         raise RuntimeError(f"FreeBSD reference program failed: {log}")
-    if not prepare and args.probe_mode == "aio-pair" and args.success_marker not in output:
-        raise RuntimeError(f"FreeBSD cold AIO verification failed: {log}")
+    if args.probe_mode == "smp" and prepare:
+        report_smp(output, args.cpus, "GENERIC")
+    if not prepare and args.probe_mode in ("aio-pair", "smp") and args.success_marker not in output:
+        raise RuntimeError(f"FreeBSD cold disk verification failed: {log}")
+
+
+def report_smp(result, cpus, kernel):
+    lines = re.findall(rb"^native-smp (\w+) workers=(\d+) us=(\d+)$", result, re.M)
+    expected = [(name, n) for n in (1, 2, 4) if n <= cpus
+                for name in ("protect", "map", "read", "write", "mixed")]
+    if [(name.decode(), int(n)) for name, n, t in lines if int(t)] != expected:
+        raise RuntimeError(f"incomplete {kernel} native timings")
+    for name, n, time_us in lines:
+        print(kernel, name.decode(), int(n), int(time_us), flush=True)
 
 
 def swiftbsd(args, work, runtime, token):
@@ -130,12 +142,16 @@ def swiftbsd(args, work, runtime, token):
             wait(b"login: ")
             send("root")
             mode = " core" if args.core_only and args.probe_mode == "pread" else ""
-            label = "AIO" if args.probe_mode == "aio-pair" else "PREAD"
+            if args.probe_mode == "smp":
+                mode = " swift"
+            label = args.probe_mode.upper().replace("-", "")
             result = send(f"(cd /root/native-pread-{token} && ./probe{mode}) && echo {label}-''OK")
             if args.success_marker not in result or f"{label}-OK".encode() not in result:
                 raise RuntimeError(f"SwiftBSD native {args.probe_mode} failed: {log}")
             if args.probe_mode == "pread" and args.cpus > 1 and args.fastcall_marker not in result:
                 raise RuntimeError(f"No native AP execution: {log}")
+            if args.probe_mode == "smp":
+                report_smp(result, args.cpus, "SwiftBSD")
             if args.expect_pair_marker and b"UFS paired sector write committed" not in result:
                 raise RuntimeError(f"UFS pair path was not executed: {log}")
             if args.pkg_archive:
@@ -186,7 +202,7 @@ def main():
     parser.add_argument("--allow-serial-baseline", action="store_true")
     parser.add_argument("--core-only", action="store_true",
                         help="run AP/copyout checks before the known open-target rename gap")
-    parser.add_argument("--probe-mode", choices=("pread", "aio-pair"), default="pread")
+    parser.add_argument("--probe-mode", choices=("pread", "aio-pair", "smp"), default="pread")
     parser.add_argument("--expect-pair-marker", action="store_true",
                         help="require a test-kernel console marker from the paired UFS path")
     parser.add_argument("--pkg-archive", type=Path,
@@ -201,6 +217,9 @@ def main():
     if args.probe_mode == "aio-pair":
         args.probe_source = Path(__file__).with_name("NativeAIOPair.c")
         args.success_marker = "Native UFS AIO pair passed"
+    if args.probe_mode == "smp":
+        args.probe_source = Path(__file__).with_name("NativeSMP.c")
+        args.success_marker = "Native SMP passed"
     args.probe_source = args.probe_source.expanduser().resolve(strict=True)
     args.success_marker = args.success_marker.encode("ascii")
     args.fastcall_marker = args.fastcall_marker.encode("ascii")
