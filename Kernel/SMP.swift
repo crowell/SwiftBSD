@@ -36,10 +36,19 @@ enum SMP {
         if n == 1 { return }
         for i in 1..<n { smp_submit(i, probeCPU, i, 0x1254, i + 17, 0xfeed_face) }
         for i in 1..<n where smp_join(i) != i { Console.failure("CPU rendezvous") }
+        #if SMP_IDLE_FAULT_TEST && arch(x86_64)
+        // A disposable QEMU guest must print the kernel fault and halt.
+        // Returning here would mean the unexpected-vector gate was lost.
+        Console.write("AP idle fault injection\n")
+        smp_submit(1, smp_idle_fault_test, 0, 0, 0, 0)
+        _ = smp_join(1)
+        Console.failure("AP idle fault returned")
+        #else
         unsafe online = n
         Console.write("SMP online=")
         Console.hex(n)
         Console.write("\n")
+        #endif
     }
 
     static func enableUsers(_ timerOnline: Bool) {

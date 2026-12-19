@@ -84,10 +84,26 @@ initialize_user_\cpu:
 2:  gate 2
     decl %ecx
     jnz 2b
+    // A secondary CPU needs the SMP wakeup IPI even after it installs
+    // this complete exception/interrupt table. Keep all other unused
+    // vectors fail-closed rather than returning to an empty idle IDT.
+    leaq idt_\cpu+253*16(%rip), %rdi
+    leaq ap_interrupt(%rip), %rdx
+    gate 2
     leaq timer_entry_\cpu(%rip), %rdx
     gate 2                       // 254, one-shot quantum
     leaq spurious_irq_\cpu(%rip), %rdx
     gate 2                       // 255, no EOI
+    // A timer IPI can arrive just after a user quantum ends. Idle APs
+    // need the same complete table, but vector 254 only acknowledges that
+    // late timer; the user table keeps its preemption handler.
+    leaq idt_\cpu(%rip), %rsi
+    leaq idle_idt_\cpu(%rip), %rdi
+    movl $512, %ecx
+    rep movsq
+    leaq idle_idt_\cpu+254*16(%rip), %rdi
+    leaq ap_ack(%rip), %rdx
+    gate 2
     lidt idtr_\cpu(%rip)
 
     movl $0xc0000081, %ecx       // IA32_STAR: SYSCALL CS=8, SS=16
@@ -351,6 +367,9 @@ idtr_\cpu:
 user_idtr_\cpu:
     .word 256 * 16 - 1
     .quad idt_\cpu
+idle_idtr_\cpu:
+    .word 256 * 16 - 1
+    .quad idle_idt_\cpu
 
 .bss
 .p2align 4
@@ -360,6 +379,7 @@ user_sp_\cpu:       .zero 8
 current_frame_\cpu: .zero 8
 .p2align 4
 idt_\cpu:           .zero 256 * 16
+idle_idt_\cpu:      .zero 256 * 16
 kernel_fx_\cpu:     .zero 512
 user_fx_\cpu:       .zero 512
 fault_stack_\cpu:   .zero 16384
@@ -371,6 +391,39 @@ timer_stack_top_\cpu:
 .global initialize_user, run_user
 .set initialize_user, initialize_user_0
 .set run_user, run_user_0
+
+// An AP must have a complete private IDT before the idle loop enables IF.
+// The timer is initialized separately after the BSP calibrates it.
+.text
+.global smp_idle_init
+smp_idle_init:
+    push %rbx
+    cmp $1, %edi
+    jb 1f
+    cmp $3, %edi
+    ja 1f
+    mov %edi, %ebx
+    call *user_init(,%rbx,8)
+    mov %ebx, %edi
+    call smp_idle_idt
+    mov $1, %eax
+    pop %rbx
+    ret
+1:  xor %eax, %eax
+    pop %rbx
+    ret
+
+// A completed user job restores the narrow kernel IDT. Before an AP
+// enables IF in its idle loop, restore its private full interrupt table.
+.global smp_idle_idt
+smp_idle_idt:
+    cmp $1, %edi
+    jb 1f
+    cmp $3, %edi
+    ja 1f
+    mov idle_full_idtr(,%rdi,8), %rax
+    lidt (%rax)
+1:  ret
 
 // These entry points run as jobs on a secondary CPU, with IF clear. The
 // BSP completes timer calibration before asking any AP to enter ring 3.
@@ -390,7 +443,8 @@ smp_user_init:
     call x86_worker_timer
     test %eax, %eax
     jz 9f
-    call *user_init(,%rbx,8)
+    // The AP installed its private GDT, TSS and complete IDT before
+    // publishing AP_ONLINE. Repeating LTR here would address a busy TSS.
     movb $1, user_online(%rbx)
 8:  mov $1, %eax
     pop %rbx
@@ -466,4 +520,5 @@ worker_kernel_cr3: .zero 32
 .balign 8
 user_init: .quad 0, initialize_user_1, initialize_user_2, initialize_user_3
 user_entry: .quad run_user_0, run_user_1, run_user_2, run_user_3
+idle_full_idtr: .quad 0, idle_idtr_1, idle_idtr_2, idle_idtr_3
 .section .note.GNU-stack,"",@progbits

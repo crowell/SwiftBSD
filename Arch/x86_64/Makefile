@@ -54,7 +54,7 @@ $(OUT)/BootTest.o: $(ARCH)/BootTest.swift Kernel/Console.swift Arch/platform.h $
 $(OUT)/SwiftBSD.elf: $(PLATFORM) $(OUT)/kernel.o
 $(OUT)/Shell.elf: $(PLATFORM) $(OUT)/shell.o
 $(OUT)/Trace.elf: $(PLATFORM) $(OUT)/trace.o
-$(OUT)/BootTest.elf: $(OUT)/entry.o $(OUT)/smp.o $(OUT)/time.o $(OUT)/BootTest.o
+$(OUT)/BootTest.elf: $(OUT)/entry.o $(OUT)/smp.o $(OUT)/time.o $(OUT)/switch.o $(OUT)/BootTest.o
 $(OUT)/%.elf: $(ARCH)/kernel.ld
 	$(LD_LLD) -T $(ARCH)/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
 

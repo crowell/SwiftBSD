@@ -162,7 +162,12 @@ ap_stack:
     add $ap_slots, %ebx
     fninit
     ldmxcsr ap_mxcsr(%rip)
-    lidt ap_idtr(%rip)
+    // Establish the private fault stacks and full idle IDT before touching
+    // the local APIC. An NMI during APIC setup must have a valid gate.
+    mov %ebp, %edi
+    call smp_idle_init
+    test %eax, %eax
+    jz ap_park
     mov $0x1b, %ecx
     rdmsr
     test %edx, %edx
@@ -206,7 +211,8 @@ ap_stack:
     movl $1, AP_ONLINE(%rbx)
 
 ap_idle:
-    lidt ap_idtr(%rip)
+    mov %ebp, %edi
+    call smp_idle_idt
     sti
     hlt                          // STI interrupt shadow prevents a lost wakeup
     cli
@@ -231,19 +237,45 @@ ap_park:
 1:  hlt
     jmp 1b
 
+.global ap_interrupt
 ap_interrupt:
-    movl $1, AP_NOTIFIED(%rbx)
+    // The wake vector is present in the complete user IDT as well as the
+    // bootstrap idle IDT. An IPI must never trust RBX, which may hold a
+    // user register or a Swift temporary outside ap_idle. Preserve every
+    // register it uses and locate the slot from this CPU's APIC identity.
+    push %rax
+    push %rbx
+    push %rcx
+    push %rdx
+    mov $1, %eax
+    cpuid
+    shr $24, %ebx
+    movzbl ap_indices(%rbx), %ebx
+    test %ebx, %ebx
+    jz ap_eoi_saved
+    shl $6, %ebx
+    movl $1, ap_slots+AP_NOTIFIED(%rbx)
+    jmp ap_eoi_saved
+.global ap_ack
 ap_ack:
+    push %rax
+    push %rbx
+    push %rcx
+    push %rdx
+ap_eoi_saved:
     mov ap_mmio(%rip), %rax
     test %rax, %rax
     jz 1f
     movl $0, 0xb0(%rax)
-    iretq
+    jmp 2f
 1:  mov $0x80b, %ecx
     xor %eax, %eax
     xor %edx, %edx
     wrmsr
-ap_spurious:
+2:  pop %rdx
+    pop %rcx
+    pop %rbx
+    pop %rax
     iretq
 
 // EAX command, EDX physical ID (ignored with destination shorthand).
@@ -346,15 +378,6 @@ smp_start:
     movl $0xfee00000, ap_mmio(%rip)
 1:  mov %cr3, %rax
     mov %rax, ap_root(%rip)
-    mov $ap_interrupt, %eax
-    mov $ap_idt + AP_WAKE*16, %edi
-    call ap_gate
-    mov $ap_ack, %eax
-    mov $ap_idt + 0xfe*16, %edi
-    call ap_gate
-    mov $ap_spurious, %eax
-    mov $ap_idt + 0xff*16, %edi
-    call ap_gate
     push %rbx
     call clock_frequency
     test %rax, %rax
@@ -397,14 +420,6 @@ smp_start:
 8:  mov ap_total(%rip), %eax
 9:  ret
 
-ap_gate:
-    mov %ax, (%rdi)
-    movw $8, 2(%rdi)
-    movw $0x8e00, 4(%rdi)
-    shr $16, %eax
-    mov %ax, 6(%rdi)
-    ret
-
 .global smp_cpu_id
 smp_cpu_id:
     push %rbx
@@ -441,13 +456,17 @@ smp_join:
     movl $0, AP_STATE(%rdi)
     ret
 
+// Opt-in guest fixture: exercise the AP's full idle IDT, including its
+// fail-stop path for an unexpected interrupt vector.
+.global smp_idle_fault_test
+smp_idle_fault_test:
+    int $0x40
+    ret
+
 .section .rodata,"a",@progbits
 .balign 8
 ap_gdt:
     .quad 0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0x00cf9b000000ffff
-ap_idtr:
-    .word 4095
-    .quad ap_idt
 ap_mxcsr: .long 0x1f80
 
 .data
@@ -464,5 +483,4 @@ ap_total: .zero 4
 ap_vector: .zero 4
 ap_directed: .zero 1
 .balign 16
-ap_idt: .zero 4096
 ap_stacks: .zero (AP_MAX - 1) * AP_STACK

@@ -75,6 +75,9 @@ word smp_start(void);
 void smp_submit(word cpu, smp_work work, word a, word b, word c, word d);
 word smp_join(word cpu);
 word smp_cpu_id(void);
+#if defined(__x86_64__)
+word smp_idle_fault_test(word, word, word, word);
+#endif
 word smp_user_init(word cpu, word, word, word);
 // root is a complete TTBR0_EL1 (including ASID) or CR3. Zero keeps the shared root.
 word smp_user_run(word frame, word cpu, word root, word reserved);
