@@ -329,7 +329,12 @@ The [positioned-read SMP probe](smp_pread.py) compares direct and indirect
 offset preservation, EOF and invalid-pointer ordering, Capsicum, descriptor
 reuse and COW fallback. The SwiftBSD AP path is limited to a regular file
 in the immutable boot image and a resident private destination of at most
-256 bytes. Installed package data, UFS and ZFS files still use the boot CPU.
+256 bytes. A separate [installed UFS probe](../../Tests/native_pread.py)
+checks an entire native regular file of at most 256 bytes copied into the
+worker job while the boot CPU owns the filesystem. Its output must be a
+resident private page. Mutable mappings, capped descriptors, ZFS and larger
+native files fall back to the boot CPU. Ordinary package extraction and all
+native writes still use the boot CPU.
 Four-worker runs require repeated fast calls on secondary CPUs and report
 worker overlap and per-core counters. Both source images and stock media are
 disposable; omit `--fetch` after the release media is cached.

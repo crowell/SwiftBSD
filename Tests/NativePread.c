@@ -1,5 +1,5 @@
-// Run on an installed UFS/ZFS root. A tiny native regular file may be read
-// from an SMP job snapshot, while writes and mappings still use the BSP.
+// Run on an installed UFS/ZFS root. On verified UFS, a tiny regular file may
+// be read from an SMP job snapshot; writes, mappings and ZFS stay on the BSP.
 #include <sys/capsicum.h>
 #include <sys/cpuset.h>
 #include <sys/mman.h>
@@ -47,8 +47,9 @@ microseconds(void)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+    CHECK(argc == 1 || (argc == 2 && !strcmp(argv[1], "core")));
     int cpus = 0;
     size_t size = sizeof(cpus);
     CHECK(sysctlbyname("kern.smp.cpus", &cpus, &size, NULL, 0) == 0 &&
@@ -188,13 +189,20 @@ main(void)
     CHECK(pread(ro, output, 1, -1) == -1 && errno == EINVAL);
     errno = 0;
     CHECK(pread(ro, (void *)(uintptr_t)1, 1, 0) == -1 && errno == EFAULT);
-    puts("Native pread core and mapped fallback passed");
     // Descriptor reuse must never keep the previous job's bytes.
     char different[] = "tiny-other.XXXXXX";
     int other = mkstemp(different);
     CHECK(other >= 0 && pwrite(other, "E", 1, 0) == 1);
     CHECK(dup2(other, ro) == ro);
     CHECK(pread(ro, output, 1, 0) == 1 && output[0] == 'E');
+    puts("Native pread core, fd reuse and mapped fallback passed");
+    if (argc == 2) {
+        CHECK(close(rw) == 0 && close(ro) == 0 && close(other) == 0);
+        CHECK(munmap(output, 4096) == 0);
+        CHECK(unlink(name) == 0 && unlink(different) == 0);
+        puts("Native tiny pread passed");
+        return 0;
+    }
 
     // A renamed-away, then unlinked, native inode remains readable through
     // its existing open descriptions on stock FreeBSD. Check SwiftBSD too;

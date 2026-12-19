@@ -7,6 +7,7 @@ SwiftBSD runs the same executable on its native root, then FreeBSD checks it.
 import argparse
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import shutil
@@ -42,11 +43,18 @@ def reference(args, work, media, runtime, token, *, prepare):
     if prepare:
         script += (f"mkdir {folder}\ncp /tmp/probe {folder}/probe\n"
                    f"chmod 755 {folder}/probe\n(cd {folder} && ./probe)\n")
+        if args.pkg_archive:
+            script += (f"cp /tmp/pkg.pkg {folder}/pkg.pkg\n"
+                       f"cp /tmp/pkg-static {folder}/pkg-static\n"
+                       f"chmod 755 {folder}/pkg-static\n")
         if args.app:
             script += ("cp /tmp/loader /mnt/boot/loader.efi\n"
                        "cmp /tmp/loader /mnt/boot/loader.efi\n")
     else:
         script += f"test -x {folder}/probe\n"
+        if args.pkg_archive:
+            script += ("test -s /mnt/var/db/pkg/local.sqlite\n"
+                       "chroot /mnt /usr/local/sbin/pkg-static info -e pkg\n")
     if args.fs == "ufs":
         script += "umount /mnt\n"
     elif prepare:
@@ -59,11 +67,17 @@ def reference(args, work, media, runtime, token, *, prepare):
         installer.add(archive, "run.sh", script.encode("ascii"))
         if prepare:
             installer.add(archive, "probe", build(args, work))
+            if args.pkg_archive:
+                pkg_static = subprocess.check_output(
+                    ["tar", "-xOf", args.pkg_archive, "/usr/local/sbin/pkg-static"],
+                    stderr=subprocess.DEVNULL)
+                installer.add(archive, "pkg.pkg", args.pkg_archive.read_bytes())
+                installer.add(archive, "pkg-static", pkg_static)
             if args.app:
                 installer.add(archive, "loader", installer.application(args.app, args.arch))
     qemu, firmware, accel = runtime
     cmd = installer.reference.command(args.arch, qemu, firmware, media, payload,
-                                      accel, memory_mib=3072)
+                                      accel, memory_mib=3072, cpus=args.cpus)
     cmd += ["-drive", f"file={work / 'installed.raw'},if=virtio,format=raw"]
     log = args.logs / ("prepare.log" if prepare else "verify.log")
     output = installer.reference.run(args.arch, cmd, log)
@@ -107,17 +121,39 @@ def swiftbsd(args, work, runtime, token):
             wait(f"on / ({args.fs}, read/write)".encode())
             wait(b"login: ")
             send("root")
-            result = send(f"(cd /root/native-pread-{token} && ./probe) && echo PREAD-''OK")
+            mode = " core" if args.core_only else ""
+            result = send(f"(cd /root/native-pread-{token} && ./probe{mode}) && echo PREAD-''OK")
             if b"Native tiny pread passed" not in result or b"PREAD-OK" not in result:
                 raise RuntimeError(f"SwiftBSD native pread failed: {log}")
             if args.cpus > 1 and b"native pread CPU1 fastcalls=" not in result:
                 raise RuntimeError(f"No native AP execution: {log}")
+            if args.pkg_archive:
+                before = send("/sbin/sysctl -n kern.swiftbsd.smp_fastcalls")
+                start = time.monotonic()
+                result = send(f"(cd /root/native-pread-{token} && "
+                              "./pkg-static add -f ./pkg.pkg) && echo PKG-''OK",
+                              timeout=300)
+                elapsed = time.monotonic() - start
+                if b"PKG-OK" not in result:
+                    raise RuntimeError(f"SwiftBSD official pkg add failed: {log}")
+                after = send("/sbin/sysctl -n kern.swiftbsd.smp_fastcalls")
+                print(f"PKG_ADD_SECONDS {elapsed:.3f} {args.arch} {args.fs}", flush=True)
+                for label, value in (("BEFORE", before), ("AFTER", after)):
+                    rows = re.findall(rb"(?m)^\s*(?:\d+\s+)*\d+\s*$", value)
+                    if rows:
+                        print("PKG_FASTCALLS_" + label, rows[-1].decode().strip(), flush=True)
+                result = send("/usr/local/sbin/pkg-static info -e pkg && "
+                              "/usr/local/sbin/pkg-static check -s pkg && echo PKG-''CHECKED",
+                              timeout=180)
+                if b"PKG-CHECKED" not in result:
+                    raise RuntimeError(f"SwiftBSD official pkg integrity failed: {log}")
             send("/sbin/reboot -pq", b"System halted", 30)
             if guest.wait(timeout=20):
                 raise RuntimeError(f"SwiftBSD shutdown failed: {log}")
         finally:
             if guest.poll() is None:
                 guest.kill()
+                guest.wait(timeout=20)
     print(f"SwiftBSD {args.arch} {args.fs} native pread passed: {log}", flush=True)
 
 
@@ -131,9 +167,17 @@ def main():
     parser.add_argument("--accel", choices=("hvf", "tcg"))
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--allow-serial-baseline", action="store_true")
+    parser.add_argument("--core-only", action="store_true",
+                        help="run AP/copyout checks before the known open-target rename gap")
+    parser.add_argument("--pkg-archive", type=Path,
+                        help="cached official pkg.pkg for an offline installed-UFS add/check")
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("image", type=Path, help="installed raw image to copy before test")
     args = parser.parse_args()
+    if args.pkg_archive:
+        args.pkg_archive = args.pkg_archive.expanduser().resolve(strict=True)
+        if args.fs != "ufs":
+            parser.error("--pkg-archive requires verified UFS")
     source = args.image.expanduser().resolve(strict=True)
     if boot.disk_format(source) != "raw":
         raise ValueError("Expected an installed raw image")
@@ -154,9 +198,19 @@ def main():
         if source.samefile(disk):
             raise ValueError("Expected an independent private disk")
         disk.chmod(0o600)
-        reference(args, work, media, runtime, token, prepare=True)
-        swiftbsd(args, work, runtime, token)
-        reference(args, work, media, runtime, token, prepare=False)
+        try:
+            reference(args, work, media, runtime, token, prepare=True)
+            swiftbsd(args, work, runtime, token)
+            reference(args, work, media, runtime, token, prepare=False)
+        except Exception:
+            # Keep the exact private disk that failed an import or cold check.
+            # The source image is never attached to either guest.
+            failure = args.logs / "failed-installed.raw"
+            if sys.platform == "darwin":
+                subprocess.run(["cp", "-c", disk, failure], check=True)
+            else:
+                shutil.copyfile(disk, failure)
+            raise
         print(f"FreeBSD {args.arch} {args.fs} cold filesystem check passed", flush=True)
 
 
