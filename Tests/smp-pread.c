@@ -74,13 +74,24 @@ edges(const char *path)
     errno = 0;
     CHECK(pread(fd, (void *)(uintptr_t)1, 4, 0) == -1 && errno == EFAULT);
 
-    int limited = open(path, O_RDONLY);
-    CHECK(limited >= 0);
-    cap_rights_t rights;
-    CHECK(cap_rights_limit(limited, cap_rights_init(&rights, CAP_READ)) == 0);
-    errno = 0;
-    CHECK(pread(limited, bytes, 4, 0) == -1 && errno == ENOTCAPABLE);
-    CHECK(close(limited) == 0);
+    // SwiftBSD conservatively records any cap_rights_limit on the process.
+    // Test restricted rights in a child so the later workers retain their
+    // ordinary unrestricted descriptor table.
+    pid_t restricted = fork();
+    CHECK(restricted >= 0);
+    if (restricted == 0) {
+        int limited = open(path, O_RDONLY);
+        CHECK(limited >= 0);
+        cap_rights_t rights;
+        CHECK(cap_rights_limit(limited, cap_rights_init(&rights, CAP_READ)) == 0);
+        errno = 0;
+        CHECK(pread(limited, bytes, 4, 0) == -1 && errno == ENOTCAPABLE);
+        CHECK(close(limited) == 0);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(restricted, &status, 0) == restricted &&
+        WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
     char name[] = "/tmp/smppread.XXXXXX";
     int mutable = mkstemp(name);

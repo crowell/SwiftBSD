@@ -306,6 +306,23 @@ timer profile. The guest image and reference media are disposable. Both kernels 
 EFAULT for a result crossing an unmapped page; stock FreeBSD can already have
 modified the first page, while SwiftBSD validates the whole result first.
 
+The [positioned-read SMP probe](smp_pread.py) compares direct and indirect
+`pread` against stock FreeBSD on one and four pinned processes. It checks
+offset preservation, EOF and invalid-pointer ordering, Capsicum, descriptor
+reuse and COW fallback. The SwiftBSD AP path is limited to a regular file
+in the immutable boot image and a resident private destination of at most
+256 bytes. Installed package data, UFS and ZFS files still use the boot CPU.
+Four-worker runs require repeated fast calls on secondary CPUs and report
+worker overlap and per-core counters. Both source images and stock media are
+disposable; omit `--fetch` after the release media is cached.
+
+```sh
+make .build/xfce-packages-hvf.elf
+make -f Arch/x86_64/Makefile .build/x86_64/XfcePackages.img
+python3 -B Tools/abi/smp_pread.py --arch arm64 --accel hvf --cpus 1 4 --packages-kernel --fetch
+python3 -B Tools/abi/smp_pread.py --arch amd64 --cpus 1 4 --packages-kernel --fetch
+```
+
 The optional [truss(1) comparison](truss.py) runs the same unmodified
 FreeBSD 15.2 executable on both kernels. Use the single-user kernels
 and base images from `make check-smp`. Omit `--fetch` with cached media.

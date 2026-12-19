@@ -1562,6 +1562,11 @@ struct Scheduler {
             jobs[cpu].stackBytes = slots.span[slot]!.process.memory.stack
             jobs[cpu].clockFrequency = SystemInfo.frequency
             jobs[cpu].clockEpochTicks = SystemInfo.monotonicEpochTicks
+            if let hint = slots.span[slot]!.cpu.preadHint,
+               let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
+                jobs[cpu].preadDescriptor = hint
+                jobs[cpu].preadPayload = payload
+            }
             jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
         }
         jobs[primary].frame = task.frame
@@ -1577,6 +1582,11 @@ struct Scheduler {
             jobs[primary].stackBytes = task.process.memory.stack
             jobs[primary].clockFrequency = SystemInfo.frequency
             jobs[primary].clockEpochTicks = SystemInfo.monotonicEpochTicks
+            if let hint = task.cpu.preadHint,
+               let payload = task.process.fs.workerImmutablePread(hint) {
+                jobs[primary].preadDescriptor = hint
+                jobs[primary].preadPayload = payload
+            }
         }
         jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
         for cpu in 0..<4 where indices[cpu] >= 0 {
@@ -2536,6 +2546,20 @@ struct Scheduler {
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif
             task.complete(result, r)
+            // A successful first read identifies an immutable descriptor to
+            // snapshot before the next SMP round. The worker itself never
+            // dereferences a live fd. Any intervening syscall clears the
+            // hint; even close/dup/exec cannot make it authoritative because
+            // round setup always validates the current descriptor again.
+            if r.x8 == 475, case .value = result, SMP.userCount > 1 {
+                let payload = task.process.fs.workerImmutablePread(r.x0)
+                if payload != nil {
+                    task.cpu.preadHint = r.x0
+                    task.noteUserWork(true)
+                } else { task.cpu.preadHint = nil }
+            } else {
+                task.cpu.preadHint = nil
+            }
             // A process resuming a blocked read may enter a long compute
             // phase immediately, as with workers released through a pipe.
             // Give it a bounded AP chance after the deferred read completes.

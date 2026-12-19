@@ -24,6 +24,10 @@ enum SMP {
         // Two consecutive private monotonic clock calls can enter a bounded
         // CPU0-only batch. An isolated query does not slow the next syscall.
         var clockBurst: UInt8 = 0
+        // Last successful positioned read on an immutable descriptor.
+        // The boot CPU revalidates it before each round; this is a hint,
+        // never authority to use a stale fd after close, dup or exec.
+        var preadHint: UInt64?
     }
 
     static func start() {
@@ -75,6 +79,8 @@ extension SMP {
         var stackBytes: UInt64 = 0
         var clockFrequency: UInt64 = 0
         var clockEpochTicks: UInt64 = 0
+        var preadDescriptor: UInt64 = .max
+        var preadPayload: BaseImage.WorkerPayload?
         var batchTicks: UInt64 = 0
         var start: UInt64 = 0
         var stop: UInt64 = 0
@@ -144,6 +150,37 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         let fastCalls = unsafe job.pointee.fastCalls
         let budget = unsafe job.pointee.batchTicks
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
+        // Only the boot CPU reads descriptor tables, then freezes the
+        // immutable image range in this Job until SMP.run joins every worker.
+        // A different fd, mutable vnode, restricted capability, long read or
+        // non-private destination returns to ordinary BSP dispatch.
+        if syscall && fastCalls < 1023 && withinBudget && number == 475,
+           unsafe job.pointee.copyoutSlot >= 0,
+           let payload = unsafe job.pointee.preadPayload {
+            let indirect = entry == 0 || entry == 198
+            let fd = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
+            let output = indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1
+            let count = indirect ? unsafe job.pointee.frame.x3 : unsafe job.pointee.frame.x2
+            let position = indirect ? unsafe job.pointee.frame.x4 : unsafe job.pointee.frame.x3
+            let descriptor = unsafe job.pointee.preadDescriptor
+            if fd == descriptor && count <= 256 && position <= Int.max {
+                let copied = BaseImage.workerContents(payload) { source -> Int in
+                    let offset = Int(position)
+                    let n = min(Int(count), max(0, source.count - offset))
+                    if n == 0 { return 0 }
+                    return UserSpace.workerWritePrivate(unsafe job.pointee.copyoutSlot,
+                                                        stackBytes: unsafe job.pointee.stackBytes,
+                                                        at: output,
+                                                        from: source.extracting(offset..<(offset + n))) ? n : -1
+                }
+                if let copied, copied >= 0 {
+                    if indirect { unsafe job.pointee.frame.x8 = number }
+                    unsafe ResultCode.value(UInt64(copied)).apply(to: &job.pointee.frame)
+                    unsafe job.pointee.fastCalls &+= 1
+                    continue
+                }
+            }
+        }
         // thr_self only copies this thread's immutable ID. The worker may
         // write it when the process owns its VM exclusively and the entire
         // destination is backed by private, already writable pages. Other
