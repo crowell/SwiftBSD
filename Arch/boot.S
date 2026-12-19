@@ -184,42 +184,111 @@ memmove:
     sub x3, x0, x1
     cmp x3, x2
     b.hs memcpy
-    cbz x2, 2f
-1:  sub x2, x2, #1
-    ldrb w3, [x1, x2]
-    strb w3, [x0, x2]
-    cbnz x2, 1b
-2:  ret
+    // Overlap with destination above source. Load a complete block
+    // before either store, walking backwards from the exclusive end.
+    add x3, x0, x2
+    add x1, x1, x2
+    cmp x2, #16
+    b.lo 4f
+    // The end pointers need not be aligned. Before enabling the MMU
+    // use byte accesses, which are valid for the bootstrap memory type.
+    mrs x4, sctlr_el1
+    tbz x4, #0, 4f
+    cmp x2, #64
+    b.lo 2f
+1:  ldp q2, q3, [x1, #-32]
+    ldp q0, q1, [x1, #-64]!
+    stp q2, q3, [x3, #-32]
+    stp q0, q1, [x3, #-64]!
+    sub x2, x2, #64
+    cmp x2, #64
+    b.hs 1b
+2:  tbz x2, #5, 3f
+    ldp q0, q1, [x1, #-32]!
+    stp q0, q1, [x3, #-32]!
+3:  tbz x2, #4, 7f
+    ldr q0, [x1, #-16]!
+    str q0, [x3, #-16]!
+7:  and x2, x2, #15
+4:  cbz x2, 6f
+5:  ldrb w4, [x1, #-1]!
+    strb w4, [x3, #-1]!
+    subs x2, x2, #1
+    b.ne 5b
+6:  ret
+
+// Forward copies also implement memmove when destination is below
+// source. Keep x0 as the return value and touch only the given range.
+// For long copies and fills align the destination before paired stores.
 memcpy:
     mov x3, x0
-1:  cmp x2, #16
+    cmp x2, #16
+    b.lo 8f
+    cmp x2, #64
     b.lo 2f
+    tst x3, #15
+    b.eq 1f
+    cmp x2, #1024
+    b.lo 1f
+7:  ldrb w4, [x1], #1
+    strb w4, [x3], #1
+    sub x2, x2, #1
+    tst x3, #15
+    b.ne 7b
+1:  ldp q2, q3, [x1, #32]
+    ldp q0, q1, [x1], #64
+    stp q2, q3, [x3, #32]
+    stp q0, q1, [x3], #64
+    sub x2, x2, #64
+    cmp x2, #64
+    b.hs 1b
+2:  tbz x2, #5, 3f
+    ldp q0, q1, [x1], #32
+    stp q0, q1, [x3], #32
+3:  tbz x2, #4, 4f
     ldr q0, [x1], #16
     str q0, [x3], #16
-    sub x2, x2, #16
-    b 1b
-2:  cbz x2, 4f
-3:  ldrb w4, [x1], #1
+4:  and x2, x2, #15
+8:  cbz x2, 6f
+5:  ldrb w4, [x1], #1
     strb w4, [x3], #1
     subs x2, x2, #1
-    b.ne 3b
-4:  ret
+    b.ne 5b
+6:  ret
+
 bzero:
     mov x2, x1
     mov w1, wzr
 memset:
     mov x3, x0
+    cmp x2, #16
+    b.lo 8f
     dup v0.16b, w1
-1:  cmp x2, #16
+    cmp x2, #64
     b.lo 2f
+    tst x3, #15
+    b.eq 1f
+    cmp x2, #1024
+    b.lo 1f
+7:  strb w1, [x3], #1
+    sub x2, x2, #1
+    tst x3, #15
+    b.ne 7b
+1:  stp q0, q0, [x3, #32]
+    stp q0, q0, [x3], #64
+    sub x2, x2, #64
+    cmp x2, #64
+    b.hs 1b
+2:  tbz x2, #5, 3f
+    stp q0, q0, [x3], #32
+3:  tbz x2, #4, 4f
     str q0, [x3], #16
-    sub x2, x2, #16
-    b 1b
-2:  cbz x2, 4f
-3:  strb w1, [x3], #1
+4:  and x2, x2, #15
+8:  cbz x2, 6f
+5:  strb w1, [x3], #1
     subs x2, x2, #1
-    b.ne 3b
-4:  ret
+    b.ne 5b
+6:  ret
 
 // Diagnostic stack protector sentinel, not a source of entropy.
 .global __stack_chk_fail
