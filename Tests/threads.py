@@ -102,6 +102,8 @@ def run(argv, probes=THREADS, *, workers=0, timeout=180):
     if probes is SMP:
         cpus = min(4, int(argv[argv.index("-smp") + 1]))
         expected.append(f"smp available={cpus}".encode())
+        expected.extend(f"smp file dispatch cpu={cpu} counters=1".encode() for cpu in range(cpus))
+        expected.append(b"smp file dispatch passed")
         if cpus > 1:
             expected.append(b"SMP parallel user threads")
     if probes is FFCLOCK:

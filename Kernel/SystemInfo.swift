@@ -641,6 +641,7 @@ struct SystemInfo {
         case bootID
         case nodeKernSwiftBSD
         case smpFastCalls
+        case smpDispatch
         case nodeVm
         case vmTotal
         case loadavg
@@ -985,7 +986,8 @@ struct SystemInfo {
             case .disks: body(0x001_446, "kern.disks", "Attached block device names")
             case .bootID: body(0x001_447, "kern.boot_id", "Random boot ID")
             case .nodeKernSwiftBSD: body(0x001_ff0, "kern.swiftbsd", "SwiftBSD diagnostics")
-            case .smpFastCalls: body(0x001_ff0_400, "kern.swiftbsd.smp_fastcalls", "Per-CPU identity syscalls handled in parallel")
+            case .smpFastCalls: body(0x001_ff0_400, "kern.swiftbsd.smp_fastcalls", "Per-CPU syscalls handled in worker batches")
+            case .smpDispatch: body(0x001_ff0_401, "kern.swiftbsd.smp_dispatch", "Ordinary syscall entries by CPU and syscall number")
             case .nodeVm: body(0x002, "vm", "Virtual memory")
             case .vmTotal: body(0x002_001, "vm.vmtotal", "Virtual memory totals and scheduler queues")
             case .loadavg: body(0x002_002, "vm.loadavg", "Load averages over 1, 5 and 15 minutes")
@@ -1433,6 +1435,7 @@ struct SystemInfo {
                  .msgmni, .msgmnb, .msgtql, .msgmax, .msgssz, .msgseg,
                  .inotifyEvents, .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
             case .smpFastCalls: body(5, "S,swiftbsd_smp_fastcalls")
+            case .smpDispatch: body(5, "S,swiftbsd_smp_dispatch")
             case .rtAsynchronousIo, .rtMappedFiles, .rtMemlock, .rtMemlockRange,
                  .rtMemoryProtection, .rtMessagePassing, .rtPrioritizedIo, .rtPriorityScheduling,
                  .rtRealtimeSignals, .rtSemaphores, .rtFsync, .rtSharedMemoryObjects,
@@ -2051,15 +2054,18 @@ struct SystemInfo {
         case .cpuSetSize: return number(128)
         case .cpuSetMinimum, .smpThreads: return number(1)
         case .smpMaxCPUs: return number(4) // compiled worker slots including the boot CPU
-        case .smpFastCalls:
+        case .smpFastCalls, .smpDispatch:
             #if hasFeature(Embedded)
             let cpus = Int(SMP.userCount)
             #else
             let cpus = 1
             #endif
-            return reply(UInt64(cpus * 8)) { bytes in
+            let width = key == .smpDispatch ? 640 : 1
+            return reply(UInt64(cpus * width * 8)) { bytes in
                 for i in 0..<bytes.count {
-                    let value = unsafe TopMemory.events.smpFastCalls[i / 8]
+                    let word = i / 8
+                    let value = unsafe width == 1 ? TopMemory.events.smpFastCalls[word] :
+                        TopMemory.events.dispatched[word / width][word % width]
                     bytes[i] = UInt8(truncatingIfNeeded: value >> (8 * (i % 8)))
                 }
             }

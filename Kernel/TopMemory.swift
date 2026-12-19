@@ -35,14 +35,18 @@ enum TopMemory {
     static var swapPagesIn: UInt64 { SwapDevice.pagesIn }
     static var swapPagesOut: UInt64 { SwapDevice.pagesOut }
 
-    // The boot CPU serializes user exits, including those saved by
-    // secondary CPUs. Counters persist across process and scheduler exits.
+    // Giant serializes updates from the executing CPU. Counters persist
+    // across process and scheduler exits.
     struct Events {
         var switches: UInt64 = 0
         var syscalls: UInt64 = 0
         // Published only by the boot CPU after all secondary jobs join.
         // The diagnostic sysctl makes the AP fast path observable in tests.
         var smpFastCalls = InlineArray<4, UInt64>(repeating: 0)
+        // Rows are indexed by hardware CPU then decoded FreeBSD syscall
+        // number. Count once on normal dispatch, excluding worker batches.
+        var dispatched = InlineArray<4, InlineArray<640, UInt64>>(
+            repeating: InlineArray(repeating: 0))
         var interrupts: UInt64 = 0
         var traps: UInt64 = 0
         var faults: UInt64 = 0

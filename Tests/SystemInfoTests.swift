@@ -453,6 +453,7 @@ struct SystemInfoTests {
         let fast = resolve("kern.swiftbsd.smp_fastcalls")
         precondition(fast == [1, 0xff0, 0x400])
         precondition(call(fast) == Array(repeating: 0, count: 8))
+        precondition(resolve("kern.swiftbsd.smp_dispatch") == [1, 0xff0, 0x401])
         precondition(call(resolve("kern.hz")) == [100, 0, 0, 0])
         precondition(call(resolve("kern.iov_max")) == [0, 4, 0, 0])
         // Walk the complete inventory, round-tripping all numeric paths,

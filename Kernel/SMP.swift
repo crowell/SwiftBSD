@@ -1,5 +1,5 @@
 #if hasFeature(Embedded)
-// Only the boot CPU mutates kernel state. Dispatch owns every submitted
+// Giant serializes kernel mutations. Dispatch owns every submitted
 // buffer until join, including on early user exits. APs run with interrupts
 // masked in the kernel and have their own exception stacks and user timers.
 enum SMP {
@@ -41,6 +41,9 @@ enum SMP {
     struct Context {
         var affinity = SMP.userMask
         var last: UInt8 = 0
+        // Latched at trap return. Scheduling, affinity changes and a wait
+        // can all intervene before the syscall finally completes.
+        var trapCPU: UInt8 = 0
         // Give a new process a bounded chance to run on another CPU. Once
         // it demonstrates a short syscall loop, keep it on the boot CPU
         // until it spends a measurable interval in user mode again.
@@ -152,6 +155,7 @@ extension SMP {
         var ticks: UInt64 = 0
         var systemTicks: UInt64 = 0
         var fastCalls: UInt64 = 0
+        var trapCPU: UInt8 = .max
         var exit: UInt64 = 0
         var pageFault: Bool {
             #if arch(x86_64)
@@ -452,6 +456,9 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         unsafe job.pointee.exit = exit
         break
     }
+    let origin = smp_cpu_id()
+    precondition(origin == cpu)
+    unsafe job.pointee.trapCPU = UInt8(origin)
     unsafe job.pointee.stop = clock_ticks()
     // This is the time spent in the Swift fast path between user entries.
     // The low-level trap and eret stubs remain inside `ticks`; a precise

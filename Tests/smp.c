@@ -7,6 +7,8 @@
 #include <sys/thr.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <string.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -153,6 +155,99 @@ check_lifetimes(void)
     return 0;
 }
 
+// Keep CPU 0 runnable throughout the ordinary I/O workload. Counters
+// come from the common dispatcher, independent of sched_getcpu and the
+// read-only batch path. GENERIC runs the same operations without the OID.
+static atomic_uint progress, done;
+static uint64_t before[4][640], after[4][640];
+static unsigned char source[12288], dest[12288];
+
+static int
+pin(unsigned cpu)
+{
+    cpuset_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(cpu, &mask);
+    CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(mask), &mask) == 0);
+    CHECK(sched_getcpu() == (int)cpu);
+    return 0;
+}
+
+static void *
+busy(void *unused)
+{
+    (void)unused;
+    if (pin(0) != 0) {
+        atomic_store(&done, 1);
+        return (void *)1;
+    }
+    while (!atomic_load_explicit(&done, memory_order_relaxed))
+        atomic_fetch_add_explicit(&progress, 1, memory_order_relaxed);
+    return NULL;
+}
+
+static int
+check_dispatch(void)
+{
+    const char *oid = "kern.swiftbsd.smp_dispatch";
+    size_t len = sizeof(before);
+    int counted = sysctlbyname(oid, before, &len, NULL, 0) == 0;
+    CHECK(counted ? len == cpus * sizeof(before[0]) : errno == ENOENT);
+    pthread_t load;
+    if (cpus > 1) {
+        CHECK(pthread_create(&load, NULL, busy, NULL) == 0);
+        while (!atomic_load(&progress)) {
+            CHECK(!atomic_load(&done));
+            CHECK(sched_yield() == 0);
+        }
+    }
+    for (unsigned cpu = 0; cpu < cpus; cpu++) {
+        CHECK(pin(cpu) == 0);
+        char path[64];
+        snprintf(path, sizeof(path), "/tmp/smp-io-%d-%u", getpid(), cpu);
+        const size_t size = 8193 + cpu * 257;
+        for (unsigned i = 0; i < size; i++)
+            source[i] = (unsigned char)(i * 7 + cpu + 1);
+        if (counted) {
+            len = sizeof(before);
+            CHECK(sysctlbyname(oid, before, &len, NULL, 0) == 0);
+        }
+        unsigned start = atomic_load(&progress);
+        int fd = syscall(SYS_openat, AT_FDCWD, path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        CHECK(fd >= 0 && unlink(path) == 0);
+        CHECK(write(fd, source, size) == (ssize_t)size);
+        int other = dup(fd);
+        CHECK(other >= 0 && lseek(fd, 0, SEEK_SET) == 0);
+        CHECK(read(other, dest, 31) == 31);
+        CHECK(syscall(SYS_read, fd, dest + 31, size - 31) == (ssize_t)size - 31);
+        CHECK(memcmp(source, dest, size) == 0 && read(other, dest, 1) == 0);
+        CHECK(close(other) == 0 && close(fd) == 0);
+        CHECK(close(fd) == -1 && errno == EBADF);
+        if (counted) {
+            len = sizeof(after);
+            CHECK(sysctlbyname(oid, after, &len, NULL, 0) == 0 && len == cpus * sizeof(after[0]));
+            CHECK(after[cpu][SYS_openat] > before[cpu][SYS_openat]);
+            CHECK(after[cpu][SYS_read] >= before[cpu][SYS_read] + 3);
+            CHECK(after[cpu][SYS_write] > before[cpu][SYS_write]);
+            CHECK(after[cpu][SYS_close] >= before[cpu][SYS_close] + 3);
+        }
+        if (cpu > 0) {
+            // A fast native guest may finish inside one scheduler quantum.
+            for (unsigned i = 0; atomic_load(&progress) == start; i++) {
+                CHECK(i < 10000 && sched_yield() == 0);
+            }
+        }
+        printf("smp file dispatch cpu=%u counters=%d\n", cpu, counted);
+    }
+    if (cpus > 1) {
+        atomic_store(&done, 1);
+        void *status;
+        CHECK(pthread_join(load, &status) == 0 && status == NULL);
+    }
+    puts("smp file dispatch passed");
+    return 0;
+}
+
 int
 main(void)
 {
@@ -189,6 +284,7 @@ main(void)
     }
     printf("smp elapsed-us=%lld\n", (long long)(stop.tv_sec - start.tv_sec) * 1000000 +
         (stop.tv_nsec - start.tv_nsec) / 1000);
+    CHECK(check_dispatch() == 0);
     puts("smp probe passed");
     return 0;
 }

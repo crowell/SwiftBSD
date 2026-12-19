@@ -48,12 +48,20 @@ def main():
         disk = reference.media(args.arch, args.fetch, work)
         path = work / "smp.tar"
         reference.payload(path, probes)
-        argv = reference.command(args.arch, qemu, firmware, disk, path, args.accel, cpus=args.cpus)
+        argv = reference.command(args.arch, qemu, firmware, disk, path, args.accel,
+                                 memory_mib=2048, cpus=args.cpus)
+        if not arm:
+            argv[argv.index("-cpu") + 1] = "max,-avx,-fsgsbase"
         log = reference.CACHE / f"smp-{args.arch}-{args.cpus}.log"
         print(f"Booting FreeBSD {args.arch} with {args.cpus} CPUs, log {log}", flush=True)
         data = reference.run(args.arch, argv, log)
         if not reference.results(args.arch, data, probes):
             return 1
+        for cpu in range(args.cpus):
+            if f"smp file dispatch cpu={cpu} counters=0".encode() not in data.splitlines():
+                raise RuntimeError(f"Missing GENERIC file dispatch result on CPU {cpu}")
+        if b"smp file dispatch passed" not in data.splitlines():
+            raise RuntimeError("Incomplete file dispatch probe")
         print(f"{args.arch} cpus={args.cpus} smp elapsed-us={elapsed(data, args.cpus)}")
         return 0
 

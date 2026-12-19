@@ -53,7 +53,7 @@ struct Scheduler {
     }
 
     // Only the dispatcher resolves handles. Jobs carry an immutable identity
-    // and a frame until join. No worker borrows this table or a Process.
+    // and a frame until join. Only the serialized dispatcher borrows a Process.
     private struct ThreadHandle {
         private struct Cell {
             var generation: UInt64 = 0
@@ -282,6 +282,7 @@ struct Scheduler {
         mutating func collectWorker(_ job: borrowing SMP.Job, on core: Int) {
             frame = job.frame
             cpu.last = UInt8(core)
+            cpu.trapCPU = job.trapCPU
             let calls = job.fastCalls
             let ticks = job.ticks
             let exited = job.exit
@@ -1723,6 +1724,7 @@ struct Scheduler {
         if task.cpu.retryFault { rotate = true }
         task.cpu.retryFault = false
         task.cpu.last = UInt8(primary)
+        task.cpu.trapCPU = 0 // direct CPU 0 entry unless a job supplies its hardware ID
         var mask: UInt8 = 1 << primary
         var indices = InlineArray<4, Int>(repeating: -1)
         if !solo && task.peers != 0 {
@@ -1993,12 +1995,14 @@ struct Scheduler {
             if jobs[cpu].exit != .max { rotate = true }
         }
         task.frame = jobs[primary].frame
+        task.cpu.trapCPU = jobs[primary].trapCPU
         userTicks = jobs[primary].ticks
         for cpu in 0..<4 where indices[cpu] >= 0 {
             let index = indices[cpu]
             let job = jobs[cpu]
             threads[index]!.record.frame = job.frame
             threads[index]!.record.cpu.last = UInt8(cpu)
+            threads[index]!.record.cpu.trapCPU = job.trapCPU
             threads[index]!.record.threadUsage.user &+= job.ticks
             threads[index]!.record.threadUsage.system &+= job.systemTicks
             threads[index]!.record.cpu.usage.charge(until: job.stop, ticks: job.ticks &+ job.systemTicks,
@@ -2101,6 +2105,7 @@ struct Scheduler {
             if task.process.signals.ready || task.traced || task.traceMask != nil || task.retry {
                 task.cpu.clockBurst = 0
             }
+            let entry: Entry
             if !task.retry && !task.debug.resumeEntry {
                 // A blocked syscall can finish through several wake paths.
                 // Observe it once here, with its final user return frame.
@@ -2164,838 +2169,959 @@ struct Scheduler {
                 parked &+= stall
                 task.processUsage.system &+= elapsed - user - stall
                 task.threadUsage.system &+= elapsed - user - stall
-                let trap = Process.trap(&task.frame, esr: exit, isChild: task.process.pid != root + 1)
-                // The boot CPU must serialize ordinary filesystem syscalls.
-                // Sampling the actual user interval avoids a cross-core
-                // rendezvous for each short open, write or close while a
-                // process is one of several independent ready tasks. A timer
-                // quantum or AP-safe syscall makes it eligible again.
-                let longUser = user >= max(1, SystemInfo.frequency / 1000)
-                if !resolvingPending {
-                    if case .syscall = trap {
-                        switch task.frame.x8 {
-                        #if arch(arm64)
-                        case 20, 24, 25, 39, 43, 47, 116, 232, 234, 253, 581: task.noteUserWork(true)
-                        #else
-                        case 20, 24, 25, 39, 43, 47, 116, 232, 234, 253, 581: task.noteUserWork(true)
-                        #endif
-                        default: task.noteUserWork(longUser)
-                        }
-                    } else if longUser { task.noteUserWork(true) }
-                }
-                switch trap {
-                case .syscall: break
-                #if ABI_OBSERVE
-                case .indirect(let number): trace.indirect(number)
-                #endif
-                case .preempt:
-                    task.cpu.clockBurst = 0
-                    unsafe TopMemory.events.interrupts &+= 1
-                    if task.process.resources.scheduling.kind == .roundRobin { task.realtimeOrder = 0 }
-                    task.process.resources.sample(task.frame.pc)
-                    unsafe SystemInfo.accounting.interrupt(clock_ticks() &- since)
-                    if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }
-                    return
-                case .retry:
-                    task.cpu.clockBurst = 0
-                    unsafe TopMemory.events.traps &+= 1
-                    unsafe TopMemory.events.faults &+= 1
-                    task.threadUsage.faults &+= 1
-                    task.processUsage.faults &+= 1
-                    // A resolved page fault consumes one step of this slice.
-                    // Retry the store without rotating the entire run queue.
-                    continue
-                case .signal(let signal, let code, let address):
-                    task.cpu.clockBurst = 0
-                    unsafe TopMemory.events.traps &+= 1
-                    if signal == 5 && code == 2 {
-                        // A debugger step is complete. A later PT_CONTINUE
-                        // must not inherit TF / SS and stop indefinitely.
-                        task.frame.pstate &= ~ChildTrace.stepMask
-                    }
-                    #if arch(x86_64)
-                    let pageFault = exit & 255 == 14
-                    #else
-                    let pageFault = exit >> 26 == 0x24 || exit >> 26 == 0x20
-                    #endif
-                    if pageFault { unsafe TopMemory.events.faults &+= 1 }
-                    if task.traced && signal == 5 {
-                        // A breakpoint or single-step trap is reported to
-                        // the debugger before the child's SIGTRAP action.
-                        // The debugger can suppress it or forward it on
-                        // PT_CONTINUE, exactly like a queued trace signal.
-                        var notice = SignalNotice()
-                        notice.code = code
-                        task.process.signals.traceNotice = notice
-                        traceStop(&task, flags: 0, signal: signal)
-                        return
-                    }
-                    if let fatal = task.process.signals.fault(&task.frame, signal, code: code, address: address) {
-                        finish(&task, fatal)
-                        return
-                    }
-                    task.caughtSignal()
-                    continue
-                }
-            }
-            let retrying = task.retry
-            // A blocked syscall can resume several times after one entry.
-            if task.debug.resumeEntry {
-                task.debug.resumeEntry = false
-            } else if !retrying {
-                unsafe TopMemory.events.syscalls &+= 1
-                if let mask = task.traceMask {
-                    task.debug.begin(task.frame)
-                    if mask & 2 != 0 {
-                        task.debug.resumeEntry = true
-                        traceStop(&task, flags: 4)
-                        return
-                    }
-                }
-            }
-            task.retry = false
-            let r = task.frame
-            let previousClockBurst = task.cpu.clockBurst
-            task.cpu.clockBurst = 0
-            #if ABI_OBSERVE
-            if !retrying { trace.enter(r, root: task.process.uid == 0) }
-            #endif
-            let result: ResultCode
-            // Submit returns to user mode first. On the next entry, give
-            // aio_cancel and aio_error a chance to observe pending work.
-            if aio.pending && r.x8 != 316 && r.x8 != 317 {
-                aio.service(limit: task.process.resources.lockLimit)
-                wakeIO()
-            }
-            if task.process.jid != 0 && !Jails.permits(r) {
-                // FreeBSD disables global audit administration inside a jail.
-                let audit = r.x8 == 445 || r.x8 == 446 || r.x8 == 453
-                task.complete(.error(audit ? 78 : 1), r)
-                continue
-            }
-            // A sleeping operation with a pinned open file already passed
-            // the check. Its original descriptor may now refer elsewhere.
-            if task.process.fs.capabilityMode || task.process.fs.hasLimits,
-               !retrying || (task.sending == nil && task.blockedIO == nil &&
-                             task.processWait == nil && task.process.fs.waitingFIFO == nil),
-               let denial = task.process.fs.capabilityDenial(r, pid: task.process.pid) {
-                #if ABI_OBSERVE
-                trace.complete(r.x8, denial)
-                #endif
-                task.complete(denial, r)
-                continue
-            }
-            switch r.x8 {
-            case 26, 605:
-                result = cooperativeTrace(r, task: &task)
-            case 515...517, 533...537:
-                result = task.process.fs.capabilityCall(r)
-            case 338, 436, 506, 507, 508, 597, 598:
-                let attachable = !task.traced && task.peers == 0 && task.borrowedVM == nil &&
-                    task.process.fs.fileGroup == 0 && !aio.pending
-                result = jails.call(r, process: &task.process, attachable: attachable)
-                if let jid = jails.removing { terminateJail(jid) }
-                wakeIO()
-            #if RACCT
-            case 525...529:
-                result = resourceControl(r, task: &task)
-            #endif
-            case 155:
-                result = nfs.call(r, fs: task.process.fs, uid: task.process.uid)
-            case 154: // nlm_syscall
-                if task.process.uid != 0 { result = .error(1) }
-                else {
-                    #if NETWORK
-                    let tid = task.tid
-                    guard let rc = Network.lockService(r, tid: tid, now: clock_ticks(), timeout: &task.timeout) else {
-                        task.retry = true
-                        task.state = .io(nil)
-                        return
-                    }
-                    task.timeout = nil
-                    result = rc
-                    #else
-                    result = .error(22) // no local rpcbind or status monitor
-                    #endif
-                }
-            case 576: // rpctls_syscall requires an outstanding kernel TLS upcall.
-                // Never interpret a caller's cookie as a pointer or a descriptor.
-                result = .error(1)
-            case 445, 446, 453:
-                result = trail.call(r, process: task.process)
-            case 45, 335:
-                let tid = task.tid
-                result = task.userTrace.call(r, process: task.process, tid: tid, name: task.threadName)
-            case 51: result = accounting.configure(r.x0, fs: task.process.fs, uid: task.process.uid)
-            case 393: // sendfile
-                let before = task.sending?.sent ?? 0
-                guard let reply = task.process.fs.sendFile(r, pending: &task.sending) else {
-                    if task.sending?.sent != before { wakeIO() }
-                    task.state = .io(nil)
-                    task.retry = true
-                    return
-                }
-                result = reply
-                wakeIO()
-            case 255...257, 314...317, 359, 465, 543, 578, 579:
-                let reply = aio.call(r, fs: task.process.fs, deadline: &task.timeout,
-                                     limit: task.process.resources.lockLimit, now: clock_ticks(), hz: SystemInfo.frequency)
-                if r.x8 == 316 || r.x8 == 317 { aio.service(limit: task.process.resources.lockLimit) }
-                guard let reply else {
-                    task.state = .io(nil)
-                    task.retry = true
-                    return
-                }
-                task.timeout = nil
-                wakeIO()
-                result = reply
-            case 1:
-                task.exitValue = UInt32(truncatingIfNeeded: r.x0)
-                finish(&task, UInt16(r.x0 & 255) << 8)
-                return
-            case 2, 66, 251, 518, 600:
-                result = fork(&task)
-            #if arch(x86_64)
-            case 229: // freebsd7_shmctl
-                fallthrough
-            #endif
-            case 228, 230, 231, 512:
-                result = sharedMemory.call(r, process: &task.process, views: &task.attachments)
-            #if arch(x86_64)
-            case 170, 224: // COMPAT_FREEBSD7
-                fallthrough
-            #endif
-            case 225...227, 511:
-                switch messages.call(r, pid: task.process.pid, uid: task.process.uid,
-                                     groups: task.process.credentials.groups, retry: task.messageWait) {
-                case .sleep(let wait):
-                    task.messageWait = wait
-                    task.state = .message
-                    task.retry = true
-                    return
-                case .done(let value): result = value
-                case .changed(let value):
-                    wakeMessages()
-                    result = value
-                }
-                task.messageWait = nil
-            case 117: result = task.getUsage(r)
-            case 589: result = limitUsage(r, current: task)
-            case 7, 532:
-                guard let status = wait(&task) else {
-                    task.state = .waiting
-                    task.retry = true
-                    return
-                }
-                result = status
-            case 581: result = .value(UInt64(task.cpu.last)) // sched_getcpu
-            case 484...488, 561, 562: result = cpuSet(r, &task)
-            case 584: result = task.barrier.call(r)
-            case 519, 520:
-                result = descriptorOperation(r, &task)
-            case 603, 604:
-                if task.process.fs.fileGroup != 0 { publishFiles(task) }
-                result = openOrDuplicate(r, &task)
-            case 601:
-                guard let reply = descriptorWait(r, &task) else {
-                    task.state = .waiting
-                    task.retry = true
-                    return
-                }
-                if let index = task.processWait {
-                    Filesystem.releaseProcess(index)
-                    task.processWait = nil
-                }
-                result = reply
-            case 592: result = task.extended.control(r)
-            case 390: result = environment.call(r, uid: task.process.uid)
-            case 392: result = uuids.generate(r.x0, count: r.x1 & 0xffff_ffff)
-            #if arch(x86_64)
-            case 169, 220:
-                fallthrough
-            #endif
-            case 221, 222, 510:
-                let reply = Filesystem.systemV { bank in
-                    bank.call(r, pid: task.process.pid, tid: task.tid, uid: task.process.uid,
-                              groups: task.process.credentials.groups, retry: retrying)
-                }
-                guard let reply else {
-                    task.state = .sysv(Filesystem.systemV { $0.revision })
-                    task.retry = true
-                    return
-                }
-                result = reply
-            case 457...462:
-                let tid = task.tid
-                var timeoutError: UInt64?
-                if retrying {
-                    if let end = task.timeout, clock_ticks() >= end { timeoutError = 60 }
-                } else if (r.x8 == 459 || r.x8 == 460) && r.x4 != 0 {
-                    // FreeBSD copies the optional absolute CLOCK_REALTIME
-                    // deadline up front but checks its value only on sleep.
-                    var sleep = r
-                    sleep.x8 = 244
-                    sleep.x0 = 0
-                    sleep.x1 = 1
-                    sleep.x2 = r.x4
-                    let error = SystemInfo.sleepError(sleep) { task.timeout = $0; return 1 }
-                    if error == 14 { result = .error(error); break }
-                    if error != 0 { timeoutError = error }
-                    else if task.timeout == nil { timeoutError = 60 }
-                }
-                let pid = task.process.pid, uid = task.process.uid
-                let outcome = task.process.fs.messageQueue(r, pid: pid, tid: tid, uid: uid,
-                                                            retry: retrying, timeoutError: timeoutError)
-                switch outcome {
-                case .sleep(let version):
-                    task.state = .mq(version)
-                    task.retry = true
-                    return
-                case .done(let value): result = value
-                case .changed(let value, let notice):
-                    if let notice { notifyQueue(notice, current: &task) }
-                    wakeIO()
-                    result = value
-                }
-                task.timeout = nil
-            case 400...408, 441:
-                var deadline: UInt64?
-                if r.x8 == 441 && r.x1 != 0 {
-                    // Validate CLOCK_REALTIME abstime before resolving the
-                    // descriptor. A ready token wins over an expired timeout.
-                    var sleep = r
-                    sleep.x8 = 244
-                    sleep.x0 = 0
-                    sleep.x1 = 1
-                    sleep.x2 = r.x1
-                    deadline = 0
-                    let error = SystemInfo.sleepError(sleep) { deadline = $0; return 1 }
-                    if error != 0 { result = .error(error); break }
-                }
-                let uid = task.process.uid
-                switch task.process.fs.semaphore(r, uid: uid, expired: deadline == 0) {
-                case .done(let status): result = status
-                case .posted(let i):
-                    signalSemaphore(i)
-                    result = .value(0)
-                case .block(let i):
-                    task.state = .semaphore(i)
-                    task.timeout = deadline
-                    return
-                }
-            case 431: // thr_exit, publish the join word before waking libthr
-                if r.x0 != 0 && ThreadStart.store(1, at: r.x0) {
-                    _ = wake(task.process.pid, UserMutex.Key(r.x0), .max)
-                }
-                for i in 0..<peerBound where threads[i]?.record.pid == task.process.pid {
-                    _ = SMP.unbind(0)
-                    threads.select(i, in: &task)
-                    threads.remove(i)
-                    SMP.bind(0, task.execution)
-                    task.peers -= 1
-                    trimPeers()
-                    return
-                }
-                finish(&task, 0)
-                return
-            case 432:
-                result = ThreadStart.store(SMP.current.tid, at: r.x0) ? .value(0) : .error(14)
-            case 464: result = setThreadName(r, &task)
-            case 166, 466: result = rtprio(r, &task)
-            case 328, 330: result = schedulingQuery(r, task)
-            case 430, 455:
-                result = startThread(&task)
-            case 454:
-                let pid = task.process.pid, tid = task.tid
-                guard let status = task.umtx.call(r, tid: tid, wake: { key, count in
-                    wake(pid, key, count)
-                }) else {
-                    task.state = .umtx
-                    task.timeout = task.umtx.deadline
-                    task.retry = true
-                    return
-                }
-                task.timeout = nil
-                result = status
-            case 442: // thr_suspend
-                // Validate the interval before consuming an earlier thr_wake.
-                if r.x0 != 0 {
-                    guard let valid = UserSpace.read(r.x0, 16, {
-                        $0.littleWord(at: 0) <= Int64.max && $0.littleWord(at: 8) < 1_000_000_000
-                    }) else { result = .error(14); break }
-                    guard valid else { result = .error(22); break }
-                }
-                if task.wakePending {
-                    task.wakePending = false
-                    result = .value(0)
-                } else {
-                    if r.x0 != 0 {
-                        var sleep = r
-                        sleep.x8 = 240
-                        let error = SystemInfo.sleepError(sleep) { task.timeout = $0; return 1 }
-                        guard let deadline = task.timeout, deadline > clock_ticks() else {
-                            task.timeout = nil
-                            task.complete(.error(error == 0 ? 60 : error), r)
-                            continue
-                        }
-                    }
-                    task.state = .parked
-                    return
-                }
-            case 443: result = wakeThread(r.x0, &task)
-            case 433, 481: result = signalThread(r, &task)
-            case 456 where r.x1 & 0x8000_0000 != 0: // __SIGQUEUE_TID
-                let id = Int32(truncatingIfNeeded: r.x0)
-                let signal = r.x1 & 0x7fff_ffff
-                guard id > 0 && signal <= 128 else { result = .error(22); break }
-                let notice = SignalNotice(SignalNotice.queued, from: task.process, value: r.x2)
-                result = send(signal, to: UInt64(id), in: &task, from: task.tid, notice: notice)
-            case 37, 456: result = kill(r, &task.process)
-            case 463:
-                let signal = Self.abortSignal(r, pid: task.process.pid)
-                finish(&task, signal)
-                return
-            case 588:
-                if task.process.fs.fileGroup != 0 { publishFiles(task) }
-                result = compare(r, caller: task.process)
-            case 345, 346, 429: // sigtimedwait, sigwaitinfo, sigwait
-                guard let outcome = task.process.signals.wait(r, set: &task.waitingSignals,
-                                                              deadline: &task.timeout) else {
-                    task.state = .signalWait
-                    task.retry = true
-                    return
-                }
-                task.waitingSignals = nil
-                task.timeout = nil
-                // POSIX sigwait returns an error number, including EINTR
-                // for libc's cancellation and restart wrapper.
-                if r.x8 == 429, case .error(let code) = outcome { result = .value(code) }
-                else { result = outcome }
-            case 341: // sigsuspend
-                if let error = task.process.signals.suspend(r.x0) { result = error }
-                else if task.process.signals.ready { result = .error(4) }
-                else {
-                    task.state = .suspended
-                    return
-                }
-            case 417, 421...423: // sigreturn, getcontext, setcontext, swapcontext
-                if let reply = task.process.signals.context(&task.frame) {
-                    #if ABI_OBSERVE
-                    trace.complete(r.x8, reply)
-                    #endif
-                    task.complete(reply, r)
-                } else if task.traced { task.debug.restoredFrame = true }
-                continue
-            #if MAC_BIBA
-            case 384, 409:
-                let subject = task.process.credentials.groups.biba
-                switch MACLabel.copyIn(r.x8 == 384 ? r.x0 : r.x1) {
-                case .invalid(let error): result = .error(error)
-                case .request(let input):
-                    let pid = r.x0 & 0xffff_ffff
-                    if r.x8 == 384 || pid == task.process.pid {
-                        result = Biba.output(input, subject.effective, subject.bounds)
-                    } else if pid > 0, pid <= slots.count, let target = slots[Int(pid - 1)]?.task,
-                              task.process.jid == 0 || task.process.jid == target.process.jid {
-                        let other = target.process.credentials.groups.biba
-                        if case .zombie = target.state { result = .error(3) }
-                        else if !other.effective.dominates(subject.effective) { result = .error(3) }
-                        else { result = Biba.output(input, other.effective, other.bounds) }
-                    } else { result = .error(3) }
-                }
-            case 386...389, 410, 411:
-                result = task.process.fs.macVnode(r, uid: task.process.uid)
-            case 394: result = MACLabel.invoke(r)
-            #else
-            case 384, 386...389, 394, 409...411:
-                result = MACLabel.call(r, descriptor: { task.process.fs.hasDescriptor($0) }) { pid in
-                    if pid == task.process.pid { return true }
-                    guard pid > 0, pid <= slots.count,
-                          let target = slots[Int(pid - 1)]?.task else { return false }
-                    if case .zombie = target.state { return false }
-                    return true
-                }
-            #endif
-            case 59, 415, 492: // execve, __mac_execve, fexecve
-                saveMap(task)
-                let slot = task.borrowedVM == nil ? nil : Int(task.process.pid) - 1
-                let group = task.process.fs.fileGroup
-                if group != 0 { publishFiles(task) }
-                if let failure = task.process.exec(&task.frame, freshSlot: slot) {
-                    // Even a partially built image must leave the borrowed
-                    // VM intact. libc writes the exec error there before exit.
-                    if let owner = task.borrowedVM, let slot {
-                        UserSpace.activate(owner)
-                        UserSpace.resetProcess(slot)
-                    }
-                    task.complete(failure, r)
-                } else {
-                    if group != 0 { leaveFiles(task.process.pid, group: group) }
-                    detachMap(&task)
-                    #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
-                    let parent = task.process.ppid
-                    let login = parent > 0 && parent <= slots.count &&
-                        slots[Int(parent - 1)]?.task.process.info.named("login") == true
-                    if task.process.uid == 0 && login && task.process.info.named("sh") &&
-                       task.process.fs.controllingTTY != nil && !task.desktopSession {
-                        task.desktopSession = true
-                        Display.rootSession(true)
-                    }
-                    #endif
-                    discardThreads(&task)
-                    #if arch(x86_64)
-                    task.debug.clearDBRegsOnExec()
-                    #endif
-                    _ = SMP.unbind(0)
-                    task.current = task.current.exec(Task.initialTID(task.process.pid))
-                    SMP.bind(0, task.execution)
-                    task.threadName = nil
-                    task.wakePending = false
-                    task.extended = ExtendedError()
-                    task.cpu.workerHint = true
-                    task.cpu.shortCalls = 0
-                    task.enforceOnExec = false
-                    task.barrier = MemoryBarrier()
-                    task.process.resources.stopProfiling()
-                    aio.discard()
-                    task.execed = true
-                    terminalEvents(&task)
-                    wakeIO()
-                    if let mask = task.traceMask, mask & 5 != 0 {
-                        task.debug.executing = false
-                        traceStop(&task, flags: 0x18) // PL_FLAG_EXEC | PL_FLAG_SCX
-                        return
-                    }
-                }
-                continue
-            case 75 where r.x2 & 0xffff_ffff == 10, 544 where r.x2 & 0xffff_ffff == 1:
-                result = protect(r, current: &task)
-            case 544 where (2...6).contains(r.x2 & 0xffff_ffff): result = reapControl(r, &task)
-            case 544 where r.x2 & 0xffff_ffff == 13: result = aslrControl(r, current: &task)
-            case 544 where r.x2 & 0xffff_ffff == 14: result = aslrStatus(r, current: task)
-            case 544: result = task.procctl(r)
-            case 232:
-                // Realtime clocks do not consult task CPU usage. Keep their
-                // serial fallback out of the process-clock dispatcher as well.
-                switch r.x0 & 0xffff_ffff {
-                case 0, 9, 10, 13:
-                    result = SystemInfo.call(r, uid: task.process.uid) ?? .error(78)
-                default:
-                    result = cpuClock(r, current: task) ?? task.process.dispatch(r)
-                }
-            case 234, 247:
-                result = cpuClock(r, current: task) ?? task.process.dispatch(r)
-            case 235...239:
-                result = task.process.signals.timers.call(r)
-                if r.x8 == 236, case .value = result {
-                    let id = UInt32(truncatingIfNeeded: r.x0)
-                    if !task.process.signals.updateTimer(id, extra: nil) {
-                        _ = updatePeerTimer(task.process.pid, id, extra: nil)
-                    }
-                }
-                if task.process.signals.timers.active != 0 { armed |= 1 << (task.process.pid - 1) }
-            case 83, 86:
-                let hz = SystemInfo.frequency
-                switch UInt32(truncatingIfNeeded: r.x0) {
-                case 0:
-                    result = task.alarm.call(r, now: clock_ticks(), hz: hz)
-                    let bit: UInt64 = 1 << (task.process.pid - 1)
-                    if task.alarm.deadline != nil || task.process.signals.timers.active != 0 { armed |= bit }
-                    else { armed &= ~bit }
-                case 1: result = task.virtualAlarm.call(r, now: task.processUsage.user, hz: hz)
-                case 2:
-                    let cpu = task.processUsage.user &+ task.processUsage.system
-                    result = task.profileAlarm.call(r, now: cpu, hz: hz)
-                default: result = .error(22)
-                }
-            case 82, 207, 310:
-                result = groupCall(r, &task.process)
-            case 165:
-                result = Process.sysarch(&task.frame)
-            case 202, 570:
-                sampleVMTotal(r, current: task)
-                if task.process.fs.fileGroup != 0 { publishFiles(task) }
-                if let reply = processInfo(r, current: task) { result = reply }
-                else if task.process.jid != 0 { result = jails.sysctl(r, jid: task.process.jid) }
-                else { result = task.process.dispatch(r) }
-            case 560: // kevent, consume changes only on the initial syscall
-                let pid = task.process.pid, jid = task.process.jid
-                let restricted = task.process.fs.capabilityMode
-                if r.x2 != 0 { task.process.signals.kqueueOwner = pid }
-                let check = task.process.fs.kevent(r, wait: &task.eventWait, wakeAt: &task.timeout,
-                                                   retry: retrying, now: clock_ticks(), hz: SystemInfo.frequency,
-                                                   owner: pid) { id in
-                    if restricted { return .restricted }
-                    if id == pid { return .live }
-                    guard id > 0, id <= slots.count, let target = slots[Int(id) - 1]?.task,
-                          jid == 0 || jid == target.process.jid else { return .missing }
-                    if case .zombie(let status) = target.state { return .exited(status) }
-                    return .live
-                }
-                if !retrying && r.x2 != 0 { wakeIO() }
-                guard let check else {
-                    task.state = .io(.kevent(console: task.process.fs.pollConsole))
-                    task.retry = true
-                    return
-                }
-                task.timeout = nil
-                result = check
-            case 93, 209, 522, 545: // select, poll, pselect, ppoll
-                let mask = r.x8 == 522 ? r.x5 : r.x8 == 545 ? r.x3 : 0
-                if mask != 0 && !retrying {
-                    if let error = task.process.signals.suspend(mask) {
-                        task.complete(error, r)
-                        continue
-                    }
-                    if task.process.signals.ready {
-                        task.complete(.error(4), r)
-                        continue
-                    }
-                }
-                // A timer on a polled kqueue may wake the caller before
-                // its own deadline. Keep the original timeout across retries.
-                task.process.fs.pollTimer = nil
-                if !retrying { task.eventWait.pollEnd = nil }
-                task.process.fs.pollConsole = false
-                guard let check = IOWait.scan(r, fs: &task.process.fs, deadline: &task.eventWait.pollEnd,
-                                              now: clock_ticks(), hz: SystemInfo.frequency) else {
-                    task.timeout = task.eventWait.pollEnd
-                    if let due = task.process.fs.pollTimer { task.timeout = min(task.timeout ?? due, due) }
-                    task.state = .io(.select(console: task.process.fs.pollConsole))
-                    task.retry = true
-                    return
-                }
-                if mask != 0 { task.process.signals.resumeMask() }
-                if case .error(4) = check { task.process.signals.post(2) }
-                task.timeout = nil
-                result = check
-            #if FFCLOCK
-            case 241...243:
-                result = feedForward.call(r, uid: task.process.uid)
-            #endif
-            case 122, 140, 176, 233:
-                let previous = SystemInfo.wall
-                result = task.process.dispatch(r)
-                if !previous.sameMapping(as: SystemInfo.wall) {
-                    clockChanged(from: previous, step: r.x8 == 122 || r.x8 == 233)
-                }
-            case 240, 244:
-                var deadline: UInt64?
-                let error = SystemInfo.sleepError(r) { deadline = $0; return 1 }
-                if let deadline {
-                    task.state = .timer(deadline)
-                    return
-                }
-                result = error == 0 || r.x8 == 244 ? .value(error) : .error(error)
-            case 321, 331: // yield, sched_yield
-                task.realtimeOrder = 0
-                yielded = true
-                let reply = ResultCode.value(0)
-                #if ABI_OBSERVE
-                trace.complete(r.x8, reply)
-                #endif
-                reply.apply(to: &task.frame)
-                return
-            default:
-                let transfer: ResultCode
-                if let slot = task.blockedIO {
-                    var request = r
-                    if task.pipeWritten != 0 {
-                        request.x1 += task.pipeWritten
-                        request.x2 -= task.pipeWritten
-                    }
-                    transfer = task.process.fs.resumeIO(slot, request, uid: task.process.uid, pid: task.process.pid)
-                } else {
-                    transfer = task.process.dispatch(r)
-                }
-                // A blocking pipe write may span several ring fills. Keep
-                // the original frame and an open-file reference while the
-                // reader drains each prefix. Never replay committed bytes.
-                if r.x8 == 4, case .value(let n) = transfer, n != 0, n < r.x2 - task.pipeWritten,
-                   task.process.fs.waitingOnPipe(r, held: task.blockedIO),
-                   task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
-                    task.pipeWritten += n
-                    if let endpoint = task.process.fs.pipePeerToWake(r, held: task.blockedIO) {
-                        wakePipe(endpoint)
-                    } else { wakeIO() }
-                    task.state = .io(.write)
-                    task.retry = true
-                    return
-                }
-                if r.x8 == 50, case .value = transfer {
-                    // The current slot is out of the table during dispatch.
-                    for i in 0..<slots.count where slots[i]?.task.process.session == task.process.session {
-                        slots[i]?.task.process.loginName = task.process.loginName
-                    }
-                }
-                if r.x8 == 416, case .value = transfer, r.x1 != 0, peerBound > 0,
-                   task.process.signals.ignored(r.x0) {
-                    for i in 0..<peerBound where threads[i]?.record.pid == task.process.pid {
-                        threads[i]?.record.pending.remove(r.x0)
-                    }
-                }
-                if Filesystem.takeNotificationWake() { wakeIO() }
-                if case .error(35) = transfer,
-                   task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
-                    if task.process.fs.waitingOnPipe(r, held: task.blockedIO) {
-                        task.state = .io(r.x8 == 3 || r.x8 == 120 ? .read : .write)
-                    } else {
-                        let console = task.blockedIO == nil && task.process.fs.waitingOnConsole(r)
-                        task.state = .io(console ? .console : nil)
-                    }
-                    task.retry = true
-                    return
-                }
-                if task.pipeWritten == 0 {
-                    result = transfer
-                } else {
-                    // FreeBSD pipe_write suppresses EPIPE after progress,
-                    // but still reports a bad user address.
-                    switch transfer {
-                    case .value(let n): result = .value(task.pipeWritten + n)
-                    case .error(32), .error(35): result = .value(task.pipeWritten)
-                    default: result = transfer
-                    }
-                    task.pipeWritten = 0
-                }
-                if case .error(32) = result {
-                    let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
-                                   (r.x8 == 28 && r.x2 & 0x20000 != 0) // MSG_NOSIGNAL
-                    #if NETWORK
-                    if !noSignal && !task.process.fs.suppressesSignal(r.x0, held: task.blockedIO) { task.process.signals.post(13) }
-                    #else
-                    if !noSignal { task.process.signals.post(13) }
-                    #endif
-                }
-                if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
-                let pipePeer: Int?
-                if case .value(let n) = result, n > 0 {
-                    pipePeer = task.process.fs.pipePeerToWake(r, held: task.blockedIO)
-                } else { pipePeer = nil }
-                if let slot = task.blockedIO {
-                    Filesystem.releaseIO(slot)
-                    task.blockedIO = nil
-                }
-                if retrying { task.timeout = nil }
-                switch r.x8 {
-                case 54:
-                    if r.x1 == 0x8004_667e { wakeIO() } // FIONBIO
-                    if r.x1 == 0x8008_7467 { terminalEvents(&task) }
-                    if (0x802c_7414...0x802c_7416).contains(r.x1) { wakeIO() }
-                case 105:
-                    let level = r.x1 & 0xffff_ffff, option = r.x2 & 0xffff_ffff
-                    // SO_RCVBUF can unblock a sender. Clearing TCP_NOPUSH
-                    // can make a partial segment visible to a reader.
-                    if case .value = result,
-                       (level == 0xffff && option == 0x1002) || (level == 6 && option == 4) { wakeIO() }
-                case 4, 121:
-                    terminalEvents(&task)
-                    if let pipePeer { wakePipe(pipePeer) } else { wakeIO() }
-                case 3, 120:
-                    if let pipePeer { wakePipe(pipePeer) } else { wakeIO() }
-                case 6, 56, 90, 92, 575:
-                    terminalEvents(&task)
-                    wakeIO()
-                case 27...30, 98, 131, 133, 134, 471...474, 539, 541, 587: wakeIO()
-                default: break
-                }
-            }
-            #if ABI_OBSERVE
-            trace.complete(r.x8, result)
-            #endif
-            #if ABI_GAPS
-            if case .error(let code) = result { task.process.info.observe(r.x8, code) }
-            #endif
-            task.complete(result, r)
-            // A successful small read nominates its descriptor for the next
-            // SMP round. Do not inspect the vnode on every read:
-            // the serial one-process loop would pay that cost without ever
-            // submitting a worker. A mutable file gets one optimistic round
-            // and then cools normally. The boot CPU validates the live fd,
-            // rights and backing before every actual submission. A native
-            // UFS ticket carries a frozen BSP copy, not a live vnode.
-            if SMP.userCount <= 1 {
-                task.cpu.preadHint = nil
+                entry = Entry(exit: exit, user: user, saved: resolvingPending)
             } else {
-                #if FULL_BASE
-                if r.x8 == 551, case .value = result,
-                   r.x0 < UInt64(DescriptorCapacity.perProcess) {
-                    let tagged = r.x0 | SMP.fstatTag
-                    if task.cpu.preadHint != tagged {
-                        task.cpu.preadHint = tagged
-                        task.noteUserWork(true)
-                    }
-                } else if r.x8 == 475, case .value = result,
-                   r.x0 < UInt64(DescriptorCapacity.perProcess) {
-                    if task.cpu.preadHint != r.x0 {
-                        task.cpu.preadHint = r.x0
-                        task.noteUserWork(true)
-                    }
-                } else if r.x8 == 3,
-                          r.x2 > 0 && r.x2 <= 256,
-                          case .value(let bytes) = result, bytes > 0,
-                          r.x0 < UInt64(DescriptorCapacity.perProcess) {
-                    let tagged = r.x0 | SMP.sequentialReadTag
-                    if task.cpu.preadHint != tagged {
-                        task.cpu.preadHint = tagged
-                        task.noteUserWork(true)
-                    }
-                } else {
-                    task.cpu.preadHint = nil
-                }
-                #else
-                if r.x8 == 551, case .value = result,
-                   r.x0 < UInt64(DescriptorCapacity.perProcess) {
-                    let tagged = r.x0 | SMP.fstatTag
-                    if task.cpu.preadHint != tagged {
-                        task.cpu.preadHint = tagged
-                        task.noteUserWork(true)
-                    }
-                } else if r.x8 == 475, case .value = result {
-                    if task.cpu.preadHint != r.x0 {
-                        task.cpu.preadHint = r.x0
-                        task.noteUserWork(true)
-                    }
-                } else {
-                    task.cpu.preadHint = nil
-                }
-                #endif
+                // A blocked or traced call resumes on its original CPU.
+                // Its arguments were already decoded at the first trap.
+                entry = Entry(exit: nil, user: 0, saved: true)
             }
-            // A process resuming a blocked read may enter a long compute
-            // phase immediately, as with workers released through a pipe.
-            // Give it a bounded AP chance after the deferred read completes.
-            if retrying && r.x8 == 3, case .value = result {
-                task.cpu.shortCalls = 0
-                task.cpu.workerHint = true
+            let outcome: Outcome
+            if task.cpu.trapCPU == 0 {
+                outcome = handleEntry(entry, task: &task, aio: &aio, environment: &environment)
+            } else {
+                outcome = transfer(entry, task: &task, aio: &aio, environment: &environment)
             }
-            #if arch(arm64)
-            let clockBurstCall = r.x8 == 234 || r.x8 == 232
-            #else
-            let clockBurstCall = r.x8 == 234
-            #endif
-            if clockBurstCall && r.x0 & 0xffff_ffff == 4 && r.x1 != 0,
-               case .value(0) = result, !task.traced, task.traceMask == nil,
-               task.peers == 0, !hasRealtime, !task.lendingVM, task.borrowedVM == nil,
-               UserSpace.workerCanWriteTimespec(activeSlot, stackBytes: task.process.memory.stack,
-                                                at: r.x1) {
-                task.cpu.clockBurst = min(2, previousClockBurst + 1)
+            switch outcome {
+            case .again: continue
+            case .stop: return
+            case .yield: yielded = true; return
             }
-            if r.x8 == 327 || r.x8 == 329, case .value = result {
-                task.realtimeOrder = 0
-                if task.process.resources.scheduling.realtime { hasRealtime = true }
-                if hasRealtime { return }
-            }
-            if task.lendingVM { yielded = true; return }
-            // A pipe close can make many reads runnable at once. Finish
-            // their deferred copyouts before a short CPU-bound reader
-            // consumes its entire slice while every peer is ineligible.
-            if retrying && r.x8 == 3 && SMP.userCount > 1 && !hasRealtime {
-                for i in 0..<slots.count where slots[i]?.task.retry == true {
-                    if case .ready = slots[i]?.task.state, slots[i]?.task.frame.x8 == 3,
-                       slots[i]?.task.stopped == false { return }
+        }
+    }
+
+    private struct Entry {
+        let exit: UInt64?
+        let user: UInt64
+        let saved: Bool
+    }
+
+    private enum Outcome: UInt64 { case again, stop, yield }
+
+    // The directory excludes the selected process for the entire slice.
+    // Transfer the four exclusive borrows together. The submitting CPU
+    // does not access their storage until the mailbox acquire at join.
+    // No pointer survives the nested scopes or is stored in a blocked call.
+    @unsafe private struct Handoff {
+        let scheduler: UnsafeMutablePointer<Scheduler>
+        let task: UnsafeMutablePointer<Task>
+        let aio: UnsafeMutablePointer<AsyncIO>
+        let environment: UnsafeMutablePointer<KernelEnvironment>
+        let owner: SMP.Execution
+        let entry: Entry
+    }
+
+    @inline(never)
+    private mutating func transfer(_ entry: Entry, task: inout Task, aio: inout AsyncIO,
+                                   environment: inout KernelEnvironment) -> Outcome {
+        let cpu = UInt64(task.cpu.trapCPU)
+        precondition(cpu > 0 && cpu < SMP.userCount)
+        let owner = SMP.unbind(0)
+        precondition(owner == task.execution)
+        let result = withUnsafeMutablePointer(to: &self) { scheduler in
+            withUnsafeMutablePointer(to: &task) { selected in
+                withUnsafeMutablePointer(to: &aio) { queue in
+                    withUnsafeMutablePointer(to: &environment) { env in
+                        var handoff = unsafe Handoff(scheduler: scheduler, task: selected, aio: queue,
+                                                     environment: env, owner: owner, entry: entry)
+                        return withUnsafePointer(to: &handoff) { pointer in
+                            SMP.releaseKernel()
+                            SMP.requireUnlocked()
+                            let start = clock_ticks()
+                            smp_submit(cpu, { address, id, _, _ in
+                                Scheduler.receive(address, id)
+                            }, UInt64(UInt(bitPattern: pointer)), cpu, 0, 0)
+                            let raw = smp_join(cpu)
+                            let waited = clock_ticks() &- start
+                            SMP.acquireKernel()
+                            unsafe SystemInfo.accounting.idle(waited)
+                            return Outcome(rawValue: raw)!
+                        }
+                    }
                 }
             }
         }
+        // Exec may have released a borrowed VM. Exit can have retired
+        // the whole table. Do not reinstall a dead slot.
+        if case .zombie = task.state {} else if task.execution.vmSlot != owner.vmSlot {
+            UserSpace.activate(task.execution.vmSlot)
+        }
+        SMP.bind(0, task.execution)
+        return result
+    }
+
+    private static func receive(_ address: UInt64, _ cpu: UInt64) -> UInt64 {
+        precondition(cpu == smp_cpu_id() && cpu != 0)
+        SMP.acquireKernel()
+        defer { SMP.releaseKernel() }
+        let start = clock_ticks()
+        let work = unsafe UnsafePointer<Handoff>(bitPattern: UInt(address))!.pointee
+        precondition(unsafe work.task.pointee.execution == work.owner)
+        let owner = unsafe work.owner
+        UserSpace.activate(owner.vmSlot)
+        SMP.bind(cpu, owner)
+        let outcome = unsafe work.scheduler.pointee.handleEntry(work.entry, task: &work.task.pointee,
+                                                                aio: &work.aio.pointee,
+                                                                environment: &work.environment.pointee)
+        let final = SMP.unbind(cpu)
+        precondition(unsafe final.identity == work.task.pointee.current.identity)
+        let elapsed = clock_ticks() &- start
+        if unsafe work.entry.exit == UInt64.max {
+            unsafe SystemInfo.accounting.interrupt(elapsed, on: Int(cpu))
+        } else {
+            unsafe SystemInfo.accounting.system(elapsed, on: Int(cpu))
+        }
+        return outcome.rawValue
+    }
+
+    // Trap decoding, indirect arguments, fault recovery and tracing all
+    // use the same activated VM as the production syscall handler.
+    @inline(never)
+    private mutating func handleEntry(_ entry: Entry, task: inout Task, aio: inout AsyncIO,
+                                      environment: inout KernelEnvironment) -> Outcome {
+        if let exit = entry.exit {
+            let interruptStart = exit == .max ? clock_ticks() : 0
+            let trap = Process.trap(&task.frame, esr: exit, isChild: task.process.pid != root + 1)
+            // Preserve the existing worker eligibility policy. A saved
+            // exit has already contributed its user interval at join.
+            let longUser = entry.user >= max(1, SystemInfo.frequency / 1000)
+            if !entry.saved {
+                if case .syscall = trap {
+                    switch task.frame.x8 {
+                    #if arch(arm64)
+                    case 20, 24, 25, 39, 43, 47, 116, 232, 234, 253, 581: task.noteUserWork(true)
+                    #else
+                    case 20, 24, 25, 39, 43, 47, 116, 232, 234, 253, 581: task.noteUserWork(true)
+                    #endif
+                    default: task.noteUserWork(longUser)
+                    }
+                } else if longUser { task.noteUserWork(true) }
+            }
+            switch trap {
+            case .syscall: break
+            #if ABI_OBSERVE
+            case .indirect(let number): trace.indirect(number)
+            #endif
+            case .preempt:
+                task.cpu.clockBurst = 0
+                unsafe TopMemory.events.interrupts &+= 1
+                if task.process.resources.scheduling.kind == .roundRobin { task.realtimeOrder = 0 }
+                task.process.resources.sample(task.frame.pc)
+                if task.cpu.trapCPU == 0 {
+                    unsafe SystemInfo.accounting.interrupt(clock_ticks() &- interruptStart, on: 0)
+                }
+                if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }
+                return .stop
+            case .retry:
+                task.cpu.clockBurst = 0
+                unsafe TopMemory.events.traps &+= 1
+                unsafe TopMemory.events.faults &+= 1
+                task.threadUsage.faults &+= 1
+                task.processUsage.faults &+= 1
+                // A resolved page fault consumes one step of this slice.
+                // Retry the store without rotating the entire run queue.
+                return .again
+            case .signal(let signal, let code, let address):
+                task.cpu.clockBurst = 0
+                unsafe TopMemory.events.traps &+= 1
+                if signal == 5 && code == 2 {
+                    // A debugger step is complete. A later PT_CONTINUE
+                    // must not inherit TF / SS and stop indefinitely.
+                    task.frame.pstate &= ~ChildTrace.stepMask
+                }
+                #if arch(x86_64)
+                let pageFault = exit & 255 == 14
+                #else
+                let pageFault = exit >> 26 == 0x24 || exit >> 26 == 0x20
+                #endif
+                if pageFault { unsafe TopMemory.events.faults &+= 1 }
+                if task.traced && signal == 5 {
+                    // A breakpoint or single-step trap is reported to
+                    // the debugger before the child's SIGTRAP action.
+                    // The debugger can suppress it or forward it on
+                    // PT_CONTINUE, exactly like a queued trace signal.
+                    var notice = SignalNotice()
+                    notice.code = code
+                    task.process.signals.traceNotice = notice
+                    traceStop(&task, flags: 0, signal: signal)
+                    return .stop
+                }
+                if let fatal = task.process.signals.fault(&task.frame, signal, code: code, address: address) {
+                    finish(&task, fatal)
+                    return .stop
+                }
+                task.caughtSignal()
+                return .again
+            }
+        }
+        return dispatchSyscall(&task, aio: &aio, environment: &environment)
+    }
+
+    @inline(never)
+    private mutating func dispatchSyscall(_ task: inout Task, aio: inout AsyncIO,
+                                          environment: inout KernelEnvironment) -> Outcome {
+        let activeSlot = Int(task.process.pid - 1)
+        let cpu = SMP.userCount == 1 ? 0 : smp_cpu_id()
+        precondition(cpu == UInt64(task.cpu.trapCPU))
+        let retrying = task.retry
+        // A blocked syscall can resume several times after one entry.
+        if task.debug.resumeEntry {
+            task.debug.resumeEntry = false
+        } else if !retrying {
+            unsafe TopMemory.events.syscalls &+= 1
+            if let mask = task.traceMask {
+                task.debug.begin(task.frame)
+                if mask & 2 != 0 {
+                    task.debug.resumeEntry = true
+                    traceStop(&task, flags: 4)
+                    return .stop
+                }
+            }
+        }
+        task.retry = false
+        let r = task.frame
+        if !retrying && r.x8 < 640 {
+            unsafe TopMemory.events.dispatched[Int(cpu)][Int(r.x8)] &+= 1
+        }
+        let previousClockBurst = task.cpu.clockBurst
+        task.cpu.clockBurst = 0
+        #if ABI_OBSERVE
+        if !retrying { trace.enter(r, root: task.process.uid == 0) }
+        #endif
+        let result: ResultCode
+        // Submit returns to user mode first. On the next entry, give
+        // aio_cancel and aio_error a chance to observe pending work.
+        if aio.pending && r.x8 != 316 && r.x8 != 317 {
+            aio.service(limit: task.process.resources.lockLimit)
+            wakeIO()
+        }
+        if task.process.jid != 0 && !Jails.permits(r) {
+            // FreeBSD disables global audit administration inside a jail.
+            let audit = r.x8 == 445 || r.x8 == 446 || r.x8 == 453
+            task.complete(.error(audit ? 78 : 1), r)
+            return .again
+        }
+        // A sleeping operation with a pinned open file already passed
+        // the check. Its original descriptor may now refer elsewhere.
+        if task.process.fs.capabilityMode || task.process.fs.hasLimits,
+           !retrying || (task.sending == nil && task.blockedIO == nil &&
+                         task.processWait == nil && task.process.fs.waitingFIFO == nil),
+           let denial = task.process.fs.capabilityDenial(r, pid: task.process.pid) {
+            #if ABI_OBSERVE
+            trace.complete(r.x8, denial)
+            #endif
+            task.complete(denial, r)
+            return .again
+        }
+        switch r.x8 {
+        case 26, 605:
+            result = cooperativeTrace(r, task: &task)
+        case 515...517, 533...537:
+            result = task.process.fs.capabilityCall(r)
+        case 338, 436, 506, 507, 508, 597, 598:
+            let attachable = !task.traced && task.peers == 0 && task.borrowedVM == nil &&
+                task.process.fs.fileGroup == 0 && !aio.pending
+            result = jails.call(r, process: &task.process, attachable: attachable)
+            if let jid = jails.removing { terminateJail(jid) }
+            wakeIO()
+        #if RACCT
+        case 525...529:
+            result = resourceControl(r, task: &task)
+        #endif
+        case 155:
+            result = nfs.call(r, fs: task.process.fs, uid: task.process.uid)
+        case 154: // nlm_syscall
+            if task.process.uid != 0 { result = .error(1) }
+            else {
+                #if NETWORK
+                let tid = task.tid
+                guard let rc = Network.lockService(r, tid: tid, now: clock_ticks(), timeout: &task.timeout) else {
+                    task.retry = true
+                    task.state = .io(nil)
+                    return .stop
+                }
+                task.timeout = nil
+                result = rc
+                #else
+                result = .error(22) // no local rpcbind or status monitor
+                #endif
+            }
+        case 576: // rpctls_syscall requires an outstanding kernel TLS upcall.
+            // Never interpret a caller's cookie as a pointer or a descriptor.
+            result = .error(1)
+        case 445, 446, 453:
+            result = trail.call(r, process: task.process)
+        case 45, 335:
+            let tid = task.tid
+            result = task.userTrace.call(r, process: task.process, tid: tid, name: task.threadName)
+        case 51: result = accounting.configure(r.x0, fs: task.process.fs, uid: task.process.uid)
+        case 393: // sendfile
+            let before = task.sending?.sent ?? 0
+            guard let reply = task.process.fs.sendFile(r, pending: &task.sending) else {
+                if task.sending?.sent != before { wakeIO() }
+                task.state = .io(nil)
+                task.retry = true
+                return .stop
+            }
+            result = reply
+            wakeIO()
+        case 255...257, 314...317, 359, 465, 543, 578, 579:
+            let reply = aio.call(r, fs: task.process.fs, deadline: &task.timeout,
+                                 limit: task.process.resources.lockLimit, now: clock_ticks(), hz: SystemInfo.frequency)
+            if r.x8 == 316 || r.x8 == 317 { aio.service(limit: task.process.resources.lockLimit) }
+            guard let reply else {
+                task.state = .io(nil)
+                task.retry = true
+                return .stop
+            }
+            task.timeout = nil
+            wakeIO()
+            result = reply
+        case 1:
+            task.exitValue = UInt32(truncatingIfNeeded: r.x0)
+            finish(&task, UInt16(r.x0 & 255) << 8)
+            return .stop
+        case 2, 66, 251, 518, 600:
+            result = fork(&task)
+        #if arch(x86_64)
+        case 229: // freebsd7_shmctl
+            fallthrough
+        #endif
+        case 228, 230, 231, 512:
+            result = sharedMemory.call(r, process: &task.process, views: &task.attachments)
+        #if arch(x86_64)
+        case 170, 224: // COMPAT_FREEBSD7
+            fallthrough
+        #endif
+        case 225...227, 511:
+            switch messages.call(r, pid: task.process.pid, uid: task.process.uid,
+                                 groups: task.process.credentials.groups, retry: task.messageWait) {
+            case .sleep(let wait):
+                task.messageWait = wait
+                task.state = .message
+                task.retry = true
+                return .stop
+            case .done(let value): result = value
+            case .changed(let value):
+                wakeMessages()
+                result = value
+            }
+            task.messageWait = nil
+        case 117: result = task.getUsage(r)
+        case 589: result = limitUsage(r, current: task)
+        case 7, 532:
+            guard let status = wait(&task) else {
+                task.state = .waiting
+                task.retry = true
+                return .stop
+            }
+            result = status
+        case 581: result = .value(cpu) // sched_getcpu
+        case 484...488, 561, 562: result = cpuSet(r, &task)
+        case 584: result = task.barrier.call(r)
+        case 519, 520:
+            result = descriptorOperation(r, &task)
+        case 603, 604:
+            if task.process.fs.fileGroup != 0 { publishFiles(task) }
+            result = openOrDuplicate(r, &task)
+        case 601:
+            guard let reply = descriptorWait(r, &task) else {
+                task.state = .waiting
+                task.retry = true
+                return .stop
+            }
+            if let index = task.processWait {
+                Filesystem.releaseProcess(index)
+                task.processWait = nil
+            }
+            result = reply
+        case 592: result = task.extended.control(r)
+        case 390: result = environment.call(r, uid: task.process.uid)
+        case 392: result = uuids.generate(r.x0, count: r.x1 & 0xffff_ffff)
+        #if arch(x86_64)
+        case 169, 220:
+            fallthrough
+        #endif
+        case 221, 222, 510:
+            let reply = Filesystem.systemV { bank in
+                bank.call(r, pid: task.process.pid, tid: task.tid, uid: task.process.uid,
+                          groups: task.process.credentials.groups, retry: retrying)
+            }
+            guard let reply else {
+                task.state = .sysv(Filesystem.systemV { $0.revision })
+                task.retry = true
+                return .stop
+            }
+            result = reply
+        case 457...462:
+            let tid = task.tid
+            var timeoutError: UInt64?
+            if retrying {
+                if let end = task.timeout, clock_ticks() >= end { timeoutError = 60 }
+            } else if (r.x8 == 459 || r.x8 == 460) && r.x4 != 0 {
+                // FreeBSD copies the optional absolute CLOCK_REALTIME
+                // deadline up front but checks its value only on sleep.
+                var sleep = r
+                sleep.x8 = 244
+                sleep.x0 = 0
+                sleep.x1 = 1
+                sleep.x2 = r.x4
+                let error = SystemInfo.sleepError(sleep) { task.timeout = $0; return 1 }
+                if error == 14 { result = .error(error); break }
+                if error != 0 { timeoutError = error }
+                else if task.timeout == nil { timeoutError = 60 }
+            }
+            let pid = task.process.pid, uid = task.process.uid
+            let outcome = task.process.fs.messageQueue(r, pid: pid, tid: tid, uid: uid,
+                                                        retry: retrying, timeoutError: timeoutError)
+            switch outcome {
+            case .sleep(let version):
+                task.state = .mq(version)
+                task.retry = true
+                return .stop
+            case .done(let value): result = value
+            case .changed(let value, let notice):
+                if let notice { notifyQueue(notice, current: &task) }
+                wakeIO()
+                result = value
+            }
+            task.timeout = nil
+        case 400...408, 441:
+            var deadline: UInt64?
+            if r.x8 == 441 && r.x1 != 0 {
+                // Validate CLOCK_REALTIME abstime before resolving the
+                // descriptor. A ready token wins over an expired timeout.
+                var sleep = r
+                sleep.x8 = 244
+                sleep.x0 = 0
+                sleep.x1 = 1
+                sleep.x2 = r.x1
+                deadline = 0
+                let error = SystemInfo.sleepError(sleep) { deadline = $0; return 1 }
+                if error != 0 { result = .error(error); break }
+            }
+            let uid = task.process.uid
+            switch task.process.fs.semaphore(r, uid: uid, expired: deadline == 0) {
+            case .done(let status): result = status
+            case .posted(let i):
+                signalSemaphore(i)
+                result = .value(0)
+            case .block(let i):
+                task.state = .semaphore(i)
+                task.timeout = deadline
+                return .stop
+            }
+        case 431: // thr_exit, publish the join word before waking libthr
+            if r.x0 != 0 && ThreadStart.store(1, at: r.x0) {
+                _ = wake(task.process.pid, UserMutex.Key(r.x0), .max)
+            }
+            for i in 0..<peerBound where threads[i]?.record.pid == task.process.pid {
+                _ = SMP.unbind(cpu)
+                threads.select(i, in: &task)
+                threads.remove(i)
+                SMP.bind(cpu, task.execution)
+                task.peers -= 1
+                trimPeers()
+                return .stop
+            }
+            finish(&task, 0)
+            return .stop
+        case 432:
+            result = ThreadStart.store(SMP.current.tid, at: r.x0) ? .value(0) : .error(14)
+        case 464: result = setThreadName(r, &task)
+        case 166, 466: result = rtprio(r, &task)
+        case 328, 330: result = schedulingQuery(r, task)
+        case 430, 455:
+            result = startThread(&task)
+        case 454:
+            let pid = task.process.pid, tid = task.tid
+            guard let status = task.umtx.call(r, tid: tid, wake: { key, count in
+                wake(pid, key, count)
+            }) else {
+                task.state = .umtx
+                task.timeout = task.umtx.deadline
+                task.retry = true
+                return .stop
+            }
+            task.timeout = nil
+            result = status
+        case 442: // thr_suspend
+            // Validate the interval before consuming an earlier thr_wake.
+            if r.x0 != 0 {
+                guard let valid = UserSpace.read(r.x0, 16, {
+                    $0.littleWord(at: 0) <= Int64.max && $0.littleWord(at: 8) < 1_000_000_000
+                }) else { result = .error(14); break }
+                guard valid else { result = .error(22); break }
+            }
+            if task.wakePending {
+                task.wakePending = false
+                result = .value(0)
+            } else {
+                if r.x0 != 0 {
+                    var sleep = r
+                    sleep.x8 = 240
+                    let error = SystemInfo.sleepError(sleep) { task.timeout = $0; return 1 }
+                    guard let deadline = task.timeout, deadline > clock_ticks() else {
+                        task.timeout = nil
+                        task.complete(.error(error == 0 ? 60 : error), r)
+                        return .again
+                    }
+                }
+                task.state = .parked
+                return .stop
+            }
+        case 443: result = wakeThread(r.x0, &task)
+        case 433, 481: result = signalThread(r, &task)
+        case 456 where r.x1 & 0x8000_0000 != 0: // __SIGQUEUE_TID
+            let id = Int32(truncatingIfNeeded: r.x0)
+            let signal = r.x1 & 0x7fff_ffff
+            guard id > 0 && signal <= 128 else { result = .error(22); break }
+            let notice = SignalNotice(SignalNotice.queued, from: task.process, value: r.x2)
+            result = send(signal, to: UInt64(id), in: &task, from: task.tid, notice: notice)
+        case 37, 456: result = kill(r, &task.process)
+        case 463:
+            let signal = Self.abortSignal(r, pid: task.process.pid)
+            finish(&task, signal)
+            return .stop
+        case 588:
+            if task.process.fs.fileGroup != 0 { publishFiles(task) }
+            result = compare(r, caller: task.process)
+        case 345, 346, 429: // sigtimedwait, sigwaitinfo, sigwait
+            guard let outcome = task.process.signals.wait(r, set: &task.waitingSignals,
+                                                          deadline: &task.timeout) else {
+                task.state = .signalWait
+                task.retry = true
+                return .stop
+            }
+            task.waitingSignals = nil
+            task.timeout = nil
+            // POSIX sigwait returns an error number, including EINTR
+            // for libc's cancellation and restart wrapper.
+            if r.x8 == 429, case .error(let code) = outcome { result = .value(code) }
+            else { result = outcome }
+        case 341: // sigsuspend
+            if let error = task.process.signals.suspend(r.x0) { result = error }
+            else if task.process.signals.ready { result = .error(4) }
+            else {
+                task.state = .suspended
+                return .stop
+            }
+        case 417, 421...423: // sigreturn, getcontext, setcontext, swapcontext
+            if let reply = task.process.signals.context(&task.frame) {
+                #if ABI_OBSERVE
+                trace.complete(r.x8, reply)
+                #endif
+                task.complete(reply, r)
+            } else if task.traced { task.debug.restoredFrame = true }
+            return .again
+        #if MAC_BIBA
+        case 384, 409:
+            let subject = task.process.credentials.groups.biba
+            switch MACLabel.copyIn(r.x8 == 384 ? r.x0 : r.x1) {
+            case .invalid(let error): result = .error(error)
+            case .request(let input):
+                let pid = r.x0 & 0xffff_ffff
+                if r.x8 == 384 || pid == task.process.pid {
+                    result = Biba.output(input, subject.effective, subject.bounds)
+                } else if pid > 0, pid <= slots.count, let target = slots[Int(pid - 1)]?.task,
+                          task.process.jid == 0 || task.process.jid == target.process.jid {
+                    let other = target.process.credentials.groups.biba
+                    if case .zombie = target.state { result = .error(3) }
+                    else if !other.effective.dominates(subject.effective) { result = .error(3) }
+                    else { result = Biba.output(input, other.effective, other.bounds) }
+                } else { result = .error(3) }
+            }
+        case 386...389, 410, 411:
+            result = task.process.fs.macVnode(r, uid: task.process.uid)
+        case 394: result = MACLabel.invoke(r)
+        #else
+        case 384, 386...389, 394, 409...411:
+            result = MACLabel.call(r, descriptor: { task.process.fs.hasDescriptor($0) }) { pid in
+                if pid == task.process.pid { return true }
+                guard pid > 0, pid <= slots.count,
+                      let target = slots[Int(pid - 1)]?.task else { return false }
+                if case .zombie = target.state { return false }
+                return true
+            }
+        #endif
+        case 59, 415, 492: // execve, __mac_execve, fexecve
+            saveMap(task)
+            let slot = task.borrowedVM == nil ? nil : Int(task.process.pid) - 1
+            let group = task.process.fs.fileGroup
+            if group != 0 { publishFiles(task) }
+            if let failure = task.process.exec(&task.frame, freshSlot: slot) {
+                // Even a partially built image must leave the borrowed
+                // VM intact. libc writes the exec error there before exit.
+                if let owner = task.borrowedVM, let slot {
+                    UserSpace.activate(owner)
+                    UserSpace.resetProcess(slot)
+                }
+                task.complete(failure, r)
+            } else {
+                if group != 0 { leaveFiles(task.process.pid, group: group) }
+                detachMap(&task)
+                #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
+                let parent = task.process.ppid
+                let login = parent > 0 && parent <= slots.count &&
+                    slots[Int(parent - 1)]?.task.process.info.named("login") == true
+                if task.process.uid == 0 && login && task.process.info.named("sh") &&
+                   task.process.fs.controllingTTY != nil && !task.desktopSession {
+                    task.desktopSession = true
+                    Display.rootSession(true)
+                }
+                #endif
+                discardThreads(&task)
+                #if arch(x86_64)
+                task.debug.clearDBRegsOnExec()
+                #endif
+                _ = SMP.unbind(cpu)
+                task.current = task.current.exec(Task.initialTID(task.process.pid))
+                SMP.bind(cpu, task.execution)
+                task.threadName = nil
+                task.wakePending = false
+                task.extended = ExtendedError()
+                task.cpu.workerHint = true
+                task.cpu.shortCalls = 0
+                task.enforceOnExec = false
+                task.barrier = MemoryBarrier()
+                task.process.resources.stopProfiling()
+                aio.discard()
+                task.execed = true
+                terminalEvents(&task)
+                wakeIO()
+                if let mask = task.traceMask, mask & 5 != 0 {
+                    task.debug.executing = false
+                    traceStop(&task, flags: 0x18) // PL_FLAG_EXEC | PL_FLAG_SCX
+                    return .stop
+                }
+            }
+            return .again
+        case 75 where r.x2 & 0xffff_ffff == 10, 544 where r.x2 & 0xffff_ffff == 1:
+            result = protect(r, current: &task)
+        case 544 where (2...6).contains(r.x2 & 0xffff_ffff): result = reapControl(r, &task)
+        case 544 where r.x2 & 0xffff_ffff == 13: result = aslrControl(r, current: &task)
+        case 544 where r.x2 & 0xffff_ffff == 14: result = aslrStatus(r, current: task)
+        case 544: result = task.procctl(r)
+        case 232:
+            // Realtime clocks do not consult task CPU usage. Keep their
+            // serial fallback out of the process-clock dispatcher as well.
+            switch r.x0 & 0xffff_ffff {
+            case 0, 9, 10, 13:
+                result = SystemInfo.call(r, uid: task.process.uid) ?? .error(78)
+            default:
+                result = cpuClock(r, current: task) ?? task.process.dispatch(r)
+            }
+        case 234, 247:
+            result = cpuClock(r, current: task) ?? task.process.dispatch(r)
+        case 235...239:
+            result = task.process.signals.timers.call(r)
+            if r.x8 == 236, case .value = result {
+                let id = UInt32(truncatingIfNeeded: r.x0)
+                if !task.process.signals.updateTimer(id, extra: nil) {
+                    _ = updatePeerTimer(task.process.pid, id, extra: nil)
+                }
+            }
+            if task.process.signals.timers.active != 0 { armed |= 1 << (task.process.pid - 1) }
+        case 83, 86:
+            let hz = SystemInfo.frequency
+            switch UInt32(truncatingIfNeeded: r.x0) {
+            case 0:
+                result = task.alarm.call(r, now: clock_ticks(), hz: hz)
+                let bit: UInt64 = 1 << (task.process.pid - 1)
+                if task.alarm.deadline != nil || task.process.signals.timers.active != 0 { armed |= bit }
+                else { armed &= ~bit }
+            case 1: result = task.virtualAlarm.call(r, now: task.processUsage.user, hz: hz)
+            case 2:
+                let cpu = task.processUsage.user &+ task.processUsage.system
+                result = task.profileAlarm.call(r, now: cpu, hz: hz)
+            default: result = .error(22)
+            }
+        case 82, 207, 310:
+            result = groupCall(r, &task.process)
+        case 165:
+            result = Process.sysarch(&task.frame)
+        case 202, 570:
+            sampleVMTotal(r, current: task)
+            if task.process.fs.fileGroup != 0 { publishFiles(task) }
+            if let reply = processInfo(r, current: task) { result = reply }
+            else if task.process.jid != 0 { result = jails.sysctl(r, jid: task.process.jid) }
+            else { result = task.process.dispatch(r) }
+        case 560: // kevent, consume changes only on the initial syscall
+            let pid = task.process.pid, jid = task.process.jid
+            let restricted = task.process.fs.capabilityMode
+            if r.x2 != 0 { task.process.signals.kqueueOwner = pid }
+            let check = task.process.fs.kevent(r, wait: &task.eventWait, wakeAt: &task.timeout,
+                                               retry: retrying, now: clock_ticks(), hz: SystemInfo.frequency,
+                                               owner: pid) { id in
+                if restricted { return .restricted }
+                if id == pid { return .live }
+                guard id > 0, id <= slots.count, let target = slots[Int(id) - 1]?.task,
+                      jid == 0 || jid == target.process.jid else { return .missing }
+                if case .zombie(let status) = target.state { return .exited(status) }
+                return .live
+            }
+            if !retrying && r.x2 != 0 { wakeIO() }
+            guard let check else {
+                task.state = .io(.kevent(console: task.process.fs.pollConsole))
+                task.retry = true
+                return .stop
+            }
+            task.timeout = nil
+            result = check
+        case 93, 209, 522, 545: // select, poll, pselect, ppoll
+            let mask = r.x8 == 522 ? r.x5 : r.x8 == 545 ? r.x3 : 0
+            if mask != 0 && !retrying {
+                if let error = task.process.signals.suspend(mask) {
+                    task.complete(error, r)
+                    return .again
+                }
+                if task.process.signals.ready {
+                    task.complete(.error(4), r)
+                    return .again
+                }
+            }
+            // A timer on a polled kqueue may wake the caller before
+            // its own deadline. Keep the original timeout across retries.
+            task.process.fs.pollTimer = nil
+            if !retrying { task.eventWait.pollEnd = nil }
+            task.process.fs.pollConsole = false
+            guard let check = IOWait.scan(r, fs: &task.process.fs, deadline: &task.eventWait.pollEnd,
+                                          now: clock_ticks(), hz: SystemInfo.frequency) else {
+                task.timeout = task.eventWait.pollEnd
+                if let due = task.process.fs.pollTimer { task.timeout = min(task.timeout ?? due, due) }
+                task.state = .io(.select(console: task.process.fs.pollConsole))
+                task.retry = true
+                return .stop
+            }
+            if mask != 0 { task.process.signals.resumeMask() }
+            if case .error(4) = check { task.process.signals.post(2) }
+            task.timeout = nil
+            result = check
+        #if FFCLOCK
+        case 241...243:
+            result = feedForward.call(r, uid: task.process.uid)
+        #endif
+        case 122, 140, 176, 233:
+            let previous = SystemInfo.wall
+            result = task.process.dispatch(r)
+            if !previous.sameMapping(as: SystemInfo.wall) {
+                clockChanged(from: previous, step: r.x8 == 122 || r.x8 == 233)
+            }
+        case 240, 244:
+            var deadline: UInt64?
+            let error = SystemInfo.sleepError(r) { deadline = $0; return 1 }
+            if let deadline {
+                task.state = .timer(deadline)
+                return .stop
+            }
+            result = error == 0 || r.x8 == 244 ? .value(error) : .error(error)
+        case 321, 331: // yield, sched_yield
+            task.realtimeOrder = 0
+            let reply = ResultCode.value(0)
+            #if ABI_OBSERVE
+            trace.complete(r.x8, reply)
+            #endif
+            reply.apply(to: &task.frame)
+            return .yield
+        default:
+            let transfer: ResultCode
+            if let slot = task.blockedIO {
+                var request = r
+                if task.pipeWritten != 0 {
+                    request.x1 += task.pipeWritten
+                    request.x2 -= task.pipeWritten
+                }
+                transfer = task.process.fs.resumeIO(slot, request, uid: task.process.uid, pid: task.process.pid)
+            } else {
+                transfer = task.process.dispatch(r)
+            }
+            // A blocking pipe write may span several ring fills. Keep
+            // the original frame and an open-file reference while the
+            // reader drains each prefix. Never replay committed bytes.
+            if r.x8 == 4, case .value(let n) = transfer, n != 0, n < r.x2 - task.pipeWritten,
+               task.process.fs.waitingOnPipe(r, held: task.blockedIO),
+               task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
+                task.pipeWritten += n
+                if let endpoint = task.process.fs.pipePeerToWake(r, held: task.blockedIO) {
+                    wakePipe(endpoint)
+                } else { wakeIO() }
+                task.state = .io(.write)
+                task.retry = true
+                return .stop
+            }
+            if r.x8 == 50, case .value = transfer {
+                // The current slot is out of the table during dispatch.
+                for i in 0..<slots.count where slots[i]?.task.process.session == task.process.session {
+                    slots[i]?.task.process.loginName = task.process.loginName
+                }
+            }
+            if r.x8 == 416, case .value = transfer, r.x1 != 0, peerBound > 0,
+               task.process.signals.ignored(r.x0) {
+                for i in 0..<peerBound where threads[i]?.record.pid == task.process.pid {
+                    threads[i]?.record.pending.remove(r.x0)
+                }
+            }
+            if Filesystem.takeNotificationWake() { wakeIO() }
+            if case .error(35) = transfer,
+               task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
+                if task.process.fs.waitingOnPipe(r, held: task.blockedIO) {
+                    task.state = .io(r.x8 == 3 || r.x8 == 120 ? .read : .write)
+                } else {
+                    let console = task.blockedIO == nil && task.process.fs.waitingOnConsole(r)
+                    task.state = .io(console ? .console : nil)
+                }
+                task.retry = true
+                return .stop
+            }
+            if task.pipeWritten == 0 {
+                result = transfer
+            } else {
+                // FreeBSD pipe_write suppresses EPIPE after progress,
+                // but still reports a bad user address.
+                switch transfer {
+                case .value(let n): result = .value(task.pipeWritten + n)
+                case .error(32), .error(35): result = .value(task.pipeWritten)
+                default: result = transfer
+                }
+                task.pipeWritten = 0
+            }
+            if case .error(32) = result {
+                let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
+                               (r.x8 == 28 && r.x2 & 0x20000 != 0) // MSG_NOSIGNAL
+                #if NETWORK
+                if !noSignal && !task.process.fs.suppressesSignal(r.x0, held: task.blockedIO) { task.process.signals.post(13) }
+                #else
+                if !noSignal { task.process.signals.post(13) }
+                #endif
+            }
+            if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
+            let pipePeer: Int?
+            if case .value(let n) = result, n > 0 {
+                pipePeer = task.process.fs.pipePeerToWake(r, held: task.blockedIO)
+            } else { pipePeer = nil }
+            if let slot = task.blockedIO {
+                Filesystem.releaseIO(slot)
+                task.blockedIO = nil
+            }
+            if retrying { task.timeout = nil }
+            switch r.x8 {
+            case 54:
+                if r.x1 == 0x8004_667e { wakeIO() } // FIONBIO
+                if r.x1 == 0x8008_7467 { terminalEvents(&task) }
+                if (0x802c_7414...0x802c_7416).contains(r.x1) { wakeIO() }
+            case 105:
+                let level = r.x1 & 0xffff_ffff, option = r.x2 & 0xffff_ffff
+                // SO_RCVBUF can unblock a sender. Clearing TCP_NOPUSH
+                // can make a partial segment visible to a reader.
+                if case .value = result,
+                   (level == 0xffff && option == 0x1002) || (level == 6 && option == 4) { wakeIO() }
+            case 4, 121:
+                terminalEvents(&task)
+                if let pipePeer { wakePipe(pipePeer) } else { wakeIO() }
+            case 3, 120:
+                if let pipePeer { wakePipe(pipePeer) } else { wakeIO() }
+            case 6, 56, 90, 92, 575:
+                terminalEvents(&task)
+                wakeIO()
+            case 27...30, 98, 131, 133, 134, 471...474, 539, 541, 587: wakeIO()
+            default: break
+            }
+        }
+        #if ABI_OBSERVE
+        trace.complete(r.x8, result)
+        #endif
+        #if ABI_GAPS
+        if case .error(let code) = result { task.process.info.observe(r.x8, code) }
+        #endif
+        task.complete(result, r)
+        // A successful small read nominates its descriptor for the next
+        // SMP round. Do not inspect the vnode on every read:
+        // the serial one-process loop would pay that cost without ever
+        // submitting a worker. A mutable file gets one optimistic round
+        // and then cools normally. The boot CPU validates the live fd,
+        // rights and backing before every actual submission. A native
+        // UFS ticket carries a frozen BSP copy, not a live vnode.
+        if SMP.userCount <= 1 {
+            task.cpu.preadHint = nil
+        } else {
+            #if FULL_BASE
+            if r.x8 == 551, case .value = result,
+               r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                let tagged = r.x0 | SMP.fstatTag
+                if task.cpu.preadHint != tagged {
+                    task.cpu.preadHint = tagged
+                    task.noteUserWork(true)
+                }
+            } else if r.x8 == 475, case .value = result,
+               r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                if task.cpu.preadHint != r.x0 {
+                    task.cpu.preadHint = r.x0
+                    task.noteUserWork(true)
+                }
+            } else if r.x8 == 3,
+                      r.x2 > 0 && r.x2 <= 256,
+                      case .value(let bytes) = result, bytes > 0,
+                      r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                let tagged = r.x0 | SMP.sequentialReadTag
+                if task.cpu.preadHint != tagged {
+                    task.cpu.preadHint = tagged
+                    task.noteUserWork(true)
+                }
+            } else {
+                task.cpu.preadHint = nil
+            }
+            #else
+            if r.x8 == 551, case .value = result,
+               r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                let tagged = r.x0 | SMP.fstatTag
+                if task.cpu.preadHint != tagged {
+                    task.cpu.preadHint = tagged
+                    task.noteUserWork(true)
+                }
+            } else if r.x8 == 475, case .value = result {
+                if task.cpu.preadHint != r.x0 {
+                    task.cpu.preadHint = r.x0
+                    task.noteUserWork(true)
+                }
+            } else {
+                task.cpu.preadHint = nil
+            }
+            #endif
+        }
+        // A process resuming a blocked read may enter a long compute
+        // phase immediately, as with workers released through a pipe.
+        // Give it a bounded AP chance after the deferred read completes.
+        if retrying && r.x8 == 3, case .value = result {
+            task.cpu.shortCalls = 0
+            task.cpu.workerHint = true
+        }
+        #if arch(arm64)
+        let clockBurstCall = r.x8 == 234 || r.x8 == 232
+        #else
+        let clockBurstCall = r.x8 == 234
+        #endif
+        if clockBurstCall && r.x0 & 0xffff_ffff == 4 && r.x1 != 0,
+           case .value(0) = result, !task.traced, task.traceMask == nil,
+           task.peers == 0, !hasRealtime, !task.lendingVM, task.borrowedVM == nil,
+           UserSpace.workerCanWriteTimespec(activeSlot, stackBytes: task.process.memory.stack,
+                                            at: r.x1) {
+            task.cpu.clockBurst = min(2, previousClockBurst + 1)
+        }
+        if r.x8 == 327 || r.x8 == 329, case .value = result {
+            task.realtimeOrder = 0
+            if task.process.resources.scheduling.realtime { hasRealtime = true }
+            if hasRealtime { return .stop }
+        }
+        if task.lendingVM { return .yield }
+        // A pipe close can make many reads runnable at once. Finish
+        // their deferred copyouts before a short CPU-bound reader
+        // consumes its entire slice while every peer is ineligible.
+        if retrying && r.x8 == 3 && SMP.userCount > 1 && !hasRealtime {
+            for i in 0..<slots.count where slots[i]?.task.retry == true {
+                if case .ready = slots[i]?.task.state, slots[i]?.task.frame.x8 == 3,
+                   slots[i]?.task.stopped == false { return .stop }
+            }
+        }
+        return .again
     }
 
     // Only pay for the real-time scan while at least one such thread

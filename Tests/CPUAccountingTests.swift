@@ -20,6 +20,9 @@ struct CPUAccountingTests {
         let worker = parallel.counters(now: 2000, frequency: 1000, cpus: 2,
                                        aggregate: false)
         precondition(worker[5] == 127 && worker[7] == 63 && worker[9] == 63)
+        parallel.interrupt(250, on: 1)
+        let charged = parallel.counters(now: 2000, frequency: 1000, cpus: 2, aggregate: false)
+        precondition(charged[3] == 0 && charged[7] == 63 && charged[8] == 31 && charged[9] == 31)
         precondition(sum[4] == 1016)
         cpu.update(4999, frequency: 1000, runnable: 2)
         precondition(cpu.load[0] == 0)
