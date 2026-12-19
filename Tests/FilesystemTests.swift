@@ -254,6 +254,9 @@ struct FSTests {
         let path = Array("/tmp/worker-description".utf8) + [0]
         UserSpace.memory.replaceSubrange(1..<(1 + path.count), with: path)
         precondition(fs.call(frame(5, 1, 0x202, 0o600)) == .value(3))
+        fs.fileGroup = 1
+        precondition(fs.withWorkerDescription(3) { _, _ in true } == nil)
+        fs.fileGroup = 0
         var oldIdentity: UInt64 = 0
         var oldSlot = -1
         precondition(fs.withWorkerDescription(3) { owner, held in

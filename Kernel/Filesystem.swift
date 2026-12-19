@@ -2818,7 +2818,7 @@ struct Filesystem {
     // It does not pin user pages or grant parallel access to Table or UFS.
     mutating func withWorkerDescription<T>(_ rawFD: UInt64,
                                            _ body: (inout Filesystem, WorkerDescriptionSnapshot) -> T) -> T? {
-        guard rawFD < UInt64(descriptors.count),
+        guard fileGroup == 0, rawFD < UInt64(descriptors.count),
               let handle = descriptors[Int(rawFD)] else { return nil }
         let snapshot: WorkerDescriptionSnapshot? = Table.access { table in
             guard let file = table.files[handle.slot] else { return nil }
