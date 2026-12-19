@@ -149,6 +149,19 @@ def exercise(guest, arch, *, cold):
     check("/bin/ln /etc/passwd /root/passwd-link", status=1)
     check("test ! -e /root/passwd-link")
     check("/bin/chmod 0644 /etc/master.passwd", status=1)
+    check("test ! -e /etc/.swiftbsd-pw")
+    # Only the matching sibling, type, link count and permissions can
+    # publish an account. Failed replacements must leave the source too.
+    check("test ! -e /etc/group.PwTest && test ! -e /etc/pw.PwTest")
+    check("echo invalid > /etc/pw.PwTest && chmod 0600 /etc/pw.PwTest")
+    check("mv -f /etc/pw.PwTest /etc/group", status=1)
+    check("test -f /etc/pw.PwTest && chmod 0644 /etc/pw.PwTest")
+    check("mv -f /etc/pw.PwTest /etc/master.passwd", status=1)
+    check("test -f /etc/pw.PwTest && rm /etc/pw.PwTest")
+    check("echo invalid > /etc/group.PwTest && ln /etc/group.PwTest /root/passwd-link")
+    check("mv -f /etc/group.PwTest /etc/group", status=1)
+    check("test -f /etc/group.PwTest && rm /root/passwd-link /etc/group.PwTest")
+    check("getent group messagebus", [b"messagebus:*:556"])
     check("stat -f '%u:%g:%p' /etc/master.passwd", [b"0:0:100600"])
     send("/sbin/reboot -pq", b"System halted")
     if guest.wait(timeout=20):

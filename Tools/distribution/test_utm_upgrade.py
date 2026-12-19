@@ -75,6 +75,23 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.contents(), original)
         self.upgrade.assert_called_once()
 
+    def test_console_rollback_after_pairing_rejects_the_desktop_disk(self):
+        tool.switch(self.bundle, app=self.app)
+        updated = self.disk.read_bytes()
+        profiles = self.root / "Console.utm.swiftbsd"
+        profiles.mkdir()
+        console = profiles / "saved.qcow2"
+        self.disk.rename(console)
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", self.disk, "8M"], check=True)
+        with self.assertRaisesRegex(ValueError, "VM changed"):
+            tool.switch(self.bundle, restore=True)
+        self.disk.rename(profiles / "desktop.qcow2")
+        console.rename(self.disk)
+        tool.switch(self.bundle, restore=True)
+        self.assertEqual(self.disk.read_bytes(), self.initial[self.disk.name])
+        tool.switch(self.bundle)
+        self.assertEqual(self.disk.read_bytes(), updated)
+
     def test_failure_before_publish_and_retry_after_failed_exchange(self):
         with mock.patch.object(tool.console, "upgrade", side_effect=RuntimeError("login failed")):
             with self.assertRaisesRegex(RuntimeError, "login failed"):

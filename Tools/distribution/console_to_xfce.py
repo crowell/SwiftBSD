@@ -23,12 +23,13 @@ else:
 
 images = console.images
 installer = console.installer
-# Installer releases b891927 and 1b0c174, and the factory amd64
+# Two installed console releases and the service account update, plus the factory amd64
 # native UFS desktop from bdd3514. The seed supplies a matching EFI manifest,
 # boot files and session configuration. Never copy another user's home.
 CONSOLES = (
     "9650ff5f93294a0c15d8cf7277747afcdae4a4ca2f0a26ab6fe26b0cccdd4850",
     "8b1bb92e6a5e3135d0baff30188cf4e6bb1f9ea3f78a4b30cf71f97c2f1bd529",
+    "4b2612eb8bb27b6cd31d8fde7e4b320f902f30110d09c4777e411678e2047ff6",
 )
 SEED = "91c75a7c14c00885568bf2056b2b9fca367c9109a7b4c7e24c9ec94016673152"
 
@@ -60,7 +61,7 @@ test -f boot/loader.efi
 test ! -L boot/loader.efi
 case "$(sha256 -q boot/loader.efi)" in
     {"|".join(CONSOLES)}) ;;
-    *) echo "Expected the b891927 or 1b0c174 console loader"; exit 1 ;;
+    *) echo "Expected a supported amd64 UFS console loader"; exit 1 ;;
 esac
 test -f boot/loader.freebsd.efi
 test ! -L boot/loader.freebsd.efi
@@ -80,6 +81,29 @@ for name in boot/swiftbsd-local packages etc/rc.local etc/rc.conf.local etc/mach
     cp -Rp "/tmp/seed/$name" "$name"
 done
 install -d -m 700 data data/home data/.swiftbsd data/pkgdb data/cache
+# The native desktop resolves the same account names from /data/.swiftbsd.
+# Move only validated account files on the private copy. A symlink, extra
+# file or unsafe mode aborts the entire conversion before publication.
+accounts=etc/.swiftbsd-pw
+test ! -L "$accounts"
+if [ -e "$accounts" ]; then
+    test -d "$accounts"
+    test "$(stat -f '%u:%g:%p' "$accounts")" = 0:0:40700
+    for name in group passwd pwd.db master.passwd spwd.db; do
+        file="$accounts/$name"
+        test ! -L "$file"
+        if [ -e "$file" ]; then
+            test -f "$file"
+            test "$(stat -f '%u:%g:%l' "$file")" = 0:0:1
+            case "$name:$(stat -f '%p' "$file")" in
+                *:100600|group:100644|passwd:100644|pwd.db:100644) ;;
+                *) echo "Unexpected permissions on $name"; exit 1 ;;
+            esac
+            mv "$file" data/.swiftbsd/
+        fi
+    done
+    rmdir "$accounts"
+fi
 test ! -L var/db/pkg
 if test -d var/db/pkg; then
     for file in var/db/pkg/local.sqlite var/db/pkg/local.sqlite-wal var/db/pkg/local.sqlite-journal; do
@@ -203,7 +227,7 @@ def prepare(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=Path, help="stopped b891927 or 1b0c174 UFS console .utm, .raw or .qcow2")
+    parser.add_argument("image", type=Path, help="stopped supported amd64 UFS console .utm, .raw or .qcow2")
     parser.add_argument("--seed", type=Path, required=True, help="original bdd3514 amd64 UFS .qcow2")
     parser.add_argument("--output", type=Path, required=True, help="new .qcow2 outside UTM")
     parser.add_argument("--fetch", action="store_true", help="fetch missing pinned FreeBSD helper media")

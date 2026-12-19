@@ -70,7 +70,10 @@ def switch(bundle, *, app=None, manifest=console.MANIFEST, previous_app=None,
     fd = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if os.path.lexists(bundle.with_name(bundle.name + ".swiftbsd")):
+        # A console paired after this upgrade retains its disk identity.
+        # Allow rollback after restoring that console. The active inode
+        # check below rejects a desktop or an unrelated replacement disk.
+        if app and os.path.lexists(bundle.with_name(bundle.name + ".swiftbsd")):
             raise ValueError("A paired Xfce VM needs a separate console copy for upgrades")
         if app and os.path.lexists(archive):
             raise ValueError("An upgrade already exists. Use --resume or --restore.")

@@ -288,7 +288,7 @@ installation and selects it for the next boot. It keeps the same UTM
 name and UUID. It never starts the desktop.
 
 Use UTM 5.0.9, Python 3, QEMU, a local filesystem with atomic directory
-exchange, and a trusted `b891927` or `1b0c174` console with one standalone
+exchange, and a trusted `b891927`, `1b0c174` or `d79541c` console with one standalone
 qcow2 disk and a `SwiftBSD_RW` UFS label. Keep a backup. The source of
 the desktop kernel and files must be the unmodified `bdd3514` amd64 UFS
 desktop from the original release bundle. This flow rejects ZFS, saved
@@ -315,8 +315,12 @@ python3 -B Tools/distribution/utm_desktop.py "$vm" --seed "$seed" --fetch
 Keep the adjacent `SwiftBSD.utm.swiftbsd` folder. It contains the other
 system's disk, firmware and settings. The two copies keep separate
 changes from this point on. The desktop uses `/data/home` and a separate
-package database seeded from the console's local records. It runs the
-older desktop kernel, so console fixes do not automatically carry over.
+package database seeded from the console's local records. Any installed
+service accounts are copied into the desktop's protected account store.
+It runs the older desktop kernel, so console fixes do not automatically
+carry over. If you also use the console updater, restore the paired
+console before rolling back the update. Resume the updated console
+before selecting its desktop again.
 
 For **either** operation below, first shut down the active guest and
 quit UTM. Run just the command you need with the same `vm` path.
@@ -445,6 +449,48 @@ guest writes. Use `--bootstrap` for a shorter check.
 ```sh
 python3 -B Tests/installed_packages.py --arch amd64 SwiftBSD-amd64-ufs.raw
 python3 -B Tests/installed_packages.py --arch arm64 --accel hvf SwiftBSD-arm64-hvf-zfs.raw
+```
+
+### D-Bus fails while creating the messagebus group
+
+Older console kernels can report `pw: gr_mkdb(): Read-only file system`
+on a writable root. They allow creation of the temporary group file
+but reject its rename over the fixed boot copy of `/etc/group`.
+Upgrade the console kernel to `d79541c` or later using the steps above.
+After the next boot, retry the failed package and verify the account.
+
+```sh
+pkg install dbus
+id messagebus
+pkg info dbus
+```
+
+The FreeBSD package creates UID and GID 556. Resume your previous
+`pkg install` command after this check. Existing installed dependencies
+are kept. The quarterly `xfce` package does not pull in `xinit`, which
+provides `startx`, or `xorg-server`. The installed console kernel
+also lacks desktop graphics and input. For a graphical boot follow
+[the UTM desktop steps](#start-xfce-in-the-same-amd64-utm-machine).
+
+The console supports the atomic file replacements used by FreeBSD
+`pw` and `pwd_mkdb`. The five visible files in `/etc` retain the
+installer's fixed-size EFI boot copies on disk. New versions live in
+the protected `/etc/.swiftbsd-pw` directory on the same UFS or ZFS
+root. Preserve that directory for offline backups. A stock FreeBSD
+kernel mounting the volume sees the original files directly. Arbitrary
+overwrites of the boot files are still disabled.
+
+On a fresh disposable console, run the following from the checkout.
+The account test compares against stock FreeBSD on an overlay.
+The package test builds an offline repository from signed quarterly
+metadata and verified archives. It runs the real pre-install script,
+checks installed packages and repeats the checks on a cold boot.
+Use `--stock` for a separate FreeBSD GENERIC comparison.
+
+```sh
+python3 -B Tests/installed_accounts.py --arch amd64 --reference ufs --fetch SwiftBSD-amd64-ufs.raw
+python3 -B Tests/installed_dbus.py --arch amd64 --fs ufs --controller ahci --fetch SwiftBSD-amd64-ufs.raw
+python3 -B Tests/installed_dbus.py --arch arm64 --accel hvf --fs zfs --fetch SwiftBSD-arm64-hvf-zfs.raw
 ```
 
 ### Build the ISO and a blank UTM machine

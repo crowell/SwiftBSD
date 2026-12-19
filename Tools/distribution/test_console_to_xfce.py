@@ -39,6 +39,12 @@ class ConsoleToDesktop(unittest.TestCase):
             self.assertLess(script.index(check), copy)
         self.assertLess(copy, change)
         self.assertLess(script.index("var/db/pkg/local.sqlite"), change)
+        migrate = script.index('mv "$file" data/.swiftbsd/')
+        for guard in ("accounts=etc/.swiftbsd-pw", 'test ! -L "$accounts"', "0:0:40700",
+                      'test ! -L "$file"', "0:0:1", "Unexpected permissions on $name"):
+            self.assertLess(script.index(guard), migrate)
+        self.assertLess(migrate, script.index('rmdir "$accounts"'))
+        self.assertLess(script.index('rmdir "$accounts"'), change)
         self.assertLess(script.index('cmp "/tmp/seed/$file"'), change)
         self.assertLess(change, script.index("umount /mnt"))
         self.assertLess(script.index("umount /mnt"), script.rindex("fsck_ufs -fn"))
