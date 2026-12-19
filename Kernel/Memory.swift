@@ -1171,6 +1171,42 @@ enum UserSpace {
         return true
     }
 
+    // Publish a small result into one process's resident, exclusive pages.
+    // The BSP holds the round through the preflight and copy, so a rejected
+    // second page never leaves a partially written first page. COW, shared,
+    // file-backed and pending-zero pages use the ordinary BSP copyout path.
+    static func workerWritePrivate(_ index: Int, stackBytes: UInt64, at address: UInt64,
+                                   from input: Span<UInt8>) -> Bool {
+        let count = input.count
+        guard index >= 0 && index < pidMax, count <= 256,
+              address >= AnonymousMemory.lowerBound, address < stackTop,
+              UInt64(count) <= stackTop - address,
+              stackBytes >= UInt64(InitialStack.maximumBytes),
+              stackBytes <= ProcessResources.maximumStack,
+              stackBytes <= stackTop - trampoline else { return false }
+        let table = base(index)
+        guard hasTables(table) else { return false }
+        // Zero bytes succeed at a bounded address without touching a leaf.
+        let stack = address >= stackTop - stackBytes
+        var offset = 0
+        while offset < count {
+            let va = address + UInt64(offset)
+            guard workerWritableFrame(table, va, stack: stack) != nil else { return false }
+            offset += min(count - offset, Int(page - (va & mask)))
+        }
+        offset = 0
+        while offset < count {
+            let va = address + UInt64(offset)
+            let length = min(count - offset, Int(page - (va & mask)))
+            guard let physical = workerWritableFrame(table, va, stack: stack) else { return false }
+            RAM.edit(physical + (va & mask), length) { bytes in
+                for i in 0..<length { bytes[i] = input[offset + i] }
+            }
+            offset += length
+        }
+        return true
+    }
+
     #if VM_CHECKS && XFCE && PACKAGES
     // The VM fixture runs before an executable has installed its main stack.
     // Map one real stack leaf so it can check the worker's no-tag stack path.

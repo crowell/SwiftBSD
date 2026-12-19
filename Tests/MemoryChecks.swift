@@ -72,6 +72,71 @@ enum MemoryChecks {
         guard UserSpace.availableFrames == initial else { Console.failure("VM worker copyin cleanup") }
     }
 
+    private static func workerCopyout(initial: Int) {
+        let base = AnonymousMemory.lowerBound, page: UInt64 = 4096
+        let edge = base + page - 2
+        let stack = UInt64(InitialStack.maximumBytes)
+        var source = InlineArray<256, UInt8>(repeating: 0)
+        source[0] = 0x31; source[1] = 0x32; source[2] = 0x33; source[3] = 0x34
+        guard UserSpace.populate(base, page, 3),
+              UserSpace.write(edge, 2, { $0[0] = 0xa5; $0[1] = 0xa5 }),
+              !UserSpace.workerWritePrivate(0, stackBytes: stack, at: edge,
+                                            from: source.span.extracting(0..<4)),
+              UserSpace.read(edge, 2, { $0[0] == 0xa5 && $0[1] == 0xa5 }) == true,
+              UserSpace.workerWritePrivate(0, stackBytes: stack, at: base + 3 * page,
+                                           from: source.span.extracting(0..<0)),
+              UserSpace.populate(base + page, page, 3),
+              UserSpace.write(edge + 2, 2, { $0[0] = 0xa5; $0[1] = 0xa5 }),
+              UserSpace.workerWritePrivate(0, stackBytes: stack, at: edge,
+                                           from: source.span.extracting(0..<4)),
+              UserSpace.read(edge, 4, { $0[0] == 0x31 && $0[1] == 0x32 &&
+                                        $0[2] == 0x33 && $0[3] == 0x34 }) == true
+        else { Console.failure("VM worker copyout pages") }
+        source[0] = 0xee
+        guard UserSpace.change(base + page, page, 0),
+              !UserSpace.workerWritePrivate(0, stackBytes: stack, at: edge,
+                                            from: source.span.extracting(0..<4)),
+              UserSpace.read(edge, 2, { $0[0] == 0x31 && $0[1] == 0x32 }) == true,
+              UserSpace.change(base, 2 * page, nil), UserSpace.availableFrames == initial
+        else { Console.failure("VM worker copyout atomic failure") }
+        guard UserSpace.populate(base, page, 3),
+              UserSpace.write(base, 1, { $0[0] = 0x11 }),
+              UserSpace.clone(into: 1),
+              !UserSpace.workerWritePrivate(0, stackBytes: stack, at: base,
+                                            from: source.span.extracting(0..<1)),
+              !UserSpace.workerWritePrivate(1, stackBytes: stack, at: base,
+                                            from: source.span.extracting(0..<1))
+        else { Console.failure("VM worker copyout COW fallback") }
+        UserSpace.activate(1)
+        guard UserSpace.write(base, 1, { $0[0] = 0x22 }) else { Console.failure("VM worker copyout split") }
+        UserSpace.activate(0)
+        guard UserSpace.workerWritePrivate(1, stackBytes: stack, at: base,
+                                           from: source.span.extracting(0..<1)),
+              UserSpace.read(base, 1, { $0[0] }) == 0x11 else { Console.failure("VM worker copyout isolation") }
+        UserSpace.activate(1)
+        guard UserSpace.read(base, 1, { $0[0] }) == 0xee else { Console.failure("VM worker copyout child") }
+        UserSpace.activate(0)
+        UserSpace.destroy(1)
+        guard UserSpace.change(base, page, nil), UserSpace.availableFrames == initial
+        else { Console.failure("VM worker copyout COW cleanup") }
+        var shared = UserSpace.SharedPages()
+        guard shared.resize(1),
+              shared.map(base, start: 0, count: 1, prot: 3, writable: true, shared: true),
+              !UserSpace.workerWritePrivate(0, stackBytes: stack, at: base,
+                                            from: source.span.extracting(0..<1)),
+              UserSpace.read(base, 1, { $0[0] }) == 0
+        else { Console.failure("VM worker copyout shared fallback") }
+        UserSpace.detachShared(base, length: page)
+        shared.destroy()
+        let stackPage = UserSpace.vmMapWorkerStackPage()
+        guard UserSpace.workerWritePrivate(0, stackBytes: stack, at: stackPage + 7,
+                                           from: source.span.extracting(0..<1)),
+              UserSpace.read(stackPage + 7, 1, { $0[0] }) == 0xee,
+              UserSpace.change(stackPage, page, nil, stack: true),
+              UserSpace.availableFrames == initial
+        else { Console.failure("VM worker copyout stack cleanup") }
+    }
+
     private static func residency(initial: Int) {
         let base = AnonymousMemory.highStart
         let page: UInt64 = 4096
@@ -576,6 +641,7 @@ enum MemoryChecks {
         text(base: AnonymousMemory.highStart, initial: initial)
         #if PACKAGES
         workerCopyin(initial: initial)
+        workerCopyout(initial: initial)
         residency(initial: initial)
         sharedObject(initial: initial)
         library(initial: initial)
