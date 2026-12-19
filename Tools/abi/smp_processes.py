@@ -94,6 +94,9 @@ def main():
     parser.add_argument("--cpus", choices=(2, 4), type=int, nargs="+", default=[2, 4])
     parser.add_argument("--only", choices=("swiftbsd", "freebsd"))
     parser.add_argument("--kernel", type=Path)
+    parser.add_argument("--packages-kernel", action="store_true",
+                        help="boot the package kernel with the base process probe image")
+    parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--image", type=Path, help="reuse a volume containing /usr/bin/smpfork-probe")
     parser.add_argument("--clang", default=".tools/swift/usr/bin/clang")
     parser.add_argument("--fetch", action="store_true", help="allow verified mini-memstick download")
@@ -103,11 +106,16 @@ def main():
     args = parser.parse_args()
     cpu = args.arch
     arm = cpu == "arm64"
+    if args.accel == "hvf" and not arm:
+        parser.error("amd64 HVF needs an amd64 host")
     qemu = shutil.which(args.qemu or ("qemu-system-aarch64" if arm else "qemu-system-x86_64"))
     if not qemu:
         parser.error("Install the matching QEMU emulator")
     build = reference.BUILD if arm else reference.BUILD / "x86_64"
-    kernel = args.kernel or build / ("base.elf" if arm else "Full.img")
+    kernel = args.kernel or build / (("xfce-packages-hvf.elf" if args.accel == "hvf" else
+                                      "xfce-packages.elf") if arm and args.packages_kernel else
+                                     "XfcePackages.img" if args.packages_kernel else
+                                     "base.elf" if arm else "Full.img")
     if args.only != "freebsd" and not kernel.is_file():
         parser.error(f"Build {kernel} or pass --kernel")
     args.log_dir.mkdir(exist_ok=True, parents=True)
@@ -129,7 +137,8 @@ def main():
             for cpus in args.cpus:
                 log = args.log_dir / f"smp-processes-{cpu}-{cpus}-freebsd.log"
                 print(f"Booting FreeBSD, log {log}", flush=True)
-                argv = reference.command(cpu, qemu, firmware, disk, payload, "tcg,thread=multi", cpus=cpus)
+                accelerator = "hvf" if args.accel == "hvf" else "tcg,thread=multi"
+                argv = reference.command(cpu, qemu, firmware, disk, payload, accelerator, cpus=cpus)
                 reference.run(cpu, argv, log, volume_mib=8,
                               exercise=lambda send, until: exercise(send, until, digest))
                 report(log, cpus, False)
@@ -138,16 +147,33 @@ def main():
                 log = args.log_dir / f"smp-processes-{cpu}-{cpus}-swiftbsd.log"
                 print(f"Booting SwiftBSD, log {log}", flush=True)
                 argv = top.swift_command(arm, qemu, kernel, image, cpus)
-                argv[argv.index("-accel") + 1] = "tcg,thread=multi"
+                argv[argv.index("-accel") + 1] = "hvf" if args.accel == "hvf" else "tcg,thread=multi"
+                if args.packages_kernel:
+                    argv[argv.index("-m") + 1] = "4G"
+                    if arm:
+                        argv += ["-device", "virtio-rng-device"]
+                    else:
+                        argv[argv.index("-machine") + 1] = "pc,max-ram-below-4g=3G"
+                        for n, option in enumerate(argv):
+                            if option.startswith("loader,file="):
+                                argv[n] = option.replace("addr=0x40000000", "addr=0x48000000")
+                if arm and args.accel == "hvf":
+                    argv[argv.index("-machine") + 1] = "virt,gic-version=3"
+                    argv[argv.index("-cpu") + 1] = "host"
                 with reference.console(argv, log) as (guest, _, send, until):
-                    until(b"RETURN for /bin/sh:")
-                    send("")
-                    until(b" # ")
+                    if args.packages_kernel:
+                        until(b"login: ", 90)
+                        send("root")
+                        until(b"root@swiftbsd:~ # ", 30)
+                    else:
+                        until(b"RETURN for /bin/sh:")
+                        send("")
+                        until(b" # ")
                     exercise(send, until)
                     send("/sbin/reboot -pq")
                     if guest.wait(timeout=25):
                         raise RuntimeError(f"SwiftBSD shutdown failed, see {log}")
-                report(log, cpus, True)
+                report(log, cpus, not args.packages_kernel)
 
 
 if __name__ == "__main__":
