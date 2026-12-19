@@ -162,9 +162,14 @@ main(int argc, char **argv)
     unsigned char *mapped = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
         MAP_SHARED, rw, 0);
     CHECK(mapped != MAP_FAILED);
+    if (swift) CHECK(fastcalls(before, cpus));
     for (int i = 0; i < 1000; i++) {
         mapped[0] = i & 1 ? 'C' : 'D';
         CHECK(pread(ro, output, 1, 0) == 1 && output[0] == mapped[0]);
+    }
+    if (swift) {
+        CHECK(fastcalls(after, cpus));
+        for (int cpu = 0; cpu < cpus; cpu++) CHECK(after[cpu] == before[cpu]);
     }
     CHECK(msync(mapped, 4096, MS_SYNC) == 0 && munmap(mapped, 4096) == 0);
 

@@ -2823,8 +2823,8 @@ struct Filesystem {
     // Called only by the boot CPU before it submits an SMP round. The fd,
     // open description, rights and backing vnode cannot change until every
     // worker has joined: workers return all mutating syscalls to this CPU.
-    // Keep native UFS/ZFS files on the serialized path, including base-image
-    // entries that a native root has replaced with mutable file contents.
+    // This boot-image path excludes native disks, including base-image
+    // entries that an installed root has replaced with mutable contents.
     func workerImmutablePread(_ rawFD: UInt64) -> BaseImage.WorkerPayload? {
         #if FULL_BASE && !NATIVE_DISK
         guard !capabilityMode, !hasLimits, rawFD < UInt64(descriptors.count),
@@ -2845,8 +2845,8 @@ struct Filesystem {
     }
 
     // Only UFS has passed the installed-disk and cold-import gates for this
-    // fast path. A native vnode is mutable, so never expose its cache or filesystem
-    // state to a worker. The boot CPU copies the entire tiny regular file
+    // fast path. A native vnode is mutable, so never expose its cache or
+    // filesystem state to a worker. The boot CPU copies the tiny regular file
     // while it owns the filesystem and VM state. It then holds the SMP round
     // until every worker returns; other writes, renames, closes and new
     // mappings cannot execute during that interval. A live native mapping
