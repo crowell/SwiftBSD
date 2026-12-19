@@ -2,6 +2,7 @@
 """Test online pkg installation on a fresh SwiftBSD console disk.
 
 python3 -B Tests/installed_packages.py --arch amd64 disk.raw
+python3 -B Tests/installed_packages.py --arch amd64 --nic e1000 disk.raw
 python3 -B Tests/installed_packages.py --arch arm64 --accel hvf --bootstrap disk.qcow2
 
 Opt-in network test. QEMU discards all guest writes. The guest uses its own
@@ -18,6 +19,11 @@ import time
 
 from installed_root import boot
 
+PCI_NETWORK = {
+    "virtio": "virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0",
+    "e1000": "e1000,addr=0x03,netdev=net0",
+}
+
 
 def command(args, disk):
     fmt = boot.disk_format(disk)
@@ -26,6 +32,10 @@ def command(args, disk):
     controller = args.controller or ("ahci" if args.arch == "amd64" else "virtio")
     argv = boot.boot_command(args.arch, binary, firmware, disk, accel, network=True,
                              writable=True, controller=controller)
+    if args.nic == "e1000":
+        if args.arch != "amd64":
+            raise ValueError("e1000 requires an amd64 guest")
+        argv[argv.index(PCI_NETWORK["virtio"])] = PCI_NETWORK["e1000"]
     # Fail closed if the launcher's disk arguments change. The kernel needs
     # writable media, but only the temporary QEMU overlay may receive writes.
     root = f"file={disk},format={fmt},if=none,id=root"
@@ -113,6 +123,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--arch", required=True, choices=("amd64", "arm64"))
     parser.add_argument("--accel", choices=("tcg", "hvf"), help="match the installed ARM64 kernel")
+    parser.add_argument("--nic", default="virtio", choices=tuple(PCI_NETWORK))
     parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"))
     parser.add_argument("--qemu")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
@@ -134,7 +145,7 @@ def main():
         if boot.fingerprint(disk.stat()) != original:
             raise RuntimeError("The source image changed during the test")
     result = "pkg bootstrap" if args.bootstrap else "pkg bootstrap, update and tree installation"
-    print(f"PASS {args.arch} {result} in a disposable snapshot")
+    print(f"PASS {args.arch} {result} in a disposable snapshot ({args.nic})")
 
 
 if __name__ == "__main__":
