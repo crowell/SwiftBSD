@@ -1244,10 +1244,6 @@ extension UFS2 where Device: UFSWritableDevice {
     // dirty interval. No pointer, size or allocation can change. Every
     // participant must finish its data I/O before the first inode update.
     // Adjacent inodes share a sector and must be read-modify-written in order.
-    func writePayload(_ sector: UInt64, _ bytes: Span<UInt8>) -> Bool {
-        device.write(sector, from: bytes)
-    }
-
     typealias Overwrites = InlineArray<4, Overwrite?>
     typealias Sectors = InlineArray<4, UInt64>
 

@@ -760,8 +760,8 @@ struct UFS2Tests {
                 precondition(disk.data[sb + 209] == 0 && disk.flushes == 1)
                 precondition(sectors[0] != 0 && sectors[3] != 0 && sectors[0] != sectors[3])
                 precondition(sectors[1] == 0 && sectors[2] == 0)
-                let follower = current.writePayload(sectors[0], b.span)
-                let first = current.writePayload(sectors[3], a.span)
+                let follower = disk.write(sectors[0], from: b.span)
+                let first = disk.write(sectors[3], from: a.span)
                 return first && follower
             })
             precondition(result == (writeFailure == nil && flushFailure == nil ? .committed : .failed))

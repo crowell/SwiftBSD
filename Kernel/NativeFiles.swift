@@ -86,6 +86,22 @@ private struct RootPartition: UFSWritableDevice {
         return VirtioBlock.writeRoot(sector, from: bytes)
     }
 
+    #if hasFeature(Embedded)
+    static func writeGroup(_ sectors: InlineArray<4, UInt64>, _ counts: InlineArray<4, Int>) -> Bool {
+        #if !XFCE
+        cache.write {
+            unsafe writers += 1
+            unsafe epoch &+= 1
+            for i in 0..<4 where sectors[i] != 0 {
+                unsafe sectorsRead.invalidate(sectors[i], count: counts[i])
+            }
+        }
+        defer { cache.write { unsafe writers -= 1 } }
+        #endif
+        return VirtioBlock.submitWrites(sectors, counts)
+    }
+    #endif
+
     func flush() -> Bool {
         #if hasFeature(Embedded)
         if independent { return VirtioBlock.independentFlush() }
@@ -1037,83 +1053,61 @@ extension NativeFiles {
     }
 
     // All participants hold a shared directory grant and their own inode.
-    // No participant can be descheduled or require a writer to make progress.
-    // A coordinator only shares sector numbers. The user span stays on the
-    // originating CPU through completion and the last clean-marker flush.
-    private enum Phase {
-        case waiting, ready(UInt64), done(Bool), committed, failed
-    }
+    // A follower lends only its staged DMA buffer and unused descriptor
+    // chain. It polls a generation without joining the metadata ticket
+    // queue, so a preempted poller cannot stall the whole transaction.
     private static let batch = SMP.Ticket()
+    private static let committed = SMP.Epoch()
     nonisolated(unsafe) private static var offers = Root.Overwrites(repeating: nil)
-    nonisolated(unsafe) private static var phases = InlineArray<4, Phase>(repeating: .waiting)
+    nonisolated(unsafe) private static var results = InlineArray<4, Root.SectorPairResult?>(repeating: nil)
     nonisolated(unsafe) private static var coordinating = false
     nonisolated(unsafe) private static var poisoned = false
 
     private static func overwrite(_ fs: Root, _ cpu: Int, _ request: Root.Overwrite,
                                   _ data: Span<UInt8>) -> Root.SectorPairResult {
+        VirtioBlock.stage(cpu, data)
         batch {
             unsafe offers[cpu] = request
-            unsafe phases[cpu] = .waiting
+            unsafe results[cpu] = nil
         }
         while true {
+            let observed = committed.current
             var leader = false
-            let state: Phase = batch {
-                let phase = unsafe phases[cpu]
-                if case .waiting = phase {
-                    if unsafe poisoned {
-                        unsafe offers[cpu] = nil
-                        return .failed
-                    }
-                    if unsafe !coordinating {
-                        unsafe coordinating = true
-                        leader = true
-                    }
+            let result: Root.SectorPairResult? = batch {
+                if let ready = unsafe results[cpu] { return ready }
+                if unsafe poisoned {
+                    unsafe offers[cpu] = nil
+                    return .failed
                 }
-                return phase
+                if unsafe !coordinating {
+                    unsafe coordinating = true
+                    leader = true
+                }
+                return nil
             }
+            if let result { return result }
             if leader { break }
-            switch state {
-            case .ready(let sector):
-                let ok = fs.writePayload(sector, data)
-                batch { unsafe phases[cpu] = .done(ok) }
-            case .committed: return .committed
-            case .failed: return .failed
-            default:
-                // A polling follower must not monopolize the ticket while
-                // the coordinator is checking allocation or waiting for I/O.
-                for _ in 0..<32 { smp_relax() }
-            }
+            while committed.current == observed { smp_relax() }
         }
         var members = Root.Sectors(repeating: 0)
+        var counts = InlineArray<4, Int>(repeating: 0)
         let result = fs.overwriteBatch(leader: cpu, first: request, now: now, gather: {
-            batch { unsafe offers }
+            let waiting = batch { unsafe offers }
+            for i in 0..<4 { counts[i] = Int(waiting[i]?.count ?? 0) }
+            return waiting
         }, transfer: { sectors in
             members = sectors
-            batch {
-                for i in 0..<4 where i != cpu && sectors[i] != 0 {
-                    unsafe phases[i] = .ready(sectors[i])
-                }
-            }
-            var ok = fs.writePayload(sectors[cpu], data)
-            for i in 0..<4 where i != cpu && sectors[i] != 0 {
-                while true {
-                    if case .done(let success) = batch({ unsafe phases[i] }) {
-                        if !success { ok = false }
-                        break
-                    }
-                    for _ in 0..<16 { smp_relax() }
-                }
-            }
-            return ok
+            return RootPartition.writeGroup(sectors, counts)
         })
         if result == .failed { SMP.metadata { unsafe readWrite = false } }
         batch {
             if result == .failed { unsafe poisoned = true }
             for i in 0..<4 where members[i] != 0 || i == cpu {
                 unsafe offers[i] = nil
-                unsafe phases[i] = result == .committed ? .committed : .failed
+                unsafe results[i] = result
             }
             unsafe coordinating = false
+            committed.advance()
         }
         return result
     }

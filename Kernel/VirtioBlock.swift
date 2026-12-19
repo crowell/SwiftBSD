@@ -327,31 +327,71 @@ enum VirtioBlock {
         return true
     }
 
-    private static func submit(_ cpu: Int, _ command: Command, _ sector: UInt64, _ n: Int) -> Bool {
+    private static func publish(_ cpu: Int, _ command: Command, _ sector: UInt64,
+                                _ n: Int, buffer: UInt64) -> Bool {
         let input = command == .read
         let request = requestAddress(cpu)
-        let published = ring {
-            guard unsafe disk.root != nil else { return false }
-            let lba: UInt64
-            if command == .flush { lba = 0 }
-            else if let absolute = rootSector(sector, n) { lba = absolute }
-            else { return false }
-            precondition(unsafe pending[cpu].expected == 0)
-            VirtioDMA.withBytes(request, 17) {
-                $0.storeWord(command.rawValue, at: 0)
-                $0.storeWord(lba, at: 8)
-                $0[16] = 255
-            }
-            guard unsafe disk.queue.submitBlock(cpu: cpu, header: request, data: bufferAddress(cpu),
-                                               length: UInt32(n), writable: input)
-            else { return failRing("invalid independent request") }
-            let work: SMP.Work? = n == 0 ? nil : input ? .diskRead : .diskWrite
-            unsafe pending[cpu] = Completion(expected: input ? UInt32(n + 1) : 1, work: work)
-            if let work { SMP.started(work) }
+        guard unsafe disk.root != nil else { return false }
+        let lba: UInt64
+        if command == .flush { lba = 0 }
+        else if let absolute = rootSector(sector, n) { lba = absolute }
+        else { return false }
+        precondition(unsafe pending[cpu].expected == 0)
+        VirtioDMA.withBytes(request, 17) {
+            $0.storeWord(command.rawValue, at: 0)
+            $0.storeWord(lba, at: 8)
+            $0[16] = 255
+        }
+        guard unsafe disk.queue.submitBlock(cpu: cpu, header: request, data: buffer,
+                                           length: UInt32(n), writable: input)
+        else { return failRing("invalid independent request") }
+        let work: SMP.Work? = n == 0 ? nil : input ? .diskRead : .diskWrite
+        unsafe pending[cpu] = Completion(expected: input ? UInt32(n + 1) : 1, work: work)
+        if let work { SMP.started(work) }
+        return true
+    }
+
+    private static func submit(_ cpu: Int, _ command: Command, _ sector: UInt64, _ n: Int) -> Bool {
+        guard ring({
+            guard publish(cpu, command, sector, n, buffer: bufferAddress(cpu)) else { return false }
             unsafe disk.queue.notify(disk.device)
             return true
+        }) else { return false }
+        return waitForCompletion(cpu)
+    }
+
+    // The coordinator still needs its ordinary buffer for allocation
+    // checks and superblock I/O. Stage each immutable data block separately
+    // within the device's reserved 4 MiB arena.
+    private static func staged(_ cpu: Int) -> UInt64 { payload + 6 * 131072 + UInt64(cpu) * 65536 }
+
+    static func stage(_ cpu: Int, _ bytes: Span<UInt8>) {
+        precondition(cpu == smp_cpu_id() && bytes.count > 0 && bytes.count <= 65536)
+        VirtioDMA.withBytes(staged(cpu), bytes.count) { copy(bytes, into: &$0) }
+    }
+
+    // A member lends its idle head and its staged bytes until the last
+    // completion. Other CPUs can still submit and reap unrelated reads.
+    static func submitWrites(_ sectors: InlineArray<4, UInt64>, _ counts: InlineArray<4, Int>) -> Bool {
+        guard ring({
+            guard unsafe disk.root != nil else { return false }
+            for i in 0..<4 where sectors[i] != 0 {
+                guard counts[i] > 0, counts[i] <= 65536,
+                      rootSector(sectors[i], counts[i]) != nil else { return false }
+            }
+            for i in 0..<4 where sectors[i] != 0 {
+                guard publish(i, .write, sectors[i], counts[i], buffer: staged(i)) else { return false }
+            }
+            unsafe disk.queue.notify(disk.device)
+            return true
+        }) else { return false }
+        for i in 0..<4 where sectors[i] != 0 {
+            guard waitForCompletion(i) else { return false }
         }
-        guard published else { return false }
+        return true
+    }
+
+    private static func waitForCompletion(_ cpu: Int) -> Bool {
         let start = clock_ticks(), limit = min(SystemInfo.frequency, 16_000_000_000) * 30
         var last = start, stalled = 0
         while true {

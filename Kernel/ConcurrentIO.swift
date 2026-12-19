@@ -126,6 +126,12 @@ extension SMP {
         }
     }
 
+    struct Epoch: ~Copyable, Sendable {
+        private let value = Atomic<UInt64>(0)
+        var current: UInt64 { value.load(ordering: .acquiring) }
+        borrowing func advance() { _ = value.wrappingAdd(1, ordering: .releasing) }
+    }
+
     static let metadata = Ticket()
     static let framePool = Ticket()
 
