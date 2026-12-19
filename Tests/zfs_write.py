@@ -119,6 +119,19 @@ test "$(sha256 -q /tmp/test/root/catalogue)" = EXPECTED_SHA256
 """.replace("LONG_NAME", "界" * 85).replace("EXPECTED_SHA256", digest.hexdigest()).encode() + CHECK_POOL
 
 
+LEGACY = "e5a79dc7d7e943819b6e00336338dfb922ca46a8"
+large_digest = hashlib.sha256((bytes(range(256)) * 4096)[1:-2] + b"A" * 32768).hexdigest()
+LARGE = f"""set -eu
+kldload -n zfs
+zpool import -N swiftwrite
+zfs mount swiftwrite/ROOT/default
+cd /tmp/test/root
+test "$(sha256 -q swiftbsd-legacy)" = {large_digest}
+test "$(stat -f '%i %l' large-target)" = "$(stat -f '%i' swiftbsd-legacy) 2"
+test ! -e large-link
+cd /
+""".encode() + CHECK_POOL
+
 ROTATED = b"""set -eu
 kldload -n zfs
 zpool import -N swiftwrite
@@ -147,6 +160,8 @@ def main():
     parser.add_argument("cpu", choices=REFERENCE["RELEASE"])
     parser.add_argument("--fetch", action="store_true")
     scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--large-log", action="store_true",
+                          help="extend an e5a79dc log across 1,048,575 records (needs Git history and 10 GiB free)")
     scenario.add_argument("--rotation", action="store_true",
                           help="exercise experimental sector-atomic log rotation on a scratch pool")
     scenario.add_argument("--interruption", choices=("gap", "torn"), nargs="?", const="gap",
@@ -166,15 +181,27 @@ def main():
         disks = [directory / name for name in names]
         for disk in disks:
             with disk.open("xb") as output:
-                output.truncate(4 << 30)
+                output.truncate((32 if args.large_log and disk == disks[0] else 4) << 30)
         tool = directory / "test"
-        subprocess.run([os.getenv("HOST_SWIFTC", "swiftc"), "-swift-version", "6", "-O",
-                        "-strict-memory-safety", "-warnings-as-errors", "-parse-as-library",
-                        "-module-cache-path", directory / "cache",
-                        *(["-DZFS_ROTATION_TESTS"] if args.rotation else []),
-                        *sorted((ROOT / "Kernel").glob("ZFS*.swift")),
-                        ROOT / "Tests" / ("ZFSRotationTests.swift" if args.rotation else "ZFSWriteTests.swift"),
-                        "-o", tool], check=True)
+        compiler = [os.getenv("HOST_SWIFTC", "swiftc"), "-swift-version", "6", "-O",
+                    "-strict-memory-safety", "-warnings-as-errors", "-parse-as-library",
+                    "-module-cache-path", directory / "cache"]
+        sources = sorted((ROOT / "Kernel").glob("ZFS*.swift"))
+        test = ROOT / "Tests" / ("ZFSRotationTests.swift" if args.rotation else "ZFSWriteTests.swift")
+        if args.large_log:
+            # Build the old writer from the pinned local commit. Never
+            # change the current checkout or require a remote fetch.
+            test = ROOT / "Tests/ZFSLargeLogTests.swift"
+            old_sources = []
+            for name in ("ZFS", "ZFSBlock", "ZFSIntent", "ZFSNode", "ZFSVdev"):
+                path = directory / (name + ".swift")
+                path.write_bytes(subprocess.check_output(
+                    ["git", "show", f"{LEGACY}:Kernel/{path.name}"], cwd=ROOT))
+                old_sources.append(path)
+            subprocess.run([*compiler, *old_sources, test, "-o", directory / "old"], check=True)
+        if args.rotation:
+            compiler.append("-DZFS_ROTATION_TESTS")
+        subprocess.run([*compiler, *sources, test, "-o", tool], check=True)
 
         def boot(action, data):
             payload = directory / "payload.tar"
@@ -186,7 +213,8 @@ def main():
                                         args.accel, memory_mib=2048)
             for disk in disks if action == "create" else disks[:1]:
                 argv += ["-drive", f"file={disk},if=virtio,format=raw"]
-            return REFERENCE["run"](args.cpu, argv, WORK / f"{args.cpu}-{action}.log")
+            options = {"timeout": 1500} if args.large_log else {}
+            return REFERENCE["run"](args.cpu, argv, WORK / f"{args.cpu}-{action}.log", **options)
 
         def verify(stage, script):
             log = boot(stage, script)
@@ -196,6 +224,12 @@ def main():
                     raise RuntimeError(f"FreeBSD {stage} missing {marker!r}")
 
         boot("create", CREATE)
+        if args.large_log:
+            subprocess.run([directory / "old", "generate"], cwd=directory, check=True)
+            subprocess.run([tool, "extend"], cwd=directory, check=True)
+            verify("legacy", LARGE)
+            print(f"FreeBSD {args.cpu} large log replay, SHA256, hard link, scrub and space maps passed")
+            return
         if args.rotation:
             subprocess.run([tool], cwd=directory, check=True)
             verify("rotation", ROTATED)

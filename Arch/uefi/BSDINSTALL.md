@@ -613,7 +613,11 @@ python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-ar
   device request, flush and readback. A failed request can leave a durable
   prefix. Recovery refuses to join a later record across a gap. Metadata also
   consumes records. The available space shown by `df` accounts for the
-  remaining log as well as pool space. It is an upper bound for sequential
+  remaining log as well as pool space. The 128 MiB boot index now holds
+  2,097,151 records plus a blank successor. The writer excludes space
+  touched by pending allocations and frees, reserves two thirds of free
+  space for replay and verifies every destination before writing. The
+  available figure is an upper bound for sequential
   data. A series of small changes will use the log faster. Check the
   record count with `--status` below.
   SwiftBSD does not yet implement general OpenZFS transaction groups or
@@ -662,10 +666,19 @@ python3 -B Tests/installed_desktop.py --arch amd64 --fs zfs --links --checkpoint
 python3 -B Tests/zfs_write.py amd64 --interruption gap
 python3 -B Tests/zfs_write.py arm64 --interruption torn
 python3 -B Tests/zfs_write.py arm64 --rotation
+python3 -B Tests/zfs_write.py arm64 --large-log
 python3 -B Tests/installed_zfs.py --arch amd64 --mib 16 powered-off-test.raw
 ```
 
-The first three commands generate new pools. The last command operates on
+The first four commands generate new pools. The large-log test requires
+the local Git history for `e5a79dc` and at least 10 GiB free. It writes
+1,048,574 records with the old writer, appends data, a hard link and a
+rename with the current writer and verifies them in stock FreeBSD. Old
+kernels cannot read chains extended past their former limits. For an
+existing installation, [upgrade a powered-off copy](#upgrade-the-console-in-an-existing-utm-machine)
+and keep the original unchanged for rollback.
+
+The last command operates on
 copies, kills the guest immediately after fsync and checks both the crash
 image and a cold reboot with stock FreeBSD, a scrub and zdb. Add `--fetch`
 to obtain missing reference media. Use the matching architecture.
