@@ -205,6 +205,18 @@ struct SignalState {
     // or ignored signal, trace stop or default action does not run a handler.
     enum Delivery { case none, caught, action(UInt16) }
 
+    // A trace stop consumes a pending signal once. A parent can suppress
+    // that signal or pass the original notification through unchanged.
+    var traceNotice: SignalNotice?
+
+    mutating func resumeTraced(_ r: inout UserFrame, signal: UInt64) -> Delivery {
+        guard let notice = traceNotice else { return .none }
+        traceNotice = nil
+        if ignored(signal) { return .none }
+        if let fatal = install(&r, signal, notice) { return .action(fatal) }
+        return .caught
+    }
+
     mutating func deliver(_ r: inout UserFrame, traced: Bool = false) -> Delivery {
         while ready {
             let lo = all.lo & ~block.lo
@@ -222,9 +234,10 @@ struct SignalState {
             }
             let signal = nextSignal
             let notice = take(signal)
-            // A cooperative trace stop consumes this delivery. The supported
-            // PT_CONTINUE and PT_DETACH requests both suppress the signal.
-            if traced && signal != 9 { return .action(UInt16(signal)) }
+            if traced && signal != 9 {
+                traceNotice = notice
+                return .action(UInt16(signal))
+            }
             if ignored(signal) { continue }
             if let fatal = install(&r, signal, notice) { return .action(fatal) }
             return .caught

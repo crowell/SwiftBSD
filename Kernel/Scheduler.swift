@@ -221,6 +221,7 @@ struct Scheduler {
         var jobEvent: UInt16?
         // nil means untraced. A zero event mask still requests signal stops.
         var traceMask: UInt64?
+        var debug = ChildTrace()
         var traced: Bool { traceMask != nil }
         var waitEventMask: UInt32 { stopped ? (traced ? 32 : 2) : 4 }
         var alarm = IntervalTimer()
@@ -238,7 +239,7 @@ struct Scheduler {
             guard r.x0 & 0xffff_ffff == 0, r.x1 == 0 || r.x1 == process.pid else { return .error(22) }
             switch r.x2 & 0xffff_ffff {
             case 8: // PROC_TRACE_STATUS for this process
-                return UserSpace.write(r.x3, 4) { $0.put(0, traced ? process.ppid : 0, width: 4) }
+                return UserSpace.write(r.x3, 4) { $0.put(0, traced ? debug.owner : 0, width: 4) }
                     ? .value(0) : .error(14)
             case 11, 21: // PROC_PDEATHSIG_CTL and PROC_WXMAP_CTL
                 guard let n = UserSpace.read(r.x3, 4, { b in
@@ -611,12 +612,21 @@ struct Scheduler {
             if child.process.jid != 0 { jails.inherit(child.process.jid) }
             child.process.fs.onFork(empty: empty, sharing: sharing)
             child.process.signals.onFork(dropCaught: spawning)
+            child.process.signals.traceNotice = nil
             ResultCode.value(0).apply(to: &child.frame)
             #if arch(x86_64)
             child.frame.x2 = 1
             #else
             child.frame.x1 = 1
             #endif
+            if let mask = parent.traceMask, mask & 8 != 0, child.waitByPID {
+                child.traceMask = mask
+                child.debug.owner = parent.debug.owner
+                child.debug.flags = 0x80 // PL_FLAG_CHILD
+                child.stop(17)
+                parent.debug.childPID = child.process.pid
+                notifyJobParent(parent.debug.owner)
+            }
             slots[i] = child
             unsafe SystemInfo.accounting.lastPID = child.process.pid
             unsafe TopMemory.events.fork(syscall: syscall, flags: parent.frame.x0 & 0xffff_ffff,
@@ -665,8 +675,14 @@ struct Scheduler {
         guard let request = WaitRequest(task.frame, group: task.process.group) else { return .error(22) }
         var live: (pid: UInt64, uid: UInt64)?
         for i in 0..<slots.count {
-            guard let child = slots[i], child.waitByPID, child.process.ppid == task.process.pid,
-                  request.matches(child.process) else { continue }
+            guard let child = slots[i], child.waitByPID, request.matches(child.process) else { continue }
+            // Followed descendants report trace stops and exit first to
+            // their debugger. Their real parent retains its final wait.
+            if child.debug.owner != 0 && child.debug.owner != task.process.pid {
+                if child.process.ppid == task.process.pid { live = (child.process.pid, child.process.uid) }
+                continue
+            }
+            guard child.process.ppid == task.process.pid || child.debug.owner == task.process.pid else { continue }
             let status: UInt16
             let exited: Bool
             var total = child.usage
@@ -685,7 +701,16 @@ struct Scheduler {
             }
             // kern_wait6 consumes the event before the syscall's copyout.
             if request.options & 8 == 0 {
-                if exited {
+                if exited && child.process.ppid != task.process.pid {
+                    slots[i]?.debug.owner = 0
+                    let parent = child.process.ppid
+                    if parent != 0 {
+                        post(20, to: Int(parent - 1), notice: SignalNotice(child: child.process, status: status,
+                                                                        exitValue: child.exitValue))
+                        if case .waiting = slots[Int(parent - 1)]?.state { slots[Int(parent - 1)]?.state = .ready }
+                    }
+                } else if exited {
+                    slots[i]?.debug.owner = 0
                     task.children.add(total)
                     task.process.signals.reap(child.process.pid)
                     if child.hasDescriptor {
@@ -1293,11 +1318,19 @@ struct Scheduler {
         task.state = .zombie(status)
         Kqueue.exited(pid, status)
         if task.isReaper && pid != root + 1 { abandonReaper(&task) }
-        if task.waitByPID && task.process.ppid != 0 {
-            post(20, to: Int(task.process.ppid) - 1,
+        let waiter = task.debug.owner == 0 ? task.process.ppid : task.debug.owner
+        if task.waitByPID && waiter != 0 {
+            post(20, to: Int(waiter) - 1,
                  notice: SignalNotice(child: task.process, status: status, exitValue: task.exitValue))
         }
         for i in 0..<slots.count {
+            if slots[i]?.debug.owner == pid {
+                slots[i]?.debug.owner = 0
+                if slots[i]?.traced == true {
+                    slots[i]?.traceMask = nil
+                    _ = sendToSlot(9, i)
+                }
+            }
             if slots[i]?.process.ppid == pid {
                 guard let adopter = slots[i]?.reaper, adopter != 0 else { continue }
                 slots[i]?.process.ppid = adopter
@@ -1309,12 +1342,7 @@ struct Scheduler {
                     continue
                 }
                 slots[i]?.waitByPID = true
-                if slots[i]?.traced == true {
-                    // FreeBSD defaults kern.kill_on_debugger_exit to one.
-                    slots[i]?.traceMask = nil
-                    _ = sendToSlot(9, i)
-                    continue
-                }
+                if slots[i]?.traced == true { continue }
                 if let signal = slots[i]?.deathSignal, signal != 0, sendToSlot(signal, i) == true {
                     notifyJobParent(adopter)
                 }
@@ -1549,7 +1577,29 @@ struct Scheduler {
                 task.complete(result, r)
             }
             if task.extended.deferredClear && !task.extended.clear() { task.process.signals.post(11) }
-            if !task.retry {
+            if !task.retry && !task.debug.resumeEntry {
+                // A blocked syscall can finish through several wake paths.
+                // Observe it once here, with its final user return frame.
+                if task.debug.executing {
+                    task.debug.executing = false
+                    if let mask = task.traceMask, mask & 4 != 0 || task.debug.childPID != 0 {
+                        traceStop(&task, flags: task.debug.childPID == 0 ? 8 : 0x48)
+                        return
+                    }
+                }
+                if task.debug.resumeSignal {
+                    task.debug.resumeSignal = false
+                    switch task.process.signals.resumeTraced(&task.frame, signal: task.debug.signal) {
+                    case .none: break
+                    case .caught: task.caughtSignal()
+                    case .action(let signal):
+                        if SignalState.stops(UInt64(signal)) {
+                            task.stop(signal)
+                            notifyJobParent(task.process.ppid)
+                        } else { finish(&task, signal) }
+                        return
+                    }
+                }
                 // FreeBSD installs every deliverable frame before userret.
                 // Each frame changes the mask for the next delivery. An
                 // unblocked higher signal can therefore run first, while
@@ -1559,7 +1609,9 @@ struct Scheduler {
                     case .none: break delivery
                     case .caught: task.caughtSignal()
                     case .action(let signal):
-                        if SignalState.stops(UInt64(signal)) || (task.traced && signal != 9) {
+                        if task.traced && signal != 9 {
+                            traceStop(&task, flags: 0, signal: signal)
+                        } else if SignalState.stops(UInt64(signal)) {
                             task.stop(signal)
                             if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
                             notifyJobParent(task.process.ppid)
@@ -1625,7 +1677,19 @@ struct Scheduler {
             }
             let retrying = task.retry
             // A blocked syscall can resume several times after one entry.
-            if !retrying { unsafe TopMemory.events.syscalls &+= 1 }
+            if task.debug.resumeEntry {
+                task.debug.resumeEntry = false
+            } else if !retrying {
+                unsafe TopMemory.events.syscalls &+= 1
+                if let mask = task.traceMask {
+                    task.debug.begin(task.frame)
+                    if mask & 2 != 0 {
+                        task.debug.resumeEntry = true
+                        traceStop(&task, flags: 4)
+                        return
+                    }
+                }
+            }
             task.retry = false
             let r = task.frame
             #if ABI_OBSERVE
@@ -2023,10 +2087,9 @@ struct Scheduler {
                     task.execed = true
                     terminalEvents(&task)
                     wakeIO()
-                    if task.traceMask == 1 { // PTRACE_EXEC
-                        task.stop(5)
-                        if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
-                        notifyJobParent(task.process.ppid)
+                    if let mask = task.traceMask, mask & 5 != 0 {
+                        task.debug.executing = false
+                        traceStop(&task, flags: 0x18) // PL_FLAG_EXEC | PL_FLAG_SCX
                         return
                     }
                 }
@@ -3546,10 +3609,18 @@ extension Scheduler {
 }
 #endif
 
-// Cooperative ptrace(2) and pdptrace(2). A child opts in, its own parent
-// consumes a wait event, then the parent may inspect thread IDs or resume.
-// No external attach, signal injection, register or memory operations.
+// Cooperative ptrace(2) and pdptrace(2). Only the opted-in child's parent
+// can trace the child and its followed descendants. No external attach,
+// arbitrary signal injection, memory writes or register changes.
 extension Scheduler {
+    private mutating func traceStop(_ task: inout Task, flags: UInt64, signal: UInt16 = 5) {
+        task.debug.flags = flags
+        task.debug.signal = flags == 0 ? UInt64(signal) : 0
+        task.stop(signal)
+        if task.hasDescriptor { wakeProcessWaiters(Int(task.process.pid) - 1) }
+        notifyJobParent(task.debug.owner)
+    }
+
     private mutating func cooperativeTrace(_ r: UserFrame, task: inout Task) -> ResultCode {
         let request = r.x0 & 0xffff_ffff
         let descriptor = r.x8 == 605
@@ -3560,6 +3631,7 @@ extension Scheduler {
                   let owner = slots.span[Int(parent - 1)], owner.process.jid == task.process.jid,
                   owner.process.credentials.canDebug(task.process.credentials) else { return .error(1) }
             guard task.peers == 0, task.borrowedVM == nil, task.waitByPID else { return .error(45) }
+            task.debug.owner = parent
             task.traceMask = 1 // PTRACE_DEFAULT = PTRACE_EXEC
             return .value(0)
         }
@@ -3574,7 +3646,11 @@ extension Scheduler {
             guard case .value(let number) = lookup else { return lookup }
             pid = number
         } else {
-            pid = r.x1 & 0xffff_ffff
+            let id = r.x1 & 0xffff_ffff
+            if id > 100000 && id <= 100000 + UInt64(slots.count) {
+                pid = id - 100000
+                guard slots.span[Int(pid - 1)]?.tid == id else { return .error(3) }
+            } else { pid = id }
         }
         if pid == task.process.pid { return .error(request == 10 ? 22 : 1) }
         guard pid > 0, pid <= UInt64(slots.count) else { return .error(3) }
@@ -3588,24 +3664,44 @@ extension Scheduler {
         guard let mask = child.traceMask else { return .error(1) }
         // WNOWAIT leaves jobEvent pending. A plain job stop does not confer
         // any inspection rights, even on a parent with a process descriptor.
-        guard child.process.ppid == task.process.pid, child.stopped, child.jobEvent == nil else {
+        guard child.debug.owner == task.process.pid, child.stopped, child.jobEvent == nil else {
             return .error(16)
         }
         let address = descriptor ? r.x3 : r.x2
         let data = (descriptor ? r.x4 : r.x3) & 0xffff_ffff
         switch request {
-        case 7, 11: // PT_CONTINUE, PT_DETACH
+        case 7, 11, 20, 21, 22: // PT_CONTINUE, PT_DETACH, PT_TO_SCE/SCX, PT_SYSCALL
             guard data <= 128 else { return .error(22) }
-            guard data == 0, request == 11 || address == 1 else { return .error(45) }
-            if request == 11 { slots[index]?.traceMask = nil }
+            guard request == 11 || address == 1,
+                  data == 0 || (child.debug.signal == data && child.process.signals.traceNotice != nil)
+            else { return .error(45) }
+            if request == 11 {
+                slots[index]?.traceMask = nil
+                slots[index]?.debug.owner = 0
+            } else if request >= 20 {
+                slots[index]?.traceMask = mask | (request == 20 ? 2 : request == 21 ? 4 : 6)
+            }
+            if data != 0 { slots[index]?.debug.resumeSignal = true }
+            else { slots[index]?.process.signals.traceNotice = nil }
             slots[index]?.stopped = false
             return .value(0)
+        case 12: // PT_IO
+            guard task.process.fs.sameRoot(as: child.process.fs) else { return .error(1) }
+            return ChildTrace.readData(address, child: child.borrowedVM ?? index,
+                                       parent: task.borrowedVM ?? Int(task.process.pid - 1))
+        case 13: // PT_LWPINFO
+            return child.debug.lwpInfo(address, size: data, tid: child.tid,
+                                       name: child.threadName ?? child.process.info.name, signals: child.process.signals)
         case 14: // PT_GETNUMLWPS
             return .value(UInt64(child.peers + 1))
         case 15: // PT_GETLWPLIST
             guard data > 0 && data <= Int32.max else { return .error(22) }
             let tid = child.tid
             return UserSpace.write(address, 4) { $0.put(0, tid, width: 4) } ? .value(1) : .error(14)
+        case 23, 24: // PT_FOLLOW_FORK, PT_LWP_EVENTS
+            let bit: UInt64 = request == 23 ? 8 : 16
+            slots[index]?.traceMask = data == 0 ? mask & ~bit : mask | bit
+            return .value(0)
         case 25: // PT_GET_EVENT_MASK
             guard data == 4 else { return .error(22) }
             return UserSpace.write(address, 4) { $0.put(0, mask, width: 4) } ? .value(0) : .error(14)
@@ -3615,9 +3711,11 @@ extension Scheduler {
                 UInt64(bytes[0]) | UInt64(bytes[1]) << 8 | UInt64(bytes[2]) << 16 | UInt64(bytes[3]) << 24
             }) else { return .error(14) }
             guard events & ~0x3f == 0 else { return .error(22) }
-            guard events <= 1 else { return .error(45) }
+            guard events & 32 == 0 else { return .error(45) } // PTRACE_VFORK
             slots[index]?.traceMask = events
             return .value(0)
+        case 27: return child.debug.arguments(address, size: data)
+        case 28: return child.debug.result(address, size: data, frame: child.frame)
         default: return .error(45)
         }
     }
