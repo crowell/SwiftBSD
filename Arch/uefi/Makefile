@@ -267,7 +267,9 @@ $(X_NATIVE).loader.obj $(ARM_NATIVE).loader.obj: Arch/uefi/native.h Arch/uefi/ef
 	    -O2 -ffreestanding -fno-stack-protector -Wall -Wextra -Werror -c $(filter %.c,$^) -o $@
 $(X_NATIVE).stack.obj $(ARM_NATIVE).stack.obj: Arch/uefi/native.S Arch/uefi/Makefile | $(OUT)
 	$(CLANG) $(ARCH_FLAGS) -c $< -o $@
-$(X_NATIVE)/$(APP): NATIVE_MACHINE = /machine:x64
+# Keep the EFI image below the kernel. The linker's default 5 GiB
+# address would split the login frame pool at [4 GiB, 6 GiB).
+$(X_NATIVE)/$(APP): NATIVE_MACHINE = /machine:x64 /base:0x08000000
 $(ARM_NATIVE)/$(ARM_APP): NATIVE_MACHINE = /machine:arm64 /base:0xe0000000
 $(X_NATIVE)/$(APP): $(X_NATIVE).obj $(X_NATIVE).loader.obj $(X_NATIVE).stack.obj
 $(ARM_NATIVE)/$(ARM_APP): $(ARM_NATIVE).obj $(ARM_NATIVE).loader.obj $(ARM_NATIVE).stack.obj
