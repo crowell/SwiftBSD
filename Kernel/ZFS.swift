@@ -572,10 +572,12 @@ struct ZFS {
               current(file, aliasesVerified: aliasesVerified, read: read) else { return nil }
         var done = 0
         while done < bytes.count {
-            let end = done + min(Self.maxWriteSize, bytes.count - done)
-            guard intent.append(file.object, on: disk, at: offset + UInt64(done),
-                                bytes: bytes.extracting(done..<end), read: read, write: write, flush: flush)
-                else { return done == 0 ? nil : done }
+            let amount = min(bytes.count - done, intent.writeLimit)
+            let end = done + amount
+            guard amount > 0,
+                  intent.appendWrites(file.object, on: disk, at: offset + UInt64(done),
+                                      bytes: bytes.extracting(done..<end), read: read,
+                                      write: write, flush: flush) else { return done == 0 ? nil : done }
             done = end
         }
         return done

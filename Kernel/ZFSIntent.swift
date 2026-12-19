@@ -175,6 +175,13 @@ struct ZFSIntent {
         #endif
     }
 
+    // One device request can span at most eight records and must stay
+    // within a verified 16 MiB region. The blank tail is outside capacity.
+    private static let batchSlots = 8
+    var writeLimit: Int {
+        min(Self.batchSlots, min(remaining, 2048 - count % 2048)) * ZFS.maxWriteSize
+    }
+
     private var enabled = false
     private var headed = false
     private var head: UInt64 = 0
@@ -462,12 +469,7 @@ struct ZFSIntent {
         if empty {
             // Refuse to initialize a new chain over stale log data. A
             // zeroed head with surviving records is not a clean log.
-            guard load(0, into: &buf, read: read) else { return false }
-            if !buf.span.zfsZero {
-                enabled = false
-                if buf.span.zfs64(104) == guid0 || buf.span.zfs64(112) == guid1 { return false }
-            }
-            return true
+            return checkTail(from: 0, scratch: &objectSet, read: read)
         }
         guard valid(-1, block: &buf), buf.span.zfs64(136) == 184 else { return false }
         headed = true
@@ -490,15 +492,7 @@ struct ZFSIntent {
                 cursor += 8192
             }
             if buf.span.zfsZero {
-                if count == capacity { return true }
-                // A blank inside a longer chain must not silently discard
-                // its successors, even with a torn or zeroed sector.
-                guard load(count + 1, into: &buf, read: read) else { return false }
-                if !buf.span.zfsZero {
-                    enabled = false
-                    if buf.span.zfs64(104) == guid0 || buf.span.zfs64(112) == guid1 { return false }
-                }
-                return true
+                return checkTail(from: count + 1, scratch: &objectSet, read: read)
             }
             guard count < capacity, records.reserve(count), valid(count, block: &buf),
                   var event = decode(count, buf.span) else { return false }
@@ -554,7 +548,32 @@ struct ZFSIntent {
 
     private func load(_ index: Int, into buf: inout ZILBlock, read: ZFSRead) -> Bool {
         var bytes = buf.mutableSpan._consumingExtracting(0..<(index < 0 ? 4096 : 8192))
-        return read(sector(index), &bytes)
+        return read(sector(index), &bytes) && bytes.count == (index < 0 ? 4096 : 8192)
+    }
+
+    // One interrupted device request can persist blocks out of order.
+    // Never join a new prefix to a surviving suffix beyond a blank gap.
+    // Inspect the entire possible suffix, even if the next slot is blank.
+    private mutating func checkTail(from start: Int, scratch: inout ZFSBuffer, read: ZFSRead) -> Bool {
+        var i = start
+        let end = min(count + Self.batchSlots, capacity + 1)
+        while i < end {
+            let slots = min(end - i, 2048 - i % 2048)
+            do {
+                var bytes = scratch.mutableSpan._consumingExtracting(0..<(slots * 8192))
+                guard read(sector(i), &bytes), bytes.count == slots * 8192 else { return false }
+            }
+            for j in 0..<slots {
+                let slot = scratch.span.extracting((j * 8192)..<((j + 1) * 8192))
+                if !slot.zfsZero {
+                    enabled = false
+                    let first = slot.zfs64(104), second = slot.zfs64(112)
+                    if first == guid0 || second == guid1 { return false }
+                }
+            }
+            i += slots
+        }
+        return true
     }
 
     private func verifier(_ index: Int, at offset: Int, in buf: inout ZILBlock) {
@@ -694,6 +713,102 @@ struct ZFSIntent {
                load(index, into: &buf, read: read) && buf.span.zfsEquals(block.span)
     }
 
+    private mutating func prepare(_ disk: ZFSVdev, read: ZFSRead) -> Bool {
+        enabled = false
+        guard disk.stillExported(read: read) else { return false }
+        if !headed { return true }
+        var previous = ZILBlock(repeating: 0)
+        return load(count - 1, into: &previous, read: read) && valid(count - 1, block: &previous)
+    }
+
+    private mutating func startLog(read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool,
+                                   flush: () -> Bool) -> Bool {
+        if headed { return true }
+        var first = ZILBlock(repeating: 0)
+        first.put(136, 184)
+        guard commit(-1, block: &first, read: read, write: write, flush: flush) else { return false }
+        headed = true
+        return true
+    }
+
+    private static func dataRecord(_ object: UInt64, at offset: UInt64, bytes: Span<UInt8>,
+                                   into block: inout ZILBlock) {
+        let n = UInt64(bytes.count)
+        block.put(136, n == 0 ? 240 : 376 + ((n + 7) & ~7))
+        block.put(184, n == 0 ? 10 : 9)
+        block.put(216, object)
+        block.put(224, offset)
+        block.put(232, n)
+        for i in 0..<bytes.count { block[376 + i] = bytes[i] }
+    }
+
+    private func header(_ index: Int, into block: inout ZILBlock) {
+        block.put(192, block.span.zfs64(136) - 184)
+        block.put(200, txg)
+        block.put(208, UInt64(index + 1))
+    }
+
+    mutating func appendWrites(_ object: UInt64, on disk: ZFSVdev, at offset: UInt64,
+                               bytes: Span<UInt8>, read: ZFSRead,
+                               write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+        guard !bytes.isEmpty, bytes.count <= writeLimit, object > 0,
+              offset <= UInt64(Int64.max) - UInt64(bytes.count) else { return false }
+        if bytes.count <= ZFS.maxWriteSize {
+            return append(object, on: disk, at: offset, bytes: bytes, read: read,
+                          write: write, flush: flush)
+        }
+        return batch(object, on: disk, at: offset, bytes: bytes, read: read, write: write, flush: flush)
+    }
+
+    // Preserve one immediate TX_WRITE and one checksum per 8 KiB block.
+    // The old chain already points at this blank tail. An interruption can
+    // expose only a verified prefix to OpenZFS, which stops at the first
+    // invalid block. No separate data blocks need claiming or cleanup.
+    private mutating func batch(_ object: UInt64, on disk: ZFSVdev, at offset: UInt64,
+                                bytes: Span<UInt8>, read: ZFSRead,
+                                write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+        let slots = 1 + (bytes.count - 1) / ZFS.maxWriteSize
+        let length = slots * 8192
+        guard slots <= remaining, records.reserve(count + slots - 1) else { return false }
+        var events = InlineArray<8, Record>(repeating: Record())
+        var payload = InlineArray<65536, UInt8>(repeating: 0)
+        for i in 0..<slots {
+            let start = i * ZFS.maxWriteSize
+            let end = min(start + ZFS.maxWriteSize, bytes.count)
+            var block = ZILBlock(repeating: 0)
+            Self.dataRecord(object, at: offset + UInt64(start), bytes: bytes.extracting(start..<end),
+                            into: &block)
+            let index = count + i
+            header(index, into: &block)
+            guard let event = decode(index, block.span) else { return false }
+            events[i] = event
+            link(index, into: &block)
+            seal(index, block: &block)
+            for j in 0..<8192 { payload[i * 8192 + j] = block[j] }
+        }
+
+        guard prepare(disk, read: read) else { return false }
+        let start = sector(count)
+        var check = InlineArray<65536, UInt8>(repeating: 0)
+        do {
+            var target = check.mutableSpan._consumingExtracting(0..<length)
+            guard read(start, &target), target.count == length, target.span.zfsZero else { return false }
+        }
+        // The successor can be in a physically unrelated region.
+        var tail = ZILBlock(repeating: 0)
+        let sent = payload.span.extracting(0..<length)
+        guard load(count + slots, into: &tail, read: read), tail.span.zfsZero,
+              startLog(read: read, write: write, flush: flush),
+              write(start, sent), flush() else { return false }
+        var target = check.mutableSpan._consumingExtracting(0..<length)
+        guard read(start, &target), target.span.zfsEquals(sent) else { return false }
+        // No fallible operations past this point. Publish the entire batch
+        // only after its barrier and exact byte-for-byte verification.
+        for i in 0..<slots { remember(events[i]) }
+        enabled = true
+        return true
+    }
+
     mutating func append(_ object: UInt64, on disk: ZFSVdev, at offset: UInt64, bytes: Span<UInt8>,
                          operation: Operation = .data, target: Span<UInt8> = Span(),
                          read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
@@ -769,35 +884,17 @@ struct ZFSIntent {
             block.put(264, create.time)
             for i in 0..<bytes.count { block[288 + i] = bytes[i] }
         case .data:
-            block.put(136, n == 0 ? 240 : 376 + ((n + 7) & ~7))
-            block.put(184, n == 0 ? 10 : 9)
-            block.put(216, object)
-            block.put(224, offset)
-            block.put(232, n)
-            for i in 0..<bytes.count { block[376 + i] = bytes[i] }
+            Self.dataRecord(object, at: offset, bytes: bytes, into: &block)
         }
-        block.put(192, block.span.zfs64(136) - 184)
-        block.put(200, txg)
-        block.put(208, UInt64(count + 1))
+        header(count, into: &block)
         guard var event = decode(count, block.span), records.reserve(count) else { return false }
         event.object = object
         if case let .rename(replacing, _, directory) = operation {
             event.replaced = replacing
             event.directory = directory
         }
-        enabled = false
-        guard disk.stillExported(read: read) else { return false }
-        if headed {
-            var previous = ZILBlock(repeating: 0)
-            guard load(count - 1, into: &previous, read: read),
-                  valid(count - 1, block: &previous) else { return false }
-        } else {
-            var first = ZILBlock(repeating: 0)
-            first.put(136, 184)
-            guard commit(-1, block: &first, read: read, write: write, flush: flush) else { return false }
-            headed = true
-        }
-        guard commit(count, block: &block, read: read, write: write, flush: flush) else { return false }
+        guard prepare(disk, read: read), startLog(read: read, write: write, flush: flush),
+              commit(count, block: &block, read: read, write: write, flush: flush) else { return false }
         remember(event)
         enabled = true
         return true

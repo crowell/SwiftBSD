@@ -11,7 +11,7 @@ private final class Disk {
     var lost: UInt64?
     var corrupt: UInt64?
     var blank: UInt64?
-    var flushes = 0
+    var flushes = 0, submissions = 0
 
     init(_ name: String = "swiftwrite.img") throws {
         let url = URL(fileURLWithPath: name)
@@ -47,16 +47,25 @@ private final class Disk {
     }
 
     func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
-        precondition(bytes.count == (written.isEmpty ? 4096 : 8192))
-        precondition(sector >= 8192 && sector < sectors - 1024 - 16 && sector % 8 == 0)
-        precondition(seen.insert(sector).inserted)
+        let end = sector + UInt64(bytes.count / 512)
+        precondition(sector >= 8192 && end <= sectors - 1024 && sector % 8 == 0)
+        if written.isEmpty {
+            precondition(bytes.count == 4096)
+        } else {
+            precondition((8192...65536).contains(bytes.count) && bytes.count % 8192 == 0)
+            precondition((sector - 8192) >> 15 == (end - 1 - 8192) >> 15)
+        }
+        for slot in stride(from: sector, to: end, by: 16) {
+            precondition(seen.insert(slot).inserted)
+            written.append(slot)
+        }
         try! file.seek(toOffset: sector * 512)
         let original = try! file.read(upToCount: bytes.count)!
         precondition(original.count == bytes.count && original.allSatisfy { $0 == 0 })
         try! file.seek(toOffset: sector * 512)
         let data = Data((0..<bytes.count).map { bytes[$0] })
         try! file.write(contentsOf: data)
-        written.append(sector)
+        submissions += 1
         return true
     }
 
@@ -76,6 +85,58 @@ private final class Disk {
         precondition(n <= bytes.count && bytes[n...].allSatisfy { $0 == 0xfe })
         return Array(bytes.prefix(n))
     }
+}
+
+// Simulate persistence at sector granularity on top of the clean fixture.
+// Never write the injected failures to the backing pool.
+private final class Trial {
+    enum Fault: Equatable { case none, read(Int), corrupt(Int), write(Int), flush(Int) }
+    let disk: Disk
+    let fault: Fault
+    var changes: [(sector: UInt64, data: [UInt8])]
+    var reads = 0, writes = 0, flushes = 0
+
+    init(_ disk: Disk, after previous: Trial? = nil, fault: Fault = .none) {
+        self.disk = disk
+        self.fault = fault
+        changes = previous?.changes ?? []
+    }
+
+    func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        reads += 1
+        if fault == .read(reads) || !disk.read(sector, into: &bytes) { return false }
+        for (start, data) in changes {
+            let lo = max(sector, start)
+            let hi = min(sector + UInt64(bytes.count / 512), start + UInt64(data.count / 512))
+            if hi <= lo { continue }
+            for i in 0..<Int(hi - lo) * 512 {
+                bytes[Int(lo - sector) * 512 + i] = data[Int(lo - start) * 512 + i]
+            }
+        }
+        if fault == .corrupt(reads) {
+            // The MOS pointer check covers the start of its sector.
+            bytes[bytes.count == 512 && sector != 255 ? 16 : bytes.count - 1] ^= 1
+        }
+        return true
+    }
+
+    func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
+        writes += 1
+        let end = sector + UInt64(bytes.count / 512)
+        for (start, data) in changes {
+            precondition(end <= start || start + UInt64(data.count / 512) <= sector)
+        }
+        // Even a failed submission may have reached the device.
+        changes.append((sector, (0..<bytes.count).map { bytes[$0] }))
+        return fault != .write(writes)
+    }
+
+    func flush() -> Bool {
+        flushes += 1
+        return fault != .flush(flushes)
+    }
+
+    func open() -> ZFS? { ZFS.open(sectors: disk.sectors, read: read) }
 }
 
 @main
@@ -260,18 +321,135 @@ struct ZFSWriteTests {
         (0..<131072).map { UInt8(truncatingIfNeeded: $0 ^ ($0 >> 8) ^ ($0 >> 15)) }
     }
 
+    private static func batches(_ disk: Disk) {
+        let unit = ZFS.maxWriteSize
+        let bytes = Array(pattern().prefix(10 * unit + 37))
+        let base = Trial(disk)
+        var seed = base.open()!
+        let name = "/root/batch".utf8Span.span
+        let file = seed.create(name, mode: 0o600, uid: 0, gid: 0, read: base.read,
+                               write: base.write, flush: base.flush)!
+        precondition(base.changes.map { $0.data.count } == [4096, 8192])
+
+        func check(_ pool: inout ZFS, _ trial: Trial, _ count: Int) {
+            var output = [UInt8](repeating: 0, count: bytes.count)
+            var target = output.mutableSpan
+            precondition(pool.read(file, offset: 0, into: &target, read: trial.read) == count)
+            precondition(output.prefix(count).elementsEqual(bytes.prefix(count)))
+            precondition(pool.info(name, read: trial.read)?.size == UInt64(count))
+        }
+
+        let ok = Trial(disk, after: base)
+        var pool = seed
+        precondition(pool.write(file, offset: 0, from: bytes.span,
+                                read: ok.read, write: ok.write, flush: ok.flush))
+        precondition(ok.changes.map { $0.data.count } == [4096, 8192, 65536, 24576])
+        // Per batch: both export checks, predecessor, targets, successor,
+        // then exact readback. No per-record flush or repeated export reads.
+        precondition(ok.reads == 12 && ok.writes == 2 && ok.flushes == 2)
+        check(&pool, ok, bytes.count)
+        var recovered = ok.open()!
+        check(&recovered, ok, bytes.count)
+
+        for group in 0..<2 {
+            var faults: [Trial.Fault] = [.write(group + 1), .flush(group + 1)]
+            for i in 1...6 {
+                faults.append(.read(group * 6 + i))
+                faults.append(.corrupt(group * 6 + i))
+            }
+            for fault in faults {
+                let trial = Trial(disk, after: base, fault: fault)
+                var active = seed
+                let n = active.writeSome(file, offset: 0, from: bytes.span, read: trial.read,
+                                         write: trial.write, flush: trial.flush)
+                precondition(n == (group == 0 ? nil : 8 * unit))
+                precondition(!active.writable && active.pendingTransactions == 1 + group * 8)
+                let issued = trial.writes
+                switch fault {
+                case .write: precondition(issued == group + 1 && trial.flushes == group)
+                case .flush: precondition(issued == group + 1 && trial.flushes == group + 1)
+                case .read(let index), .corrupt(let index):
+                    let expected = group + (index % 6 == 0 ? 1 : 0)
+                    precondition(issued == expected && trial.flushes == expected)
+                case .none: preconditionFailure()
+                }
+                precondition(!active.truncate(file, size: 0, read: trial.read,
+                                              write: trial.write, flush: trial.flush))
+                precondition(trial.writes == issued)
+                check(&active, trial, group * 8 * unit)
+            }
+        }
+
+        // All exact interruption points are recoverable prefixes. A torn
+        // record or surviving suffix after a blank must fail closed.
+        for saved in 0...8 {
+            let crash = Trial(disk, after: ok)
+            crash.changes.removeLast()
+            crash.changes[2].data = Array(crash.changes[2].data.prefix(saved * 8192))
+            var prefix = crash.open()!
+            precondition(prefix.writable && prefix.pendingTransactions == 1 + saved)
+            check(&prefix, crash, saved * unit)
+        }
+        let hole = Trial(disk, after: ok)
+        hole.changes.removeLast()
+        for i in 0..<(7 * 8192) { hole.changes[2].data[i] = 0 }
+        precondition(hole.open() == nil)
+        let torn = Trial(disk, after: ok)
+        torn.changes.removeLast()
+        torn.changes[2].data.removeLast(512)
+        precondition(torn.open() == nil)
+
+        // The existing head must be durable and verified independently
+        // before any of the data records can be submitted.
+        let first = Trial(disk, fault: .flush(1))
+        var clean = first.open()!
+        let original = clean.info(path.utf8Span.span, read: first.read)!
+        precondition(!clean.write(original, offset: 0, from: bytes.span,
+                                  read: first.read, write: first.write, flush: first.flush))
+        precondition(!clean.writable && clean.pendingTransactions == 0)
+        precondition(first.writes == 1 && first.flushes == 1 && first.changes[0].data.count == 4096)
+        precondition(first.open()?.pendingTransactions == 0)
+        print("ZFS batch failures, durable prefixes and interrupted recovery passed")
+    }
+
+    // Write a once-only interrupted image for an independent OpenZFS
+    // import. Keep the five blocks following the gap on disk, including
+    // their valid checksums. No previously written block is changed.
+    private static func interruption(_ disk: Disk, torn: Bool) {
+        let trial = Trial(disk)
+        var pool = trial.open()!
+        let original = pool.info(path.utf8Span.span, read: trial.read)!
+        let bytes = Array(pattern().prefix(16 * ZFS.maxWriteSize))
+        precondition(pool.write(original, offset: 0, from: bytes.span,
+                                read: trial.read, write: trial.write, flush: trial.flush))
+        precondition(trial.changes.map { $0.data.count } == [4096, 65536, 65536])
+        let start = 2 * 8192 + (torn ? 4096 : 0)
+        for i in start..<(3 * 8192) { trial.changes[2].data[i] = 0 }
+        for (sector, data) in trial.changes {
+            precondition(disk.write(sector, from: data.span) && disk.flush())
+        }
+        precondition(disk.open() == nil)
+    }
+
     private static func large(_ disk: Disk) {
         var pool = disk.open()!
         print("ZFS intent log capacity", pool.transactionCapacity)
         let file = pool.create(bulk.utf8Span.span, mode: 0o644, uid: 0, gid: 0,
                                read: disk.read, write: disk.write, flush: disk.flush)!
         let chunk = pattern()
+        let barriers = disk.flushes
         for offset in stride(from: 0, to: size, by: chunk.count) {
             precondition(pool.writeSome(file, offset: UInt64(offset), from: chunk.span,
                                         read: disk.read, write: disk.write, flush: disk.flush) == chunk.count)
         }
         precondition(pool.info(bulk.utf8Span.span, read: disk.read)?.size == UInt64(size))
         precondition(pool.pendingTransactions > 32768)
+        // 17 records per 128 KiB write, with at most one extra request
+        // per region if the group must be split at a boundary.
+        let calls = size / chunk.count
+        precondition(disk.submissions == disk.flushes &&
+                     disk.flushes - barriers <= calls * 3 + pool.pendingTransactions / 2048)
+        print("ZFS catalogue flushes", disk.flushes - barriers)
         precondition(zip(disk.written.dropFirst(), disk.written.dropFirst(2)).contains { $1 != $0 + 16 })
         let before = disk.written.count
         precondition(!pool.write(file, offset: UInt64(Int64.max) - UInt64(chunk.count - 1), from: chunk.span,
@@ -655,6 +833,10 @@ struct ZFSWriteTests {
     static func main() throws {
         let disk = try Disk()
         switch CommandLine.arguments[1] {
+        case "gap", "torn":
+            interruption(disk, torn: CommandLine.arguments[1] == "torn")
+            return
+        case "batch": batches(disk); return
         case "write":
             // Same geometry and no bootfs on any of the control pools.
             // utf8only by itself leaves names bytewise comparable.
@@ -664,6 +846,7 @@ struct ZFSWriteTests {
                 let unsupported = try Disk(name)
                 precondition(unsupported.open() == nil)
             }
+            batches(disk)
             change(disk)
             move(disk)
             links(disk)
