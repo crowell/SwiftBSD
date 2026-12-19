@@ -18,10 +18,12 @@ kernel concurrency.
 
 ## Current implementation
 
-2A through 2F are in place. Each online user CPU selects work, enters
-user mode and handles its own traps. Ordinary handlers still take Giant.
-The [2F results](#2f-independent-scheduling) distinguish progress during
-another CPU's user interval from simultaneous kernel execution.
+Each online user CPU selects work, enters user mode and handles its own
+traps. [Step 2G](#2g-blocking-and-wakeups) adds directed wakeups and
+retained I/O continuations to the independent scheduler. Ordinary handlers
+still take Giant. The [2F tests](#2f-independent-scheduling) measure
+progress during another CPU's user interval. Concurrent execution of
+ordinary handlers is the next milestone.
 
 ## FreeBSD 15.2 reference
 
@@ -98,20 +100,19 @@ recursion and attempts to sleep with a spin lock held. Do not wait for a CPU
 that needs a held lock in order to make progress. Exercise contention and
 handoff from every CPU. Add finer locks as each protected object is split out.
 
-[KernelLock.swift](../Kernel/KernelLock.swift) uses two FIFO ticket locks.
-The order is **Giant then scheduler**. The scheduler lock may be taken
-alone. Its callbacks only examine or update reservations. They must never
-wait or take another lock. CPU-local tickets reject recursion, wrong-owner
-unlock and inversion. arm64 waits with WFE and signals with SEV. amd64
-waits with PAUSE. Giant is a transitional busy-wait lock until the scheduler
-can park a kernel continuation.
+[KernelLock.swift](../Kernel/KernelLock.swift) originally used two FIFO
+ticket locks. In 2G, Giant alone serializes grants. CPU-local tickets reject
+recursion and wrong-owner unlock. On arm64, a contended acquire uses
+LDAXR on the owner word before WFE. The release store wakes waiters
+via the exclusive monitor. On amd64, a waiter uses PAUSE. Neither
+architecture may park a blocked syscall while holding Giant.
 
 Before 2F, the boot CPU held a group of execution reservations until
 the last worker returned. The exclusive handoff fixture still exercises
 this constraint under `VM_CHECKS`. The production scheduler now takes
 Giant independently of the user mask. Each CPU clears only its own
 reservation before it queues for Giant. User execution and idle waits
-hold neither ticket.
+run with Giant released.
 
 `make check-vm-smp SMP_CPUS=4` forces all three APs to take waiting
 tickets before the boot CPU releases Giant. Every CPU increments a shared
@@ -217,9 +218,10 @@ releasing Giant, then parks using WFE on arm64 or HLT on amd64. CPU 0
 continues polling devices and deadlines when it has no runnable work.
 A single CPU uses direct dispatch without a scheduling barrier.
 
-The short scheduler lock protects user reservations. A writer can wait
-while holding Giant because returning readers never need Giant to release
-their leases. Other address spaces can stay in user mode. This is a
+Each CPU publishes its user reservation in a separate atomic word.
+A writer holding Giant can wait for readers to release their leases with
+a release store. The writer observes that store with an acquire load.
+Other address spaces can stay in user mode. This is a
 wait for the next bounded trap return. The wait still delays
 unrelated kernel entries queued for Giant. The same protocol protects
 libthr word updates, shared semaphore aliases and changes to a child's
@@ -237,11 +239,45 @@ check requires two handlers to hold Giant at once.
 
 ### 2G. Blocking and wakeups
 
-Register the wait atomically with releasing the condition lock. Retain the
-open description across sleep, release Giant before parking, and resume the
-existing explicit continuation. Wake only eligible waiters. Test races with
-signals, close/reuse, cancellation, short pipe writes and deadlines. Assert
-that completed bytes are never replayed.
+A failed condition check and registration in the I/O waiter bitmap both
+happen under Giant. The bitmap indexes stable thread cells. A signal or
+timeout can win the race with a normal wakeup, so the scheduler rechecks
+the cell state. Retirement removes the registration before reusing a slot.
+The waiter retries on its original trap CPU with its VM active. No Swift
+borrow or kernel stack frame remains live on behalf of the sleeping call.
+
+* Pipe traffic selects the peer endpoint and direction. Poll, select and
+  kevent record their interests during the readiness scan. For direct I/O,
+  the scheduler checks for data, EOF, peer shutdown or enough space to
+  make progress. Writes of at most PIPE_BUF wait for the entire request.
+  Regular file transfers can wake a knote tracking size or offset.
+* The open description survives close and fd reuse for blocked pipe,
+  eventfd, timerfd, notification, terminal and socket reads and writes.
+  On interruption or exit the scheduler drops the reference. A last close
+  can itself wake a peer. A signal after partial pipe progress returns the
+  committed prefix, including when the handler requested SA_RESTART.
+* A blocking pipe writev imports up to 1,024 descriptors into one to four
+  private wired pages. Each retry skips committed bytes, including a
+  partial vector. The payload stays in user memory. Completion, signal
+  interruption and teardown release the descriptor pages.
+* CPU 0 used to check for work after a timed sleep of up to 1 ms. Now it
+  registers alongside the secondary CPUs. A remote wake sets a notice
+  before SEV on arm64 or a directed LAPIC interrupt on amd64. CPU 0
+  rechecks the notice while waiting for the timer. An idle amd64 CPU
+  reuses the LAPIC calibration from boot.
+
+Close, descriptor changes, network service and some device events still
+cause a broader readiness scan. Several eligible readers can race for the
+same data. A loser rechecks the condition under Giant and sleeps again.
+The scheduler still polls devices and timeouts. This is not a conversion
+of the device drivers to asynchronous completion.
+
+[Tests/threads.c](../Tests/threads.c) observes a sleeping eventfd reader
+through KERN_PROC_INC_THREAD before replacing its fd, then tests completion
+and pthread cancellation separately. It drains and compares a 256 KiB + 17
+byte payload for write and writev, including signal and reader-close cases.
+The writev test clears the original iovecs after observing the first bytes.
+A separate real-time test checks timer rearming and kevent wakeup.
 
 ## End-to-end proof
 
@@ -258,6 +294,97 @@ ownership and narrower locks, then require overlapping handler intervals
 outside lock waits on different CPUs. Validate with pkg, parallel builds and
 desktop responsiveness after that gate. A single runnable thread cannot
 consume four CPUs at once. Keep benchmark images disposable.
+
+## 2G measurements
+
+Compared the merged 2F kernel at `7fb1dfb` with 2G at `5f4f276` and
+FreeBSD 15.2-RELEASE GENERIC. Each pair used the same SMP executable,
+2 GiB of RAM, vCPU count, accelerator and CPU flags. QEMU machine types,
+boot devices and filesystems differ. The desktop VM stayed open during
+testing. Some reference boots overlapped other host work. Treat the
+timings as local measurements.
+
+### Pipe latency
+
+[Tests/smp.c](../Tests/smp.c) pins the parent to CPU 0 and the child to
+the last CPU. After a warmup, it times 128 request and reply exchanges
+on two pipes. Both sides verify every byte. Numbers are microseconds
+per round trip, including scheduling and four I/O calls. Lower is better.
+
+| Guest | CPUs | 2F | 2G | GENERIC |
+| --- | ---: | ---: | ---: | ---: |
+| arm64 HVF | 1 | 6.48 | 5.83 | 0.91 |
+| arm64 HVF | 2 | 1264.36 | 16.93 | 11.80 |
+| arm64 HVF | 4 | 1258.22 | 16.64 | 11.70 |
+| arm64 TCG | 1 | 158.56 | 154.48 | 55.99 |
+| arm64 TCG | 2 | 1499.60 | 274.07 | 91.45 |
+| arm64 TCG | 4 | 1552.69 | 276.60 | 104.55 |
+| amd64 TCG | 1 | 176.57 | 157.12 | 35.77 |
+| amd64 TCG | 2 | 2105.85 | 332.27 | 47.27 |
+| amd64 TCG | 4 | 2122.00 | 339.64 | 46.48 |
+
+Both latency tables use the median of three SwiftBSD boot means at four
+CPUs under TCG and nine interleaved boot means per SwiftBSD build at
+four CPUs under HVF. The other cells use one boot each. The long delay
+on 2F appeared when the reply had to wake a different CPU. Making CPU 0
+interruptible during timed idle and directing wakeups to eligible CPUs
+removed most of that delay. These numbers include all changes since 2F.
+
+### CPU 0 file regression
+
+Microseconds per iteration of the same 64-iteration mutable file loop
+described below. Each cell gives CPU 0 followed by CPU 3. The two
+callers run at different times.
+
+| Four CPUs | 2F rerun | 2G | GENERIC |
+| --- | ---: | ---: | ---: |
+| arm64 HVF | 8.39 / 17.22 | 8.98 / 16.19 | 2.28 / 2.36 |
+| arm64 TCG | 295.91 / 404.03 | 199.00 / 304.08 | 83.58 / 74.20 |
+| amd64 TCG | 251.06 / 359.48 | 243.31 / 330.94 | 125.52 / 118.47 |
+
+CPU 0 improved on TCG in this sample, with a small change on amd64.
+At one CPU, the 2G file loop took 4.83, 139.02 and 134.40 microseconds
+in table order. The four-CPU HVF regression remains. Rotating three
+builds through nine boots each gave 8.39 µs for 2F, 9.57 µs at
+`d3a4a56` with the separate scheduler lock removed, and 8.98 µs with
+the ARM exclusive monitor handoff. The final HVF result was about 7%
+slower than the matched 2F run. A separate three-boot series measured
+8.35 and 9.51 µs for 2F and 2G. The original 2F baseline below was
+slower than either rerun. Idle wake latency and the cost of reentering
+the kernel on a busy CPU are distinct. Ordinary calls still pass through
+the per-CPU loop, translation lease and Giant on each user return.
+
+### Idle readers and regression checks
+
+[The pipe wakeup test](../Tools/abi/pipe_wakeup.py) exchanges 3,000
+messages while two other readers sleep on unrelated pipes. This test
+uses unpinned processes. Each reader must finish when its own data
+arrives. A single four-CPU run per guest gave the following round trips
+per second. Higher is better. The last column is the sum of both idle
+readers' voluntary switches, including startup and teardown.
+
+| Guest | 2F | 2G | GENERIC | Switches 2F / 2G / GENERIC |
+| --- | ---: | ---: | ---: | ---: |
+| arm64 HVF | 793 | 55,839 | 199,362 | 9 / 2 / 4 |
+| arm64 TCG | 608 | 4,006 | 9,503 | 6 / 2 / 6 |
+| amd64 TCG | 481 | 2,618 | 26,436 | 5 / 2 / 2 |
+
+The SMP and pthread probes passed at 1, 2 and 4 CPUs on both kernels
+in all three configurations. SwiftBSD also passed the base and package
+VM checks at these CPU counts, the host tests, the fixed stack check and
+99 single-CPU ABI probes on each architecture. The largest individual
+fixed frame was 912,576 bytes. Four-CPU package kernels passed the SMP
+and pthread probes at multiuser login with 4 GiB and disposable volumes.
+These runs did not test Xfce interaction or physical hardware.
+
+Use the [SMP commands](#reproducing-the-2e-through-2g-checks) and the
+following for the idle readers. The HVF run requires Apple silicon.
+
+```sh
+python3 -B Tools/abi/pipe_wakeup.py --arch arm64 --accel tcg --cpus 4
+python3 -B Tools/abi/pipe_wakeup.py --arch amd64 --accel tcg --cpus 4
+python3 -B Tools/abi/pipe_wakeup.py --arch arm64 --accel hvf --cpus 4 --log-dir .build/pipe-hvf
+```
 
 ## 2F measurements
 
@@ -335,7 +462,7 @@ done
 python3 -B Tools/abi/smp_processes.py --arch arm64 --accel hvf --cpus 1 2 4 --log-dir .build/smp-hvf
 ```
 
-## Reproducing the 2E and 2F checks
+## Reproducing the 2E through 2G checks
 
 Run from the SwiftBSD repository. The stock runner boots a disposable
 FreeBSD 15.2-RELEASE GENERIC guest with the same compiled probe from the
