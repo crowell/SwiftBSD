@@ -5,6 +5,7 @@ For an older VM stuck at the PS/2 keyboard warning, enable “Force PS/2 control
 UTM first. To recover into a separate VM, power off the original completely
 and run this with boot_installed.py alongside utm.py and qemu-img installed.
 
+  python3 utm.py arm64 Full.utm --installed SwiftBSD-arm64-hvf-ufs.raw --network
   python3 utm.py amd64 New.utm --recover "Virtual Machine.utm"
 
 Recovery copies one standalone disk, starts with fresh EFI variables and
@@ -100,6 +101,29 @@ def configuration(arch, name):
         "Sharing": {"DirectoryShareMode": "None", "DirectoryShareReadOnly": True,
                     "ClipboardSharing": False},
     }
+
+
+def installed_arm64_configuration(name, *, network=False):
+    """NativeLogin ARM64 HVF, with the same USB and disk layout as boot_installed."""
+    config = configuration("arm64", name)
+    config["System"].update(MemorySize=3072, CPUCount=4)
+    config["Drive"] = [config["Drive"][1]]
+    config["Input"]["UsbBusSupport"] = "3.0"
+    # UTM supplies the keyboard, mouse and tablet on its NEC xHCI bus.
+    # Keep VirtIO off PCI, and identify the installed root for writable mounts.
+    net = [USER_NETDEV, "-device virtio-net-device,netdev=net0"] if network else ["-nic none"]
+    config["QEMU"]["AdditionalArguments"] = [
+        "-serial null", "-global virtio-mmio.force-legacy=true",
+        "-device virtio-rng-device", *net,
+        "-device virtio-blk-device,drive=driveSystem,serial=SwiftBSD-root,bootindex=1",
+    ]
+    config["Information"]["Notes"] = (
+        "SwiftBSD ARM64 HVF installed system. Boot directly without an ISO. "
+        "Log in on the graphical console and run startx if Xorg and Xfce are installed."
+        + (" Outbound QEMU networking is enabled without port forwarding." if network
+           else " Networking is disabled.")
+    )
+    return config
 
 
 def installer_configuration(arch, name, *, installed=False, network=False):
@@ -206,23 +230,29 @@ def recover_disk(image, disk):
             raise ValueError("The source disk changed. Power off the VM and try again.")
 
 
-def create(arch, output, resources=RESOURCES, *, bsdinstall=False, recover=None, network=False):
+def create(arch, output, resources=RESOURCES, *, bsdinstall=False, recover=None, installed=None, network=False):
     if output.suffix != ".utm":
         raise ValueError("choose a new directory ending in .utm")
-    if recover is not None:
-        if bsdinstall:
-            raise ValueError("Choose installation or recovery")
-        config = installer_configuration(arch, output.stem, installed=True, network=network)
+    if sum((bsdinstall, recover is not None, installed is not None)) > 1:
+        raise ValueError("Choose one source mode")
+    source = installed if installed is not None else recover
+    if source is not None:
         if any(p.suffix.lower() == ".utm" for p in output.resolve().parents):
-            raise ValueError("Create the recovered VM outside any existing .utm bundle")
-        recover = recover.expanduser()
-        if recover.suffix.lower() == ".utm":
-            recover = bundle_disk(recover)
+            raise ValueError("Create the new VM outside any existing .utm bundle")
+        source = source.expanduser()
+        if installed is not None:
+            if arch != "arm64" or source.suffix.lower() not in (".qcow2", ".raw"):
+                raise ValueError("--installed needs a standalone ARM64 HVF NativeLogin .raw or .qcow2")
+            config = installed_arm64_configuration(output.stem, network=network)
+        else:
+            config = installer_configuration(arch, output.stem, installed=True, network=network)
+            if source.suffix.lower() == ".utm":
+                source = bundle_disk(source)
     elif bsdinstall:
         config = installer_configuration(arch, output.stem, network=network)
     else:
         if network:
-            raise ValueError("--network applies only to --bsdinstall or --recover")
+            raise ValueError("--network applies only to --bsdinstall or --recover or --installed")
         config = configuration(arch, output.stem)
     variables = resources / ("edk2-arm-vars.fd" if arch == "arm64" else "edk2-i386-vars.fd")
     output = output.absolute()
@@ -234,10 +264,10 @@ def create(arch, output, resources=RESOURCES, *, bsdinstall=False, recover=None,
         # UTM probes the disk format. A probed raw image can reject writes
         # to sector zero, where the installer puts the protective MBR.
         disk = data / DISK_IMAGE
-        if recover is None:
+        if source is None:
             subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", disk, "32G"], check=True)
         else:
-            recover_disk(recover, disk)
+            recover_disk(source, disk)
         with (output / "config.plist").open("xb") as stream:
             plistlib.dump(config, stream)
     except BaseException:
@@ -254,18 +284,20 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--bsdinstall", action="store_true",
                       help="configure for the amd64 FreeBSD-based text installer")
+    mode.add_argument("--installed", type=Path, metavar="DISK",
+                      help="copy a powered-off ARM64 HVF NativeLogin .qcow2 or .raw into a four-CPU VM")
     mode.add_argument("--recover", type=Path, metavar="SOURCE",
                       help="copy a powered-off amd64 SwiftBSD console .utm, .qcow2 or .raw into a new VM")
     parser.add_argument("--network", action="store_true",
-                        help="enable outbound QEMU networking without port forwarding for --bsdinstall "
-                             "or --recover (offline by default)")
+                        help="enable outbound QEMU networking without port forwarding for --bsdinstall, "
+                             "--recover or --installed (offline by default)")
     args = parser.parse_args()
     try:
         create(args.arch, args.output, args.resources, bsdinstall=args.bsdinstall, recover=args.recover,
-               network=args.network)
+               installed=args.installed, network=args.network)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
-    if args.recover is not None:
+    if args.recover is not None or args.installed is not None:
         print(f"Open {args.output} in UTM and start it without an ISO. The original disk is unchanged.")
     else:
         print(f"Open {args.output} in UTM and select the {args.arch} installer ISO in the CD drive.")

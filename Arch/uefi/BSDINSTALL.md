@@ -177,6 +177,40 @@ emulation use `ACCEL=tcg`, `--accel tcg` and the application under
 PL011, the ARM generic timer and a random source. These tests use GICv3
 for HVF, GICv2 for TCG and a VirtIO random device.
 
+## Run the installed ARM64 system in UTM with HVF
+
+On Apple silicon, build a normal ARM64 HVF login disk with enough space
+for Xorg and Xfce. Skip the first two commands if you already have a
+current, fully shut-down ARM64 HVF NativeLogin UFS disk.
+
+```sh
+make -f Arch/uefi/Makefile native-arm64-efi NATIVE_LOGIN=1 ACCEL=hvf
+python3 -B Tools/distribution/bsdinstall.py --arch arm64 --accel hvf --fs ufs --disk-gib 32 \
+  --app .build/uefi/NativeLoginARM64-hvf/EFI/BOOT/BOOTAA64.EFI \
+  --fetch --test --login --output SwiftBSD-arm64-hvf-ufs.raw
+python3 -B Tools/distribution/utm.py arm64 SwiftBSD-HVF.utm \
+  --installed SwiftBSD-arm64-hvf-ufs.raw --network
+```
+
+The last command copies a standalone raw or qcow2 disk into a **new** UTM
+bundle. It checks image integrity and preserves the kernel and packages
+already on the disk. Select a matching ARM64 HVF install yourself. The
+tool does not detect the installed CPU or convert an amd64 guest. Allow
+space for a temporary copy and the new VM. The original stays unchanged.
+
+Open `SwiftBSD-HVF.utm` in UTM and press Play. Leave the CD drive empty.
+The QEMU backend uses Apple Hypervisor, four virtual CPUs, 3 GiB of RAM,
+a VirtIO disk, USB input and a graphical console. The optional `--network`
+uses outbound QEMU NAT without forwarded ports. The UTM Network pane
+stays empty. Do not add a second adapter.
+
+Log in as `root` (empty password on a fresh install). For a new disk run
+`pkg install xorg xfce xfce4-terminal dillo` once. Then run `startx`.
+Use **Control+Option+T** for Xfce Terminal and run `dillo` for the browser.
+Log out of Xfce to return to the console. Run `sync && /sbin/reboot -pq`
+to power off. The root filesystem and package database persist inside
+the bundle. Use this root desktop only for testing.
+
 ## Build an interactive Intel USB installer
 
 Use the amd64 EFI application above. The builder starts a temporary

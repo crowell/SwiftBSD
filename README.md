@@ -23,7 +23,8 @@ python3 -B Tools/distribution/boot_installed.py --arch amd64 --cpus 4 --graphics
 python3 -B Tools/distribution/boot_installed.py --arch arm64 --accel hvf --cpus 4 --graphics --usb utm --writable SwiftBSD-arm64-ufs.raw
 ```
 
-For UTM, shut the VM down, assign two or four virtual CPUs and boot the
+On Apple silicon, [open an installed ARM64 system in UTM with HVF](Arch/uefi/BSDINSTALL.md#run-the-installed-arm64-system-in-utm-with-hvf).
+For an existing UTM machine, shut it down, assign two or four virtual CPUs and boot the
 updated kernel. Check `sysctl hw.ncpu kern.smp.cpus kern.smp.active`.
 Older installations need a [kernel update](Arch/uefi/BSDINSTALL.md#upgrade-the-console-in-an-existing-utm-machine).
 The desktop launchers also accept `--cpus 4`. The default is one.

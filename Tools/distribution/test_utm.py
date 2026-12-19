@@ -124,6 +124,58 @@ class UTMTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--bsdinstall or --recover"):
             utm.create("amd64", self.bundle, self.root, network=True)
 
+    @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img not installed")
+    def test_installed_arm64_hvf(self):
+        disk = self.root / "Powered off.raw"
+        raw = bytes(510) + b"\x55\xaaEFI PART" + bytes(504) + b"x" * 512
+        disk.write_bytes(raw)
+        args = ["utm.py", "arm64", str(self.bundle), "--resources", str(self.root),
+                "--installed", str(disk), "--network"]
+        with patch.object(sys, "argv", args), patch("builtins.print") as message:
+            utm.main()
+            self.assertIn("without an ISO", message.call_args.args[0])
+        self.assertEqual(disk.read_bytes(), raw)
+        data = self.bundle / "Data"
+        subprocess.run(["qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2",
+                        disk, data / utm.DISK_IMAGE], check=True)
+        self.assertEqual((data / "efi_vars.fd").read_bytes(), b"arm variables")
+        cfg = plistlib.loads((self.bundle / "config.plist").read_bytes())
+        self.assertEqual(cfg["System"]["Architecture"], "aarch64")
+        self.assertEqual(cfg["System"]["Target"], "virt")
+        self.assertEqual(cfg["System"]["CPUCount"], 4)
+        self.assertEqual(cfg["System"]["MemorySize"], 3072)
+        self.assertTrue(cfg["QEMU"]["Hypervisor"])
+        self.assertTrue(cfg["QEMU"]["UEFIBoot"])
+        self.assertEqual(cfg["QEMU"]["MachinePropertyOverride"], "gic-version=3,acpi=off")
+        self.assertEqual(cfg["Input"]["UsbBusSupport"], "3.0")
+        self.assertEqual(cfg["Display"][0]["Hardware"], "virtio-ramfb")
+        drive, = cfg["Drive"]
+        self.assertEqual(drive["ImageName"], utm.DISK_IMAGE)
+        self.assertFalse(drive["ReadOnly"])
+        self.assertEqual(drive["Interface"], "None")
+        extra = cfg["QEMU"]["AdditionalArguments"]
+        self.assertIn("-device virtio-blk-device,drive=drive" + drive["Identifier"] +
+                      ",serial=SwiftBSD-root,bootindex=1", extra)
+        self.assertIn("-global virtio-mmio.force-legacy=true", extra)
+        self.assertIn("-device virtio-rng-device", extra)
+        self.assertIn("-netdev user,id=net0", extra)
+        self.assertIn("-device virtio-net-device,netdev=net0", extra)
+        self.assertNotIn("hostfwd", " ".join(extra))
+        self.assertEqual(cfg["Network"], [])
+
+    def test_installed_arm64_offline_and_source_constraints(self):
+        offline = utm.installed_arm64_configuration("Offline")["QEMU"]["AdditionalArguments"]
+        self.assertIn("-nic none", offline)
+        self.assertNotIn("netdev", " ".join(offline))
+        disk = self.root / "source.raw"
+        for arch, opts in (("amd64", dict(installed=disk)),
+                           ("arm64", dict(installed=self.root / "old.utm")),
+                           ("arm64", dict(installed=disk, bsdinstall=True)),
+                           ("arm64", dict(installed=disk, recover=disk))):
+            with self.subTest(arch=arch, opts=opts), self.assertRaises(ValueError):
+                utm.create(arch, self.bundle, self.root, **opts)
+        self.assertFalse(self.bundle.exists())
+
     def test_recover_refuses_unsafe_sources(self):
         disk = self.root / "disk.raw"
         disk.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
