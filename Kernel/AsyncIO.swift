@@ -146,14 +146,23 @@ struct AsyncIO {
     }
 
     mutating func service(limit: UInt64) {
-        for i in 0..<queued {
+        var i = 0
+        while i < queued {
             let job = queue[i]!
+            if i + 1 < queued, let next = queue[i + 1],
+               let (first, second) = Filesystem.performAIOPair(job, next) {
+                complete(job, first)
+                complete(next, second)
+                i += 2
+                continue
+            }
             if job.operation == 32 {
                 let buffer = job.vectors[0]
                 complete(job, UserSpace.lock(buffer.address, buffer.length, limit: limit))
             } else {
                 complete(job, Filesystem.performAIO(job))
             }
+            i += 1
         }
         queued = 0
     }

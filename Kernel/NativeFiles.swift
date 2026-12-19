@@ -828,6 +828,53 @@ extension NativeFiles {
         return n
     }
 
+    enum PairedSectorResult { case unavailable, committed, failed }
+
+    // Only the BSP calls this from a two-member lio_listio service. A
+    // mapped file needs PosixSHM.wroteNative propagation, so use the ordinary
+    // path for it. The UFS plan itself decides whether two extents are
+    // independent; no registry or cache change occurs when unavailable.
+    static func writeExistingSectorPair(_ left: Int, at leftOffset: UInt64,
+                                        from leftBytes: Span<UInt8>, _ right: Int,
+                                        at rightOffset: UInt64, from rightBytes: Span<UInt8>)
+        -> PairedSectorResult {
+        guard left != right, let fs = unsafe ufs,
+              editable(left, directory: false), editable(right, directory: false),
+              let leftInfo = stat(left), let rightInfo = stat(right),
+              let leftFile = inode(left, on: fs), let rightFile = inode(right, on: fs)
+        else { return .unavailable }
+        #if !XFCE
+        // A replaced but still open inode can live in a retired registry
+        // slot. Keep its close/write lifecycle on the existing scalar path.
+        guard !retired(left), !retired(right) else { return .unavailable }
+        #endif
+        #if hasFeature(Embedded)
+        guard !PosixSHM.access({ $0.hasNative(leftInfo.inode) || $0.hasNative(rightInfo.inode) })
+        else { return .unavailable }
+        #else
+        _ = leftInfo
+        _ = rightInfo
+        #endif
+        let result = fs.writeExistingSectorPair(leftFile, offset: leftOffset, from: leftBytes,
+                                                 rightFile, offset: rightOffset,
+                                                 from: rightBytes, now: now)
+        switch result {
+        case .unavailable: return .unavailable
+        case .failed:
+            unsafe readWrite = false
+            return .failed
+        case .committed:
+            guard refreshPayload(left), refreshPayload(right) else {
+                unsafe readWrite = false
+                return .failed
+            }
+            #if UFS_PAIR_TESTS
+            Console.write("UFS paired sector write committed\n")
+            #endif
+            return .committed
+        }
+    }
+
     static func writeDisk(_ i: Int, offset: UInt64, from bytes: Span<UInt8>) -> Int? {
         guard editable(i, directory: false) else { return nil }
         let count: Int

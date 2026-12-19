@@ -5423,6 +5423,48 @@ struct Filesystem {
 
     static func releaseAIO(_ slot: Int) { Table.release(slot) }
 
+    // lio_listio is the one syscall that can submit two independent AIO
+    // writes before the scheduler services the queue. Keep all fd, user VM
+    // and native filesystem access on the BSP. A rejected pair has made no
+    // disk change and the caller runs the two ordinary AIO jobs in order.
+    static func performAIOPair(_ left: borrowing AsyncIO.Request,
+                               _ right: borrowing AsyncIO.Request)
+        -> (ResultCode, ResultCode)? {
+        #if NATIVE_DISK
+        guard left.operation == 1, right.operation == 1,
+              left.slot >= 0, right.slot >= 0, left.count == 1, right.count == 1,
+              left.vectors[0].length == 512, right.vectors[0].length == 512,
+              left.offset % 512 == 0, right.offset % 512 == 0,
+              left.offset <= UInt64(Int.max) - 512,
+              right.offset <= UInt64(Int.max) - 512,
+              let first = Table.file(left.slot), let second = Table.file(right.slot),
+              first.flags & 8 == 0, second.flags & 8 == 0,
+              case .base(let firstIndex) = first.node,
+              case .base(let secondIndex) = second.node,
+              NativeFiles.owns(firstIndex), NativeFiles.owns(secondIndex)
+        else { return nil }
+        var firstBytes = InlineArray<512, UInt8>(repeating: 0)
+        var secondBytes = InlineArray<512, UInt8>(repeating: 0)
+        guard UserSpace.read(left.vectors[0].address, 512, { source in
+                  for i in 0..<512 { firstBytes[i] = source[i] }
+                  return true
+              }) == true,
+              UserSpace.read(right.vectors[0].address, 512, { source in
+                  for i in 0..<512 { secondBytes[i] = source[i] }
+                  return true
+              }) == true else { return nil }
+        switch NativeFiles.writeExistingSectorPair(firstIndex, at: left.offset,
+                                                   from: firstBytes.span, secondIndex,
+                                                   at: right.offset, from: secondBytes.span) {
+        case .unavailable: return nil
+        case .committed: return (.value(512), .value(512))
+        case .failed: return (.error(5), .error(5))
+        }
+        #else
+        return nil
+        #endif
+    }
+
     static func performAIO(_ job: borrowing AsyncIO.Request) -> ResultCode {
         // FreeBSD aio_process_rw uses the AIO daemon's limits.
         var limit = FileSizeLimit()
