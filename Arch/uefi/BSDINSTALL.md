@@ -207,6 +207,50 @@ and a 32 GiB sparse virtual disk. It is separate from the Xfce preview.
 3. Shut down after installation completes. Eject the ISO in UTM and
    start the same machine again. Log in as `root`.
 
+### If the installed VM stops at the console check
+
+If you see `PS/2` and `COM1` in the error, shut down the VM. In UTM
+5.0.9 select **Edit → QEMU → Tweaks → Force PS/2 controller**. Save
+and start the same VM with the ISO ejected. Keep the installed disk
+attached. No reinstall is needed. The installer can read a USB keyboard
+through firmware, but SwiftBSD needs PS/2 after firmware hands over control.
+
+Both `virtio-vga` and `VGA` work on Q35. If the loader reports no usable
+GOP display, select **VGA** under **Display**. Remove any manually added
+`usb-kbd` device if the login prompt appears but typing has no effect.
+For a serial console, use a 16550-compatible COM1 at `0x3f8`.
+
+### Networking for the amd64 console
+
+The console profile starts offline. Add `--network` to the `utm.py`
+command below for QEMU user networking with outbound NAT and no port
+forwards. To update an existing VM, shut it down, remove the emulated
+E1000 adapter and add these two entries in **QEMU → Arguments**. Remove
+`-nic none` if present. Keep the other settings and the installed disk.
+
+```text
+-netdev user,id=swiftbsd
+-device virtio-net-pci,disable-modern=on,addr=0x06,netdev=swiftbsd
+```
+
+The installed kernel expects QEMU's `10.0.2.0/24` network. Older images
+require PCI slot 6 to be free for the NIC. The UTM Network panel will
+look empty because QEMU arguments configure this device. After boot,
+check for `IPv4 online` and run these commands inside the guest.
+
+```sh
+ping -c 1 10.0.2.2
+getent hosts pkg.freebsd.org
+fetch -T 15 -o /dev/null https://pkg.freebsd.org/
+```
+
+To test a separate copy, shut down the source VM completely, then use
+`python3 -B Tools/distribution/utm.py amd64 Copy.utm --recover "Virtual Machine.utm" --network`.
+This requires a single standalone disk and creates new EFI variables.
+The original VM stays untouched.
+
+### Build the ISO and a blank UTM machine
+
 To build the ISO from the trusted memstick image above and generate
 an empty machine on macOS with UTM installed, run the following.
 

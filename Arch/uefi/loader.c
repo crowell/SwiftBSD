@@ -164,8 +164,16 @@ Status efi_main(void *image, SystemTable *system) {
         __asm__ volatile("inb $0x64, %0" : "=a"(status));
         if (status != 0xff) console.flags |= KEYBOARD;
     }
-    if (!(console.flags & (SERIAL | KEYBOARD)))
-        return unsupported(system, L"SwiftBSD: need RGB/BGR GOP and a PS/2 keyboard, or COM1 at 0x3f8.\r\n");
+    if (!(console.flags & SERIAL)) {
+        if (!console.framebuffer)
+            return unsupported(system,
+                L"SwiftBSD: no usable RGB/BGR GOP display or COM1 at 0x3f8.\r\n"
+                L"UTM: select VGA and enable Force PS/2 controller under QEMU.\r\n");
+        if (!(console.flags & KEYBOARD))
+            return unsupported(system,
+                L"SwiftBSD: no PS/2 controller or COM1 at 0x3f8. USB input unavailable.\r\n"
+                L"UTM: enable Force PS/2 controller under QEMU and restart this VM.\r\n");
+    }
 #endif
     if (!entropy_available()) {
         return unsupported(system, L"SwiftBSD: enable CPU RDRAND support for FreeBSD user programs.\r\n");
