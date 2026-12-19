@@ -32,16 +32,16 @@ def report(log, cpus, swiftbsd):
     if data.count("wallclock SMP probe passed") != 1:
         raise ValueError(f"incomplete wallclock probe in {log}")
     rows = re.findall(r"^wallclock mode=(gettimeofday-raw|realtime-raw|second-raw|gettimeofday-libc) "
-                      r"workers=(\d+) calls=(\d+) wall-us=(\d+)$", data, re.M)
+                      r"workers=(\d+) calls=(\d+) wall-us=(\d+) overlap-us=(\d+)$", data, re.M)
     variants = ("gettimeofday-raw", "realtime-raw", "second-raw", "gettimeofday-libc")
     if [(mode, int(workers)) for mode, workers, *_ in rows] != [(mode, cpus) for mode in variants]:
         raise ValueError(f"missing wallclock syscall result in {log}")
-    for mode, workers, calls, wall in rows:
-        calls, wall = map(int, (calls, wall))
-        if calls != 20000 * cpus or wall <= 0:
+    for mode, workers, calls, wall, overlap in rows:
+        calls, wall, overlap = map(int, (calls, wall, overlap))
+        if calls != 20000 * cpus or wall <= 0 or overlap > wall or (cpus > 1 and overlap == 0):
             raise ValueError(f"invalid throughput in {log}")
         print(f"{log.name}: {mode} {cpus} CPUs {calls} calls in {wall/1e6:.3f}s "
-              f"({calls*1e6/wall:.0f}/s)",
+              f"({calls*1e6/wall:.0f}/s), overlap {overlap/1e6:.3f}s",
               flush=True)
     fast = re.findall(r"^fastcalls((?: \d+)+)$", data, re.M)
     if swiftbsd:

@@ -129,7 +129,7 @@ run(int cpus, int mode)
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == i + 1);
     }
     CHECK(fastcalls(after, cpus) == has_fast);
-    uint64_t first = UINT64_MAX, last = 0;
+    uint64_t first = UINT64_MAX, last = 0, overlap_first = 0, overlap_last = UINT64_MAX;
     unsigned seen = 0;
     for (int i = 0; i < cpus; ++i) {
         struct interval span;
@@ -138,11 +138,15 @@ run(int cpus, int mode)
         seen |= 1U << span.cpu;
         if (span.begin < first) first = span.begin;
         if (span.end > last) last = span.end;
+        if (span.begin > overlap_first) overlap_first = span.begin;
+        if (span.end < overlap_last) overlap_last = span.end;
     }
     CHECK(seen == (1U << cpus) - 1 && close(report[0]) == 0 && close(ready[0]) == 0);
+    CHECK(cpus == 1 || overlap_last > overlap_first);
     static const char *names[] = {"gettimeofday-raw", "realtime-raw", "second-raw", "gettimeofday-libc"};
-    printf("wallclock mode=%s workers=%d calls=%d wall-us=%ju\n", names[mode],
-           cpus, LOOPS * cpus, (uintmax_t)(last - first));
+    printf("wallclock mode=%s workers=%d calls=%d wall-us=%ju overlap-us=%ju\n", names[mode],
+           cpus, LOOPS * cpus, (uintmax_t)(last - first),
+           (uintmax_t)(overlap_last > overlap_first ? overlap_last - overlap_first : 0));
     if (has_fast) {
         printf("fastcalls");
         for (int i = 0; i < cpus; ++i) {
