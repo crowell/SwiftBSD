@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Exercise stock startx on a powered-off native disk after pkg install xorg xfce.
+
+python3 -B Tests/installed_startx.py --arch arm64 --fs ufs --accel hvf disk.raw
+python3 -B Tests/installed_startx.py --arch amd64 --fs ufs --controller ahci disk.qcow2
+
+Use a fresh root account with the installer dotfiles and default keyboard
+shortcuts. QEMU runs headlessly without networking, in a disposable snapshot.
+"""
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+
+from installed_root import ROOT, boot
+
+sys.path.insert(0, str(ROOT / "Tools/desktop"))
+from smoke import Console, Session
+
+
+def check_packages(c):
+    # Opening a large local package database is expensive under TCG.
+    packages = c.run("pkg query '%n' xorg xfce xfce4-terminal")
+    if not {b"xorg", b"xfce", b"xfce4-terminal"}.issubset(packages.splitlines()):
+        raise RuntimeError("The image needs pkg install xorg xfce")
+    c.run("pkg which -qo /usr/local/bin/startx", b"x11/xinit")
+
+
+def scanout(session):
+    session.send("screendump", filename=str(session.shot))
+    image = session.shot.read_bytes()
+    # GOP dimensions vary with firmware.
+    fmt, size, high, pixels = image.split(b"\n", 3)
+    width, height = map(int, size.split())
+    if ((fmt, high, len(pixels)) != (b"P6", b"255", width * height * 3) or
+            width < 640 or height < 480):
+        raise RuntimeError("Invalid scanout")
+    return width, height, pixels
+
+
+def ready(c, check, label, *, painting=False):
+    deadline = min(c.session.deadline, time.monotonic() + 240)
+    while time.monotonic() < deadline:
+        # On a single emulated CPU, polling Xorg during startup competes
+        # with the session. Wait for more than the console palette.
+        if painting:
+            painting = len(set(scanout(c.session)[2][::61])) < 64
+            if painting:
+                c.until(None, timeout=1)
+                c.run('kill -0 "$launcher"', quiet=True)
+                continue
+        # The window list can change while xwininfo is walking it.
+        tree = c.run("xwininfo -root -tree 2>/dev/null || :", quiet=True)
+        if check(tree):
+            return
+        c.run('kill -0 "$launcher"', quiet=True)
+        time.sleep(1)
+    raise TimeoutError(f"waiting for {label}")
+
+
+def exercise(c, fs, capture, repeat):
+    session = c.session
+    c.until(b"login: ")
+    if f" on / ({fs}, read/write)".encode() not in c.log or b"SwiftBSD |" not in c.log:
+        raise RuntimeError("Missing native read/write root")
+    c.send("root")
+    c.until(b"root@swiftbsd:~ # ")
+    c.run("test -c /dev/ttyv8 && test -c /dev/sysmouse && test -c /dev/fb0")
+    check_packages(c)
+    if repeat:
+        launch(c, None)
+    launch(c, capture)
+    c.send("sync && /sbin/reboot -pq")
+    c.until(b"System halted")
+    if session.guest.wait(timeout=30):
+        raise RuntimeError("Poweroff failed")
+    print("PASS shutdown")
+
+
+def launch(c, capture):
+    session = c.session
+    # Leave a UART shell for independent observations. X and the session
+    # see precisely the arguments and environment of a normal login.
+    started = time.monotonic()
+    c.run('startx >/tmp/startx.log 2>&1 & launcher=$!')
+    c.run("export DISPLAY=:0")
+
+    def desktop(tree):
+        return (re.search(rb'"Xfce4-panel"\)\s+\d{3,}x\d{2,}\+', tree) and
+                re.search(rb'"Xfdesktop"\)\s+\d{3,}x\d{3,}\+', tree) and
+                all(role in tree for role in (b'"Xfwm4"', b'"Xfce4-session"', b'"Xfsettingsd"', b'"Thunar"')) and
+                b"window id" in c.run("xprop -root _NET_SUPPORTING_WM_CHECK", quiet=True))
+
+    ready(c, desktop, "Xfce desktop", painting=True)
+    print(f"PASS stock Xfce desktop after {time.monotonic() - started:.2f}s", flush=True)
+    # Use Xfce's standard shortcut. The terminal must inherit the session
+    # bus, own focus and have spawned its shell before we type.
+    session.send("send-key", keys=[dict(type="qcode", data=k) for k in ("ctrl", "alt", "t")],
+                 **{"hold-time": 120})
+
+    def terminal(tree):
+        active = c.run("xprop -root _NET_ACTIVE_WINDOW", quiet=True)
+        match = re.search(rb'window id # (0x[0-9a-f]+)', active)
+        if not match or not re.search(rb"\b" + match[1] + rb' .*"Xfce4-terminal"\)', tree):
+            return False
+        processes = c.run("ps -axo pid,ppid,comm", quiet=True)
+        owner = re.search(rb"(?m)^ *([0-9]+) +[0-9]+ +xfce4-terminal *$", processes)
+        return owner and re.search(rb"(?m)^ *[0-9]+ +" + owner[1] + rb" +sh *$", processes)
+
+    ready(c, terminal, "Xfce Terminal")
+    path = "/tmp/xkey-" + secrets.token_hex(6)
+    session.type("uname -a\r")
+    session.type(f"touch {path}\r")
+    c.run(f"for i in 1 2 3 4 5; do test -f {path} && break; sleep 1; done; test -f {path}")
+    width, height, pixels = scanout(session)
+    if len(set(pixels)) < 64:
+        raise RuntimeError("Expected a rendered Xfce desktop")
+    if capture:
+        with capture.open("xb") as shot:
+            shot.write(session.shot.read_bytes())
+    print(f"PASS Xfce Terminal, keyboard and {width}x{height} scanout", flush=True)
+    session.type("xfce4-session-logout --logout --fast\r")
+    c.run('wait "$launcher" && test ! -S /tmp/.X11-unix/X0 && test ! -e /tmp/.X0-lock')
+    c.run("unset DISPLAY")
+    print("PASS Xfce logout", flush=True)
+
+
+def test(args):
+    disk = boot.source(args.image)
+    boot.standalone(disk, boot.image_format(disk))
+    if args.capture and (args.capture.exists() or args.capture.is_symlink()):
+        raise ValueError(f"Refusing to overwrite existing capture {args.capture}")
+    qemu, fw, accel = boot.runtime(args.arch, firmware=os.getenv("QEMU_FIRMWARE"), accel=args.accel)
+    command = boot.boot_command(args.arch, qemu, fw, disk, accel, writable=True, graphics=True,
+                                controller=args.controller)
+    with ExitStack() as stack:
+        work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+
+        def fifo(path):
+            os.mkfifo(path, 0o600)
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            return fd
+
+        reader, sender = fifo(work / "uart.out"), fifo(work / "uart.in")
+        command[command.index("-serial") + 1] = "pipe:" + str(work / "uart")
+        command.extend(["-qmp", "stdio", "-snapshot"])
+        start = time.monotonic()
+        guest = stack.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+        stack.callback(guest.kill)
+        session = Session(guest, work, work / "console.log")
+        c = Console(session, reader, sender, start)
+        try:
+            exercise(c, args.fs, args.capture, args.repeat)
+        except (RuntimeError, TimeoutError, OSError):
+            print(c.log[-4000:].decode("utf-8", "replace"), file=sys.stderr)
+            # A failed X client can leave a runnable shell even if the
+            # guest cannot fork tail(1). Collect its log with builtins.
+            if guest.poll() is None and b"startx >/tmp/startx.log" in c.log:
+                start = len(c.log)
+                try:
+                    c.send('while IFS= read -r line; do echo "$line"; done </tmp/startx.log; echo LOG-"END"')
+                    c.until(b"\nLOG-END\n", start, timeout=4)
+                except (RuntimeError, OSError, TimeoutError):
+                    pass
+                print(c.log[max(start, len(c.log) - 5000):].decode("utf-8", "replace"), file=sys.stderr)
+            raise
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--arch", choices=("arm64", "amd64"), required=True)
+    parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
+    parser.add_argument("--accel", choices=("hvf", "tcg"))
+    parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio")
+    parser.add_argument("--repeat", action="store_true", help="log out and run startx a second time")
+    parser.add_argument("--capture", type=Path, help="save a new PPM screenshot of Xfce Terminal")
+    parser.add_argument("image", type=Path)
+    test(parser.parse_args())

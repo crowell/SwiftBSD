@@ -22,5 +22,14 @@ exec dbus-run-session -- /bin/sh -c '
     key=/startup/ssh-agent/enabled
     xfconf-query -c xfce4-session -p "$key" >/dev/null 2>&1 ||
         xfconf-query -c xfce4-session -p "$key" -n -t bool -s false
+
+    # libICE can leave its PID-named socket behind after a clean logout.
+    # SwiftBSD reuses PIDs immediately. Only reclaim our own PID, which
+    # exec preserves through startxfce4 and xfce4-session.
+    ice=/tmp/.ICE-unix
+    if [ ! -L "$ice" ] && [ -O "$ice" ] && [ -k "$ice" ] &&
+       [ ! -L "$ice/$$" ] && [ -O "$ice/$$" ] && [ -S "$ice/$$" ]; then
+        unlink "$ice/$$" || exit 1
+    fi
     exec startxfce4
 '

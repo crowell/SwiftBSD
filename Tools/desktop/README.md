@@ -1,5 +1,52 @@
 # FreeBSD Xfce on SwiftBSD
 
+## Start Xfce from an installed console
+
+Use a current [installed system](../../Arch/uefi/BSDINSTALL.md) with a
+writable root, enough space for the full package set and a graphical
+console. The following examples boot an existing UFS disk under QEMU.
+Choose the command that matches the guest and adjust the filename.
+
+```sh
+python3 -B Tools/distribution/boot_installed.py --arch amd64 --writable --graphics --network SwiftBSD-amd64-ufs.raw
+python3 -B Tools/distribution/boot_installed.py --arch arm64 --accel hvf --writable --graphics --network SwiftBSD-arm64-ufs.raw
+```
+
+Use `--accel tcg` for a TCG ARM64 install. For an amd64 SATA disk add
+`--controller ahci`. The graphical launcher supplies a GOP display and
+PS/2 input on amd64, or ramfb and VirtIO keyboard and tablet on ARM64.
+
+Log in as `root` in the guest. This is an experimental system with a
+privileged desktop. Use a disposable VM for testing.
+
+```sh
+pkg install xorg xfce
+startx
+```
+
+The `xorg` metapackage brings in `xinit`, which provides `startx`.
+The installer supplies [three root dotfiles](native) that select the
+packaged scfb, keyboard and mouse drivers on VT 9 and launch the packaged
+Xfce session on a private D-Bus. Your packages and home directory stay
+on the same root disk. Press **Ctrl+Alt+T** for Xfce Terminal. Choose
+**Log Out** from the Xfce menu to return to the shell. On later boots,
+just run `startx`.
+
+To test an already provisioned, powered-off image with the default Xfce
+keyboard shortcuts, run the following from the repository root.
+
+```sh
+python3 -B Tests/installed_startx.py --arch arm64 --accel hvf --fs ufs --repeat --capture desktop.ppm SwiftBSD-arm64-ufs.raw
+```
+
+The test boots a temporary QEMU snapshot offline, verifies package
+ownership, opens Xfce Terminal with the shortcut, types a command through
+the virtual keyboard, captures the screen, logs out and powers down.
+The optional `--repeat` checks that a second `startx` works during
+the same boot.
+
+## Prebuilt desktop profiles
+
 From the repository root on Apple silicon, use the project's Swift toolchain
 and a standalone QEMU build with HVF, Cocoa, ramfb, virtio-rng and QMP.
 The package tools need Python 3.9+, curl, OpenSSL and zstd.
