@@ -114,6 +114,7 @@ def main():
     parser.add_argument("--qemu")
     parser.add_argument("--log-dir", type=Path, default=reference.CACHE)
     args = parser.parse_args()
+    memory_mib = 4096 if args.packages_kernel else 2048
     cpu = args.arch
     arm = cpu == "arm64"
     if args.accel == "hvf" and not arm:
@@ -125,6 +126,7 @@ def main():
     kernel = args.kernel or build / (("xfce-packages-hvf.elf" if args.accel == "hvf" else
                                       "xfce-packages.elf") if arm and args.packages_kernel else
                                      "XfcePackages.img" if args.packages_kernel else
+                                     "base-hvf.elf" if arm and args.accel == "hvf" else
                                      "base.elf" if arm else "Full.img")
     if args.only != "freebsd" and not kernel.is_file():
         parser.error(f"Build {kernel} or pass --kernel")
@@ -148,7 +150,11 @@ def main():
                 log = args.log_dir / f"smp-processes-{cpu}-{cpus}-freebsd.log"
                 print(f"Booting FreeBSD, log {log}", flush=True)
                 accelerator = "hvf" if args.accel == "hvf" else "tcg,thread=multi"
-                argv = reference.command(cpu, qemu, firmware, disk, payload, accelerator, cpus=cpus)
+                argv = reference.command(cpu, qemu, firmware, disk, payload, accelerator,
+                                         memory_mib=memory_mib, cpus=cpus)
+                if not arm:
+                    # Match the CPU features advertised by the SwiftBSD VM.
+                    argv[argv.index("-cpu") + 1] = "max,-avx,-fsgsbase"
                 reference.run(cpu, argv, log, volume_mib=8,
                               exercise=lambda send, until: exercise(send, until, digest))
                 report(log, cpus, False)
@@ -158,15 +164,14 @@ def main():
                 print(f"Booting SwiftBSD, log {log}", flush=True)
                 argv = top.swift_command(arm, qemu, kernel, image, cpus)
                 argv[argv.index("-accel") + 1] = "hvf" if args.accel == "hvf" else "tcg,thread=multi"
-                if args.packages_kernel:
-                    argv[argv.index("-m") + 1] = "4G"
-                    if arm:
-                        argv += ["-device", "virtio-rng-device"]
-                    else:
-                        argv[argv.index("-machine") + 1] = "pc,max-ram-below-4g=3G"
-                        for n, option in enumerate(argv):
-                            if option.startswith("loader,file="):
-                                argv[n] = option.replace("addr=0x40000000", "addr=0x48000000")
+                argv[argv.index("-m") + 1] = f"{memory_mib}M"
+                if arm and (args.packages_kernel or args.accel == "hvf"):
+                    argv += ["-device", "virtio-rng-device"]
+                if args.packages_kernel and not arm:
+                    argv[argv.index("-machine") + 1] = "pc,max-ram-below-4g=3G"
+                    for n, option in enumerate(argv):
+                        if option.startswith("loader,file="):
+                            argv[n] = option.replace("addr=0x40000000", "addr=0x48000000")
                 if arm and args.accel == "hvf":
                     argv[argv.index("-machine") + 1] = "virt,gic-version=3"
                     argv[argv.index("-cpu") + 1] = "host"
