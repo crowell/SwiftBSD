@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Compare forked CPU workloads on FreeBSD GENERIC and SwiftBSD in isolated QEMU guests."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import reference
+import top
+
+
+def exercise(send, until, digest=None):
+    program = "/usr/bin/smpfork-probe"
+    if digest:
+        program = "/tmp/smpfork-probe"
+        send("tar -xf /dev/vtbd1 -C /tmp smpfork-probe && echo UNPACK-''OK || echo SETUP-''FAILED")
+        until(b"UNPACK-OK")
+        send(f'test "$(sha256 -q {program})" = {digest} && echo ELF-\'\'OK || echo SETUP-\'\'FAILED')
+        until(b"ELF-OK")
+    send(f"sysctl kern.smp.cpus kern.clockrate && {program} && echo SMP-''OK || echo SETUP-''FAILED")
+    until(b"SMP-OK", 120)
+
+
+def results(text, cpus, swift):
+    """Reject serialized work even when migration puts ticks on all CPUs."""
+    lines = text.replace("\r", "").splitlines()
+    if lines.count(f"process SMP cpus={cpus}") != 1 or lines.count("process SMP probe passed") != 1:
+        raise ValueError("incorrect CPU count or incomplete SMP workload")
+    start = lines.index(f"process SMP cpus={cpus}")
+    end = lines.index("process SMP probe passed")
+    markers = lines[start:end]
+    stats = re.search(r"^kern\.clockrate: .*stathz = (\d+)", "\n".join(lines), re.M)
+    if not stats or not int(stats[1]):
+        raise ValueError("missing statistics clock frequency")
+    hz = int(stats[1])
+    cases = [(1, 0), (2, 0)] + ([(4, 0)] if cpus == 4 else []) + [(cpus, 1)]
+    positions = [i for i, line in enumerate(markers) if line.startswith("processes=")]
+    if len(positions) != len(cases):
+        raise ValueError("unexpected number of process measurements")
+    rows = []
+    for index, (workers, pinned) in zip(positions, cases):
+        header = re.fullmatch(r"processes=(\d+) pinned=([01]) wall-us=(\d+) user-us=(\d+) mask=(\d+)",
+                              markers[index])
+        if not header or (int(header[1]), int(header[2])) != (workers, pinned):
+            raise ValueError(f"incorrect workload for {workers} workers, pinned={pinned}")
+        wall, user, mask = map(int, header.groups()[2:])
+        if min(wall, user, mask) == 0 or mask >= 1 << cpus or (pinned and mask != (1 << cpus) - 1):
+            raise ValueError("invalid elapsed time, user time or observed CPU mask")
+        # The last row is the aggregate kern.cp_time. Allow one statclock
+        # tick per core between the two sysctls, with extra slack for TCG.
+        samples = markers[index + 1:index + 2 + cpus]
+        ticks = [re.fullmatch(r"ticks (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)", line) for line in samples]
+        if len(ticks) != cpus + 1 or any(not m or int(m[1]) != i for i, m in enumerate(ticks)):
+            raise ValueError("missing or malformed CPU states")
+        cores = [tuple(map(int, m.groups()[1:])) for m in ticks]
+        cpu_user = [c[0] + c[1] for c in cores[:-1]]
+        if abs(sum(cpu_user) - sum(cores[-1][:2])) > cpus * 2:
+            raise ValueError("aggregate user ticks disagree with per-CPU counters")
+        expected = user * hz / 1_000_000
+        if abs(sum(cpu_user) - expected) > max(cpus * 2, expected * 0.25):
+            raise ValueError("user ticks disagree with wait4 child time")
+        if workers > 1:
+            # Wall speedups depend on host load and emulator scheduling.
+            # Require overlapping execution in both independent readings.
+            if user <= wall * 1.1 or sum(cpu_user) <= 1.1 * wall * hz / 1_000_000:
+                raise ValueError(f"serialized {workers}-process workload, pinned={pinned}")
+            if sum(t > 0 for t in cpu_user) < workers:
+                raise ValueError(f"too few active CPUs for {workers} workers")
+        rows.append((workers, pinned, wall, user, mask, cpu_user))
+    # SwiftBSD reports the first observed overlap once per boot. The
+    # shell can already have overlapped with its sysctl child.
+    if swift and "SMP parallel user processes" not in lines:
+        raise ValueError("no overlapping process intervals observed by the SwiftBSD scheduler")
+    return rows
+
+
+def report(log, cpus, swift):
+    rows = results(log.read_text(errors="replace"), cpus, swift)
+    for workers, pinned, wall, user, mask, ticks in rows:
+        print(f"{log.stem} workers={workers} pinned={pinned} wall={wall / 1000:.1f}ms "
+              f"speedup={rows[0][2] / wall:.2f}x user/wall={user / wall:.2f} "
+              f"mask={mask:#x} user_ticks={ticks}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=reference.RELEASE, required=True)
+    parser.add_argument("--cpus", choices=(2, 4), type=int, nargs="+", default=[2, 4])
+    parser.add_argument("--only", choices=("swiftbsd", "freebsd"))
+    parser.add_argument("--kernel", type=Path)
+    parser.add_argument("--image", type=Path, help="reuse a volume containing /usr/bin/smpfork-probe")
+    parser.add_argument("--clang", default=".tools/swift/usr/bin/clang")
+    parser.add_argument("--fetch", action="store_true", help="allow verified mini-memstick download")
+    parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
+    parser.add_argument("--qemu")
+    parser.add_argument("--log-dir", type=Path, default=reference.CACHE)
+    args = parser.parse_args()
+    cpu = args.arch
+    arm = cpu == "arm64"
+    qemu = shutil.which(args.qemu or ("qemu-system-aarch64" if arm else "qemu-system-x86_64"))
+    if not qemu:
+        parser.error("Install the matching QEMU emulator")
+    build = reference.BUILD if arm else reference.BUILD / "x86_64"
+    kernel = args.kernel or build / ("base.elf" if arm else "Full.img")
+    if args.only != "freebsd" and not kernel.is_file():
+        parser.error(f"Build {kernel} or pass --kernel")
+    args.log_dir.mkdir(exist_ok=True, parents=True)
+    reference.CACHE.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=reference.CACHE) as temp:
+        work = Path(temp)
+        image = args.image or work / "smpfork.img"
+        if not args.image:
+            build_image = runpy.run_path("Tests/threads.py")["build"]
+            build_image(args.clang, build / "base.txz", image, (("smpfork", "Tests/smp-processes.c"),))
+        program = reference.programs(image, cpu)["smpfork"]
+        digest = hashlib.sha256(program).hexdigest()
+        print(f"{cpu} process SMP probe SHA256 {digest}", flush=True)
+        if args.only != "swiftbsd":
+            disk = reference.media(cpu, args.fetch, work)
+            payload = work / "smpfork.tar"
+            reference.payload(payload, {"smpfork": program})
+            firmware = args.firmware or Path(qemu).resolve().parents[1] / "share/qemu"
+            for cpus in args.cpus:
+                log = args.log_dir / f"smp-processes-{cpu}-{cpus}-freebsd.log"
+                print(f"Booting FreeBSD, log {log}", flush=True)
+                argv = reference.command(cpu, qemu, firmware, disk, payload, "tcg,thread=multi", cpus=cpus)
+                reference.run(cpu, argv, log, volume_mib=8,
+                              exercise=lambda send, until: exercise(send, until, digest))
+                report(log, cpus, False)
+        if args.only != "freebsd":
+            for cpus in args.cpus:
+                log = args.log_dir / f"smp-processes-{cpu}-{cpus}-swiftbsd.log"
+                print(f"Booting SwiftBSD, log {log}", flush=True)
+                argv = top.swift_command(arm, qemu, kernel, image, cpus)
+                argv[argv.index("-accel") + 1] = "tcg,thread=multi"
+                with reference.console(argv, log) as (guest, _, send, until):
+                    until(b"RETURN for /bin/sh:")
+                    send("")
+                    until(b" # ")
+                    exercise(send, until)
+                    send("/sbin/reboot -pq")
+                    if guest.wait(timeout=25):
+                        raise RuntimeError(f"SwiftBSD shutdown failed, see {log}")
+                report(log, cpus, True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

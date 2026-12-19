@@ -242,6 +242,27 @@ python3 -B Tools/abi/smp_reference.py --arch amd64 --cpus 4 --fetch
 Use 1 through 4 CPUs. Omit `--fetch` with cached release media. Logs go
 to `.build/reference/smp-<arch>-<cpus>.log`.
 
+The optional [process SMP check](smp_processes.py) uses the same single-user
+kernels and pinned archives. It builds [one probe](../../Tests/smp-processes.c)
+per architecture and boots isolated FreeBSD 15.2 and SwiftBSD guests with
+two and four CPUs under multithreaded TCG.
+
+```sh
+python3 -B Tools/abi/smp_processes.py --arch amd64 --fetch
+python3 -B Tools/abi/smp_processes.py --arch arm64 --fetch
+```
+
+Each run divides 256 million updates among one, two or four forked workers,
+then repeats with one worker pinned to each CPU. Workers use the same
+virtual addresses and verify their private copies across preemptions.
+The runner compares `wait4` user time, elapsed time, `kern.cp_times` and
+`kern.cp_time`. Both CPU measurements must exceed elapsed time by 10%
+with multiple workers. SwiftBSD must also report overlapping process
+execution. The measured speedup is informational because host load affects
+TCG. A 120-second timeout bounds each workload. Use `--cpus 4` or
+`--only swiftbsd` for a shorter run. Logs go to
+`.build/reference/smp-processes-<arch>-<cpus>-{freebsd,swiftbsd}.log`.
+
 To compare stock [top(1)](top.py) on the same CPU count, build the
 single-user kernels and pinned base archives with `make check-smp`.
 Run these commands from the repository root. Omit `--fetch` once the
