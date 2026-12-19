@@ -233,6 +233,9 @@ struct Scheduler {
         var profileAlarm = IntervalTimer()
         var barrier = MemoryBarrier()
         var setID: UInt64 = 1
+        // PROC_ASLR_CTL is inherited by fork. SwiftBSD has no ASLR yet, so
+        // only NOFORCE and FORCE_DISABLE are valid overrides.
+        var aslrForce: UInt64 = 3
         // PROC_PDEATHSIG is not inherited across fork. Our exec path never
         // elevates set-ID executables, so ordinary exec preserves it.
         var deathSignal: UInt64 = 0
@@ -604,6 +607,7 @@ struct Scheduler {
             child.domainPolicy = parent.domainPolicy
             child.cpu.affinity = parent.cpu.affinity
             child.enforceOnExec = parent.enforceOnExec
+            child.aslrForce = parent.aslrForce
             child.protection = parent.protection.child
             child.reaper = parent.isReaper ? pid : parent.reaper
             child.subtree = parent.isReaper && pid != root + 1 ? UInt64(i + 1) : parent.subtree
@@ -2263,6 +2267,7 @@ struct Scheduler {
             case 75 where r.x2 & 0xffff_ffff == 10, 544 where r.x2 & 0xffff_ffff == 1:
                 result = protect(r, current: &task)
             case 544 where (2...6).contains(r.x2 & 0xffff_ffff): result = reapControl(r, &task)
+            case 544 where r.x2 & 0xffff_ffff == 13: result = aslrControl(r, current: &task)
             case 544 where r.x2 & 0xffff_ffff == 14: result = aslrStatus(r, current: task)
             case 544: result = task.procctl(r)
             case 232, 234, 247:
@@ -3807,20 +3812,47 @@ extension Scheduler {
 // arbitrary signal injection still need separate lifecycle support.
 extension Scheduler {
     // SwiftBSD currently loads PIE and the runtime linker at fixed bases.
-    // FreeBSD's PROC_ASLR_NOFORCE is therefore the truthful status: no
-    // per-process override and no PROC_ASLR_ACTIVE bit.
+    // Accept disabling ASLR for an opted-in debugger and track FreeBSD's
+    // inherited policy bit. Never claim PROC_ASLR_ACTIVE or accept a force
+    // enable request until executable mappings are actually randomized.
+    private mutating func aslrControl(_ r: UserFrame, current: inout Task) -> ResultCode {
+        guard r.x0 & 0xffff_ffff == 0 else { return .error(22) } // P_PID
+        guard let policy = UserSpace.read(r.x3, 4, { bytes in
+            UInt64(bytes[0]) | UInt64(bytes[1]) << 8 |
+            UInt64(bytes[2]) << 16 | UInt64(bytes[3]) << 24
+        }) else { return .error(14) }
+        guard policy == 2 || policy == 3 else {
+            return .error(policy == 1 ? 45 : 22)
+        }
+        let pid = r.x1 == 0 ? current.process.pid : r.x1
+        guard pid > 0, pid <= UInt64(slots.count) else { return .error(3) }
+        if pid == current.process.pid {
+            current.aslrForce = policy
+            return .value(0)
+        }
+        let index = Int(pid - 1)
+        guard let target = slots.span[index],
+              target.process.jid == current.process.jid else { return .error(3) }
+        if case .zombie = target.state { return .error(3) }
+        guard current.process.credentials.canDebug(target.process.credentials) else { return .error(1) }
+        slots[index]?.aslrForce = policy
+        return .value(0)
+    }
+
     private func aslrStatus(_ r: UserFrame, current: Task) -> ResultCode {
         guard r.x0 & 0xffff_ffff == 0 else { return .error(22) } // P_PID
         let pid = r.x1 == 0 ? current.process.pid : r.x1
         guard pid > 0 && pid <= UInt64(slots.count) else { return .error(3) }
+        var policy = current.aslrForce
         if pid != current.process.pid {
             guard let target = slots.span[Int(pid - 1)],
                   target.process.jid == current.process.jid,
                   current.process.credentials.canSee(target.process.credentials)
             else { return .error(3) }
             if case .zombie = target.state { return .error(3) }
+            policy = target.aslrForce
         }
-        return UserSpace.write(r.x3, 4) { $0.put(0, 3, width: 4) } ? .value(0) : .error(14)
+        return UserSpace.write(r.x3, 4) { $0.put(0, policy, width: 4) } ? .value(0) : .error(14)
     }
 
     private mutating func traceStop(_ task: inout Task, flags: UInt64, signal: UInt16 = 5) {

@@ -96,7 +96,8 @@ def exercise(console, sample, fetch, arch):
     for start in range(0, len(source), 512):
         console.run("printf '%s' '" + source[start:start + 512] +
                     "' >>/data/gdb_sample.c.b64", quiet=True)
-    console.run("base64 -d </data/gdb_sample.c.b64 >/data/gdb_sample.c")
+    console.run("base64 -d </data/gdb_sample.c.b64 >/data/gdb_sample.c && "
+                "touch -r /data/debugger-sample /data/gdb_sample.c")
     console.run("/data/debugger-sample; echo sample-exit=$?", b"sample-exit=5")
     command(console, prefix + "-ex 'break add' -ex run -ex 'info registers' "
             "-ex 'bt 3' -ex stepi -ex continue /data/debugger-sample", "sample-gdb-status",
