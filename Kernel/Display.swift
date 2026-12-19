@@ -1,4 +1,4 @@
-#if GRAPHICS
+#if GRAPHICS && !GOP
 // One desktop, polled by the single-CPU scheduler. Interrupt handlers
 // never touch state and the callbacks below never suspend or reenter it.
 enum Display {

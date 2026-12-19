@@ -1,5 +1,5 @@
 // The BIOS smoke test links no address-space or framebuffer code.
-enum IntelConsole {
+enum VideoConsole {
     static func write(_ byte: UInt8) { uart_write(byte) }
 }
 

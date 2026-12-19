@@ -12,13 +12,28 @@ enum BootIdentity {
 
 private struct RootPartition: UFSWritableDevice {
     let sectors: UInt64
+    #if !XFCE
+    private nonisolated(unsafe) static var sectorsRead = NativeSectorCache()
+    #endif
 
     func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
-        VirtioBlock.readRoot(sector, into: &bytes)
+        #if !XFCE
+        guard VirtioBlock.attachRoot() != nil else { return false }
+        if unsafe Self.sectorsRead.read(sector, into: &bytes) { return true }
+        #endif
+        guard VirtioBlock.readRoot(sector, into: &bytes) else { return false }
+        #if !XFCE
+        unsafe Self.sectorsRead.insert(sector, bytes.span)
+        #endif
+        return true
     }
 
     func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
-        VirtioBlock.writeRoot(sector, from: bytes)
+        #if !XFCE
+        // Invalidate before submission, including on a partial I/O failure.
+        unsafe Self.sectorsRead.invalidate(sector, count: bytes.count)
+        #endif
+        return VirtioBlock.writeRoot(sector, from: bytes)
     }
 
     func flush() -> Bool { VirtioBlock.flushRoot() }

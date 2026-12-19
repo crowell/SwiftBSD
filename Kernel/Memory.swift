@@ -436,7 +436,9 @@ enum UserSpace {
         for i in (pool / block)..<(poolEnd / block) {
             RAM.set(lowFrames + 8 * i, i * block | nx | 0x83)
         }
-        for i in (tables / block)..<(Platform.imageStart / block) {
+        // Upper process slots borrow frames above the user VA ceiling.
+        // Their PTEs need a supervisor-only identity mapping too.
+        for i in (end / block)..<(Platform.imageStart / block) {
             RAM.set(high + 8 * i, i * block | nx | 0x83)
         }
         #endif
@@ -481,7 +483,7 @@ enum UserSpace {
         #if XFCE && PACKAGES
         setupSparse()
         #endif
-        #if !GRAPHICS && !XFCE
+        #if (!GRAPHICS && !XFCE) || GOP
         // BootConsole is in the loader's low-memory reservation. Map only
         // the visible GOP pages in the first 64 MiB of the APIC directory.
         // As with the LAPIC, all levels are supervisor-only, NX and the
@@ -493,7 +495,7 @@ enum UserSpace {
             let pages = (bytes + mask) / page
             let first = scratch + 4 * page
             precondition(bytes <= 64 << 20 && first + 32 * page <= current)
-            precondition(IntelConsole.window == 3 << 30 && framebuffer & mask == 0)
+            precondition(VideoConsole.window == 3 << 30 && framebuffer & mask == 0)
             for i in 0..<((pages + 511) / 512) {
                 let leaf = first + i * page
                 RAM.zero(leaf, page)
@@ -505,9 +507,9 @@ enum UserSpace {
         }
         #endif
         enable_mmu(root)
-        #if !GRAPHICS && !XFCE
+        #if (!GRAPHICS && !XFCE) || GOP
         if framebuffer != 0 {
-            IntelConsole.start(width: Int(RAM.get(console + 16)), height: Int(RAM.get(console + 24)),
+            VideoConsole.start(physical: framebuffer, width: Int(RAM.get(console + 16)), height: Int(RAM.get(console + 24)),
                                stride: Int(RAM.get(console + 32)), flags: RAM.get(console))
         }
         #endif
@@ -659,6 +661,9 @@ enum UserSpace {
     private static let tableBytes = end / block * page
     #if NATIVE_DISK && !XFCE
     private static let tables = poolEnd
+    // Keep boot's 64 MiB reservation. A process beyond the 20 fixed
+    // pairs borrows 3 MiB of frames until its address space is released.
+    private static let fixedSlots: UInt64 = 20
     #elseif !XFCE || !PACKAGES
     private static let tables = root + (2 << 20)
     // The first 17 slots fit below virtio DMA. Leave [root+20, root+32)
@@ -671,7 +676,13 @@ enum UserSpace {
     // A dedicated page between the current-root word and the leaf
     // tables. Neither the user nor its supervisor alias can write it.
     private static let zeroPage = current + page
+    #if GOP
+    // A PCI display BAR can sit above the RAM banks. Keep all 48 physical
+    // bits checked by the EFI loader across fork, mprotect and munmap.
+    private static let addressMask: UInt64 = 0x0000_ffff_ffff_f000
+    #else
     private static let addressMask: UInt64 = 0x1_ffff_f000
+    #endif
     private static var leaves: UInt64 { RAM.get(current) }
 
     #if arch(arm64)
@@ -730,6 +741,11 @@ enum UserSpace {
     private static func mappedEntry(_ leaf: UInt64, _ pa: UInt64, _ prot: UInt64) -> UInt64 {
         if prot == 0 { return UserPage.inaccessible }
         let bits = entry(pa, prot)
+        #if GOP
+        // Match the PCD/PWT attributes of the permanent console window,
+        // including when userspace restores protection after PROT_NONE.
+        if RAM.get(leaf + tableBytes) & (video | 1) == video { return bits | 0x18 }
+        #endif
         #if arch(arm64)
         if prot & 4 != 0 {
             // Cloning copies executable PTEs directly. Only active mappings
@@ -756,7 +772,8 @@ enum UserSpace {
         setupPairs()
         #elseif NATIVE_DISK && !XFCE
         precondition(upperPool + UInt64(upperCount) * page == Platform.imageStart + (768 << 20))
-        precondition(end <= tables && tables + 2 * tableBytes * pidMax <= Platform.imageStart)
+        precondition(end + 2 * tableBytes * (pidMax - fixedSlots) <= poolEnd)
+        precondition(tables + 2 * tableBytes * fixedSlots <= Platform.imageStart)
         precondition(boundWord(base(Int(pidMax) - 1)) + 8 <= zeroPage)
         RAM.zero(current, page)
         #else
@@ -782,9 +799,9 @@ enum UserSpace {
     private static func base(_ index: Int) -> UInt64 {
         precondition(index >= 0 && index < pidMax)
         let i = UInt64(index)
-        #if XFCE && PACKAGES
-        #if arch(x86_64)
-        // The lower 32 table pairs fit between the base and package cache.
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
+        #if arch(x86_64) || (NATIVE_DISK && !XFCE)
+        // The lower table pairs are permanently reserved at boot.
         // Grow downwards through the identity-mapped tail of the frame
         // pool on demand, opposite to the allocator's normal scan order.
         if i >= fixedSlots { return poolEnd - (i - fixedSlots + 1) * 2 * tableBytes }
@@ -797,7 +814,7 @@ enum UserSpace {
 
     #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
     private static func tableIndex(_ table: UInt64) -> UInt64 {
-        #if arch(x86_64) && XFCE
+        #if arch(x86_64) || (NATIVE_DISK && !XFCE)
         if table < tables {
             precondition(table >= end && table < poolEnd)
             return fixedSlots + (poolEnd - table) / (2 * tableBytes) - 1
@@ -810,7 +827,7 @@ enum UserSpace {
     // Never read a dormant upper slot during a VM walk. On amd64 its
     // prospective storage may still belong to an ordinary user mapping.
     private static func hasTables(_ table: UInt64) -> Bool {
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         let index = tableIndex(table)
         return index < fixedSlots || RAM.get(current + 16) & (1 << index) != 0
         #else
@@ -822,7 +839,7 @@ enum UserSpace {
     // candidates remain usable. Select a slot before scanning the parent's
     // mappings for fork credits. Selection never claims a frame.
     static func firstAvailableTableSlot(_ candidates: UInt64) -> Int? {
-        #if XFCE && PACKAGES && arch(x86_64)
+        #if (XFCE && PACKAGES && arch(x86_64)) || (NATIVE_DISK && !XFCE)
         var remaining = candidates
         while remaining != 0 {
             let index = remaining.trailingZeroBitCount
@@ -839,11 +856,11 @@ enum UserSpace {
 
     static func reserveProcess(_ index: Int, preserving: Int = 0) -> Bool {
         guard free >= preserving else { return false }
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if index >= fixedSlots {
             let table = base(index)
             precondition(!hasTables(table))
-            #if arch(x86_64)
+            #if arch(x86_64) || (NATIVE_DISK && !XFCE)
             let count = Int(2 * tableBytes / page)
             guard free - preserving >= count,
                   unsafe frames.reserveRun(first: frameIndex(table), count: count)
@@ -1744,7 +1761,7 @@ enum UserSpace {
         while va < limit {
             let pa = mapping.start + (va - address)
             RAM.set(slot(va) + tableBytes, pa | tag)
-            RAM.set(slot(va), entry(pa, mapping.protection))
+            RAM.set(slot(va), mappedEntry(slot(va), pa, mapping.protection))
             va += page
         }
         flush_tlb()
@@ -1959,12 +1976,12 @@ enum UserSpace {
         let table = base(index)
         guard hasTables(table) else { return }
         resetProcess(index)
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if index >= fixedSlots {
             // Unlink all hardware references before returning these frames.
             if leaves == table { activate(0) }
             RAM.set(current + 16, RAM.get(current + 16) & ~(1 << index))
-            #if arch(x86_64)
+            #if arch(x86_64) || (NATIVE_DISK && !XFCE)
             unsafe frames.releaseRun(first: frameIndex(table), count: Int(2 * tableBytes / page))
             #endif
         }
@@ -2596,7 +2613,7 @@ enum UserSpace {
     // can independently cap MAP_SHARED access to read-only release data.
     private static let sharedReadOnly = UserPage.guardEntry
 
-    #if XFCE && PACKAGES
+    #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
     // A separate exec often maps the same library at the same address.
     // Compare complete file pages against read-only snapshots only. No
     // inode, path, cached pointer or checksum authorizes a page reuse.
@@ -2616,7 +2633,7 @@ enum UserSpace {
                       old & external == 0, sealed(pa) else { continue candidates }
                 let start = Int(j * page)
                 let part = bytes.extracting(start..<(start + Int(page)))
-                if !RAM.read(pa, Int(page), { DataVolume.same(part, $0) }) { continue candidates }
+                if !RAM.read(pa, Int(page), { part.zfsEquals($0) }) { continue candidates }
             }
             return source
         }
@@ -2651,7 +2668,7 @@ enum UserSpace {
             }
             let bytes = data.extracting(0..<min(Int(limit - address), data.count))
             let direct = ImagePages(address, prot, bytes)
-            #if XFCE && PACKAGES
+            #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
             let snapshot = address < end && limit <= end && direct == nil &&
                            (prot == 1 || prot == 5) && bytes.count >= page
             let full = UInt64(bytes.count) & ~mask

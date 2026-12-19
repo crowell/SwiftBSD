@@ -304,7 +304,7 @@ struct LocalStreams {
         var sendLimit = UInt32(Pipes.socketCapacity)
         var receiveLimit = UInt32(Pipes.socketCapacity)
     }
-    #if XFCE
+    #if XFCE || NATIVE_DISK
     // The compiler materializes the initial control rings together.
     // Keep their initializer within the desktop stack-frame budget.
     typealias Slots<Element> = InlineArray<224, Element>

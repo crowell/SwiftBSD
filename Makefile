@@ -760,9 +760,12 @@ test-nvme: .build/test-NVMe
 .build/test-NativeGPT: Tests/NativeGPTTests.swift Kernel/NativeGPT.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-native-gpt
-test-native-gpt: .build/test-NativeGPT .build/test-NativeMissCache
+test-native-gpt: .build/test-NativeGPT .build/test-NativeMissCache .build/test-NativeSectorCache
 	python3 -B Tests/native_gpt.py $<
 	.build/test-NativeMissCache
+	.build/test-NativeSectorCache
+.build/test-NativeSectorCache: Tests/NativeSectorCacheTests.swift Kernel/NativeSectorCache.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
 .build/test-NativeMissCache: Tests/NativeMissCacheTests.swift Kernel/NativeMissCache.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-virtqueue
@@ -799,9 +802,9 @@ test: test-zfs
 	python3 -B Arch/uefi/native-login.py $< $@
 .build/native-login-guest.o: Arch/guest.S .build/native-login.bin
 	$(CLANG) -target aarch64-none-none-elf -DNATIVE_ROOT -DFULL_BASE -c $< -o $@
-.build/native-login.o: $(KERNEL) Arch/platform.h Makefile | .build
-	$(SWIFTC) $(SWIFTFLAGS) -DVIRTIO -DNETWORK -DINTERFACES -DSINGLE_USER -DFULL_BASE -DMULTIUSER -DLOCAL_SOCKETS -DNATIVE_ROOT -DNATIVE_ZFS -DNATIVE_DISK $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
+.build/native-login.o: $(KERNEL) Arch/platform.h Arch/display.h Makefile | .build
+	$(SWIFTC) $(SWIFTFLAGS) -DVIRTIO -DNETWORK -DINTERFACES -DSINGLE_USER -DFULL_BASE -DMULTIUSER -DLOCAL_SOCKETS -DNATIVE_ROOT -DNATIVE_ZFS -DNATIVE_DISK -DGRAPHICS -DFRAMEBUFFER $(EXTRA_FLAGS) -emit-object $(KERNEL) -o $@
 .build/native-login.elf: .build/time.o
 .build/native-login-hvf.elf: .build/time-hvf.o
-.build/native-login.elf .build/native-login-hvf.elf: .build/native-login.o .build/native-login-guest.o .build/virtio.o $(filter-out .build/time.o .build/guest.o,$(OBJS)) Arch/kernel.ld
+.build/native-login.elf .build/native-login-hvf.elf: .build/native-login.o .build/native-login-guest.o .build/virtio.o .build/display.o $(filter-out .build/time.o .build/guest.o,$(OBJS)) Arch/kernel.ld
 	$(LD_LLD) -T Arch/kernel.ld -u swiftbsd_boot_files --gc-sections -o $@ $(filter %.o,$^)

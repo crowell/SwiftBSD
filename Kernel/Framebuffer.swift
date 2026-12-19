@@ -2,10 +2,20 @@
 // FreeBSD sys/sys/fbio.h and sys/dev/vt/hw/fb/vt_fb.c. The Xorg scfb
 // module uses its VT descriptor for both FBIOGTYPE and mmap(2).
 enum Framebuffer {
-    static let stride = UInt64(DisplayHardware.width * 4)
-    static let size = stride * UInt64(DisplayHardware.height)
+    struct Surface {
+        let base, width, height, stride: UInt64
+        let rgb: Bool
+        var size: UInt64 { stride * height }
+    }
+    #if GOP
+    private static let surface = unsafe VideoConsole.video
+    #else
+    private static let surface: Surface? = Surface(base: display_frame(), width: UInt64(DisplayHardware.width),
+        height: UInt64(DisplayHardware.height), stride: UInt64(DisplayHardware.width * 4), rgb: false)
+    #endif
 
-    // The scanout ends before the private fw_cfg and virtio queues.
+    // Never expose pages beyond the scanout, including DMA queues or
+    // registers that may share the same PCI BAR.
     struct Mapping {
         let start: UInt64
         let count: UInt64
@@ -13,10 +23,10 @@ enum Framebuffer {
         let writable: Bool
 
         init?(offset: UInt64, count: UInt64, protection: UInt64, writable: Bool) {
-            guard Framebuffer.available, offset & 4095 == 0,
-                  offset < size, count > 0, count <= size - offset,
+            guard Framebuffer.available, let surface, offset & 4095 == 0,
+                  offset < surface.size, count > 0, count <= surface.size - offset,
                   protection == 1 || (writable && protection == 3) else { return nil }
-            self.start = display_frame() + offset
+            self.start = surface.base + offset
             self.count = count
             self.protection = protection
             self.writable = writable
@@ -27,10 +37,18 @@ enum Framebuffer {
     // this state, with interrupts masked. No callbacks may reschedule.
     private struct State {
         var attached = false
+        #if !GOP
         var input = DisplayInput()
+        #endif
         var vt = VideoTerminal()
         var owner: Int?
         var mouse = SystemMouse()
+        #if GOP
+        mutating func scan(_ byte: UInt8) {
+            if vt.controller != nil { vt.scan(byte) }
+            else { VideoConsole.scan(byte) }
+        }
+        #endif
     }
     private nonisolated(unsafe) static var state = State()
     private static func access<T>(_ body: (inout State) -> T) -> T {
@@ -40,9 +58,14 @@ enum Framebuffer {
     static var available: Bool { access { $0.attached } }
 
     static func start() {
-        let base = display_frame()
-        guard base != 0, base & 4095 == 0, size == 3_145_728,
-              base < display_dma(), display_dma() - base == size,
+        guard let surface, surface.base != 0, surface.base & 4095 == 0,
+              surface.size > 0, surface.size & 4095 == 0 else { return }
+        #if GOP
+        access { $0.attached = true }
+        Console.write("FreeBSD /dev/fb0 EFI GOP online\n")
+        #else
+        guard surface.size == 3_145_728, surface.base < display_dma(),
+              display_dma() - surface.base == surface.size,
               DisplayHardware.attach() else {
             Console.write("Framebuffer unavailable, using serial\n")
             return
@@ -51,7 +74,12 @@ enum Framebuffer {
             state.attached = true
             if !state.input.start() { Console.write("Framebuffer input incomplete\n") }
         }
+        #if arch(arm64) && NATIVE_DISK && !XFCE
+        VideoConsole.start(physical: surface.base, width: Int(surface.width), height: Int(surface.height),
+                           stride: Int(surface.stride / 4), flags: 2)
+        #endif
         Console.write("FreeBSD /dev/fb0 1024x768 XRGB8888 online\n")
+        #endif
     }
 
     static func number(_ argument: UInt64, _ value: UInt64, bytes: UInt64 = 4) -> ResultCode {
@@ -61,14 +89,14 @@ enum Framebuffer {
     }
 
     static func ioctl(_ command: UInt64, _ argument: UInt64) -> ResultCode {
-        guard available else { return .error(6) }
+        guard available, let surface else { return .error(6) }
         switch command {
         case 0x4018_4600, 0x400c_4674: // FBIOGTYPE, FBIO_GETRGBOFFS
             let type = command == 0x4018_4600
             let words: InlineArray<6, UInt64> = [
-                type ? 7 : 16, // FBTYPE_MEMCOLOR, or red channel offset
-                type ? UInt64(DisplayHardware.height) : 8,
-                type ? UInt64(DisplayHardware.width) : 0, 32, 0, size
+                type ? 7 : (surface.rgb ? 0 : 16), // FBTYPE_MEMCOLOR or red offset
+                type ? surface.height : 8,
+                type ? surface.width : (surface.rgb ? 16 : 0), 32, 0, surface.size
             ]
             return UserSpace.write(argument, type ? 24 : 12) { data in
                 for i in 0..<data.count {
@@ -77,14 +105,19 @@ enum Framebuffer {
             } ? .value(0) : .error(14)
         case 0x4004_466b: return number(argument, 0) // FBIO_GETWINORG
         case 0x4008_466d: return number(argument, 0, bytes: 8) // FBIO_GETDISPSTART
-        case 0x4004_466f: return number(argument, stride) // FBIO_GETLINEWIDTH
+        case 0x4004_466f: return number(argument, surface.stride) // FBIO_GETLINEWIDTH
         default: return .error(25) // no palette, power management or mode setting
         }
     }
 
     static func vtClose(_ slot: Int) {
         access { state in
-            if state.vt.controller == slot { state.vt = VideoTerminal() }
+            if state.vt.controller == slot {
+                state.vt = VideoTerminal()
+                #if NATIVE_DISK && !XFCE
+                VideoConsole.selectVT(graphics: false, keyboard: false)
+                #endif
+            }
         }
     }
 
@@ -93,7 +126,13 @@ enum Framebuffer {
             guard access({ $0.vt.graphics }) else { return .error(25) }
             return ioctl(command, argument)
         }
-        return access { $0.vt.ioctl(command, argument, slot: slot, writable: writable) }
+        return access { state in
+            let result = state.vt.ioctl(command, argument, slot: slot, writable: writable)
+            #if NATIVE_DISK && !XFCE
+            VideoConsole.selectVT(graphics: state.vt.graphics, keyboard: state.vt.controller != nil)
+            #endif
+            return result
+        }
     }
 
     static func canMap(_ slot: Int) -> Bool {
@@ -103,6 +142,9 @@ enum Framebuffer {
     static func mouseOpen(_ slot: Int) -> Bool {
         access { state in
             guard state.owner == nil else { return false }
+            #if GOP
+            PS2Controller.mouse(enable: true) { state.scan($0) }
+            #endif
             state.owner = slot
             return true
         }
@@ -111,6 +153,9 @@ enum Framebuffer {
     static func mouseClose(_ slot: Int) {
         access { state in
             if state.owner == slot {
+                #if GOP
+                PS2Controller.mouse(enable: false) { state.scan($0) }
+                #endif
                 state.mouse = SystemMouse()
                 state.owner = nil
             }
@@ -125,15 +170,34 @@ enum Framebuffer {
     // terminal queue, including when a process has both descriptors.
     static func poll() -> Bool {
         access { state in
-            guard state.attached, state.vt.controller != nil || state.owner != nil else { return false }
+            guard state.attached else { return false }
+            #if !(arch(arm64) && NATIVE_DISK && !XFCE)
+            guard state.vt.controller != nil || state.owner != nil else { return false }
+            #endif
             let before = state.vt.count + state.mouse.count
+            #if GOP
+            for _ in 0..<64 {
+                let status = virtio_read8(0x64)
+                if status == 0xff || status & 1 == 0 { break }
+                let auxiliary = status & 0x20 != 0
+                let byte = virtio_read8(0x60)
+                if status & 0xc0 != 0 { continue }
+                if auxiliary {
+                    if state.owner != nil { state.mouse.ps2(byte) }
+                } else { state.scan(byte) }
+            }
+            #else
             var input = state.input
             input.poll({
+                #if arch(arm64) && NATIVE_DISK && !XFCE
+                if state.vt.controller == nil { VideoConsole.key($0, down: $1); return }
+                #endif
                 if state.vt.controller != nil { state.vt.key($0, down: $1) }
             }, {
                 if state.owner != nil { state.mouse.update($0, $1, $2) }
             })
             state.input = input
+            #endif
             return before != state.vt.count + state.mouse.count
         }
     }
@@ -217,6 +281,16 @@ private struct VideoTerminal {
         bytes[(head + count) % bytes.count] = byte
         count += 1
     }
+
+    #if GOP
+    // The firmware has already selected translated scan set 1. Forward
+    // extended make/break sequences byte-for-byte to the raw VT.
+    mutating func scan(_ byte: UInt8) {
+        if raw {
+            if count < bytes.count { enqueue(byte) }
+        } else { key(Int(byte & 127), down: byte < 128) }
+    }
+    #endif
 
     mutating func key(_ code: Int, down: Bool) {
         if !raw {

@@ -32,7 +32,11 @@ enum KernelModules {
         #endif
         #endif
         #if GRAPHICS
+        #if GOP
+        case 8: body("swiftbsd/gop")
+        #else
         case 8: body("swiftbsd/ramfb")
+        #endif
         #if arch(arm64)
         case 9: body("swiftbsd/virtio_input")
         #else

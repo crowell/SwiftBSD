@@ -59,6 +59,18 @@ struct SystemMouseTests {
         for i in 0..<500 { mouse.update(0, 0, i & 1 == 0) }
         precondition(mouse.count == 128 && mouse.read(1, 1024) == .value(1024))
         precondition(UserSpace.bytes[1016] == 0x87)
-        print("FreeBSD sysmouse packets, protocol levels, faults and overflow passed")
+        var ps2 = SystemMouse()
+        // Ignore unsynchronized bytes, then translate deltas, all three
+        // buttons and releases without clamping to the old 1024x768 grid.
+        for byte: UInt8 in [0, 7, 0x19, 253, 5, 0x0a, 0, 0, 0x0c, 0, 0, 8, 0, 0] {
+            ps2.ps2(byte)
+        }
+        precondition(ps2.read(1, 20) == .value(20))
+        precondition(UserSpace.bytes == [0x83, 254, 2, 255, 3, 0x86, 0, 0, 0, 0,
+                                         0x85, 0, 0, 0, 0, 0x87, 0, 0, 0, 0])
+        for byte: UInt8 in [0xc8, 255, 255, 0x28, 255, 0] { ps2.ps2(byte) }
+        precondition(ps2.read(1, 15) == .value(10))
+        precondition(UserSpace.bytes == [0x87, 120, 136, 120, 136, 0x87, 7, 248, 8, 248])
+        print("FreeBSD sysmouse packets, PS/2 input, protocol levels, faults and overflow passed")
     }
 }

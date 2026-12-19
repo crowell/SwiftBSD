@@ -1,6 +1,7 @@
 #if (GRAPHICS && FRAMEBUFFER) || !hasFeature(Embedded)
 // FreeBSD sys/sys/mouse.h, sys/dev/vt/vt_sysmouse.c. This seat provides
-// absolute coordinates and one button. Xorg consumes relative packets.
+// absolute virtio/vmport coordinates or relative PS/2 packets. Xorg
+// consumes the same relative SysMouse protocol in both cases.
 struct SystemMouse {
     private var x = 512, y = 384
     private var pressed = false
@@ -16,21 +17,54 @@ struct SystemMouse {
         // below 0x80 in magnitude so neither resembles the sync byte.
         while x != px || y != py || pressed != down {
             let dx = min(240, max(-240, px - x)), dy = min(240, max(-240, y - py))
-            var packet: UInt64 = down ? 0x83 : 0x87
-            packet |= UInt64(UInt8(truncatingIfNeeded: dx >> 1)) << 8
-            packet |= UInt64(UInt8(truncatingIfNeeded: dy >> 1)) << 16
-            packet |= UInt64(UInt8(truncatingIfNeeded: dx - (dx >> 1))) << 24
-            packet |= UInt64(UInt8(truncatingIfNeeded: dy - (dy >> 1))) << 32
-            packet |= 0x7f00_0000_0000_0000 // no wheel or extra buttons
-            // Preserve the latest button state even if a reader falls behind.
-            if count == queue.count { head = (head + 1) % queue.count; count -= 1 }
-            queue[(head + count) % queue.count] = packet
-            count += 1
+            enqueue(dx, dy, buttons: down ? 4 : 0)
             x += dx
             y -= dy
             pressed = down
         }
     }
+
+    private mutating func enqueue(_ dx: Int, _ dy: Int, buttons: UInt8) {
+        var packet: UInt64 = 0x87 ^ UInt64(buttons)
+        packet |= UInt64(UInt8(truncatingIfNeeded: dx >> 1)) << 8
+        packet |= UInt64(UInt8(truncatingIfNeeded: dy >> 1)) << 16
+        packet |= UInt64(UInt8(truncatingIfNeeded: dx - (dx >> 1))) << 24
+        packet |= UInt64(UInt8(truncatingIfNeeded: dy - (dy >> 1))) << 32
+        packet |= 0x7f00_0000_0000_0000 // no wheel or extra buttons
+        // Preserve the latest button state even if a reader falls behind.
+        if count == queue.count { head = (head + 1) % queue.count; count -= 1 }
+        queue[(head + count) % queue.count] = packet
+        count += 1
+    }
+
+    #if GOP || !hasFeature(Embedded)
+    private var header: UInt8 = 0
+    private var horizontal: UInt8?
+    private var held: UInt8 = 0
+
+    mutating func ps2(_ byte: UInt8) {
+        // Standard three-byte packets, movement in signed nine-bit units.
+        // Drop unsynchronized bytes and movement flagged as overflow.
+        if header == 0 {
+            if byte & 8 != 0 { header = byte }
+            return
+        }
+        guard let low = horizontal else { horizontal = byte; return }
+        let flags = header
+        header = 0
+        horizontal = nil
+        var dx = flags & 0x40 != 0 ? 0 : Int(low) - (flags & 16 != 0 ? 256 : 0)
+        var dy = flags & 0x80 != 0 ? 0 : Int(byte) - (flags & 32 != 0 ? 256 : 0)
+        let buttons = ((flags & 1) << 2) | ((flags & 2) >> 1) | ((flags & 4) >> 1)
+        while dx != 0 || dy != 0 || buttons != held {
+            let a = min(240, max(-240, dx)), b = min(240, max(-240, dy))
+            enqueue(a, b, buttons: buttons)
+            dx -= a
+            dy -= b
+            held = buttons
+        }
+    }
+    #endif
 
     mutating func read(_ address: UInt64, _ bytes: UInt64) -> ResultCode {
         guard bytes <= Int.max else { return .error(22) }
@@ -56,8 +90,13 @@ struct SystemMouse {
         switch command {
         case 0x4014_4d01, 0x401c_4d02: // MOUSE_GETHWINFO, MOUSE_GETMODE
             let hw = command == 0x4014_4d01
+            #if GOP
+            let buttons: UInt32 = 3
+            #else
+            let buttons: UInt32 = 1
+            #endif
             let values: InlineArray<7, UInt32> = hw
-                ? [1, 4, 0, 0, 0, 0, 0] // MOUSE_IF_SYSMOUSE
+                ? [buttons, 4, 0, 0, 0, 0, 0] // MOUSE_IF_SYSMOUSE
                 : [extended ? 12 : 1, .max, .max, 0, extended ? 1 : 0, UInt32(width), 0x80f8]
             return UserSpace.write(address, hw ? 20 : 28) { output in
                 for i in 0..<output.count {

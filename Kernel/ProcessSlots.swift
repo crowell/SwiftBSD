@@ -1,11 +1,11 @@
 // One process slot holds a thread per PID. The remaining threads share
 // the peer pool. IPC waiters must cover both, including sleeping senders.
-#if XFCE
+#if XFCE || NATIVE_DISK
 // 384 descriptors at 16 bytes keep the per-process array at 6 KiB.
 typealias DescriptorSlots<Element> = InlineArray<384, Element>
 typealias OpenFileSlots<Element> = InlineArray<768, Element>
 typealias PeerSlots<Element> = InlineArray<384, Element>
-#if PACKAGES
+#if PACKAGES || NATIVE_DISK
 typealias ProcessSlots<Element> = InlineArray<64, Element>
 typealias ThreadWaitSlots<Element> = InlineArray<448, Element>
 #else
@@ -13,13 +13,7 @@ typealias ProcessSlots<Element> = InlineArray<32, Element>
 typealias ThreadWaitSlots<Element> = InlineArray<416, Element>
 #endif
 #else
-#if NATIVE_DISK
-// pkg keeps database, repository and download descriptors open together.
-// A login process uses 1 KiB for its 64 descriptors.
-typealias DescriptorSlots<Element> = InlineArray<64, Element>
-#else
 typealias DescriptorSlots<Element> = InlineArray<19, Element>
-#endif
 typealias OpenFileSlots<Element> = InlineArray<128, Element>
 typealias ProcessSlots<Element> = InlineArray<17, Element>
 typealias PeerSlots<Element> = InlineArray<64, Element>

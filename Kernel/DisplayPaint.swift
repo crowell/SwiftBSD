@@ -1,4 +1,4 @@
-#if GRAPHICS
+#if GRAPHICS && !GOP
 // The compositor draws into a private full-size buffer. A cursor move
 // restores only its previous footprint, without repainting the desktop.
 extension DisplayDesktop {

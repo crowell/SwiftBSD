@@ -278,7 +278,7 @@ enum VirtioBlock {
         guard let lba = rootSector(sector, bytes.count),
               unsafe disk.issue(.read, lba, bytes.count, absolute: true) else { return false }
         VirtioDMA.withBytes(payload, bytes.count) { data in
-            for i in 0..<bytes.count { bytes[i] = data[i] }
+            copy(data.span, into: &bytes)
         }
         return true
     }
@@ -286,7 +286,7 @@ enum VirtioBlock {
     static func writeRoot(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
         guard let lba = rootSector(sector, bytes.count) else { return false }
         VirtioDMA.withBytes(payload, bytes.count) { data in
-            for i in 0..<bytes.count { data[i] = bytes[i] }
+            copy(bytes, into: &data)
         }
         return unsafe disk.issue(.write, lba, bytes.count, absolute: true)
     }

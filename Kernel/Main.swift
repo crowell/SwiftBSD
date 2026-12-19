@@ -1,4 +1,4 @@
-#if XFCE && (SINGLE_USER || VM_CHECKS)
+#if (XFCE || NATIVE_DISK) && (SINGLE_USER || VM_CHECKS)
 // The desktop runs one scheduler for /sbin/init. The VM fixture runs
 // /bin/echo and a non-forking shell command in sequence.
 // Keep its thread and process tables off the boot stack.
@@ -18,7 +18,7 @@ private func launch(_ path: StaticString, _ arg: StaticString?, _ second: Static
     var process = Process(path: path, asInit: asInit)
     process.memory = executable.memory
     process.resources.timerOnline = timerOnline
-    #if XFCE && (SINGLE_USER || VM_CHECKS)
+    #if (XFCE || NATIVE_DISK) && (SINGLE_USER || VM_CHECKS)
     let status = unsafe desktopScheduler.run(process, pc: executable.start, stack: sp, environment: &environment)
     #else
     var scheduler = Scheduler()

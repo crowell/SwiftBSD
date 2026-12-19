@@ -8,10 +8,10 @@ extension MutableSpan where Element == UInt8 {
     }
 }
 
-#if GRAPHICS
+#if hasFeature(Embedded) && ((arch(x86_64) && !GRAPHICS) || (NATIVE_DISK && FRAMEBUFFER && !XFCE))
+typealias TerminalDevice = VideoConsole
+#elseif GRAPHICS
 typealias TerminalDevice = Display
-#elseif arch(x86_64) && hasFeature(Embedded)
-typealias TerminalDevice = IntelConsole
 #else
 enum TerminalDevice {
     static func read() -> UInt8 { uart_read() }
@@ -1834,6 +1834,12 @@ struct Filesystem {
         #elseif XFCE
         typealias Volume = InlineArray<128, TemporaryFile>
         var bytes = InlineArray<16777216, UInt8>(repeating: 0)
+        #elseif NATIVE_DISK
+        // Socket paths, Xauth, font caches and per-session directories
+        // share the volatile namespace with the ordinary rc services.
+        typealias VolatileSlots<T> = InlineArray<128, T>
+        typealias Volume = VolatileSlots<TemporaryFile>
+        var bytes = InlineArray<8388608, UInt8>(repeating: 0)
         #else
         typealias Volume = InlineArray<32, TemporaryFile>
         var bytes = InlineArray<2097152, UInt8>(repeating: 0)
@@ -1842,7 +1848,7 @@ struct Filesystem {
         #if NATIVE_DISK && !STORAGE
         // Keep small console tmpfs files inline. Each inode owns the pages
         // beyond that prefix, including while unlinked but still open.
-        var tails = InlineArray<32, UserSpace.SharedPages>(repeating: UserSpace.SharedPages())
+        var tails = VolatileSlots<UserSpace.SharedPages>(repeating: UserSpace.SharedPages())
 
         mutating func releaseUnused(_ i: Int) {
             if volume[i].links == 0 && volume[i].opens == 0 { tails[i].destroy() }

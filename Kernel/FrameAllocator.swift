@@ -1,7 +1,7 @@
 // Set bits denote frames with no owners. Keep
 // all ownership metadata outside user memory and modify it on one CPU.
 struct FrameAllocator {
-    #if XFCE && PACKAGES
+    #if (XFCE && PACKAGES) || NATIVE_DISK
     static var sharedLimit: UInt64 { UInt64(capacity) * 4096 }
     #else
     static let sharedLimit: UInt64 = 8 << 20

@@ -79,7 +79,7 @@ enum Pipes {
         }
     }
 
-    #if XFCE
+    #if XFCE || NATIVE_DISK
     private typealias Table = InlineArray<384, Endpoint>
     #elseif NETWORK && LOCAL_SOCKETS
     private typealias Table = InlineArray<32, Endpoint>

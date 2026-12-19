@@ -56,7 +56,7 @@ struct PosixSHM {
     }
 
     private var nextInode: UInt64 = 1
-    #if XFCE && PACKAGES
+    #if (XFCE && PACKAGES) || NATIVE_DISK
     // Browser and compositor IPC keep many small anonymous objects alive.
     private typealias Slots<T> = InlineArray<128, T>
     #else

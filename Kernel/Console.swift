@@ -1,7 +1,7 @@
 enum Console {
     private static func put(_ byte: UInt8) {
-        #if arch(x86_64) && !GRAPHICS
-        IntelConsole.write(byte)
+        #if (arch(x86_64) && !GRAPHICS) || (NATIVE_DISK && FRAMEBUFFER && !XFCE)
+        VideoConsole.write(byte)
         #else
         uart_write(byte)
         #endif

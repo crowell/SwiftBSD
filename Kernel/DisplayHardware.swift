@@ -1,4 +1,4 @@
-#if GRAPHICS
+#if GRAPHICS && !GOP
 // QEMU ramfb (fw_cfg file "etc/ramfb"). The firmware interface is big
 // endian even on little-endian guests. Only the video driver can form
 // these two spans over linker-reserved, identity-mapped supervisor memory.

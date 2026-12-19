@@ -12,7 +12,7 @@ struct ExtendedAttributes {
     // A flat buffer avoids materializing a large temporary array on the
     // kernel stack when initializing the shared filesystem table.
     private static let capacity = 8192
-    #if XFCE
+    #if XFCE || NATIVE_DISK
     private var bytes = InlineArray<1097728, UInt8>(repeating: 0) // (128 + 6) * 8192
     private var used = InlineArray<134, Int>(repeating: 0)
     #else
@@ -40,7 +40,7 @@ struct ExtendedAttributes {
     // buffers, claimed on first write and released with the final entry.
     private var lists = InlineArray<1542, Lists>(repeating: Lists())
     private var buffers = InlineArray<1542, UInt8>(repeating: 0)
-    #elseif XFCE
+    #elseif XFCE || NATIVE_DISK
     private var lists = InlineArray<134, Lists>(repeating: Lists())
     #else
     private var lists = InlineArray<38, Lists>(repeating: Lists())
