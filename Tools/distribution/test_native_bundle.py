@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import native_bundle as bundle
+import zfs_checkpoint
 
 
 class NativeBundleTests(unittest.TestCase):
@@ -29,8 +30,54 @@ class NativeBundleTests(unittest.TestCase):
                 self.assertIn(f"SwiftBSD-{profile}.qcow2", path.read_text())
                 self.assertIn("hvf" if arch == "arm64" else "tcg", path.read_text())
                 subprocess.run([path, "--help"], stdout=subprocess.DEVNULL, check=True)
+                maintenance = root / f"Renew {arch} ZFS.command"
+                if fs == "zfs":
+                    self.assertIn(f"SwiftBSD-{profile}.qcow2", maintenance.read_text())
+                    subprocess.run([maintenance, "--help"], stdout=subprocess.DEVNULL, check=True)
+            for relative in bundle.ZFS_TOOLS:
+                self.assertTrue((root / relative).is_file())
+            subprocess.run(["python3", "-B", root / "Tools/distribution/zfs_checkpoint.py", "--help"],
+                           stdout=subprocess.DEVNULL, check=True)
             with self.assertRaises(FileExistsError):
                 bundle.build(profiles, root)
+
+    def test_renewal_preserves_input_and_requires_success(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            original = root / "old.qcow2"
+            original.write_bytes(b"unchanged")
+            profiles = {"arm64-zfs": original}
+            output = root / "new"
+
+            def replay(args):
+                self.assertEqual(args.arch, "arm64")
+                self.assertEqual(args.image, original)
+                self.assertTrue(args.fetch)
+                args.output.write_bytes(b"replayed")
+
+            def convert(key, source, dest, *, compress):
+                self.assertFalse(compress)
+                self.assertEqual(source.read_bytes(), b"replayed")
+                disk = dest / f"SwiftBSD-{key}.qcow2"
+                disk.write_bytes(b"new")
+                return disk
+
+            with patch.object(zfs_checkpoint, "checkpoint", side_effect=RuntimeError("scrub")):
+                with self.assertRaisesRegex(RuntimeError, "scrub"):
+                    bundle.renew_desktop(profiles, output, fetch=True, compress=False)
+                self.assertFalse(output.exists())
+            with patch.object(zfs_checkpoint, "checkpoint", side_effect=replay) as run, \
+                 patch.object(bundle, "convert", convert):
+                bundle.renew_desktop(profiles, output, fetch=True, compress=False)
+                self.assertTrue((output / "Start arm64 ZFS.command").is_file())
+                self.assertTrue((output / "Renew arm64 ZFS.command").is_file())
+                self.assertEqual(original.read_bytes(), b"unchanged")
+                with self.assertRaises(FileExistsError):
+                    bundle.renew_desktop(profiles, output, fetch=True, compress=False)
+                for invalid in ({}, {"amd64-ufs": original}, {**profiles, "amd64-zfs": original}):
+                    with self.assertRaises(ValueError):
+                        bundle.renew_desktop(invalid, output, fetch=True, compress=False)
+                run.assert_called_once()
 
     def test_compression_choice_preserves_comparison(self):
         with tempfile.TemporaryDirectory() as work, patch.object(bundle.subprocess, "run") as command:

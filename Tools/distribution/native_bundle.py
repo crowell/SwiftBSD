@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 if __package__:
     from .boot_installed import disk_format
@@ -18,6 +19,12 @@ RUNTIME = (
     "Arch/uefi/smoke-packages.py", "Tools/desktop/smoke.py", "Tools/desktop/session.py",
     "Tools/desktop/stage.py", "Tools/desktop/repository.py", "Tools/pack-base.py", "Tests/Display.py",
     "Arch/uefi/BSDINSTALL.md", "Arch/uefi/INTEL.md", "Arch/uefi/README.md",
+)
+ZFS_TOOLS = (
+    "Tools/distribution/native_bundle.py", "Tools/distribution/zfs_checkpoint.py",
+    "Tools/distribution/ZFSCheckpointProbe.swift", "Tools/distribution/bsdinstall.py",
+    "Tools/abi/reference.py", "Tools/pack-world.py", "Kernel/NativeGPT.swift",
+    *(p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "Kernel").glob("ZFS*.swift"))),
 )
 PROFILES = ("arm64-ufs", "arm64-zfs", "amd64-ufs", "amd64-zfs")
 
@@ -55,13 +62,45 @@ export PATH="/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:$PATH"
 exec python3 -B Tools/distribution/desktop_boot.py --arch {arch} --accel {accel} {disk.name} "$@"
 """)
     launcher.chmod(0o755)
+    if fs == "zfs":
+        renew = destination / f"Renew {arch} ZFS.command"
+        with renew.open("x", encoding="utf-8") as script:
+            script.write(f"""#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+export PATH="/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:$PATH"
+echo 'Use only after shutting down this VM. The original image will be preserved.'
+exec python3 -B Tools/distribution/native_bundle.py --renew-zfs --fetch --uncompressed \
+    --{key} {disk.name} --output "../SwiftBSD-{key}-$(date +%Y%m%d-%H%M%S)" "$@"
+""")
+        renew.chmod(0o755)
+
+
+def renew_desktop(profiles, destination, *, fetch, compress):
+    """Replay one powered-off ZFS desktop and package a new independent copy."""
+    if len(profiles) != 1 or next(iter(profiles)) not in ("amd64-zfs", "arm64-zfs"):
+        raise ValueError("--renew-zfs requires exactly one ZFS desktop image")
+    if __package__:
+        from . import zfs_checkpoint
+    else:
+        import zfs_checkpoint
+    dest = zfs_checkpoint.installer.destination(destination)
+    key, image = next(iter(profiles.items()))
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".desktop-renew-") as temp:
+        disk = Path(temp) / "replayed.raw"
+        args = argparse.Namespace(arch=key.split("-")[0], image=image, output=disk,
+                                  accel="auto", fetch=fetch)
+        zfs_checkpoint.checkpoint(args)
+        build({key: disk}, dest, compress=compress)
+    print(f"Open the Start launcher in {dest}. Your previous disk is unchanged.")
 
 
 def build(profiles, destination, *, compress=True):
     if not profiles:
         raise ValueError("Select at least one installed desktop image")
     destination.mkdir(mode=0o700)
-    for relative in RUNTIME:
+    zfs = any(key.endswith("-zfs") for key in profiles)
+    for relative in RUNTIME + (ZFS_TOOLS if zfs else ()):
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / relative, target)
@@ -101,6 +140,19 @@ These options select a QEMU controller. They never pass through a host
 disk. See Arch/uefi/INTEL.md for the experimental PC installer.
 Verify SHA256SUMS before first boot. The disk checksum changes with use.
 """, encoding="utf-8")
+    if zfs:
+        with (destination / "START HERE.txt").open("a", encoding="utf-8") as out:
+            out.write("""
+ZFS maintenance
+
+Before the log fills, run sync and /sbin/reboot -pq in Xfce Terminal
+and wait for the VM to close. Open the matching Renew command once.
+It uses the Swift compiler (tested with Swift 6.4) and downloads verified
+FreeBSD installer media if needed. Allow space for multiple disk copies.
+FreeBSD replays the log on a private copy, scrubs the pool and checks its
+space maps. After success, use Start in the NEW timestamped folder beside
+this one. Keep the previous folder as a backup. The two copies diverge.
+""")
     files = [p for p in sorted(destination.rglob("*")) if p.is_file()]
     with (destination / "SHA256SUMS").open("x", encoding="utf-8") as out:
         for path in files:
@@ -113,9 +165,17 @@ def main():
         parser.add_argument("--" + key, dest=key, type=Path)
     parser.add_argument("--uncompressed", action="store_true",
                         help="trade more host disk space for faster random reads during boot and pkg checks")
+    parser.add_argument("--renew-zfs", action="store_true",
+                        help="replay one powered-off ZFS desktop with FreeBSD before packaging")
+    parser.add_argument("--fetch", action="store_true", help="download verified FreeBSD media for renewal")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     sources = {key: vars(args)[key] for key in PROFILES if vars(args)[key] is not None}
+    if args.renew_zfs:
+        renew_desktop(sources, args.output, fetch=args.fetch, compress=not args.uncompressed)
+        return
+    if args.fetch:
+        parser.error("--fetch requires --renew-zfs")
     build(sources, args.output, compress=not args.uncompressed)
     print(args.output)
 
@@ -123,5 +183,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))

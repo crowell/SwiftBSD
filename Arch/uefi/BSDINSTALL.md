@@ -311,6 +311,23 @@ python3 -B Tests/installed_desktop.py --arch amd64 --fs zfs --links --checkpoint
 
 ## Renew a SwiftBSD ZFS log
 
+Desktop folders built with `native_bundle.py` include a **Renew** launcher
+for each ZFS disk. Run `sync` and `/sbin/reboot -pq` in the guest. Wait for
+the VM to close and open the matching Renew command before the log fills.
+It uses the host Swift compiler, QEMU and pinned FreeBSD media, downloading
+the latter if missing. It replays and verifies a private copy as described
+below, then creates a new standalone desktop in a timestamped sibling folder.
+Open **Start** in that new folder to continue. Keep the previous folder as
+a backup. Each copy changes independently. Allow room for several working
+copies of the disk. This offline step is still necessary for repeated use.
+
+For the equivalent command from a checkout, use an unused output directory.
+
+```sh
+python3 -B Tools/distribution/native_bundle.py --renew-zfs --fetch --uncompressed \
+  --arm64-zfs SwiftBSD-arm64-zfs.qcow2 --output SwiftBSD-renewed
+```
+
 After a clean guest shutdown, check how many write records SwiftBSD
 can still use. The status check uses a temporary copy and does not boot
 FreeBSD. A read-only result can also mean the pool lacks a usable log,
