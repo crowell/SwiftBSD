@@ -148,7 +148,47 @@ def usb_pointers(c):
     print("PASS Applications menu, About Xfce and dialog close", flush=True)
 
 
-def exercise(c, fs, capture, repeat, pointers, cpus=1):
+def terminal_tools(c):
+    """Drive the actual Xfce Terminal and verify the pane from the UART."""
+    session = c.session
+    tag = secrets.token_hex(6)
+    output = f"/tmp/trace-{tag}"
+    c.run("command -v tmux && command -v truss")
+    c.run("test -z \"$(pgrep -x tmux)\"")
+
+    def expect(line):
+        # Allow time for TCG to start both the tmux daemon and a shell.
+        c.run(f"for i in $(jot 30); do {line} && break; sleep 1; done; {line}", quiet=True)
+
+    def attached(value):
+        expect(f'test "$(tmux display-message -p \'#{{session_attached}}\' 2>/dev/null)" = {value}')
+
+    session.type("tmux\r")
+    # Wait for the graphical client to create the socket before
+    # connecting an observer from the serial console.
+    expect("test -S /tmp/tmux-0/default")
+    attached(1)
+    session.type(f"echo {tag}\r")
+    # Check shell output on its own line. An echo from the outer terminal
+    # or a line containing the command text must not satisfy this check.
+    expect(f"tmux capture-pane -p | grep -qx {tag}")
+    session.send("send-key", keys=[dict(type="qcode", data=k) for k in ("ctrl", "b")],
+                 **{"hold-time": 100})
+    time.sleep(0.3)
+    session.key("d")
+    attached(0)
+    session.type("tmux attach\r")
+    attached(1)
+    c.run(f"tmux capture-pane -p | grep -qx {tag}")
+    session.type(f"truss -f -o {output} /bin/echo traced-{tag}\r")
+    expect(f"tmux capture-pane -p | grep -qx traced-{tag}")
+    expect(f"grep -q 'write.*traced-{tag}' {output} && grep -q 'process exit, rval = 0' {output}")
+    session.type("exit\r")
+    expect("! tmux has-session 2>/dev/null")
+    print("PASS tmux pane I/O, detach, reattach and truss from Xfce Terminal", flush=True)
+
+
+def exercise(c, fs, capture, repeat, pointers, cpus=1, *, tools=False):
     session = c.session
     c.until(b"login: ")
     if f" on / ({fs}, read/write)".encode() not in c.log or b"SwiftBSD |" not in c.log:
@@ -169,7 +209,7 @@ def exercise(c, fs, capture, repeat, pointers, cpus=1):
     check_packages(c)
     if repeat:
         launch(c, None)
-    launch(c, capture, pointers)
+    launch(c, capture, pointers, tools=tools)
     c.send("sync && /sbin/reboot -pq")
     c.until(b"System halted")
     if session.guest.wait(timeout=30):
@@ -177,7 +217,7 @@ def exercise(c, fs, capture, repeat, pointers, cpus=1):
     print("PASS shutdown")
 
 
-def launch(c, capture, pointers=False):
+def launch(c, capture, pointers=False, *, tools=False):
     session = c.session
     # Leave a UART shell for independent observations. X and the session
     # see precisely the arguments and environment of a normal login.
@@ -219,6 +259,8 @@ def launch(c, capture, pointers=False):
         with capture.open("xb") as shot:
             shot.write(session.shot.read_bytes())
     print(f"PASS Xfce Terminal, keyboard and {width}x{height} scanout", flush=True)
+    if tools:
+        terminal_tools(c)
     session.type("xfce4-session-logout --logout --fast\r")
     c.run('wait "$launcher" && test ! -S /tmp/.X11-unix/X0 && test ! -e /tmp/.X0-lock')
     c.run("unset DISPLAY")
@@ -253,7 +295,8 @@ def test(args):
             session.deadline = start + (1800 if args.repeat else 1000)
         c = Console(session, reader, sender, start)
         try:
-            exercise(c, args.fs, args.capture, args.repeat, args.usb, args.cpus)
+            exercise(c, args.fs, args.capture, args.repeat, args.usb, args.cpus,
+                     tools=getattr(args, 'terminal_tools', False))
         except (RuntimeError, TimeoutError, OSError):
             print(c.log[-4000:].decode("utf-8", "replace"), file=sys.stderr)
             # A failed X client can leave a runnable shell even if the
@@ -277,6 +320,7 @@ if __name__ == "__main__":
     parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio")
     parser.add_argument("--usb", choices=("utm", "xhci"), help="exercise USB and launch About Xfce from Applications")
     parser.add_argument("--repeat", action="store_true", help="log out and run startx a second time")
+    parser.add_argument("--terminal-tools", action="store_true", help="exercise installed tmux and truss")
     parser.add_argument("--capture", type=Path, help="save a new PPM screenshot of Xfce Terminal")
     parser.add_argument("image", type=Path)
     boot.add_cpu_argument(parser)

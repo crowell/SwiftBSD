@@ -45,7 +45,9 @@ The test boots a temporary QEMU snapshot offline, verifies package
 ownership, opens Xfce Terminal with the shortcut, types a command through
 the virtual keyboard, captures the screen, logs out and powers down.
 The optional `--repeat` checks that a second `startx` works during
-the same boot. With `--usb utm` the test also opens FreeBSD's `xev` in
+the same boot. Add `--terminal-tools` on disks with `tmux` installed to type
+into a pane, detach, reattach, then run FreeBSD `truss -f` in the pane
+and check both the output and the syscall log. With `--usb utm` the test also opens FreeBSD's `xev` in
 Xfce and verifies click coordinates after switching from the USB tablet
 to the captured mouse and back. This runs with PS/2 and VirtIO input
 disabled.

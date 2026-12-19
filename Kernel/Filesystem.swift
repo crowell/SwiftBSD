@@ -1185,6 +1185,18 @@ struct Filesystem {
         func contents<T>(_ body: (Span<UInt8>) -> T) -> T? {
             switch self {
             case .temporary(let i):
+                #if NATIVE_DISK && !STORAGE
+                // Capturing the table in a nested closure can materialize
+                // an 11 MiB snapshot on an 8 MiB kernel stack. Only retain
+                // the length, then borrow the table inside the buffer scope.
+                let length = Table.access { $0.volume[i].size }
+                if length > Table.volatileCapacity {
+                    return UserSpace.withNativeBuffer(UInt64(length)) { buffer -> T? in
+                        guard Table.access({ $0.copyTemporary(i, at: 0, into: &buffer) }) else { return nil }
+                        return body(buffer.span)
+                    } ?? nil
+                }
+                #endif
                 // Borrow in place. The caller only copies into userspace
                 // or a private mapping and must not reenter the filesystem.
                 return Table.access { table in
@@ -1193,17 +1205,6 @@ struct Filesystem {
                     #endif
                     let start = table.payloadOffset(i)
                     let end = start + table.volume[i].size
-                    #if NATIVE_DISK && !STORAGE
-                    let length = table.volume[i].size
-                    if length > Table.volatileCapacity {
-                        // Only full-image consumers need contiguous scratch.
-                        // Ordinary file reads go directly to their destination.
-                        return UserSpace.withNativeBuffer(UInt64(length)) { buffer -> T? in
-                            guard table.copyTemporary(i, at: 0, into: &buffer) else { return nil }
-                            return body(buffer.span)
-                        } ?? nil
-                    }
-                    #endif
                     #if PACKAGES
                     return table.bytes.withBytes(start..<end, body)
                     #else
