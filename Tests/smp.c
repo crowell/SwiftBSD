@@ -340,6 +340,48 @@ time_dispatch(unsigned cpu)
     return 0;
 }
 
+// Include wakeup, scheduling and syscall return in both directions.
+// One untimed exchange gets fork and affinity setup out of the interval.
+static int
+time_pipe(void)
+{
+    const unsigned rounds = 128;
+    int req[2], ack[2], status;
+    CHECK(pin(0) == 0 && pipe(req) == 0 && pipe(ack) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    alarm(20);
+    if (!child) {
+        close(req[1]);
+        close(ack[0]);
+        if (pin(cpus - 1)) _exit(2);
+        for (unsigned i = 0; i <= rounds; i++) {
+            unsigned char token;
+            if (read(req[0], &token, 1) != 1 || token != i ||
+                write(ack[1], &token, 1) != 1) _exit(3);
+        }
+        _exit(0);
+    }
+    close(req[0]);
+    close(ack[1]);
+    struct timespec start, stop;
+    for (unsigned i = 0; i <= rounds; i++) {
+        if (i == 1) CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+        unsigned char token = i, reply;
+        CHECK(write(req[1], &token, 1) == 1 && read(ack[0], &reply, 1) == 1 && token == reply);
+    }
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &stop) == 0);
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(req[1]);
+    close(ack[0]);
+    alarm(0);
+    long long ns = (long long)(stop.tv_sec - start.tv_sec) * 1000000000 +
+        stop.tv_nsec - start.tv_nsec;
+    CHECK(ns > 0);
+    printf("smp pipe roundtrip rounds=%u mean-ns=%lld\n", rounds, ns / rounds);
+    return 0;
+}
+
 int
 main(void)
 {
@@ -380,6 +422,8 @@ main(void)
     CHECK(check_pipe() == 0);
     CHECK(time_dispatch(0) == 0);
     if (cpus > 1) CHECK(time_dispatch(cpus - 1) == 0);
+    CHECK(time_pipe() == 0);
+    puts("smp pipe roundtrip passed");
     puts("smp probe passed");
     return 0;
 }

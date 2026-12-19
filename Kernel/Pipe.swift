@@ -92,7 +92,7 @@ enum Pipes {
     private static var table = Table(repeating: Endpoint())
     #endif
 
-    // All pipe operations run to completion in the single-CPU kernel.
+    // Giant serializes pipe operations and the insertion of waiters.
     // No interrupt handler accesses this table. Never suspend inside access.
     private static func access<T>(_ body: (inout Table) -> T) -> T {
         #if hasFeature(Embedded)
@@ -214,15 +214,57 @@ enum Pipes {
         }
     }
 
+    // A reference held by a sleeping syscall may be the last one. Its
+    // release can happen on signal delivery or thread exit, outside close.
+    #if hasFeature(Embedded)
+    private nonisolated(unsafe) static var peerClosed = false
+    static func takePeerClose() -> Bool {
+        guard unsafe peerClosed else { return false }
+        unsafe peerClosed = false
+        return true
+    }
+    #endif
+
     static func release(_ index: Int) {
         access { entries in
             precondition(entries[index].references > 0)
             entries[index].references -= 1
             if entries[index].references == 0 {
+                #if hasFeature(Embedded)
+                unsafe peerClosed = true
+                #endif
                 if entries[index].datagram { entries[index ^ 1].reset = true }
                 entries[index ^ 1].arrivals &+= 1
                 entries[index].drains &+= 1
             }
+        }
+    }
+
+    // Poll/select/kevent can register several endpoints. The upper bound
+    // matches the largest table above, with independent read/write lanes.
+    struct Interests {
+        private var bits = InlineArray<12, UInt64>(repeating: 0)
+        mutating func watch(_ index: Int, writing: Bool) {
+            let word = index >> 6
+            bits[word * 2 + (writing ? 1 : 0)] |= 1 << (index & 63)
+        }
+        func contains(_ index: Int, writing: Bool) -> Bool {
+            bits[(index >> 6) * 2 + (writing ? 1 : 0)] & (1 << (index & 63)) != 0
+        }
+    }
+
+    // The poll low-water mark is not the condition for a blocked write.
+    // A short atomic write needs its whole payload. A large one can
+    // continue on the first free byte. A closed peer always makes progress.
+    static func canRetry(_ index: Int, writing: Bool, remaining: UInt64) -> Bool {
+        access { entries in
+            let peer = index ^ 1
+            if entries[peer].references == 0 { return true }
+            if !writing { return entries[index].used != 0 || entries[index].receiveClosed }
+            if entries[peer].receiveClosed { return true }
+            if entries[index].sendingFile { return false }
+            let needed = remaining > pipeBuffer ? 1 : max(1, Int(remaining))
+            return entries[peer].space >= needed
         }
     }
 

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/eventfd.h>
 #include <sys/param.h>
 #include <sys/rtprio.h>
 #include <sys/sysctl.h>
@@ -102,6 +103,57 @@ send_payload(void *args)
     w->written = write(w->fd, payload, sizeof(payload));
     w->signal = received;
     return NULL;
+}
+
+struct pending_read {
+    int fd;
+    long tid;
+    uint64_t value;
+};
+
+static void *
+receive_counter(void *arg)
+{
+    struct pending_read *op = arg;
+    CHECK(thr_self(&op->tid) == 0 && sem_post(&ready) == 0);
+    CHECK(read(op->fd, &op->value, sizeof(op->value)) == sizeof(op->value));
+    return NULL;
+}
+
+// Observe the actual sleep before replacing the descriptor. A barrier
+// before read alone cannot prove the kernel has acquired its reference.
+static void
+blocked_counter(void)
+{
+    alarm(15);
+    for (int cancel = 0; cancel <= 1; ++cancel) {
+        pthread_t thread;
+        struct pending_read op = { .fd = eventfd(0, 0) };
+        int held = dup(op.fd), replacement = eventfd(33, EFD_NONBLOCK);
+        CHECK(op.fd >= 0 && held >= 0 && replacement >= 0);
+        CHECK(pthread_create(&thread, NULL, receive_counter, &op) == 0 && sem_wait(&ready) == 0);
+        for (int i = 0; ; ++i) {
+            int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, getpid() };
+            struct kinfo_proc rows[4];
+            size_t size = sizeof(rows);
+            CHECK(i < 2000 && sysctl(mib, 4, rows, &size, NULL, 0) == 0);
+            size_t j;
+            for (j = 0; j < size / sizeof(rows[0]); j++)
+                if (rows[j].ki_tid == op.tid && rows[j].ki_stat == 3 /* SSLEEP */) break;
+            if (j < size / sizeof(rows[0])) break;
+            usleep(1000);
+        }
+        CHECK(dup2(replacement, op.fd) == op.fd);
+        if (cancel) CHECK(pthread_cancel(thread) == 0);
+        else CHECK(eventfd_write(held, 77) == 0);
+        void *result;
+        CHECK(pthread_join(thread, &result) == 0);
+        CHECK(cancel ? result == PTHREAD_CANCELED : result == NULL && op.value == 77);
+        uint64_t untouched;
+        CHECK(eventfd_read(replacement, &untouched) == 0 && untouched == 33);
+        CHECK(close(held) == 0 && close(replacement) == 0 && close(op.fd) == 0);
+    }
+    alarm(0);
 }
 
 static void
@@ -584,6 +636,8 @@ main(int argc, char **argv)
     CHECK(pthread_mutex_unlock(&lock) == 0);
     pipe_progress();
     puts("pthread pipe passed");
+    blocked_counter();
+    puts("pthread blocked counter passed");
     queue_pipes();
     puts("pthread kqueue pipes passed");
     queue_events();

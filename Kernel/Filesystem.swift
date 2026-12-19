@@ -3414,6 +3414,7 @@ struct Filesystem {
 
     var pollTimer: UInt64?
     var pollConsole = false
+    var pipeInterests = Pipes.Interests()
     static var systemOpenFiles: UInt64 {
         Table.access { table in
             var n: UInt64 = 0
@@ -6348,7 +6349,7 @@ struct Filesystem {
         guard fd >= 0, fd < descriptors.count, let slot = descriptors[fd]?.slot,
               let file = Table.file(slot) else { return false }
         switch file.node {
-        case .channel: break
+        case .channel, .event, .notify, .pty: break
         #if NETWORK
         case .inet: break
         #if LOCAL_SOCKETS
@@ -6368,6 +6369,12 @@ struct Filesystem {
         guard let file = Table.file(slot) else { return .error(9) }
         switch file.node {
         case .timer: return Self.timerRead(slot, r)
+        case .event(let index, let semaphore):
+            return Self.eventIO(r, slot: index, semaphore: semaphore, count: file.counter)
+        case .notify(let index, _, _):
+            return Table.access { $0.notify.queues[index].read(r.x1, r.x2) }
+        case .pty(let i, let master):
+            return Self.terminalIO(i, master: master, r)
         case .channel(let i, _, _): return Self.channelIO(i, r)
         #if NETWORK
         case .inet(let i, _, _): return Network.call(r, index: i, nonblocking: file.flags & 4 != 0)
@@ -6377,6 +6384,25 @@ struct Filesystem {
         #endif
         #endif
         default: return .error(9)
+        }
+    }
+
+    private static func terminalIO(_ index: Int, master: Bool, _ r: UserFrame) -> ResultCode {
+        Pseudoterminal.withPair(index) { terminal in
+            if r.x8 == 4 { return terminal.write(master: master, address: r.x1, length: r.x2) }
+            if r.x8 == 121 {
+                return vectors(r, start: 0) { address, length, _ in
+                    terminal.write(master: master, address: address, length: length)
+                }
+            }
+            var end = false
+            if r.x8 == 3 {
+                return terminal.read(master: master, address: r.x1, length: r.x2, offset: 0, end: &end)
+            }
+            return vectors(r, start: 0) { address, length, offset in
+                if end { return .value(0) }
+                return terminal.read(master: master, address: address, length: length, offset: offset, end: &end)
+            }
         }
     }
 
@@ -6692,6 +6718,7 @@ struct Filesystem {
            let status = Table.access({ $0.local.event(index, writing: writing) }) { return status }
         #endif
         if case .channel(let index, _, _) = file.node {
+            pipeInterests.watch(index, writing: writing)
             let status = Pipes.event(index, writing: writing)
             return Kqueue.Status(data: status.data, eof: status.eof,
                                  ready: status.ready, revision: status.revision,
@@ -6699,6 +6726,7 @@ struct Filesystem {
         }
         if let fifo = file.fifo {
             guard writing ? fifo.mode != 0 : fifo.mode != 1 else { return nil }
+            pipeInterests.watch(writing ? fifo.output : fifo.input, writing: writing)
             let status = Pipes.event(writing ? fifo.output : fifo.input, writing: writing)
             return Kqueue.Status(data: status.data, eof: status.eof && fifo.connected,
                                  ready: status.ready, revision: status.revision)
@@ -6741,7 +6769,11 @@ struct Filesystem {
         guard fd < descriptors.count, let handle = descriptors[fd],
               handle.capability.allows(0, 32),
               let file = Table.file(handle.slot), !file.pathOnly else { return 0x20 } // POLLNVAL
-        if let fifo = file.fifo { return fifo.poll(events) }
+        if let fifo = file.fifo {
+            if events & 0x41 != 0 { pipeInterests.watch(fifo.input, writing: false) }
+            if events & 4 != 0 { pipeInterests.watch(fifo.output, writing: true) }
+            return fifo.poll(events)
+        }
         switch file.node {
         case .revoked: return events & ~UInt16(0x1ff) == 0 ? 0x10 | (events & 0x41) : 0x20
         #if NETWORK
@@ -6776,7 +6808,10 @@ struct Filesystem {
             let ready = Kqueue.readable(index, now: clock_ticks(), next: &timer) { eventStatus($0, writing: $1) }
             if let timer { pollTimer = min(pollTimer ?? timer, timer) }
             return ready ? events & 0x41 : 0
-        case .channel(let index, _, _): return Pipes.poll(index, events)
+        case .channel(let index, _, _):
+            if events & 0x41 != 0 { pipeInterests.watch(index, writing: false) }
+            if events & 4 != 0 { pipeInterests.watch(index, writing: true) }
+            return Pipes.poll(index, events)
         case .ksem: return events & ~UInt16(0x1ff) == 0 ? events & 0x45 : 0x20
         case .console:
             var ready = events & 4 // synchronous output
@@ -6842,6 +6877,25 @@ struct Filesystem {
               case .channel(let index, _, _) = ioNode(r.x0, held: held),
               Pipes.socketInfo(index) == nil else { return nil }
         return index ^ 1
+    }
+
+    // Wake decisions use the pinned description. The original fd may
+    // already name a different file. Never read a sleeping VM's user data.
+    static func canRetryIO(_ slot: Int, writing: Bool, remaining: UInt64) -> Bool {
+        guard let file = Table.file(slot), file.flags & 4 == 0 else { return true }
+        switch file.node {
+        case .channel(let index, _, _) where Pipes.socketInfo(index) == nil:
+            return Pipes.canRetry(index, writing: writing, remaining: remaining)
+        case .pty(let index, let master):
+            return Pseudoterminal.withPair(index) {
+                $0.poll(master: master, events: writing ? 4 : 1) != 0
+            }
+        case .event:
+            return writing ? file.counter < UInt64.max - 1 : file.counter != 0
+        case .notify(let index, _, _):
+            return Table.access { $0.notify.queues[index].count > 0 }
+        default: return true
+        }
     }
 
     static func waitingPipeEndpoint(_ held: Int) -> Int? {
@@ -7943,12 +7997,7 @@ struct Filesystem {
                 let positioned = r.x8 == 290 || r.x8 == 476
                 if file.stream && positioned { return .error(29) }
                 if case .pty(let i, let master) = file.node {
-                    return Pseudoterminal.withPair(i) { terminal in
-                        if r.x8 == 4 { return terminal.write(master: master, address: r.x1, length: r.x2) }
-                        return Self.vectors(r, start: 0) { address, length, _ in
-                            terminal.write(master: master, address: address, length: length)
-                        }
-                    }
+                    return Self.terminalIO(i, master: master, r)
                 }
                 if case .channel(let i, _, _) = file.node { return Self.channelIO(i, r) }
                 if file.node == .random {
@@ -8013,14 +8062,7 @@ struct Filesystem {
                     }
                 }
                 if r.x8 == 120, case .pty(let i, let master) = file.node {
-                    return Pseudoterminal.withPair(i) { terminal in
-                        var end = false
-                        return Self.vectors(r, start: 0) { address, length, offset in
-                            if end { return .value(0) }
-                            return terminal.read(master: master, address: address, length: length,
-                                                 offset: offset, end: &end)
-                        }
-                    }
+                    return Self.terminalIO(i, master: master, r)
                 }
                 if r.x8 == 120, case .channel(let i, _, _) = file.node { return Self.channelIO(i, r) }
                 guard !file.stream else { return .error(r.x8 == 120 ? 45 : 29) }

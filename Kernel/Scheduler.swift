@@ -32,6 +32,7 @@ struct Scheduler {
         var alternate = SignalState.AlternateStack()
         var saved: SignalState.Mask?
         var processWait: Filesystem.ProcessHold?
+        var pipeInterests = Pipes.Interests()
         var blockedIO: Int?
         var pipeWritten: UInt64 = 0
         var sending: SendFile?
@@ -50,6 +51,29 @@ struct Scheduler {
         var domainPolicy: UInt32 = 2 // first touch
         var threadUsage = ResourceUsage()
         var cpu = SMP.Context()
+
+        func eligible(endpoint: Int?, writing: Bool) -> Bool {
+            guard case .io(let reason) = state else { return false }
+            if let endpoint {
+                switch reason {
+                case .select, .kevent:
+                    return pipeInterests.contains(endpoint, writing: writing)
+                case .read, .write:
+                    guard let held = blockedIO else { return true }
+                    if let index = Filesystem.waitingPipeEndpoint(held),
+                       index != endpoint || writing != (frame.x8 == 4 || frame.x8 == 121) { return false }
+                default:
+                    // sendfile may own a blocked output independently.
+                    return sending != nil
+                }
+            }
+            if let held = blockedIO {
+                let amount = frame.x8 == 4 ? frame.x2 - pipeWritten : UInt64.max
+                return Filesystem.canRetryIO(held, writing: frame.x8 == 4 || frame.x8 == 121,
+                                             remaining: amount)
+            }
+            return true
+        }
     }
 
     // Only the dispatcher resolves handles. Jobs carry an immutable identity
@@ -96,8 +120,54 @@ struct Scheduler {
             }
         }
 
+        // Stable cell numbers survive a switch between current and peer.
+        // Under Giant a waiter registers in the same critical section as
+        // its last condition check. A signal or deadline can make a cell
+        // ready without going through the I/O queue, so recheck the state.
+        private nonisolated(unsafe) static var sleepers = InlineArray<7, UInt64>(repeating: 0)
+        private nonisolated(unsafe) static var occupied: UInt8 = 0
+
+        static var hasWaiters: Bool { unsafe occupied != 0 }
+
+        func registerIO() {
+            let word = identity.slot >> 6
+            unsafe Self.sleepers[word] |= 1 << (identity.slot & 63)
+            unsafe Self.occupied |= 1 << word
+        }
+
+        private static func unregisterIO(_ index: Int) {
+            let word = index >> 6
+            unsafe sleepers[word] &= ~(1 << (index & 63))
+            if unsafe sleepers[word] == 0 { unsafe occupied &= ~(1 << word) }
+        }
+
+        static func wakeIO(endpoint: Int?, writing: Bool) -> UInt8 {
+            var pending = unsafe occupied
+            var targets: UInt8 = 0
+            while pending != 0 {
+                let word = pending.trailingZeroBitCount
+                pending &= pending - 1
+                var bits = unsafe sleepers[word]
+                while bits != 0 {
+                    let slot = word * 64 + bits.trailingZeroBitCount
+                    bits &= bits - 1
+                    guard case .io = unsafe cells[slot].payload?.state else {
+                        unregisterIO(slot)
+                        continue
+                    }
+                    if unsafe cells[slot].payload!.eligible(endpoint: endpoint, writing: writing) {
+                        unsafe cells[slot].payload!.state = .ready
+                        targets |= 1 << (unsafe cells[slot].payload!.cpu.trapCPU)
+                        unregisterIO(slot)
+                    }
+                }
+            }
+            return targets
+        }
+
         func release() {
             precondition(live)
+            Self.unregisterIO(identity.slot)
             unsafe Self.cells[identity.slot].payload = nil
         }
 
@@ -188,7 +258,10 @@ struct Scheduler {
         }
         var state: State {
             @inline(__always) get { current.record.state }
-            @inline(__always) nonmutating set { current.record.state = newValue }
+            @inline(__always) nonmutating set {
+                current.record.state = newValue
+                if case .io = newValue { current.registerIO() }
+            }
         }
         var retry: Bool {
             @inline(__always) get { current.record.retry }
@@ -1033,69 +1106,11 @@ struct Scheduler {
         return .value(0)
     }
 
-    // Coalesce wakes only within one uninterrupted critical section.
-    // Before dropping Giant a new waiter must be able to request a scan.
-    private var didWakeIO = false
-    private var wokePipe = InlineArray<6, UInt64>(repeating: 0)
-
-    private static func pipeWakeMatches(_ state: State?, held: Int?,
-                                        targets: Span<UInt64>) -> Bool {
-        guard case .io(let reason) = state else { return false }
-        switch reason {
-        case .some(.console): return false
-        case .some(.read), .some(.write):
-            // Named FIFO rendezvous and missing held references retain the
-            // broad behavior. A retained pipe description is unambiguous.
-            guard let held, let waiting = Filesystem.waitingPipeEndpoint(held) else { return true }
-            guard waiting >= 0 && waiting < 384 else { return true }
-            return targets[waiting >> 6] & (UInt64(1) << UInt64(waiting & 63)) != 0
-        default: return true // poll, select, kevent or an unknown source
-        }
-    }
-
-    private mutating func wakePipe(_ endpoint: Int) {
-        if didWakeIO { return }
-        // The largest built-in pipe table has 384 endpoints. If a future
-        // profile grows it, preserve correctness by using the broad scan.
-        guard endpoint >= 0 && endpoint < 384 else { wakeIO(); return }
-        let word = endpoint >> 6
-        let bit = UInt64(1) << UInt64(endpoint & 63)
-        wokePipe[word] |= bit
-    }
-
-    private mutating func flushPipeWakes() {
-        if didWakeIO { return }
-        let targets = wokePipe
-        var pending = false
-        for i in 0..<targets.count where targets[i] != 0 { pending = true; break }
-        if !pending { return }
-        // A running task can touch several pipes during one slice. Scan
-        // waiters once, after all its writes, before choosing the next task.
-        if peerBound > 0 {
-            for i in 0..<peerBound where Self.pipeWakeMatches(threads[i]?.record.state,
-                                                               held: threads[i]?.record.blockedIO,
-                                                               targets: targets.span) {
-                threads[i]?.record.state = .ready
-            }
-        }
-        for i in 0..<slots.count where Self.pipeWakeMatches(slots[i]?.task.state,
-                                                              held: slots[i]?.task.blockedIO,
-                                                              targets: targets.span) {
-            slots[i]?.task.state = .ready
-        }
-    }
-
-    private mutating func wakeIO() {
-        if didWakeIO { return }
-        didWakeIO = true
-        if peerBound > 0 {
-            for i in 0..<peerBound {
-                if case .io = threads[i]?.record.state { threads[i]?.record.state = .ready }
-            }
-        }
-        for i in 0..<slots.count {
-            if case .io = slots[i]?.task.state { slots[i]?.task.state = .ready }
-        }
+    // Wake the CPUs that own the saved continuation immediately. An
+    // event racing a secondary's transition to sleep leaves a notification.
+    private mutating func wakeIO(endpoint: Int? = nil, writing: Bool = false) {
+        let targets = ThreadHandle.wakeIO(endpoint: endpoint, writing: writing)
+        if targets != 0 { wakeCPUs(targets) }
     }
 
     private var messages = SysVMessages()
@@ -2490,6 +2505,7 @@ struct Scheduler {
             let pid = task.process.pid, jid = task.process.jid
             let restricted = task.process.fs.capabilityMode
             if r.x2 != 0 { task.process.signals.kqueueOwner = pid }
+            task.process.fs.pipeInterests = Pipes.Interests()
             let check = task.process.fs.kevent(r, wait: &task.eventWait, wakeAt: &task.timeout,
                                                retry: retrying, now: clock_ticks(), hz: SystemInfo.frequency,
                                                owner: pid) { id in
@@ -2502,6 +2518,7 @@ struct Scheduler {
             }
             if !retrying && r.x2 != 0 { wakeIO() }
             guard let check else {
+                task.current.record.pipeInterests = task.process.fs.pipeInterests
                 task.state = .io(.kevent(console: task.process.fs.pollConsole))
                 task.retry = true
                 return .stop
@@ -2525,10 +2542,12 @@ struct Scheduler {
             task.process.fs.pollTimer = nil
             if !retrying { task.eventWait.pollEnd = nil }
             task.process.fs.pollConsole = false
+            task.process.fs.pipeInterests = Pipes.Interests()
             guard let check = IOWait.scan(r, fs: &task.process.fs, deadline: &task.eventWait.pollEnd,
                                           now: clock_ticks(), hz: SystemInfo.frequency) else {
                 task.timeout = task.eventWait.pollEnd
                 if let due = task.process.fs.pollTimer { task.timeout = min(task.timeout ?? due, due) }
+                task.current.record.pipeInterests = task.process.fs.pipeInterests
                 task.state = .io(.select(console: task.process.fs.pollConsole))
                 task.retry = true
                 return .stop
@@ -2583,7 +2602,7 @@ struct Scheduler {
                task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
                 task.pipeWritten += n
                 if let endpoint = task.process.fs.pipePeerToWake(r, held: task.blockedIO) {
-                    wakePipe(endpoint)
+                    wakeIO(endpoint: endpoint)
                 } else { wakeIO() }
                 task.state = .io(.write)
                 task.retry = true
@@ -2636,7 +2655,7 @@ struct Scheduler {
             }
             if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
             let pipePeer: Int?
-            if case .value(let n) = result, n > 0 {
+            if ThreadHandle.hasWaiters, case .value(let n) = result, n > 0 {
                 pipePeer = task.process.fs.pipePeerToWake(r, held: task.blockedIO)
             } else { pipePeer = nil }
             if let slot = task.blockedIO {
@@ -2657,9 +2676,9 @@ struct Scheduler {
                    (level == 0xffff && option == 0x1002) || (level == 6 && option == 4) { wakeIO() }
             case 4, 121:
                 terminalEvents(&task)
-                if let pipePeer { wakePipe(pipePeer) } else { wakeIO() }
+                if let pipePeer { wakeIO(endpoint: pipePeer) } else { wakeIO() }
             case 3, 120:
-                if let pipePeer { wakePipe(pipePeer) } else { wakeIO() }
+                if let pipePeer { wakeIO(endpoint: pipePeer, writing: true) } else { wakeIO() }
             case 6, 56, 90, 92, 575:
                 terminalEvents(&task)
                 wakeIO()
@@ -3022,7 +3041,6 @@ struct Scheduler {
                                environment: inout KernelEnvironment) -> Action {
         let core = Int(cpu)
         busy &= ~(1 << cpu)
-        didWakeIO = false
         if stopping { return .stop }
         let active: Int
         if let owner = job.identity {
@@ -3045,9 +3063,6 @@ struct Scheduler {
         UserSpace.activate(slots[active]!.task.borrowedVM ?? active)
         Directory.dispatch(&self, active, cpu: cpu, job: &job, aio: &queues[active], environment: &environment)
         if let owner = job.identity {
-            flushPipeWakes()
-            didWakeIO = false
-            wokePipe = InlineArray<6, UInt64>(repeating: 0)
             job.translationRoot = UserSpace.returnRoot(job.vmSlot, cpu: cpu)
             SMP.reserveUser(core, owner, vm: job.vmSlot)
             busy |= 1 << cpu
@@ -3104,6 +3119,7 @@ struct Scheduler {
                 if let due = slots[i]?.task.alarm.deadline { earliest = min(earliest ?? due, due) }
                 else if slots[i]?.task.process.signals.timers.active == 0 { armed &= ~bit }
             }
+            if Pipes.takePeerClose() { wakeIO() }
             // Ignored and blocked signals may make a queue readable
             // without interrupting its owner's kevent or poll.
             if Kqueue.takeSignalWake() { wakeIO() }
@@ -3290,9 +3306,6 @@ struct Scheduler {
             while let jid = jails.ownerExit() { terminateJail(jid) }
         }
         closeProcesses()
-        flushPipeWakes()
-        didWakeIO = false
-        wokePipe = InlineArray<6, UInt64>(repeating: 0)
         unsafe TopMemory.events.switches &+= 1
     }
 }
@@ -3508,8 +3521,10 @@ extension Scheduler {
         // Keep periodic device servicing for network and graphics. Only
         // explicit UART waiters may retry for queued terminal input, or a
         // real-time waiter can starve the task that would unblock it.
-        if inputReady == nil { inputReady = TerminalDevice.ready() != 0 }
-        if inputReady == true && reason?.watchesConsole == true { return true }
+        if reason?.watchesConsole == true {
+            if inputReady == nil { inputReady = TerminalDevice.ready() != 0 }
+            if inputReady == true { return true }
+        }
         guard let deadline else { return false }
         if deadline <= now { return true }
         earliest = min(earliest ?? deadline, deadline)

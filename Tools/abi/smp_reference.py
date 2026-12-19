@@ -41,7 +41,7 @@ def main():
     image = args.image or (reference.BUILD if arm else reference.BUILD / "x86_64") / "smp.img"
     if not image.is_file():
         parser.error(f"Missing {image}. Run make check-smp or pass --image.")
-    probes = reference.select_probes(args.arch, [image], ["smp"])
+    probes = reference.select_probes(args.arch, [image], ["smp", "pthread"])
     reference.CACHE.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=reference.CACHE) as temp:
         work = Path(temp)
@@ -64,8 +64,10 @@ def main():
             raise RuntimeError("Incomplete file dispatch probe")
         if f"smp pipe dispatch cpu={args.cpus-1} counters=0 passed".encode() not in data.splitlines():
             raise RuntimeError("Incomplete GENERIC pipe dispatch probe")
+        if b"smp pipe roundtrip rounds=128 mean-ns=" not in data:
+            raise RuntimeError("Missing GENERIC pipe timing")
         for line in data.splitlines():
-            if line.startswith(b"smp file loop "):
+            if line.startswith((b"smp file loop ", b"smp pipe roundtrip ")):
                 print(line.decode())
         print(f"{args.arch} cpus={args.cpus} smp elapsed-us={elapsed(data, args.cpus)}")
         return 0

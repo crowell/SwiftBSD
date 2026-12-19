@@ -20,11 +20,20 @@ enum UserSpace {
 @main
 struct PipeTests {
     static func main() {
+        var interests = Pipes.Interests()
+        interests.watch(383, writing: true)
+        interests.watch(0, writing: false)
+        precondition(interests.contains(383, writing: true) && !interests.contains(383, writing: false))
+        precondition(interests.contains(0, writing: false) && !interests.contains(64, writing: false))
         let (a, b) = Pipes.allocate()!
+        precondition(!Pipes.canRetry(b, writing: false, remaining: 1))
         precondition(Pipes.read(a, 0, 1) == .error(35))
         precondition(Pipes.write(a, .max, 1) == .error(14))
         precondition(Pipes.count(b) == 0)
         precondition(Pipes.write(a, 0, 16383) == .value(16383))
+        precondition(Pipes.canRetry(b, writing: false, remaining: 1))
+        precondition(!Pipes.canRetry(a, writing: true, remaining: 2))
+        precondition(Pipes.canRetry(a, writing: true, remaining: 513))
         precondition(Pipes.write(a, 0, 2) == .error(35))
         precondition(Pipes.write(a, 16383, 513) == .value(1))
         precondition(Pipes.read(b, .max, 9) == .error(14))
