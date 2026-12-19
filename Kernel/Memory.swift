@@ -4,7 +4,7 @@ private enum RAM {
     // Large x86 profiles reuse the frame pool's old identity range
     // for user mappings. Access frame contents via a dedicated supervisor
     // mapping. Table and device physical addresses remain identity mapped.
-    private static func direct(_ address: UInt64) -> UInt {
+    static func direct(_ address: UInt64) -> UInt {
         #if arch(x86_64) && PACKAGES && XFCE
         if address >= 0x1800_0000 && address < 0x4000_0000 {
             return UInt(0x1_c000_0000 + address)
@@ -1777,6 +1777,22 @@ enum UserSpace {
         if va >= trampoline && va < AnonymousMemory.highStart { return true }
         #endif
         return RAM.get(slot(va)) != 0
+    }
+
+    // Bootstrap stacks suffice for discovery. After VM self-tests and
+    // before scheduling any user thread, wire one boot-sized stack per AP.
+    // The low frame bank is contiguous through RAM.direct in all profiles.
+    static let kernelStackBytes: UInt64 = 8 << 20
+    static func installKernelStack(_ cpu: UInt64) {
+        precondition(cpu > 0 && cpu < SMP.count)
+        let pages = Int(kernelStackBytes / page)
+        let first = upperCount + Int(cpu - 1) * pages
+        let bottom = UInt64(RAM.direct(frameAddress(first)))
+        let end = UInt64(RAM.direct(frameAddress(first + pages - 1))) + page
+        precondition(end == bottom + kernelStackBytes && bottom & mask == 0)
+        let reserved = unsafe frames.reserveRun(first: first, count: pages)
+        precondition(reserved)
+        smp_install_stack(cpu, bottom, end)
     }
 
     private static func acquire(pinned: Bool = false) -> UInt64 {

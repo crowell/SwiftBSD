@@ -56,9 +56,22 @@ smp_relax:
     yield
     ret
 
+// The dispatcher publishes the new bounds between jobs. The next
+// mailbox acquire makes both words visible before changing SP.
+.global smp_install_stack
+smp_install_stack:
+    ldr x3, =.Lbounds
+    add x3, x3, x0, lsl #4
+    stp x1, x2, [x3]
+    ret
+
 .global smp_stack_remaining
 smp_stack_remaining:
     cbz x0, 1f
+    ldr x1, =.Lbounds
+    add x1, x1, x0, lsl #4
+    ldp x1, x2, [x1]
+    cbnz x2, 2f
     ldr x1, =.Lstacks
     add x2, x1, x0, lsl #17
     sub x1, x2, #32, lsl #12
@@ -167,7 +180,12 @@ smp_start:
     wfe
     b .Lwork_loop
 .Lexecute:
-    ldr x9, [x20, #8]
+    ldr x9, =.Lbounds
+    add x9, x9, x19, lsl #4
+    ldr x9, [x9, #8]
+    cbz x9, 1f
+    mov sp, x9
+1:  ldr x9, [x20, #8]
     ldp x0, x1, [x20, #16]
     ldp x2, x3, [x20, #32]
     blr x9
@@ -216,6 +234,8 @@ smp_join:
     .skip 2 * 128
 .Lslots:
     .skip 4 * 128
+.Lbounds:
+    .skip 4 * 16
 .p2align 12
 .Lstacks:
     .skip 3 * 131072

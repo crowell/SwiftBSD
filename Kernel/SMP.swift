@@ -85,6 +85,14 @@ enum SMP {
         for cpu in 1..<count {
             smp_submit(cpu, smp_user_init, cpu, 0, 0, 0)
             guard smp_join(cpu) == 1 else { break }
+            UserSpace.installKernelStack(cpu)
+            smp_submit(cpu, { id, _, _, _ in
+                guard id == smp_cpu_id() else { return 0 }
+                return smp_stack_remaining(id)
+            }, cpu, 0, 0, 0)
+            let remaining = smp_join(cpu)
+            precondition(remaining > UserSpace.kernelStackBytes - 4096 &&
+                         remaining <= UserSpace.kernelStackBytes)
             unsafe enabled = cpu + 1
         }
         Console.write("SMP user CPUs=")

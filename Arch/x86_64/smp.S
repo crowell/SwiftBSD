@@ -224,7 +224,11 @@ ap_idle:
     cmpl $1, AP_STATE(%rbx)
     jne ap_idle
     // x86 TSO: the aligned state load acquires the work and arguments.
-    mov AP_ARGS(%rbx), %rdi
+    mov ap_stack_top(,%rbp,8), %rax
+    test %rax, %rax
+    jz 1f
+    mov %rax, %rsp
+1:  mov AP_ARGS(%rbx), %rdi
     mov AP_ARGS+8(%rbx), %rsi
     mov AP_ARGS+16(%rbx), %rdx
     mov AP_ARGS+24(%rbx), %rcx
@@ -464,12 +468,26 @@ smp_relax:
 .pushsection .bss
 .p2align 7
 kernel_locks: .zero 2 * 128
+ap_stack_low: .zero AP_MAX * 8
+ap_stack_top: .zero AP_MAX * 8
 .popsection
+
+// Published before the AP_STATE store for the next job. The idle
+// interrupt frame has already unwound when ap_idle changes RSP.
+.global smp_install_stack
+smp_install_stack:
+    mov %rsi, ap_stack_low(,%rdi,8)
+    mov %rdx, ap_stack_top(,%rdi,8)
+    ret
 
 .global smp_stack_remaining
 smp_stack_remaining:
     test %rdi, %rdi
     jz 1f
+    mov ap_stack_low(,%rdi,8), %rcx
+    mov ap_stack_top(,%rdi,8), %rdx
+    test %rdx, %rdx
+    jnz 2f
     imul $AP_STACK, %rdi, %rdx
     add $ap_stacks, %rdx
     lea -AP_STACK(%rdx), %rcx
