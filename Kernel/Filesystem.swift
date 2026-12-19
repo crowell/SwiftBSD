@@ -3168,6 +3168,7 @@ struct Filesystem {
 
     #if NATIVE_DISK && hasFeature(Embedded)
     struct WorkerNativePread {
+        let epoch: UInt64
         var length: Int
         var bytes: InlineArray<256, UInt8>
     }
@@ -3229,11 +3230,11 @@ struct Filesystem {
 
     // Only UFS has passed the installed-disk and cold-import gates for this
     // fast path. A native vnode is mutable, so never expose its cache or
-    // filesystem state to a worker. The ticket check orders the private
-    // copy before other kernel mutations. Exclude live native mappings
-    // because user stores would bypass that ordering.
+    // filesystem state to a worker. The single thread owns its descriptor
+    // table. The disk epoch orders each copy before conflicting writes.
+    // Live mappings are excluded because stores bypass that ordering.
     func workerNativePread(_ rawFD: UInt64) -> WorkerNativePread? {
-        guard !NativeFiles.zfs, !capabilityMode, !hasLimits,
+        guard fileGroup == 0, !NativeFiles.zfs, !capabilityMode, !hasLimits,
               rawFD < UInt64(descriptors.count),
               let handle = descriptors[Int(rawFD)],
               let file = Table.file(handle.slot), file.readable, !file.stream,
@@ -3255,7 +3256,7 @@ struct Filesystem {
             var part = bytes.mutableSpan._consumingExtracting(0..<length)
             guard NativeFiles.read(index, offset: 0, into: &part) == length else { return nil }
         }
-        return WorkerNativePread(length: length, bytes: bytes)
+        return WorkerNativePread(epoch: NativeFiles.snapshotEpoch.current, length: length, bytes: bytes)
     }
     #endif
 
@@ -5591,17 +5592,16 @@ struct Filesystem {
         guard fileGroup == 0, r.x0 < descriptors.count,
               let handle = descriptors[Int(r.x0)] else { return nil }
         if r.x8 == 95 || r.x8 == 550 || r.x8 == 551 || r.x8 == 478 {
-            let file: File? = SMP.metadata {
+            let claimed: (File, UInt64)? = SMP.metadata {
                 guard let file = Table.file(handle.slot), case .base(let i) = file.node,
                       !file.pathOnly, file.fifo == nil, let info = NativeFiles.stat(i),
-                      info.mode & 0o170000 == 0o100000, info.size > 256, info.size <= Int.max,
+                      info.mode & 0o170000 == 0o100000, info.size <= Int.max,
                       file.nativeIncarnation != 0, file.nativeIncarnation == NativeFiles.incarnation(i),
                       !PosixSHM.access({ $0.hasNative(info.inode) }), VirtioBlock.independentRoot,
                       SMP.claim(.native(info.inode), cpu: cpu) else { return nil }
-                return file
+                return (file, info.inode)
             }
-            guard let file else { return nil }
-            let inode = SMP.metadata { file.node.inode }
+            guard let (file, inode) = claimed else { return nil }
             defer { SMP.metadata { SMP.release(.native(inode), cpu: cpu) } }
             if r.x8 == 551 {
                 let fields = SMP.metadata { file.node.statFields() }
@@ -5626,9 +5626,13 @@ struct Filesystem {
             Table.access { table in
                 guard let file = table.files[slot], case .base(let i) = file.node,
                       table.notify.active == 0, !file.pathOnly, file.fifo == nil,
-                      writing ? file.flags & 3 != 0 && file.flags & 8 == 0 : file.readable
+                      writing ? file.flags & 3 != 0 : file.readable
                 else { return nil }
-                let offset = positioned ? Int(r.x3) : file.offset
+                let offset: Int
+                if writing && file.flags & 8 != 0 {
+                    guard let size = NativeFiles.stat(i)?.size, size <= Int.max else { return nil }
+                    offset = Int(size)
+                } else { offset = positioned ? Int(r.x3) : file.offset }
                 guard offset >= 0, !writing || UInt64(offset) + r.x2 <= fileSize.bytes else { return nil }
                 return NativeFiles.claim(i, incarnation: file.nativeIncarnation, cpu: cpu,
                                          position: offset, length: Int(r.x2), writing: writing)

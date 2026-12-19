@@ -67,6 +67,7 @@ private struct RootPartition: UFSWritableDevice {
 
     func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
         #if hasFeature(Embedded)
+        NativeFiles.snapshotEpoch.advance()
         if independent {
             #if !XFCE
             Self.cache.write {
@@ -88,6 +89,7 @@ private struct RootPartition: UFSWritableDevice {
 
     #if hasFeature(Embedded)
     static func writeGroup(_ sectors: InlineArray<4, UInt64>, _ counts: InlineArray<4, Int>) -> Bool {
+        NativeFiles.snapshotEpoch.advance()
         #if !XFCE
         cache.write {
             unsafe writers += 1
@@ -896,6 +898,12 @@ extension NativeFiles {
     }
 
     #if hasFeature(Embedded)
+    // Snapshot creation holds the directory writer, excluding all live
+    // transfers. Invalidate before every UFS submission (even on failure)
+    // and before publishing a shared mapping that could bypass disk I/O.
+    // Scheduling other threads alone cannot change the copied file bytes.
+    static let snapshotEpoch = SMP.Epoch()
+
     private typealias Root = UFS2<RootPartition>
     struct Transfer {
         let number: UInt64
@@ -906,17 +914,21 @@ extension NativeFiles {
         let size: UInt64
     }
 
-    // Under the metadata ticket. Keep aliases requiring registry-wide
-    // refresh and tiny files with outstanding snapshots on the writer.
+    // Under the metadata ticket. Keep writes to aliases requiring
+    // registry-wide refresh on the directory writer.
     static func claim(_ i: Int, incarnation id: UInt64, cpu: Int, position: Int, length: Int,
                       writing: Bool) -> Transfer? {
-        guard let info = stat(i), position >= 0, info.size > 256,
+        guard let info = stat(i), position >= 0,
               info.size <= Int.max, writing || position < Int(info.size), id != 0, incarnation(i) == id,
               info.mode & 0o170000 == 0o100000, VirtioBlock.independentRoot,
               !PosixSHM.access({ $0.hasNative(info.inode) }) else { return nil }
         #if !XFCE
         if retired(i) { return nil }
         #endif
+        // The first tiny UFS read must reach ordinary dispatch to prime
+        // the per-job snapshot. Live reads would keep consuming the hint
+        // before the scheduler could issue it to all pinned readers.
+        if !writing && info.size <= 256 && (unsafe ufs != nil) { return nil }
         let count = writing ? length : min(length, Int(info.size) - position)
         if writing {
             guard unsafe readWrite, info.links == 1, position <= Int.max - count,

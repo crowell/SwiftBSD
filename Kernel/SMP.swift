@@ -260,14 +260,23 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
             ? unsafe job.pointee.frame.x0 : entry
         let fastCalls = unsafe job.pointee.fastCalls + job.pointee.ioCalls + job.pointee.privateFaults
         let budget = unsafe job.pointee.batchTicks
-        // A queued directory writer conservatively invalidates mutable
-        // snapshots. Check after the trap, before copying any bytes. A
-        // later writer can overlap the copy of the CPU-private result.
+        // Check after the trap, before copying any bytes. A later
+        // writer can overlap the copy of the CPU-private result. Native
+        // file bytes have a separate epoch because shared directory
+        // grants can now write the disk without taking a writer ticket.
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
         let valid: Bool
         switch number {
         case 3, 475, 551:
+            #if NATIVE_DISK
+            if number != 551, let epoch = unsafe job.pointee.nativePread?.epoch {
+                valid = NativeFiles.snapshotEpoch.current == epoch
+            } else {
+                valid = SMP.writerGeneration == (unsafe job.pointee.ticket)
+            }
+            #else
             valid = SMP.writerGeneration == (unsafe job.pointee.ticket)
+            #endif
         case 24, 25, 43, 47, 253:
             // A single thread cannot change its own credentials between
             // fast calls. A sibling might have changed them in exclusive dispatch.
@@ -283,6 +292,46 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
            unsafe job.pointee.copyoutSlot >= 0,
            unsafe fastSequentialRead(job, entry, number) { continue }
         #endif
+        // The dispatcher snapshots each descriptor. An image range or a
+        // complete tiny native-file copy is frozen in this Job until the
+        // next ordinary trap. Different fds, restricted capabilities, long reads
+        // and non-private destinations continue to live dispatch.
+        if syscall && fastCalls < 1023 && withinBudget && number == 475 && valid,
+           unsafe job.pointee.copyoutSlot >= 0 {
+            let indirect = entry == 0 || entry == 198
+            let fd = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
+            let output = indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1
+            let count = indirect ? unsafe job.pointee.frame.x3 : unsafe job.pointee.frame.x2
+            let position = indirect ? unsafe job.pointee.frame.x4 : unsafe job.pointee.frame.x3
+            let descriptor = unsafe job.pointee.preadDescriptor
+            // Sequential snapshots have no positioned descriptor.
+            if descriptor != .max && fd == descriptor && count <= 256 && position <= Int.max {
+                func copy(_ source: Span<UInt8>) -> Int {
+                    let offset = Int(position)
+                    let n = min(Int(count), max(0, source.count - offset))
+                    if n == 0 { return 0 }
+                    return UserSpace.workerWritePrivate(unsafe job.pointee.copyoutSlot,
+                                                        stackBytes: unsafe job.pointee.stackBytes,
+                                                        at: output,
+                                                        from: source.extracting(offset..<(offset + n))) ? n : -1
+                }
+                var copied: Int?
+                if let payload = unsafe job.pointee.preadPayload {
+                    copied = BaseImage.workerContents(payload, copy)
+                }
+                #if NATIVE_DISK
+                if copied == nil, let native = unsafe job.pointee.nativePread {
+                    copied = copy(native.bytes.span.extracting(0..<native.length))
+                }
+                #endif
+                if let copied, copied >= 0 {
+                    if indirect { unsafe job.pointee.frame.x8 = number }
+                    unsafe ResultCode.value(UInt64(copied)).apply(to: &job.pointee.frame)
+                    unsafe job.pointee.fastCalls &+= 1
+                    continue
+                }
+            }
+        }
         #if arch(x86_64)
         let writeFault = exit == 0x8000_0000_0000_070e
         // Indirect mmap needs an additional argument on the user stack.
@@ -351,45 +400,6 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                 unsafe ResultCode.value(0).apply(to: &job.pointee.frame)
                 unsafe job.pointee.fastCalls &+= 1
                 continue
-            }
-        }
-        // The dispatcher snapshots each descriptor. An image range or a
-        // complete tiny native-file copy is frozen in this Job until the
-        // next ordinary trap. Different fds, restricted capabilities, long reads
-        // and non-private destinations use exclusive dispatch.
-        if syscall && fastCalls < 1023 && withinBudget && number == 475 && valid,
-           unsafe job.pointee.copyoutSlot >= 0 {
-            let indirect = entry == 0 || entry == 198
-            let fd = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
-            let output = indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1
-            let count = indirect ? unsafe job.pointee.frame.x3 : unsafe job.pointee.frame.x2
-            let position = indirect ? unsafe job.pointee.frame.x4 : unsafe job.pointee.frame.x3
-            let descriptor = unsafe job.pointee.preadDescriptor
-            if fd == descriptor && count <= 256 && position <= Int.max {
-                func copy(_ source: Span<UInt8>) -> Int {
-                    let offset = Int(position)
-                    let n = min(Int(count), max(0, source.count - offset))
-                    if n == 0 { return 0 }
-                    return UserSpace.workerWritePrivate(unsafe job.pointee.copyoutSlot,
-                                                        stackBytes: unsafe job.pointee.stackBytes,
-                                                        at: output,
-                                                        from: source.extracting(offset..<(offset + n))) ? n : -1
-                }
-                var copied: Int?
-                if let payload = unsafe job.pointee.preadPayload {
-                    copied = BaseImage.workerContents(payload, copy)
-                }
-                #if NATIVE_DISK
-                if copied == nil, let native = unsafe job.pointee.nativePread {
-                    copied = copy(native.bytes.span.extracting(0..<native.length))
-                }
-                #endif
-                if let copied, copied >= 0 {
-                    if indirect { unsafe job.pointee.frame.x8 = number }
-                    unsafe ResultCode.value(UInt64(copied)).apply(to: &job.pointee.frame)
-                    unsafe job.pointee.fastCalls &+= 1
-                    continue
-                }
             }
         }
         // The descriptor table was stable while encoding this private

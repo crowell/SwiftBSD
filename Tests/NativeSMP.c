@@ -116,6 +116,12 @@ worker(int id, enum phase phase, int ready, int gate, int report)
         CHECK(fstat(other, &st) == 0 && st.st_size == chunk + 512);
         CHECK(pread(other, buf, 512, chunk) == 512 && !memcmp(data, buf, 512));
         CHECK(ftruncate(fd, chunk) == 0 && fsync(fd) == 0 && close(other) == 0);
+        int appender = file(id, O_WRONLY | O_APPEND);
+        CHECK(write(appender, data, 1) == 1 && lseek(appender, 0, SEEK_CUR) == chunk + 1);
+        CHECK(pwrite(appender, data + 1, 1, 0) == 1);
+        CHECK(lseek(appender, 0, SEEK_CUR) == chunk + 1 && close(appender) == 0);
+        CHECK(pread(fd, buf, 2, chunk) == 2 && !memcmp(data, buf, 2));
+        CHECK(ftruncate(fd, chunk) == 0 && fdatasync(fd) == 0);
     }
     // A forked read-only alias must not become writable through an
     // independent promotion in the child.

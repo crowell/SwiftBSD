@@ -1,5 +1,5 @@
 // Run on an installed UFS/ZFS root. On verified UFS, a tiny regular file may
-// be read from an SMP job snapshot; writes, mappings and ZFS stay on the BSP.
+// be read from an SMP job snapshot. A conflicting write must invalidate it.
 #include <sys/capsicum.h>
 #include <sys/cpuset.h>
 #include <sys/mman.h>
@@ -122,11 +122,11 @@ main(int argc, char **argv)
     if (swift && cpus > 1) {
         CHECK(fastcalls(after, cpus));
         for (int cpu = 1; cpu < cpus; cpu++) {
-            #ifndef ALLOW_SERIAL_BASELINE
-            CHECK(after[cpu] - before[cpu] > 1000);
-            #endif
             printf("native pread CPU%d fastcalls=%ju\n", cpu,
                 (uintmax_t)(after[cpu] - before[cpu]));
+#ifndef ALLOW_SERIAL_BASELINE
+            CHECK(after[cpu] - before[cpu] > 1000);
+#endif
         }
     }
 
@@ -158,7 +158,7 @@ main(int argc, char **argv)
     CHECK(pread(ro, output, 1, 0) == 1 && output[0] == 'B');
 
     // A user-writable native mapping changes the bytes without a syscall.
-    // Its existence must force native pread back through the BSP.
+    // Its existence must prevent use of the copied payload.
     unsigned char *mapped = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
         MAP_SHARED, rw, 0);
     CHECK(mapped != MAP_FAILED);

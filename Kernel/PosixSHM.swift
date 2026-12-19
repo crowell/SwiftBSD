@@ -320,6 +320,7 @@ extension PosixSHM {
             while slot < objects.count && objects[slot] != nil { slot += 1 }
             guard slot < objects.count else { return .error(12) }
             i = slot
+            NativeFiles.snapshotEpoch.advance()
             NativeFiles.pin(node, 1)
             objects[i] = Object(name: Name(), inode: file.inode, flags: 0, attributes: .init(),
                                 times: .init(), seals: 1, descriptions: 0, native: node)
