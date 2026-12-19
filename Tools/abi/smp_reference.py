@@ -23,6 +23,18 @@ def elapsed(data, cpus):
     return int(times[0])
 
 
+def timings(data, cpus):
+    # Require the same set of positive measurements on every guest.
+    files = re.findall(rb"^smp file loop cpu=(\d+) rounds=64 mean-ns=(\d+)$", data, re.M)
+    expected = [0] if cpus == 1 else [0, cpus - 1]
+    if [int(cpu) for cpu, _ in files] != expected or any(int(t) == 0 for _, t in files):
+        raise RuntimeError("Missing or invalid GENERIC file timing")
+    pipe = re.findall(rb"^smp pipe roundtrip rounds=128 mean-ns=(\d+)$", data, re.M)
+    if len(pipe) != 1 or not int(pipe[0]) or b"smp pipe roundtrip passed" not in data.splitlines():
+        raise RuntimeError("Missing or invalid GENERIC pipe timing")
+    return [(int(cpu), int(t)) for cpu, t in files], int(pipe[0])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", required=True, choices=reference.RELEASE)
@@ -64,11 +76,10 @@ def main():
             raise RuntimeError("Incomplete file dispatch probe")
         if f"smp pipe dispatch cpu={args.cpus-1} counters=0 passed".encode() not in data.splitlines():
             raise RuntimeError("Incomplete GENERIC pipe dispatch probe")
-        if b"smp pipe roundtrip rounds=128 mean-ns=" not in data:
-            raise RuntimeError("Missing GENERIC pipe timing")
-        for line in data.splitlines():
-            if line.startswith((b"smp file loop ", b"smp pipe roundtrip ")):
-                print(line.decode())
+        files, pipe = timings(data, args.cpus)
+        for cpu, ns in files:
+            print(f"smp file loop cpu={cpu} rounds=64 mean-ns={ns}")
+        print(f"smp pipe roundtrip rounds=128 mean-ns={pipe}")
         print(f"{args.arch} cpus={args.cpus} smp elapsed-us={elapsed(data, args.cpus)}")
         return 0
 

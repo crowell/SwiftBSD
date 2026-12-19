@@ -235,9 +235,15 @@ file and pipe test exercises the ordinary dispatcher on pinned CPUs.
 SwiftBSD verifies per-CPU syscall counts. On two or more CPUs the
 single-user SwiftBSD test also requires a secondary file handler to begin
 and finish within a single CPU 0 user interval. The GENERIC run checks the same
-results without the SwiftBSD diagnostic. The final file loop reports
-nanoseconds per open, write, seek, read, close and byte comparison together.
-Keep the acceleration mode and CPU count the same when comparing kernels.
+results without the SwiftBSD diagnostic. The file loop reports nanoseconds
+per open, write, seek, read, close and byte comparison together. The pipe
+test times 128 one-byte round trips after a warmup exchange. The parent
+runs on CPU 0 and the child on the last CPU. The reported time includes
+both syscalls and scheduling in each direction. The stock runner also
+requires the [pthread probe](../../Tests/threads.c) to pass, including
+close and reuse, cancellation, interrupted writes and rearmed timers.
+Rebuild the SMP images after changing either C file. Keep the acceleration
+mode and CPU count the same when comparing kernels.
 
 ```sh
 make check-smp SMP_CPUS=4

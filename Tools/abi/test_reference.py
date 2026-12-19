@@ -33,6 +33,19 @@ class ReferenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 smp_reference.elapsed(bad, 4)
 
+    def test_smp_timings(self):
+        first = b"smp file loop cpu=0 rounds=64 mean-ns=100\n"
+        last = b"smp file loop cpu=3 rounds=64 mean-ns=200\n"
+        pipe = b"smp pipe roundtrip rounds=128 mean-ns=300\nsmp pipe roundtrip passed\n"
+        self.assertEqual(smp_reference.timings(first + pipe, 1), ([(0, 100)], 300))
+        log = first + last + pipe
+        self.assertEqual(smp_reference.timings(log, 4), ([(0, 100), (3, 200)], 300))
+        for bad in (first + pipe, log + pipe, log.replace(b"300", b"0"),
+                    log.replace(b"cpu=3", b"cpu=2"), log.replace(b"128", b"1"),
+                    log.replace(b"passed", b"failed")):
+            with self.assertRaises(RuntimeError):
+                smp_reference.timings(bad, 4)
+
     def test_network_is_opt_in(self):
         for cpu in reference.RELEASE:
             args = (cpu, "qemu", Path("firmware"), Path("disk"), Path("payload"), "tcg")
