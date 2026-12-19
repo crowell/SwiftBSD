@@ -119,6 +119,15 @@ test "$(sha256 -q /tmp/test/root/catalogue)" = EXPECTED_SHA256
 """.replace("LONG_NAME", "界" * 85).replace("EXPECTED_SHA256", digest.hexdigest()).encode() + CHECK_POOL
 
 
+ROTATED = b"""set -eu
+kldload -n zfs
+zpool import -N swiftwrite
+zfs mount swiftwrite/ROOT/default
+test "$(cat /tmp/test/root/live)" = 'done-3-ok!'
+test ! -e /tmp/test/root/gone
+""" + CHECK_POOL
+
+
 # Force a new log head on the mounted dataset before exporting. No
 # changes to the previous chain are attempted by SwiftBSD.
 RETIRE = CHECK.replace(b"zpool export swiftwrite", b"""tmp="$(mktemp /tmp/test/root/.log.XXXXXX)"
@@ -137,7 +146,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cpu", choices=REFERENCE["RELEASE"])
     parser.add_argument("--fetch", action="store_true")
-    parser.add_argument("--interruption", choices=("gap", "torn"), nargs="?", const="gap",
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--rotation", action="store_true",
+                          help="exercise experimental sector-atomic log rotation on a scratch pool")
+    scenario.add_argument("--interruption", choices=("gap", "torn"), nargs="?", const="gap",
                         help="run a focused crash replay, scrub and space map check")
     parser.add_argument("--accel", choices=("tcg", "hvf", "auto"), default="auto")
     args = parser.parse_args()
@@ -159,8 +171,10 @@ def main():
         subprocess.run([os.getenv("HOST_SWIFTC", "swiftc"), "-swift-version", "6", "-O",
                         "-strict-memory-safety", "-warnings-as-errors", "-parse-as-library",
                         "-module-cache-path", directory / "cache",
+                        *(["-DZFS_ROTATION_TESTS"] if args.rotation else []),
                         *sorted((ROOT / "Kernel").glob("ZFS*.swift")),
-                        ROOT / "Tests/ZFSWriteTests.swift", "-o", tool], check=True)
+                        ROOT / "Tests" / ("ZFSRotationTests.swift" if args.rotation else "ZFSWriteTests.swift"),
+                        "-o", tool], check=True)
 
         def boot(action, data):
             payload = directory / "payload.tar"
@@ -182,6 +196,11 @@ def main():
                     raise RuntimeError(f"FreeBSD {stage} missing {marker!r}")
 
         boot("create", CREATE)
+        if args.rotation:
+            subprocess.run([tool], cwd=directory, check=True)
+            verify("rotation", ROTATED)
+            print(f"FreeBSD {args.cpu} rotated-chain replay, scrub and space maps passed")
+            return
         if args.interruption:
             subprocess.run([tool, args.interruption], cwd=directory, check=True)
             verify(args.interruption, INTERRUPTED)

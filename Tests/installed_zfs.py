@@ -47,6 +47,14 @@ def digest(mib, second):
     return data.hexdigest()
 
 
+def original_digest(mib):
+    data = hashlib.sha256()
+    unit = b"A" * (1 << 20)
+    for _ in range(mib):
+        data.update(unit)
+    return data.hexdigest()
+
+
 def copy_disk(source, dest):
     if sys.platform == "darwin":
         subprocess.run(["cp", "-c", source, dest], check=True)
@@ -69,7 +77,7 @@ def check_names(second):
             'else test "$(cat file-$i)" = "record-$i"; fi; i=$((i+1)); done')
 
 
-def exercise(cmd, log, mib, *, cold):
+def exercise(cmd, log, mib, *, cold, rotation, endurance):
     started = time.monotonic()
     with log.open("xb") as output, subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
@@ -104,6 +112,7 @@ def exercise(cmd, log, mib, *, cold):
             seconds = time.monotonic() - before
             rate = f" ({mib / seconds:.2f} MiB/s)" if transfer else ""
             print(f"{label} {seconds:.3f}s{rate}", flush=True)
+            return data
 
         try:
             banner = wait(b"login: ")
@@ -139,6 +148,26 @@ def exercise(cmd, log, mib, *, cold):
                     "i=0; while [ $i -lt 16 ]; do rm file-$i; i=$((i+1)); done; "
                     "echo old > removed; rm removed; echo old > generation; "
                     "echo first > draft; mv -f draft generation; sync")
+                if rotation:
+                    if endurance:
+                        # Each pass writes and then truncates 256 MiB of
+                        # nonzero data. 32 passes exceed the full original
+                        # 1,048,575 record budget even at maximum packing.
+                        for i in range(32):
+                            script = (f"i=0; while [ $i -lt {256 // mib} ]; do "
+                                      "cat /tmp/zfs-bench/source >> scratch; i=$((i+1)); done; "
+                                      'fsync scratch; test "$(stat -f %z scratch)" = 268435456; '
+                                      "truncate -s 0 scratch; sync")
+                            result = run(f"Recycle {(i + 1) * 256} MiB cumulative", script)
+                            if b"ZFS test rotation reclaimed " not in result:
+                                raise RuntimeError(f"No rotation confirmed, see {log}")
+                        run("Check reclaimed scratch", "test ! -s scratch; rm scratch")
+                    for attempt in range(2):
+                        result = run(f"Reclaim overwritten data, pass {attempt + 1}",
+                                     "dd if=/tmp/zfs-bench/source of=payload bs=65536; fsync payload; sync")
+                        if b"ZFS test rotation reclaimed " not in result:
+                            raise RuntimeError(f"No rotation confirmed, see {log}")
+                        run("Check live payload", f'test "$(sha256 -q payload)" = {original_digest(mib)}')
                 run("Overwrite and fsync",
                     f"printf {PATCH.decode()} | dd bs=1 seek={OFFSET} of=payload conv=notrunc; "
                     "fsync payload")
@@ -174,11 +203,17 @@ def main():
     parser.add_argument("--arch", choices=("arm64", "amd64"), required=True)
     parser.add_argument("--accel", choices=("tcg", "hvf"))
     parser.add_argument("--mib", type=int, default=8, help="initial payload size in MiB (1 through 256)")
+    parser.add_argument("--endurance", action="store_true",
+                        help="exercise 8 GiB of cumulative writes with --rotation on scratch media")
+    parser.add_argument("--rotation", action="store_true",
+                        help="require the experimental ZFS_ROTATION_TESTS kernel on a disposable image")
     parser.add_argument("--fetch", action="store_true", help="allow verified FreeBSD media download")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
     if not 1 <= args.mib <= 256:
         parser.error("--mib must be between 1 and 256")
+    if args.endurance and (not args.rotation or 256 % args.mib):
+        parser.error("--endurance needs --rotation and --mib evenly dividing 256")
     image = boot.source(args.image)
     if boot.disk_format(image) != "raw":
         parser.error("Expected a raw GPT disk from bsdinstall")
@@ -195,9 +230,11 @@ def main():
         copy_disk(image, disk)
         qemu, firmware, accel = runtime
         cmd = boot.boot_command(args.arch, qemu, firmware, disk, accel, writable=True)
-        exercise(cmd, logs / "write.log", args.mib, cold=False)
+        exercise(cmd, logs / "write.log", args.mib, cold=False, rotation=args.rotation,
+                 endurance=args.endurance)
         copy_disk(disk, crash)
-        exercise(cmd, logs / "cold.log", args.mib, cold=True)
+        exercise(cmd, logs / "cold.log", args.mib, cold=True, rotation=args.rotation,
+                 endurance=args.endurance)
         verify(args, work, crash, logs / "crash-stock.log", runtime, media, second=False)
         verify(args, work, disk, logs / "cold-stock.log", runtime, media, second=True)
     if boot.fingerprint(image.stat()) != original:

@@ -60,6 +60,24 @@ enum NativeFiles {
         return unsafe pool?.writable ?? true
     }
 
+    #if ZFS_ROTATION_TESTS && hasFeature(Embedded)
+    // Disposable QEMU fixtures only. The test models a sector-atomic
+    // device. An ordinary block driver does not promise this contract.
+    static func rotateTestLog() -> Bool {
+        guard let previous = unsafe pool?.pendingTransactions, previous > 0 else { return true }
+        guard unsafe pool?.rotateLog(read: VirtioBlock.readRoot, write: VirtioBlock.writeRoot,
+                                     flush: VirtioBlock.flushRoot, replaceHead: VirtioBlock.writeRoot) == true
+            else { Console.write("ZFS test rotation refused\n"); return false }
+        let now = unsafe pool!.pendingTransactions
+        if previous > now {
+            Console.write("ZFS test rotation reclaimed ")
+            Console.hex(UInt64(previous - now))
+            Console.write(" records\n")
+        }
+        return true
+    }
+    #endif
+
     static var zfsUsage: (blocks: UInt64, free: UInt64, available: UInt64)? {
         guard let total = unsafe pool?.totalBytes, let used = unsafe pool?.usedBytes,
               let remaining = unsafe pool?.remainingTransactions else { return nil }

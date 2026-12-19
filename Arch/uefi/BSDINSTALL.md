@@ -609,7 +609,9 @@ python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-ar
   valid UTF-8 of at most 255 bytes. The kernel reads pending log
   changes on every cold boot. Capacity depends on pool layout, available
   space, the boot index and runtime memory. One record holds at most
-  7,816 data bytes. Larger writes use multiple records. Metadata also
+  7,816 data bytes. A sequential write batches up to eight records per
+  device request, flush and readback. A failed request can leave a durable
+  prefix. Recovery refuses to join a later record across a gap. Metadata also
   consumes records. The available space shown by `df` accounts for the
   remaining log as well as pool space. It is an upper bound for sequential
   data. A series of small changes will use the log faster. Check the
@@ -653,6 +655,35 @@ validate the new bytes, both names and the symlink.
 python3 -B Tests/installed_desktop.py --arch arm64 --accel hvf --fs ufs SwiftBSD-arm64-ufs.raw
 python3 -B Tests/installed_desktop.py --arch amd64 --fs zfs --links --checkpoint SwiftBSD-amd64-zfs.raw
 ```
+
+## Test ZFS recovery on disposable images
+
+```sh
+python3 -B Tests/zfs_write.py amd64 --interruption gap
+python3 -B Tests/zfs_write.py arm64 --interruption torn
+python3 -B Tests/zfs_write.py arm64 --rotation
+python3 -B Tests/installed_zfs.py --arch amd64 --mib 16 powered-off-test.raw
+```
+
+The first three commands generate new pools. The last command operates on
+copies, kills the guest immediately after fsync and checks both the crash
+image and a cold reboot with stock FreeBSD, a scrub and zdb. Add `--fetch`
+to obtain missing reference media. Use the matching architecture.
+
+The rotation experiment requires a second set of verified free regions.
+It preserves namespace operations and copies surviving records to a new
+chain. A temporary bound at the inactive chain's end protects retries after
+interrupted writes. Publishing the new chain requires an **atomic 512-byte
+head replacement**. Ordinary block drivers cannot guarantee this under
+power loss. The experiment performs no DMU transaction group commits.
+It cannot increase the live file set beyond one chain.
+
+Only the isolated test build uses `-DZFS_ROTATION_TESTS`. Never install
+that build on a disk you want to keep. The test build lets a root `sync`
+request rotation. On a disposable installed image with that build,
+`Tests/installed_zfs.py --rotation` checks repeated rotation and reboot.
+Add `--endurance --mib 16` to cycle through 8 GiB of cumulative data.
+Production kernels do not read experimental alternate chains.
 
 ## Renew a SwiftBSD ZFS log
 

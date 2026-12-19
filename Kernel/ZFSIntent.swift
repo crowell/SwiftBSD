@@ -1,11 +1,12 @@
 #if NATIVE_ROOT || !hasFeature(Embedded)
 // A bounded OpenZFS ZIL writer for an exclusively owned, exported pool.
-// Never change an existing record or a committed DMU block. The header
+// Normal builds never change a record or a committed DMU block. The header
 // points to a 4 KiB log block already allocated by OpenZFS. We link it
 // once to an 8 KiB-per-record chain, with a zero tail. OpenZFS claims
 // allocations born after the uberblock TXG when it imports the pool.
 // SwiftBSD validates the chain on every open and overlays its operations
-// until OpenZFS commits them. There is no allocator or log recycling here.
+// until OpenZFS commits them. There is no DMU allocator. Only disposable
+// test builds model rotation with an atomic sector replacement primitive.
 private typealias ZILBlock = InlineArray<8192, UInt8>
 
 extension Span where Element == UInt8 {
@@ -97,6 +98,7 @@ struct ZFSIntent {
         var runtime = false
         // Every record fits in one physical page, including padding.
         private static let stride = 128
+        mutating func trim(_ n: Int) {}
         mutating func reserve(_ index: Int) -> Bool {
             precondition(BootRecords.bytes >= ZFSIntent.replayBytes)
             let end = (index + 1) * Self.stride
@@ -164,12 +166,13 @@ struct ZFSIntent {
         }
         #else
         private var entries = [Record]()
+        mutating func trim(_ n: Int) { entries.removeLast(entries.count - n) }
         var runtime = false
         mutating func reserve(_ index: Int) -> Bool { true }
         mutating func discard() {}
         mutating func append(_ record: Record, at index: Int) {
-            precondition(index == entries.count)
-            entries.append(record)
+            if index == entries.count { entries.append(record) }
+            else { entries[index] = record }
         }
         subscript(_ link: UInt32) -> Record { entries[Int(link) - 1] }
         #endif
@@ -281,7 +284,15 @@ struct ZFSIntent {
     // offline tools. Each checked 16 MiB region holds 2048 ZIL blocks.
     // A full index fits in the boot reservation, even on larger pools.
     static let replayBytes = 128 << 20
+    #if ZFS_ROTATION_TESTS
+    private var bank = 0
+    private var bankWidth: Int { (capacity + 2048) / 2048 }
+    private var canRotate: Bool { bankWidth * 2 <= regionCount }
+    private var regions = InlineArray<1024, UInt32>(repeating: 0)
+    #else
+    private let bank = 0
     private var regions = InlineArray<512, UInt32>(repeating: 0)
+    #endif
     private var regionCount = 0
 
     private mutating func include(_ slab: Int, shift: UInt64, excluding used: InlineArray<1024, Bool>) {
@@ -462,7 +473,7 @@ struct ZFSIntent {
         // for each byte claimed when OpenZFS replays the pending data.
         let total = ((disk.allocationSectors * 512) >> disk.msShift) << disk.msShift
         guard used < total, total - used >= 6 * 8192 else { return empty }
-        capacity = min(regionCount * 2048, Int((total - used) / (3 * 8192))) - 1
+        capacity = min(min(512, regionCount) * 2048, Int((total - used) / (3 * 8192))) - 1
         guard sequence < UInt64.max - UInt64(capacity + 1) else { return empty }
         records.runtime = runtime
         enabled = disk.clean
@@ -471,6 +482,12 @@ struct ZFSIntent {
             // zeroed head with surviving records is not a clean log.
             return checkTail(from: 0, scratch: &objectSet, read: read)
         }
+        #if ZFS_ROTATION_TESTS
+        // Never follow an arbitrary next-block pointer from disk.
+        if canRotate && buf.span.zfs64(16) == sector(0, bank: bankWidth) - 8192 {
+            bank = bankWidth
+        }
+        #endif
         guard valid(-1, block: &buf), buf.span.zfs64(136) == 184 else { return false }
         headed = true
         // After eight validated records, reuse the object-set buffer for
@@ -541,14 +558,14 @@ struct ZFSIntent {
 
     // Index -1 is the existing head. Every other offset is derived from
     // validated pool geometry, never from an uncommitted next-block DVA.
-    private func sector(_ index: Int) -> UInt64 {
+    private func sector(_ index: Int, bank: Int? = nil) -> UInt64 {
         if index < 0 { return 8192 + head }
-        return 8192 + (UInt64(regions[index / 2048]) << 15) + UInt64(index % 2048) * 16
+        return 8192 + (UInt64(regions[(bank ?? self.bank) + index / 2048]) << 15) + UInt64(index % 2048) * 16
     }
 
-    private func load(_ index: Int, into buf: inout ZILBlock, read: ZFSRead) -> Bool {
+    private func load(_ index: Int, into buf: inout ZILBlock, bank: Int? = nil, read: ZFSRead) -> Bool {
         var bytes = buf.mutableSpan._consumingExtracting(0..<(index < 0 ? 4096 : 8192))
-        return read(sector(index), &bytes) && bytes.count == (index < 0 ? 4096 : 8192)
+        return read(sector(index, bank: bank), &bytes) && bytes.count == (index < 0 ? 4096 : 8192)
     }
 
     // One interrupted device request can persist blocks out of order.
@@ -583,9 +600,9 @@ struct ZFSIntent {
         buf.put(offset + 24, sequence + UInt64(index + 1))
     }
 
-    private func link(_ index: Int, into buf: inout ZILBlock) {
+    private func link(_ index: Int, into buf: inout ZILBlock, bank: Int? = nil) {
         buf.put(8, 16)
-        buf.put(16, sector(index + 1) - 8192)
+        buf.put(16, sector(index + 1, bank: bank) - 8192)
         buf.put(56, 0x8009_0902_000f_000f)
         buf.put(88, txg)
         verifier(index + 1, at: 104, in: &buf)
@@ -604,12 +621,12 @@ struct ZFSIntent {
         block.put(176, d)
     }
 
-    private func valid(_ index: Int, block: inout ZILBlock) -> Bool {
+    private func valid(_ index: Int, block: inout ZILBlock, bank: Int? = nil) -> Bool {
         let used = block.span.zfs64(136)
         guard used >= 184, used <= (index < 0 ? 4096 : 8192),
               block.span.extracting(Int(used)..<8192).zfsZero else { return false }
         var expected = ZILBlock(repeating: 0)
-        link(index, into: &expected)
+        link(index, into: &expected, bank: bank)
         expected.put(136, used)
         for i in 152..<184 { expected[i] = block[i] }
         seal(index, block: &block)
@@ -718,6 +735,12 @@ struct ZFSIntent {
         guard disk.stillExported(read: read) else { return false }
         if !headed { return true }
         var previous = ZILBlock(repeating: 0)
+        #if ZFS_ROTATION_TESTS
+        if count > 0 {
+            guard load(-1, into: &previous, read: read), valid(-1, block: &previous),
+                  previous.span.zfs64(136) == 184 else { return false }
+        }
+        #endif
         return load(count - 1, into: &previous, read: read) && valid(count - 1, block: &previous)
     }
 
@@ -899,6 +922,191 @@ struct ZFSIntent {
         enabled = true
         return true
     }
+
+    // No changes to live data until the caller's atomic head replacement.
+    #if ZFS_ROTATION_TESTS
+    private typealias Drops = InlineArray<16384, UInt64>
+
+    // Keep all namespace and attribute operations, partial overlaps and
+    // truncates. A hash collision just misses an opportunity to drop data.
+    private func obsolete(_ drops: inout Drops) -> Int {
+        var writes = InlineArray<8192, UInt32>(repeating: 0)
+        var truncations = Heads(repeating: 0)
+        var removed = Heads(repeating: 0)
+        var n = 0
+        for i in stride(from: count - 1, through: 0, by: -1) {
+            let op = records[UInt32(i + 1)]
+            let bucket = Self.bucket(op.object)
+            if op.kind == 10 { truncations[bucket] = UInt32(i + 1) }
+            if op.kind == 5 || op.replaced != 0 {
+                let id = op.kind == 5 ? op.object : op.replaced
+                if created(id) && links(id, base: 1) == 0 {
+                    removed[Self.bucket(id)] = UInt32(i + 1)
+                }
+            }
+            if op.kind != 9 { continue }
+            var skip = false
+            if removed[bucket] != 0 {
+                let gone = records[removed[bucket]]
+                skip = (gone.kind == 5 && gone.object == op.object) || gone.replaced == op.object
+            }
+            if truncations[bucket] != 0 {
+                let later = records[truncations[bucket]]
+                if later.object == op.object && later.offset <= op.offset { skip = true }
+            }
+            let slot = Int((op.object &* 65537 ^ (op.offset >> 9)) & 8191)
+            if writes[slot] != 0 {
+                let later = records[writes[slot]]
+                if later.object == op.object && later.offset <= op.offset &&
+                    later.offset + later.length >= op.offset + op.length { skip = true }
+            }
+            if skip {
+                drops[i >> 6] |= 1 << (i & 63)
+                n += 1
+            } else { writes[slot] = UInt32(i + 1) }
+        }
+        return n
+    }
+
+    private mutating func rebuild(_ drops: borrowing Drops) {
+        let previous = count
+        count = 0
+        objects = Heads(repeating: 0)
+        replacements = Heads(repeating: 0)
+        sources = Heads(repeating: 0)
+        targets = Heads(repeating: 0)
+        parents = Heads(repeating: 0)
+        departures = Heads(repeating: 0)
+        sizes = Heads(repeating: 0)
+        truncates = Heads(repeating: 0)
+        ranges = InlineArray<8192, UInt32>(repeating: 0)
+        // The output cursor never advances past unread entries.
+        for i in 0..<previous where drops[i >> 6] & (1 << (i & 63)) == 0 {
+            let entry = records[UInt32(i + 1)]
+            remember(entry)
+        }
+        records.trim(count)
+    }
+
+    // The terminal slot is reserved and always blank in the active chain.
+    // If a power loss reorders writes to the inactive bank, its first
+    // blank slot may precede surviving records. Record a durable upper
+    // bound before touching the bank, even when growing a shorter chain.
+    // A damaged marker disables reuse. It never links into the live ZIL.
+    private func marker(_ end: Int, bank target: Int, on disk: ZFSVdev) -> ZILBlock {
+        var block = ZILBlock(repeating: 0)
+        block.put(0, 0x5357_4654_5a49_4c01)
+        block.put(8, UInt64(end))
+        block.put(16, sector(0, bank: target))
+        block.put(24, sector(capacity, bank: target))
+        block.put(32, UInt64(capacity))
+        block.put(40, txg)
+        block.put(48, disk.poolGUID)
+        block.put(56, disk.diskGUID)
+        block.put(64, head)
+        verifier(-1, at: 72, in: &block)
+        seal(capacity, block: &block)
+        return block
+    }
+
+    private func inspectBank(_ target: Int, on disk: ZFSVdev, read: ZFSRead) -> Int? {
+        var block = ZILBlock(repeating: 0)
+        guard load(capacity, into: &block, bank: target, read: read) else { return nil }
+        let interrupted = !block.span.zfsZero
+        var bound = capacity
+        if interrupted {
+            let end = block.span.zfs64(8)
+            guard end > 0, end <= capacity else { return nil }
+            bound = Int(end)
+            let expected = marker(bound, bank: target, on: disk)
+            guard block.span.zfsEquals(expected.span) else { return nil }
+        }
+        for i in 0..<bound {
+            guard load(i, into: &block, bank: target, read: read) else { return nil }
+            if block.span.zfsZero {
+                if interrupted { continue }
+                return i
+            }
+            guard valid(i, block: &block, bank: target), decode(i, block.span) != nil else { return nil }
+        }
+        return bound
+    }
+
+    private func setMarker(_ end: Int, bank target: Int, on disk: ZFSVdev, read: ZFSRead,
+                           write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
+        let expected = end == 0 ? ZILBlock(repeating: 0) : marker(end, bank: target, on: disk)
+        var actual = ZILBlock(repeating: 0)
+        return write(sector(capacity, bank: target), expected.span) && flush() &&
+            load(capacity, into: &actual, bank: target, read: read) && actual.span.zfsEquals(expected.span)
+    }
+
+    mutating func rotate(on disk: ZFSVdev, read: ZFSRead,
+                         write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool,
+                         replaceHead: (UInt64, Span<UInt8>) -> Bool) -> Bool {
+        guard headed && enabled && count > 0 && canRotate else { return false }
+        var drops = Drops(repeating: 0)
+        let removed = obsolete(&drops)
+        if removed == 0 { return true }
+        enabled = false
+        let retained = count - removed
+        let target = bank == 0 ? bankWidth : 0
+        var before = ZILBlock(repeating: 0)
+        guard disk.stillExported(read: read),
+              load(-1, into: &before, read: read),
+              valid(-1, block: &before), before.span.zfs64(136) == 184,
+              let old = inspectBank(target, on: disk, read: read),
+              setMarker(max(old, retained), bank: target, on: disk, read: read, write: write, flush: flush)
+            else { return false }
+
+        var input = ZILBlock(repeating: 0)
+        var other = ZILBlock(repeating: 0)
+        // Erase the retired suffix backwards. The live chain never
+        // references any of these blocks.
+        if old > retained {
+            for i in stride(from: old - 1, through: retained, by: -1) {
+                guard write(sector(i, bank: target), input.span) else { return false }
+            }
+        }
+        for pass in 0..<2 {
+            var output = 0
+            for i in 0..<count {
+                guard load(i, into: &input, read: read), valid(i, block: &input) else { return false }
+                if drops[i >> 6] & (1 << (i & 63)) != 0 { continue }
+                header(output, into: &input)
+                link(output, into: &input, bank: target)
+                seal(output, block: &input)
+                guard load(output, into: &other, bank: target, read: read) else { return false }
+                if pass == 1 {
+                    guard other.span.zfsEquals(input.span) else { return false }
+                } else {
+                    guard (output < old || other.span.zfsZero),
+                          write(sector(output, bank: target), input.span) else { return false }
+                }
+                output += 1
+            }
+            if pass == 0 && !flush() { return false }
+        }
+        let end = min(capacity, max(old, retained + Self.batchSlots))
+        for i in retained..<end {
+            guard load(i, into: &other, bank: target, read: read), other.span.zfsZero else { return false }
+        }
+        guard setMarker(0, bank: target, on: disk, read: read, write: write, flush: flush),
+              disk.stillExported(read: read),
+              load(-1, into: &other, read: read), other.span.extracting(0..<4096).zfsEquals(before.span.extracting(0..<4096)),
+              load(count, into: &other, read: read), other.span.zfsZero else { return false }
+        var first = ZILBlock(repeating: 0)
+        first.put(136, 184)
+        link(-1, into: &first, bank: target)
+        seal(-1, block: &first)
+        other = ZILBlock(repeating: 0)
+        guard replaceHead(sector(-1), first.span.extracting(0..<512)), flush(),
+              load(-1, into: &other, read: read), other.span.zfsEquals(first.span) else { return false }
+        bank = target
+        rebuild(drops)
+        enabled = true
+        return true
+    }
+    #endif
 
     func size(_ object: UInt64, base: UInt64) -> UInt64 {
         sizeOverride(object, base: base) ?? base

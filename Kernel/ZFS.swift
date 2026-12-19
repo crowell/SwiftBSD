@@ -37,6 +37,13 @@ struct ZFSFile {
 struct ZFS {
     let identity: ZFSIdentity
     private var intent: ZFSIntent
+    #if ZFS_ROTATION_TESTS
+    mutating func rotateLog(read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool,
+                            flush: () -> Bool, replaceHead: (UInt64, Span<UInt8>) -> Bool) -> Bool {
+        parentCache = DirectoryCache()
+        return intent.rotate(on: disk, read: read, write: write, flush: flush, replaceHead: replaceHead)
+    }
+    #endif
     var writable: Bool { intent.writable }
     private let rootID: UInt64
     private let committedBytes: UInt64

@@ -506,6 +506,9 @@ struct Process {
             #if STORAGE
             if !Filesystem.sync() { return .error(5) }
             #endif
+            #if NATIVE_DISK && ZFS_ROTATION_TESTS && hasFeature(Embedded)
+            if uid == 0 && !NativeFiles.rotateTestLog() { return .error(5) }
+            #endif
             return .value(0)
         case 55:
             guard uid == 0 else { return .error(1) }
