@@ -20,6 +20,26 @@ remain pinned. Use disposable disks. [Intel AHCI and NVMe](Arch/uefi/INTEL.md)
 have passed Q35 emulation tests. Validation on physical PCs is pending.
 The ZFS writer still needs periodic offline log renewal.
 
+### Start Xfce from the same installation
+
+Use a current [UFS installation](Arch/uefi/BSDINSTALL.md#start-xfce-in-the-same-amd64-utm-machine)
+with outbound networking, a graphical console and at least a 12 GiB disk.
+In UTM, leave USB input enabled on Q35. Log in as root and run
+
+```sh
+pkg install xorg xfce
+startx
+```
+
+Xorg and Xfce come from FreeBSD packages. Press **Ctrl+Alt+T** for
+Xfce Terminal. Logging out returns to the same console. On later boots
+run `startx`. Older installations need a [kernel and startup file
+update](Arch/uefi/BSDINSTALL.md#upgrade-the-console-in-an-existing-utm-machine).
+See the [QEMU examples](Tools/desktop/README.md#start-xfce-from-an-installed-console)
+for both CPUs. The desktop currently runs as root in a trusted test VM.
+
+### Prebuilt desktop images
+
 The [installed Xfce profile](Arch/uefi/BSDINSTALL.md#install-the-native-xfce-desktop)
 adds Dillo, Xfce Terminal, outbound IPv4 and FreeBSD quarterly packages.
 New native desktop installs keep home, the package database and installed

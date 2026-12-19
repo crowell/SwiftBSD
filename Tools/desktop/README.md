@@ -15,6 +15,8 @@ python3 -B Tools/distribution/boot_installed.py --arch arm64 --accel hvf --writa
 Use `--accel tcg` for a TCG ARM64 install. For an amd64 SATA disk add
 `--controller ahci`. The graphical launcher supplies a GOP display and
 PS/2 input on amd64, or ramfb and VirtIO keyboard and tablet on ARM64.
+Add `--usb utm` to use UTM-style USB input alone on either CPU. The
+same option is available in the `installed_startx.py` test below.
 
 Log in as `root` in the guest. This is an experimental system with a
 privileged desktop. Use a disposable VM for testing.

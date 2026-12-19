@@ -23,6 +23,12 @@ No row implies full conformance.
   spool. Its test installs a regular minute job through `crontab -e`,
   checks its output and syslog entry and removes it. User crontabs
   do not survive a reboot. No release maintenance jobs are scheduled.
+* Current native login installations can use the FreeBSD `xorg` and
+  `xfce` packages on the same writable UFS disk. [Run startx after
+  login](Tools/desktop/README.md#start-xfce-from-an-installed-console).
+  This uses a privileged Xfce session with software rendering. Direct
+  virtual USB input is polled on QEMU ICH9 EHCI and emulated xHCI.
+  Physical USB hardware, hubs and hotplug remain unverified.
 * The direct Xfce profile logs in as root via the guest serial console.
   A host launcher starts Xorg, D-Bus and Xfce. The standalone UEFI
   installer starts them from FreeBSD's rc.local as root before serial

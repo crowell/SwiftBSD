@@ -1,6 +1,8 @@
 # Install SwiftBSD with FreeBSD 15.2 bsdinstall
 
-The native profiles boot to a **text login** or **Xfce**. Both use the
+The normal installation boots to a **text login**. You can install
+[Xorg and Xfce on that same root](#start-xfce-in-the-same-amd64-utm-machine).
+A separate prebuilt Xfce profile is also available. Both use the
 FreeBSD installer and disk formats on amd64 and arm64. The interactive USB and optical
 installers target amd64 UEFI. Use the image builder below for either architecture.
 
@@ -143,7 +145,9 @@ Use the [SwiftBSD development toolchain](../../README.md) and a QEMU
 system emulator for the guest. Run the commands from the repository
 root. Use a new output filename each time. The scripts check the pinned
 FreeBSD release hashes. `--fetch` downloads missing installer media.
-Each run creates a new 4 GiB sparse disk file in a private directory.
+Each run creates a new sparse disk file in a private directory. For
+Xorg and Xfce add `--disk-gib 32` and choose UFS. The 4 GiB default is
+intended for console tests.
 `--test --login` requires a writable root in an offline QEMU snapshot
 before publishing the disk. A read-only fallback fails this check. Keep
 the disk disposable and rebuild from a fresh output path if the pool
@@ -198,7 +202,7 @@ Open the preconfigured **`Installer/SwiftBSD-Install.utm`** in the
 Intel download and select `SwiftBSD-amd64-bsdinstall.iso` in its CD
 drive. If you only have the ISO, [create the matching UTM machine](#build-the-iso-and-a-blank-utm-machine)
 with `--network`. This sets up emulated x86-64, UEFI, a VGA console,
-a PS/2 keyboard, outbound NAT and a blank 32 GiB sparse virtual disk.
+USB input, outbound NAT and a blank 32 GiB sparse virtual disk.
 The ISO installs the operating system. UTM chooses the network hardware.
 A new VM created in UTM’s wizard can have a different adapter.
 
@@ -212,16 +216,22 @@ A new VM created in UTM’s wizard can have a different adapter.
 
 ### If the installed VM stops at the console check
 
-If you see `PS/2` and `COM1` in the error, shut down the VM. In UTM
-5.0.9 select **Edit → QEMU → Tweaks → Force PS/2 controller**. Save
-and start the same VM with the ISO ejected. Keep the installed disk
-attached. No reinstall is needed. The installer can read a USB keyboard
-through firmware, but SwiftBSD needs PS/2 after firmware hands over control.
+Current amd64 installers support UTM's direct USB keyboard, tablet
+and mouse on Q35 with **Force PS/2 controller** off. Leave USB enabled.
+Either **VGA** or **virtio-vga** supplies a GOP display. On UTM firmware
+starting at 800×600 the loader prefers 1024×768 so Xorg can map the
+entire display in whole pages. If no aligned mode is available the
+keyboard can still drive the text console.
 
-Both `virtio-vga` and `VGA` work on Q35. If the loader reports no usable
-GOP display, select **VGA** under **Display**. Remove any manually added
-`usb-kbd` device if the login prompt appears but typing has no effect.
-For a serial console, use a 16550-compatible COM1 at `0x3f8`.
+If an older loader stops at a message asking for PS/2 or COM1, power
+off, enable **Edit → QEMU → Tweaks → Force PS/2 controller** and start
+the same disk with the ISO ejected. Upgrade the installed system before
+disabling that fallback. For a serial console, use COM1 at `0x3f8`.
+
+The USB drivers target UTM's QEMU ICH9 EHCI on Q35 and emulated xHCI
+on virt or Q35. They enumerate direct HID devices at boot. Physical USB
+controllers, external hubs, hotplug and forwarded host peripherals are
+outside this test coverage.
 
 ### Networking for the amd64 console
 
@@ -281,11 +291,38 @@ The original VM stays untouched.
 
 ### Start Xfce in the same amd64 UTM machine
 
-The interactive ISO installs a console kernel. Running `startxfce4` there
-cannot provide the desktop kernel's display and input drivers. The
-experimental Mac helper below makes a desktop copy of a stopped UFS
-installation and selects it for the next boot. It keeps the same UTM
-name and UUID. It never starts the desktop.
+Use a current installation on a writable UFS disk, with at least 12 GiB
+of virtual disk space (32 GiB recommended), 3584 MiB RAM and outbound
+networking. The full Xorg dependency set is too large for the current
+ZFS write log. For an existing console installed from older media,
+upgrade it first using the instructions below. Keep your UTM machine
+and its existing files and packages.
+
+Log in as root. The guest is a privileged test environment. Run
+
+```sh
+pkg install xorg xfce
+startx
+```
+
+Wait for installation to complete successfully before running `startx`.
+FreeBSD's `xorg` package brings in `xinit`, the X server and drivers.
+The installer supplies missing `/root/.xinitrc`, `/root/.xserverrc` and
+`/root/.xorg.conf`. Existing files are preserved. Xfce uses a session
+D-Bus, FreeBSD scfb and the kernel's graphics VT and system mouse.
+**Ctrl+Alt+T** opens Xfce Terminal. **Log Out** returns to the shell.
+Subsequent logins only require `startx`. All packages, home files and
+configuration live on the same root. The desktop is software rendered
+and Intel guests on Apple silicon use CPU emulation. Large installations
+and session startup may take several minutes.
+
+See [QEMU launch and test commands](../../Tools/desktop/README.md#start-xfce-from-an-installed-console)
+for both architectures.
+
+### Legacy prebuilt desktop conversion
+
+This older helper selects a separate preloaded desktop at boot. Skip
+this section for a normal `pkg install xorg xfce` installation.
 
 Use UTM 5.0.9, Python 3, QEMU, a local filesystem with atomic directory
 exchange, and a trusted `b891927`, `1b0c174` or `d79541c` console with one standalone
@@ -350,29 +387,30 @@ Use the matching console EFI and manifest from your new build.
 ```sh
 vm="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents/SwiftBSD.utm"
 python3 -B Tools/distribution/utm_upgrade.py "$vm" --fetch \
-  --app BOOTX64.EFI --manifest native-login.bin
+  --app BOOTX64.EFI --manifest native-login.bin --min-disk-gib 12 --backup-tag startx1
 ```
 
 The helper checks UFS with FreeBSD, replaces the loader on a private
 copy and verifies a writable console login in an offline QEMU snapshot.
 It exchanges the original and updated disks in one filesystem operation.
 Open the same machine in UTM and press **Play**. Keep the adjacent
-`SwiftBSD.utm.console-upgrade` directory. It holds the inactive disk.
-Changes on the two disks are independent. The update keeps a console
-kernel and does not start a desktop.
+`SwiftBSD.utm.console-upgrade-startx1` directory. It holds the rollback
+copy. Small UFS disks grow to 12 GiB on the staged copy. Only the active
+disk receives new writes. The same kernel boots to a shell and can run
+`startx` after the packages are installed.
 
 To change versions, shut down the guest and quit UTM again, then run
 one of these commands with the same VM path.
 
 ```sh
 # Select the original disk.
-python3 -B Tools/distribution/utm_upgrade.py "$vm" --restore
+python3 -B Tools/distribution/utm_upgrade.py "$vm" --backup-tag startx1 --restore
 # Return to the upgraded disk.
-python3 -B Tools/distribution/utm_upgrade.py "$vm" --resume
+python3 -B Tools/distribution/utm_upgrade.py "$vm" --backup-tag startx1 --resume
 ```
 
-Both upgrade tools recognize the original `51b3d85`, `b891927` and
-`1b0c174` console loaders. For a different trusted previous build,
+Both upgrade tools recognize the original `51b3d85`, `b891927`,
+`1b0c174` and `d79541c` console loaders. For a different trusted previous build,
 provide its EFI file with `--previous-app`. For another upgrade or to
 keep a separate UTM machine, use the copy workflow below.
 
@@ -468,8 +506,8 @@ pkg info dbus
 The FreeBSD package creates UID and GID 556. Resume your previous
 `pkg install` command after this check. Existing installed dependencies
 are kept. The quarterly `xfce` package does not pull in `xinit`, which
-provides `startx`, or `xorg-server`. The installed console kernel
-also lacks desktop graphics and input. For a graphical boot follow
+provides `startx`, or `xorg-server`. Include `xorg` in your install command.
+For a graphical session follow
 [the UTM desktop steps](#start-xfce-in-the-same-amd64-utm-machine).
 
 The console supports the atomic file replacements used by FreeBSD
