@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Switch a fully shut-down x86_64 UTM VM between its console and Xfce disks.
 
-Quit UTM first. Use only a trusted local bundle and the converted native
-amd64 UFS desktop image with its matching disk.qcow2.sha256 file.
+Quit UTM first. Use a trusted local amd64 UFS console and the original
+bdd3514 desktop seed or an already converted image with its checksum.
 
+  python3 -B Tools/distribution/utm_desktop.py "SwiftBSD.utm" --seed SwiftBSD-amd64-ufs.qcow2 --fetch
   python3 -B Tools/distribution/utm_desktop.py "SwiftBSD.utm" --desktop disk.qcow2
   python3 -B Tools/distribution/utm_desktop.py "SwiftBSD.utm" --restore
   python3 -B Tools/distribution/utm_desktop.py "SwiftBSD.utm" --resume-desktop
@@ -211,9 +212,27 @@ def save(archive, state):
     os.replace(stream.name, archive / "profiles.json")
 
 
-def switch(bundle, *, desktop=None, restore=False):
+def convert(bundle, archive, current, before, seed, fetch):
+    import platform
+    if __package__:
+        from . import console_to_xfce
+    else:
+        import console_to_xfce
+    arch = "arm64" if platform.machine() in ("arm64", "aarch64") else "amd64"
+    with tempfile.TemporaryDirectory(dir=bundle.parent, prefix=".convert-") as tmp:
+        out = Path(tmp) / "prepared.qcow2"
+        console_to_xfce.prepare(argparse.Namespace(
+            image=bundle, seed=seed, output=out, helper_arch=arch, fetch=fetch))
+        require_quit()
+        if signature(bundle, current["image"]) != before:
+            raise ValueError("The original VM changed while preparing the desktop")
+        print("Saving the console and selecting the desktop copy", flush=True)
+        return prepare(bundle, archive, current, out)
+
+
+def switch(bundle, *, desktop=None, restore=False, seed=None, fetch=False, expect_uuid=None):
     require_quit()
-    if desktop and restore:
+    if sum(map(bool, (desktop, restore, seed))) > 1:
         raise ValueError("Choose a desktop or restore the console")
     bundle = bundle.expanduser().absolute()
     if bundle.suffix.lower() != ".utm" or any(p.suffix.lower() == ".utm" for p in bundle.resolve().parents):
@@ -224,15 +243,19 @@ def switch(bundle, *, desktop=None, restore=False):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         source, destination = ("desktop", "console") if restore else ("console", "desktop")
-        if desktop and os.path.lexists(archive):
+        if (desktop or seed) and os.path.lexists(archive):
             raise ValueError("Profiles already exist. Use --resume-desktop or --restore.")
         current, before = inspect(bundle)
-        if desktop:
+        if expect_uuid and uuid.UUID(current["uuid"]) != uuid.UUID(str(expect_uuid)):
+            raise ValueError("This launcher was made for a different UTM machine")
+        if seed:
+            incoming, pending = convert(bundle, archive, current, before, seed, fetch)
+        elif desktop:
             incoming, pending = prepare(bundle, archive, current, desktop)
         directory(archive)
         state = json.loads(images.source(archive / "profiles.json").read_bytes())
         alternate = archive / "alternate"
-        if not desktop:
+        if not (desktop or seed):
             incoming, pending = inspect(alternate)
         if (not isinstance(state, dict) or set(state) != {"console", "desktop"}
                 or not all(isinstance(p, dict) for p in state.values())):
@@ -265,13 +288,17 @@ def switch(bundle, *, desktop=None, restore=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("bundle", type=Path)
+    parser.add_argument("--expect-uuid", type=uuid.UUID, help="refuse a different UTM machine")
+    parser.add_argument("--fetch", action="store_true", help="fetch missing pinned FreeBSD helper media")
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--seed", type=Path, help="convert a private copy using the factory amd64 UFS seed")
     mode.add_argument("--desktop", type=Path, help="import and select a new desktop image")
     mode.add_argument("--restore", action="store_true", help="select the original console")
     mode.add_argument("--resume-desktop", action="store_true", help="select the previously imported desktop")
     args = parser.parse_args()
     try:
-        switch(args.bundle, desktop=args.desktop, restore=args.restore)
+        switch(args.bundle, desktop=args.desktop, restore=args.restore, seed=args.seed,
+               fetch=args.fetch, expect_uuid=args.expect_uuid)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         sys.exit(str(error))
     print(f"Selected {'console' if args.restore else 'desktop'}. Open {args.bundle} in UTM when ready.")

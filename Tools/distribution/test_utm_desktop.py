@@ -130,6 +130,32 @@ class OfflineSwitch(unittest.TestCase):
         self.assertEqual(self.files(self.bundle), console)
         self.assertEqual(self.image.read_bytes(), image)
 
+    def test_convert_only_the_selected_console_and_keep_original(self):
+        if __package__:
+            from . import console_to_xfce
+        else:
+            import console_to_xfce
+        seed = self.root / "seed.qcow2"
+
+        def convert(args):
+            self.assertEqual((args.image, args.seed, args.fetch), (self.bundle, seed, True))
+            shutil.copyfile(self.image, args.output)
+            args.output.with_suffix(".qcow2.sha256").write_text(hashlib.sha256(self.image.read_bytes()).hexdigest())
+
+        with mock.patch.object(console_to_xfce, "prepare", side_effect=convert) as conversion:
+            with self.assertRaisesRegex(ValueError, "different UTM"):
+                tool.switch(self.bundle, seed=seed, expect_uuid=uuid.uuid4())
+            conversion.assert_not_called()
+            tool.switch(self.bundle, seed=seed, fetch=True, expect_uuid=self.settings["Information"]["UUID"])
+            self.assertEqual(self.files(self.alternate), self.original)
+            self.assertEqual(self.disk.read_bytes(), self.image.read_bytes())
+            self.assertFalse(conversion.call_args.args[0].output.exists())
+            with self.assertRaisesRegex(ValueError, "already exist"):
+                tool.switch(self.bundle, seed=seed)
+            conversion.assert_called_once()
+            tool.switch(self.bundle, restore=True)
+            self.assertEqual(self.files(self.bundle), self.original)
+
     def test_wrong_checksum_and_wrong_layout_leave_no_archive(self):
         for content in ("not a digest", "0" * 64 + "  another.qcow2", "0" * 64):
             self.checksum.write_text(content)

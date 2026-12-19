@@ -225,6 +225,15 @@ For a serial console, use a 16550-compatible COM1 at `0x3f8`.
 
 ### Networking for the amd64 console
 
+The `1b0c174` installed console requests IPv4, netmask, router and DNS
+from DHCP at boot. It prefers VirtIO (`vtnet0`) and can use one emulated
+82540EM E1000 (`em0`) on amd64. Lease renewal is still missing. Both
+adapters passed QEMU networking tests on a custom subnet. The E1000
+also passed a signed FreeBSD package bootstrap, catalogue update and
+installation of `tree` with QEMU user networking. UTM's macOS Shared
+Network backend remains unverified. The older `b891927` installer
+needs VirtIO with the default QEMU user network.
+
 If `pkg update` reports `Non-recoverable resolver failure` after a
 manual UTM install, check the network adapter. For an existing VM with
 the default **E1000** adapter and **Shared Network**, you can switch to
@@ -269,6 +278,59 @@ To test a separate copy, shut down the source VM completely, then use
 `python3 -B Tools/distribution/utm.py amd64 Copy.utm --recover "Virtual Machine.utm" --network`.
 This requires a single standalone disk and creates new EFI variables.
 The original VM stays untouched.
+
+### Start Xfce in the same amd64 UTM machine
+
+The interactive ISO installs a console kernel. Running `startxfce4` there
+cannot provide the desktop kernel's display and input drivers. The
+experimental Mac helper below makes a desktop copy of a stopped UFS
+installation and selects it for the next boot. It keeps the same UTM
+name and UUID. It never starts the desktop.
+
+Use UTM 5.0.9, Python 3, QEMU, a local filesystem with atomic directory
+exchange, and a trusted `b891927` or `1b0c174` console with one standalone
+qcow2 disk and a `SwiftBSD_RW` UFS label. Keep a backup. The source of
+the desktop kernel and files must be the unmodified `bdd3514` amd64 UFS
+desktop from the original release bundle. This flow rejects ZFS, saved
+states and snapshots. It needs space for temporary copies of the disks.
+
+1. In the guest, save your work and run `sync && /sbin/reboot -pq`. Wait
+   for it to power off and quit UTM completely with **Command-Q**.
+2. In the SwiftBSD checkout on your Mac, adjust the two paths below.
+   The first command verifies the release files and runs an offline
+   stock FreeBSD helper to check UFS and add the desktop to a copy.
+   `--fetch` allows downloading missing, checksum-pinned FreeBSD media.
+
+```sh
+vm="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents/SwiftBSD.utm"
+seed="$HOME/Downloads/SwiftBSD-Xfce-bdd3514/SwiftBSD-amd64-ufs.qcow2"
+python3 -B Tools/distribution/utm_desktop.py "$vm" --seed "$seed" --fetch
+```
+
+3. When the helper finishes, open the original `SwiftBSD.utm` path and
+   press **Play**. The desktop profile uses 6 GiB RAM, one emulated
+   CPU, ramfb, PS/2 and VirtIO with outbound NAT. It starts Xfce as
+   root with Terminal and Dillo. No guest launch command is needed.
+
+Keep the adjacent `SwiftBSD.utm.swiftbsd` folder. It contains the other
+system's disk, firmware and settings. The two copies keep separate
+changes from this point on. The desktop uses `/data/home` and a separate
+package database seeded from the console's local records. It runs the
+older desktop kernel, so console fixes do not automatically carry over.
+
+For **either** operation below, first shut down the active guest and
+quit UTM. Run just the command you need with the same `vm` path.
+
+```sh
+# Return to the original console.
+python3 -B Tools/distribution/utm_desktop.py "$vm" --restore
+# Select the previously prepared desktop again.
+python3 -B Tools/distribution/utm_desktop.py "$vm" --resume-desktop
+```
+
+The offline checks cover the desktop boot manifest and round trips
+between profiles on a disposable bundle. Starting the converted desktop
+inside UTM still needs a live test.
 
 ### Upgrade a copy of an amd64 console
 
