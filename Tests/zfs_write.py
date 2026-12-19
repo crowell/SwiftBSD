@@ -51,6 +51,23 @@ chunk = bytes((i ^ (i >> 8) ^ (i >> 15)) & 255 for i in range(131072))
 for _ in range(2049):
     digest.update(chunk)
 
+CHECK_POOL = b"""zpool scrub -w swiftwrite
+zpool status swiftwrite
+zpool export swiftwrite
+zdb -e -bc swiftwrite
+echo REFERENCE-DONE
+"""
+
+# One whole eight-record request and two good records in the next one.
+# Five later records reached disk beyond the interrupted third block.
+prefix_digest = hashlib.sha256(chunk[:10 * (8192 - 376)]).hexdigest()
+INTERRUPTED = f"""set -eu
+kldload -n zfs
+zpool import -N swiftwrite
+zfs mount swiftwrite/ROOT/default
+test "$(sha256 -q /tmp/test/root/swiftbsd.txt)" = {prefix_digest}
+""".encode() + CHECK_POOL
+
 CHECK = """set -eu
 kldload -n zfs
 zpool import -N swiftwrite
@@ -99,12 +116,7 @@ for i in $(jot 40 0); do
     test "$(cat /tmp/test/root/name-$i)" = "/root/name-$i"
 done
 test "$(sha256 -q /tmp/test/root/catalogue)" = EXPECTED_SHA256
-zpool scrub -w swiftwrite
-zpool status swiftwrite
-zpool export swiftwrite
-zdb -e -bc swiftwrite
-echo REFERENCE-DONE
-""".replace("LONG_NAME", "界" * 85).replace("EXPECTED_SHA256", digest.hexdigest()).encode()
+""".replace("LONG_NAME", "界" * 85).replace("EXPECTED_SHA256", digest.hexdigest()).encode() + CHECK_POOL
 
 
 # Force a new log head on the mounted dataset before exporting. No
@@ -125,6 +137,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cpu", choices=REFERENCE["RELEASE"])
     parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--interruption", choices=("gap", "torn"), nargs="?", const="gap",
+                        help="run a focused crash replay, scrub and space map check")
     parser.add_argument("--accel", choices=("tcg", "hvf", "auto"), default="auto")
     args = parser.parse_args()
     qemu = shutil.which("qemu-system-aarch64" if args.cpu == "arm64" else "qemu-system-x86_64")
@@ -160,14 +174,23 @@ def main():
                 argv += ["-drive", f"file={disk},if=virtio,format=raw"]
             return REFERENCE["run"](args.cpu, argv, WORK / f"{args.cpu}-{action}.log")
 
-        boot("create", CREATE)
-        subprocess.run([tool, "write"], cwd=directory, check=True)
-        for stage, script in (("retire", RETIRE), ("check", FINAL)):
+        def verify(stage, script):
             log = boot(stage, script)
             for marker in (b"scrub repaired 0B", b"with 0 errors", b"errors: No known data errors",
                            b"No leaks (block sum matches space maps exactly)"):
                 if marker not in log:
                     raise RuntimeError(f"FreeBSD {stage} missing {marker!r}")
+
+        boot("create", CREATE)
+        if args.interruption:
+            subprocess.run([tool, args.interruption], cwd=directory, check=True)
+            verify(args.interruption, INTERRUPTED)
+            print(f"FreeBSD {args.cpu} {args.interruption} replay, exact prefix, scrub and space maps passed")
+            return
+
+        subprocess.run([tool, "write"], cwd=directory, check=True)
+        for stage, script in (("retire", RETIRE), ("check", FINAL)):
+            verify(stage, script)
             if stage == "retire":
                 subprocess.run([tool, stage], cwd=directory, check=True)
         subprocess.run([tool, "verify"], cwd=directory, check=True)
