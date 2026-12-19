@@ -222,3 +222,5 @@ SBDLinkStatus sbd_i915_link_status(SBDAuxBus bus, unsigned lanes)
     }
     return result;
 }
+
+#include "iwl_firmware.inc"

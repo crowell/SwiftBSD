@@ -45,6 +45,76 @@
             [20, 67]
           ]
         }
+      },
+      "sys/contrib/dev/iwlwifi/cfg/22000.c": {
+        "sha256": "ea44cc701ed7c809cc800b38d254e014ff46264efc2ef3eb6226d5c719bf841a",
+        "extract": {
+          "ax200.inc": [
+            [1, 5],
+            [12, 16]
+          ]
+        }
+      },
+      "sys/contrib/dev/iwlwifi/fw/file.h": {
+        "sha256": "cfc35b373165002fb55aeae6f1c09f3f9a3f28c9eaa34b5ebd09145e28cc852e",
+        "extract": {
+          "fw_file.inc": [
+            [1, 6],
+            [37, 38],
+            [47, 171],
+            [193, 207],
+            [271, 323],
+            [454, 566],
+            [580, 587]
+          ]
+        }
+      },
+      "sys/contrib/dev/iwlwifi/fw/img.h": {
+        "sha256": "cdbc0b1949bdcc38a9e1b2b0ddc9d687613e05acf3ba651da3f805636941fc55",
+        "extract": {
+          "fw_img.inc": [
+            [1, 6],
+            [25, 110],
+            [142, 145]
+          ]
+        }
+      },
+      "sys/contrib/dev/iwlwifi/iwl-drv.c": {
+        "sha256": "aa757b2f6059e2dd044fc31de2e6e6f8b55e591f3bbeab4b8576dace7d0f5e1b",
+        "extract": {
+          "fw_sections.inc": [
+            [1, 6],
+            [121, 125],
+            [409, 420],
+            [514, 541],
+            [561, 601]
+          ],
+          "fw_open.inc": [
+            [1, 6],
+            [809, 822],
+            [824, 842]
+          ],
+          "fw_walk.inc": [
+            [858, 877]
+          ],
+          "fw_dispatch.inc": [
+            [878, 878],
+            [918, 954],
+            [1014, 1024],
+            [1052, 1056],
+            [1067, 1102]
+          ],
+          "fw_close.inc": [
+            [1107, 1108],
+            [1234, 1262],
+            [1450, 1464],
+            [1472, 1478],
+            [1488, 1489]
+          ],
+          "fw_api.inc": [
+            [1686, 1689]
+          ]
+        }
       }
     }
   },

@@ -1,4 +1,4 @@
-"""Verify upstream source bytes before selecting complete driver routines.
+"""Verify upstream source bytes before selecting driver code and declarations.
 
 No local source file is patched. Keep upstream notices and #line locations in
 the generated input. A new upstream file hash requires reviewing its ranges.

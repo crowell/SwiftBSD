@@ -84,6 +84,102 @@ static int wireless(void)
     return 0;
 }
 
+#ifdef DRIVER_TEST_AX200
+#include "ax200_sample.inc"
+#endif
+
+static void put32(unsigned char *p, unsigned value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        p[i] = (unsigned char)(value >> (i * 8));
+}
+
+static int firmware(void)
+{
+    /* Intentionally misalign the image and exercise TLV payload padding. */
+    static unsigned char fixture[1 + 144 + 4096 * 8];
+    unsigned char *b = fixture + 1;
+    put32(b + 4, 0x0a4c5749);
+    put32(b + 72, 77);
+    put32(b + 76, 42);
+    put32(b + 88, 29);  /* API_CHANGES_SET, bitmap word zero */
+    put32(b + 92, 8);
+    put32(b + 100, 1u << 20);
+    put32(b + 104, 27); /* NUM_OF_CPU */
+    put32(b + 108, 4);
+    put32(b + 112, 2);
+    put32(b + 116, 32); /* PAGING */
+    put32(b + 120, 4);
+    put32(b + 124, 4096);
+    put32(b + 128, 19); /* SEC_RT, three bytes plus padding */
+    put32(b + 132, 7);
+    put32(b + 136, 0x400000);
+    put32(b + 140, 0xdeadbeef);
+    SBDFirmwareInfo info = sbd_iwl_firmware(b, 144);
+    CHECK(!info.error && info.api == 77 && info.build == 42);
+    CHECK(info.cpu_count == 2 && info.paging_bytes == 4096);
+    CHECK(info.runtime_sections == 1 && info.runtime_bytes == 3 && !info.ignored_tlvs);
+
+    CHECK(sbd_iwl_firmware(0, 144).error == -22);
+    CHECK(sbd_iwl_firmware(b, 87).error == -22);
+    CHECK(sbd_iwl_firmware(b, 140).error == -22);
+    CHECK(sbd_iwl_firmware(b, 143).error == -22);
+    CHECK(sbd_iwl_firmware(b, (4 << 20) + 4).error == -7);
+    b[4] ^= 1;
+    CHECK(sbd_iwl_firmware(b, 144).error == -22);
+    b[4] ^= 1;
+    b[72] = 76;
+    CHECK(sbd_iwl_firmware(b, 144).error == -45);
+    b[72] = 77;
+    put32(b + 112, 3);
+    CHECK(sbd_iwl_firmware(b, 144).error == -22);
+    put32(b + 112, 2);
+    put32(b + 124, 4097);
+    CHECK(sbd_iwl_firmware(b, 144).error == -22);
+    put32(b + 124, 4096);
+    put32(b + 132, 0xffffffff);
+    CHECK(sbd_iwl_firmware(b, 144).error == -22);
+    put32(b + 132, 3);
+    CHECK(sbd_iwl_firmware(b, 140).error == -22);
+    put32(b + 132, 7);
+    put32(b + 136, 0xffffffff);
+    CHECK(sbd_iwl_firmware(b, 144).error == -22);
+    put32(b + 136, 0x400000);
+
+    /* Unknown empty records must advance and be counted within a budget. */
+    SBDFirmwareInfo unknown = sbd_iwl_firmware(b, 144 + 4092 * 8);
+    CHECK(!unknown.error && unknown.ignored_tlvs == 4092);
+    CHECK(sbd_iwl_firmware(b, 144 + 4093 * 8).error == -7);
+    put32(b + 144, 27); /* Duplicate NUM_OF_CPU */
+    put32(b + 148, 4);
+    put32(b + 152, 2);
+    CHECK(sbd_iwl_firmware(b, 156).error == -22);
+    put32(b + 144, 36); /* FW_VERSION */
+    put32(b + 148, 12);
+    put32(b + 152, 77);
+    put32(b + 156, 42);
+    CHECK(!sbd_iwl_firmware(b, 164).error);
+    put32(b + 160, 256);
+    CHECK(sbd_iwl_firmware(b, 164).error == -22);
+    for (unsigned i = 1; i <= 64; ++i) {
+        unsigned char *field = b + 128 + 16 * i;
+        put32(field, 24); /* SECURE_SEC_RT */
+        put32(field + 4, 8);
+        put32(field + 8, 0x400000 + i * 4);
+    }
+    SBDFirmwareInfo full = sbd_iwl_firmware(b, 128 + 64 * 16);
+    CHECK(!full.error && full.runtime_sections == 64 && full.runtime_bytes == 255);
+    CHECK(sbd_iwl_firmware(b, 128 + 65 * 16).error == -7);
+#ifdef DRIVER_TEST_AX200
+    SBDFirmwareInfo sample = sbd_iwl_firmware(ax200, sizeof(ax200) - 1);
+    CHECK(!sample.error && sample.api == 77 && sample.build == 0x0b4c06ad);
+    CHECK(sample.cpu_count == 2 && sample.flags == 0xfbfb4b7f && sample.scan_channels == 67);
+    CHECK(sample.paging_bytes == 0x8f000 && sample.ignored_tlvs == 116);
+    CHECK(sample.runtime_sections == 48 && sample.runtime_bytes == 1349748);
+#endif
+    return 0;
+}
+
 static unsigned exchanges;
 static SBDAuxPacket exchange(unsigned long long context, SBDAuxPacket request, unsigned limit)
 {
@@ -138,6 +234,8 @@ static int check(void)
     CHECK(sbd_driver_match(0x8086, 0x4232, 0, 0x1201, 2) == SBD_DRIVER_NONE);
     CHECK(sbd_driver_match(0x1234, 0x2723, 0, 0, 2) == SBD_DRIVER_NONE);
     int rc = wireless();
+    if (!rc)
+        rc = firmware();
     return rc ? rc : graphics();
 }
 
@@ -148,7 +246,7 @@ Status efi_main(void *image, SystemTable *system)
     int failure = check();
     if (system->console)
         system->console->print(system->console, failure ? L"FAIL driver contracts\r\n" :
-                                L"PASS i915 AUX and iwlwifi CSR contracts\r\n");
+                                L"PASS i915 AUX and iwlwifi CSR/TLV contracts\r\n");
     system->runtime->reset(2, 0, 0, 0);
     return failure;
 }
@@ -159,7 +257,7 @@ int main(void)
     if (failure)
         fprintf(stderr, "Driver contract failed at line %d\n", failure);
     else
-        puts("PASS FreeBSD PCI recognition, i915 AUX and iwlwifi CSR contracts");
+        puts("PASS FreeBSD PCI recognition, i915 AUX and iwlwifi CSR/TLV contracts");
     return failure != 0;
 }
 #endif

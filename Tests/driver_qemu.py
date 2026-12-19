@@ -33,7 +33,7 @@ def boot(arch, image):
         except subprocess.TimeoutExpired as exc:
             print((exc.stdout or b"")[-1000:].decode("utf8", "replace"), file=sys.stderr)
             raise
-        marker = b"PASS i915 AUX and iwlwifi CSR contracts"
+        marker = b"PASS i915 AUX and iwlwifi CSR/TLV contracts"
         if result.returncode or marker not in result.stdout or b"FAIL driver" in result.stdout:
             print(result.stdout[-1000:].decode("utf8", "replace"), file=sys.stderr)
             raise RuntimeError(f"{arch} driver check failed")

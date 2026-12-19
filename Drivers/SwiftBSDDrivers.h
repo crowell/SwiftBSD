@@ -56,4 +56,13 @@ typedef struct {
 } SBDLinkStatus;
 SBDLinkStatus sbd_i915_link_status(SBDAuxBus bus, unsigned lanes);
 
+/* Metadata-only inspection of an AX200 cc-a0 API 77 TLV image. Supply
+ * immutable bytes for this call only. No pointers survive the call. */
+typedef struct {
+    int error;
+    unsigned api, build, cpu_count, flags, scan_channels, paging_bytes;
+    unsigned runtime_sections, runtime_bytes, ignored_tlvs;
+} SBDFirmwareInfo;
+SBDFirmwareInfo sbd_iwl_firmware(const unsigned char *bytes, unsigned size);
+
 #endif
