@@ -5,6 +5,7 @@ The source disk is never attached to QEMU. Stock FreeBSD prepares a copy,
 SwiftBSD runs the same executable on its native root, then FreeBSD checks it.
 """
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -178,6 +179,11 @@ def main():
         args.pkg_archive = args.pkg_archive.expanduser().resolve(strict=True)
         if args.fs != "ufs":
             parser.error("--pkg-archive requires verified UFS")
+        manifest = json.loads(subprocess.check_output(
+            ["tar", "-xOf", args.pkg_archive, "+COMPACT_MANIFEST"]))
+        abi = f"FreeBSD:15:{'aarch64' if args.arch == 'arm64' else 'amd64'}"
+        if manifest.get("name") != "pkg" or manifest.get("abi") != abi:
+            parser.error(f"expected cached pkg archive for {abi}")
     source = args.image.expanduser().resolve(strict=True)
     if boot.disk_format(source) != "raw":
         raise ValueError("Expected an installed raw image")
