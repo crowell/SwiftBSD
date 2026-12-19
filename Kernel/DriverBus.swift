@@ -19,6 +19,84 @@ struct DriverBus {
         }
     }
 
+    // A type-0 PCI header describes addresses, not lengths or ownership.
+    // Inspect all six DWORDs together so the high half of a memory BAR
+    // can never be mistaken for an independent resource.
+    struct BAR {
+        enum Space { case ports, below1MiB, memory32, memory64, invalid }
+        enum State { case assigned, unassigned, disabled, malformed }
+        let space: Space
+        let base: UInt64
+        let prefetchable: Bool
+        let state: State
+
+        // A platform must independently supply the aperture size and
+        // address limit before either driver can use a register window.
+        // Do not infer a length from a base address or probe with writes.
+        func registerRange(size: UInt64, limit: UInt64) -> Range<UInt64>? {
+            guard state == .assigned, !prefetchable, size >= 16,
+                  size & (size - 1) == 0, base & (size - 1) == 0 else { return nil }
+            let end: UInt64
+            switch space {
+            case .below1MiB: end = min(limit, 1 << 20)
+            case .memory32: end = min(limit, 1 << 32)
+            case .memory64: end = limit
+            default: return nil
+            }
+            guard base < end, size <= end - base else { return nil }
+            return base..<(base + size)
+        }
+    }
+
+    struct Resources {
+        private var slots = InlineArray<6, BAR?>(repeating: nil)
+
+        init?(command: UInt16, bars: Span<UInt32>) {
+            guard command != .max, bars.count == slots.count else { return nil }
+            var i = 0
+            while i < slots.count {
+                let slot = i, low = bars[i]
+                i += 1
+                var space: BAR.Space
+                var address = UInt64(low & ~15)
+                let io = low & 1 != 0
+                if io {
+                    space = low & 2 == 0 ? .ports : .invalid
+                    address = UInt64(low & ~3)
+                } else {
+                    switch low & 6 {
+                    case 0: space = .memory32
+                    case 2: space = address < 1 << 20 ? .below1MiB : .invalid
+                    case 4:
+                        space = .invalid
+                        if i < slots.count {
+                            let high = bars[i]
+                            i += 1
+                            // A failed configuration read is all ones.
+                            if high != .max {
+                                space = .memory64
+                                address |= UInt64(high) << 32
+                            }
+                        }
+                    default: space = .invalid
+                    }
+                }
+                let state: BAR.State
+                if space == .invalid { state = .malformed }
+                else if address == 0 { state = .unassigned }
+                else if command & (io ? 1 : 2) == 0 { state = .disabled }
+                else { state = .assigned }
+                slots[slot] = BAR(space: space, base: space == .invalid ? 0 : address,
+                                  prefetchable: !io && low & 8 != 0, state: state)
+            }
+        }
+
+        subscript(_ slot: Int) -> BAR? {
+            guard slot >= 0, slot < slots.count else { return nil }
+            return slots[slot]
+        }
+    }
+
     static func match(vendor: UInt16, device: UInt16, subvendor: UInt16,
                       subdevice: UInt16, baseClass: UInt8) -> Kind? {
         switch sbd_driver_match(vendor, device, subvendor, subdevice, baseClass) {

@@ -122,13 +122,36 @@ architectures. The Swift layer owns eight attachment slots with generation
 checks, separates register and AUX transports, and restricts AX200 metadata
 inspection to the matching function. These tests supply synthetic register
 and AUX responses. On amd64 a separate QEMU fixture enumerates three
-unrelated Intel Ethernet functions across a PCI bridge and verifies that
-none match either driver.
+unrelated Intel Ethernet functions across a PCI bridge. It checks BAR
+addresses and verifies that none of the devices match either driver.
 
 After `make fetch-driver-sources`, `make intel-efi` builds an opt-in amd64
 login image at `.build/uefi/NativeLoginIntel/EFI/BOOT/BOOTX64.EFI`. It includes
 the read-only PCI scan and the upstream ID tables. The scan prints
-`PCI candidate i915` or `PCI candidate iwlwifi` for a match. It does not
-map a BAR, enable bus mastering, load firmware or change the current
-framebuffer or network driver. Normal images omit the scan. Physical Intel
-hardware, GPU acceleration, and wireless association remain unverified.
+`PCI candidate i915` or `PCI candidate iwlwifi` for a match. Normal images
+omit the scan. Physical Intel hardware, GPU acceleration, and wireless
+association remain unverified.
+
+## PCI resources
+
+The [amd64 scanner](../Kernel/IntelPCI.swift) reads the command register and
+six BAR words on Intel display and network endpoints. It restores the CF8
+selector and never writes configuration data, probes sizes or reads MMIO.
+Each `PCI BAR` line identifies the function, BAR slot, address space, base,
+prefetch flag if set and decode state. A 64-bit BAR uses two words and
+produces one line. A zero word can mean an unused slot or an unassigned
+32-bit BAR. Only BAR0 is reported when zero.
+
+`assigned` means the base is nonzero and the matching memory or port
+decode bit is enabled. `disabled` preserves the assigned base for
+diagnostics. `malformed` covers reserved encodings, failed reads and a
+64-bit BAR missing its upper word. If the device disappears or its command
+register changes during inspection, the scanner discards the snapshot.
+
+The shared Swift decoder accepts only complete type-0 BAR arrays.
+`registerRange(size:limit:)` checks a separately supplied power-of-two
+aperture size, natural alignment and exclusive address limit. It rejects
+ports, prefetchable memory and inactive resources. A successful check gives
+no mapping or ownership. A platform driver must still validate the resource
+against the machine's memory map before attaching. The scan leaves the
+framebuffer, network driver and bus mastering settings unchanged.

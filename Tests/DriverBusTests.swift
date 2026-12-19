@@ -33,7 +33,50 @@ private func sampleAUX(_ token: UInt64, _ request: SBDAuxPacket, _ limit: UInt32
 }
 
 enum DriverBusChecks {
+    private static func resources() -> Bool {
+        // BAR2 starts exactly at 4 GiB. Its low address bits are zero,
+        // and the high word looks like a separate I/O BAR if misparsed.
+        let raw: InlineArray<6, UInt32> = [0xd0000000, 0xc001, 4, 1, 0x4008, 0]
+        guard let live = DriverBus.Resources(command: 3, bars: raw.span),
+              live[-1] == nil, live[6] == nil,
+              live[0]?.space == .memory32, live[0]?.base == 0xd0000000,
+              live[0]?.registerRange(size: 0x4000, limit: 1 << 32) == 0xd0000000..<0xd0004000,
+              live[0]?.registerRange(size: 0, limit: .max) == nil,
+              live[0]?.registerRange(size: 48, limit: .max) == nil,
+              live[0]?.registerRange(size: 1 << 29, limit: .max) == nil,
+              live[1]?.space == .ports, live[1]?.base == 0xc000, live[1]?.state == .assigned,
+              live[1]?.registerRange(size: 64, limit: .max) == nil,
+              live[2]?.space == .memory64, live[2]?.base == 1 << 32, live[3] == nil,
+              live[2]?.registerRange(size: 0x1000, limit: 1 << 32) == nil,
+              live[2]?.registerRange(size: 0x1000, limit: 0x100001000) == 0x100000000..<0x100001000,
+              live[4]?.prefetchable == true, live[4]?.base == 0x4000,
+              live[4]?.registerRange(size: 4096, limit: .max) == nil,
+              live[5]?.state == .unassigned else { return false }
+
+        guard let io = DriverBus.Resources(command: 1, bars: raw.span),
+              io[0]?.state == .disabled, io[1]?.state == .assigned, io[2]?.state == .disabled,
+              io[0]?.registerRange(size: 4096, limit: .max) == nil,
+              let memory = DriverBus.Resources(command: 2, bars: raw.span),
+              memory[0]?.state == .assigned, memory[1]?.state == .disabled,
+              DriverBus.Resources(command: .max, bars: raw.span) == nil,
+              DriverBus.Resources(command: 3, bars: raw.span.extracting(first: 5)) == nil else { return false }
+
+        let invalid: InlineArray<6, UInt32> = [.max, 3, 6, 0x100002, 0xf0002, 4]
+        guard let bad = DriverBus.Resources(command: 3, bars: invalid.span),
+              bad[4]?.space == .below1MiB, bad[4]?.base == 0xf0000 else { return false }
+        for i in 0..<6 where i != 4 {
+            guard bad[i]?.state == .malformed,
+                  bad[i]?.registerRange(size: 4096, limit: .max) == nil else { return false }
+        }
+        let pairs: InlineArray<6, UInt32> = [4, 0, 4, .max, 0x8000000c, 2]
+        guard let wide = DriverBus.Resources(command: 3, bars: pairs.span) else { return false }
+        return wide[0]?.state == .unassigned && wide[1] == nil &&
+            wide[2]?.state == .malformed && wide[3] == nil &&
+            wide[4]?.base == 0x280000000 && wide[4]?.prefetchable == true && wide[5] == nil
+    }
+
     static func run() -> Bool {
+        guard resources() else { return false }
         var bus = DriverBus()
         let gpu = DriverBus.Function(address: 16, vendor: 0x8086, device: 0x5912,
                                      subvendor: 0, subdevice: 0, baseClass: 3)
