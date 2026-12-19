@@ -15,7 +15,7 @@ ARCHES = {"amd64": "x86_64", "arm64": "arm64"}
 # Only dispatch sites. A nested switch on ioctl commands, scheduler wakeups,
 # errno values, etc. is not evidence of accepting a syscall number.
 DISPATCH = {
-    "Syscalls": {"dispatch", "trap"}, "Scheduler": {"runSlice"},
+    "Syscalls": {"dispatch", "trap"}, "Scheduler": {"dispatchSyscall"},
     "Credentials": {"call"}, "Filesystem": {"perform", "localCall"},
     "ProcessResources": {"call"}, "Signals": {"call"}, "StatFS": {"call"},
     "SystemInfo": {"call"},

@@ -37,13 +37,23 @@ class ReferenceTests(unittest.TestCase):
         first = b"smp file loop cpu=0 rounds=64 mean-ns=100\n"
         last = b"smp file loop cpu=3 rounds=64 mean-ns=200\n"
         pipe = b"smp pipe roundtrip rounds=128 mean-ns=300\nsmp pipe roundtrip passed\n"
-        self.assertEqual(smp_reference.timings(first + pipe, 1), ([(0, 100)], 300))
-        log = first + last + pipe
-        self.assertEqual(smp_reference.timings(log, 4), ([(0, 100), (3, 200)], 300))
-        for bad in (first + pipe, log + pipe, log.replace(b"300", b"0"),
+        files = b"smp mutable workers=4 rounds=128 elapsed-us=400\n"
+        rings = b"smp rings workers=4 rounds=128 elapsed-us=500\n"
+        shared = b"smp shared offset passed\n"
+        parallel = files + rings + shared
+        expected = {"mutable": 400, "rings": 500}
+        single = first + pipe + parallel.replace(b"workers=4", b"workers=1")
+        self.assertEqual(smp_reference.timings(single, 1), ([(0, 100)], 300, expected))
+        log = first + last + pipe + parallel
+        self.assertEqual(smp_reference.timings(log, 4), ([(0, 100), (3, 200)], 300, expected))
+        for bad in (log.replace(last, b""), log + pipe, log.replace(b"300", b"0"),
                     log.replace(b"cpu=3", b"cpu=2"), log.replace(b"128", b"1"),
-                    log.replace(b"passed", b"failed")):
-            with self.assertRaises(RuntimeError):
+                    log.replace(b"roundtrip passed", b"roundtrip failed"),
+                    log.replace(shared, b""), log + rings, log + files,
+                    log.replace(b"400", b"0"), log.replace(b"500", b"0"),
+                    log.replace(b"workers=4", b"workers=1"), log.replace(files, b""),
+                    log.replace(rings, b"")):
+            with self.subTest(log=bad), self.assertRaises(RuntimeError):
                 smp_reference.timings(bad, 4)
 
     def test_network_is_opt_in(self):
