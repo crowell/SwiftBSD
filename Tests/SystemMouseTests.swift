@@ -67,8 +67,34 @@ struct SystemMouseTests {
         }
         precondition(mouse.read(1, 24) == .value(24))
         precondition(UserSpace.bytes == [0x87, 1, 2, 2, 3, 0, 0, 127,
-                                         0x83, 120, 100, 120, 100, 0, 0, 127,
+                                         0x87, 120, 100, 120, 100, 0, 0, 127,
                                          0x83, 40, 0, 40, 0, 0, 0, 127])
+    }
+
+    static func testTabletClickTarget() {
+        var mouse = SystemMouse()
+        precondition(UserSpace.write(1, 4) { for i in 0..<4 { $0[i] = i == 0 ? 1 : 0 } })
+        precondition(mouse.ioctl(0x8004_4d05, 1) == .value(0))
+        // UTM can deliver one report for a jump from screen center to
+        // Applications and a click, then another for drag and release.
+        func tablet(_ bytes: [UInt8]) {
+            mouse.usb(USBPointer(bytes.span, absolute: true)!, width: 1024, height: 768)
+        }
+        tablet([1, 0, 5, 43, 2, 0]) // (40,13)
+        tablet([0, 0, 64, 0, 64, 1]) // (512,384), wheel up
+        precondition(mouse.read(1, 32) == .value(32))
+        let packets = UserSpace.bytes
+        var x = 512, y = 384
+        for i in stride(from: 0, to: packets.count, by: 8) {
+            func signed(_ j: Int) -> Int { Int(Int8(bitPattern: packets[i + j])) }
+            x += signed(1) + signed(3)
+            y -= signed(2) + signed(4)
+            let down = packets[i] & 4 == 0
+            precondition(down == (i == 8 || i == 16))
+            precondition(packets[i + 5] == (i == 24 ? 127 : 0))
+            if i == 8 { precondition(x == 40 && y == 13) }
+        }
+        precondition(x == 512 && y == 384 && mouse.count == 0)
     }
 
     static func testPointerSwitching() {
@@ -113,6 +139,7 @@ struct SystemMouseTests {
 
     static func main() {
         testUSB()
+        testTabletClickTarget()
         testPointerSwitching()
         var mouse = SystemMouse()
         mouse.update(.max, .min, true)

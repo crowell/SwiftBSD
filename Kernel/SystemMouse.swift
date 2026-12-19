@@ -80,15 +80,20 @@ struct SystemMouse {
     private mutating func relative(_ horizontal: Int, _ vertical: Int, flags: UInt8, wheel: Int = 0) {
         x = min(screenWidth - 1, max(0, x + horizontal))
         y = min(screenHeight - 1, max(0, y - vertical))
-        var dx = horizontal, dy = vertical, scroll = wheel
+        var dx = horizontal, dy = vertical
         let buttons = ((flags & 1) << 2) | ((flags & 2) >> 1) | ((flags & 4) >> 1)
         // Two signed octets per axis. Neither may resemble the sync byte.
-        while dx != 0 || dy != 0 || buttons != held || scroll != 0 {
+        // A tablet can report a distant target and a click together. Keep
+        // the previous button state while traversing intermediate points
+        // so Xorg sees the press, release or wheel at the target only.
+        while abs(dx) > 240 || abs(dy) > 240 {
             let a = min(240, max(-240, dx)), b = min(240, max(-240, dy))
-            enqueue(a, b, buttons: buttons, wheel: scroll)
-            scroll = 0
+            enqueue(a, b, buttons: held)
             dx -= a
             dy -= b
+        }
+        if dx != 0 || dy != 0 || buttons != held || wheel != 0 {
+            enqueue(dx, dy, buttons: buttons, wheel: wheel)
             held = buttons
         }
     }
