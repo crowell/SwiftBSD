@@ -4,8 +4,10 @@ Example: python3 -B Tests/IntelConsole.py .build/uefi/SwiftBSD.img
 Use --login for Multi.img. No serial stream or guest memory is inspected.
 For an installed UTM guest, use --utm-sata --verify-root zfs disk.raw
 or --utm-sata --verify-root ufs disk.raw. Writes go to a temporary snapshot.
+Add --usb to disable PS/2 and use UTM's USB keyboard and pointing devices.
 """
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -64,7 +66,7 @@ class Console(Session):
             time.sleep(0.25)
         raise TimeoutError(f"Waiting for {marker!r}\n{screen}")
 
-    def exercise(self, login, capture, native, verify_root=None):
+    def exercise(self, login, capture, native, verify_root=None, verify_x11=False):
         if login:
             self.expect("login:", 600)
             self.type("root\r")
@@ -77,6 +79,11 @@ class Console(Session):
         if native:
             self.type("/bin/cat /etc/hostname\r")
             self.expect("\nswiftbsd-native\n", 10)
+        if verify_x11:
+            defaults = Path(__file__).resolve().parents[1] / "Tools/desktop/native"
+            for leaf in (".xinitrc", ".xserverrc", ".xorg.conf"):
+                self.type(f"/sbin/sha256 -q /root/{leaf}\r")
+                self.expect(hashlib.sha256((defaults / leaf).read_bytes()).hexdigest(), 30)
         if verify_root:
             self.type("/sbin/mount\r")
             self.expect(verify_root + " on / (", 10)
@@ -115,12 +122,18 @@ def main():
     profile.add_argument("--utm-sata", action="store_true",
                          help="UTM Skylake guest with virtio-vga and a disk on SATA port 1 "
                               "(implies --login --native --bus sata)")
+    parser.add_argument("--usb", action="store_true", help="test --utm-sata with USB input only")
+    parser.add_argument("--verify-x11", action="store_true", help="check installed X11 defaults against this tree")
     parser.add_argument("--bus", choices=("virtio", "nvme", "sata"))
     parser.add_argument("--qemu", default=os.getenv("QEMU_X86", "qemu-system-x86_64"))
     parser.add_argument("--code", default=os.getenv("OVMF_CODE", firmware + "/edk2-x86_64-code.fd"))
     parser.add_argument("--variables", default=os.getenv("OVMF_VARS", firmware + "/edk2-i386-vars.fd"))
     parser.add_argument("--format", default=os.getenv("OVMF_VARS_FORMAT"))
     args = parser.parse_args()
+    if args.usb and not args.utm_sata:
+        parser.error("--usb requires --utm-sata")
+    if args.verify_x11 and not (args.utm_sata or args.login):
+        parser.error("--verify-x11 requires --login or --utm-sata")
     if args.utm_sata:
         if args.bus and args.bus != "sata":
             parser.error("--utm-sata requires a SATA disk")
@@ -141,7 +154,7 @@ def main():
     if args.utm:
         machine, cpu, ram = "q35,vmport=off", "max,-avx,-fsgsbase", "3584M"
     elif args.utm_sata:
-        machine = "q35,vmport=off,i8042=on,hpet=off"
+        machine = "q35,vmport=off,i8042=" + ("off" if args.usb else "on") + ",hpet=off"
         cpu, ram, video = "Skylake-Client", "4096M", "virtio-vga"
     argv = [args.qemu, "-machine", machine, "-nodefaults", "-cpu", cpu, "-accel", "tcg",
             "-m", ram, "-smp", "1", "-display", "none",
@@ -157,21 +170,27 @@ def main():
         parser.error("expected a regular disk image")
     device = {"virtio": "virtio-blk-pci", "nvme": "nvme,serial=SwiftBSD", "sata": "ide-hd,bus=ide.0"}
     if args.utm_sata:
-        # Keep the empty CD on port 0 and the USB pointing devices. A USB
-        # keyboard would take keystrokes away from the PS/2 controller.
-        argv += ["-device", "ide-cd,bus=ide.0", "-device", "qemu-xhci,id=usb",
-                 "-device", "usb-tablet,bus=usb.0", "-device", "usb-mouse,bus=usb.0"]
+        # UTM's default USB controller on Q35 differs from qemu-xhci.
+        # The PS/2 case omits usb-kbd so it cannot intercept keystrokes.
+        argv += ["-device", "ide-cd,bus=ide.0"]
+        if args.usb:
+            argv += ["-usb", "-device", "usb-tablet,bus=usb-bus.0",
+                     "-device", "usb-mouse,bus=usb-bus.0", "-device", "usb-kbd,bus=usb-bus.0"]
+        else:
+            argv += ["-device", "qemu-xhci,id=usb",
+                     "-device", "usb-tablet,bus=usb.0", "-device", "usb-mouse,bus=usb.0"]
         device["sata"] = "ide-hd,bus=ide.1,bootindex=1"
     argv += ["-drive", f"if=none,id=installed,format=raw,snapshot=on,file={str(args.image).replace(',', ',,')}",
              "-device", f"{device[args.bus]},drive=installed"]
     with tempfile.TemporaryDirectory() as tmp:
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
             try:
-                Console(guest, Path(tmp), None).exercise(args.login, args.capture, args.native, source)
+                Console(guest, Path(tmp), None).exercise(args.login, args.capture, args.native, source,
+                                                         verify_x11=args.verify_x11)
             finally:
                 if guest.poll() is None:
                     guest.kill()
-    print("PASS UEFI GOP, PS/2 keyboard and shell without COM1")
+    print("PASS UEFI GOP,", "USB" if args.usb else "PS/2", "keyboard and shell without COM1")
 
 
 if __name__ == "__main__":

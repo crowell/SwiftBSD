@@ -143,3 +143,14 @@ def verify(media, firmware, login, *, optical=False, pc=False, systems=("ufs", "
                 subprocess.run([sys.executable, "-B", bsd.ROOT / "Tests/boot.py", flag + fs, *boot], check=True)
             else:
                 bsd.boot("amd64", fs, qemu, firmware, disk, "tcg", login=login)
+                if login:
+                    # Boot the freshly installed image through both UTM
+                    # console layouts. Each test uses a private snapshot,
+                    # no COM1 and a real keyboard-driven root login.
+                    console = [sys.executable, "-B", bsd.ROOT / "Tests/IntelConsole.py", disk,
+                               "--utm-sata", "--verify-root", fs, "--qemu", qemu,
+                               "--code", firmware / "edk2-x86_64-code.fd",
+                               "--variables", firmware / "edk2-i386-vars.fd", "--format", "raw"]
+                    subprocess.run([*console, "--verify-x11"], check=True)
+                    if optical:
+                        subprocess.run([*console, "--usb"], check=True)

@@ -184,7 +184,8 @@ def main():
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
     parser.add_argument("--fetch", action="store_true", help="fetch missing pinned FreeBSD media")
     parser.add_argument("--test", action="store_true", help="check UFS and ZFS installs on temporary QEMU disks")
-    parser.add_argument("--login", action="store_true", help="expect the login profile during boot tests")
+    parser.add_argument("--login", action="store_true",
+                        help="test the login profile, including UTM-style PS/2 and USB consoles")
     args = parser.parse_args()
     if args.login and not args.test:
         parser.error("--login requires --test")
