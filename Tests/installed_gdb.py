@@ -9,6 +9,9 @@ python3 -B Tests/installed_gdb.py --arch arm64 --accel hvf --create --fetch \
     .build/gdb-arm64.raw
 python3 -B Tests/installed_gdb.py --arch amd64 --create --fetch \
     .build/gdb-amd64.raw
+
+After GDB is installed, --attach-only checks live PT_ATTACH/PT_DETACH on a
+disposable guest without repeating the breakpoint and stepping cases.
 """
 import argparse
 import base64
@@ -76,10 +79,31 @@ def install(console, fetch, seconds):
     console.run("tail -n 12 /data/gdb-install.log", diagnostic=True)
 
 
-def exercise(console, sample, fetch, arch):
+def attach_exercise(console, arch):
+    # Use a shell child so GDB is not the target's parent. This exercises
+    # PT_ATTACH, the debugger's wait for SIGSTOP, and PT_DETACH while the
+    # original parent still owns the process.
+    console.run("sleep 300 </dev/null >/dev/null 2>&1 & "
+                "target=$!; echo $target >/data/gdb-attach.pid; kill -0 $target")
+    prefix = "timeout -f -k 2 120 /usr/local/bin/gdb -q -batch -ex 'set pagination off' "
+    try:
+        command(console, prefix + "-p $(cat /data/gdb-attach.pid) "
+                "-ex 'info registers' -ex detach", "attach-gdb-status",
+                (b"[Inferior 1", b"detached]",
+                 b"rip " if arch == "amd64" else b"pc "))
+        console.run("kill -0 $(cat /data/gdb-attach.pid)")
+    finally:
+        console.run("kill $(cat /data/gdb-attach.pid) 2>/dev/null || true", diagnostic=True)
+
+
+def exercise(console, sample, fetch, arch, attach_only):
     console.run("df -h /data", diagnostic=True)
     install(console, fetch, 900 if arch == "amd64" else 360)
     console.run("pkg info -e gdb && /usr/local/bin/gdb --version", b"GNU gdb")
+    if attach_only:
+        attach_exercise(console, arch)
+        console.run("sync")
+        return
     prefix = "timeout -f -k 2 120 /usr/local/bin/gdb -q -batch -ex 'set pagination off' "
     command(console, prefix + "-ex starti -ex 'x/i $pc' -ex 'info registers' "
             "-ex stepi -ex 'bt 4' -ex continue /bin/ls", "ls-gdb-status",
@@ -115,6 +139,7 @@ def main():
     parser.add_argument("--staged", type=Path, help="directory containing xfce-pkg.img")
     parser.add_argument("--create", action="store_true", help="create a new 16 GiB disposable disk")
     parser.add_argument("--fetch", action="store_true", help="install official GDB from FreeBSD pkg")
+    parser.add_argument("--attach-only", action="store_true", help="exercise GDB attach/detach to a live process")
     args = parser.parse_args()
     if args.arch == "amd64" and args.accel == "hvf":
         parser.error("amd64 HVF is unavailable on this ARM64 host")
@@ -149,9 +174,12 @@ def main():
         sample = work / "debugger-sample"
         compile_sample(args.arch, sample)
         smoke.graphics = lambda console, _directory, _args, _http=None: exercise(
-            console, sample, args.fetch, args.arch)
+            console, sample, args.fetch, args.arch, args.attach_only)
         smoke.smoke(profile, directory, work)
-    print(f"PASS official FreeBSD GDB starti, breakpoint, register, step and backtrace on {args.arch}")
+    if args.attach_only:
+        print(f"PASS official FreeBSD GDB attach/detach on {args.arch}")
+    else:
+        print(f"PASS official FreeBSD GDB starti, breakpoint, register, step and backtrace on {args.arch}")
 
 
 if __name__ == "__main__":
