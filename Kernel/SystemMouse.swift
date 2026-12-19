@@ -4,24 +4,26 @@
 // packets. Xorg consumes the same relative SysMouse protocol for all.
 struct SystemMouse {
     private var x = 512, y = 384
-    private var pressed = false
+    private var screenWidth = 1024, screenHeight = 768
+    private var held: UInt8 = 0
     private var extended = false
     private var queue = InlineArray<128, UInt64>(repeating: 0)
     private var head = 0
     private(set) var count = 0
     private var width: Int { extended ? 8 : 5 }
 
+    mutating func setScreen(width: Int, height: Int) {
+        guard width > 0, height > 0, width <= Int.max / 32768, height <= Int.max / 32768,
+              width != screenWidth || height != screenHeight else { return }
+        screenWidth = width
+        screenHeight = height
+        x = width / 2
+        y = height / 2
+    }
+
     mutating func update(_ px: Int, _ py: Int, _ down: Bool) {
-        guard (0..<1024).contains(px), (0..<768).contains(py) else { return }
-        // Each axis uses two signed octets with Y pointing up. Bound both
-        // below 0x80 in magnitude so neither resembles the sync byte.
-        while x != px || y != py || pressed != down {
-            let dx = min(240, max(-240, px - x)), dy = min(240, max(-240, y - py))
-            enqueue(dx, dy, buttons: down ? 4 : 0)
-            x += dx
-            y -= dy
-            pressed = down
-        }
+        guard (0..<screenWidth).contains(px), (0..<screenHeight).contains(py) else { return }
+        relative(px - x, y - py, flags: down ? 1 : 0)
     }
 
     private mutating func enqueue(_ dx: Int, _ dy: Int, buttons: UInt8, wheel: Int = 0) {
@@ -61,25 +63,26 @@ struct SystemMouse {
     #endif
 
     #if (NATIVE_DISK && !XFCE) || !hasFeature(Embedded)
-    private var tabletX: Int?
-    private var tabletY: Int?
-    private var held: UInt8 = 0
-
     mutating func usb(_ event: USBPointer, width: Int, height: Int) {
+        setScreen(width: width, height: height)
         if event.absolute {
-            let px = event.x * width / 32768, py = event.y * height / 32768
-            relative(px - (tabletX ?? width / 2), (tabletY ?? height / 2) - py,
-                     flags: event.buttons, wheel: event.wheel)
-            tabletX = px
-            tabletY = py
+            let px = event.x * screenWidth / 32768, py = event.y * screenHeight / 32768
+            relative(px - x, y - py, flags: event.buttons, wheel: event.wheel)
         } else {
             relative(event.x, -event.y, flags: event.buttons, wheel: event.wheel)
         }
     }
+    #endif
 
-    private mutating func relative(_ x: Int, _ y: Int, flags: UInt8, wheel: Int = 0) {
-        var dx = x, dy = y, scroll = wheel
+    // UTM can switch between captured relative motion and a tablet. Track
+    // one cursor across all devices so the next tablet delta starts at the
+    // clamped screen position. Preserve the full relative motion for Xorg.
+    private mutating func relative(_ horizontal: Int, _ vertical: Int, flags: UInt8, wheel: Int = 0) {
+        x = min(screenWidth - 1, max(0, x + horizontal))
+        y = min(screenHeight - 1, max(0, y - vertical))
+        var dx = horizontal, dy = vertical, scroll = wheel
         let buttons = ((flags & 1) << 2) | ((flags & 2) >> 1) | ((flags & 4) >> 1)
+        // Two signed octets per axis. Neither may resemble the sync byte.
         while dx != 0 || dy != 0 || buttons != held || scroll != 0 {
             let a = min(240, max(-240, dx)), b = min(240, max(-240, dy))
             enqueue(a, b, buttons: buttons, wheel: scroll)
@@ -89,7 +92,6 @@ struct SystemMouse {
             held = buttons
         }
     }
-    #endif
 
     mutating func read(_ address: UInt64, _ bytes: UInt64) -> ResultCode {
         guard bytes <= Int.max else { return .error(22) }

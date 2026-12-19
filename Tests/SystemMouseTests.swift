@@ -60,17 +60,60 @@ struct SystemMouseTests {
         precondition(UserSpace.bytes == [0x86, 254, 253, 255, 254, 127, 0, 127,
                                          0x85, 0, 0, 0, 0, 0, 1, 127,
                                          0x87, 0, 0, 0, 0, 0, 0, 127])
-        // Tablet coordinates are normalized to this screen's actual size.
+        // The first tablet event at screen center undoes the preceding
+        // relative (-3, +5) movement, then advances to the tablet target.
         for event: [UInt8] in [[0, 0, 64, 0, 64], [1, 0, 96, 0, 32, 0], [1, 0, 96, 0, 32]] {
             mouse.usb(pointer(event, absolute: true)!, width: 1280, height: 800)
         }
-        precondition(mouse.read(1, 24) == .value(16))
-        precondition(UserSpace.bytes == [0x83, 120, 100, 120, 100, 0, 0, 127,
+        precondition(mouse.read(1, 24) == .value(24))
+        precondition(UserSpace.bytes == [0x87, 1, 2, 2, 3, 0, 0, 127,
+                                         0x83, 120, 100, 120, 100, 0, 0, 127,
                                          0x83, 40, 0, 40, 0, 0, 0, 127])
+    }
+
+    static func testPointerSwitching() {
+        var mouse = SystemMouse()
+        // Use a small display so a single relative report can cross an edge.
+        func usb(_ bytes: [UInt8], absolute: Bool) {
+            mouse.usb(USBPointer(bytes.span, absolute: absolute)!, width: 128, height: 64)
+        }
+        func tablet(_ x: UInt8, _ y: UInt8) {
+            usb([0, 0, x, 0, 2 * y], absolute: true)
+        }
+        func expectMove(_ dx: Int, _ dy: Int) {
+            precondition(mouse.read(1, 5) == .value(5))
+            let packet = UserSpace.bytes
+            func signed(_ index: Int) -> Int { Int(Int8(bitPattern: packet[index])) }
+            precondition(signed(1) + signed(3) == dx && signed(2) + signed(4) == dy)
+        }
+        // First PS/2 motion can precede any tablet report.
+        mouse.setScreen(width: 128, height: 64)
+        for byte: UInt8 in [8, 10, 6] { mouse.ps2(byte) }
+        expectMove(10, 6)
+        tablet(64, 32)
+        expectMove(-10, -6)
+
+        // UTM captures the pointer, then releases it at the previous
+        // absolute position. Y increases downwards for USB, upwards for PS/2.
+        usb([0, 15, 5], absolute: false)
+        expectMove(15, -5)
+        tablet(64, 32)
+        expectMove(-15, 5)
+        usb([0, 127, 127], absolute: false)
+        expectMove(127, -127)
+        tablet(127, 63)
+        precondition(mouse.count == 0)
+        for byte: UInt8 in [0x18, 128, 127] { mouse.ps2(byte) }
+        expectMove(-128, 127)
+        tablet(0, 0)
+        precondition(mouse.count == 0)
+        tablet(64, 32)
+        expectMove(64, -32)
     }
 
     static func main() {
         testUSB()
+        testPointerSwitching()
         var mouse = SystemMouse()
         mouse.update(.max, .min, true)
         mouse.update(512, 384, false)
