@@ -1024,6 +1024,68 @@ enum UserSpace {
         #endif
     }
 
+    // A worker may copy a small result only into a resident, uniquely owned
+    // writable page in its own fixed user tables. The BSP prepared those
+    // tables before dispatch and cannot mutate them or the frame owners
+    // before joining every worker. Never use the active supervisor alias:
+    // it belongs to whichever process the BSP currently runs.
+    private static func workerWritableFrame(_ table: UInt64, _ address: UInt64) -> UInt64? {
+        let leaf = table + address / page * 8
+        let bits = RAM.get(leaf)
+        #if arch(x86_64)
+        guard bits & 1 != 0 else { return nil }
+        #else
+        guard bits & 3 == 3 else { return nil }
+        #endif
+        guard permits(bits, writing: true),
+              bits & (UserPage.inaccessible | sharedReadOnly | copyOnWrite) == 0
+        else { return nil }
+        let physical = bits & addressMask
+        guard inPool(physical), physical & mask == 0 else { return nil }
+        let backing = RAM.get(leaf + tableBytes)
+        #if arch(x86_64)
+        guard backing & 3 == 3 else { return nil }
+        #else
+        guard backing & 3 == 3, backing & readOnly == 0 else { return nil }
+        #endif
+        // Only private anonymous storage is eligible. A file or shared
+        // object can have one current mapping and still be observed through
+        // a new mapping while these worker jobs are in flight.
+        guard backing & addressMask == physical,
+              backing & (anonymous | external | UserPage.executable) == anonymous,
+              unsafe frames.exclusiveWritable(frameIndex(physical)) else { return nil }
+        return physical
+    }
+
+    static func workerWriteTimespec(_ index: Int, at address: UInt64,
+                                    seconds: UInt64, nanos: UInt64) -> Bool {
+        // Restrict workers to the permanently allocated lower leaf tables.
+        // Sparse, high, guard and unmapped ranges use the BSP's fault path.
+        guard index >= 0 && index < pidMax, address >= AnonymousMemory.lowerBound,
+              address < stackTop && 16 <= stackTop - address else { return false }
+        let table = base(index)
+        let first = Int(min(16, page - (address & mask)))
+        guard let physical = workerWritableFrame(table, address) else { return false }
+        let second: UInt64?
+        if first < 16 {
+            // Validate the second page before writing any byte to the first.
+            guard let next = workerWritableFrame(table, address + UInt64(first)) else { return false }
+            second = next
+        } else { second = nil }
+        func copy(_ pa: UInt64, offset: Int, count: Int, start: Int) {
+            RAM.edit(pa + UInt64(offset), count) { output in
+                for i in 0..<count {
+                    let position = start + i
+                    let value = position < 8 ? seconds : nanos
+                    output[i] = UInt8(truncatingIfNeeded: value >> (8 * (position & 7)))
+                }
+            }
+        }
+        copy(physical, offset: Int(address & mask), count: first, start: 0)
+        if let second { copy(second, offset: 0, count: 16 - first, start: first) }
+        return true
+    }
+
     static func activate(_ index: Int) {
         let next = base(index)
         precondition(hasTables(next))

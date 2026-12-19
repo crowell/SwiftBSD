@@ -193,6 +193,10 @@ struct FrameAllocator {
 
     func shared(_ index: Int) -> Bool { owners[index] & ~Self.readOnly > 1 }
 
+    // A worker can edit a private frame without a COW split only when it
+    // has one owner and is not sealed as a read-only snapshot.
+    func exclusiveWritable(_ index: Int) -> Bool { owners[index] == 1 }
+
     mutating func release(_ index: Int, pinned: Bool = false) {
         precondition(owners[index] > 0)
         if pinned { unpin(index) }

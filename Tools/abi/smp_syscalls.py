@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare pinned getpid/getppid throughput with stock FreeBSD on 1/2/4 CPUs."""
+"""Compare pinned scalar and clock copyout syscalls with stock FreeBSD."""
 import argparse
 import hashlib
 import os
@@ -27,19 +27,31 @@ def exercise(send, until, digest=None):
     until(b"SMP-OK", 180)
 
 
-def report(log, cpus, require_fast=False):
+def report(log, cpus, require_fast=False, require_shared=False):
     text = log.read_text(errors="replace").replace("\r", "")
     if f"syscall SMP cpus={cpus}\n" not in text or "syscall SMP probe passed\n" not in text:
         raise ValueError(f"incomplete syscall SMP result in {log}")
-    rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed|cred-direct|cred-indirect) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
+    cases = 2 * sum(n for n in (1, 2, 4) if n <= cpus)
+    partial = text.count("missing-page-partial=1")
+    intact = text.count("missing-page-partial=0")
+    if partial + intact != cases:
+        raise ValueError(f"incomplete missing-page cases in {log}")
+    if require_shared and ("file-backed MAP_SHARED verified" not in text or
+                           "file-backed MAP_SHARED unavailable" in text or
+                           text.count("file-backed MAP_SHARED verified") != cases):
+        raise ValueError(f"file-backed MAP_SHARED copyout did not run in {log}")
+    if require_fast and partial:
+        raise ValueError(f"SwiftBSD modified the first page of a failed copyout in {log}")
+    print(f"{log.name}: missing-second-page partial writes={partial}", flush=True)
+    rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed|cred-direct|cred-indirect|res-direct|res-indirect) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
                       text, re.M)
-    expected = [(variant, n) for variant in ("direct", "indirect", "mixed", "cred-direct", "cred-indirect")
+    expected = [(variant, n) for variant in ("direct", "indirect", "mixed", "cred-direct", "cred-indirect", "res-direct", "res-indirect")
                 for n in (1, 2, 4) if n <= cpus]
     if [(r[0], int(r[1])) for r in rows] != expected:
         raise ValueError(f"incorrect worker counts in {log}")
     for variant, workers, calls, wall, system in rows:
         workers, calls, wall, system = map(int, (workers, calls, wall, system))
-        if calls != 120000 * workers or wall <= 0:
+        if calls != (12000 if variant.startswith("res-") else 120000) * workers or wall <= 0:
             raise ValueError(f"invalid calls or time in {log}")
         print(f"{log.name}: {variant} workers={workers} calls={calls} wall={wall/1e6:.3f}s "
               f"throughput={calls*1e6/wall:.0f}/s child-system={system/1e6:.3f}s", flush=True)
@@ -49,7 +61,9 @@ def report(log, cpus, require_fast=False):
     section = lines[start:end]
     positions = [i for i, line in enumerate(section) if line.startswith("syscall SMP variant=")]
     for position in positions:
+        variant = re.search(r"variant=([^ ]+)", section[position]).group(1)
         count = int(re.search(r"workers=(\d+)", section[position]).group(1))
+        calls = int(re.search(r"calls=(\d+)", section[position]).group(1))
         ticks = []
         for i in range(cpus + 1):
             match = re.fullmatch(r"ticks (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)", section[position + i + 1])
@@ -62,8 +76,12 @@ def report(log, cpus, require_fast=False):
         next_line = position + cpus + 2
         if next_line < len(section) and section[next_line].startswith("fastcalls"):
             values = [int(n) for n in section[next_line].split()[1:]]
-            if len(values) != cpus or (count > 1 and sum(values[1:]) == 0):
+            needs_ap = count > 1 and (not variant.startswith("res-") or count >= 4)
+            if len(values) != cpus or (needs_ap and sum(values[1:]) == 0):
                 raise ValueError(f"invalid AP fast-call counts in {log}")
+            if require_fast and variant.startswith("res-") and count >= 4 and \
+                    max(values[1:]) * 4 < (calls // count) * 3:
+                raise ValueError(f"cross-page clock_getres did not repeatedly copy out on APs in {log}")
             print(f"{log.name}: per-core fastcalls {values}", flush=True)
         elif require_fast:
             raise ValueError(f"missing per-core fast-call counts in {log}")
@@ -79,6 +97,9 @@ def main():
     parser.add_argument("--clang", default=".tools/swift/usr/bin/clang")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--require-fast", action="store_true")
+    parser.add_argument("--require-file-shared", action="store_true")
+    parser.add_argument("--packages-kernel", action="store_true",
+                        help="boot the Xfce package kernel with the base probe image")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
     parser.add_argument("--qemu")
     parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
@@ -90,7 +111,8 @@ def main():
     if not qemu:
         parser.error("Install the matching QEMU emulator")
     build = reference.BUILD if arm else reference.BUILD / "x86_64"
-    kernel = args.kernel or build / ("base.elf" if arm else "Full.img")
+    kernel = args.kernel or build / (("xfce-packages.elf" if arm else "XfcePackages.img")
+                                     if args.packages_kernel else ("base.elf" if arm else "Full.img"))
     if args.only != "freebsd" and not kernel.is_file():
         parser.error(f"Build {kernel} or pass --kernel")
     args.log_dir.mkdir(exist_ok=True, parents=True)
@@ -115,24 +137,39 @@ def main():
                                          accel, memory_mib=2048, cpus=cpus)
                 reference.run(cpu, argv, log, volume_mib=8,
                               exercise=lambda send, until: exercise(send, until, digest))
-                report(log, cpus)
+                report(log, cpus, require_shared=True)
         if args.only != "freebsd":
             for cpus in args.cpus:
                 log = args.log_dir / f"smp-syscalls-{cpu}-{cpus}-swiftbsd.log"
                 argv = top.swift_command(arm, qemu, kernel, image, cpus)
                 argv[argv.index("-accel") + 1] = "tcg,thread=multi" if args.accel == "tcg" else "hvf"
+                if args.packages_kernel:
+                    argv[argv.index("-m") + 1] = "4G"
+                    if arm:
+                        argv += ["-device", "virtio-rng-device"]
+                    else:
+                        argv[argv.index("-machine") + 1] = "pc,max-ram-below-4g=3G"
+                        for n, option in enumerate(argv):
+                            if option.startswith("loader,file="):
+                                argv[n] = option.replace("addr=0x40000000", "addr=0x48000000")
                 if args.accel == "hvf" and arm:
                     argv[argv.index("-machine") + 1] = "virt,gic-version=3"
                     argv[argv.index("-cpu") + 1] = "host"
                 with reference.console(argv, log) as (guest, _, send, until):
-                    until(b"RETURN for /bin/sh:")
-                    send("")
-                    until(b" # ")
+                    if args.packages_kernel:
+                        until(b"login: ", 90)
+                        send("root")
+                        until(b"root@swiftbsd:~ # ", 30)
+                    else:
+                        until(b"RETURN for /bin/sh:")
+                        send("")
+                        until(b" # ")
                     exercise(send, until)
                     send("/sbin/reboot -pq")
                     if guest.wait(timeout=25):
                         raise RuntimeError(f"SwiftBSD shutdown failed, see {log}")
-                report(log, cpus, args.require_fast)
+                report(log, cpus, args.require_fast,
+                       args.require_file_shared or args.packages_kernel)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 // Measure actual syscall execution on independent FreeBSD processes. The
 // parent starts workers behind a pipe gate and samples per-core CPU states
-// before and after their indirect syscall(2) getpid/getppid calls.
+// before and after identity, credential and clock copyout calls.
 #include <sys/param.h>
 #include <sys/cpuset.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
@@ -12,6 +13,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -20,8 +22,15 @@
     _exit(99); \
 } } while (0)
 
-enum { ITERATIONS = 60000 };
+enum { ITERATIONS = 60000, RES_ITERATIONS = 12000 };
 static int cpus, core_mib[2], total_mib[2];
+
+static int
+resolution(int mode, struct timespec *output)
+{
+    return mode == 6 ? (int)syscall(SYS_clock_getres, CLOCK_MONOTONIC, output)
+                     : clock_getres(CLOCK_MONOTONIC, output);
+}
 
 struct sample {
     unsigned long core[4][CPUSTATES];
@@ -50,7 +59,7 @@ sample(struct sample *s)
 }
 
 static void
-worker(int id, int gate, int ready, pid_t parent, int mode)
+worker(int id, int gate, int ready, pid_t parent, int mode, char *cow)
 {
     cpuset_t set, got;
     char token;
@@ -63,17 +72,87 @@ worker(int id, int gate, int ready, pid_t parent, int mode)
     CHECK(read(gate, &token, 1) == 0);
     uid_t real_uid = (uid_t)(1100 + id), effective_uid = (uid_t)(2100 + id);
     gid_t real_gid = (gid_t)(3100 + id), effective_gid = (gid_t)(4100 + id);
+    char *cross = NULL;
     if (mode >= 3) {
-        CHECK(setresgid(real_gid, effective_gid, 0) == 0);
-        CHECK(setresuid(real_uid, effective_uid, 0) == 0);
+        if (mode >= 5) {
+            // The parent owns this page across fork. AP copyout must reject
+            // COW and let the BSP split it with normal clock_getres semantics.
+            CHECK(cow != NULL && cow[0] == 0x5a);
+            CHECK(resolution(mode, (struct timespec *)cow) == 0);
+            struct timespec check;
+            memcpy(&check, cow, sizeof(check));
+            CHECK(check.tv_sec == 0 && check.tv_nsec > 0 && check.tv_nsec < 1000000000);
+            // The first page is now private, but the second still belongs
+            // to the parent. A spanning copyout must fall back and split it.
+            CHECK(resolution(mode, (struct timespec *)(cow + 4096 - 8)) == 0);
+            memcpy(&check, cow + 4096 - 8, sizeof(check));
+            CHECK(check.tv_sec == 0 && check.tv_nsec > 0 && check.tv_nsec < 1000000000);
+
+            cross = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                         MAP_ANON | MAP_PRIVATE, -1, 0);
+            CHECK(cross != MAP_FAILED);
+            memset(cross, 0x5a, 8192);
+            CHECK(resolution(mode, (struct timespec *)(cross + 4096 - 8)) == 0);
+            memcpy(&check, cross + 4096 - 8, sizeof(check));
+            CHECK(check.tv_sec == 0 && check.tv_nsec > 0 && check.tv_nsec < 1000000000);
+
+            char *missing = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                                 MAP_ANON | MAP_PRIVATE, -1, 0);
+            CHECK(missing != MAP_FAILED);
+            memset(missing, 0x5a, 4096);
+            CHECK(munmap(missing + 4096, 4096) == 0);
+            errno = 0;
+            CHECK(resolution(mode, (struct timespec *)(missing + 4096 - 8)) == -1 && errno == EFAULT);
+            int partial = 0;
+            for (int i = 0; i < 8; i++) partial |= missing[4096 - 8 + i] != (char)0x5a;
+            printf("missing-page-partial=%d\n", partial);
+            CHECK(munmap(missing, 4096) == 0);
+
+            char path[] = "/tmp/smpsys.XXXXXX";
+            int file = mkstemp(path);
+            CHECK(file >= 0 && unlink(path) == 0);
+            CHECK(ftruncate(file, 4096) == 0);
+            char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+            char *other = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+            if (shared == MAP_FAILED || other == MAP_FAILED) {
+                // The small SINGLE_USER base kernel has no file mmap. The
+                // packaged kernel and stock FreeBSD must exercise this case.
+                int mapping_errno = errno;
+                CHECK(mapping_errno == EINVAL || mapping_errno == ENODEV);
+                if (shared != MAP_FAILED) CHECK(munmap(shared, 4096) == 0);
+                if (other != MAP_FAILED) CHECK(munmap(other, 4096) == 0);
+                puts("file-backed MAP_SHARED unavailable");
+            } else {
+                memset(shared, 0x5a, 4096);
+                CHECK(resolution(mode, (struct timespec *)shared) == 0);
+                memcpy(&check, other, sizeof(check));
+                CHECK(check.tv_sec == 0 && check.tv_nsec > 0 && check.tv_nsec < 1000000000);
+                CHECK(munmap(other, 4096) == 0 && munmap(shared, 4096) == 0);
+                puts("file-backed MAP_SHARED verified");
+            }
+            CHECK(close(file) == 0);
+        } else {
+            CHECK(setresgid(real_gid, effective_gid, 0) == 0);
+            CHECK(setresuid(real_uid, effective_uid, 0) == 0);
+        }
     }
     int sink = mode == 2 ? open("/dev/null", O_WRONLY) : -1;
     if (mode == 2) CHECK(sink >= 0);
+    struct timespec *output = NULL;
+    if (mode >= 5) {
+        output = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK(output != MAP_FAILED);
+        memset(output, 0, 4096);
+    }
     pid_t self = getpid();
-    int iterations = mode >= 3 ? ITERATIONS / 2 : ITERATIONS;
+    int iterations = mode >= 5 ? RES_ITERATIONS : mode >= 3 ? ITERATIONS / 2 : ITERATIONS;
     for (int i = 0; i < iterations; i++) {
         errno = EBUSY;
-        if (mode >= 3) {
+        if (mode >= 5) {
+            struct timespec *target = i & 1 ? (struct timespec *)(cross + 4096 - 8) : output;
+            CHECK(resolution(mode, target) == 0);
+            CHECK(target->tv_sec == 0 && target->tv_nsec > 0 && target->tv_nsec < 1000000000);
+        } else if (mode >= 3) {
             if (mode == 3) {
                 CHECK(getuid() == real_uid && geteuid() == effective_uid);
                 CHECK(getgid() == real_gid && getegid() == effective_gid);
@@ -92,6 +171,8 @@ worker(int id, int gate, int ready, pid_t parent, int mode)
         if (mode == 2 && i % 256 == 0) CHECK(write(sink, &token, 1) == 1);
     }
     if (mode == 2) CHECK(close(sink) == 0);
+    if (mode >= 5) CHECK(munmap(output, 4096) == 0);
+    if (cross != NULL) CHECK(munmap(cross, 8192) == 0);
     _exit(id + 1);
 }
 
@@ -101,6 +182,12 @@ run(int count, int mode)
     int gate[2], ready[2], status;
     pid_t children[4], parent = getpid();
     struct sample a, b;
+    char *cow = NULL;
+    if (mode >= 5) {
+        cow = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK(cow != MAP_FAILED);
+        memset(cow, 0x5a, 8192);
+    }
     uint64_t system = 0;
     char token;
     CHECK(pipe(gate) == 0 && pipe(ready) == 0);
@@ -109,7 +196,7 @@ run(int count, int mode)
         CHECK(children[i] >= 0);
         if (children[i] == 0) {
             CHECK(close(gate[1]) == 0 && close(ready[0]) == 0);
-            worker(i, gate[0], ready[1], parent, mode);
+            worker(i, gate[0], ready[1], parent, mode, cow);
         }
     }
     CHECK(close(gate[0]) == 0 && close(ready[1]) == 0);
@@ -124,11 +211,17 @@ run(int count, int mode)
         system += ru.ru_stime.tv_sec * 1000000ULL + ru.ru_stime.tv_usec;
     }
     sample(&b);
+    if (cow != NULL) {
+        for (int i = 0; i < 16; i++) CHECK(cow[i] == (char)0x5a);
+        for (int i = 4096 - 8; i < 4096 + 8; i++) CHECK(cow[i] == (char)0x5a);
+        CHECK(munmap(cow, 8192) == 0);
+    }
     CHECK(b.usec > a.usec);
     printf("syscall SMP variant=%s workers=%d calls=%d wall-us=%ju system-us=%ju\n",
         mode == 0 ? "direct" : mode == 1 ? "indirect" :
-        mode == 2 ? "mixed" : mode == 3 ? "cred-direct" : "cred-indirect",
-        count, 2 * ITERATIONS * count,
+        mode == 2 ? "mixed" : mode == 3 ? "cred-direct" : mode == 4 ? "cred-indirect" :
+        mode == 5 ? "res-direct" : "res-indirect",
+        count, (mode >= 5 ? RES_ITERATIONS : 2 * ITERATIONS) * count,
         (uintmax_t)(b.usec - a.usec), (uintmax_t)system);
     for (int i = 0; i <= cpus; i++) {
         unsigned long *before = i == cpus ? a.total : a.core[i];
@@ -166,7 +259,7 @@ main(void)
     len = 2;
     CHECK(sysctlnametomib("kern.cp_time", total_mib, &len) == 0 && len == 2);
     printf("syscall SMP cpus=%d\n", cpus);
-    for (int mode = 0; mode <= 4; mode++) {
+    for (int mode = 0; mode <= 6; mode++) {
         run(1, mode);
         if (cpus >= 2) run(2, mode);
         if (cpus >= 4) run(4, mode);

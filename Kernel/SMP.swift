@@ -60,6 +60,10 @@ extension SMP {
         var effectiveUID: UInt64 = 0
         var realGID: UInt64 = 0
         var effectiveGID: UInt64 = 0
+        // Only independent-process workers receive a copyout slot. Jobs
+        // sharing the active process VM must return pointer syscalls to BSP.
+        var copyoutSlot: Int = -1
+        var clockFrequency: UInt64 = 0
         var batchTicks: UInt64 = 0
         var start: UInt64 = 0
         var stop: UInt64 = 0
@@ -99,11 +103,10 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
     let job = unsafe UnsafeMutablePointer<SMP.Job>(bitPattern: UInt(address))!
     unsafe job.pointee.start = clock_ticks()
     let root = unsafe job.pointee.translationRoot
-    // Only these two process-local calls are handled concurrently. Both
-    // values are copied before dispatch, so no worker reads shared Swift
-    // state. The count and time limits prevent a tight syscall loop from
-    // renewing its hardware quantum indefinitely. The final trap returns
-    // to the BSP for normal scheduling, tracing and signal delivery.
+    // Identity results and the clock resolution are copied before dispatch.
+    // The clock copyout additionally checks immutable user tables and private
+    // frames. Other syscalls return to the BSP for normal scheduling, tracing
+    // and signal delivery. The count and time bounds limit a tight loop.
     while true {
         let entered = clock_ticks()
         let exit = unsafe withUnsafeMutablePointer(to: &job.pointee.frame) { frame in
@@ -130,6 +133,22 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         let fastCalls = unsafe job.pointee.fastCalls
         let budget = unsafe job.pointee.batchTicks
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
+        if syscall && cpu != 0 && fastCalls < 1023 && withinBudget && number == 234,
+           unsafe job.pointee.copyoutSlot >= 0 {
+            let indirect = entry == 0 || entry == 198
+            let id = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
+            let output = indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1
+            let hz = unsafe job.pointee.clockFrequency
+            if id & 0xffff_ffff == 4 && (1000...16_000_000_000).contains(hz) &&
+               (output == 0 || UserSpace.workerWriteTimespec(unsafe job.pointee.copyoutSlot,
+                                                              at: output, seconds: 0,
+                                                              nanos: 1_000_000_000 / hz + 1)) {
+                if indirect { unsafe job.pointee.frame.x8 = number }
+                unsafe ResultCode.value(0).apply(to: &job.pointee.frame)
+                unsafe job.pointee.fastCalls &+= 1
+                continue
+            }
+        }
         let value: UInt64?
         switch number {
         case 20: value = unsafe job.pointee.pid

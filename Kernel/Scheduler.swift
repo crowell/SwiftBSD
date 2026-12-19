@@ -1530,6 +1530,8 @@ struct Scheduler {
             jobs[cpu].effectiveUID = slots.span[slot]!.process.credentials.uid
             jobs[cpu].realGID = slots.span[slot]!.process.credentials.realGID
             jobs[cpu].effectiveGID = slots.span[slot]!.process.credentials.groups.effective
+            jobs[cpu].copyoutSlot = slot
+            jobs[cpu].clockFrequency = SystemInfo.frequency
             jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
         }
         jobs[primary].frame = task.frame

@@ -263,6 +263,29 @@ TCG. A 120-second timeout bounds each workload. Use `--cpus 4` or
 `--only swiftbsd` for a shorter run. Logs go to
 `.build/reference/smp-processes-<arch>-<cpus>-{freebsd,swiftbsd}.log`.
 
+The [syscall SMP probe](smp_syscalls.py) checks direct and indirect
+getpid/getppid, credential IDs and clock_getres on independent pinned
+processes. Its clock test alternates a private page and a 16-byte result
+crossing two pages. The SwiftBSD runner verifies per-core fast-call counters,
+including enough AP calls to prove the cross-page path ran there. COW pages,
+unmapped second pages and file-backed MAP_SHARED mappings exercise the
+fallback. Use the package kernel to require the shared-file case; the small
+base kernel does not implement file mmap.
+
+```sh
+python3 -B Tools/abi/smp_syscalls.py --arch arm64 --cpus 1 4 --require-fast --fetch
+python3 -B Tools/abi/smp_syscalls.py --arch amd64 --cpus 1 4 --require-fast --fetch
+make .build/xfce-packages.elf
+make -f Arch/x86_64/Makefile .build/x86_64/XfcePackages.img
+python3 -B Tools/abi/smp_syscalls.py --arch arm64 --cpus 1 4 --only swiftbsd --packages-kernel --require-fast
+python3 -B Tools/abi/smp_syscalls.py --arch amd64 --cpus 1 4 --only swiftbsd --packages-kernel --require-fast
+```
+
+The package run needs the matching Xfce package kernel and 4 GiB of guest
+RAM. The guest image and reference media are disposable. Both kernels return
+EFAULT for a result crossing an unmapped page; stock FreeBSD can already have
+modified the first page, while SwiftBSD validates the whole result first.
+
 The optional [truss(1) comparison](truss.py) runs the same unmodified
 FreeBSD 15.2 executable on both kernels. Use the single-user kernels
 and base images from `make check-smp`. Omit `--fetch` with cached media.
