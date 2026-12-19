@@ -33,6 +33,7 @@ struct Scheduler {
         var saved: SignalState.Mask?
         var processWait: Filesystem.ProcessHold?
         var blockedIO: Int?
+        var pipeWritten: UInt64 = 0
         var sending: SendFile?
         var waitingFIFO: Int?
         var pending = PendingSignals()
@@ -81,6 +82,7 @@ struct Scheduler {
         var realtimeOrder: UInt64 = 0
         var processWait: Filesystem.ProcessHold?
         var blockedIO: Int?
+        var pipeWritten: UInt64 = 0
         var sending: SendFile?
         #if RACCT
         var threadLimit: UInt64?
@@ -102,7 +104,7 @@ struct Scheduler {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
                        timeout: timeout, mask: process.signals.block,
                        fastBlock: process.signals.fastBlock, alternate: process.signals.alternate, saved: process.signals.saved,
-                       processWait: processWait, blockedIO: blockedIO, sending: sending,
+                       processWait: processWait, blockedIO: blockedIO, pipeWritten: pipeWritten, sending: sending,
                        waitingFIFO: process.fs.waitingFIFO,
                        pending: process.signals.pending, eventWait: eventWait, umtx: umtx, wakePending: wakePending,
                        name: threadName, priority: process.resources.scheduling, realtimeOrder: realtimeOrder,
@@ -125,6 +127,7 @@ struct Scheduler {
                 process.signals.saved = newValue.saved
                 processWait = newValue.processWait
                 blockedIO = newValue.blockedIO
+                pipeWritten = newValue.pipeWritten
                 sending = newValue.sending
                 process.fs.waitingFIFO = newValue.waitingFIFO
                 process.signals.pending = newValue.pending
@@ -1970,35 +1973,43 @@ struct Scheduler {
                 reply.apply(to: &task.frame)
                 return
             default:
+                let transfer: ResultCode
                 if let slot = task.blockedIO {
-                    result = task.process.fs.resumeIO(slot, r, uid: task.process.uid, pid: task.process.pid)
+                    var request = r
+                    if task.pipeWritten != 0 {
+                        request.x1 += task.pipeWritten
+                        request.x2 -= task.pipeWritten
+                    }
+                    transfer = task.process.fs.resumeIO(slot, request, uid: task.process.uid, pid: task.process.pid)
                 } else {
-                    result = task.process.dispatch(r)
+                    transfer = task.process.dispatch(r)
                 }
-                if r.x8 == 50, case .value = result {
+                // A blocking pipe write may span several ring fills. Keep
+                // the original frame and an open-file reference while the
+                // reader drains each prefix. Never replay committed bytes.
+                if r.x8 == 4, case .value(let n) = transfer, n != 0, n < r.x2 - task.pipeWritten,
+                   task.process.fs.waitingOnPipe(r, held: task.blockedIO),
+                   task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
+                    task.pipeWritten += n
+                    wakeIO()
+                    task.state = .io(.write)
+                    task.retry = true
+                    return
+                }
+                if r.x8 == 50, case .value = transfer {
                     // The current slot is out of the table during dispatch.
                     for i in 0..<slots.count where slots[i]?.process.session == task.process.session {
                         slots[i]?.process.loginName = task.process.loginName
                     }
                 }
-                if r.x8 == 416, case .value = result, r.x1 != 0, peerBound > 0,
+                if r.x8 == 416, case .value = transfer, r.x1 != 0, peerBound > 0,
                    task.process.signals.ignored(r.x0) {
                     for i in 0..<peerBound where threads[i]?.pid == task.process.pid {
                         threads[i]?.pending.remove(r.x0)
                     }
                 }
                 if Filesystem.takeNotificationWake() { wakeIO() }
-                if case .error(32) = result {
-                    let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
-                                   (r.x8 == 28 && r.x2 & 0x20000 != 0) // MSG_NOSIGNAL
-                    #if NETWORK
-                    if !noSignal && !task.process.fs.suppressesSignal(r.x0, held: task.blockedIO) { task.process.signals.post(13) }
-                    #else
-                    if !noSignal { task.process.signals.post(13) }
-                    #endif
-                }
-                if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
-                if case .error(35) = result,
+                if case .error(35) = transfer,
                    task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
                     if task.process.fs.waitingOnPipe(r, held: task.blockedIO) {
                         task.state = .io(r.x8 == 3 || r.x8 == 120 ? .read : .write)
@@ -2009,6 +2020,28 @@ struct Scheduler {
                     task.retry = true
                     return
                 }
+                if task.pipeWritten == 0 {
+                    result = transfer
+                } else {
+                    // FreeBSD pipe_write suppresses EPIPE after progress,
+                    // but still reports a bad user address.
+                    switch transfer {
+                    case .value(let n): result = .value(task.pipeWritten + n)
+                    case .error(32), .error(35): result = .value(task.pipeWritten)
+                    default: result = transfer
+                    }
+                    task.pipeWritten = 0
+                }
+                if case .error(32) = result {
+                    let noSignal = (r.x8 == 133 && r.x3 & 0x20000 != 0) ||
+                                   (r.x8 == 28 && r.x2 & 0x20000 != 0) // MSG_NOSIGNAL
+                    #if NETWORK
+                    if !noSignal && !task.process.fs.suppressesSignal(r.x0, held: task.blockedIO) { task.process.signals.post(13) }
+                    #else
+                    if !noSignal { task.process.signals.post(13) }
+                    #endif
+                }
+                if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
                 if let slot = task.blockedIO {
                     Filesystem.releaseIO(slot)
                     task.blockedIO = nil
@@ -2926,6 +2959,12 @@ extension Scheduler {
             }
             if thread.umtx.key != nil {
                 thread.umtx.interrupt(errno)
+            } else if thread.pipeWritten != 0 {
+                // A signal completes a partially written pipe, even when
+                // the handler requested SA_RESTART.
+                ResultCode.value(thread.pipeWritten).apply(to: &thread.frame)
+                thread.pipeWritten = 0
+                thread.retry = false
             } else if restartIO, thread.retry, thread.frame.x8 == 3 || thread.frame.x8 == 4 ||
                           thread.frame.x8 == 120 || thread.frame.x8 == 121 {
                 // An I/O retry has transferred no bytes. Save the syscall

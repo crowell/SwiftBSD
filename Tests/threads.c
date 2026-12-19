@@ -85,6 +85,82 @@ handle(int signal)
     received = signal;
 }
 
+// libgtop_server2 writes an entire 65,648-byte response in one call.
+// Exercise multiple ring wraps on both SwiftBSD and FreeBSD, including
+// a final short chunk and reads that straddle the end of the ring.
+static unsigned char payload[256 * 1024 + 17];
+struct writer {
+    int fd;
+    ssize_t written;
+    int signal;
+};
+
+static void *
+send_payload(void *args)
+{
+    struct writer *w = args;
+    w->written = write(w->fd, payload, sizeof(payload));
+    w->signal = received;
+    return NULL;
+}
+
+static void
+pipe_progress(void)
+{
+    struct sigaction action = { .sa_handler = handle, .sa_flags = SA_RESTART };
+    struct sigaction original;
+    int p[2];
+
+    sigemptyset(&action.sa_mask);
+    CHECK(sigaction(SIGUSR1, &action, &original) == 0);
+    for (size_t i = 0; i < sizeof(payload); ++i)
+        payload[i] = (i ^ (i >> 8) ^ (i >> 16)) & 255;
+    enum { DRAIN, INTERRUPT, CLOSE_READER };
+    for (int mode = DRAIN; mode <= CLOSE_READER; ++mode) {
+        unsigned char chunk[3071];
+        pthread_t thread;
+        CHECK(pipe(p) == 0);
+        struct writer w = { .fd = p[1] };
+        CHECK(pthread_create(&thread, NULL, send_payload, &w) == 0);
+        struct pollfd incoming = { .fd = p[0], .events = POLLIN };
+        CHECK(poll(&incoming, 1, 5000) == 1 && (incoming.revents & POLLIN));
+        if (mode == INTERRUPT)
+            CHECK(pthread_kill(thread, SIGUSR1) == 0);
+        if (mode == CLOSE_READER) {
+            CHECK(read(p[0], chunk, 1) == 1 && chunk[0] == payload[0]);
+            CHECK(close(p[0]) == 0);
+        }
+        // The blocked syscall keeps its file even if its fd is reused.
+        int replacement[2];
+        CHECK(pipe(replacement) == 0);
+        CHECK(dup2(replacement[1], p[1]) == p[1]);
+        size_t total = 0;
+        if (mode != CLOSE_READER) {
+            ssize_t n;
+            while ((n = read(p[0], chunk, sizeof(chunk))) > 0) {
+                CHECK(total + n <= sizeof(payload) && memcmp(chunk, payload + total, n) == 0);
+                total += n;
+            }
+            CHECK(n == 0 && close(p[0]) == 0);
+        }
+        CHECK(pthread_join(thread, NULL) == 0);
+        CHECK(w.signal == (mode == INTERRUPT ? SIGUSR1 : 0));
+        if (mode == DRAIN)
+            CHECK(w.written == sizeof(payload));
+        else
+            CHECK(w.written > 0 && w.written < sizeof(payload));
+        if (mode != CLOSE_READER)
+            CHECK(total == w.written);
+        CHECK(close(p[1]) == 0 && close(replacement[1]) == 0);
+        CHECK(read(replacement[0], chunk, 1) == 0 && close(replacement[0]) == 0);
+    }
+    CHECK(sigaction(SIGUSR1, &original, NULL) == 0);
+    CHECK(pipe(p) == 0 && fcntl(p[1], F_SETFL, O_NONBLOCK) == 0);
+    ssize_t n = write(p[1], payload, sizeof(payload));
+    CHECK(n > 0 && n < sizeof(payload));
+    CHECK(close(p[0]) == 0 && close(p[1]) == 0);
+}
+
 static void *
 parked(void *unused)
 {
@@ -502,6 +578,7 @@ main(int argc, char **argv)
     CHECK(pthread_mutex_lock(&lock) == 0);
     CHECK(pthread_cond_timedwait(&gate, &lock, &limit) == ETIMEDOUT);
     CHECK(pthread_mutex_unlock(&lock) == 0);
+    pipe_progress();
     queue_pipes();
     queue_events();
     CHECK(sem_destroy(&ready) == 0);
