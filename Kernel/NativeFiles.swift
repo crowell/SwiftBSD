@@ -890,8 +890,8 @@ extension NativeFiles {
         let size: UInt64
     }
 
-    // Under the metadata ticket. Only existing, single-link extents are
-    // writable here. Allocation and namespace operations need the writer.
+    // Under the metadata ticket. Keep aliases requiring registry-wide
+    // refresh and tiny files with outstanding snapshots on the writer.
     static func claim(_ i: Int, incarnation id: UInt64, cpu: Int, position: Int, length: Int,
                       writing: Bool) -> Transfer? {
         guard let info = stat(i), position >= 0, info.size > 256,
@@ -974,6 +974,16 @@ extension NativeFiles {
         }
     }
 
+    // Only committed blocks and already published log records are immutable.
+    // Never cache tail validation, read-back verification or log rotation.
+    private static func readPublished(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        #if ZFS_ROTATION_TESTS
+        VirtioBlock.independentRead(sector, into: &bytes)
+        #else
+        unsafe RootPartition(sectors: BootIdentity.sectors, independent: true).read(sector, into: &bytes)
+        #endif
+    }
+
     // OpenZFS readers need independent mutable node caches but may share
     // a frozen replay index. No pool append, rotation or index reclamation
     // can occur during the read grant. Never retain a path into the registry.
@@ -990,12 +1000,12 @@ extension NativeFiles {
         if !writing {
             return volume.read {
                 guard var view = unsafe pool,
-                      let file = view.info(name, read: VirtioBlock.independentRead),
+                      let file = view.info(name, read: readPublished),
                       file.object + (1 << 48) == t.number, file.size == t.size else { return .error(5) }
                 var count: Int?
                 guard UserSpace.residentOutput(vm, address, t.count, { bytes in
                     SMP.started(.fileRead)
-                    count = view.read(file, offset: t.offset, into: &bytes, read: VirtioBlock.independentRead)
+                    count = view.read(file, offset: t.offset, into: &bytes, read: readPublished)
                     SMP.finished(.fileRead)
                 }) else { return nil }
                 guard let count else { return .error(5) }

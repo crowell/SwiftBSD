@@ -32,7 +32,10 @@ struct FrameAllocatorTests {
         precondition(pool.free == FrameAllocator.capacity)
         reservations(&pool)
         buffers(&pool)
-        for _ in 0..<FrameAllocator.capacity { pool.reserveZero() }
+        let batch = FrameAllocator.capacity / 2
+        pool.reserveZero(batch)
+        precondition(pool.deferred == batch && pool.free == FrameAllocator.capacity - batch)
+        for _ in batch..<FrameAllocator.capacity { pool.reserveZero() }
         precondition(pool.free == 0 && pool.take() == nil)
         pool.releaseZero()
         let privatePage = pool.take()!

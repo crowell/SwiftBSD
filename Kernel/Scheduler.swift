@@ -3024,6 +3024,7 @@ struct Scheduler {
         #if NATIVE_DISK && !MAC_BIBA
         if let result = entry.task.process.fs.concurrentNative(frame, cpu: cpu, vm: vm) { return result }
         #endif
+        if frame.x8 == 95 || frame.x8 == 550 { return nil }
         return entry.task.process.fs.concurrentIO(frame, cpu: cpu, vm: vm,
                                                    allowChannels: !ThreadHandle.hasWaiters).map { .value($0) }
     }

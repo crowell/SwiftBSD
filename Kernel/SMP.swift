@@ -89,6 +89,7 @@ extension SMP {
         case read = 3, write = 4, pread = 475, pwrite = 476
         case seek = 478, stat = 551, flags = 92
         case map = 477, unmap = 73, protect = 74
+        case sync = 95, dataSync = 550
 
         var index: Int {
             switch self {
@@ -102,10 +103,12 @@ extension SMP {
             case .map: 7
             case .unmap: 8
             case .protect: 9
+            case .sync: 10
+            case .dataSync: 11
             }
         }
-        static let calls: InlineArray<10, LiveCall> = [
-            .read, .write, .pread, .pwrite, .seek, .stat, .flags, .map, .unmap, .protect
+        static let calls: InlineArray<12, LiveCall> = [
+            .read, .write, .pread, .pwrite, .seek, .stat, .flags, .map, .unmap, .protect, .sync, .dataSync
         ]
     }
 
@@ -160,7 +163,7 @@ extension SMP {
         var systemTicks: UInt64 = 0
         var runtime: UInt64 = 0
         var privateFaults: UInt64 = 0
-        var transfers = InlineArray<10, UInt64>(repeating: 0)
+        var transfers = InlineArray<12, UInt64>(repeating: 0)
         var ioCalls: UInt64 = 0
         var fastCalls: UInt64 = 0
         var trapCPU: UInt8 = .max

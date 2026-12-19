@@ -12,6 +12,7 @@ import re
 import secrets
 import select
 import shutil
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -28,6 +29,8 @@ def build(args, work):
                     "./usr/include", "./usr/lib", "./lib", "./libexec"], check=True)
     program = work / "probe"
     flags = ["-DALLOW_SERIAL_BASELINE"] if args.allow_serial_baseline else []
+    if args.probe_mode == "smp":
+        flags.append(f"-DSMP_SAMPLES={args.samples}")
     subprocess.run([args.clang, f"--target={cpu}-unknown-freebsd15.2",
                     f"--sysroot={work}", "-fuse-ld=lld", "-Wall", "-Werror", "-O2",
                     "-fPIE", "-pie", *flags, args.probe_source,
@@ -101,19 +104,20 @@ rm "$tmp"
     if prepare and args.success_marker not in output:
         raise RuntimeError(f"FreeBSD reference program failed: {log}")
     if args.probe_mode == "smp" and prepare:
-        report_smp(output, args.cpus, "GENERIC")
+        report_smp(output, args.cpus, "GENERIC", args.samples)
     if not prepare and args.probe_mode in ("aio-pair", "smp") and args.success_marker not in output:
         raise RuntimeError(f"FreeBSD cold disk verification failed: {log}")
 
 
-def report_smp(result, cpus, kernel):
+def report_smp(result, cpus, kernel, samples):
     lines = re.findall(rb"^native-smp (\w+) workers=(\d+) us=(\d+)$", result, re.M)
     expected = [(name, n) for n in (1, 2, 4) if n <= cpus
                 for name in ("protect", "map", "read", "write", "mixed")]
-    if [(name.decode(), int(n)) for name, n, t in lines if int(t)] != expected:
+    if [(name.decode(), int(n)) for name, n, t in lines if int(t)] != expected * samples:
         raise RuntimeError(f"incomplete {kernel} native timings")
-    for name, n, time_us in lines:
-        print(kernel, name.decode(), int(n), int(time_us), flush=True)
+    for i, (name, n) in enumerate(expected):
+        times = [int(t) for _, _, t in lines[i::len(expected)]]
+        print(kernel, name, n, statistics.median(times), *([times] if samples > 1 else []), flush=True)
 
 
 def swiftbsd(args, work, runtime, token):
@@ -162,7 +166,7 @@ def swiftbsd(args, work, runtime, token):
             if args.probe_mode == "pread" and args.cpus > 1 and args.fastcall_marker not in result:
                 raise RuntimeError(f"No native AP execution: {log}")
             if args.probe_mode == "smp":
-                report_smp(result, args.cpus, "SwiftBSD")
+                report_smp(result, args.cpus, "SwiftBSD", args.samples)
                 if args.cpus > 1 and not args.allow_serial_baseline:
                     flags = re.search(rb"^native-smp overlap=(\d+)$", result, re.M)
                     if not flags:
@@ -216,6 +220,8 @@ def main():
     parser.add_argument("--accel", choices=("hvf", "tcg"))
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--allow-serial-baseline", action="store_true")
+    parser.add_argument("--samples", type=int, choices=(1, 3, 5), default=1,
+                        help="repeat the native SMP workload and report median and raw microseconds")
     parser.add_argument("--core-only", action="store_true",
                         help="run AP/copyout checks before the known open-target rename gap")
     parser.add_argument("--probe-mode", choices=("pread", "aio-pair", "smp"), default="pread")
@@ -226,6 +232,8 @@ def main():
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("image", type=Path, help="installed raw image to copy before test")
     args = parser.parse_args()
+    if args.samples != 1 and args.probe_mode != "smp":
+        parser.error("repeated samples require --probe-mode smp")
     if args.probe_mode == "aio-pair" and args.fs != "ufs":
         parser.error("paired AIO probe requires installed UFS")
     if args.expect_pair_marker and args.probe_mode != "aio-pair":

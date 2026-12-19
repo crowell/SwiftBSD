@@ -3086,6 +3086,11 @@ struct Filesystem {
         #if MAC_BIBA
         guard file.node.mount == 5 || file.node.biba.dominates(groups.biba.effective) else { return nil }
         #endif
+        #if NATIVE_DISK
+        // Native writes can update size and timestamps without advancing
+        // the directory writer generation. Resolve these under an inode claim.
+        if case .base(let i) = file.node, NativeFiles.owns(i) { return nil }
+        #endif
         var bytes = InlineArray<224, UInt8>(repeating: 0)
         var span = bytes.mutableSpan
         file.node.statFields().encode(into: &span)
@@ -5583,8 +5588,35 @@ struct Filesystem {
     #if hasFeature(Embedded)
     #if NATIVE_DISK && !MAC_BIBA
     func concurrentNative(_ r: UserFrame, cpu: Int, vm: Int) -> ResultCode? {
+        guard fileGroup == 0, r.x0 < descriptors.count,
+              let handle = descriptors[Int(r.x0)] else { return nil }
+        if r.x8 == 95 || r.x8 == 550 || r.x8 == 551 || r.x8 == 478 {
+            let file: File? = SMP.metadata {
+                guard let file = Table.file(handle.slot), case .base(let i) = file.node,
+                      !file.pathOnly, file.fifo == nil, let info = NativeFiles.stat(i),
+                      info.mode & 0o170000 == 0o100000, info.size > 256, info.size <= Int.max,
+                      file.nativeIncarnation != 0, file.nativeIncarnation == NativeFiles.incarnation(i),
+                      !PosixSHM.access({ $0.hasNative(info.inode) }), VirtioBlock.independentRoot,
+                      SMP.claim(.native(info.inode), cpu: cpu) else { return nil }
+                return file
+            }
+            guard let file else { return nil }
+            let inode = SMP.metadata { file.node.inode }
+            defer { SMP.metadata { SMP.release(.native(inode), cpu: cpu) } }
+            if r.x8 == 551 {
+                let fields = SMP.metadata { file.node.statFields() }
+                return UserSpace.residentOutput(vm, r.x1, 224) { fields.encode(into: &$0) } ? .value(0) : nil
+            }
+            if r.x8 == 478 {
+                return SMP.metadata {
+                    guard r.x2 <= 2, let next = Self.seekOffset(file, r) else { return nil }
+                    Table.access { $0.files[handle.slot]!.offset = next }
+                    return .value(UInt64(next))
+                }
+            }
+            return VirtioBlock.independentFlush() ? .value(0) : .error(5)
+        }
         guard r.x8 == 3 || r.x8 == 4 || r.x8 == 475 || r.x8 == 476,
-              fileGroup == 0, r.x0 < descriptors.count, let handle = descriptors[Int(r.x0)],
               r.x2 > 0, r.x2 <= 131072 else { return nil }
         let writing = r.x8 == 4 || r.x8 == 476
         let positioned = r.x8 >= 475

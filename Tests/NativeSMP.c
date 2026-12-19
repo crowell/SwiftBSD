@@ -22,6 +22,10 @@
     _exit(99); \
 } } while (0)
 
+#ifndef SMP_SAMPLES
+#define SMP_SAMPLES 1
+#endif
+
 enum { chunk = 32768, arena = 256 * 1024, rounds = 128, writes = 12 };
 static unsigned char data[chunk], buf[chunk];
 static int tag;
@@ -175,17 +179,19 @@ main(int argc, char **argv)
     int verify = argc == 2 && !strcmp(argv[1], "verify");
     tag = argc == 2 ? 73 : 0;
     alarm(100);
-    for (int n = 1; n <= cpus; n *= 2) {
-        if (verify && n != cpus) continue;
-        for (int i = 0; i < n; i++) {
-            int fd = file(i, verify ? O_RDONLY : (O_CREAT | O_RDWR));
-            pattern(i, verify ? writes : 0);
-            if (!verify) CHECK(pwrite(fd, data, chunk, 0) == chunk && fsync(fd) == 0);
-            CHECK(pread(fd, buf, chunk, 0) == chunk && !memcmp(data, buf, chunk));
-            CHECK(close(fd) == 0);
+    for (int sample = 0; sample < (verify ? 1 : SMP_SAMPLES); sample++) {
+        for (int n = 1; n <= cpus; n *= 2) {
+            if (verify && n != cpus) continue;
+            for (int i = 0; i < n; i++) {
+                int fd = file(i, verify ? O_RDONLY : (O_CREAT | O_RDWR));
+                pattern(i, verify ? writes : 0);
+                if (!verify) CHECK(pwrite(fd, data, chunk, 0) == chunk && fsync(fd) == 0);
+                CHECK(pread(fd, buf, chunk, 0) == chunk && !memcmp(data, buf, chunk));
+                CHECK(close(fd) == 0);
+            }
+            if (!verify)
+                for (enum phase phase = protect; phase <= mixed; phase++) run(n, phase);
         }
-        if (!verify)
-            for (enum phase phase = protect; phase <= mixed; phase++) run(n, phase);
     }
 #ifndef ALLOW_SERIAL_BASELINE
     if (!verify && argc == 2 && cpus > 1) {
