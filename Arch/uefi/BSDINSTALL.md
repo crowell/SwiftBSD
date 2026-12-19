@@ -221,7 +221,9 @@ and mouse on Q35 with **Force PS/2 controller** off. Leave USB enabled.
 Either **VGA** or **virtio-vga** supplies a GOP display. On UTM firmware
 starting at 800×600 the loader prefers 1024×768 so Xorg can map the
 entire display in whole pages. If no aligned mode is available the
-keyboard can still drive the text console.
+keyboard can still drive the text console. The tablet and captured mouse
+share one pointer position in Xorg. USB sharing is unnecessary for
+these built-in input devices.
 
 If an older loader stops at a message asking for PS/2 or COM1, power
 off, enable **Edit → QEMU → Tweaks → Force PS/2 controller** and start
@@ -410,7 +412,7 @@ python3 -B Tools/distribution/utm_upgrade.py "$vm" --backup-tag startx1 --resume
 ```
 
 Both upgrade tools recognize the original `51b3d85`, `b891927`,
-`1b0c174` and `d79541c` console loaders. For a different trusted previous build,
+`1b0c174`, `d79541c` and `c05cfe6` console loaders. For a different trusted previous build,
 provide its EFI file with `--previous-app`. For another upgrade or to
 keep a separate UTM machine, use the copy workflow below.
 

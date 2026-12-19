@@ -65,7 +65,57 @@ def ready(c, check, label, *, painting=False):
     raise TimeoutError(f"waiting for {label}")
 
 
-def exercise(c, fs, capture, repeat):
+def usb_pointers(c):
+    session = c.session
+    devices = session.send("query-mice")
+    if len(devices) != 2 or {d["absolute"] for d in devices} != {True, False}:
+        raise RuntimeError(f"Expected USB tablet and mouse, got {devices}")
+
+    def select(absolute):
+        device = next(d for d in devices if d["absolute"] == absolute)
+        session.send("human-monitor-command", **{"command-line": f"mouse_set {device['index']}"})
+        if not any(d["current"] and d["absolute"] == absolute for d in session.send("query-mice")):
+            raise RuntimeError(f"Failed to select {device['name']}")
+
+    def pointer(kind, x, y, button):
+        events = [dict(type=kind, data=dict(axis="x", value=x)),
+                  dict(type=kind, data=dict(axis="y", value=y)),
+                  dict(type="btn", data=dict(button="left", down=button))]
+        session.send("input-send-event", events=events)
+        time.sleep(.12)
+
+    # Run an ordinary FreeBSD X client under the window manager. Return to
+    # the same tablet location after relative motion without touching an edge.
+    width, height, _ = scanout(session)
+    c.run("xev -name SwiftBSDPointer -geometry 490x340+75+65 -event mouse & probe=$!")
+    ready(c, lambda tree: b'"SwiftBSDPointer"' in tree, "xev")
+    select(True)
+    x, y = 290 * 32768 // width, 232 * 32768 // height
+    start = len(c.log)
+    pointer("abs", x, y, False)
+    if not c.until(b"MotionNotify event", start, timeout=12):
+        raise RuntimeError("Missing USB tablet motion in Xorg")
+    for absolute, dx in ((True, 0), (False, 32), (True, 0)):
+        select(absolute)
+        start = len(c.log)
+        for down in (True, False):
+            if absolute:
+                pointer("abs", x, y, down)
+            else:
+                pointer("rel", dx if down else 0, 0, down)
+        if not c.until(b"ButtonRelease event", start, timeout=12):
+            raise RuntimeError("Missing button release in Xorg")
+        if not c.until(b"same_screen", c.log.index(b"ButtonRelease event", start), timeout=5):
+            raise RuntimeError("Incomplete xev event")
+        events = c.log[start:]
+        match = re.search(rb"ButtonPress event.*?ButtonRelease event.*?root:\((\d+),(\d+)\)", events, re.S)
+        if not match or abs(int(match[1]) - (290 + dx)) > 2 or abs(int(match[2]) - 232) > 2:
+            raise RuntimeError(f"Incorrect pointer location or missing click: {events!r}")
+    c.run('kill "$probe"')
+    print("PASS Xorg USB tablet, captured mouse and tablet resynchronization", flush=True)
+
+
+def exercise(c, fs, capture, repeat, pointers):
     session = c.session
     c.until(b"login: ")
     if f" on / ({fs}, read/write)".encode() not in c.log or b"SwiftBSD |" not in c.log:
@@ -81,7 +131,7 @@ def exercise(c, fs, capture, repeat):
     check_packages(c)
     if repeat:
         launch(c, None)
-    launch(c, capture)
+    launch(c, capture, pointers)
     c.send("sync && /sbin/reboot -pq")
     c.until(b"System halted")
     if session.guest.wait(timeout=30):
@@ -89,7 +139,7 @@ def exercise(c, fs, capture, repeat):
     print("PASS shutdown")
 
 
-def launch(c, capture):
+def launch(c, capture, pointers=False):
     session = c.session
     # Leave a UART shell for independent observations. X and the session
     # see precisely the arguments and environment of a normal login.
@@ -105,6 +155,8 @@ def launch(c, capture):
 
     ready(c, desktop, "Xfce desktop", painting=True)
     print(f"PASS stock Xfce desktop after {time.monotonic() - started:.2f}s", flush=True)
+    if pointers:
+        usb_pointers(c)
     # Use Xfce's standard shortcut. The terminal must inherit the session
     # bus, own focus and have spawned its shell before we type.
     session.send("send-key", keys=[dict(type="qcode", data=k) for k in ("ctrl", "alt", "t")],
@@ -165,7 +217,7 @@ def test(args):
             session.deadline = start + (1800 if args.repeat else 1000)
         c = Console(session, reader, sender, start)
         try:
-            exercise(c, args.fs, args.capture, args.repeat)
+            exercise(c, args.fs, args.capture, args.repeat, args.usb)
         except (RuntimeError, TimeoutError, OSError):
             print(c.log[-4000:].decode("utf-8", "replace"), file=sys.stderr)
             # A failed X client can leave a runnable shell even if the
