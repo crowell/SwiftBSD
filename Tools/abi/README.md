@@ -270,6 +270,33 @@ exit. Logs including the terminal escape sequences go to
 `.build/reference/top-<arch>-{freebsd,swiftbsd}.log`. Use `--log-dir` for a
 separate run or `--only swiftbsd` for a single-kernel smoke test.
 
+To compare the [sysctl(8) inventories](sysctls.py), build the single-user
+kernels and base images and run the following commands. Omit `--fetch`
+with cached release media.
+
+```sh
+make .build/base.elf .build/base.img
+make -f Arch/x86_64/Makefile .build/x86_64/Full.img .build/x86_64/base.img
+python3 -B Tools/abi/sysctls.py --arch amd64 --fetch
+python3 -B Tools/abi/sysctls.py --arch arm64 --fetch
+```
+
+Each pair of isolated guests runs the same release `/sbin/sysctl`, verified
+by SHA-256. The default uses one CPU and TCG. Set `--cpus` for up to four
+CPUs. The runner checks global and subtree walks, direct lookups, types,
+formats, descriptions, usage errors and an unknown name. Both page-size
+queries must report 4096, including `vm.stats.vm.v_page_size` used by htop.
+
+The serial logs and `-aN` name lists go to `.build/reference/` or
+`--log-dir`. The `sysctls-<arch>.tsv` comparison lists each enumerated
+name and its `-at` type in each guest. A blank means the type was absent
+from that walk. The script also probes optional names directly. Inventory
+differences are informational. Counts include interior nodes, devices and
+allocator statistics that vary with the kernel and hardware. Plain `-a`
+skips some entries and includes multiline values. To repeat a comparison
+after a kernel change, pass `--reference-log` with the matching
+`sysctls-<arch>-freebsd.log`. Use `--only swiftbsd` for a smoke test.
+
 The [socket path probe](../../Tests/socketpaths.c) runs in the IPC suite with
 AF_LOCAL enabled. It compares listener and accepted socket flags, short
 address buffers, directory-relative names, peer close and SIGPIPE behavior
