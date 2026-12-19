@@ -329,41 +329,65 @@ struct ZFSIntent {
     #endif
     private var regionCount = 0
 
-    private mutating func include(_ slab: Int, shift: UInt64, excluding used: InlineArray<1024, Bool>) {
+    private mutating func include(_ slab: Int, shift: UInt64, excluding used: InlineArray<1024, Bool>,
+                                  log: UInt16) {
         let count = 1 << (shift - 24)
+        let grouping = max(0, Int(shift) - 28)
         for i in stride(from: count - 1, through: 0, by: -1) where !used[i] {
+            if log & (1 << (i >> grouping)) != 0 { continue }
             if regionCount == regions.count { break }
             regions[regionCount] = UInt32(slab * count + i)
             regionCount += 1
         }
     }
-    // In the log spacemap each double-word extent uses 512-byte units
-    // relative to its vdev. Rule out every touched metaslab, even for a
-    // free, and reject unrecognized or incomplete extent encodings.
-    private static func exclude(_ candidates: inout InlineArray<16384, Bool>, log: ZFSNode,
-                                on disk: ZFSVdev, cache: inout ZFSCache, read: ZFSRead) -> Bool {
+
+    // The log spacemap is global, with SM2 offsets in 512-byte units.
+    // Track allocations AND frees. One bit excludes one 16 MiB region
+    // through msShift 28. Larger slabs conservatively group adjacent
+    // regions so scratch space stays bounded even on large vdevs.
+    struct LogRegions {
+        private var masks = InlineArray<16384, UInt16>(repeating: 0)
+        var count: Int { masks.count }
+        subscript(_ slab: Int) -> UInt16 { masks[slab] }
+
+        mutating func exclude(_ words: Span<UInt8>, msShift: UInt64, sectors: UInt64) -> Bool {
+            guard (24...34).contains(msShift), words.count % 8 == 0 else { return false }
+            let shift = msShift - 9
+            let bitShift = max(shift - 4, 15)
+            let lowMask = (UInt64(1) << shift) - 1
+            var i = 0
+            while i < words.count {
+                let word = words.zfs64(i)
+                i += 8
+                if word >> 62 == 2 { continue } // SM_DEBUG
+                guard word >> 62 == 3, word & 0xff_ffff == 0, i < words.count else { return false }
+                let start = words.zfs64(i) & 0x7fff_ffff_ffff_ffff
+                let size = ((word >> 24) & 0xf_ffff_ffff) + 1
+                i += 8
+                guard start < sectors, size <= sectors - start else { return false }
+                let end = start + size - 1
+                let first = start >> shift, last = end >> shift
+                guard last < masks.count else { return false }
+                for slab in first...last {
+                    let lo = slab == first ? (start & lowMask) >> bitShift : 0
+                    let hi = slab == last ? (end & lowMask) >> bitShift : 15
+                    masks[Int(slab)] |= (UInt16.max << lo) & (UInt16.max >> (15 - hi))
+                }
+            }
+            return true
+        }
+    }
+
+    private static func exclude(_ logs: inout LogRegions, log: ZFSNode, on disk: ZFSVdev,
+                                cache: inout ZFSCache, read: ZFSRead) -> Bool {
         guard log.type == 8, log.raw[4] == 7, log.bonusSize >= 24,
               log.blockSize > 0, log.lastBlock == 0 else { return false }
         let length = log.raw.span.zfs64(log.bonus + 8)
         var block = ZFSBuffer(repeating: 0)
-        guard length <= UInt64(log.blockSize), length % 8 == 0,
+        guard length <= UInt64(log.blockSize),
               log.load(0, on: disk, into: &block, cache: &cache, read: read) else { return false }
-        var i = 0
-        while i < Int(length) {
-            let word = block.span.zfs64(i)
-            i += 8
-            if word >> 62 == 2 { continue } // SM_DEBUG
-            guard word >> 62 == 3, word & 0xff_ffff == 0, i < Int(length) else { return false }
-            let start = block.span.zfs64(i) & 0x7fff_ffff_ffff_ffff
-            let size = ((word >> 24) & 0xf_ffff_ffff) + 1
-            guard start < disk.allocationSectors, size <= disk.allocationSectors - start else { return false }
-            let first = start >> (disk.msShift - 9)
-            let last = (start + size - 1) >> (disk.msShift - 9)
-            guard last < candidates.count else { return false }
-            for n in Int(first)...Int(last) { candidates[n] = false }
-            i += 8
-        }
-        return true
+        return logs.exclude(block.span.extracting(0..<Int(length)), msShift: disk.msShift,
+                            sectors: disk.allocationSectors)
     }
 
     // A populated metaslab can still contain completely untouched 16 MiB
@@ -429,42 +453,58 @@ struct ZFSIntent {
               maps.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return false }
         let shift = disk.msShift - 9
         let slabs = disk.allocationSectors >> shift
-        var candidates = InlineArray<16384, Bool>(repeating: false)
-        guard slabs >= 2, slabs <= UInt64(maps.blockSize / 8), slabs <= candidates.count else { return false }
-        for i in 1..<Int(slabs) {
-            candidates[i] = UInt64(i) != head >> shift
-        }
+        var logs = LogRegions()
+        guard slabs >= 2, slabs <= UInt64(maps.blockSize / 8), slabs <= logs.count else { return false }
+        let headSlab = Int(head >> shift)
         guard zap.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return false }
         for i in stride(from: 64, to: zap.blockSize, by: 64) where buf[i + 14] != 0 {
             guard let log = mos.object(buf.span.zfs64(i), on: disk, cache: &cache, read: read),
-                  Self.exclude(&candidates, log: log, on: disk, cache: &cache, read: read) else { return false }
+                  Self.exclude(&logs, log: log, on: disk, cache: &cache, read: read) else { return false }
         }
         guard maps.load(0, on: disk, into: &buf, cache: &cache, read: read) else { return false }
         let order = stride(from: Int(slabs) - 1, through: 1, by: -1)
         // Existing chains start at the *start* of the highest empty
         // metaslab. Keep this deterministic prefix for older disks.
         let parts = 1 << (disk.msShift - 24)
-        for i in order where candidates[i] && buf.span.zfs64(i * 8) == 0 {
+        for i in order where i != headSlab && logs[i] == 0 && buf.span.zfs64(i * 8) == 0 {
             for part in 0..<parts {
                 if regionCount == regions.count { return true }
                 regions[regionCount] = UInt32(i * parts + part)
                 regionCount += 1
             }
         }
-        if regionCount > 0 { return true }
-        // Otherwise try regions untouched by the allocations and frees
-        // in the complete one-word map of each eligible metaslab.
+        // Older images use only whole pristine slabs if any exist.
+        // Otherwise they start with partial slabs having no logged
+        // extents. Keep both possible prefixes in exactly that order
+        // before considering any slab touched by the log spacemap.
+        let whole = regionCount
         var words = ZFSBuffer(repeating: 0)
-        for i in order where candidates[i] {
-            guard let map = mos.object(buf.span.zfs64(i * 8), on: disk, cache: &cache, read: read),
-                  map.type == 8, map.raw[4] == 7, map.bonusSize >= 24 else { return regionCount >= 512 }
-            let length = map.raw.span.zfs64(map.bonus + 8)
-            if map.lastBlock != 0 || length == 0 || length > map.blockSize { continue }
-            guard map.load(0, on: disk, into: &words, cache: &cache, read: read) else { return regionCount >= 512 }
-            if let touched = Self.touchedRegions(words.span.extracting(0..<Int(length)), msShift: disk.msShift,
-                                                  ashift: disk.ashift, allocated: map.raw.span.zfs64(map.bonus + 16)) {
-                include(i, shift: disk.msShift, excluding: touched)
-                if regionCount == regions.count { break }
+        for pass in 0..<2 {
+            let logged = pass == 1
+            for i in order where i != headSlab && (logs[i] != 0) == logged {
+                if logs[i] == .max { continue }
+                let id = buf.span.zfs64(i * 8)
+                let touched: InlineArray<1024, Bool>
+                if id == 0 {
+                    if !logged { continue } // Already included above.
+                    touched = InlineArray(repeating: false)
+                } else {
+                    guard let map = mos.object(id, on: disk, cache: &cache, read: read) else { return false }
+                    guard map.type == 8, map.raw[4] == 7, map.bonusSize >= 24 else {
+                        if !logged && whole == 0 { return false }
+                        continue
+                    }
+                    let length = map.raw.span.zfs64(map.bonus + 8)
+                    if map.lastBlock != 0 || length == 0 || length > map.blockSize { continue }
+                    guard map.load(0, on: disk, into: &words, cache: &cache, read: read) else { return false }
+                    guard let decoded = Self.touchedRegions(words.span.extracting(0..<Int(length)),
+                                                           msShift: disk.msShift, ashift: disk.ashift,
+                                                           allocated: map.raw.span.zfs64(map.bonus + 16))
+                        else { continue }
+                    touched = decoded
+                }
+                include(i, shift: disk.msShift, excluding: touched, log: logs[i])
+                if regionCount == regions.count { return true }
             }
         }
         return regionCount > 0

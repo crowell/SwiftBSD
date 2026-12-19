@@ -103,6 +103,31 @@ struct ZFSTests {
         precondition(region(words(0), allocated: 0) == nil)
         precondition(region(words(3 << 62), allocated: 0) == nil)
         precondition(region([0, 0, 0], allocated: 0) == nil)
+
+        // Pending two-word extents are absolute 512-byte sectors. Both
+        // ends of a cross-boundary range must be excluded, even for frees.
+        let sm2 = UInt64(3) << 62
+        let free = UInt64(1) << 63
+        let slab = UInt64(1) << 19
+        var logs = ZFSIntent.LogRegions()
+        precondition(logs.exclude(words(2 << 62, sm2, slab + 32768).span, msShift: 28, sectors: slab * 6))
+        precondition(logs[0] == 0 && logs[1] == 2)
+        precondition(logs.exclude(words(sm2 | (1 << 24), free | (2 * slab - 1)).span,
+                                  msShift: 28, sectors: slab * 6))
+        precondition(logs[1] == 0x8002 && logs[2] == 1)
+        let run = (slab + 1) << 24
+        precondition(logs.exclude(words(sm2 | run, 3 * slab - 1).span, msShift: 28, sectors: slab * 6))
+        precondition(logs[2] == 0x8001 && logs[3] == .max && logs[4] == 1 && logs[5] == 0)
+        // A 512 MiB metaslab conservatively groups each pair of regions.
+        var grouped = ZFSIntent.LogRegions()
+        precondition(grouped.exclude(words(sm2 | (1 << 24), 65535).span,
+                                     msShift: 29, sectors: 2 * slab))
+        precondition(grouped[0] == 3)
+        for invalid in [words(0), words(sm2), words(sm2 | 1, 0),
+                        words(sm2 | (1 << 24), slab - 1), [1, 2, 3]] {
+            var rejected = ZFSIntent.LogRegions()
+            precondition(!rejected.exclude(invalid.span, msShift: 28, sectors: slab))
+        }
     }
 
     private static func compression() {
