@@ -154,6 +154,38 @@ enum BaseImage {
         }
     }
 
+    // A boot-CPU snapshot for bounded AP pread. The image is populated once
+    // at boot and no syscall can replace these physical bytes. Workers use
+    // the validated payload range without touching mutable inode tables.
+    struct WorkerPayload {
+        let offset: Int
+        let count: Int
+    }
+
+    static func workerPayload(_ index: Int) -> WorkerPayload? {
+        #if FULL_BASE && !NATIVE_DISK
+        return Platform.withBase { image in
+            guard let header = Header(image), let entry = Entry(image, header, index),
+                  entry.metadata.mode & 0o170000 == 0o100000 else { return nil }
+            return WorkerPayload(offset: entry.payload.lowerBound, count: entry.payload.count)
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    static func workerContents<T>(_ payload: WorkerPayload, _ body: (Span<UInt8>) -> T) -> T? {
+        #if FULL_BASE && !NATIVE_DISK
+        return Platform.withBase { image in
+            guard payload.offset >= 0, payload.count >= 0, payload.offset <= image.count,
+                  payload.count <= image.count - payload.offset else { return nil }
+            return body(image.extracting(payload.offset..<(payload.offset + payload.count)))
+        }
+        #else
+        return nil
+        #endif
+    }
+
     static func visit(_ dir: Int, _ body: (Span<UInt8>, Int) -> Bool) {
         Platform.withBase { image in
             guard let header = Header(image), let directory = Entry(image, header, dir) else { return }

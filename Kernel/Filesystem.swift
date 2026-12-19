@@ -2817,6 +2817,24 @@ struct Filesystem {
     var descriptorLimit = DescriptorCapacity.perProcess
     var fileGroup: UInt64 = 0 // RFPROC peer slots including self, zero for private
 
+    // Called only by the boot CPU before it submits an SMP round. The fd,
+    // open description, rights and backing vnode cannot change until every
+    // worker has joined: workers return all mutating syscalls to this CPU.
+    // Keep native UFS/ZFS files on the serialized path, including base-image
+    // entries that a native root has replaced with mutable file contents.
+    func workerImmutablePread(_ rawFD: UInt64) -> BaseImage.WorkerPayload? {
+        #if FULL_BASE && !NATIVE_DISK
+        guard !capabilityMode, !hasLimits, rawFD < UInt64(descriptors.count),
+              let handle = descriptors[Int(rawFD)],
+              let file = Table.file(handle.slot), file.readable, !file.stream,
+              case .base(let index) = file.node
+        else { return nil }
+        return BaseImage.workerPayload(index)
+        #else
+        return nil
+        #endif
+    }
+
     // FreeBSD vn_rlimit_fsizex clips a crossing write. Only a nonempty
     // write starting at or beyond the process limit generates SIGXFSZ.
     // Keep the signal distinct from EFBIG due to filesystem capacity.
