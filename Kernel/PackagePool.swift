@@ -75,6 +75,9 @@ struct PackagePool {
         if destination == start { return }
         let size = files[index].size
         let n = Self.count(size)
+        #if hasFeature(Embedded)
+        if n != 0 && files[index].pinned(index) { UserSpace.quiesceFileViews(from: start, blocks: n) }
+        #endif
         #if NATIVE_DISK
         if NativeDesktop.active {
             relocate(index, from: start, to: destination, count: n)

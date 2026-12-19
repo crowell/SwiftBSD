@@ -39,6 +39,46 @@ extension SMP {
     // mappings after a handoff until it has invalidated stale entries.
     nonisolated(unsafe) private static var lastCPU: UInt64 = 0
 
+    // A CPU leaves its private translation root and relinquishes its
+    // reservation BEFORE queuing for Giant. Thus a VM writer can wait for
+    // just its readers, even if they all trap while the writer holds Giant.
+    // No reader can re-enter until it takes Giant and reserves again.
+    nonisolated(unsafe) private static var versions = ProcessSlots<UInt64>(repeating: 0)
+
+    static func version(_ slot: Int) -> UInt64 { unsafe versions[slot] }
+
+    static func reserveUser(_ cpu: Int, _ identity: Identity, vm: Int) {
+        requireGiant()
+        scheduler { $0.reserve(cpu, identity, vm: vm) }
+    }
+
+    static func returned(_ cpu: Int, _ identity: Identity, vm: Int) {
+        requireUnlocked()
+        scheduler { state in
+            precondition(state.owners[cpu] == identity && state.vmSlots[cpu] == vm)
+            state.active[vm] &= ~(1 << cpu)
+            state.mask &= ~(1 << cpu)
+            state.owners[cpu] = nil
+            state.vmSlots[cpu] = -1
+        }
+    }
+
+    static func quiesce(_ vm: Int) {
+        guard count > 1 else { return }
+        requireGiant()
+        unsafe versions[vm] &+= 1
+        while activeCPUs(vm) != 0 { smp_relax() }
+    }
+
+    static func enterScheduler() {
+        take(.giant)
+        let cpu = smp_cpu_id()
+        // Secondary CPUs switch to private roots before touching user
+        // aliases. CPU 0 may reuse the boot root without a root switch.
+        if cpu == 0 && (unsafe lastCPU) != cpu { UserSpace.refreshWindow() }
+        unsafe lastCPU = cpu
+    }
+
     static func acquireKernel() {
         // An outstanding user round holds a lease on translations and
         // immutable snapshots. Only the joining CPU can close the round.

@@ -144,6 +144,32 @@ enum AddressSpaceChecks {
         else { Console.failure("SMP VM stale translation after handoff") }
     }
 
+    // Keep a real translation lease on CPU 0. A writer in a different
+    // VM must be able to take Giant, change PTEs and return independently.
+    private static func independent(_ seed: UInt64) {
+        let owner = SMP.Identity(process: 1, slot: 0, generation: seed)
+        let version = SMP.version(0)
+        SMP.reserveUser(0, owner, vm: 0)
+        SMP.releaseKernel()
+        smp_submit(1, { _, _, _, _ in
+            SMP.enterScheduler()
+            defer { SMP.releaseKernel() }
+            let child = AddressSpaceChecks.slot(1)
+            UserSpace.activate(child)
+            guard SMP.activeCPUs(0) == 1, SMP.activeCPUs(child) == 0,
+                  UserSpace.change(AddressSpaceChecks.data, AddressSpaceChecks.page, 1),
+                  UserSpace.change(AddressSpaceChecks.data, AddressSpaceChecks.page, 3)
+            else { return 0 }
+            return 1
+        }, 0, 0, 0, 0)
+        let ok = smp_join(1)
+        SMP.returned(0, owner, vm: 0)
+        SMP.acquireKernel()
+        guard ok == 1 && SMP.version(0) == version && SMP.activeCPUs(0) == 0 else {
+            Console.failure("unrelated VM blocked")
+        }
+    }
+
     private static func readers(_ seed: UInt64, rotate: Int, shared: Bool) {
         let n = Int(SMP.count), mask = UInt8((1 << n) - 1)
         var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
@@ -194,7 +220,10 @@ enum AddressSpaceChecks {
             for cpu in 1..<n where !UserSpace.clone(into: slot(Int(cpu))) {
                 Console.failure("SMP VM clone")
             }
-            if n > 1 { handoff(seed) }
+            if n > 1 {
+                handoff(seed)
+                independent(seed)
+            }
             SMP.releaseKernel()
             for cpu in 1..<n {
                 smp_submit(cpu, { id, seed, _, _ in AddressSpaceChecks.split(id, seed) }, cpu, seed, 0, 0)

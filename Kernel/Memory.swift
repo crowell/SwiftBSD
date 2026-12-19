@@ -1406,6 +1406,7 @@ enum UserSpace {
         switchSparse(next, active: true, in: window.sparse)
         #endif
         RAM.set(window.metadata, next)
+        RAM.set(window.metadata + 24, UInt64(index))
         #if arch(arm64)
         RAM.set(window.metadata + 8, guardBase(index))
         #endif
@@ -1520,7 +1521,7 @@ enum UserSpace {
     // alias and protection paths. Any failed commit unwinds empty pairs.
     static func installExtended(_ address: UInt64, _ count: UInt64, _ prot: UInt64,
                                 guardOnly: Bool = false) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         guard address >= AnonymousMemory.extendedStart && address < AnonymousMemory.extendedEnd,
               address & mask == 0, count > 0, count <= AnonymousMemory.extendedEnd - address,
               !guardOnly || prot == 0 else { return false }
@@ -1618,7 +1619,7 @@ enum UserSpace {
     }
 
     static func prepareSparse(_ range: Range<UInt64>, pageInSwap: Bool = true) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         let list = sparseList(leaves)
         let first = range.lowerBound & ~(block - 1)
         var needed: UInt64 = 0
@@ -1669,7 +1670,7 @@ enum UserSpace {
     // leaf tables, even when the reservation spans gigabytes. Only private
     // anonymous pages can be committed in this arena.
     static func hideSparse(_ range: Range<UInt64>) {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         let list = sparseList(leaves)
         for i in 0..<sparseSlots {
             let start = RAM.get(list + i * 8)
@@ -1690,7 +1691,7 @@ enum UserSpace {
     // its slice and any adjacent reservations intact. Empty tables return
     // to this process's pool, with both views detached before reuse.
     static func resetSparse(_ range: Range<UInt64>) -> UInt64 {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         var removed: UInt64 = 0
         let list = sparseList(leaves)
         for i in 0..<sparseSlots {
@@ -1992,6 +1993,7 @@ enum UserSpace {
 
         func map(_ address: UInt64, start: Int, count n: Int, prot: UInt64,
                  writable: Bool, shared: Bool) -> Bool {
+            UserSpace.changingTranslations()
             guard start >= 0, n > 0, n <= count - start, shared || n <= free,
                   prot == 0 || prot == 1 || prot == 3 && (!shared || writable),
                   mappingLimit(address, UInt64(n) * page, replacing: false) != nil else { return false }
@@ -2073,6 +2075,25 @@ enum UserSpace {
     }
 
     #if XFCE
+    // Complete outstanding user accesses before memmove touches any
+    // byte of a mapped extent. Giant prevents a new alias during the move.
+    static func quiesceFileViews(from first: Int, blocks: Int) {
+        guard SMP.count > 1 else { return }
+        let start = PackagePayload.base + UInt64(DataVolume.offset(DataVolume.fileCount + first))
+        let limit = start + UInt64(blocks * DataVolume.slotBytes)
+        for vm in 0..<Int(pidMax) where SMP.activeCPUs(vm) != 0 {
+            let table = base(vm)
+            for i in 0..<pageCount(table) {
+                let old = RAM.get(table + i * 8 + tableBytes)
+                let pa = old & addressMask
+                if old & external != 0 && pa >= start && pa < limit {
+                    SMP.quiesce(vm)
+                    break
+                }
+            }
+        }
+    }
+
     // The cache holds contiguous runs. Growing a mapped file can require
     // moving its bytes, even when plenty of free blocks remain elsewhere.
     // Walk every live alias once, including children with inactive tables.
@@ -2141,6 +2162,7 @@ enum UserSpace {
                 let old = RAM.get(leaf + tableBytes)
                 let pa = old & addressMask
                 guard privateFile(old), pa >= start, pa < end else { continue }
+                SMP.quiesce(Int(process))
                 precondition(accountFile(old, adding: false))
                 let fresh = acquire()
                 RAM.copy(from: pa, to: fresh, count: page)
@@ -2157,6 +2179,7 @@ enum UserSpace {
     // copying. Movable cache extents and partial tails never enter here.
     static func mapPrivateFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64,
                                size: UInt64, protection: UInt64) -> Bool {
+        changingTranslations()
         #if XFCE
         guard index < DataVolume.inlineEnd else { return false }
         #endif
@@ -2203,6 +2226,7 @@ enum UserSpace {
 
     static func mapFile(_ index: Int, address: UInt64, offset: UInt64, length: UInt64, size: UInt64,
                         protection: UInt64, writable: Bool, volatile: Bool) -> Bool {
+        changingTranslations()
         let capacity: Int
         if index >= 0 && index < DataVolume.fileCount {
             #if XFCE
@@ -2263,6 +2287,7 @@ enum UserSpace {
     }
 
     static func detachShared(_ address: UInt64, length: UInt64) {
+        changingTranslations()
         // Only reached for a live, complete attachment. Ordinary munmap
         // cannot punch holes in it or replace it with private mappings.
         for i in 0..<(length / page) {
@@ -2284,6 +2309,7 @@ enum UserSpace {
     private static let videoWrite = UserPage.inaccessible
 
     static func installFramebuffer(_ address: UInt64, _ mapping: Framebuffer.Mapping) -> Bool {
+        changingTranslations()
         guard let limit = mappingLimit(address, mapping.count, replacing: false) else { return false }
         let tag = video | (mapping.writable ? videoWrite : 0)
         var va = address
@@ -2375,6 +2401,7 @@ enum UserSpace {
         for index in 0..<Int(pidMax) {
             let table = base(index)
             guard hasTables(table) else { continue }
+            SMP.quiesce(index)
             for i in (AnonymousMemory.lowerBound / page)..<pageCount(table) {
                 if table == leaves && replaced.contains(i * page) { continue }
                 pageOut(table + i * 8)
@@ -2410,7 +2437,24 @@ enum UserSpace {
             guard free >= SwapDevice.used + (force ? 0 : 2) else { return .error(12) }
             for i in 2..<SwapDevice.blocks {
                 let leaf = SwapDevice.owner(i)
-                if leaf != 0 { pageIn(leaf, swapStart + UInt64(i) * page) }
+                if leaf != 0 {
+                    if SMP.count > 1 {
+                        // Swap slots retain a leaf pointer. Find its owner
+                        // before copying the last bytes out of the slot.
+                        for vm in 0..<Int(pidMax) where SMP.activeCPUs(vm) != 0 {
+                            let table = base(vm)
+                            if leaf >= table && leaf - table < tableBytes { SMP.quiesce(vm) }
+                            #if XFCE && PACKAGES
+                            if leaf >= pairStart && leaf < pairPool {
+                                eachPair(table) { pair, _ in
+                                    if leaf >= pair && leaf - pair < page { SMP.quiesce(vm) }
+                                }
+                            }
+                            #endif
+                        }
+                    }
+                    pageIn(leaf, swapStart + UInt64(i) * page)
+                }
             }
         }
         SwapDevice.enable(enabling)
@@ -2504,6 +2548,12 @@ enum UserSpace {
         if table == leaves { flush_tlb() }
     }
 
+    // Retire only translations of the address space being edited.
+    // Every CPU flushes its private window before it acknowledges exit.
+    private static func changingTranslations() {
+        if SMP.count > 1 { SMP.quiesce(Int(RAM.get(installed.metadata + 24))) }
+    }
+
     private static func requireQuiescent(_ index: Int) {
         if SMP.count > 1 {
             SMP.requireGiant()
@@ -2530,6 +2580,7 @@ enum UserSpace {
     // A failed RFSPAWN exec may be retried while still borrowing the
     // parent's address space. Keep the reserved slot until child exit.
     static func resetProcess(_ index: Int) {
+        SMP.quiesce(index)
         requireQuiescent(index)
         precondition(hasTables(base(index)))
         discard(base(index))
@@ -2624,7 +2675,7 @@ enum UserSpace {
     }
 
     static func clone(into index: Int) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         let source = leaves
         let target = base(index)
         precondition(source != target)
@@ -2745,6 +2796,7 @@ enum UserSpace {
 
     #if XFCE && PACKAGES
     static func markCodeCache(_ base: UInt64, _ count: UInt64) {
+        changingTranslations()
         precondition(base & mask == 0 && inTables(base, count))
         var address = base
         while address < base + count {
@@ -2759,7 +2811,7 @@ enum UserSpace {
     }
 
     static func codeFault(_ address: UInt64, writing: Bool) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         guard inTables(address, 1) else { return false }
         let base = address & ~mask
         let leaf = slot(base)
@@ -2776,7 +2828,7 @@ enum UserSpace {
 
     #if XFCE && PACKAGES
     static func faultZeroRead(_ address: UInt64) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         guard inTables(address, 1) else { return false }
         let leaf = slot(address)
         let bits = RAM.get(leaf)
@@ -2798,7 +2850,7 @@ enum UserSpace {
 
     // Retry a store only for a present, logically writable COW page.
     static func splitWrite(_ address: UInt64) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         guard inTables(address, 1) else { return false }
         let leaf = slot(address)
         let bits = RAM.get(leaf)
@@ -2952,6 +3004,7 @@ enum UserSpace {
     static func loadWithUsage(_ image: ELFImage, _ bytes: Span<UInt8>,
                               linker: ELFImage? = nil, library: Span<UInt8>? = nil,
                               stackLimit: UInt64? = nil) -> MemoryUsage? {
+        changingTranslations()
         var memory = MemoryUsage()
         if SMP.count > 1 { SMP.requireGiant() }
         let requested = stackLimit ?? ProcessResources.initialStack
@@ -3096,6 +3149,7 @@ enum UserSpace {
     }
 
     static func reserveGuard(_ address: UInt64, _ count: UInt64) -> Bool {
+        changingTranslations()
         guard let limit = mappingLimit(address, count, replacing: false) else { return false }
         reserve(address, limit, marker: UserPage.guardEntry)
         return true
@@ -3118,6 +3172,7 @@ enum UserSpace {
     // below the mmap arena, so do not relax mmap's address constraints.
     static func resizeBreak(_ address: UInt64, usage: inout MemoryUsage,
                             resources: borrowing ProcessResources, wireFuture: Bool) -> ResultCode {
+        changingTranslations()
         let base = usage.dataBase
         guard base >= page, base < trampoline, base & mask == 0,
               usage.data <= trampoline - base, usage.data & mask == 0 else { return .error(12) }
@@ -3209,7 +3264,7 @@ enum UserSpace {
                                _ data: Span<UInt8>?, replacing: Bool, shared: Bool = false,
                                removed: (UInt64) -> Void = { _ in },
                                outOfMemory: () -> Void = {}) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         var prior: UInt64 = 0
         var refunded = 0
         #if XFCE && PACKAGES
@@ -3494,12 +3549,14 @@ enum UserSpace {
 
     // Only after a successful, quota-checked mmap or shmat.
     static func wireMapped(_ address: UInt64, _ count: UInt64) {
+        changingTranslations()
         precondition(address & mask == 0 && inTables(address, count))
         setLocks(address, (address + count + mask) & ~mask, unlocking: false)
     }
 
     static func lock(_ address: UInt64, _ count: UInt64, limit: UInt64,
                      unlocking: Bool = false) -> ResultCode {
+        changingTranslations()
         let (last, overflow) = address.addingReportingOverflow(count)
         guard !overflow, last <= UInt64.max - mask else { return .error(22) }
         let start = address & ~mask
@@ -3521,6 +3578,7 @@ enum UserSpace {
     }
 
     static func lockAll(unlocking: Bool) {
+        changingTranslations()
         #if XFCE && PACKAGES
         // The low hole stores the leaf tables of high mappings. Resolve
         // COW at their real addresses so both TLB aliases are invalidated.
@@ -3538,6 +3596,7 @@ enum UserSpace {
     }
 
     static func advise(_ address: UInt64, _ count: UInt64, behavior: UInt64) -> ResultCode {
+        changingTranslations()
         // MADV_PROTECT is a process attribute handled in Scheduler.
         guard behavior < 10, (count == 0 && address <= end) || inTables(address, count)
         else { return .error(22) }
@@ -3592,6 +3651,7 @@ enum UserSpace {
     // No frame reservations are needed above the default stack until a
     // process explicitly asks for more space.
     static func resizeStack(from old: UInt64, to new: UInt64, usage: inout MemoryUsage) -> Bool {
+        changingTranslations()
         guard old <= ProcessResources.maximumStack, new <= ProcessResources.maximumStack else { return false }
         let previous = (old + mask) & ~mask
         let next = (new + mask) & ~mask
@@ -3616,7 +3676,7 @@ enum UserSpace {
     static func change(_ address: UInt64, _ count: UInt64, _ prot: UInt64?, stack: Bool = false,
                        failure: (UInt64) -> Void = { _ in }, committed: (UInt64) -> Void = { _ in },
                        removed: (Bool) -> Void = { _ in }) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        changingTranslations()
         #if !XFCE || !PACKAGES
         guard stack || (address < AnonymousMemory.upperBound && count <= AnonymousMemory.upperBound - address)
         else { return false }
@@ -3837,6 +3897,7 @@ enum UserSpace {
     // Keep INHERIT_ZERO with its mapping. A subsequent munmap drops the
     // flag, so a new mapping at the same virtual address inherits normally.
     static func inheritZero(_ va: UInt64, _ count: UInt64) -> Bool {
+        changingTranslations()
         guard va >= AnonymousMemory.lowerBound, va & mask == 0, count > 0,
               accessible(va, count) else { return false }
         #if XFCE || NATIVE_DISK
@@ -3904,6 +3965,7 @@ enum UserSpace {
     // at page boundaries and restores the tracer's address space afterward.
     static func debugWrite(_ va: UInt64, _ count: UInt64,
                            _ body: (inout MutableSpan<UInt8>) -> Void) -> Bool {
+        changingTranslations()
         guard count > 0, count <= page - (va & mask),
               accessible(va, count, reading: true) else { return false }
         let pageVA = va & ~mask
