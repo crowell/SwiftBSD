@@ -99,10 +99,29 @@ if [ ! -e "$conf" ] && [ ! -L "$conf" ]; then
 fi"""
 
 
+# Seed only the local login defaults. All X programs and drivers come
+# from pkg. The same script runs in bsdinstall's chroot and offline in
+# the FreeBSD helper. Never source an existing file in the guest root.
+def x11_defaults():
+    script = ["test -d root", "test ! -L root"]
+    for leaf, mode in ((".xserverrc", "700"), (".xorg.conf", "644"), (".xinitrc", "700")):
+        data = (TOOLS / "desktop/native" / leaf).read_text(encoding="ascii")
+        if "SWIFTBSD_X11" in data or "END" in data.splitlines() or not data.endswith("\n"):
+            raise ValueError(f"Invalid startx configuration file {leaf}")
+        script.append(f"""if [ ! -e root/{leaf} ] && [ ! -L root/{leaf} ]; then
+    cat > root/{leaf} <<'SWIFTBSD_X11'
+{data}SWIFTBSD_X11
+    chmod {mode} root/{leaf}
+    fsync root/{leaf}
+fi""")
+    return "\n".join(script)
+
+
 def plan(arch, fs, app_sha, target="vtbd2", *, desktop=False):
     """A bsdinstall script for our private VM or the media's placeholder."""
     if target not in ("vtbd2", "SWIFTBSD_TARGET"):
         raise ValueError("Unexpected installer target")
+    console = "(cd / || exit 1\n" + CONSOLE_PKG + "\n" + x11_defaults() + "\n)" if not desktop else ""
     return f"""export nonInteractive=YES
 DISTRIBUTIONS="base.txz swift.tar"
 {PLAN[fs].replace('vtbd2', target)}
@@ -123,7 +142,7 @@ cmp /boot/boot1.efi /boot/efi/efi/freebsd/loader.efi
 echo swiftbsd-native > /etc/hostname
 dd if=/dev/zero of=/root/swiftbsd.txt bs=4096 count=1
 chmod 600 /root/swiftbsd.txt
-{'mkdir -p /usr/local' if desktop else '(cd / && ' + CONSOLE_PKG + ')'}
+{'mkdir -p /usr/local' if desktop else console}
 {'install -d -m 700 /data/home /data/.swiftbsd /data/pkgdb /data/cache' if desktop else ''}
 fsync /root/swiftbsd.txt
 echo

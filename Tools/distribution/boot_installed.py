@@ -138,7 +138,7 @@ def standalone(path, expected):
 
 
 def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, network=False, writable=False,
-                 controller="virtio"):
+                 controller="virtio", graphics=False):
     if controller not in ("virtio", "ahci", "nvme"):
         raise ValueError("Unknown disk controller")
     if controller != "virtio" and (arch != "amd64" or not writable):
@@ -152,6 +152,17 @@ def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, networ
     cmd = [qemu, "-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot",
            "-serial", "mon:stdio" if interactive else "stdio", "-m", "3G" if arm else "2560M",
            "-smp", "1", "-accel", accel]
+    if graphics:
+        # Headless validation uses the same devices as an interactive
+        # launch. Leave serial connected for rc and Xorg diagnostics.
+        if interactive:
+            display = cmd.index("-display")
+            del cmd[display:display + 2]
+        if arm:
+            cmd += ["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
+                    "-device", "ramfb"]
+        else:
+            cmd += ["-device", "VGA"]
     if not network:
         cmd += ["-nic", "none"]
     if arm:
@@ -185,6 +196,7 @@ def main():
     parser.add_argument("--arch", required=True, choices=("amd64", "arm64"))
     parser.add_argument("image", type=Path, help="installed SwiftBSD image")
     parser.add_argument("--accel", choices=("hvf", "tcg"), help="match the installed ARM64 kernel")
+    parser.add_argument("--graphics", action="store_true", help="show the local console and enable startx devices")
     parser.add_argument("--network", action="store_true", help="enable QEMU outbound IPv4 with no port forwards")
     parser.add_argument("--writable", action="store_true", help="attach an installed SwiftBSD disk for persistent writes")
     parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"), default="virtio",
@@ -195,7 +207,8 @@ def main():
     args = parser.parse_args()
     qemu, firmware, accel = runtime(args.arch, args.qemu, args.firmware, args.accel)
     cmd = boot_command(args.arch, qemu, firmware, args.image, accel, interactive=True,
-                       network=args.network, writable=args.writable, controller=args.controller)
+                       network=args.network, writable=args.writable, controller=args.controller,
+                       graphics=args.graphics)
     mode = "writable" if args.writable else "read-only"
     net = "outbound IPv4" if args.network else "no network"
     print(f"Starting SwiftBSD with a {mode} disk and {net}. Press Ctrl-A then X to quit.",

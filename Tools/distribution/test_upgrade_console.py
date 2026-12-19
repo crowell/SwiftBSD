@@ -51,7 +51,8 @@ class UpgradeTests(unittest.TestCase):
             for token in (*tool.RELEASE_LOADERS, 'test ! -L loader.efi', tool.digest(b"new loader"), 'fsync "$tmp"'):
                 self.assertLess(script.index(token), move)
             self.assertNotIn("zpool import -f", script)
-            self.assertIn("cd /mnt\n" + tool.installer.CONSOLE_PKG + "\ncd /", script)
+            self.assertIn("cd /mnt\n" + tool.installer.CONSOLE_PKG + "\n" +
+                          tool.installer.x11_defaults() + "\ncd /", script)
             self.assertLess(move, script.index(tool.installer.CONSOLE_PKG))
             self.assertNotIn("/boot/efi/", script)
             finish = "zpool export zroot" if fs == "zfs" else "umount /mnt"
@@ -70,6 +71,32 @@ class UpgradeTests(unittest.TestCase):
         self.assertLess(script.index(tool.digest(b"new")), script.index(prior))
         for release in tool.RELEASE_LOADERS:
             self.assertNotIn(release, script)
+
+    def test_expand_only_small_ufs_copies_and_never_shrink(self):
+        for fs, minimum in (("zfs", 12), ("ufs", 0), ("ufs", 65)):
+            with self.assertRaises(ValueError):
+                tool.expand_copy(self.disk, fs, minimum)
+        self.assertFalse(tool.expand_copy(self.disk, "ufs", None))
+        self.assertEqual(self.disk.read_bytes(), self.data)
+        self.assertTrue(tool.expand_copy(self.disk, "ufs", 12))
+        self.assertFalse(tool.expand_copy(self.disk, "ufs", 12))
+        self.assertFalse(tool.expand_copy(self.disk, "ufs", 8))
+        self.assertEqual(self.disk.stat().st_size, 12 << 30)
+        with self.disk.open("rb") as file:
+            self.assertEqual(file.read(len(self.data)), self.data)
+
+    def test_expand_after_clean_unmount_and_then_recheck(self):
+        path = self.root / "grow.tar"
+        with self.assertRaises(ValueError):
+            tool.payload(path, "zfs", 12 << 30, tool.RELEASE_LOADERS, b"new", grow=True)
+        tool.payload(path, "ufs", 12 << 30, tool.RELEASE_LOADERS, b"new", grow=True)
+        with tarfile.open(path) as archive:
+            script = archive.extractfile("run.sh").read().decode()
+        steps = ["umount /mnt", "fsck_ufs -fn", "gpart backup vtbd2", "gpart recover vtbd2",
+                 "gpart resize -i 2 vtbd2", "growfs -y /dev/vtbd2p2", "fsck_ufs -fn", "REFERENCE-DONE"]
+        position = 0
+        for step in steps:
+            position = script.index(step, position) + len(step)
 
     def test_refuse_existing_or_unsafe_paths(self):
         link = self.root / "link.raw"

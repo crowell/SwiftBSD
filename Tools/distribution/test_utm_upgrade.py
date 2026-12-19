@@ -92,6 +92,15 @@ class UpgradeTests(unittest.TestCase):
         tool.switch(self.bundle)
         self.assertEqual(self.disk.read_bytes(), updated)
 
+    def test_growth_only_on_an_upgrade(self):
+        for restore in (True, False):
+            with self.assertRaisesRegex(ValueError, "requires --app"):
+                tool.switch(self.bundle, min_disk_gib=12, restore=restore)
+        self.upgrade.assert_not_called()
+        tool.switch(self.bundle, app=self.app, min_disk_gib=12)
+        self.assertEqual(self.upgrade.call_args.args[0].min_disk_gib, 12)
+        self.assertEqual(self.other.read_bytes(), self.initial[self.disk.name])
+
     def test_failure_before_publish_and_retry_after_failed_exchange(self):
         with mock.patch.object(tool.console, "upgrade", side_effect=RuntimeError("login failed")):
             with self.assertRaisesRegex(RuntimeError, "login failed"):

@@ -6,6 +6,7 @@ Power off the VM completely before copying. Never use a suspended guest.
 Build with make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1, then run
 
   python3 -B Tools/distribution/upgrade_console.py --fs zfs disk.raw --output new.qcow2
+  python3 -B Tools/distribution/upgrade_console.py --fs ufs --min-disk-gib 12 disk.raw --output larger.qcow2
 
 The 51b3d85, b891927 and 1b0c174 console loaders are recognized automatically.
 Keep any other EFI binary to supply as --previous-app on the next run.
@@ -33,8 +34,9 @@ else:
 BUILD = Path(__file__).resolve().parents[2] / ".build"
 APP = BUILD / "uefi/NativeLogin/EFI/BOOT/BOOTX64.EFI"
 MANIFEST = BUILD / "x86_64/native-login.bin"
-# amd64 FreeBSD 15.2 console installers built at 51b3d85, b891927 and 1b0c174.
+# amd64 FreeBSD 15.2 console installers built at 51b3d85, b891927, 1b0c174 and d79541c.
 RELEASE_LOADERS = (
+    "4b2612eb8bb27b6cd31d8fde7e4b320f902f30110d09c4777e411678e2047ff6",
     "1a7c7c251a0a97e625d803680f3d1dc1536a8f4ebe9999dbb9f18afb55693d16",
     "9650ff5f93294a0c15d8cf7277747afcdae4a4ca2f0a26ab6fe26b0cccdd4850",
     "8b1bb92e6a5e3135d0baff30188cf4e6bb1f9ea3f78a4b30cf71f97c2f1bd529",
@@ -87,9 +89,44 @@ zdb -e -bc zroot
 """
 
 
-def payload(path, fs, size, previous, app):
+# Run on an expanded private raw copy, after checking the previous loader
+# and unmounting the filesystem. Refuse disks containing other partitions.
+UFS_GROW = r"""
+gpart backup vtbd2 > /tmp/gpt
+awk '
+    NR == 1 && $1 == "GPT" { gpt++; next }
+    $1 == 1 && $2 == "efi" { efi++; next }
+    $1 == 2 && $2 == "freebsd-ufs" { ufs++; next }
+    END { exit !(NR == 3 && gpt == 1 && efi == 1 && ufs == 1) }
+' /tmp/gpt
+before="$(diskinfo /dev/vtbd2p2 | awk '{print $3}')"
+gpart recover vtbd2
+gpart resize -i 2 vtbd2
+test "$(diskinfo /dev/vtbd2p2 | awk '{print $3}')" -gt "$before"
+growfs -y /dev/vtbd2p2
+"""
+
+
+def expand_copy(disk, fs, minimum):
+    if minimum is None:
+        return False
+    if fs != "ufs" or not 4 <= minimum <= 64:
+        raise ValueError("--min-disk-gib requires UFS and a size from 4 to 64 GiB")
+    target = minimum << 30
+    if disk.stat().st_size >= target:
+        return False
+    with disk.open("r+b") as file:
+        file.truncate(target)
+    return True
+
+
+def payload(path, fs, size, previous, app, *, grow=False):
     mount = ZFS_MOUNT if fs == "zfs" else UFS_CHECK + "mount -o nosuid,noexec /dev/vtbd2p2 /mnt"
     finish = ZFS_FINISH if fs == "zfs" else "umount /mnt\n" + UFS_CHECK
+    if grow:
+        if fs != "ufs":
+            raise ValueError("Only UFS console copies support expansion")
+        finish += UFS_GROW + UFS_CHECK
     script = f"""set -eu
 test "$(diskinfo /dev/vtbd2 | awk '{{print $3}}')" = "{size}"
 {mount}
@@ -114,6 +151,7 @@ mv -f "$tmp" loader.efi
 cmp /tmp/new.efi loader.efi
 cd /mnt
 {installer.CONSOLE_PKG}
+{installer.x11_defaults()}
 cd /
 sync
 {finish}
@@ -133,7 +171,8 @@ def replace(args, disk, work, previous, app):
     with tempfile.TemporaryDirectory(dir=ref.CACHE) as tmp:
         media = ref.media(cpu, args.fetch, Path(tmp))
     bundle, log = work / "payload.tar", work / "helper.log"
-    payload(bundle, args.fs, disk.stat().st_size, previous, app)
+    grow = expand_copy(disk, args.fs, getattr(args, "min_disk_gib", None))
+    payload(bundle, args.fs, disk.stat().st_size, previous, app, grow=grow)
     cmd = ref.command(cpu, qemu, firmware, media, bundle, accel, memory_mib=3072)
     cmd += ["-drive", f"file={disk},format=raw,if=virtio"]
     print(f"Checking and updating a private copy with FreeBSD 15.2 {cpu} ({accel})", flush=True)
@@ -202,6 +241,8 @@ def main():
     parser.add_argument("image", type=Path, help="powered-off .utm, .qcow2 or .raw source")
     parser.add_argument("--output", type=Path, required=True, help="new .raw or .qcow2 image")
     parser.add_argument("--fs", required=True, choices=("ufs", "zfs"))
+    parser.add_argument("--min-disk-gib", type=int,
+                        help="expand a smaller two-partition UFS copy to this size (4–64 GiB)")
     parser.add_argument("--app", type=Path, default=APP)
     parser.add_argument("--previous-app", type=Path, help="prior trusted EFI if already upgraded")
     parser.add_argument("--manifest", type=Path, default=MANIFEST)

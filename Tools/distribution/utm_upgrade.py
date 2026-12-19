@@ -34,7 +34,7 @@ def record(profile):
     return {"inode": profile["inode"], "sha256": profile["sha256"][-1]}
 
 
-def prepare(bundle, archive, profile, before, app, manifest, previous_app, fetch):
+def prepare(bundle, archive, profile, before, app, manifest, previous_app, fetch, min_disk_gib):
     # Keep the pending disk outside Data. UTM may remove files there that
     # aren't referenced by config.plist when saving its settings.
     with tempfile.TemporaryDirectory(dir=bundle.parent, prefix=".upgrade-") as tmp:
@@ -43,7 +43,7 @@ def prepare(bundle, archive, profile, before, app, manifest, previous_app, fetch
         disk = staged / "alternate.qcow2"
         console.upgrade(argparse.Namespace(
             image=bundle, output=disk, fs="ufs", app=app, manifest=manifest,
-            previous_app=previous_app, fetch=fetch, accel="auto",
+            previous_app=previous_app, fetch=fetch, accel="auto", min_disk_gib=min_disk_gib,
             helper_arch="arm64" if platform.machine() in ("arm64", "aarch64") else "amd64"))
         profiles.require_quit()
         if profiles.signature(bundle, profile["image"]) != before:
@@ -58,13 +58,15 @@ def prepare(bundle, archive, profile, before, app, manifest, previous_app, fetch
 
 
 def switch(bundle, *, app=None, manifest=console.MANIFEST, previous_app=None,
-           fetch=False, restore=False, expect_uuid=None):
+           fetch=False, restore=False, expect_uuid=None, min_disk_gib=None):
     profiles.require_quit()
     bundle = bundle.expanduser().absolute()
     if bundle.suffix.lower() != ".utm" or any(p.suffix.lower() == ".utm" for p in bundle.resolve().parents):
         raise ValueError("Choose a top-level .utm console")
     if app and restore:
         raise ValueError("Choose an upgrade or a restore")
+    if min_disk_gib is not None and not app:
+        raise ValueError("--min-disk-gib requires --app")
     profiles.directory(bundle)
     archive = bundle.with_name(bundle.name + ".console-upgrade")
     fd = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -81,7 +83,7 @@ def switch(bundle, *, app=None, manifest=console.MANIFEST, previous_app=None,
         if expect_uuid and uuid.UUID(current["uuid"]) != uuid.UUID(str(expect_uuid)):
             raise ValueError("This launcher was made for a different UTM machine")
         if app:
-            prepare(bundle, archive, current, before, app, manifest, previous_app, fetch)
+            prepare(bundle, archive, current, before, app, manifest, previous_app, fetch, min_disk_gib)
 
         profiles.directory(archive)
         metadata = console.images.source(archive / "profiles.json")
@@ -121,6 +123,8 @@ def main():
     parser.add_argument("--expect-uuid", type=uuid.UUID, help="refuse a different UTM machine")
     parser.add_argument("--manifest", type=Path, default=console.MANIFEST)
     parser.add_argument("--previous-app", type=Path, help="prior trusted EFI for a custom build")
+    parser.add_argument("--min-disk-gib", type=int,
+                        help="with --app, expand a smaller UFS copy to this size (4–64 GiB)")
     parser.add_argument("--fetch", action="store_true", help="download missing pinned FreeBSD helper media")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--app", type=Path, help="prepare and select a copy with this console EFI")
@@ -129,7 +133,8 @@ def main():
     args = parser.parse_args()
     try:
         switch(args.bundle, app=args.app, manifest=args.manifest, previous_app=args.previous_app,
-               fetch=args.fetch, restore=args.restore, expect_uuid=args.expect_uuid)
+               fetch=args.fetch, restore=args.restore, expect_uuid=args.expect_uuid,
+               min_disk_gib=args.min_disk_gib)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))
     print(f"Selected the {'original' if args.restore else 'upgraded'} disk. Open {args.bundle} in UTM when ready.")

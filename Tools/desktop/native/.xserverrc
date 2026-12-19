@@ -1,0 +1,4 @@
+#!/bin/sh
+# Keep xinit's display number and startx's -auth cookie. Use the free
+# graphics VT and disable Xorg's interval timer on SwiftBSD.
+exec /usr/local/bin/X "$@" vt9 -config "$HOME/.xorg.conf" -dumbSched -nolisten tcp

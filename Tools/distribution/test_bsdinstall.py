@@ -119,6 +119,49 @@ class InstallTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             installer.destination(self.root / "dir,format=raw" / "image")
 
+    def test_startx_devices_same_disk(self):
+        self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
+        for arch, accel in (("amd64", "tcg"), ("arm64", "hvf")):
+            for interactive in (True, False):
+                args = arch, "qemu", self.root, self.output, accel
+                cli = launcher.boot_command(*args, writable=True, interactive=interactive)
+                gui = launcher.boot_command(*args, writable=True, interactive=interactive, graphics=True)
+                self.assertEqual([a for a in cli if str(a).startswith("file=")],
+                                 [a for a in gui if str(a).startswith("file=")])
+                self.assertEqual("-display" in gui, not interactive)
+                self.assertIn("-serial", gui)
+                self.assertIn("-nic", gui)
+                for device in ("VGA", "ramfb", "virtio-keyboard-device", "virtio-tablet-device"):
+                    self.assertNotIn(device, cli)
+                    self.assertEqual(device in gui, (device == "VGA") == (arch == "amd64"))
+
+    def test_startx_defaults_survive_upgrade(self):
+        home = self.root / "root"
+        home.mkdir()
+        script = "set -e\nfsync() { test -s \"$1\"; }\n" + installer.x11_defaults()
+        for arch in ("amd64", "arm64"):
+            for fs in ("ufs", "zfs"):
+                plan = installer.plan(arch, fs, "hash")
+                self.assertIn(installer.x11_defaults(), plan)
+                self.assertNotIn(installer.x11_defaults(), installer.plan(arch, fs, "hash", desktop=True))
+                subprocess.run(["sh", "-n"], input=plan.split("#!/bin/sh", 1)[1].encode(), check=True)
+        subprocess.run(["sh", "-c", script], cwd=self.root, check=True)
+        for leaf in (".xinitrc", ".xserverrc", ".xorg.conf"):
+            self.assertEqual((home / leaf).read_bytes(),
+                             (installer.TOOLS / "desktop/native" / leaf).read_bytes())
+            self.assertEqual((home / leaf).stat().st_mode & 0o777, 0o644 if leaf.endswith("conf") else 0o700)
+        (home / ".xinitrc").write_bytes(b"exec xterm\n")
+        outside = self.root / "outside"
+        (home / ".xserverrc").unlink()
+        (home / ".xserverrc").symlink_to(outside)
+        subprocess.run(["sh", "-c", script], cwd=self.root, check=True)
+        self.assertFalse(outside.exists())
+        self.assertEqual((home / ".xinitrc").read_bytes(), b"exec xterm\n")
+        home.rename(self.root / "elsewhere")
+        home.symlink_to(self.root / "elsewhere")
+        with self.assertRaises(subprocess.CalledProcessError):
+            subprocess.run(["sh", "-c", script], cwd=self.root, check=True)
+
     def test_boot_is_read_only(self):
         self.output.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
         for arch, fs, accel in (("amd64", "ufs", "tcg"), ("arm64", "zfs", "hvf")):
