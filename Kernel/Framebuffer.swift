@@ -59,6 +59,12 @@ enum Framebuffer {
     static var available: Bool { access { $0.attached } }
 
     static func start() {
+        #if GOP && NATIVE_DISK && !XFCE
+        // The EFI text console can draw into modes whose final partial
+        // page must never be mapped into a user process (e.g. 800x600).
+        // Its USB keyboard must remain usable even without /dev/fb0.
+        _ = USBHost.start()
+        #endif
         guard let surface, surface.base != 0, surface.base & 4095 == 0,
               surface.size > 0, surface.size & 4095 == 0 else { return }
         #if GOP
@@ -71,15 +77,21 @@ enum Framebuffer {
             Console.write("Framebuffer unavailable, using serial\n")
             return
         }
-        access { state in
+        let input = access { state in
             state.attached = true
-            if !state.input.start() { Console.write("Framebuffer input incomplete\n") }
+            return state.input.start()
         }
         #if arch(arm64) && NATIVE_DISK && !XFCE
         VideoConsole.start(physical: surface.base, width: Int(surface.width), height: Int(surface.height),
                            stride: Int(surface.stride / 4), flags: 2)
         #endif
         Console.write("FreeBSD /dev/fb0 1024x768 XRGB8888 online\n")
+        #if NATIVE_DISK && !XFCE
+        let keyboard = USBHost.start()
+        #else
+        let keyboard = false
+        #endif
+        if !input && !keyboard { Console.write("Framebuffer input incomplete\n") }
         #endif
     }
 
@@ -144,7 +156,7 @@ enum Framebuffer {
         access { state in
             guard state.owner == nil else { return false }
             #if GOP
-            PS2Controller.mouse(enable: true) { state.scan($0) }
+            if VideoConsole.hasPS2 { PS2Controller.mouse(enable: true) { state.scan($0) } }
             #endif
             state.owner = slot
             return true
@@ -155,7 +167,7 @@ enum Framebuffer {
         access { state in
             if state.owner == slot {
                 #if GOP
-                PS2Controller.mouse(enable: false) { state.scan($0) }
+                if VideoConsole.hasPS2 { PS2Controller.mouse(enable: false) { state.scan($0) } }
                 #endif
                 state.mouse = SystemMouse()
                 state.owner = nil
@@ -167,15 +179,40 @@ enum Framebuffer {
         access { $0.mouse.ioctl(command, address) }
     }
 
-    // Poll the actual QEMU keyboard and pointer. There is no path to the serial
+    #if NATIVE_DISK && !XFCE
+    static func usbKey(_ code: Int, _ down: Bool) {
+        access { state in
+            if state.vt.controller != nil { state.vt.key(code, down: down) }
+            else { VideoConsole.key(code, down: down) }
+        }
+    }
+
+    static func usbPointer(_ event: USBPointer) {
+        guard let surface else { return }
+        access { state in
+            if state.owner != nil {
+                state.mouse.usb(event, width: Int(surface.width), height: Int(surface.height))
+            }
+        }
+    }
+    #endif
+
+    // Poll the attached keyboard and pointer. There is no path to the serial
     // terminal queue, including when a process has both descriptors.
     static func poll() -> Bool {
-        access { state in
-            guard state.attached else { return false }
+        let before = access { $0.vt.count + $0.mouse.count }
+        #if NATIVE_DISK && !XFCE
+        // Completion handlers deliver reports through usbKey/usbPointer,
+        // so release exclusive access to the seat while driving the host.
+        USBHost.poll()
+        #endif
+        guard available else { return false }
+        return access { state in
             #if GOP
+            if !VideoConsole.hasPS2 { return before != state.vt.count + state.mouse.count }
             // The controller has a small FIFO. Drain it even while a
             // foreground program has no reader, without doing port I/O
-            // on every syscall. Explicit console reads also poll directly.
+            // on every syscall.
             if state.vt.controller == nil && state.owner == nil {
                 let now = clock_ticks()
                 guard now &- state.lastKeyPoll >= SystemInfo.frequency / 500 else { return false }
@@ -184,7 +221,6 @@ enum Framebuffer {
             #elseif !(arch(arm64) && NATIVE_DISK && !XFCE)
             guard state.vt.controller != nil || state.owner != nil else { return false }
             #endif
-            let before = state.vt.count + state.mouse.count
             #if GOP
             for _ in 0..<64 {
                 let status = virtio_read8(0x64)
@@ -338,10 +374,10 @@ private struct VideoTerminal {
             if let byte = translation.translate(code, down: down), count < bytes.count { enqueue(byte) }
             return
         }
-        // Translate the extended virtio key codes to set 1 make/break.
+        // Translate the extended virtio and USB key codes to set 1 make/break.
         let scan: UInt8
         switch code {
-        case 1...83, 87, 88: scan = UInt8(code)
+        case 1...83, 86...88: scan = UInt8(code)
         case 96: scan = 0x1c
         case 97: scan = 0x1d
         case 98: scan = 0x35
@@ -349,7 +385,7 @@ private struct VideoTerminal {
         case 102...111:
             let table: InlineArray<10, UInt8> = [71, 72, 73, 75, 77, 79, 80, 81, 82, 83]
             scan = table[code - 102]
-        case 125, 126: scan = UInt8(code - 34)
+        case 125...127: scan = UInt8(code - 34)
         default: return
         }
         guard count <= bytes.count - (code >= 96 ? 2 : 1) else { return }

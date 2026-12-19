@@ -22,7 +22,55 @@ enum UserSpace {
 
 @main
 struct SystemMouseTests {
+    static func testUSB() {
+        var keys = USBKeyboard()
+        var events = [Int]()
+        func send(_ data: [UInt8]) -> Bool {
+            keys.receive(data.span) { events.append($1 ? $0 : -$0) }
+        }
+        // Simultaneous Ctrl-Alt-T, rollover, duplicate, reorder, release.
+        precondition(send([5, 0, 23, 0, 0, 0, 0, 0]))
+        precondition(events == [29, 56, 20])
+        precondition(!send([0, 0, 1, 1, 1, 1, 1, 1]))
+        precondition(!send([0, 0, 4]) && !send([0, 1, 0, 0, 0, 0, 0, 0]))
+        precondition(send([5, 0, 0, 23, 23, 0, 0, 0]))
+        precondition(events == [29, 56, 20])
+        precondition(send([2, 0, 4, 82, 0, 0, 0, 0]))
+        precondition(send([2, 0, 82, 4, 0, 0, 0, 0]))
+        precondition(events == [29, 56, 20, -20, -29, -56, 42, 30, 103])
+        events.removeAll()
+        precondition(send([0, 0, 0, 0, 0, 0, 0, 0]))
+        precondition(events == [-103, -30, -42])
+
+        func pointer(_ data: [UInt8], absolute: Bool) -> USBPointer? {
+            USBPointer(data.span, absolute: absolute)
+        }
+        var mouse = SystemMouse()
+        precondition(pointer([1, 2], absolute: false) == nil)
+        precondition(pointer([1, 0, 128, 0, 0, 0], absolute: true) == nil)
+        precondition(pointer([1, 0, 0, 255, 255], absolute: true) == nil)
+        precondition(UserSpace.write(1, 4) { for i in 0..<4 { $0[i] = i == 0 ? 1 : 0 } })
+        precondition(mouse.ioctl(0x8004_4d05, 1) == .value(0))
+        // Relative three/four-byte HID mice. Check Y, wheel direction,
+        // right click, middle click and release in level 1 SysMouse.
+        for event: [UInt8] in [[2, 253, 5, 1], [4, 0, 0, 255], [0, 0, 0]] {
+            mouse.usb(pointer(event, absolute: false)!, width: 1280, height: 800)
+        }
+        precondition(mouse.read(1, 24) == .value(24))
+        precondition(UserSpace.bytes == [0x86, 254, 253, 255, 254, 127, 0, 127,
+                                         0x85, 0, 0, 0, 0, 0, 1, 127,
+                                         0x87, 0, 0, 0, 0, 0, 0, 127])
+        // Tablet coordinates are normalized to this screen's actual size.
+        for event: [UInt8] in [[0, 0, 64, 0, 64], [1, 0, 96, 0, 32, 0], [1, 0, 96, 0, 32]] {
+            mouse.usb(pointer(event, absolute: true)!, width: 1280, height: 800)
+        }
+        precondition(mouse.read(1, 24) == .value(16))
+        precondition(UserSpace.bytes == [0x83, 120, 100, 120, 100, 0, 0, 127,
+                                         0x83, 40, 0, 40, 0, 0, 0, 127])
+    }
+
     static func main() {
+        testUSB()
         var mouse = SystemMouse()
         mouse.update(.max, .min, true)
         mouse.update(512, 384, false)
@@ -71,6 +119,6 @@ struct SystemMouseTests {
         for byte: UInt8 in [0xc8, 255, 255, 0x28, 255, 0] { ps2.ps2(byte) }
         precondition(ps2.read(1, 15) == .value(10))
         precondition(UserSpace.bytes == [0x87, 120, 136, 120, 136, 0x87, 7, 248, 8, 248])
-        print("FreeBSD sysmouse packets, PS/2 input, protocol levels, faults and overflow passed")
+        print("FreeBSD sysmouse packets, PS/2 and USB input, protocol levels, faults and overflow passed")
     }
 }

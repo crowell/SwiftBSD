@@ -3,6 +3,8 @@
 
   python3 -B Tests/native_video.py --arch amd64 disk.raw
   python3 -B Tests/native_video.py --arch arm64 --accel hvf disk.raw
+  python3 -B Tests/native_video.py --arch amd64 --virtio-vga --usb utm disk.raw
+  python3 -B Tests/native_video.py --arch arm64 --usb xhci --pointer tablet disk.raw
 
 Uses a private copy of a powered-off UFS login disk. A FreeBSD helper
 installs one ABI probe into /root on that copy. No display window or
@@ -22,11 +24,7 @@ from IntelConsole import Console
 from installed_root import ROOT, UFS, boot, installer
 
 
-def exercise(c, arm):
-    c.expect("login:", 240)
-    c.type("root\r")
-    c.expect("root@swiftbsd:~ #", 35)
-    print("Devices", c.send("query-mice"), flush=True)
+def probe(c, absolute):
     c.type("./probe\r")
     until = time.monotonic() + 30
     while time.monotonic() < until:
@@ -42,7 +40,7 @@ def exercise(c, arm):
         raise RuntimeError(f"Expected the mapped scanout color, got\n{c.screen()}")
     print(f"Correct VT pixels across {width}x{height}", flush=True)
     c.key("a")
-    if arm:
+    if absolute:
         c.click(587, 367)
     else:
         for down in (True, False):
@@ -51,28 +49,57 @@ def exercise(c, arm):
             c.send("input-send-event", events=events)
             time.sleep(.1)
     c.expect("NATIVE-VIDEO-PASS", 45)
+
+
+def exercise(c, arm, *, usb=None, pointer="both", mixed=False):
+    c.expect("login:", 240)
+    c.type("root\r")
+    c.expect("root@swiftbsd:~ #", 35)
+    devices = c.send("query-mice")
+    print("Devices", devices, flush=True)
+    if usb or mixed:
+        # Route each test to the chosen device. An ignored pointer must
+        # never pass via another one, including the PS/2 fallback.
+        expected = (2 if pointer == "both" else 1) + int(mixed)
+        if len(devices) != expected:
+            raise RuntimeError(f"Expected {expected} pointing devices, found {devices}")
+        for device in devices:
+            print("Exercising", device["name"], flush=True)
+            c.send("human-monitor-command", **{"command-line": f"mouse_set {device['index']}"})
+            if not any(d["index"] == device["index"] and d["current"] for d in c.send("query-mice")):
+                raise RuntimeError("Failed to select pointer")
+            probe(c, device["absolute"])
+    else:
+        probe(c, arm)
     c.type("echo restored\r")
     c.expect("\nrestored\n", 15)
     c.type("/sbin/reboot -pq\r")
     c.expect("System halted", 60)
 
 
-def run(arch, runtime, work, disk, *, virtio_vga=False):
+def run(arch, runtime, work, disk, *, virtio_vga=False, usb=None, pointer="both"):
     arm = arch == "arm64"
     qemu, firmware, accel = runtime
-    cmd = boot.boot_command(arch, qemu, firmware, disk, accel, graphics=True, writable=True,
+    cmd = boot.boot_command(arch, qemu, firmware, disk, accel, graphics=True, writable=True, usb=usb,
                             controller="virtio" if arm else "ahci")
     cmd[cmd.index("-serial") + 1] = "none"
     if not arm:
-        cmd[cmd.index("-machine") + 1] = "q35,vmport=off,i8042=on"
+        if not usb:
+            cmd[cmd.index("-machine") + 1] = "q35,vmport=off,i8042=on"
         if virtio_vga:
             cmd[cmd.index("VGA")] = "virtio-vga"
+        if virtio_vga and not usb:
             cmd += ["-device", "qemu-xhci,id=usb", "-device", "usb-tablet,bus=usb.0",
                     "-device", "usb-mouse,bus=usb.0"]
+    if usb and pointer != "both":
+        omit = "mouse" if pointer == "tablet" else "tablet"
+        index = cmd.index(f"usb-{omit},bus=usb-bus.0")
+        del cmd[index-1:index+1]
     cmd += ["-qmp", "stdio", "-snapshot", "-no-shutdown"]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
         try:
-            exercise(Console(guest, work, None), arm)
+            exercise(Console(guest, work, None), arm, usb=usb, pointer=pointer,
+                     mixed=virtio_vga and not usb)
         finally:
             if guest.poll() is None:
                 guest.kill()
@@ -118,9 +145,15 @@ def main():
     parser.add_argument("--app", type=Path, help="replace loader.efi in the private copy only")
     parser.add_argument("--clang", default=ROOT / ".tools/swift/usr/bin/clang")
     parser.add_argument("--virtio-vga", action="store_true", help="use UTM-style virtio-vga with USB pointers")
+    parser.add_argument("--usb", choices=("utm", "xhci"),
+                        help="USB-only keyboard and pointers, no PS/2 or VirtIO input")
+    parser.add_argument("--pointer", choices=("tablet", "mouse", "both"), default="both",
+                        help="USB pointing devices to attach and test (default both)")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
+    if args.pointer != "both" and not args.usb:
+        parser.error("--pointer requires --usb")
     if args.virtio_vga and args.arch != "amd64":
         parser.error("--virtio-vga requires amd64")
     source = boot.source(args.image)
@@ -137,7 +170,7 @@ def main():
             raise ValueError("Expected a private disk")
         disk.chmod(0o600)
         prepare(args, work, disk)
-        run(args.arch, runtime, work, disk, virtio_vga=args.virtio_vga)
+        run(args.arch, runtime, work, disk, virtio_vga=args.virtio_vga, usb=args.usb, pointer=args.pointer)
 
 
 if __name__ == "__main__":

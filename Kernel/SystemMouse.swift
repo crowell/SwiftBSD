@@ -1,7 +1,7 @@
 #if (GRAPHICS && FRAMEBUFFER) || !hasFeature(Embedded)
 // FreeBSD sys/sys/mouse.h, sys/dev/vt/vt_sysmouse.c. This seat provides
-// absolute virtio/vmport coordinates or relative PS/2 packets. Xorg
-// consumes the same relative SysMouse protocol in both cases.
+// absolute virtio/vmport or HID coordinates and relative PS/2 or HID
+// packets. Xorg consumes the same relative SysMouse protocol for all.
 struct SystemMouse {
     private var x = 512, y = 384
     private var pressed = false
@@ -24,13 +24,15 @@ struct SystemMouse {
         }
     }
 
-    private mutating func enqueue(_ dx: Int, _ dy: Int, buttons: UInt8) {
+    private mutating func enqueue(_ dx: Int, _ dy: Int, buttons: UInt8, wheel: Int = 0) {
         var packet: UInt64 = 0x87 ^ UInt64(buttons)
         packet |= UInt64(UInt8(truncatingIfNeeded: dx >> 1)) << 8
         packet |= UInt64(UInt8(truncatingIfNeeded: dy >> 1)) << 16
         packet |= UInt64(UInt8(truncatingIfNeeded: dx - (dx >> 1))) << 24
         packet |= UInt64(UInt8(truncatingIfNeeded: dy - (dy >> 1))) << 32
-        packet |= 0x7f00_0000_0000_0000 // no wheel or extra buttons
+        packet |= UInt64((wheel >> 1) & 0x7f) << 40
+        packet |= UInt64((wheel - (wheel >> 1)) & 0x7f) << 48
+        packet |= 0x7f00_0000_0000_0000 // no extra buttons
         // Preserve the latest button state even if a reader falls behind.
         if count == queue.count { head = (head + 1) % queue.count; count -= 1 }
         queue[(head + count) % queue.count] = packet
@@ -40,7 +42,6 @@ struct SystemMouse {
     #if GOP || !hasFeature(Embedded)
     private var header: UInt8 = 0
     private var horizontal: UInt8?
-    private var held: UInt8 = 0
 
     mutating func ps2(_ byte: UInt8) {
         // Standard three-byte packets, movement in signed nine-bit units.
@@ -53,12 +54,36 @@ struct SystemMouse {
         let flags = header
         header = 0
         horizontal = nil
-        var dx = flags & 0x40 != 0 ? 0 : Int(low) - (flags & 16 != 0 ? 256 : 0)
-        var dy = flags & 0x80 != 0 ? 0 : Int(byte) - (flags & 32 != 0 ? 256 : 0)
+        let dx = flags & 0x40 != 0 ? 0 : Int(low) - (flags & 16 != 0 ? 256 : 0)
+        let dy = flags & 0x80 != 0 ? 0 : Int(byte) - (flags & 32 != 0 ? 256 : 0)
+        relative(dx, dy, flags: flags)
+    }
+    #endif
+
+    #if (NATIVE_DISK && !XFCE) || !hasFeature(Embedded)
+    private var tabletX: Int?
+    private var tabletY: Int?
+    private var held: UInt8 = 0
+
+    mutating func usb(_ event: USBPointer, width: Int, height: Int) {
+        if event.absolute {
+            let px = event.x * width / 32768, py = event.y * height / 32768
+            relative(px - (tabletX ?? width / 2), (tabletY ?? height / 2) - py,
+                     flags: event.buttons, wheel: event.wheel)
+            tabletX = px
+            tabletY = py
+        } else {
+            relative(event.x, -event.y, flags: event.buttons, wheel: event.wheel)
+        }
+    }
+
+    private mutating func relative(_ x: Int, _ y: Int, flags: UInt8, wheel: Int = 0) {
+        var dx = x, dy = y, scroll = wheel
         let buttons = ((flags & 1) << 2) | ((flags & 2) >> 1) | ((flags & 4) >> 1)
-        while dx != 0 || dy != 0 || buttons != held {
+        while dx != 0 || dy != 0 || buttons != held || scroll != 0 {
             let a = min(240, max(-240, dx)), b = min(240, max(-240, dy))
-            enqueue(a, b, buttons: buttons)
+            enqueue(a, b, buttons: buttons, wheel: scroll)
+            scroll = 0
             dx -= a
             dy -= b
             held = buttons
@@ -90,7 +115,7 @@ struct SystemMouse {
         switch command {
         case 0x4014_4d01, 0x401c_4d02: // MOUSE_GETHWINFO, MOUSE_GETMODE
             let hw = command == 0x4014_4d01
-            #if GOP
+            #if NATIVE_DISK && !XFCE
             let buttons: UInt32 = 3
             #else
             let buttons: UInt32 = 1

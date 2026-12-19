@@ -399,6 +399,7 @@ test-desktop: .build/test-DisplayNotes
 	$<
 test: test-desktop test-system-mouse
 .PHONY: test-system-mouse
+.build/test-SystemMouse: Kernel/USBInput.swift
 test-system-mouse: .build/test-SystemMouse
 	$<
 

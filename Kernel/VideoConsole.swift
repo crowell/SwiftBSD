@@ -61,11 +61,13 @@ enum VideoConsole {
         unsafe screen.write(byte)
     }
 
-    #if arch(arm64)
+    #if FRAMEBUFFER
     static func key(_ code: Int, down: Bool) {
         unsafe keys.event(code, down: down)
     }
-    #elseif GOP
+    #endif
+    #if GOP
+    static var hasPS2: Bool { unsafe keys.enabled }
     static func scan(_ byte: UInt8) {
         unsafe keys.scan(byte)
     }
@@ -76,10 +78,14 @@ enum VideoConsole {
         if unsafe leased { return false }
         #endif
         if unsafe keys.count > 0 { return true }
-        guard unsafe keys.enabled else { return false }
-        #if arch(arm64)
+        #if FRAMEBUFFER
+        // A USB keyboard can be the only device on this seat.
         _ = Framebuffer.poll()
-        #else
+        if unsafe keys.count > 0 { return true }
+        if Framebuffer.available { return false }
+        #endif
+        #if arch(x86_64)
+        guard unsafe keys.enabled else { return false }
         for _ in 0..<16 {
             let code = x86_keyboard_poll()
             if code < 0 { break }
@@ -146,7 +152,8 @@ enum VideoConsole {
                 enqueue(0x5b)
                 enqueue(code == 103 ? 65 : code == 108 ? 66 : code == 106 ? 67 : 68)
             default:
-                if let byte = keyboard.translate(code, down: down), count < pending.count { enqueue(byte) }
+                let symbol = code == 96 ? 28 : code == 98 ? 53 : code
+                if let byte = keyboard.translate(symbol, down: down), count < pending.count { enqueue(byte) }
             }
         }
 
