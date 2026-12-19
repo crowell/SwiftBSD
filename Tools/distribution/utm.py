@@ -26,6 +26,8 @@ import uuid
 # https://github.com/utmapp/UTM/blob/v5.0.9/Configuration/UTMQemuConfiguration%2BArguments.swift
 RESOURCES = Path("/Applications/UTM.app/Contents/Resources/qemu")
 DISK_IMAGE = "SwiftBSD.qcow2"
+USER_NETDEV = "-netdev user,id=net0"
+AMD64_NIC = "-device virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0"
 
 
 def configuration(arch, name):
@@ -41,7 +43,7 @@ def configuration(arch, name):
             "ImageName": DISK_IMAGE, "Interface": "None", "InterfaceVersion": 1}
 
     # Keep the UART (the amd64 loader probes COM1) without a second window.
-    extra = ["-serial null", "-netdev user,id=net0"]
+    extra = ["-serial null", USER_NETDEV]
     if arm:
         # EDK2 reads the USB keyboard. SwiftBSD uses the virtio inputs.
         extra += [
@@ -59,7 +61,7 @@ def configuration(arch, name):
         # absolute pointer and the PS/2 controller for the keyboard.
         extra += [
             "-device virtio-blk-pci,disable-modern=on,addr=0x05,drive=driveSystem,bootindex=1",
-            "-device virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0",
+            AMD64_NIC,
         ]
 
     return {
@@ -100,18 +102,19 @@ def configuration(arch, name):
     }
 
 
-def installer_configuration(arch, name, *, installed=False):
+def installer_configuration(arch, name, *, installed=False, network=False):
     if arch != "amd64":
         raise ValueError("The bsdinstall console profile requires an amd64 machine")
     config = configuration(arch, name)
     config["System"].update(Target="q35", MemorySize=3584)
     # Use the standard VGA device for the firmware GOP mode and the
-    # built-in PS/2 keyboard. Keep this root console offline.
+    # built-in PS/2 keyboard. Keep this root console offline by default.
     config["Display"][0]["Hardware"] = "VGA"
     config["QEMU"]["MachinePropertyOverride"] = "vmport=off"
     device = "ide-hd,bus=ide.0" if installed else "virtio-blk-pci"
+    net = [USER_NETDEV, AMD64_NIC] if network else ["-nic none"]
     config["QEMU"]["AdditionalArguments"] = [
-        "-serial none", "-nic none", "-device virtio-rng-pci",
+        "-serial none", *net, "-device virtio-rng-pci",
         f"-device {device},drive=driveSystem,bootindex=1",
     ]
     if installed:
@@ -120,11 +123,14 @@ def installer_configuration(arch, name, *, installed=False):
             "SwiftBSD amd64 console with a private copy of your installed SATA disk. "
             "Start directly without an ISO. Use the built-in PS/2 keyboard and VGA display."
         )
-        return config
-    config["Information"]["Notes"] = (
-        "Select the SwiftBSD amd64 bsdinstall ISO in the CD drive. Install to the new "
-        "virtual disk. Shut down and eject the ISO before starting the installed system. "
-        "This is an experimental read-only text login. The root password is empty."
+    else:
+        config["Information"]["Notes"] = (
+            "Select the SwiftBSD amd64 bsdinstall ISO in the CD drive. Install to the new "
+            "virtual disk. Shut down and eject the ISO before starting the installed system. "
+            "The initial console login is root with an empty password."
+        )
+    config["Information"]["Notes"] += (
+        " QEMU user networking is enabled without port forwarding." if network else " Networking is disabled."
     )
     return config
 
@@ -193,21 +199,24 @@ def recover_disk(image, disk):
             raise ValueError("The source disk changed. Power off the VM and try again.")
 
 
-def create(arch, output, resources=RESOURCES, *, bsdinstall=False, recover=None):
+def create(arch, output, resources=RESOURCES, *, bsdinstall=False, recover=None, network=False):
     if output.suffix != ".utm":
         raise ValueError("choose a new directory ending in .utm")
     if recover is not None:
         if bsdinstall:
             raise ValueError("Choose installation or recovery")
-        config = installer_configuration(arch, output.stem, installed=True)
+        config = installer_configuration(arch, output.stem, installed=True, network=network)
         if any(p.suffix.lower() == ".utm" for p in output.resolve().parents):
             raise ValueError("Create the recovered VM outside any existing .utm bundle")
         recover = recover.expanduser()
         if recover.suffix.lower() == ".utm":
             recover = bundle_disk(recover)
+    elif bsdinstall:
+        config = installer_configuration(arch, output.stem, network=network)
     else:
-        profile = installer_configuration if bsdinstall else configuration
-        config = profile(arch, output.stem)
+        if network:
+            raise ValueError("--network applies only to --bsdinstall or --recover")
+        config = configuration(arch, output.stem)
     variables = resources / ("edk2-arm-vars.fd" if arch == "arm64" else "edk2-i386-vars.fd")
     output = output.absolute()
     output.mkdir(mode=0o700)
@@ -240,9 +249,13 @@ def main():
                       help="configure for the amd64 FreeBSD-based text installer")
     mode.add_argument("--recover", type=Path, metavar="SOURCE",
                       help="copy a powered-off amd64 SwiftBSD console .utm, .qcow2 or .raw into a new VM")
+    parser.add_argument("--network", action="store_true",
+                        help="enable outbound QEMU networking without port forwarding for --bsdinstall "
+                             "or --recover (offline by default)")
     args = parser.parse_args()
     try:
-        create(args.arch, args.output, args.resources, bsdinstall=args.bsdinstall, recover=args.recover)
+        create(args.arch, args.output, args.resources, bsdinstall=args.bsdinstall, recover=args.recover,
+               network=args.network)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     if args.recover is not None:

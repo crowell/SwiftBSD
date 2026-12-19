@@ -98,9 +98,30 @@ class UTMTests(unittest.TestCase):
         self.assertEqual(config["Display"][0]["Hardware"], "VGA")
         self.assertTrue(config["QEMU"]["PS2Controller"])
         self.assertEqual(config["Network"], [])
+        self.assertNotIn("read-only", config["Information"]["Notes"])
         args = config["QEMU"]["AdditionalArguments"]
         self.assertIn("-nic none", args)
+        self.assertNotIn("netdev", " ".join(args))
         self.assertIn("-device virtio-blk-pci,drive=driveSystem,bootindex=1", args)
+
+    def test_console_network_opt_in(self):
+        for mode in (["--bsdinstall"], ["--recover", "old.qcow2"]):
+            bundle = self.root / f"{mode[0][2:]}.utm"
+            argv = ["utm.py", "amd64", str(bundle), "--resources", str(self.root), "--network", *mode]
+            with self.subTest(mode=mode), patch.object(sys, "argv", argv), \
+                    patch.object(utm, "recover_disk"), patch.object(utm.subprocess, "run"), patch("builtins.print"):
+                utm.main()
+                config = plistlib.loads((bundle / "config.plist").read_bytes())
+                self.assertEqual(config["Network"], [])
+                args = config["QEMU"]["AdditionalArguments"]
+                self.assertNotIn("-nic none", args)
+                self.assertNotIn("hostfwd", " ".join(args))
+                self.assertEqual([arg for arg in args if "netdev" in arg], [
+                    "-netdev user,id=net0",
+                    "-device virtio-net-pci,disable-modern=on,addr=0x06,netdev=net0",
+                ])
+        with self.assertRaisesRegex(ValueError, "--bsdinstall or --recover"):
+            utm.create("amd64", self.bundle, self.root, network=True)
 
     def test_recover_refuses_unsafe_sources(self):
         disk = self.root / "disk.raw"
@@ -171,6 +192,8 @@ class UTMTests(unittest.TestCase):
         self.assertTrue(config["QEMU"]["PS2Controller"])
         self.assertEqual(config["Input"]["UsbBusSupport"], "Disabled")
         self.assertEqual(config["Network"], [])
+        self.assertIn("-nic none", config["QEMU"]["AdditionalArguments"])
+        self.assertNotIn("netdev", " ".join(config["QEMU"]["AdditionalArguments"]))
         drive, = config["Drive"]
         self.assertEqual(drive["ImageName"], disk.name)
         self.assertIn("-device ide-hd,bus=ide.0,drive=driveSystem,bootindex=1",
