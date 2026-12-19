@@ -791,7 +791,9 @@ struct Filesystem {
                 // second socket. Follow it through ordinary name lookup.
                 guard entry("log", .logLink) else { return }
                 #endif
-                guard entry("md1", .memoryDisk), entry("console", .console), entry("null", .null), entry("random", .random),
+                guard entry("mem", .memoryDevice(kernel: false)),
+                      entry("kmem", .memoryDevice(kernel: true)),
+                      entry("md1", .memoryDisk), entry("console", .console), entry("null", .null), entry("random", .random),
                       entry("tty", .tty), entry("ttyu0", .console), entry("urandom", .random) else { return }
                 _ = entry("zero", .zero)
             case .rescue:
@@ -846,6 +848,9 @@ struct Filesystem {
 
     private enum Node: Equatable {
         case dir(Directory), motd, binary, console, null, tty, zero, random, memoryDisk
+        // FreeBSD libkvm tests for character devices before choosing its
+        // live sysctl backend. These handles have no address space.
+        case memoryDevice(kernel: Bool)
         #if GRAPHICS && FRAMEBUFFER
         case framebuffer, video, mouse
         #endif
@@ -925,6 +930,7 @@ struct Filesystem {
             case .console: 34
             case .null: 35
             case .memoryDisk: SwapDevice.id
+            case .memoryDevice(let kernel): kernel ? 45 : 44
             case .tty: 36
             case .zero: 37
             #if GRAPHICS && FRAMEBUFFER
@@ -983,7 +989,7 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: 2
             #endif
-            case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random, .memoryDisk: 2
+            case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random, .memoryDisk, .memoryDevice: 2
             case .dir(.data): 4
             #if PACKAGES && XFCE
             case .dir(.base(let index)): Filesystem.dataMounted && DataVolume.localParent(index, merging: true) != nil ? 4 : 1
@@ -1010,7 +1016,7 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: true
             #endif
-            case .pty, .console, .null, .tty, .zero, .random, .memoryDisk, .revoked: true
+            case .pty, .console, .null, .tty, .zero, .random, .memoryDisk, .memoryDevice, .revoked: true
             default: false
             }
         }
@@ -1051,6 +1057,7 @@ struct Filesystem {
             case .null, .tty, .zero: 0o020666
             case .random: 0o020644
             case .memoryDisk: 0o020600
+            case .memoryDevice: 0o020400
             #if NETWORK
             case .inet: 0o140666
             #if INTERFACES
@@ -1165,6 +1172,7 @@ struct Filesystem {
                 return requested & 1 != 0 || (requested != 0 && uid != 0) ? 13 : nil
             }
             #endif
+            if case .memoryDevice = self, uid != 0 || requested & 3 != 0 { return 13 }
             if self == .memoryDisk && (requested & 1 != 0 || (requested != 0 && uid != 0)) { return 13 }
             if self == .random && requested & 2 != 0 && uid != 0 { return 13 }
             if requested & 2 != 0 && !device { return 30 }
@@ -2978,6 +2986,14 @@ struct Filesystem {
 
     var pollTimer: UInt64?
     var pollConsole = false
+    static var systemOpenFiles: UInt64 {
+        Table.access { table in
+            var n: UInt64 = 0
+            for i in 0..<table.files.count where table.files[i] != nil { n += 1 }
+            return n
+        }
+    }
+
     // RLIMIT_NOFILE counts descriptors including aliases. The UID limits
     // count allocations, once per open description even across fork and dup.
     var openCount: UInt64 {
@@ -4959,6 +4975,7 @@ struct Filesystem {
                 guard let handle = descriptors[sourceFD], let original = Table.file(handle.slot),
                       flags & ~(3 | Self.closeOnExec | Self.closeOnFork) == 0,
                       original.flags & 3 == 2 || original.flags & 3 == flags & 3 else { return .error(13) }
+                if case .memoryDevice = original.node, uid != 0 { return .error(13) }
                 return duplicate(sourceFD, 0, fixed: false, cloexec: flags & Self.closeOnExec != 0,
                                  clofork: flags & Self.closeOnFork != 0)
             }
@@ -4996,6 +5013,11 @@ struct Filesystem {
             // This provider belongs to the pager. Never expose its raw
             // backing or permit ordinary reads/writes of other tasks' data.
             if node == .memoryDisk { return .error(16) }
+            // firstRoot also records a jail attached at the host root.
+            if case .memoryDevice = node {
+                guard uid == 0, root == .root, firstRoot == nil, !pathOnly,
+                      flags & ~(Self.closeOnExec | Self.closeOnFork) == 0 else { return .error(13) }
+            }
             if pathOnly {
                 entry = node
             } else if node == .tty, let pty {
@@ -7374,6 +7396,15 @@ struct Filesystem {
                 switch r.x8 {
                 case 3, 120, 289, 475, 554: return .error(9)
                 default: break
+                }
+            }
+            if case .memoryDevice = file.node {
+                // No transfer (including positioned or vector I/O), seek,
+                // truncation or ioctl. Node.contents provides no mmap data.
+                switch r.x8 {
+                case 6, 41, 90, 92: break
+                case 54: return .error(25)
+                default: return .error(6)
                 }
             }
             if case .revoked(let tty) = file.node {

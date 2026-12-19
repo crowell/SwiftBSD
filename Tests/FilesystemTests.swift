@@ -176,6 +176,42 @@ struct FSTests {
         fs.onExit()
     }
 
+    // Match the libkvm live-kernel probe. No lookup or transfer ever
+    // leaves this in-memory fake userspace and synthetic device tree.
+    private static func liveKernelDevices() {
+        var fs = Filesystem()
+        func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
+                  uid: UInt64 = 0) -> ResultCode? {
+            fs.call(.init(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: n), uid: uid)
+        }
+        var previous: UInt64 = 0
+        for path in ["/dev/mem", "/dev/kmem"] {
+            let bytes = Array(path.utf8) + [0]
+            UserSpace.memory.replaceSubrange(1...bytes.count, with: bytes)
+            precondition(call(5, 1, uid: 1000) == .error(13))
+            precondition(call(5, 1, 1) == .error(13))
+            precondition(call(5, 1, 2) == .error(13))
+            precondition(call(5, 1, 0x400) == .error(13))
+            precondition(call(5, 1, 0x100000) == .value(3)) // O_RDONLY | O_CLOEXEC
+            precondition(!fs.canJoinJail)
+            precondition(call(551, 3, 4000) == .value(0))
+            let inode = UserSpace.word(4008, 8)
+            precondition(inode != previous && UserSpace.word(4024, 2) == 0o020400)
+            previous = inode
+            for n: UInt64 in [3, 4, 120, 121, 289, 290, 475, 476, 478, 480] {
+                precondition(call(n, 3, 8000, 1) == .error(6))
+            }
+            precondition(call(54, 3, 0x4004_667a, 8000) == .error(25))
+            precondition(fs.withContents(3) { _ in true } == nil)
+            precondition(fs.sharedMemory(3) == nil)
+            precondition(call(6, 3) == .value(0))
+        }
+        let jail = Filesystem.JailRoot()
+        jail.attach(&fs)
+        precondition(call(5, 1) == .error(13))
+        fs.onExit()
+    }
+
     private static func sharedMemory() {
         var fs = Filesystem()
         func call(_ n: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0,
@@ -214,6 +250,7 @@ struct FSTests {
         precondition(Platform.machine == 183 || Platform.machine == 62)
         precondition(World.count > 0)
         revokeConsole()
+        liveKernelDevices()
         sharedMemory()
 
         var fs = Filesystem()
