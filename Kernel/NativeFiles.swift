@@ -158,6 +158,7 @@ extension NativeFiles {
         var file: BaseImage.Metadata?
         var generation: UInt64 = 0
         var next = 0
+        var nextInode = 0
         var pins = 0
         #if !XFCE
         var retired: Int?
@@ -197,6 +198,8 @@ extension NativeFiles {
 
     nonisolated(unsafe) private static var entries = Registry()
     nonisolated(unsafe) private static var buckets = InlineArray<4096, Int>(repeating: 0)
+    nonisolated(unsafe) private static var inodes = InlineArray<4096, Int>(repeating: 0)
+    nonisolated(unsafe) private static var listing: (parent: Int, slots: Range<Int>)?
     nonisolated(unsafe) private static var used = 0
     nonisolated(unsafe) private static var free = 0
     nonisolated(unsafe) private static var misses = NativeMissCache()
@@ -281,6 +284,21 @@ extension NativeFiles {
         return nil
     }
 
+    // An inode can gain its first alias at any time. Index every live
+    // binding, including singletons, so hard links don't require walking
+    // every registered file on each write. Renames keep their inode chain.
+    private static func inodeBucket(_ inode: UInt64) -> Int { Int(inode & 4095) }
+
+    private static func aliases(_ inode: UInt64, _ body: (Int, BaseImage.Metadata) -> Bool) -> Bool {
+        var i = unsafe inodes[inodeBucket(inode)]
+        while i != 0 {
+            let item = unsafe entries[i - first]
+            if let file = item.file, file.inode == inode, file.links != 0, !body(i, file) { return false }
+            i = item.nextInode
+        }
+        return true
+    }
+
     private static func register(_ name: Span<UInt8>, _ info: BaseImage.Metadata, generation: UInt64 = 0) -> Int? {
         guard space, !name.isEmpty, name.count <= 255, info.size <= Int.max else { return nil }
         let slot = bucket(info.parent, name)
@@ -292,13 +310,19 @@ extension NativeFiles {
             i = unsafe first + used
             unsafe used += 1
         }
-        let next = unsafe buckets[slot]
-        unsafe entries[i - first] = Entry(leaf: TemporaryFile.Name(name), file: info, generation: generation, next: next)
+        let key = inodeBucket(info.inode)
+        let next = unsafe buckets[slot], nextInode = unsafe inodes[key]
+        unsafe entries[i - first] = Entry(leaf: TemporaryFile.Name(name), file: info, generation: generation,
+                                         next: next, nextInode: nextInode)
         unsafe buckets[slot] = i
+        unsafe inodes[key] = i
+        unsafe listing = nil
         return i
     }
 
-    private static func unlink(_ i: Int, release: Bool) {
+    private enum Removal { case release, retire, move }
+
+    private static func unlink(_ i: Int, _ action: Removal) {
         let item = unsafe entries[i - first]
         guard let info = item.file else { return }
         let slot = bucket(info.parent, item.leaf.bytes.span.extracting(0..<item.leaf.count))
@@ -310,7 +334,19 @@ extension NativeFiles {
         guard current == i else { return }
         if last == 0 { unsafe buckets[slot] = item.next }
         else { unsafe entries[last - first].next = item.next }
-        if release {
+        unsafe listing = nil
+        if action == .move { return }
+        let key = inodeBucket(info.inode)
+        current = unsafe inodes[key]
+        last = 0
+        while current != 0 && current != i {
+            last = current
+            current = unsafe entries[current - first].nextInode
+        }
+        precondition(current == i)
+        if last == 0 { unsafe inodes[key] = item.nextInode }
+        else { unsafe entries[last - first].nextInode = item.nextInode }
+        if action == .release {
             let next = unsafe free
             unsafe entries[i - first] = Entry(next: next)
             unsafe free = i
@@ -356,6 +392,27 @@ extension NativeFiles {
         guard info.inode == old.inode, info.size <= Int.max else { return false }
         unsafe entries[i - first].file = info
         return true
+    }
+
+    private enum Change { case added, removed, unchanged }
+
+    // On ZFS a child's name contributes one to its parent's size and
+    // a subdirectory also contributes one link. These are the only
+    // parent attributes changed by a namespace record. Apply its delta
+    // to the registered vnode instead of recounting the entire log.
+    private static func changed(_ parent: Int, _ change: Change, folder: Bool) {
+        guard let old = stat(parent) else { return }
+        guard zfs else { _ = refresh(parent); return }
+        if change == .unchanged { return }
+        let add = change == .added
+        guard add ? old.size < Int.max && old.links < UInt64.max : old.size > 2 && (!folder || old.links > 2)
+            else { _ = refresh(parent); return }
+        let size = add ? old.size + 1 : old.size - 1
+        let links = folder ? (add ? old.links + 1 : old.links - 1) : old.links
+        unsafe entries[parent - first].file = .init(mode: old.mode, uid: old.uid, gid: old.gid, size: size,
+            inode: old.inode, links: links, mtime: old.mtime, parent: old.parent,
+            allocatedBlocks: old.allocatedBlocks, atime: old.atime,
+            atimeNanos: old.atimeNanos, mtimeNanos: old.mtimeNanos)
     }
 
     static func lookup(_ parent: Int, _ name: Span<UInt8>) -> Int? {
@@ -417,20 +474,34 @@ extension NativeFiles {
         // boot. Start at the earliest observed child, including existing
         // entries and slots reused after an unlink. This avoids rescanning
         // every earlier package entry once for each new directory.
-        var lower = unsafe used
-        guard BaseImage.path(parent, { path in
-            unsafe pool?.visit(in: path, read: VirtioBlock.readRoot) { name, file in
-                if let base = pinnedEntry(parent, name) { pinned(base); return true }
-                guard let i = find(parent, name) ?? register(name, metadata(file, parent)) else {
-                    valid = false
-                    return false
-                }
-                lower = min(lower, i - first)
-                return true
-            } == true
-        }) == true, valid else { return false }
-        let count = unsafe used
-        for n in lower..<count {
+        // Subsequent getdirentries buffers for the same directory can
+        // reuse its registered slots until any name is added or removed.
+        // A pinned callback must still see every protected boot entry.
+        let slots: Range<Int>
+        if let cached = unsafe listing, cached.parent == parent {
+            slots = cached.slots
+        } else {
+            var lower = unsafe used, upper = 0, hasPinned = false
+            guard BaseImage.path(parent, { path in
+                unsafe pool?.visit(in: path, read: VirtioBlock.readRoot) { name, file in
+                    if let base = pinnedEntry(parent, name) {
+                        hasPinned = true
+                        pinned(base)
+                        return true
+                    }
+                    guard let i = find(parent, name) ?? register(name, metadata(file, parent)) else {
+                        valid = false
+                        return false
+                    }
+                    lower = min(lower, i - first)
+                    upper = max(upper, i - first + 1)
+                    return true
+                } == true
+            }) == true, valid else { return false }
+            slots = min(lower, upper)..<upper
+            if !hasPinned { unsafe listing = (parent, slots) }
+        }
+        for n in slots {
             let item = unsafe entries[n]
             if item.file?.parent != parent || item.file?.links == 0 { continue }
             if !body(item.leaf.bytes.span.extracting(0..<item.leaf.count), first + n) { break }
@@ -509,13 +580,12 @@ extension NativeFiles {
                 // A link hidden by a pinned boot entry never enters the
                 // registry. Require every link to be accounted for.
                 var count: UInt64 = 0
-                let end = unsafe used
-                for slot in 0..<end {
-                    guard let alias = unsafe entries[slot].file, alias.links != 0, alias.inode == info.inode else { continue }
+                let allowed = aliases(info.inode) { _, alias in
                     guard editable(alias.parent, directory: true) else { return false }
                     count += 1
+                    return true
                 }
-                guard count == info.links else { return false }
+                guard allowed, count == info.links else { return false }
             }
         }
         return BaseImage.path(i) { path in
@@ -544,17 +614,12 @@ extension NativeFiles {
             return unsafe pool?.create(path, mode: mode, uid: uid, gid: gid, read: VirtioBlock.readRoot,
                                        write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot)
         }) ?? nil else { return nil }
-        if owns(parent) { _ = refresh(parent) }
+        changed(parent, .added, folder: folder)
         return register(name, metadata(file, parent))
     }
 
     private static func refreshAliases(_ inode: UInt64) -> Bool {
-        let end = unsafe used
-        for slot in 0..<end where unsafe entries[slot].file?.inode == inode {
-            if unsafe entries[slot].file?.links == 0 { continue }
-            guard refresh(first + slot) else { return false }
-        }
-        return true
+        aliases(inode) { i, _ in refresh(i) }
     }
 
     static func remove(_ i: Int, folder: Bool) -> Bool {
@@ -576,8 +641,8 @@ extension NativeFiles {
                                            flush: VirtioBlock.flushRoot) == true
             }) == true else { return false }
         }
-        unlink(i, release: true)
-        if owns(info.parent) { _ = refresh(info.parent) }
+        unlink(i, .release)
+        changed(info.parent, .removed, folder: folder)
         return folder || info.links == 1 || refreshAliases(info.inode)
     }
 
@@ -616,10 +681,10 @@ extension NativeFiles {
             }) == true else { return false }
         }
         if let target, let meta = stat(target) {
-            unlink(target, release: !retainTarget)
+            unlink(target, retainTarget ? .retire : .release)
             if meta.links > 1 && meta.mode & 0o170000 != 0o040000 { _ = refreshAliases(meta.inode) }
         }
-        unlink(i, release: false)
+        unlink(i, .move)
         let slot = bucket(destination, to)
         let next = unsafe buckets[slot]
         unsafe entries[i - first].file = .init(mode: info.mode, uid: info.uid, gid: info.gid, size: info.size,
@@ -629,8 +694,11 @@ extension NativeFiles {
         unsafe entries[i - first].leaf = leaf
         unsafe entries[i - first].next = next
         unsafe buckets[slot] = i
-        if owns(info.parent) { _ = refresh(info.parent) }
-        if destination != info.parent && owns(destination) { _ = refresh(destination) }
+        let folder = info.mode & 0o170000 == 0o040000
+        changed(info.parent, destination == info.parent && target == nil ? .unchanged : .removed, folder: folder)
+        if destination != info.parent {
+            changed(destination, target == nil ? .added : .unchanged, folder: folder)
+        }
         // The swap has already committed. The caller must finish detaching
         // an open predecessor even if rereading the new metadata fails.
         return refresh(i) || retainTarget
@@ -649,7 +717,7 @@ extension NativeFiles {
             guard BaseImage.lookup(info.parent, name) == index,
                   let entry = create(info.parent, name, mode: info.mode & 0o777,
                                      uid: info.uid, gid: info.gid, folder: true) else { return false }
-            unlink(entry, release: true)
+            unlink(entry, .release)
             return true
         } == true
     }
@@ -670,9 +738,11 @@ extension NativeFiles {
                 } == true
             }) == true else { return nil }
         }
+        // The name is on disk even if an alias cannot be read back.
+        unsafe listing = nil
+        changed(parent, .added, folder: false)
         guard refreshAliases(info.inode) else { return nil }
         unsafe misses.remove(parent, name)
-        if owns(parent) { _ = refresh(parent) }
         return lookup(parent, name)
     }
 
@@ -685,7 +755,7 @@ extension NativeFiles {
                 unsafe pool?.symlink(path, target: target, uid: uid, gid: gid, read: VirtioBlock.readRoot,
                                      write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot)
             }) ?? nil else { return nil }
-            if owns(parent) { _ = refresh(parent) }
+            changed(parent, .added, folder: false)
             return register(name, metadata(file, parent))
         }
         guard let fs = unsafe ufs, let dir = directory(parent, on: fs),

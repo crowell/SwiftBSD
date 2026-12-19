@@ -64,7 +64,6 @@ struct ZFS {
     private struct DirectoryCache {
         var path = InlineArray<1024, UInt8>(repeating: 0)
         var length = 0
-        var generation = -1
         var value: (ZFSNode?, UInt64)?
     }
     private var parentCache = DirectoryCache()
@@ -204,9 +203,10 @@ struct ZFS {
     private mutating func directory(_ path: Span<UInt8>, read: ZFSRead) -> (ZFSNode?, UInt64)? {
         guard path.count > 0, path.count < 1024, path[0] == 47 else { return nil }
         if path.count == 1 { return (root, rootID) }
-        // The EFI manifest groups siblings. A cached parent is valid only
-        // within this imported pool and until the next intent-log append.
-        if parentCache.generation == intent.remaining, parentCache.length == path.count,
+        // Cache only positive directory bindings, never attributes or names
+        // inside them. Writes to a child leave this path and its immutable
+        // committed node intact. Directory unlink and rename invalidate it.
+        if parentCache.length == path.count,
            path.zfsEquals(parentCache.path.span.extracting(0..<path.count)) {
             return parentCache.value
         }
@@ -239,7 +239,6 @@ struct ZFS {
         }
         for i in 0..<path.count { parentCache.path[i] = path[i] }
         parentCache.length = path.count
-        parentCache.generation = intent.remaining
         parentCache.value = (node, object)
         return (node, object)
     }
@@ -431,7 +430,10 @@ struct ZFS {
 
     private mutating func editableDirectory(_ id: UInt64, read: ZFSRead) -> Bool {
         if intent.created(id) { return intent.links(id, base: 1) != 0 }
-        guard let parent = committed(id, read: read) else { return false }
+        // Neither type nor immutable flags can change in a log record.
+        // Recounting the children adds no information to this check.
+        guard let node = meta.object(id, on: disk, cache: &cache, read: read),
+              let parent = attributes(node, object: id, read: read) else { return false }
         return parent.directory && parent.editable
     }
 
@@ -465,6 +467,7 @@ struct ZFS {
               editableDirectory(parent, read: read) else { return false }
         var empty = true
         guard visit(in: path, read: read, { _, _ in empty = false; return false }), empty else { return false }
+        parentCache.length = 0
         return intent.append(file.object, on: disk, at: parent, bytes: path.extracting(index..<path.count),
                              operation: .remove(directory: true), read: read, write: write, flush: flush)
     }
@@ -491,6 +494,7 @@ struct ZFS {
                     else { return false }
             }
         }
+        if from.directory { parentCache.length = 0 }
         let target = destination.extracting(start..<destination.count)
         return intent.append(from.object, on: disk, at: parent, bytes: source.extracting(index..<source.count),
                              operation: .rename(replacing: to?.object ?? 0, into: other, directory: from.directory),
