@@ -55,7 +55,9 @@ def reference(args, work, media, runtime, token, *, prepare):
         script += f"test -x {folder}/probe\n"
         if args.pkg_archive:
             script += ("test -s /mnt/var/db/pkg/local.sqlite\n"
-                       "chroot /mnt /usr/local/sbin/pkg-static info -e pkg\n")
+                       "mount -t devfs devfs /mnt/dev\n"
+                       "chroot /mnt /usr/local/sbin/pkg-static info -e pkg\n"
+                       "umount /mnt/dev\n")
     if args.fs == "ufs":
         script += "umount /mnt\n"
     elif prepare:
