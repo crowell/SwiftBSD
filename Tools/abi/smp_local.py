@@ -31,9 +31,11 @@ def report(log, cpus, swiftbsd):
     data = log.read_text(errors="replace").replace("\r", "")
     if data.count("process-local SMP probe passed") != 1:
         raise ValueError(f"incomplete process-local probe in {log}")
-    rows = re.findall(r"^local mode=(sugid-direct|sugid-indirect|cpu-direct|cpu-indirect) workers=(\d+) calls=(\d+) "
+    rows = re.findall(r"^local mode=(sugid-direct|sugid-indirect|cpu-direct|cpu-indirect|sugid-unpinned|cpu-unpinned) workers=(\d+) calls=(\d+) "
                       r"wall-us=(\d+) overlap-us=(\d+)$", data, re.M)
     variants = ("sugid-direct", "sugid-indirect", "cpu-direct", "cpu-indirect")
+    if cpus > 1:
+        variants += ("sugid-unpinned", "cpu-unpinned")
     if [(mode, int(workers)) for mode, workers, *_ in rows] != [(mode, cpus) for mode in variants]:
         raise ValueError(f"missing local syscall result in {log}")
     for mode, workers, calls, wall, overlap in rows:
@@ -50,8 +52,9 @@ def report(log, cpus, swiftbsd):
             raise ValueError(f"missing per-CPU fastcall counts in {log}")
         for mode, row in zip(variants, fast):
             values = [int(item) for item in row.split()]
-            if len(values) != cpus or (cpus > 1 and mode.endswith("indirect") and
-                                      any(n <= 27000 for n in values[1:])):
+            minimum = 1000 if mode.endswith("unpinned") else 27000 if mode.endswith("indirect") else 0
+            if len(values) != cpus or (cpus > 1 and minimum and
+                                      any(n <= minimum for n in values[1:])):
                 raise ValueError(f"{mode} did not execute on each AP in {log}")
             print(f"{log.name}: {mode} per-CPU fastcalls {values}", flush=True)
     elif fast:

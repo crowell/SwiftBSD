@@ -1830,9 +1830,9 @@ struct Scheduler {
                     if case .syscall = trap {
                         switch task.frame.x8 {
                         #if arch(arm64)
-                        case 20, 24, 25, 39, 43, 47, 232, 234: task.noteUserWork(true)
+                        case 20, 24, 25, 39, 43, 47, 232, 234, 253, 581: task.noteUserWork(true)
                         #else
-                        case 20, 24, 25, 39, 43, 47, 234: task.noteUserWork(true)
+                        case 20, 24, 25, 39, 43, 47, 234, 253, 581: task.noteUserWork(true)
                         #endif
                         default: task.noteUserWork(longUser)
                         }

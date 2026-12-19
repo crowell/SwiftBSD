@@ -54,13 +54,13 @@ read_fast(uint64_t values[MAX_CPU], int cpus)
 static void
 child(int cpu, int cpus, int mode, int gate, int ready, int report)
 {
-    pin(cpu);
-    if (mode < 2) {
+    if (mode < 4) pin(cpu);
+    if (mode < 2 || mode == 4) {
         // FreeBSD's setugid bit is sticky. The pre-existing value can be
         // inherited from login, but this transition must set it to one.
         CHECK(setresuid(0, 2000 + cpu, 0) == 0);
         CHECK(issetugid() == 1 && syscall(SYS_issetugid) == 1);
-    } else {
+    } else if (mode < 4) {
         CHECK(sched_getcpu() == cpu && syscall(SYS_sched_getcpu) == cpu);
         if (cpus > 1) {
             pin((cpu + 1) % cpus);
@@ -69,6 +69,9 @@ child(int cpu, int cpus, int mode, int gate, int ready, int report)
             pin(cpu);
             CHECK(sched_getcpu() == cpu && syscall(SYS_sched_getcpu) == cpu);
         }
+    } else {
+        int on = sched_getcpu();
+        CHECK(on >= 0 && on < cpus);
     }
     char token;
     CHECK(write(ready, "r", 1) == 1);
@@ -79,11 +82,12 @@ child(int cpu, int cpus, int mode, int gate, int ready, int report)
         long result;
         switch (mode) {
         case 0: result = issetugid(); break;
-        case 1: result = syscall(SYS_issetugid); break;
+        case 1: case 4: result = syscall(SYS_issetugid); break;
         case 2: result = sched_getcpu(); break;
         default: result = syscall(SYS_sched_getcpu); break;
         }
-        CHECK(result == (mode < 2 ? 1 : cpu) && errno == EBUSY);
+        if (mode == 5) CHECK(result >= 0 && result < cpus && errno == EBUSY);
+        else CHECK(result == (mode < 2 || mode == 4 ? 1 : cpu) && errno == EBUSY);
     }
     span.end = microseconds();
     CHECK(span.end > span.begin);
@@ -130,7 +134,8 @@ run(int cpus, int mode)
     }
     CHECK(seen == (1U << cpus) - 1 && close(report[0]) == 0 && close(ready[0]) == 0);
     CHECK(last > first && (cpus == 1 || overlap_last > overlap_first));
-    static const char *names[] = {"sugid-direct", "sugid-indirect", "cpu-direct", "cpu-indirect"};
+    static const char *names[] = {"sugid-direct", "sugid-indirect", "cpu-direct", "cpu-indirect",
+                                  "sugid-unpinned", "cpu-unpinned"};
     printf("local mode=%s workers=%d calls=%d wall-us=%ju overlap-us=%ju\n",
            names[mode], cpus, LOOPS * cpus, (uintmax_t)(last - first),
            (uintmax_t)(overlap_last > overlap_first ? overlap_last - overlap_first : 0));
@@ -144,7 +149,10 @@ run(int cpus, int mode)
         // Raw syscall(2) must prove the requested operation ran on every
         // AP. A direct libc wrapper may use a user-space fast clock/CPU
         // mechanism, so its behavioral check is separate.
-        if (cpus > 1 && (mode & 1))
+        if (cpus > 1 && mode >= 4)
+            for (int i = 1; i < cpus; ++i)
+                CHECK(after[i] - before[i] > 1000);
+        else if (cpus > 1 && (mode & 1))
             for (int i = 1; i < cpus; ++i)
                 CHECK(after[i] - before[i] > LOOPS * 9 / 10);
     }
@@ -158,6 +166,7 @@ main(void)
     CHECK(sysctlbyname("kern.smp.cpus", &cpus, &length, NULL, 0) == 0 && length == sizeof(cpus));
     CHECK(cpus == 1 || cpus == 4);
     for (int mode = 0; mode < 4; ++mode) run(cpus, mode);
+    if (cpus > 1) for (int mode = 4; mode < 6; ++mode) run(cpus, mode);
     puts("process-local SMP probe passed");
     return 0;
 }
