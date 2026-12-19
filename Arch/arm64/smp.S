@@ -1,0 +1,160 @@
+// QEMU virt, non-secure EL1. The first four virt CPUs use Aff0 0..3
+// under both TCG and HVF. PSCI owns absent and powered-off CPUs. Never
+// let a secondary fall through _start or touch the boot stack and BSS.
+//
+// One mailbox per CPU. Only the boot CPU publishes jobs and joins them.
+// The worker owns its mailbox until it publishes completion. The state
+// word is 0 before startup, 1 when ready, 2 for a request and 3 for done.
+// Each publication pairs STLR with LDAR. Complete stores before sending
+// an event, since an event can arrive before the store becomes visible.
+.section .text.smp,"ax",@progbits
+.p2align 4
+.global smp_cpu_id
+smp_cpu_id:
+    mrs x0, mpidr_el1
+    and x0, x0, #255
+    ret
+
+.global smp_start
+smp_start:
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    ldr x20, =.Lslots
+    ldr x19, [x20]             // slot 0 holds the published CPU count
+    cbnz x19, .Lreturn
+    mov x19, #1
+    mrs x0, sctlr_el1
+    tbz x0, #0, .Lpublish
+    mrs x21, ttbr0_el1
+    tst x21, #4095
+    b.ne .Lpublish
+    bl smp_cpu_id
+    cbnz x0, .Lpublish
+    ldr w0, =0x84000000         // PSCI_VERSION, same conduit as SYSTEM_OFF
+    hvc #0
+    tbnz w0, #31, .Lpublish
+    cmp w0, #2                  // PSCI 0.2 or later
+    b.lo .Lpublish
+.Lnext_cpu:
+    add x22, x20, x19, lsl #7
+    ldr w0, =0xc4000003         // PSCI_CPU_ON (64-bit)
+    mov x1, x19
+    ldr x2, =.Lsecondary
+    orr x3, x21, x19            // TTBR0 and CPU number, no data load before MMU
+    dsb sy
+    hvc #0
+    cbnz w0, .Lpublish          // first missing CPU ends the contiguous pool
+    mrs x1, cntfrq_el0
+    mrs x2, cntvct_el0
+.Lstarting:
+    ldar x0, [x22]
+    cbnz x0, .Lready
+    yield
+    isb
+    mrs x3, cntvct_el0
+    sub x3, x3, x2
+    cmp x3, x1
+    b.lo .Lstarting
+    // A late CPU can only park in its own unused mailbox.
+    b .Lpublish
+.Lready:
+    add x19, x19, #1
+    cmp x19, #4
+    b.lo .Lnext_cpu
+.Lpublish:
+    str x19, [x20]
+.Lreturn:
+    mov x0, x19
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #48
+    ret
+
+.p2align 6
+.Lsecondary:
+    msr daifset, #15
+    msr spsel, #1
+    and x19, x0, #4095
+    bic x0, x0, #4095
+    sub x1, x19, #1
+    cmp x1, #3
+    b.hs .Lpark
+    mrs x1, mpidr_el1
+    and x1, x1, #255
+    cmp x1, x19
+    b.ne .Lpark
+    ldr x1, =.Lstacks
+    add x1, x1, x19, lsl #17    // 128 KiB per worker, stack grows down
+    mov sp, x1
+    mov x29, xzr
+    ldr x1, =vectors
+    msr vbar_el1, x1
+    mov x1, #(3 << 20)
+    msr cpacr_el1, x1
+    isb
+    msr fpcr, xzr
+    msr fpsr, xzr
+    bl enable_mmu
+    ldr x20, =.Lslots
+    add x20, x20, x19, lsl #7
+    mov x0, #1
+    stlr x0, [x20]
+.Lwork_loop:
+    ldar x9, [x20]
+    cmp x9, #2
+    b.eq .Lexecute
+    wfe
+    b .Lwork_loop
+.Lexecute:
+    ldr x9, [x20, #8]
+    ldp x0, x1, [x20, #16]
+    ldp x2, x3, [x20, #32]
+    blr x9
+    str x0, [x20, #48]
+    mov x0, #3
+    stlr x0, [x20]
+    dsb ishst
+    sev
+    b .Lwork_loop
+.Lpark:
+    wfi
+    b .Lpark
+
+// x0 = worker index, x1 = kernel function, x2...x5 = arguments.
+.global smp_submit
+smp_submit:
+    ldr x6, =.Lslots
+    add x6, x6, x0, lsl #7
+    str x1, [x6, #8]
+    stp x2, x3, [x6, #16]
+    stp x4, x5, [x6, #32]
+    mov x7, #2
+    stlr x7, [x6]
+    dsb ishst
+    sev
+    ret
+
+.global smp_join
+smp_join:
+    ldr x1, =.Lslots
+    add x1, x1, x0, lsl #7
+1:  ldar x2, [x1]
+    cmp x2, #3
+    b.eq 2f
+    wfe
+    b 1b
+2:  ldr x0, [x1, #48]
+    mov x2, #1
+    str x2, [x1]
+    ret
+.ltorg
+
+.section .bss.smp,"aw",@nobits
+.p2align 7
+.Lslots:
+    .skip 4 * 128
+.p2align 12
+.Lstacks:
+    .skip 3 * 131072

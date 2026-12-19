@@ -13,12 +13,21 @@ clock_rtc:
     ldr w0, [x0]
     ret
 
-// QEMU virt GICv2, one CPU. Do not enable the distributor while another
+// QEMU virt GICv2. Do not enable the distributor while another
 // source can fire. SGIs may be permanently enabled, so check their pending
 // bits. The GICD_TYPER field limits this scan to 31 additional banks.
-.macro require_idle_gic
+.macro require_idle_gic worker=0
     ldr w6, [x4]
+.if \worker
+    // The boot CPU already owns the shared distributor when an AP
+    // initializes its banked interface and private peripheral interrupts.
+    cmp x10, #0
+    cset w7, ne
+    cmp w6, w7
+    b.ne busy
+.else
     cbnz w6, busy
+.endif
     ldr w6, [x5]
     cbnz w6, busy
     ldr w6, [x5, #0x14]       // GICC_RPR
@@ -105,10 +114,24 @@ busy:
     mov x0, #0
     ret
 
-// QEMU virt with GICv2. Reserve virtual timer PPI 27 on this CPU after
-// checking that firmware left the timer and both interfaces idle.
-.global enable_preemption
+// The boot CPU initializes the distributor exactly once. After that,
+// secondary CPUs reserve their own virtual timer and banked GIC state.
+.global enable_preemption, smp_user_init
+smp_user_init:
+    mrs x10, mpidr_el1
+    and x10, x10, #255
+    cmp x10, x0
+    b.ne busy
+    sub x2, x10, #1
+    cmp x2, #3
+    b.hs busy
+    ldr x2, =quantum
+    ldr x2, [x2]
+    cbz x2, busy
+    b .Ltimer_setup
 enable_preemption:
+    mov x10, #0
+.Ltimer_setup:
     // Trap EL0 timer programming and DAIF changes even on fallback.
     // Preserve the platform's counter-read permissions.
     mrs x2, cntkctl_el1
@@ -128,9 +151,14 @@ enable_preemption:
     cbz x1, busy
     mov x4, #0x08000000
 #ifdef GICV3
-    // QEMU virt, one redistributor for CPU 0. Enable only the EL1
-    // virtual timer in non-secure Group 1, with EOImode zero.
+    // QEMU virt has a pair of 64 KiB redistributor frames per CPU.
+    // Check the affinity before changing any private interrupt state.
     mov x5, #0x080a0000
+    add x5, x5, x10, lsl #17
+    ldr x6, [x5, #8]           // HVF requires a full 64-bit GICR_TYPER read
+    lsr x6, x6, #32
+    cmp w6, w10
+    b.ne busy
     ldr w6, [x5, #0x14]
     bic w6, w6, #2
     str w6, [x5, #0x14]
@@ -146,9 +174,10 @@ enable_preemption:
     mov w7, #0x40
     strb w7, [x5, #0x41b]
     str w6, [x5, #0x100]
+    cbnz x10, 3f
     mov w6, #0x12
     str w6, [x4]
-    dsb sy
+3:  dsb sy
     mov x0, #1
     msr ICC_SRE_EL1, x0
     isb
@@ -159,27 +188,73 @@ enable_preemption:
     isb
 #else
     add x5, x4, #0x10000
-    require_idle_gic
+    require_idle_gic 1
     strb wzr, [x4, #0x41b]
     mov w6, #0x80
     str w6, [x5, #4]
     mov w6, #(1 << 27)
     str w6, [x4, #0x100]
     mov w0, #1
+    cbnz x10, 3f
     str w0, [x4]
-    str w0, [x5]
+3:  str w0, [x5]
     dsb sy
 #endif
     ldr x2, =quantum
-    str x1, [x2]
+    str x1, [x2, x10, lsl #3]
+    cbnz x10, .Ltimer_probe
     ret
+
+// A failed AP timer would strand a thread in EL0 indefinitely. With
+// IRQs masked, require an actual pending timer on this CPU before it
+// can accept user threads. A worker that fails remains kernel-only.
+.Ltimer_probe:
+    mov x0, #1
+    msr cntv_tval_el0, x0
+    msr cntv_ctl_el0, x0
+    isb
+    mov x7, #65536
+1:
+#ifdef GICV3
+    mrs x6, ICC_HPPIR1_EL1
+#else
+    ldr w6, [x5, #24]
+    and w6, w6, #1023
+#endif
+    cmp w6, #27
+    b.eq 2f
+    subs x7, x7, #1
+    b.ne 1b
+    msr cntv_ctl_el0, xzr
+    isb
+    b .Lprobe_failed
+2:  mov x9, x30
+    mov x0, #-1
+    bl quantum_end
+    mov x30, x9
+    cmp x0, #-1
+    b.ne .Lprobe_failed
+    mov x0, #1
+    ret
+.Lprobe_failed:
+    ldr x1, =quantum
+    str xzr, [x1, x10, lsl #3]
+    b busy
+
+// Each CPU needs its own timer state. One CPU falling back to
+// cooperative scheduling must not strand an AP in EL0.
+.macro load_quantum
+    ldr x1, =quantum
+    mrs x2, mpidr_el1
+    and x2, x2, #3
+    ldr x1, [x1, x2, lsl #3]
+.endm
 
 // IRQs are masked in EL1. Only take an interrupt across ERET into EL0.
 .global quantum_start, quantum_end
 quantum_start:
     mov x3, #0xc0              // mask FIQ and IRQ unless we own the timer
-    ldr x1, =quantum
-    ldr x1, [x1]
+    load_quantum
     cbz x1, 1f
     msr cntv_tval_el0, x1
     mov x2, #1
@@ -191,8 +266,7 @@ quantum_start:
 // X0 is zero for a synchronous exception or -1 for an IRQ. Return 1 to
 // retry the saved context when no timer interrupt was actually claimed.
 quantum_end:
-    ldr x1, =quantum
-    ldr x1, [x1]
+    load_quantum
     cbz x1, no_timer
 #ifdef GICV3
     cbz x0, 1f
@@ -232,10 +306,10 @@ quantum_end:
 other_irq:
     cmp w7, #1020
     b.hs no_timer             // spurious, no EOI
-    // Unexpected source. Stop borrowing the interfaces, leave foreign
-    // pending state alone and fall back to cooperative scheduling.
+    // Unexpected source. Leave the distributor and other CPUs' timers
+    // intact. APs yield to the boot CPU without claiming a foreign IRQ.
+    cbnz x2, 2b
     str wzr, [x5]
-    str wzr, [x4]
     mov w7, #(1 << 27)
     str w7, [x4, #0x180]
     dsb sy
@@ -266,4 +340,4 @@ idle_timer:
 
 .bss
 .balign 8
-quantum: .zero 8
+quantum: .zero 4 * 8

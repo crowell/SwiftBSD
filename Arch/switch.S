@@ -59,6 +59,19 @@ fatal_vector:
     \op q30, q31, [x30, #784]
 .endm
 
+// APs execute the same EL0 return path as the BSP on a private kernel
+// stack. The BSP may have replaced this address space or its executable
+// pages since our last job. Refresh both local caches before entering it.
+.global smp_user_run
+smp_user_run:
+    clrex
+    dsb ish
+    tlbi vmalle1
+    dsb ish
+    ic iallu
+    dsb ish
+    isb
+
 .global run_user
 run_user:
     sub sp, sp, #192

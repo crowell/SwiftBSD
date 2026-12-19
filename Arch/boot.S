@@ -1,4 +1,4 @@
-// Entry contract: QEMU virt, AArch64, one core, non-secure EL1, MMU off.
+// Entry contract: QEMU virt, AArch64, boot CPU, non-secure EL1, MMU off.
 .section .text.boot,"ax",@progbits
 .global _start
 _start:
@@ -273,3 +273,5 @@ uart_ready:
     ubfx w0, w0, #4, #1
     eor w0, w0, #1
     ret
+
+#include "arm64/smp.S"
