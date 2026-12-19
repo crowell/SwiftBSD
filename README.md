@@ -37,12 +37,16 @@ for i in 1 2 3 4; do python3.12 -c 'sum(i*i for i in range(100000000))' & done
 wait
 ```
 
-The bootstrap CPU handles system calls, devices and mapping changes after
-the other CPUs return. A single busy process or a kernel-heavy operation
-such as `pkg update` can still spend most of its time on CPU 0. The scheduler
-keeps real-time and traced tasks on a serial path. A worker that cannot
-fit its sparse mappings in the temporary page tables runs on its next
-ordinary turn. ARM64 uses PSCI on QEMU virt.
+The bootstrap CPU still owns mutable kernel state. It handles native
+filesystem and device calls, VM mapping changes, and other calls after the
+other CPUs return. During bounded rounds, workers can answer selected
+process-local calls and read immutable base-image files into private pages.
+General concurrent kernel execution remains incomplete. A single busy
+process or an operation such as `pkg update` can still spend most of its
+time on CPU 0.
+The scheduler keeps real-time and traced tasks on a serial path. A worker
+that cannot fit its sparse mappings in the temporary page tables runs on
+its next ordinary turn. ARM64 uses PSCI on QEMU virt.
 amd64 currently requires QEMU TCG with firmware CPU discovery and working
 local APIC timers. Guests without secondary timer support expose one user CPU.
 
@@ -54,6 +58,9 @@ to run the identical workload under FreeBSD. The separate
 forked workers on two and four CPUs. It checks private memory, elapsed
 time, child CPU time and per-core counters against the same workload on
 FreeBSD GENERIC.
+
+The [paired syscall probes](Tools/abi/README.md) check worker fast-call
+counters and the same ABI cases on stock FreeBSD.
 
 ```sh
 python3 -B Tools/abi/smp_processes.py --arch arm64 --fetch
