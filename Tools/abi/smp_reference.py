@@ -32,7 +32,10 @@ def timings(data, cpus):
     pipe = re.findall(rb"^smp pipe roundtrip rounds=128 mean-ns=(\d+)$", data, re.M)
     if len(pipe) != 1 or not int(pipe[0]) or b"smp pipe roundtrip passed" not in data.splitlines():
         raise RuntimeError("Missing or invalid GENERIC pipe timing")
-    return [(int(cpu), int(t)) for cpu, t in files], int(pipe[0])
+    mutable = re.findall(rb"^smp mutable workers=(\d+) rounds=128 elapsed-us=(\d+)$", data, re.M)
+    if len(mutable) != 1 or int(mutable[0][0]) != cpus or not int(mutable[0][1]):
+        raise RuntimeError("Missing or invalid GENERIC mutable file timing")
+    return [(int(cpu), int(t)) for cpu, t in files], int(pipe[0]), int(mutable[0][1])
 
 
 def main():
@@ -76,10 +79,11 @@ def main():
             raise RuntimeError("Incomplete file dispatch probe")
         if f"smp pipe dispatch cpu={args.cpus-1} counters=0 passed".encode() not in data.splitlines():
             raise RuntimeError("Incomplete GENERIC pipe dispatch probe")
-        files, pipe = timings(data, args.cpus)
+        files, pipe, mutable = timings(data, args.cpus)
         for cpu, ns in files:
             print(f"smp file loop cpu={cpu} rounds=64 mean-ns={ns}")
         print(f"smp pipe roundtrip rounds=128 mean-ns={pipe}")
+        print(f"smp mutable workers={args.cpus} rounds=128 elapsed-us={mutable}")
         print(f"{args.arch} cpus={args.cpus} smp elapsed-us={elapsed(data, args.cpus)}")
         return 0
 

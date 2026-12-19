@@ -382,6 +382,72 @@ time_pipe(void)
     return 0;
 }
 
+// Exercise the same mutable file handlers on stock FreeBSD and SwiftBSD.
+// Each worker owns a different inode, so no data dependency serializes them.
+enum { io_size = 49152, io_rounds = 128 };
+static unsigned char src[4][io_size], dst[4][io_size];
+static struct timespec started[4], ended[4];
+static atomic_uint ready;
+
+static int
+mutable_worker(unsigned cpu)
+{
+    char path[64];
+    CHECK(pin(cpu) == 0);
+    snprintf(path, sizeof(path), "/tmp/smp-io-%d-%u", getpid(), cpu);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    memset(src[cpu], cpu + 1, io_size);
+    memset(dst[cpu], 0, io_size);
+    CHECK(write(fd, src[cpu], io_size) == io_size);
+    atomic_fetch_add(&ready, 1);
+    while (atomic_load(&ready) < cpus) sched_yield();
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &started[cpu]) == 0);
+    for (unsigned i = 0; i < io_rounds; ++i) {
+        size_t offset = i % 31;
+        ssize_t n = io_size - offset;
+        src[cpu][offset] = i + cpu;
+        src[cpu][io_size - 1] = i ^ cpu;
+        CHECK(pwrite(fd, src[cpu] + offset, n, offset) == n);
+        CHECK(pread(fd, dst[cpu], io_size, 0) == io_size);
+        CHECK(memcmp(src[cpu], dst[cpu], io_size) == 0);
+    }
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &ended[cpu]) == 0);
+    CHECK(lseek(fd, 0, SEEK_CUR) == io_size);
+    CHECK(close(fd) == 0 && unlink(path) == 0);
+    return 0;
+}
+
+static void *
+mutable_thread(void *arg)
+{
+    return (void *)(uintptr_t)mutable_worker((uintptr_t)arg);
+}
+
+static int
+time_mutable(void)
+{
+    pthread_t threads[4];
+    alarm(30);
+    for (uintptr_t i = 1; i < cpus; ++i)
+        CHECK(pthread_create(&threads[i], NULL, mutable_thread, (void *)i) == 0);
+    CHECK(mutable_worker(0) == 0);
+    long long first = INT64_MAX, last = 0;
+    for (unsigned i = 0; i < cpus; ++i) {
+        void *status;
+        if (i) CHECK(pthread_join(threads[i], &status) == 0 && status == NULL);
+        long long begin = (long long)started[i].tv_sec * 1000000000 + started[i].tv_nsec;
+        long long end = (long long)ended[i].tv_sec * 1000000000 + ended[i].tv_nsec;
+        if (begin < first) first = begin;
+        if (end > last) last = end;
+    }
+    alarm(0);
+    CHECK(last > first);
+    printf("smp mutable workers=%u rounds=%d elapsed-us=%lld\n",
+        cpus, io_rounds, (last - first) / 1000);
+    return 0;
+}
+
 int
 main(void)
 {
@@ -424,6 +490,7 @@ main(void)
     if (cpus > 1) CHECK(time_dispatch(cpus - 1) == 0);
     CHECK(time_pipe() == 0);
     puts("smp pipe roundtrip passed");
+    CHECK(time_mutable() == 0);
     puts("smp probe passed");
     return 0;
 }
