@@ -77,7 +77,16 @@ private struct RootPartition: UFSWritableDevice {
             }
             defer { Self.cache.write { unsafe Self.writers -= 1 } }
             #endif
-            return VirtioBlock.independentWrite(sector, from: bytes)
+            guard VirtioBlock.independentWrite(sector, from: bytes) else { return false }
+            #if !XFCE
+            // The volume grant or the sole group coordinator owns metadata
+            // writes. Install only completed small writes while the writer
+            // count still excludes fills which raced this submission.
+            if bytes.count <= 8192 {
+                Self.cache.write { unsafe Self.sectorsRead.insert(sector, bytes) }
+            }
+            #endif
+            return true
         }
         #endif
         #if !XFCE
@@ -1042,7 +1051,7 @@ extension NativeFiles {
         }
         return volume.write {
             guard SMP.metadata({ unsafe readWrite }),
-                  let file = unsafe pool?.info(name, read: VirtioBlock.independentRead),
+                  let file = unsafe pool?.info(name, read: readPublished),
                   file.object + (1 << 48) == t.number, file.size == t.size else { return .error(5) }
             var count: Int?
             guard UserSpace.residentInput(vm, address, t.count, { bytes in
@@ -1051,7 +1060,7 @@ extension NativeFiles {
                     flush: VirtioBlock.independentFlush)
             }) else { return nil }
             guard let count else { return .error(5) }
-            guard let updated = unsafe pool?.info(name, read: VirtioBlock.independentRead),
+            guard let updated = unsafe pool?.info(name, read: readPublished),
                   updated.object == file.object else {
                 SMP.metadata { unsafe readWrite = false }
                 return .error(5)

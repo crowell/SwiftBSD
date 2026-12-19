@@ -839,7 +839,16 @@ struct ZFSIntent {
         block.put(216, object)
         block.put(224, offset)
         block.put(232, n)
-        for i in 0..<bytes.count { block[376 + i] = bytes[i] }
+        var target = block.mutableSpan
+        var output = target.mutableBytes
+        let input = bytes.bytes
+        var i = 0
+        while i <= bytes.count - 16 {
+            output.storeBytes(of: input.load(fromByteOffset: i, as: UInt128.self),
+                              toByteOffset: 376 + i, as: UInt128.self)
+            i += 16
+        }
+        for j in i..<bytes.count { block[376 + j] = bytes[j] }
     }
 
     private func header(_ index: Int, into block: inout ZILBlock) {
@@ -884,21 +893,44 @@ struct ZFSIntent {
             events[i] = event
             link(index, into: &block)
             seal(index, block: &block)
-            for j in 0..<8192 { payload[i * 8192 + j] = block[j] }
+            var target = payload.mutableSpan
+            var output = target.mutableBytes
+            let input = block.span.bytes
+            for j in stride(from: 0, to: 8192, by: 16) {
+                output.storeBytes(of: input.load(fromByteOffset: j, as: UInt128.self),
+                                  toByteOffset: i * 8192 + j, as: UInt128.self)
+            }
         }
 
-        guard prepare(disk, read: read) else { return false }
         let start = sector(count)
         var check = InlineArray<65536, UInt8>(repeating: 0)
-        do {
+        // Include both neighbours when the complete validation window
+        // fits in one request in this region. Keep the predecessor check
+        // independent of the all-zero check over the targets and successor.
+        #if ZFS_ROTATION_TESTS
+        let adjacent = false
+        #else
+        let adjacent = headed && slots + 2 <= Self.batchSlots &&
+            count % 2048 > 0 && count % 2048 + slots < 2048
+        #endif
+        if adjacent {
+            enabled = false
+            let window = length + 16384
+            var target = check.mutableSpan._consumingExtracting(0..<window)
+            guard disk.stillExported(read: read), read(start - 16, &target),
+                  target.count == window, target.span.extracting(8192..<window).zfsZero else { return false }
+            var previous = ZILBlock(repeating: 0)
+            for i in 0..<8192 { previous[i] = target[i] }
+            guard valid(count - 1, block: &previous) else { return false }
+        } else {
+            guard prepare(disk, read: read) else { return false }
             var target = check.mutableSpan._consumingExtracting(0..<length)
-            guard read(start, &target), target.count == length, target.span.zfsZero else { return false }
+            var tail = ZILBlock(repeating: 0)
+            guard read(start, &target), target.count == length, target.span.zfsZero,
+                  load(count + slots, into: &tail, read: read), tail.span.zfsZero else { return false }
         }
-        // The successor can be in a physically unrelated region.
-        var tail = ZILBlock(repeating: 0)
         let sent = payload.span.extracting(0..<length)
-        guard load(count + slots, into: &tail, read: read), tail.span.zfsZero,
-              startLog(read: read, write: write, flush: flush),
+        guard startLog(read: read, write: write, flush: flush),
               write(start, sent), flush() else { return false }
         var target = check.mutableSpan._consumingExtracting(0..<length)
         guard read(start, &target), target.span.zfsEquals(sent) else { return false }

@@ -344,16 +344,17 @@ struct ZFSWriteTests {
         precondition(pool.write(file, offset: 0, from: bytes.span,
                                 read: ok.read, write: ok.write, flush: ok.flush))
         precondition(ok.changes.map { $0.data.count } == [4096, 8192, 65536, 24576])
-        // Per batch: both export checks, predecessor, targets, successor,
-        // then exact readback. No per-record flush or repeated export reads.
-        precondition(ok.reads == 12 && ok.writes == 2 && ok.flushes == 2)
+        // The eight-record batch reads three validation ranges. The
+        // three-record batch fits both neighbours in the same request.
+        precondition(ok.reads == 10 && ok.writes == 2 && ok.flushes == 2)
         check(&pool, ok, bytes.count)
         var recovered = ok.open()!
         check(&recovered, ok, bytes.count)
 
         for group in 0..<2 {
             var faults: [Trial.Fault] = [.write(group + 1), .flush(group + 1)]
-            for i in 1...6 {
+            let reads = group == 0 ? 6 : 4
+            for i in 1...reads {
                 faults.append(.read(group * 6 + i))
                 faults.append(.corrupt(group * 6 + i))
             }
@@ -369,7 +370,7 @@ struct ZFSWriteTests {
                 case .write: precondition(issued == group + 1 && trial.flushes == group)
                 case .flush: precondition(issued == group + 1 && trial.flushes == group + 1)
                 case .read(let index), .corrupt(let index):
-                    let expected = group + (index % 6 == 0 ? 1 : 0)
+                    let expected = group + (index == group * 6 + reads ? 1 : 0)
                     precondition(issued == expected && trial.flushes == expected)
                 case .none: preconditionFailure()
                 }
