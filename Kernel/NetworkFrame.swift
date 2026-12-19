@@ -4,16 +4,56 @@
 struct NetworkAddress: Equatable {
     var ip: UInt64 = 0
     var port: UInt64 = 0
+    #if NATIVE_DISK && !XFCE
+    // Boot sets these values on the sole CPU before starting userland.
+    // Packet processing reads the configuration without borrowing Network.stack.
+    private struct Interface {
+        var guest: UInt64 = 0x0a00_020f
+        var router: UInt64 = 0x0a00_0202
+        var mask: UInt64 = 0xffff_ff00
+        var dns: UInt64 = 0x0a00_0203
+    }
+    private nonisolated(unsafe) static var nic = Interface()
+    static var guest: UInt64 { unsafe nic.guest }
+    static var router: UInt64 { unsafe nic.router }
+    static var mask: UInt64 { unsafe nic.mask }
+    static var dns: UInt64 { unsafe nic.dns }
+
+    // Build a bounded resolv.conf line from the four validated IPv4 octets.
+    // The kernel owns this read-only file for the lifetime of the boot.
+    static func resolver<T>(_ body: (Span<UInt8>) -> T) -> T {
+        let prefix = "nameserver ".utf8Span.span
+        var bytes = InlineArray<27, UInt8>(repeating: 0)
+        for i in 0..<prefix.count { bytes[i] = prefix[i] }
+        var i = prefix.count
+        let address = dns
+        for octet in 0..<4 {
+            let value = UInt8(truncatingIfNeeded: address >> (24 - 8 * octet))
+            if value >= 100 { bytes[i] = 48 + value / 100; i += 1 }
+            if value >= 10 { bytes[i] = 48 + value / 10 % 10; i += 1 }
+            bytes[i] = 48 + value % 10
+            bytes[i + 1] = octet == 3 ? 10 : 46
+            i += 2
+        }
+        return body(bytes.span.extracting(0..<i))
+    }
+
+    static func configure(guest: UInt64, router: UInt64, mask: UInt64, dns: UInt64) {
+        unsafe nic = Interface(guest: guest, router: router, mask: mask, dns: dns)
+    }
+    #else
     static let guest: UInt64 = 0x0a00_020f
     static let router: UInt64 = 0x0a00_0202
+    static let mask: UInt64 = 0xffff_ff00
+    #endif
     static let loopback: UInt64 = 0x7f00_0001
 
     var local: Bool { ip == Self.guest || ip == Self.loopback }
     var unicast: Bool {
-        ip >= 0x0100_0000 && ip < 0xe000_0000 && ip != 0x0a00_02ff &&
+        ip >= 0x0100_0000 && ip < 0xe000_0000 && ip != (Self.guest | (Self.mask ^ 0xffff_ffff)) &&
             (ip >> 24 != 127 || ip == Self.loopback)
     }
-    var hop: UInt64 { ip >> 8 == Self.guest >> 8 ? ip : Self.router }
+    var hop: UInt64 { ip & Self.mask == Self.guest & Self.mask ? ip : Self.router }
 }
 
 struct NetworkFrame {

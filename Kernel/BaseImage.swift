@@ -102,13 +102,31 @@ enum BaseImage {
     static var active: Bool { stat(root) != nil }
     static var count: Int { Platform.withBase { Header($0)?.count ?? 0 } }
 
+    #if NETWORK && NATIVE_DISK && !XFCE
+    // Only overlay the installer's exact resolver template. A customized
+    // image keeps its own file, and the immutable boot bytes stay untouched.
+    private static func usesLease(_ image: Span<UInt8>, _ entry: Entry) -> Bool {
+        NetworkAddress.dns != 0x0a00_0203 && entry.metadata.mode & 0o170000 == 0o100000 &&
+            image.extracting(entry.path).equals("/etc/resolv.conf") &&
+            image.extracting(entry.payload).equals("nameserver 10.0.2.3\n")
+    }
+    #endif
+
     static func stat(_ index: Int) -> Metadata? {
         #if NATIVE_DISK
         if NativeFiles.owns(index) { return NativeFiles.stat(index) }
         #endif
         return Platform.withBase { image in
-            guard let header = Header(image) else { return nil }
-            return Entry(image, header, index)?.metadata
+            guard let header = Header(image), let entry = Entry(image, header, index) else { return nil }
+            #if NETWORK && NATIVE_DISK && !XFCE
+            if usesLease(image, entry) {
+                let m = entry.metadata
+                return Metadata(mode: m.mode, uid: m.uid, gid: m.gid,
+                                size: NetworkAddress.resolver { UInt64($0.count) },
+                                inode: m.inode, links: m.links, mtime: m.mtime, parent: m.parent)
+            }
+            #endif
+            return entry.metadata
         }
     }
 
@@ -129,6 +147,9 @@ enum BaseImage {
         return Platform.withBase { image in
             guard let header = Header(image), let entry = Entry(image, header, index),
                   !entry.directory else { return nil }
+            #if NETWORK && NATIVE_DISK && !XFCE
+            if usesLease(image, entry) { return NetworkAddress.resolver(body) }
+            #endif
             return body(image.extracting(entry.payload))
         }
     }

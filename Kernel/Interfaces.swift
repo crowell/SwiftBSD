@@ -27,12 +27,16 @@ enum Interfaces {
         var broadcast: UInt32 { ip | ~mask }
         var kind: UInt64 { loop ? 24 : 6 } // IFT_LOOP or IFT_ETHER
         func withName(_ body: (String) -> Void) {
-            if loop { body("lo0") } else { body("vtnet0") }
+            if loop { body("lo0"); return }
+            #if arch(x86_64) && NATIVE_DISK && VIRTIO && !XFCE
+            if Network.usingE1000 { body("em0"); return }
+            #endif
+            body("vtnet0")
         }
 
         init?(_ index: UInt64) {
             self.index = index
-            // Loopback belongs to the stack and survives an absent virtio NIC.
+            // Loopback belongs to the stack and survives an absent Ethernet NIC.
             if index == 1 {
                 ip = UInt32(NetworkAddress.loopback)
                 mac = 0
@@ -49,6 +53,9 @@ enum Interfaces {
             guard end > 0, end < 16, end < bytes.count else { return nil }
             let name = bytes.extracting(0..<end)
             if name.equals("lo0") { return 1 }
+            #if arch(x86_64) && NATIVE_DISK && VIRTIO && !XFCE
+            if Network.usingE1000 { return name.equals("em0") ? 2 : nil }
+            #endif
             if name.equals("vtnet0") { return 2 }
             return nil
         }
