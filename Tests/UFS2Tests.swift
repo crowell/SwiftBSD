@@ -79,6 +79,10 @@ struct UFS2Tests {
             pos += length
         }
         inode(file, 0o100000, (tripleBlock + 2) * 4096, 200)
+        data.put(4_500_000_000, at: file + 32, bytes: 8)
+        data.put(1_600_000_000, at: file + 40, bytes: 8)
+        data.put(123_456_789, at: file + 64)
+        data.put(987_654_321, at: file + 68)
         data.put(192, at: file + 120)
         data.put(208, at: file + 200)
         data.put(216, at: file + 208)
@@ -121,6 +125,9 @@ struct UFS2Tests {
         let fs = UFS2.mount(disk)!
         let file = fs.lookup("/data".utf8Span.span)!
         precondition(file.regular && file.inode == 33 && fs.stat(64) == nil)
+        precondition(file.atime == 4_500_000_000 && file.atimeNanos == 987_654_321)
+        precondition(file.mtime == 1_600_000_000 && file.mtimeNanos == 123_456_789)
+        precondition(!fs.setTimes(file, access: nil, modified: (10, 20), now: (30, 40)) && disk.writes == 0)
         precondition(fs.stat(.max) == nil && fs.stat(1) == nil)
         precondition(read(fs, file, 4094, 5) == [1, 1, 2, 2, 2])
         precondition(read(fs, file, 8191, 4) == [2, 0, 0, 0])
@@ -452,6 +459,36 @@ struct UFS2Tests {
         precondition(fs.usage()!.free + 14 * (b / fs.fragmentSize) == empty.free)
     }
 
+    private static func timestamps(_ fs: UFS2<Disk>, _ disk: Disk, now: UInt64) {
+        let file = fs.lookup("/dir/sub/nested".utf8Span.span)!
+        let access: (UInt64, UInt64) = (1_600_000_000, 123_456_789)
+        let modified: (UInt64, UInt64) = (1_650_000_000, 987_654_321)
+        let change: (UInt64, UInt64) = (now, 333_222_111)
+        let invalid: (UInt64, UInt64) = (0, 1_000_000_000)
+        let before = disk.writes
+        precondition(!fs.setTimes(file, access: invalid, modified: modified, now: change))
+        precondition(!fs.setTimes(file, access: access, modified: invalid, now: change))
+        precondition(!fs.setTimes(file, access: access, modified: modified, now: invalid))
+        precondition(fs.setTimes(file, access: nil, modified: nil, now: change))
+        precondition(disk.writes == before && fs.writable())
+        precondition(fs.setTimes(file, access: access, modified: (modified.0, 999_999_999), now: change))
+        // Reuse the original handle. An omitted field must retain its
+        // latest value from disk, including fractions of a second.
+        precondition(fs.setTimes(file, access: nil, modified: modified, now: change))
+        let alias = fs.lookup("/dir/sub/hard".utf8Span.span)!
+        precondition(alias.atime == access.0 && alias.atimeNanos == access.1)
+        precondition(alias.mtime == modified.0 && alias.mtimeNanos == modified.1)
+        precondition(fs.setTimes(file, access: access, modified: nil, now: change))
+        let link = fs.lookup("/dir/short".utf8Span.span, follow: false)!
+        precondition(fs.setTimes(link, access: nil, modified: access, now: change))
+        let directory = fs.lookup("/dir/sub".utf8Span.span)!
+        precondition(fs.setTimes(directory, access: nil, modified: access, now: change))
+        let fresh = UFS2(disk)!
+        precondition(fresh.stat(link.inode)?.mtimeNanos == access.1)
+        precondition(fresh.stat(directory.inode)?.mtime == access.0)
+        precondition(fresh.lookup("/dir/short".utf8Span.span)?.mtimeNanos == modified.1)
+    }
+
     // The VM test is the only caller that publishes edited images.
     // Always use fresh siblings of the original private newfs fixtures.
     private static func writes(_ path: String) throws {
@@ -530,6 +567,7 @@ struct UFS2Tests {
         precondition(fs.stat(victim.inode) == nil)
         let reused = create("reuse")!
         precondition(reused.inode == victim.inode && reused.generation != victim.generation)
+        precondition(!fs.setTimes(victim, access: (10, 20), modified: nil, now: (now, 0)))
         precondition(!fs.truncate(victim, size: 1, now: now))
         precondition(fs.truncate(reused, size: fs.blockSize * 14, now: now))
         precondition(fs.remove(home, "reuse".utf8Span.span, now: now))
@@ -637,6 +675,7 @@ struct UFS2Tests {
         }
         precondition(disk.writes == writes && fs.writable())
         precondition(fs.stat(large.inode)?.size == UInt64(bytes.count))
+        timestamps(fs, disk, now: now)
         let next = UFS2(disk)!
         precondition(next.writable() && fs.fsid == next.fsid)
         let persisted = next.lookup("/dir/persist".utf8Span.span)!

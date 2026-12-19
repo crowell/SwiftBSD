@@ -76,6 +76,9 @@ for dev in vtbd2 vtbd3 vtbd4; do
     test "$(tail -c 3 /mnt/dir/multi)" = ZZZ
     test "$(dd if=/mnt/dir/multi bs=1 skip=16777215 count=3 2>/dev/null)" = ZZZ
     test "$(stat -f '%u %g %Lp %l' /mnt/dir/sub/nested)" = '51 52 751 3'
+    times=$(stat -f '%.9Fa %.9Fm %.9Fc %.9FB' /mnt/dir/sub/hard)
+    echo "Restored UFS2 timestamps $times"
+    test "$times" = '1600000000.123456789 1650000000.987654321 1700000000.333222111 1650000000.987654321'
     test "$(cat /mnt/dir/old/inside)" = child
     test "$(stat -f %i /mnt/dir/old/..)" = "$(stat -f %i /mnt/dir)"
     test "$(stat -f %i /mnt/dir/sub/hard)" = "$(stat -f %i /mnt/dir/sub/nested)"

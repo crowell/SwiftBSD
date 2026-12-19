@@ -50,7 +50,8 @@ private extension Span where Element == UInt8 {
 }
 
 struct UFSInode {
-    let inode, mode, links, uid, gid, size, blocks, mtime, generation: UInt64
+    let inode, mode, links, uid, gid, size, blocks, generation: UInt64
+    let atime, atimeNanos, mtime, mtimeNanos: UInt64
     var directory: Bool { mode & 0o170000 == 0o040000 }
     var regular: Bool { mode & 0o170000 == 0o100000 }
     var symlink: Bool { mode & 0o170000 == 0o120000 }
@@ -67,7 +68,11 @@ struct UFSInode {
         gid = bytes.ufs32(8)
         size = bytes.ufs64(16)
         blocks = bytes.ufs64(24)
+        atime = bytes.ufs64(32)
         mtime = bytes.ufs64(40)
+        // The nanosecond fields reverse the order of the seconds fields.
+        mtimeNanos = bytes.ufs32(64)
+        atimeNanos = bytes.ufs32(68)
         generation = bytes.ufs32(80)
         guard links > 0, mode & 0o170000 != 0,
               !directory || (size >= 512 && size <= 0x7fffffff && size % 512 == 0),
@@ -841,7 +846,8 @@ extension UFS2 where Device: UFSWritableDevice {
 
     // Read the sector again so updating one inode cannot revert a
     // neighboring inode just created in the same operation.
-    private func saveInode(_ number: UInt64, _ image: Span<UInt8>, now: UInt64, touch: Bool = true) -> Bool {
+    private func saveInode(_ number: UInt64, _ image: Span<UInt8>, now: UInt64,
+                           touch: Bool = true, changeNanos: UInt64 = 0) -> Bool {
         var block = UFSSector(repeating: 0)
         var dst = block.mutableSpan
         guard device.read(inodeSector(number), into: &dst) else { return false }
@@ -852,10 +858,12 @@ extension UFS2 where Device: UFSWritableDevice {
             if touch {
                 data.putUFS(now, 40, 8)
                 data.putUFS(0, 64)
-                data.putUFS(data.span.ufs64(232) &+ 1, 232, 8)
             }
+            // FreeBSD advances di_modrev on every ctime update, including
+            // attribute changes which preserve the content timestamps.
+            data.putUFS(data.span.ufs64(232) &+ 1, 232, 8)
             data.putUFS(now, 48, 8)
-            data.putUFS(0, 72)
+            data.putUFS(changeNanos, 72)
             data.putUFS(UInt64(data.span.ufsCRC(zero: 244)), 244)
         }
         return device.write(inodeSector(number), from: block.span)
@@ -1397,6 +1405,36 @@ extension UFS2 where Device: UFSWritableDevice {
         if let gid { image.putUFS(gid, 8) }
         return begin(&edit) && saveInode(file.inode, image.span, now: now, touch: false)
             && finish(&edit, now: now)
+    }
+
+    func setTimes(_ handle: UFSInode, access: (UInt64, UInt64)?, modified: (UInt64, UInt64)?,
+                  now: (UInt64, UInt64)) -> Bool {
+        var edit = UFSChange()
+        var inode = UFSSector(repeating: 0)
+        guard access?.1 ?? 0 < 1_000_000_000, modified?.1 ?? 0 < 1_000_000_000, now.1 < 1_000_000_000,
+              loadSuper(&edit), let file = loadInode(handle, &inode, &edit),
+              file.regular || file.directory || file.symlink else { return false }
+        if access == nil && modified == nil { return true }
+        let offset = Int(file.inode % 2) * 256
+        var image = inode.mutableSpan._consumingExtracting(offset..<(offset + 256))
+        if let access {
+            image.putUFS(access.0, 32, 8)
+            image.putUFS(access.1, 68)
+        }
+        if let modified {
+            image.putUFS(modified.0, 40, 8)
+            image.putUFS(modified.1, 64)
+            // FreeBSD's setutimes moves birthtime back when an archive
+            // restores an older mtime. Seconds are signed time_t bit patterns.
+            let birth = image.span.ufs64(56)
+            if Int64(bitPattern: modified.0) < Int64(bitPattern: birth)
+                || (modified.0 == birth && modified.1 < image.span.ufs32(76)) {
+                image.putUFS(modified.0, 56, 8)
+                image.putUFS(modified.1, 76)
+            }
+        }
+        return begin(&edit) && saveInode(file.inode, image.span, now: now.0, touch: false, changeNanos: now.1)
+            && finish(&edit, now: now.0)
     }
 
     // Persist the new link count before exposing the extra name. A
