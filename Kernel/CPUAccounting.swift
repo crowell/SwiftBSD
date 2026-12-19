@@ -22,6 +22,14 @@ struct CPUAccounting {
     mutating func system(_ ticks: UInt64, on cpu: Int) { cores[cpu].system &+= ticks }
 
     mutating func idle(_ ticks: UInt64) { waiting &+= ticks }
+
+    // CPU 0 was waiting for the entire round trip. The requesting
+    // thread was waiting only outside the AP handler's measured interval.
+    mutating func handoff(roundTrip: UInt64, service: UInt64) -> UInt64 {
+        idle(roundTrip)
+        return roundTrip - min(service, roundTrip)
+    }
+
     mutating func interrupt(_ ticks: UInt64, on cpu: Int = 0) {
         cores[cpu].interrupts &+= ticks
     }

@@ -306,7 +306,7 @@ struct Scheduler {
                 threadUsage.involuntary &+= 1
             } else if job.pageFault {
                 // The fault address register is local to the worker.
-                // Re-execute with this process selected on the boot path.
+                // Re-execute with this process selected for ordinary dispatch.
                 unsafe TopMemory.events.traps &+= 1
                 cpu.retryFault = true
             } else {
@@ -2179,7 +2179,12 @@ struct Scheduler {
             if task.cpu.trapCPU == 0 {
                 outcome = handleEntry(entry, task: &task, aio: &aio, environment: &environment)
             } else {
-                outcome = transfer(entry, task: &task, aio: &aio, environment: &environment)
+                let reply = transfer(entry, task: &task, aio: &aio, environment: &environment)
+                // The same thread ran on the AP during service. Only the
+                // gap between mailbox service and round trip is off-CPU.
+                since &+= reply.wait
+                parked &+= reply.wait
+                outcome = reply.outcome
             }
             switch outcome {
             case .again: continue
@@ -2208,11 +2213,12 @@ struct Scheduler {
         let environment: UnsafeMutablePointer<KernelEnvironment>
         let owner: SMP.Execution
         let entry: Entry
+        var serviceTicks: UInt64 = 0
     }
 
     @inline(never)
     private mutating func transfer(_ entry: Entry, task: inout Task, aio: inout AsyncIO,
-                                   environment: inout KernelEnvironment) -> Outcome {
+                                   environment: inout KernelEnvironment) -> (outcome: Outcome, wait: UInt64) {
         let cpu = UInt64(task.cpu.trapCPU)
         precondition(cpu > 0 && cpu < SMP.userCount)
         let owner = SMP.unbind(0)
@@ -2223,7 +2229,7 @@ struct Scheduler {
                     withUnsafeMutablePointer(to: &environment) { env in
                         var handoff = unsafe Handoff(scheduler: scheduler, task: selected, aio: queue,
                                                      environment: env, owner: owner, entry: entry)
-                        return withUnsafePointer(to: &handoff) { pointer in
+                        return withUnsafeMutablePointer(to: &handoff) { pointer in
                             SMP.releaseKernel()
                             SMP.requireUnlocked()
                             let start = clock_ticks()
@@ -2233,8 +2239,9 @@ struct Scheduler {
                             let raw = smp_join(cpu)
                             let waited = clock_ticks() &- start
                             SMP.acquireKernel()
-                            unsafe SystemInfo.accounting.idle(waited)
-                            return Outcome(rawValue: raw)!
+                            let service = unsafe pointer.pointee.serviceTicks
+                            let wait = unsafe SystemInfo.accounting.handoff(roundTrip: waited, service: service)
+                            return (Outcome(rawValue: raw)!, wait)
                         }
                     }
                 }
@@ -2254,7 +2261,8 @@ struct Scheduler {
         SMP.acquireKernel()
         defer { SMP.releaseKernel() }
         let start = clock_ticks()
-        let work = unsafe UnsafePointer<Handoff>(bitPattern: UInt(address))!.pointee
+        let request = unsafe UnsafeMutablePointer<Handoff>(bitPattern: UInt(address))!
+        let work = unsafe request.pointee
         precondition(unsafe work.task.pointee.execution == work.owner)
         let owner = unsafe work.owner
         UserSpace.activate(owner.vmSlot)
@@ -2270,6 +2278,7 @@ struct Scheduler {
         } else {
             unsafe SystemInfo.accounting.system(elapsed, on: Int(cpu))
         }
+        unsafe request.pointee.serviceTicks = elapsed
         return outcome.rawValue
     }
 

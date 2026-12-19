@@ -1,5 +1,5 @@
-// QEMU TCG application processors. The boot CPU owns scheduling and all
-// devices. Publish one job per AP, join before reclaiming any of its input.
+// QEMU TCG application processors. The boot CPU schedules user rounds
+// and syscall dispatch. Join each job before reclaiming any of its input.
 // An idle AP sleeps in HLT, with only its local wakeup IPI unmasked.
 .set AP_MAX, 4
 .set AP_STACK, 524288

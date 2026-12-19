@@ -1112,7 +1112,7 @@ enum UserSpace {
     private static func workerTimespecFrames(_ index: Int, stackBytes: UInt64,
                                              at address: UInt64) -> (UInt64, UInt64?)? {
         // Restrict workers to the permanently allocated lower leaf tables.
-        // Sparse, high, guard and unmapped ranges use the BSP's fault path.
+        // Sparse, high, guard and unmapped ranges use the ordinary fault path.
         guard index >= 0 && index < pidMax, address >= AnonymousMemory.lowerBound,
               address < stackTop && 16 <= stackTop - address else { return nil }
         guard stackBytes >= UInt64(InitialStack.maximumBytes),
@@ -1162,8 +1162,8 @@ enum UserSpace {
     // Read a small resident private buffer using the selected process's
     // leaves, without consulting the boot CPU's mutable supervisor alias.
     // The caller must hold the same SMP round that froze these leaves. A
-    // pending-zero, shared, file-backed or unmapped page asks the boot CPU
-    // to take its normal fault/copyin path instead.
+    // pending-zero, shared, file-backed or unmapped page needs the normal
+    // fault/copyin path after the join.
     private static func workerReadableFrame(_ table: UInt64, _ address: UInt64,
                                             stack: Bool) -> UInt64? {
         let leaf = table + address / page * 8
@@ -1204,7 +1204,7 @@ enum UserSpace {
 
     // One page of private input, even when it straddles two physical pages.
     // No pointer or frame escapes the joined worker round. Larger and shared
-    // buffers must use the BSP until there is an independently pinned VM view.
+    // buffers require ordinary dispatch until there is an independently pinned VM view.
     static func workerReadPrivatePage(_ index: Int, stackBytes: UInt64,
                                       at address: UInt64,
                                       into output: inout MutableSpan<UInt8>) -> Bool {
@@ -1273,7 +1273,7 @@ enum UserSpace {
     // Publish a small result into one process's resident, exclusive pages.
     // The BSP holds the round through the preflight and copy, so a rejected
     // second page never leaves a partially written first page. COW, shared,
-    // file-backed and pending-zero pages use the ordinary BSP copyout path.
+    // file-backed and pending-zero pages use the ordinary copyout path.
     static func workerWritePrivatePage(_ index: Int, stackBytes: UInt64, at address: UInt64,
                                        from input: Span<UInt8>) -> Bool {
         let count = input.count

@@ -129,7 +129,7 @@ extension SMP {
         // return to the boot CPU. sched_getcpu instead reports this worker.
         var setugid: Bool = false
         // Only jobs with an exclusive process VM receive a copyout slot.
-        // Sibling threads still return pointer syscalls to the BSP.
+        // Sibling threads use ordinary dispatch for pointer syscalls.
         var copyoutSlot: Int = -1
         var stackBytes: UInt64 = 0
         var clockFrequency: UInt64 = 0
@@ -248,7 +248,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
     unsafe job.pointee.start = clock_ticks()
     // Identity results and the clock resolution are copied before dispatch.
     // The clock copyout additionally checks immutable user tables and private
-    // frames. Other syscalls return to the BSP for normal scheduling, tracing
+    // frames. Other syscalls wait for the join before full dispatch, tracing
     // and signal delivery. The count and time bounds limit a tight loop.
     while true {
         let entered = clock_ticks()
@@ -306,10 +306,10 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                 continue
             }
         }
-        // Only the boot CPU reads descriptor tables. An image range or a
+        // The dispatcher snapshots each descriptor under Giant. An image range or a
         // complete tiny native-file copy is frozen in this Job until every
         // worker joins. Different fds, restricted capabilities, long reads
-        // and non-private destinations return to ordinary BSP dispatch.
+        // and non-private destinations use ordinary dispatch after the join.
         if syscall && fastCalls < 1023 && withinBudget && number == 475,
            unsafe job.pointee.copyoutSlot >= 0 {
             let indirect = entry == 0 || entry == 198
@@ -367,7 +367,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         // thr_self only copies this thread's immutable ID. The worker may
         // write it when the process owns its VM exclusively and the entire
         // destination is backed by private, already writable pages. Other
-        // mappings return to the BSP for normal fault and COW handling.
+        // mappings need ordinary fault and COW handling after the join.
         if syscall && fastCalls < 1023 && withinBudget && number == 432,
            unsafe job.pointee.copyoutSlot >= 0 {
             let output = entry == 0 || entry == 198
