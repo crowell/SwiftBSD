@@ -2809,6 +2809,9 @@ struct Filesystem {
         let writable: Bool
         let canWrite: Bool
         let canPwrite: Bool
+        // Before this scope took its temporary reference, no other fd,
+        // process or queued right shared the open description's offset.
+        let soleOwnerAtPin: Bool
         let nativeIndex: Int?
         let nativeIncarnation: UInt64
     }
@@ -2837,6 +2840,7 @@ struct Filesystem {
                 flags: file.flags, writable: !file.pathOnly && file.flags & 3 != 0,
                 canWrite: !file.pathOnly && file.flags & 3 != 0 && handle.capability.allows(2),
                 canPwrite: !file.pathOnly && file.flags & 3 != 0 && handle.capability.allows(14),
+                soleOwnerAtPin: file.references == 1,
                 nativeIndex: nativeIndex, nativeIncarnation: nativeIncarnation
             )
         }
@@ -2848,15 +2852,19 @@ struct Filesystem {
     // Only the boot CPU calls this while it owns the filesystem round.
     // A reduced per-fd right, closed/reused fd, or replaced description
     // invalidates a pending worker operation even if its old slot is pinned.
+    // Implicit-offset I/O additionally requires one owner before pin and
+    // only that owner plus this scope's pin at submission. Positioned I/O
+    // still needs separate range and filesystem transaction ownership.
     func workerDescriptionMatches(_ snapshot: WorkerDescriptionSnapshot,
                                   positionedWrite: Bool) -> Bool {
-        guard snapshot.fd < descriptors.count,
+        guard fileGroup == 0, snapshot.fd < descriptors.count,
               let handle = descriptors[snapshot.fd], handle.slot == snapshot.slot,
               snapshot.writable,
               handle.capability.allows(positionedWrite ? 14 : 2),
               positionedWrite ? snapshot.canPwrite : snapshot.canWrite,
               let file = Table.file(snapshot.slot), file.descriptionID == snapshot.identity,
-              file.flags == snapshot.flags
+              file.flags == snapshot.flags,
+              positionedWrite || (snapshot.soleOwnerAtPin && file.references == 2)
         else { return false }
         #if NATIVE_DISK
         if file.nativeIncarnation != snapshot.nativeIncarnation { return false }

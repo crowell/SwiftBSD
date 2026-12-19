@@ -265,18 +265,26 @@ struct FSTests {
             precondition(oldIdentity != 0 && held.canWrite && held.canPwrite)
             precondition(owner.workerDescriptionMatches(held, positionedWrite: false))
             precondition(owner.workerDescriptionMatches(held, positionedWrite: true))
+            owner.fileGroup = 1
+            precondition(!owner.workerDescriptionMatches(held, positionedWrite: false))
+            owner.fileGroup = 0
             precondition(owner.call(frame(41, 3)) == .value(4))
+            precondition(!owner.workerDescriptionMatches(held, positionedWrite: false))
+            precondition(owner.workerDescriptionMatches(held, positionedWrite: true))
             precondition(owner.withWorkerDescription(4) { _, alias in
-                alias.identity == held.identity && alias.slot == held.slot
+                alias.identity == held.identity && alias.slot == held.slot &&
+                !alias.soleOwnerAtPin
             } == true)
             var child = owner
             child.onFork()
+            precondition(!owner.workerDescriptionMatches(held, positionedWrite: false))
             precondition(child.withWorkerDescription(3) { _, inherited in
                 inherited.identity == held.identity && inherited.slot == held.slot
             } == true)
             child.onExit()
-            precondition(owner.call(frame(6, 3)) == .value(0))
             precondition(owner.call(frame(6, 4)) == .value(0))
+            precondition(owner.workerDescriptionMatches(held, positionedWrite: false))
+            precondition(owner.call(frame(6, 3)) == .value(0))
             precondition(owner.call(frame(5, 1, 0x202, 0o600)) == .value(3))
             precondition(!owner.workerDescriptionMatches(held, positionedWrite: false))
             precondition(owner.withWorkerDescription(3) { _, reopened in
