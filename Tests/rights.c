@@ -5,6 +5,8 @@
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/sysctl.h>
+#include <sys/uio.h>
+#include <limits.h>
 #include <poll.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -132,6 +134,69 @@ batch(void)
         }
     }
     CHECK(n == count && close(s[1]) == 0);
+    return 0;
+}
+
+// tmux sends its terminal fds in separate imsg records along with a
+// vectored environment. A queued descriptor keeps the slave open.
+static int
+terminal(void)
+{
+    int pair[2], slave, out, received[2];
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
+    char *name = ptsname(master);
+    CHECK(name && (slave = open(name, O_RDWR | O_NOCTTY)) >= 0);
+    CHECK((out = dup(slave)) >= 0);
+    cap_rights_t rights, got;
+    CHECK(cap_rights_limit(out, cap_rights_init(&rights, CAP_WRITE)) == 0);
+    CHECK(socketpair(AF_LOCAL, SOCK_STREAM, 0, pair) == 0);
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    unsigned char data[IOV_MAX + 1];
+    struct iovec v[IOV_MAX + 1];
+    for (int i = 0; i <= IOV_MAX; i++) {
+        v[i] = (struct iovec){data + i, 1};
+        data[i] = (unsigned char)(i + 1);
+    }
+    struct msghdr m = {
+        .msg_iov = v, .msg_iovlen = IOV_MAX + 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control)
+    };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &slave, sizeof(int));
+    CHECK(sendmsg(pair[0], &m, 0) == -1 && errno == EMSGSIZE);
+    m.msg_iovlen = 1;
+    CHECK(sendmsg(pair[0], &m, 0) == 1 && close(slave) == 0);
+    m.msg_iovlen = IOV_MAX;
+    memcpy(CMSG_DATA(c), &out, sizeof(int));
+    CHECK(sendmsg(pair[0], &m, 0) == IOV_MAX && close(out) == 0);
+    for (int i = 0; i < 2; i++) {
+        m.msg_iovlen = i ? IOV_MAX : 1;
+        m.msg_controllen = sizeof(control);
+        memset(data, 0, sizeof(data));
+        CHECK(recvmsg(pair[1], &m, 0) == m.msg_iovlen && !(m.msg_flags & MSG_CTRUNC));
+        c = CMSG_FIRSTHDR(&m);
+        CHECK(c && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int)));
+        memcpy(&received[i], CMSG_DATA(c), sizeof(int));
+        for (int j = 0; j < m.msg_iovlen; j++)
+            CHECK(data[j] == (unsigned char)(j + 1));
+    }
+    CHECK(isatty(received[0]));
+    CHECK(cap_rights_get(received[1], &got) == 0 && !memcmp(&rights, &got, sizeof(got)));
+    CHECK(read(received[1], data, 1) == -1 && errno == ENOTCAPABLE);
+    CHECK(write(received[1], "abc", 3) == 3);
+    CHECK(readv(master, v, 4) == 3 && !memcmp(data, "abc", 3));
+    CHECK(write(master, "a\nb\n", 4) == 4);
+    CHECK(readv(received[0], v, 4) == 2 && !memcmp(data, "a\n", 2));
+    CHECK(readv(received[0], v, 4) == 2 && !memcmp(data, "b\n", 2));
+    CHECK(close(received[0]) == 0 && close(received[1]) == 0 && close(master) == 0);
+    CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
     return 0;
 }
 
@@ -269,6 +334,7 @@ main(void)
     CHECK(unlink("/tmp/right-empty") == 0);
     CHECK(broker() == 0);
     CHECK(batch() == 0);
+    CHECK(terminal() == 0);
     puts("rights probe passed");
     return 0;
 }
