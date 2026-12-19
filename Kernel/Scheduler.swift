@@ -1566,6 +1566,20 @@ struct Scheduler {
             jobs[cpu].clockEpochTicks = SystemInfo.monotonicEpochTicks
             jobs[cpu].wallClock = wallSnapshot
             if let hint = slots.span[slot]!.cpu.preadHint {
+                #if FULL_BASE && !NATIVE_DISK
+                if hint & SMP.sequentialReadTag != 0 {
+                    let fd = hint & ~SMP.sequentialReadTag
+                    if let ticket = slots.span[slot]!.process.fs.workerImmutableRead(fd) {
+                        jobs[cpu].immutableRead = ticket
+                        jobs[cpu].immutableOffset = ticket.offset
+                    }
+                } else {
+                    if let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
+                        jobs[cpu].preadDescriptor = hint
+                        jobs[cpu].preadPayload = payload
+                    }
+                }
+                #else
                 if let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
                     jobs[cpu].preadDescriptor = hint
                     jobs[cpu].preadPayload = payload
@@ -1577,14 +1591,8 @@ struct Scheduler {
                     jobs[cpu].nativePread = snapshot
                 }
                 #endif
+                #endif
             }
-            #if FULL_BASE && !NATIVE_DISK
-            if let hint = slots.span[slot]!.cpu.readHint,
-               let ticket = slots.span[slot]!.process.fs.workerImmutableRead(hint) {
-                jobs[cpu].immutableRead = ticket
-                jobs[cpu].immutableOffset = ticket.offset
-            }
-            #endif
             jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
         }
         jobs[primary].frame = task.frame
@@ -1603,6 +1611,20 @@ struct Scheduler {
             jobs[primary].clockEpochTicks = SystemInfo.monotonicEpochTicks
             jobs[primary].wallClock = wallSnapshot
             if let hint = task.cpu.preadHint {
+                #if FULL_BASE && !NATIVE_DISK
+                if hint & SMP.sequentialReadTag != 0 {
+                    let fd = hint & ~SMP.sequentialReadTag
+                    if let ticket = task.process.fs.workerImmutableRead(fd) {
+                        jobs[primary].immutableRead = ticket
+                        jobs[primary].immutableOffset = ticket.offset
+                    }
+                } else {
+                    if let payload = task.process.fs.workerImmutablePread(hint) {
+                        jobs[primary].preadDescriptor = hint
+                        jobs[primary].preadPayload = payload
+                    }
+                }
+                #else
                 if let payload = task.process.fs.workerImmutablePread(hint) {
                     jobs[primary].preadDescriptor = hint
                     jobs[primary].preadPayload = payload
@@ -1614,14 +1636,8 @@ struct Scheduler {
                     jobs[primary].nativePread = snapshot
                 }
                 #endif
+                #endif
             }
-            #if FULL_BASE && !NATIVE_DISK
-            if let hint = task.cpu.readHint,
-               let ticket = task.process.fs.workerImmutableRead(hint) {
-                jobs[primary].immutableRead = ticket
-                jobs[primary].immutableOffset = ticket.offset
-            }
-            #endif
         }
         jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
         for cpu in 0..<4 where indices[cpu] >= 0 {
@@ -2607,12 +2623,35 @@ struct Scheduler {
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif
             task.complete(result, r)
-            // A successful first positioned read nominates its descriptor
-            // for the next SMP round. Do not inspect the vnode on every read:
+            // A successful small read nominates its descriptor for the next
+            // SMP round. Do not inspect the vnode on every read:
             // the serial one-process loop would pay that cost without ever
             // submitting a worker. A mutable file gets one optimistic round
             // and then cools normally. The boot CPU validates the live fd,
             // rights and immutable backing before every actual submission.
+            #if FULL_BASE && !NATIVE_DISK
+            if SMP.userCount == 1 {
+                task.cpu.preadHint = nil
+            } else {
+                var candidate: UInt64?
+                if r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                    if r.x8 == 475, case .value = result {
+                        candidate = r.x0
+                    } else if r.x8 == 3, r.x2 > 0 && r.x2 <= 256,
+                              case .value(let bytes) = result, bytes > 0 {
+                        candidate = r.x0 | SMP.sequentialReadTag
+                    }
+                }
+                if let candidate {
+                    if task.cpu.preadHint != candidate {
+                        task.cpu.preadHint = candidate
+                        task.noteUserWork(true)
+                    }
+                } else if task.cpu.preadHint != nil {
+                    task.cpu.preadHint = nil
+                }
+            }
+            #else
             if r.x8 == 475, case .value = result, SMP.userCount > 1 {
                 if task.cpu.preadHint != r.x0 {
                     task.cpu.preadHint = r.x0
@@ -2620,18 +2659,6 @@ struct Scheduler {
                 }
             } else {
                 task.cpu.preadHint = nil
-            }
-            #if FULL_BASE && !NATIVE_DISK
-            if SMP.userCount > 1 {
-                if r.x8 == 3, r.x2 > 0 && r.x2 <= 256,
-                   case .value(let bytes) = result, bytes > 0 {
-                    if task.cpu.readHint != r.x0 {
-                        task.cpu.readHint = r.x0
-                        task.noteUserWork(true)
-                    }
-                } else if task.cpu.readHint != nil {
-                    task.cpu.readHint = nil
-                }
             }
             #endif
             // A process resuming a blocked read may enter a long compute

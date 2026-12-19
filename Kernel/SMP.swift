@@ -5,6 +5,9 @@
 enum SMP {
     nonisolated(unsafe) private static var online: UInt64 = 1
     nonisolated(unsafe) private static var enabled: UInt64 = 1
+    // A successful sequential read tags the existing positioned-read hint.
+    // Real descriptors are below 768; the tag never reaches a syscall.
+    static let sequentialReadTag: UInt64 = 1 << 63
 
     static var count: UInt64 { unsafe online }
     static var userCount: UInt64 { unsafe enabled }
@@ -24,13 +27,10 @@ enum SMP {
         // Two consecutive private monotonic clock calls can enter a bounded
         // CPU0-only batch. An isolated query does not slow the next syscall.
         var clockBurst: UInt8 = 0
-        // Last successful positioned read on an immutable descriptor.
+        // Last successful positioned or sequential read descriptor.
         // The boot CPU revalidates it before each round; this is a hint,
         // never authority to use a stale fd after close, dup or exec.
         var preadHint: UInt64?
-        #if FULL_BASE && !NATIVE_DISK
-        var readHint: UInt64?
-        #endif
     }
 
     static func start() {
