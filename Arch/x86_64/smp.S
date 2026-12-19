@@ -1,0 +1,400 @@
+// QEMU TCG application processors. The boot CPU owns scheduling and all
+// devices. Publish one job per AP, join before reclaiming any of its input.
+// An idle AP sleeps in HLT, with only its local wakeup IPI unmasked.
+.set AP_MAX, 4
+.set AP_STACK, 524288
+.set AP_WAKE, 0xfd
+.set AP_STATE, 0                 // 0=idle 1=published 2=completed
+.set AP_ID, 4                    // physical local APIC ID
+.set AP_WORK, 8
+.set AP_ARGS, 16
+.set AP_RESULT, 48
+.set AP_ONLINE, 56
+.set AP_NOTIFIED, 60
+.set AP_STRIDE, 64
+
+.text
+// Called while the loader's temporary identity map covers conventional
+// memory. BIOS has finished using the 0x10000 EDD bounce buffer; EFI has
+// explicitly reserved a page (BootConsole.ap_page) or supplied zero.
+.global x86_prepare_ap
+x86_prepare_ap:
+    push %rbx
+    mov $0x10000, %ebx
+    test %rdi, %rdi
+    jz 1f
+    mov 40(%rdi), %rbx
+1:  cmp $0x1000, %rbx
+    jb 9f
+    cmp $0x9f000, %rbx
+    ja 9f
+    test $4095, %ebx
+    jnz 9f
+    call x86_tcg_features
+    and $0x10200, %eax           // hardware APIC and PAT
+    cmp $0x10200, %eax
+    jne 9f
+
+    // fw_cfg signature and FW_CFG_NB_CPUS, little endian. This is the
+    // populated count, not an assumption about dense physical APIC IDs.
+    mov $0x510, %dx
+    xor %eax, %eax
+    outw %ax, %dx
+    inc %dx
+    .irp ch,0x51,0x45,0x4d,0x55
+        inb %dx, %al
+        cmp $\ch, %al
+        jne 9f
+    .endr
+    dec %dx
+    mov $5, %ax
+    outw %ax, %dx
+    inc %dx
+    inb %dx, %al
+    movzbl %al, %ecx
+    inb %dx, %al
+    test %al, %al
+    jne 9f
+    cmp $2, %ecx
+    jb 9f
+    mov $AP_MAX, %eax
+    cmp %eax, %ecx
+    cmova %eax, %ecx
+    mov %ecx, ap_target(%rip)
+    mov %ebx, %edi
+    shr $12, %ebx
+    mov %ebx, ap_vector(%rip)
+    lea ap_trampoline(%rip), %rsi
+    mov $(ap_trampoline_end-ap_trampoline), %ecx
+    rep movsb
+9:  pop %rbx
+    ret
+
+// Only these instructions execute in low memory. With the flat GDT and
+// PE enabled a far jump can enter the identity-mapped kernel directly.
+.code16
+ap_trampoline:
+    cli
+    cld
+    mov %cs, %ax
+    mov %ax, %ds
+    lgdtl (ap_gdtr-ap_trampoline)
+    mov %cr0, %eax
+    or $1, %eax
+    mov %eax, %cr0
+    ljmpl $0x18, $ap_protected
+ap_gdtr:
+    .word 31
+    .long ap_gdt
+ap_trampoline_end:
+
+.code32
+ap_protected:
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    mov $0x620, %eax             // PAE, OSFXSR, OSXMMEXCPT
+    mov %eax, %cr4
+    mov ap_root, %eax
+    mov %eax, %cr3
+    mov $0xc0000080, %ecx
+    rdmsr
+    or $0x900, %eax              // EFER.LME | EFER.NXE
+    wrmsr
+    mov $0x80010033, %eax        // enable caching, WP, MP, NE, PE, PG
+    mov %eax, %cr0
+    ljmpl $8, $ap_long
+
+.code64
+ap_long:
+    mov $1, %ebp
+    lock xaddl %ebp, ap_next(%rip)
+    cmp ap_target(%rip), %ebp
+    jae ap_park
+    mov %ebp, %esp
+    imul $AP_STACK, %esp
+    add $ap_stacks, %esp
+    mov %ebp, %ebx
+    shl $6, %ebx
+    add $ap_slots, %ebx
+    fninit
+    ldmxcsr ap_mxcsr(%rip)
+    lidt ap_idtr(%rip)
+    mov $0x1b, %ecx
+    rdmsr
+    test %edx, %edx
+    jnz ap_park
+    mov %eax, %esi
+    and $0xfffff800, %esi
+    cmp $0xfee00800, %esi
+    jne ap_park
+    mov ap_mmio(%rip), %rdi
+    test %rdi, %rdi
+    jz 1f
+    test $0x400, %eax
+    jnz ap_park
+    mov 0x20(%rdi), %eax
+    shr $24, %eax
+    movl $0xe0, 0x80(%rdi)
+    movl $0x1ff, 0xf0(%rdi)
+    jmp 2f
+1:  or $0x400, %eax              // match BSP x2APIC mode
+    wrmsr
+    mov $0x808, %ecx
+    mov $0xe0, %eax
+    wrmsr
+    mov $0x80f, %ecx
+    mov $0x1ff, %eax
+    wrmsr
+    mov $0x802, %ecx
+    rdmsr
+2:  cmp $255, %eax
+    ja ap_park
+    mov %eax, AP_ID(%rbx)
+    mov %bpl, ap_indices(%rax)
+    mov %ebp, %edi
+    call ap_set_aux
+    movl $1, AP_ONLINE(%rbx)
+
+ap_idle:
+    lidt ap_idtr(%rip)
+    sti
+    hlt                          // STI interrupt shadow prevents a lost wakeup
+    cli
+    // A late local timer interrupt from a preceding user quantum can
+    // arrive here. Only consume a job after its wakeup IPI was serviced.
+    cmpl $1, AP_NOTIFIED(%rbx)
+    jne ap_idle
+    movl $0, AP_NOTIFIED(%rbx)
+    cmpl $1, AP_STATE(%rbx)
+    jne ap_idle
+    // x86 TSO: the aligned state load acquires the work and arguments.
+    mov AP_ARGS(%rbx), %rdi
+    mov AP_ARGS+8(%rbx), %rsi
+    mov AP_ARGS+16(%rbx), %rdx
+    mov AP_ARGS+24(%rbx), %rcx
+    call *AP_WORK(%rbx)
+    mov %rax, AP_RESULT(%rbx)
+    movl $2, AP_STATE(%rbx)      // release all worker stores to the BSP
+    jmp ap_idle
+ap_park:
+    cli
+1:  hlt
+    jmp 1b
+
+ap_interrupt:
+    movl $1, AP_NOTIFIED(%rbx)
+ap_ack:
+    mov ap_mmio(%rip), %rax
+    test %rax, %rax
+    jz 1f
+    movl $0, 0xb0(%rax)
+    iretq
+1:  mov $0x80b, %ecx
+    xor %eax, %eax
+    xor %edx, %edx
+    wrmsr
+ap_spurious:
+    iretq
+
+// EAX command, EDX physical ID (ignored with destination shorthand).
+// Local APIC MMIO is mapped supervisor-only, UC, after enable_mmu.
+ap_send:
+    mov ap_mmio(%rip), %rsi
+    test %rsi, %rsi
+    jz 2f
+    mov $65536, %ecx
+1:  testl $0x1000, 0x300(%rsi)
+    jz 3f
+    pause
+    loop 1b
+    // Do not stall boot on an unresponsive ICR. After registration a
+    // directed job is already published, so it cannot be abandoned.
+    test $0xc0000, %eax
+    jz ap_send
+    stc
+    ret
+3:  shl $24, %edx
+    mov %edx, 0x310(%rsi)
+    mov %eax, 0x300(%rsi)
+    clc
+    ret
+2:  mov $0x830, %ecx
+    mfence
+    wrmsr
+    clc
+    ret
+
+// FreeBSD libsys implements sched_getcpu directly with RDTSCP or
+// RDPID where supported. Both instructions read the local IA32_TSC_AUX.
+ap_set_aux:
+    push %rbx
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb 1f
+    mov $0x80000001, %eax
+    cpuid
+    test $0x08000000, %edx       // RDTSCP
+    jnz 2f
+1:  xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 3f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x00400000, %ecx       // RDPID
+    jz 3f
+2:  mov $0xc0000103, %ecx
+    mov %edi, %eax
+    xor %edx, %edx
+    wrmsr
+3:  pop %rbx
+    ret
+
+.global smp_start
+smp_start:
+    mov ap_total(%rip), %eax
+    test %eax, %eax
+    jnz 9f
+    movl $1, ap_total(%rip)
+    xor %edi, %edi
+    call ap_set_aux
+    cmpl $0, ap_vector(%rip)
+    je 8f
+    mov $0x1b, %ecx
+    rdmsr
+    test %edx, %edx
+    jnz 8f
+    mov %eax, %edx
+    and $0xfffff900, %edx
+    cmp $0xfee00900, %edx        // enabled, BSP, standard LAPIC base
+    jne 8f
+    test $0x400, %eax
+    jnz 1f
+    movl $0xfee00000, ap_mmio(%rip)
+1:  mov %cr3, %rax
+    mov %rax, ap_root(%rip)
+    mov $ap_interrupt, %eax
+    mov $ap_idt + AP_WAKE*16, %edi
+    call ap_gate
+    mov $ap_ack, %eax
+    mov $ap_idt + 0xfe*16, %edi
+    call ap_gate
+    mov $ap_spurious, %eax
+    mov $ap_idt + 0xff*16, %edi
+    call ap_gate
+    push %rbx
+    call clock_frequency
+    test %rax, %rax
+    jz 7f
+    mov %rax, %rbx
+    mfence
+    mov $0xcc500, %eax           // INIT, level asserted, all except self
+    xor %edx, %edx
+    call ap_send
+    jc 7f
+    mov %rbx, %rax
+    xor %edx, %edx
+    mov $100, %ecx
+    div %rcx
+    mov %rax, %rdi
+    call clock_ticks
+    add %rax, %rdi
+1:  pause
+    call clock_ticks
+    cmp %rdi, %rax
+    jb 1b
+    mov ap_vector(%rip), %eax
+    or $0xc4600, %eax            // SIPI, all except self
+    xor %edx, %edx
+    call ap_send
+    jc 7f
+    call clock_ticks
+    add %rax, %rbx               // one-second deadline for all arrivals
+2:  mov ap_total(%rip), %eax
+    cmp ap_target(%rip), %eax
+    jae 7f
+    shl $6, %eax
+    cmpl $1, ap_slots+AP_ONLINE(%rax)
+    jne 3f
+    incl ap_total(%rip)
+    jmp 2b
+3:  pause
+    call clock_ticks
+    cmp %rbx, %rax
+    jb 2b
+7:  pop %rbx
+8:  mov ap_total(%rip), %eax
+9:  ret
+
+ap_gate:
+    mov %ax, (%rdi)
+    movw $8, 2(%rdi)
+    movw $0x8e00, 4(%rdi)
+    shr $16, %eax
+    mov %ax, 6(%rdi)
+    ret
+
+.global smp_cpu_id
+smp_cpu_id:
+    push %rbx
+    mov $1, %eax
+    cpuid
+    shr $24, %ebx
+    movzbl ap_indices(%rbx), %eax
+    pop %rbx
+    ret
+
+.global smp_submit
+smp_submit:
+    shl $6, %edi
+    add $ap_slots, %edi
+    mov %rsi, AP_WORK(%rdi)
+    mov %rdx, AP_ARGS(%rdi)
+    mov %rcx, AP_ARGS+8(%rdi)
+    mov %r8, AP_ARGS+16(%rdi)
+    mov %r9, AP_ARGS+24(%rdi)
+    movl $1, AP_STATE(%rdi)      // release job before the IPI
+    mov AP_ID(%rdi), %edx
+    mov $(0x4000 + AP_WAKE), %eax
+    jmp ap_send
+
+.global smp_join
+smp_join:
+    shl $6, %edi
+    add $ap_slots, %edi
+1:  cmpl $2, AP_STATE(%rdi)
+    je 2f
+    pause
+    jmp 1b
+2:  mov AP_RESULT(%rdi), %rax    // state load acquired the completed job
+    movl $0, AP_STATE(%rdi)
+    ret
+
+.section .rodata,"a",@progbits
+.balign 8
+ap_gdt:
+    .quad 0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0x00cf9b000000ffff
+ap_idtr:
+    .word 4095
+    .quad ap_idt
+ap_mxcsr: .long 0x1f80
+
+.data
+.balign 4
+ap_next: .long 1
+.bss
+.balign 64
+ap_slots: .zero AP_MAX * AP_STRIDE
+ap_indices: .zero 256
+ap_root: .zero 8
+ap_mmio: .zero 8
+ap_target: .zero 4
+ap_total: .zero 4
+ap_vector: .zero 4
+.balign 16
+ap_idt: .zero 4096
+ap_stacks: .zero (AP_MAX - 1) * AP_STACK

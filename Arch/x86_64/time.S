@@ -1,4 +1,4 @@
-// One CPU, interrupts masked. Prefer the CPUID crystal ratio when available.
+// Boot CPU, interrupts masked. Prefer the CPUID crystal ratio when available.
 // Otherwise calibrate TSC once with a PIT channel 2 one-shot (~50 ms).
 .text
 .global clock_ticks, clock_frequency, clock_rtc
@@ -103,7 +103,7 @@ clock_rtc:
 1:  xor %eax, %eax
     ret
 
-// QEMU TCG, one CPU. SeaBIOS uses xAPIC MMIO. OVMF may enable x2APIC,
+// QEMU TCG. SeaBIOS uses xAPIC MMIO. OVMF may enable x2APIC,
 // whose register numbers are 0x800 + (MMIO offset / 16).
 .macro lapic_read reg
     test %r15, %r15
@@ -142,7 +142,7 @@ clock_rtc:
 
 // The timer probe and calibration are shared. If the kernel opts in and
 // this succeeds, permanently isolate the LAPIC timer from other interrupts
-// on this single TCG CPU. The timer stays stopped until ring 3 entry.
+// on the boot CPU. The timer stays stopped until ring 3 entry.
 .global enable_preemption
 enable_preemption:
     mov $1, %eax
@@ -429,6 +429,26 @@ save_quantum:
     lidt OLD_IDTR(%rsp)
     mov $1, %r11d
     jmp wait_done
+
+// The BSP measured the local timer frequency once. Workers run on the
+// same QEMU APIC bus, with their own timer and the same divide-by-16.
+// Never touch the shared PIC, PIT, or the BSP's calibration state here.
+.global x86_worker_timer
+x86_worker_timer:
+    push %r15
+    xor %eax, %eax
+    cmpl $0, x86_quantum_ticks(%rip)
+    je 1f
+    mov quantum_apic(%rip), %r15
+    mov $0x100fe, %eax
+    lapic_write 0x320
+    xor %eax, %eax
+    lapic_write 0x380
+    mov $3, %eax
+    lapic_write 0x3e0
+    mov $1, %eax
+1:  pop %r15
+    ret
 
 // Internal switch.S helpers, called only after successful calibration with
 // IF clear and R15 saved. Clobber RAX, RCX, RDX and R15.

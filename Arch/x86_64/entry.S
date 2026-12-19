@@ -47,6 +47,8 @@ _start:
     test %rax, %rax
     jz no_entropy
     mov %rax, __stack_chk_guard(%rip)
+    mov boot_console(%rip), %rdi
+    call x86_prepare_ap
     call kernel_main
     jmp power_off
 

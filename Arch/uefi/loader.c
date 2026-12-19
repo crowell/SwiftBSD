@@ -9,7 +9,7 @@ extern int entropy_available(void);
 // Copied into the reservation just past the bootstrap page tables. No
 // pointers into firmware data survive ExitBootServices. See Memory.swift.
 typedef struct {
-    uint64_t flags, framebuffer, width, height, stride;
+    uint64_t flags, framebuffer, width, height, stride, ap_page;
 } BootConsole;
 enum { SERIAL = 1, KEYBOARD = 2, RGB = 4 };
 extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry, uint64_t ram,
@@ -283,6 +283,16 @@ Status efi_main(void *image, SystemTable *system) {
     uint64_t high = (uintptr_t)enter_kernel & ~0x3fffffffULL;
     if (high) map_gib(high);
     BootConsole *handoff = (BootConsole *)(root + 5 * 512);
+    // SIPI vectors can address only conventional low memory. This page
+    // is optional. Reserve it before the final memory map, never reuse
+    // firmware-owned pages, and fall back to the boot CPU if unavailable.
+    uint64_t trampoline = 0x9ffff;
+    if (!bs->allocate(1, 1, 1, &trampoline)) { // AllocateMaxAddress, EfiLoaderCode
+        if (trampoline >= 0x1000 && trampoline <= 0x9f000 && !(trampoline & 4095))
+            console.ap_page = trampoline;
+        else
+            bs->release(trampoline, 1);
+    }
     *handoff = console;
 
     if (out) out->print(out, L"SwiftBSD: UEFI x64\r\n");
@@ -294,6 +304,7 @@ Status efi_main(void *image, SystemTable *system) {
         Status status = bs->memory_map(&size, (void *)0x17000000, &key, &stride, &version);
         if (status != 0) {
             if (!retry) {
+                if (console.ap_page) bs->release(console.ap_page, 1);
 #if defined(NATIVE_ROOT) && defined(FULL_BASE) && !defined(XFCE_PACKAGES)
                 release_frames(bs);
 #endif

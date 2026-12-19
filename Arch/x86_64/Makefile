@@ -16,7 +16,7 @@ SWIFTFLAGS = -swift-version 6 -strict-memory-safety -warnings-as-errors -parse-a
     -import-objc-header Arch/platform.h -module-name SwiftBSD
 KERNEL = $(wildcard Kernel/*.swift)
 MACHINE = $(filter $(OUT)/utm-qemu,$(QEMU_X86))
-PLATFORM = $(OUT)/sigtramp.o $(OUT)/time.o $(OUT)/entry.o $(OUT)/guest.o $(OUT)/switch.o
+PLATFORM = $(OUT)/sigtramp.o $(OUT)/time.o $(OUT)/smp.o $(OUT)/entry.o $(OUT)/guest.o $(OUT)/switch.o
 BOOT = $(QEMU_X86) $(QFLAGS) -drive file=$<,format=raw,if=ide,snapshot=on
 
 .DELETE_ON_ERROR:
@@ -54,7 +54,7 @@ $(OUT)/BootTest.o: $(ARCH)/BootTest.swift Kernel/Console.swift Arch/platform.h $
 $(OUT)/SwiftBSD.elf: $(PLATFORM) $(OUT)/kernel.o
 $(OUT)/Shell.elf: $(PLATFORM) $(OUT)/shell.o
 $(OUT)/Trace.elf: $(PLATFORM) $(OUT)/trace.o
-$(OUT)/BootTest.elf: $(OUT)/entry.o $(OUT)/BootTest.o
+$(OUT)/BootTest.elf: $(OUT)/entry.o $(OUT)/smp.o $(OUT)/time.o $(OUT)/BootTest.o
 $(OUT)/%.elf: $(ARCH)/kernel.ld
 	$(LD_LLD) -T $(ARCH)/kernel.ld --gc-sections -o $@ $(filter %.o,$^)
 
@@ -209,6 +209,13 @@ $(OUT)/threads.img: Tests/threads.py Tests/threads.c Tools/pack-base.py Config/r
 	python3 Tests/threads.py build $(CLANG) $(OUT)/base.txz $@
 smoke-threads: $(OUT)/Full.img $(OUT)/threads.img $(MACHINE)
 	python3 Tests/threads.py run $(X86_DEVICES) $(X86_VOLUME) -nic none
+
+SMP_CPUS ?= 4
+.PHONY: smoke-smp
+$(OUT)/smp.img: Tests/threads.py Tests/threads.c Tests/smp.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue
+	python3 Tests/threads.py build-smp $(CLANG) $(OUT)/base.txz $@
+smoke-smp: $(OUT)/Full.img $(OUT)/smp.img $(MACHINE)
+	python3 Tests/threads.py run-smp $(subst -smp 1,-smp $(SMP_CPUS),$(X86_DEVICES)) $(X86_VOLUME) -nic none
 
 .PHONY: smoke-processes
 $(OUT)/processes.img: Tests/threads.py Tests/processes.c Tools/pack-base.py Config/rc.conf Config/fstab Config/resolv.conf $(OUT)/rescue

@@ -1,4 +1,4 @@
-// FreeBSD amd64 on a single CPU. UserFrame (Arch/platform.h) normalizes the
+// FreeBSD amd64 context switch. UserFrame (Arch/platform.h) normalizes the
 // syscall arguments into x0..x5, the number/result into x8, and CF into
 // pstate bit 0. The kernel and user share page tables, never a stack.
 .set SP,      248
@@ -24,51 +24,75 @@
     addq $16, %rdi
 .endm
 
+.macro save_general frame
+    pushq %rax
+    movq \frame(%rip), %rax
+    movq %rdi, (%rax)
+    movq %rsi, 8(%rax)
+    movq %rdx, 16(%rax)
+    movq %r10, 24(%rax)
+    movq %r8, 32(%rax)
+    movq %r9, 40(%rax)
+    movq %rbx, 48(%rax)
+    movq %rbp, 56(%rax)
+    popq 64(%rax)
+    movq %r12, 72(%rax)
+    movq %r13, 80(%rax)
+    movq %r14, 88(%rax)
+    movq %r15, 96(%rax)
+.endm
+
+
+// The static worker limit makes four small copies of the trap gates
+// possible. A syscall starts with only user-controlled registers and a
+// user stack. Each CPU's LSTAR and IDT point directly to its own gates,
+// with private RIP-relative save areas, GDT, TSS and exception stacks.
+// No user-controlled segment base is consulted on kernel entry.
+.irp cpu,0,1,2,3
 .text
-.global initialize_user
-initialize_user:
+initialize_user_\cpu:
     // Match the bootstrap GDT and append a 64-bit task-state segment.
-    leaq tss(%rip), %rax
-    movw %ax, tss_descriptor+2(%rip)
+    leaq tss_\cpu(%rip), %rax
+    movw %ax, tss_descriptor_\cpu+2(%rip)
     shrq $16, %rax
-    movb %al, tss_descriptor+4(%rip)
-    movb %ah, tss_descriptor+7(%rip)
+    movb %al, tss_descriptor_\cpu+4(%rip)
+    movb %ah, tss_descriptor_\cpu+7(%rip)
     shrq $16, %rax
-    movl %eax, tss_descriptor+8(%rip)
-    leaq fault_stack_top(%rip), %rax
-    movq %rax, tss+4(%rip)       // RSP0
-    movq %rax, tss+36(%rip)      // IST1, including faults during a transition
-    leaq timer_stack_top(%rip), %rax
-    movq %rax, tss+44(%rip)      // IST2, independent of the user stack and IST1
-    movw $104, tss+102(%rip)     // no user I/O permission bitmap
-    lgdt gdtr(%rip)
+    movl %eax, tss_descriptor_\cpu+8(%rip)
+    leaq fault_stack_top_\cpu(%rip), %rax
+    movq %rax, tss_\cpu+4(%rip)       // RSP0
+    movq %rax, tss_\cpu+36(%rip)      // IST1, including faults during a transition
+    leaq timer_stack_top_\cpu(%rip), %rax
+    movq %rax, tss_\cpu+44(%rip)      // IST2, independent of the user stack and IST1
+    movw $104, tss_\cpu+102(%rip)     // no user I/O permission bitmap
+    lgdt gdtr_\cpu(%rip)
     movw $0x28, %ax
     ltr %ax
 
-    leaq idt(%rip), %rdi
-    leaq exceptions(%rip), %rdx
+    leaq idt_\cpu(%rip), %rdi
+    leaq exceptions_\cpu(%rip), %rdx
     movl $32, %ecx
 1:  gate 1
     addq $16, %rdx
     decl %ecx
     jnz 1b
-    leaq unexpected_irq(%rip), %rdx
+    leaq unexpected_irq_\cpu(%rip), %rdx
     movl $222, %ecx
 2:  gate 2
     decl %ecx
     jnz 2b
-    leaq timer_entry(%rip), %rdx
+    leaq timer_entry_\cpu(%rip), %rdx
     gate 2                       // 254, one-shot quantum
-    leaq spurious_irq(%rip), %rdx
+    leaq spurious_irq_\cpu(%rip), %rdx
     gate 2                       // 255, no EOI
-    lidt idtr(%rip)
+    lidt idtr_\cpu(%rip)
 
     movl $0xc0000081, %ecx       // IA32_STAR: SYSCALL CS=8, SS=16
     movl $0x00100008, %edx
     xorl %eax, %eax
     wrmsr
     movl $0xc0000082, %ecx       // IA32_LSTAR
-    leaq syscall_entry(%rip), %rax
+    leaq syscall_entry_\cpu(%rip), %rax
     movq %rax, %rdx
     shrq $32, %rdx
     wrmsr
@@ -86,29 +110,28 @@ initialize_user:
     wrmsr
     ret
 
-.global run_user
-run_user:
+run_user_\cpu:
     pushq %rbx
     pushq %rbp
     pushq %r12
     pushq %r13
     pushq %r14
     pushq %r15
-    movq %rsp, kernel_sp(%rip)
-    movq %rdi, current_frame(%rip)
-    fxsave64 kernel_fx(%rip)
+    movq %rsp, kernel_sp_\cpu(%rip)
+    movq %rdi, current_frame_\cpu(%rip)
+    fxsave64 kernel_fx_\cpu(%rip)
 
     // FXSAVE needs 16-byte alignment. UserFrame guarantees only 8 bytes.
     leaq VECTORS(%rdi), %rsi
-    leaq user_fx(%rip), %rdi
+    leaq user_fx_\cpu(%rip), %rdi
     movl $64, %ecx
     rep movsq
-    movq current_frame(%rip), %rdi
+    movq current_frame_\cpu(%rip), %rdi
     cmpq $0, HAS_FX(%rdi)
     jne 1f
-    movw $0x037f, user_fx(%rip)    // default x87 control word
-    movl $0x1f80, user_fx+24(%rip) // default MXCSR
-1:  fxrstor64 user_fx(%rip)
+    movw $0x037f, user_fx_\cpu(%rip)    // default x87 control word
+    movl $0x1f80, user_fx_\cpu+24(%rip) // default MXCSR
+1:  fxrstor64 user_fx_\cpu(%rip)
     movw $0x1b, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -135,7 +158,7 @@ run_user:
     movl $2, %esi
     cmpl $0, x86_quantum_ticks(%rip)
     je 2f
-    lidt user_idtr(%rip)
+    lidt user_idtr_\cpu(%rip)
     call x86_arm_quantum
     orl $0x200, %esi
 2:
@@ -164,35 +187,17 @@ run_user:
     movq (%rdi), %rdi
     iretq
 
-.macro save_general
-    pushq %rax
-    movq current_frame(%rip), %rax
-    movq %rdi, (%rax)
-    movq %rsi, 8(%rax)
-    movq %rdx, 16(%rax)
-    movq %r10, 24(%rax)
-    movq %r8, 32(%rax)
-    movq %r9, 40(%rax)
-    movq %rbx, 48(%rax)
-    movq %rbp, 56(%rax)
-    popq 64(%rax)
-    movq %r12, 72(%rax)
-    movq %r13, 80(%rax)
-    movq %r14, 88(%rax)
-    movq %r15, 96(%rax)
-.endm
-
-spurious_irq:
+spurious_irq_\cpu:
     iretq
-unexpected_irq:
+unexpected_irq_\cpu:
     ud2                          // fail closed on the separate fault stack
-timer_entry:
+timer_entry_\cpu:
     cld                          // hardware already masked IF
     cmpq $0x23, 8(%rsp)
-    jne unexpected_irq
+    jne unexpected_irq_\cpu
     cmpq $0x1b, 32(%rsp)
-    jne unexpected_irq
-    save_general
+    jne unexpected_irq_\cpu
+    save_general current_frame_\cpu
     movq %rcx, 104(%rax)         // asynchronous trap preserves RCX and R11
     movq %r11, 112(%rax)
     movq (%rsp), %rcx
@@ -200,44 +205,44 @@ timer_entry:
     movq 16(%rsp), %rcx
     movq %rcx, FLAGS(%rax)
     movq 24(%rsp), %rdx
-    movq kernel_sp(%rip), %rsp
+    movq kernel_sp_\cpu(%rip), %rsp
     movq $-1, %r8                // run_user returns UINT64_MAX on preemption
-    jmp save_context
+    jmp save_context_\cpu
 
-syscall_entry:
+syscall_entry_\cpu:
     // SYSCALL masks IF but leaves RSP entirely user-controlled.
-    movq %rsp, user_sp(%rip)
-    movq kernel_sp(%rip), %rsp
-    save_general
+    movq %rsp, user_sp_\cpu(%rip)
+    movq kernel_sp_\cpu(%rip), %rsp
+    save_general current_frame_\cpu
     movq $0, 104(%rax)           // SYSCALL clobbers RCX and R11
     movq $0, 112(%rax)
     movq %rcx, PC(%rax)
     movq %r11, FLAGS(%rax)
-    movq user_sp(%rip), %rdx
+    movq user_sp_\cpu(%rip), %rdx
     xorl %r8d, %r8d              // run_user returns 0 for a syscall
-save_context:
+save_context_\cpu:
     movq %rdx, SP(%rax)
     // Reject noncanonical return addresses before they reach ring 0 IRETQ.
     orq PC(%rax), %rdx
     shrq $47, %rdx
-    jnz bad_stack
-    fxsave64 user_fx(%rip)
+    jnz bad_stack_\cpu
+    fxsave64 user_fx_\cpu(%rip)
     movq $1, HAS_FX(%rax)
     leaq VECTORS(%rax), %rdi
-    leaq user_fx(%rip), %rsi
+    leaq user_fx_\cpu(%rip), %rsi
     movl $64, %ecx
     rep movsq
-    jmp resume_kernel
-bad_stack:
+    jmp resume_kernel_\cpu
+bad_stack_\cpu:
     movabsq $0x800000000000000c, %r8 // #SS
-resume_kernel:
+resume_kernel_\cpu:
     cmpl $0, x86_quantum_ticks(%rip)
     je 1f
     call x86_stop_quantum
-    lidt idtr(%rip)
+    lidt idtr_\cpu(%rip)
 1:
-    fxrstor64 kernel_fx(%rip)
-    movq current_frame(%rip), %rdi
+    fxrstor64 kernel_fx_\cpu(%rip)
+    movq current_frame_\cpu(%rip), %rdi
     cmpq $0, USER_GS(%rdi)
     je 2f
     // Loading a segment selector can reset its hidden base. Capture
@@ -271,26 +276,26 @@ resume_kernel:
 
 // Normalize CPU exceptions to vector, error, RIP, CS, RFLAGS, RSP, SS.
 .p2align 4
-exceptions:
+exceptions_\cpu:
 .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     .if !((\n == 8) || (\n >= 10 && \n <= 14) || (\n == 17) || (\n == 21) || (\n == 29) || (\n == 30))
         pushq $0
     .endif
     pushq $\n
-    jmp fault
+    jmp fault_\cpu
     .p2align 4
 .endr
-fault:
+fault_\cpu:
     cld
     // #PF from a user write may resume at the faulting instruction.
     // Save all registers before decoding its error code or reading CR2.
     cmpq $14, (%rsp)
-    jne fatal_fault
+    jne fatal_fault_\cpu
     cmpq $0x23, 24(%rsp)
-    jne fatal_fault
+    jne fatal_fault_\cpu
     cmpq $0x1b, 48(%rsp)
-    jne fatal_fault
-    save_general
+    jne fatal_fault_\cpu
+    save_general current_frame_\cpu
     movq %rcx, 104(%rax)
     movq %r11, 112(%rax)
     movq %cr2, %rdx
@@ -304,9 +309,9 @@ fault:
     shlq $8, %r8
     orq $14, %r8
     btsq $63, %r8
-    movq kernel_sp(%rip), %rsp
-    jmp save_context
-fatal_fault:
+    movq kernel_sp_\cpu(%rip), %rsp
+    jmp save_context_\cpu
+fatal_fault_\cpu:
     movq 8(%rsp), %rdi
     shlq $8, %rdi
     orq (%rsp), %rdi
@@ -318,47 +323,103 @@ fatal_fault:
     movq %cr2, %rdx
     btsq $62, %rdi       // incomplete frame, never retry this #PF
 1:  testb $3, 24(%rsp)
-    jz kernel_exception
-    movq current_frame(%rip), %rax
+    jz kernel_exception_\cpu
+    movq current_frame_\cpu(%rip), %rax
     movq %rsi, PC(%rax)
     movq %rdx, FAR(%rax)
     movq %rdi, %r8
-    movq kernel_sp(%rip), %rsp
-    jmp resume_kernel
-kernel_exception:
+    movq kernel_sp_\cpu(%rip), %rsp
+    jmp resume_kernel_\cpu
+kernel_exception_\cpu:
     andq $-16, %rsp
     call kernel_fault
     jmp power_off
 
 .data
 .p2align 4
-gdt:
+gdt_\cpu:
     .quad 0, 0x00af9b000000ffff, 0x00cf93000000ffff
     .quad 0x00cff3000000ffff, 0x00affb000000ffff
-tss_descriptor:
+tss_descriptor_\cpu:
     .quad 0x0000890000000067, 0
-gdtr:
-    .word gdtr - gdt - 1
-    .quad gdt
-idtr:
+gdtr_\cpu:
+    .word gdtr_\cpu - gdt_\cpu - 1
+    .quad gdt_\cpu
+idtr_\cpu:
     .word 32 * 16 - 1
-    .quad idt
-user_idtr:
+    .quad idt_\cpu
+user_idtr_\cpu:
     .word 256 * 16 - 1
-    .quad idt
+    .quad idt_\cpu
 
 .bss
 .p2align 4
-tss:           .zero 104
-kernel_sp:     .zero 8
-user_sp:       .zero 8
-current_frame: .zero 8
+tss_\cpu:           .zero 104
+kernel_sp_\cpu:     .zero 8
+user_sp_\cpu:       .zero 8
+current_frame_\cpu: .zero 8
 .p2align 4
-idt:           .zero 256 * 16
-kernel_fx:     .zero 512
-user_fx:       .zero 512
-fault_stack:   .zero 16384
-fault_stack_top:
-timer_stack:   .zero 4096
-timer_stack_top:
+idt_\cpu:           .zero 256 * 16
+kernel_fx_\cpu:     .zero 512
+user_fx_\cpu:       .zero 512
+fault_stack_\cpu:   .zero 16384
+fault_stack_top_\cpu:
+timer_stack_\cpu:   .zero 4096
+timer_stack_top_\cpu:
+.endr
+
+.global initialize_user, run_user
+.set initialize_user, initialize_user_0
+.set run_user, run_user_0
+
+// These entry points run as jobs on a secondary CPU, with IF clear. The
+// BSP completes timer calibration before asking any AP to enter ring 3.
+.text
+.global smp_user_init, smp_user_run
+smp_user_init:
+    push %rbx
+    mov %rdi, %rbx
+    call smp_cpu_id
+    cmp %rbx, %rax
+    jne 9f
+    dec %eax
+    cmp $2, %eax
+    ja 9f
+    cmpb $0, user_online(%rbx)
+    jne 8f
+    call x86_worker_timer
+    test %eax, %eax
+    jz 9f
+    call *user_init(,%rbx,8)
+    movb $1, user_online(%rbx)
+8:  mov $1, %eax
+    pop %rbx
+    ret
+9:  xor %eax, %eax
+    pop %rbx
+    ret
+
+smp_user_run:
+    // Only the BSP changes PTEs, after all participants have returned.
+    // Reload CR3 to pick up its changes before the next user instruction.
+    // The worker's own ID selects its gates even if the argument is stale.
+    push %rdi
+    call smp_cpu_id
+    pop %rdi
+    cmp %rsi, %rax
+    jne 9f
+    cmpb $1, user_online(%rax)
+    jne 9f
+    mov %cr3, %rdx
+    mov %rdx, %cr3
+    jmp *user_entry(,%rax,8)
+9:  mov $-1, %rax
+    ret
+
+.bss
+user_online: .zero 4
+.section .rodata,"a",@progbits
+.balign 8
+user_init: .quad 0, initialize_user_1, initialize_user_2, initialize_user_3
+user_entry: .quad 0, run_user_1, run_user_2, run_user_3
 .section .note.GNU-stack,"",@progbits
