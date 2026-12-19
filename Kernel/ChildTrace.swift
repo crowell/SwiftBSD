@@ -2,6 +2,12 @@
 // owns the stopped register frame. An entry can resume exactly once, and
 // a sleeping syscall keeps the same argument snapshot until completion.
 struct ChildTrace {
+    #if arch(x86_64)
+    static let stepMask: UInt64 = 1 << 8 // RFLAGS.TF
+    #else
+    static let stepMask: UInt64 = 1 << 21 // SPSR.SS
+    #endif
+
     var owner: UInt64 = 0
     var flags: UInt64 = 0
     var childPID: UInt64 = 0
@@ -137,19 +143,23 @@ struct ChildTrace {
         do {
             var out = buffer.mutableSpan
             out.put(0, tid, width: 4)
-            out.put(4, 1, width: 4) // PL_EVENT_SIGNAL
+            // The traced signal, exec and syscall stops represented here all
+            // carry TDB_XSIG on stock FreeBSD, including synthetic SIGTRAP.
+            out.put(4, 1, width: 4)
             out.put(8, flags, width: 4)
             out.put(12, signals.block.lo)
             out.put(20, signals.block.hi)
             out.put(28, signals.pending.mask.lo)
             out.put(36, signals.pending.mask.hi)
-            if let info = signals.traceNotice, signal != 0, size >= 128 {
-                out.put(8, flags | 32, width: 4)
-                out.put(48, signal)
-                out.put(56, info.origin)
-                out.put(64, info.uidAndStatus)
-                out.put(80, info.payload)
-                out.put(88, info.reason)
+            if let info = signals.traceNotice, signal != 0 {
+                if size >= 128 {
+                    out.put(8, flags | 32, width: 4)
+                    out.put(48, signal)
+                    out.put(56, info.origin)
+                    out.put(64, info.uidAndStatus)
+                    out.put(80, info.payload)
+                    out.put(88, info.reason)
+                }
             }
             for i in 0..<name.count { out[128 + i] = name[i] }
             if flags & 0x40 != 0 { out.put(148, childPID, width: 4) }

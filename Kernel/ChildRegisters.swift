@@ -74,8 +74,10 @@ enum ChildRegisters {
                 SignalFrame.registers(&frame, fp: false) { value, offset in
                     value = input.littleWord(at: offset - 16)
                 }
-                frame.pstate = frame.pstate & ~UInt64(0xf000_0000) |
-                    input.littleWord(at: 264) & 0xf000_0000
+                // FreeBSD PSR_SETTABLE_64 includes NZCV and SPSR.SS.
+                // run_user derives this CPU's MDSCR.SS from the saved bit.
+                frame.pstate = frame.pstate & ~UInt64(0xf020_0000) |
+                    input.littleWord(at: 264) & 0xf020_0000
                 return true
             }) == true else { return .error(14) }
             return .value(0)

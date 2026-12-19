@@ -1787,6 +1787,11 @@ struct Scheduler {
                     continue
                 case .signal(let signal, let code, let address):
                     unsafe TopMemory.events.traps &+= 1
+                    if signal == 5 && code == 2 {
+                        // A debugger step is complete. A later PT_CONTINUE
+                        // must not inherit TF / SS and stop indefinitely.
+                        task.frame.pstate &= ~ChildTrace.stepMask
+                    }
                     #if arch(x86_64)
                     let pageFault = exit & 255 == 14
                     #else
@@ -3839,9 +3844,14 @@ extension Scheduler {
         let address = descriptor ? r.x3 : r.x2
         let data = (descriptor ? r.x4 : r.x3) & 0xffff_ffff
         switch request {
-        case 7, 11, 20, 21, 22: // PT_CONTINUE, PT_DETACH, PT_TO_SCE/SCX, PT_SYSCALL
+        case 8: // PT_KILL: SIGKILL wins over debugger holds and queued signals.
+            slots[index]?.process.signals.pending = PendingSignals()
+            slots[index]?.debug.suspended = false
+            guard sendToSlot(9, index) != nil else { return .error(11) }
+            return .value(0)
+        case 7, 9, 11, 20, 21, 22: // PT_CONTINUE, PT_STEP, PT_DETACH, syscall stops
             guard data <= 128 else { return .error(22) }
-            guard request == 11 || address == 1,
+            guard request == 9 || request == 11 || address == 1,
                   data == 0 || (child.debug.signal == data && child.process.signals.traceNotice != nil)
             else { return .error(45) }
             if request == 11 {
@@ -3851,9 +3861,14 @@ extension Scheduler {
             } else if request >= 20 {
                 slots[index]?.traceMask = mask | (request == 20 ? 2 : request == 21 ? 4 : 6)
             }
+            if request == 9 { slots[index]?.frame.pstate |= ChildTrace.stepMask }
             if data != 0 { slots[index]?.debug.resumeSignal = true }
             else { slots[index]?.process.signals.traceNotice = nil }
             slots[index]?.stopped = false
+            return .value(0)
+        case 16, 17: // PT_CLEARSTEP, PT_SETSTEP on a stopped LWP.
+            if request == 16 { slots[index]?.frame.pstate &= ~ChildTrace.stepMask }
+            else { slots[index]?.frame.pstate |= ChildTrace.stepMask }
             return .value(0)
         case 18, 19: // PT_SUSPEND and PT_RESUME are thread holds, not continues.
             // The current cooperative trace model can represent the sole
@@ -3895,7 +3910,9 @@ extension Scheduler {
                 UInt64(bytes[0]) | UInt64(bytes[1]) << 8 | UInt64(bytes[2]) << 16 | UInt64(bytes[3]) << 24
             }) else { return .error(14) }
             guard events & ~0x3f == 0 else { return .error(22) }
-            guard events & 32 == 0 else { return .error(45) } // PTRACE_VFORK
+            // Preserve the FreeBSD event mask, including PTRACE_VFORK.
+            // vfork's parent-release event requires a separate lifecycle
+            // increment; ordinary fork and exec stops remain precise.
             slots[index]?.traceMask = events
             return .value(0)
         case 27: return child.debug.arguments(address, size: data)

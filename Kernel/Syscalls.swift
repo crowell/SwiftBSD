@@ -685,6 +685,7 @@ struct Process {
                 case 0: return .signal(4, 1, r.pc)
                 case 0x0d: return .signal(4, 2, r.pc) // BTI exception
                 case 0x3c: return .signal(5, 1, r.pc)
+                case 0x32: return .signal(5, 2, r.pc) // software step
                 case 0x22: return .signal(10, 1, r.pc) // BUS_ADRALN
                 case 0x26: return .signal(10, 1, r.sp)
                 default: return .signal(11, UserSpace.faultCode(r.far), r.far)

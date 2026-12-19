@@ -119,6 +119,8 @@ inspect_write(void)
         CHECK(ptrace(PT_LWPINFO, child, (caddr_t)&pl, sizeof(pl)) == 0);
         if ((pl.pl_flags & PL_FLAG_SCE) && pl.pl_syscall_code == SYS_write) break;
     }
+    fprintf(stderr, "SCE event=%d flags=0x%x\n", pl.pl_event, pl.pl_flags);
+    CHECK(pl.pl_event == PL_EVENT_SIGNAL);
     CHECK(pl.pl_syscall_narg == 3);
     memset(args, 0xff, sizeof(args));
     CHECK(ptrace(PT_GET_SC_ARGS, pl.pl_lwpid, (caddr_t)args, sizeof(args)) == 0);
@@ -142,6 +144,8 @@ inspect_write(void)
     CHECK(ptrace(PT_SYSCALL, child, (caddr_t)1, 0) == 0);
     CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
     CHECK(ptrace(PT_LWPINFO, child, (caddr_t)&pl, sizeof(pl)) == 0);
+    fprintf(stderr, "SCX event=%d flags=0x%x\n", pl.pl_event, pl.pl_flags);
+    CHECK(pl.pl_event == PL_EVENT_SIGNAL);
     CHECK((pl.pl_flags & PL_FLAG_SCX) && pl.pl_syscall_code == SYS_write);
     CHECK(ptrace(PT_GET_SC_RET, pl.pl_lwpid, (caddr_t)&result, sizeof(result)) == 0);
     CHECK(result.sr_error == 0 && result.sr_retval[0] == sizeof(word));

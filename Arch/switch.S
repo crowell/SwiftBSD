@@ -135,8 +135,21 @@ resume_user:
     msr elr_el1, x1
     ldp x0, x1, [x30, #264]
     // An IRQ can interrupt an indirect branch before its target runs.
-    // Retain BTYPE as well as NZCV. EL0t and DAIF stay kernel-controlled.
+    // Retain BTYPE, NZCV and debugger single-step. EL0t and DAIF stay
+    // kernel-controlled. MDSCR.SS is per-CPU, so derive it from this frame
+    // each time a potentially different user task enters on the CPU.
     and x2, x0, #0xc00
+    and x4, x0, #0x200000
+    orr x2, x2, x4
+    mrs x4, mdscr_el1
+    and x5, x4, #1
+    eor x5, x5, x2, lsr #21
+    cbz x5, 1f
+    bic x4, x4, #1
+    orr x4, x4, x2, lsr #21
+    msr mdscr_el1, x4
+    isb
+1:
     and x0, x0, #0xf0000000
     orr x0, x0, x2
     orr x0, x0, x3            // FIQ and IRQ masks from quantum_start

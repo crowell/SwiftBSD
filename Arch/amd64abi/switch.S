@@ -168,7 +168,9 @@ run_user_\cpu:
     pushq $0x1b
     pushq SP(%rdi)
     movq FLAGS(%rdi), %rax
-    andl $0x0cd5, %eax
+    // Preserve TF for ptrace single stepping. #DB clears it in the saved
+    // frame before the debugger resumes the child.
+    andl $0x0dd5, %eax
     orl %esi, %eax
     pushq %rax
     pushq $0x23
