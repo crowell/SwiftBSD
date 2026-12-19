@@ -99,6 +99,40 @@ struct Scheduler {
         var domainPolicy: UInt32 = 2 // first touch
         var threadUsage = ResourceUsage()
         var cpu = SMP.Context()
+        // A different process may enter user mode only when its next
+        // action is an ordinary user return. Deferred copyout, signal
+        // delivery and accounting timers need its own kernel context.
+        var workerAffinity: UInt8 {
+            guard case .ready = state, !retry, !stopped, !traced,
+                  !lendingVM, borrowedVM == nil, cpu.pending == nil, !cpu.retryFault,
+                  sending == nil, !extended.deferredClear, interruptedSleep == 0,
+                  virtualAlarm.deadline == nil, profileAlarm.deadline == nil,
+                  !process.resources.scheduling.realtime, !process.signals.ready else { return 0 }
+            return cpu.affinity
+        }
+
+        mutating func collectWorker(_ job: borrowing SMP.Job, on core: Int) {
+            frame = job.frame
+            cpu.last = UInt8(core)
+            threadUsage.user &+= job.ticks
+            processUsage.user &+= job.ticks
+            cpu.usage.charge(until: job.stop, ticks: job.ticks, hz: SystemInfo.frequency)
+            unsafe SystemInfo.accounting.user(job.ticks, on: core, nice: process.resources.nice > 0)
+            if job.exit == .max {
+                unsafe TopMemory.events.interrupts &+= 1
+                process.resources.sample(frame.pc)
+                processUsage.involuntary &+= 1
+                threadUsage.involuntary &+= 1
+            } else if job.pageFault {
+                // The fault address register is local to the worker.
+                // Re-execute with this process selected on the boot path.
+                unsafe TopMemory.events.traps &+= 1
+                cpu.retryFault = true
+            } else {
+                cpu.pending = job.exit
+            }
+        }
+
         var thread: Thread {
             get {
                 Thread(pid: process.pid, tid: tid, frame: frame, state: state, retry: retry,
@@ -1294,15 +1328,16 @@ struct Scheduler {
         wakeIO()
     }
 
-    // Kernel entry is serialized. Run ordinary runnable threads of the
-    // active VM together, then queue their saved exits for the regular
-    // scheduler. Thread-local syscall arguments are decoded exactly once.
+    // Kernel entry is serialized. Run eligible siblings together, then
+    // fill spare CPUs with runnable processes in independent address spaces.
+    // The scheduler decodes each saved syscall exactly once after joining.
     #if SINGLE_USER && !MULTIUSER
     private var observedParallel = false
+    private var observedProcesses = false
     #endif
 
     private mutating func runRound(_ task: inout Task, userTicks: inout UInt64?, joined: inout UInt64,
-                                    rotate: inout Bool) -> UInt64 {
+                                    rotate: inout Bool, scan: inout Bool) -> UInt64 {
         if let exit = task.cpu.pending {
             task.cpu.pending = nil
             // Charge the saved user interval once, when the worker joined.
@@ -1312,12 +1347,12 @@ struct Scheduler {
         }
         let primary = task.cpu.affinity.trailingZeroBitCount
         let solo = task.cpu.retryFault || hasRealtime || task.traced ||
-            task.lendingVM || task.borrowedVM != nil || task.peers == 0
+            task.lendingVM || task.borrowedVM != nil
         task.cpu.retryFault = false
         task.cpu.last = UInt8(primary)
         var mask: UInt8 = 1 << primary
         var indices = InlineArray<4, Int>(repeating: -1)
-        if !solo {
+        if !solo && task.peers != 0 {
             let cursor = task.cursor < peerBound ? task.cursor : 0
             for offset in 0..<peerBound {
                 let i = (cursor + offset) % peerBound
@@ -1334,8 +1369,34 @@ struct Scheduler {
                 if mask == SMP.userMask { break }
             }
         }
+        // Scan at most once per slice. A process blocked in a short
+        // syscall loop should not pay for a full PID scan on every exit.
+        var processes = InlineArray<4, Int>(repeating: -1)
+        var roots = InlineArray<4, UInt64>(repeating: 0)
+        var spare = SMP.userMask & ~mask & ~UInt8(1)
+        if !solo && scan && spare != 0 {
+            scan = false
+            let first = Int(task.process.pid) % slots.count
+            for distance in 0..<slots.count {
+                let slot = (first + distance) % slots.count
+                guard let eligible = slots.span[slot]?.workerAffinity else { continue }
+                let available = eligible & spare
+                if available == 0 { continue }
+                let cpu = available.trailingZeroBitCount
+                guard let root = UserSpace.workerRoot(slot, cpu: cpu) else { continue }
+                roots[cpu] = root
+                processes[cpu] = slot
+                mask |= 1 << cpu
+                spare &= ~(1 << cpu)
+                if spare == 0 { break }
+            }
+        }
         if mask == 1 { return unsafe run_user(&task.frame) }
         var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
+        for cpu in 1..<4 where processes[cpu] >= 0 {
+            jobs[cpu].frame = slots.span[processes[cpu]]!.frame
+            jobs[cpu].translationRoot = roots[cpu]
+        }
         jobs[primary].frame = task.frame
         for cpu in 0..<4 where indices[cpu] >= 0 {
             jobs[cpu].frame = threads.span[indices[cpu]]!.frame
@@ -1364,7 +1425,20 @@ struct Scheduler {
                 }
             }
         }
+        if !observedProcesses {
+            for cpu in 1..<4 where processes[cpu] >= 0 {
+                if jobs[cpu].start < jobs[primary].stop && jobs[primary].start < jobs[cpu].stop {
+                    observedProcesses = true
+                    Console.write("\nSMP parallel user processes\n")
+                    break
+                }
+            }
+        }
         #endif
+        for cpu in 1..<4 where processes[cpu] >= 0 {
+            slots[processes[cpu]]!.collectWorker(jobs[cpu], on: cpu)
+            if jobs[cpu].exit != .max { rotate = true }
+        }
         task.frame = jobs[primary].frame
         userTicks = jobs[primary].ticks
         for cpu in 0..<4 where indices[cpu] >= 0 {
@@ -1379,11 +1453,6 @@ struct Scheduler {
             // Two stores can fault on the same copy-on-write page.
             // Re-execute the faulting instruction alone under the updated
             // mappings, never redeliver a stale translation fault.
-            #if arch(x86_64)
-            let fault = (job.exit & 0xff) == 14
-            #else
-            let fault = job.exit >> 26 == 0x24 || job.exit >> 26 == 0x20
-            #endif
             if job.exit == .max {
                 // A timeshare timer has no syscall state to decode. Make
                 // this thread eligible for the very next parallel round.
@@ -1392,7 +1461,7 @@ struct Scheduler {
                 task.processUsage.involuntary &+= 1
                 threads[index]!.threadUsage.involuntary &+= 1
             } else {
-                if fault {
+                if job.pageFault {
                     // This hardware trap is consumed here. Only a fresh
                     // trap on retry can enter the VM fault handler.
                     unsafe TopMemory.events.traps &+= 1
@@ -1436,7 +1505,7 @@ struct Scheduler {
                 }
             }
         }
-        var rotate = false
+        var rotate = false, scan = true
         for step in 0..<task.process.resources.sliceBudget {
             if rotate { return }
             #if NETWORK
@@ -1490,7 +1559,7 @@ struct Scheduler {
                 var userTicks: UInt64?
                 var joined: UInt64 = 0
                 let exit = SMP.userCount == 1 ? unsafe run_user(&task.frame) :
-                    runRound(&task, userTicks: &userTicks, joined: &joined, rotate: &rotate)
+                    runRound(&task, userTicks: &userTicks, joined: &joined, rotate: &rotate, scan: &scan)
                 since = clock_ticks()
                 let elapsed = since &- before
                 let user = min(userTicks ?? elapsed, elapsed)

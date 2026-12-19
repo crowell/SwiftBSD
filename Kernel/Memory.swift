@@ -677,7 +677,8 @@ enum UserSpace {
     }
 
     private static func entry(_ pa: UInt64, _ prot: UInt64) -> UInt64 {
-        var bits = pa | normal | pxn | user | 3
+        // nG distinguishes simultaneous user mappings under different ASIDs.
+        var bits = pa | normal | pxn | user | (1 << 11) | 3
         if prot & 4 == 0 { bits |= uxn }
         if prot & 2 == 0 { bits |= readOnly }
         return bits
@@ -951,6 +952,76 @@ enum UserSpace {
         }
         #endif
         return true
+    }
+
+    // Each application processor gets its own upper translation tables.
+    // The boot CPU owns the leaves, including changes for faults, until all
+    // jobs have joined. Workers save traps but never walk supervisor aliases.
+    // Pages 176..<248 are after the sparse directories, before current.
+    static func workerRoot(_ index: Int, cpu: Int) -> UInt64? {
+        precondition(cpu > 0 && cpu < 4 && end <= 1 << 30)
+        let next = base(index)
+        precondition(hasTables(next) && next != leaves)
+        let worker = root + (176 + UInt64(cpu - 1) * 24) * page
+        precondition(worker + 24 * page <= current)
+        #if arch(x86_64)
+        let top = worker + page
+        let directory = worker + 2 * page
+        let flags: UInt64 = 7
+        // PML4, PDPT and the first PD. Preserve supervisor mappings,
+        // especially the kernel, APIC, GDT and exception stacks.
+        RAM.copy(from: root, to: worker, count: 3 * page)
+        RAM.set(worker, top | flags)
+        #else
+        let top = worker
+        let directory = worker + page
+        let flags: UInt64 = 3
+        // TTBR0 starts at L1. The first L2 contains the user arena.
+        RAM.copy(from: root, to: worker, count: 2 * page)
+        #endif
+        RAM.set(top, directory | flags)
+        for i in 0..<(end / block) {
+            #if XFCE || NATIVE_DISK
+            if i >= stackTop / block && i < AnonymousMemory.highStart / block { continue }
+            #endif
+            RAM.set(directory + i * 8, (next + i * page) | flags)
+        }
+        #if XFCE && PACKAGES
+        // No sparse directory belonging to the active process may be
+        // visible to the worker. Allocate only populated GiB slices.
+        precondition(sparseLists + pidMax * sparseSlots * 8 <= root + 176 * page)
+        RAM.zero(top + (AnonymousMemory.sparseStart >> 30) * 8, sparseDirectories * 8)
+        var fresh = worker + 3 * page
+        var fits = true
+        func install(_ address: UInt64, _ pair: UInt64, _ fresh: inout UInt64) -> Bool {
+            let entry = top + (address >> 30) * 8
+            var bank = RAM.get(entry) & addressMask
+            if bank == 0 {
+                guard fresh < worker + 24 * page else { return false }
+                bank = fresh
+                fresh += page
+                RAM.zero(bank, page)
+                RAM.set(entry, bank | flags)
+            }
+            RAM.set(bank + ((address / block) & 511) * 8, pair | flags)
+            return true
+        }
+        eachPair(next) { pair, va in if fits { fits = install(va, pair, &fresh) } }
+        if !fits { return nil }
+        if pageCount(next) > stackTop / page {
+            let list = sparseList(next)
+            for i in 0..<sparseSlots {
+                let va = RAM.get(list + i * 8)
+                if va != 0 && !install(va, next + (stackTop / block + i) * page, &fresh) { return nil }
+            }
+        }
+        #endif
+        #if arch(arm64)
+        // A distinct ASID per worker pairs with non-global user pages.
+        return worker | (UInt64(cpu) << 48)
+        #else
+        return worker
+        #endif
     }
 
     static func activate(_ index: Int) {
@@ -2937,8 +3008,8 @@ enum UserSpace {
     // Each address space owes its own backing after a fork. Exclude
     // shared device aliases, immutable file text and unfunded guard pages.
     static var reservedBytes: UInt64 {
-        var pages: UInt64 = 0
-        func include(_ start: UInt64, _ count: UInt64) {
+        func include(_ start: UInt64, _ count: UInt64) -> UInt64 {
+            var pages: UInt64 = 0
             for i in 0..<count {
                 let leaf = start + i * 8
                 let backing = RAM.get(leaf + tableBytes)
@@ -2951,13 +3022,15 @@ enum UserSpace {
                     if permits(bits, writing: true) || bits & copyOnWrite != 0 { pages += 1 }
                 }
             }
+            return pages
         }
+        var pages: UInt64 = 0
         for i in 0..<Int(pidMax) {
             let table = base(i)
             if !hasTables(table) { continue }
-            include(table, pageCount(table))
+            pages += include(table, pageCount(table))
             #if XFCE && PACKAGES
-            eachPair(table) { pair, _ in include(pair, 512) }
+            eachPair(table) { pair, _ in pages += include(pair, 512) }
             #endif
         }
         return pages * page

@@ -51,10 +51,18 @@ private func probeCPU(_ cpu: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> U
 extension SMP {
     struct Job {
         var frame = UserFrame()
+        var translationRoot: UInt64 = 0
         var start: UInt64 = 0
         var stop: UInt64 = 0
         var ticks: UInt64 { stop &- start }
         var exit: UInt64 = 0
+        var pageFault: Bool {
+            #if arch(x86_64)
+            exit & 0xff == 14
+            #else
+            exit >> 26 == 0x24 || exit >> 26 == 0x20
+            #endif
+        }
     }
 
     // Each secondary owns a distinct whole Job until it publishes its
@@ -80,8 +88,9 @@ extension SMP {
 private func runSecondary(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
     let job = unsafe UnsafeMutablePointer<SMP.Job>(bitPattern: UInt(address))!
     unsafe job.pointee.start = clock_ticks()
+    let root = unsafe job.pointee.translationRoot
     unsafe job.pointee.exit = withUnsafeMutablePointer(to: &job.pointee.frame) { frame in
-        smp_user_run(UInt64(UInt(bitPattern: frame)), cpu, c, d)
+        smp_user_run(UInt64(UInt(bitPattern: frame)), cpu, root, d)
     }
     unsafe job.pointee.stop = clock_ticks()
     return cpu
