@@ -22,6 +22,10 @@
 static int mib[2], aggregate[2], cpus;
 static volatile uint64_t pages[16][512] __aligned(4096);
 
+struct placement {
+    unsigned changes;
+};
+
 struct sample {
     unsigned long core[4][CPUSTATES];
     unsigned long total[CPUSTATES];
@@ -42,7 +46,7 @@ sample(struct sample *s)
 }
 
 static void
-worker(int id, int count, int pinned, int gate, int ready)
+worker(int id, int count, int pinned, int gate, int ready, int report)
 {
     char token;
     if (pinned) {
@@ -68,38 +72,48 @@ worker(int id, int count, int pinned, int gate, int ready)
     // Keep each compute interval long enough for several timer slices
     // even with four workers on the faster ARM emulator.
     const unsigned iterations = 64000000 / count;
+    int previous_cpu = -1;
+    struct placement placement = {0};
     for (unsigned k = 1; k <= 4; k++) {
-        for (unsigned i = 0; i < iterations; i++)
-            pages[0][0] += id + 1;
-        int cpu = sched_getcpu();
-        CHECK(cpu >= 0 && cpu < cpus && (!pinned || cpu == id));
-        mask |= 1u << cpu;
+        // Sample at several points in each compute interval. The CPU mask
+        // alone cannot distinguish stable placement from frequent migrations.
+        for (unsigned piece = 0; piece < 8; piece++) {
+            for (unsigned i = 0; i < iterations / 8; i++)
+                pages[0][0] += id + 1;
+            int cpu = sched_getcpu();
+            CHECK(cpu >= 0 && cpu < cpus && (!pinned || cpu == id));
+            if (previous_cpu >= 0 && cpu != previous_cpu) placement.changes++;
+            previous_cpu = cpu;
+            mask |= 1u << cpu;
+        }
         CHECK(pages[0][0] == tag + k * iterations * (id + 1));
         for (unsigned i = 1; i < nitems(pages); i++)
             CHECK(pages[i][0] == tag + i);
     }
+    CHECK(write(report, &placement, sizeof(placement)) == sizeof(placement));
     _exit(mask);
 }
 
 static void
 run(int count, int pinned)
 {
-    int gate[2], ready[2], status;
+    int gate[2], ready[2], reports[2], status;
     pid_t children[4];
     struct sample a, b;
     char token;
     uint64_t user = 0;
     unsigned mask = 0;
-    CHECK(pipe(gate) == 0 && pipe(ready) == 0);
+    unsigned changes = 0;
+    CHECK(pipe(gate) == 0 && pipe(ready) == 0 && pipe(reports) == 0);
     for (int i = 0; i < count; i++) {
         children[i] = fork();
         CHECK(children[i] >= 0);
         if (children[i] == 0) {
-            CHECK(close(gate[1]) == 0 && close(ready[0]) == 0);
-            worker(i, count, pinned, gate[0], ready[1]);
+            CHECK(close(gate[1]) == 0 && close(ready[0]) == 0 && close(reports[0]) == 0);
+            worker(i, count, pinned, gate[0], ready[1], reports[1]);
         }
     }
-    CHECK(close(gate[0]) == 0 && close(ready[1]) == 0);
+    CHECK(close(gate[0]) == 0 && close(ready[1]) == 0 && close(reports[1]) == 0);
     for (int i = 0; i < count; i++)
         CHECK(read(ready[0], &token, 1) == 1);
     CHECK(close(ready[0]) == 0);
@@ -114,6 +128,12 @@ run(int count, int pinned)
         mask |= WEXITSTATUS(status);
         user += ru.ru_utime.tv_sec * 1000000ULL + ru.ru_utime.tv_usec;
     }
+    for (int i = 0; i < count; i++) {
+        struct placement placement;
+        CHECK(read(reports[0], &placement, sizeof(placement)) == sizeof(placement));
+        changes += placement.changes;
+    }
+    CHECK(close(reports[0]) == 0);
     sample(&b);
     CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
     for (unsigned i = 0; i < nitems(pages); i++)
@@ -132,6 +152,7 @@ run(int count, int pinned)
         }
         putchar('\n');
     }
+    printf("placement processes=%d pinned=%d migrations=%u\n", count, pinned, changes);
 }
 
 // A timer sample is a write through the profiled process's user address
@@ -238,7 +259,7 @@ main(void)
 {
     size_t len = sizeof(cpus);
     CHECK(sysctlbyname("kern.smp.cpus", &cpus, &len, NULL, 0) == 0 && len == sizeof(cpus));
-    CHECK(cpus == 2 || cpus == 4);
+    CHECK(cpus == 1 || cpus == 2 || cpus == 4);
     len = 2;
     CHECK(sysctlnametomib("kern.cp_times", mib, &len) == 0 && len == 2);
     len = 2;

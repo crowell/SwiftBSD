@@ -39,7 +39,7 @@ def results(text, cpus, swift):
     if not stats or not int(stats[1]):
         raise ValueError("missing statistics clock frequency")
     hz = int(stats[1])
-    cases = [(1, 0), (2, 0)] + ([(4, 0)] if cpus == 4 else []) + [(cpus, 1)]
+    cases = [(n, 0) for n in (1, 2, 4) if n <= cpus] + [(cpus, 1)]
     positions = [i for i, line in enumerate(markers) if line.startswith("processes=")]
     if len(positions) != len(cases):
         raise ValueError("unexpected number of process measurements")
@@ -75,23 +75,33 @@ def results(text, cpus, swift):
         rows.append((workers, pinned, wall, user, mask, cpu_user))
     # SwiftBSD reports the first observed overlap once per boot. The
     # shell can already have overlapped with its sysctl child.
-    if swift and "SMP parallel user processes" not in lines:
+    if swift and cpus > 1 and "SMP parallel user processes" not in lines:
         raise ValueError("no overlapping process intervals observed by the SwiftBSD scheduler")
     return rows
 
 
 def report(log, cpus, swift):
-    rows = results(log.read_text(errors="replace"), cpus, swift)
-    for workers, pinned, wall, user, mask, ticks in rows:
+    data = log.read_text(errors="replace")
+    rows = results(data, cpus, swift)
+    placements = [tuple(map(int, item)) for item in re.findall(
+        r"^placement processes=(\d+) pinned=([01]) migrations=(\d+)$",
+        data.replace("\r", ""), re.M)]
+    if len(placements) != len(rows) or any(
+            (workers, pinned) != (place_workers, place_pinned) or
+            (pinned and changes != 0)
+            for (workers, pinned, *_), (place_workers, place_pinned, changes)
+            in zip(rows, placements)):
+        raise ValueError(f"missing or invalid placement samples in {log}")
+    for (workers, pinned, wall, user, mask, ticks), (_, _, changes) in zip(rows, placements):
         print(f"{log.stem} workers={workers} pinned={pinned} wall={wall / 1000:.1f}ms "
               f"speedup={rows[0][2] / wall:.2f}x user/wall={user / wall:.2f} "
-              f"mask={mask:#x} user_ticks={ticks}", flush=True)
+              f"mask={mask:#x} migrations={changes} user_ticks={ticks}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=reference.RELEASE, required=True)
-    parser.add_argument("--cpus", choices=(2, 4), type=int, nargs="+", default=[2, 4])
+    parser.add_argument("--cpus", choices=(1, 2, 4), type=int, nargs="+", default=[1, 2, 4])
     parser.add_argument("--only", choices=("swiftbsd", "freebsd"))
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--packages-kernel", action="store_true",
