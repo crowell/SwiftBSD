@@ -70,6 +70,7 @@ struct NetworkTests {
 
     static func main() {
         frames()
+        dhcp()
         capacity()
         datagrams()
         tcp()
@@ -86,6 +87,98 @@ struct NetworkTests {
         InterfacesTests.run()
         #endif
         print("IPv4, IPv6 loopback, ICMP, UDP, TCP, local SCTP and FreeBSD socket tests passed")
+    }
+
+    static func dhcp() {
+        let client = NetworkDHCP(mac: NetworkDriver().mac, transaction: 0xaabb_ccdd)
+        let lease = NetworkDHCP.Lease(address: 0xc0a8_4117, server: 0xc0a8_4001,
+                                     mask: 0xffff_fe00, router: 0xc0a8_4001, dns: 0xc0a8_4035)
+        let boot = NetworkFrame.transport + 8
+        let options = boot + 240
+        for offer in [nil, lease] {
+            var packet = client.request(offer)
+            precondition(packet.validateIPv4() == NetworkFrame.transport)
+            precondition(packet.get(0, 6) == 0xffff_ffff_ffff && packet.get(6, 6) == client.mac)
+            precondition(packet.get(26, 4) == 0 && packet.get(30, 4) == 0xffff_ffff)
+            precondition(packet.get(34) == 68 && packet.get(36) == 67)
+            precondition(packet.get(boot, 4) == 0x0101_0600 && packet.get(boot + 4, 4) == client.transaction)
+            precondition(packet.get(boot + 10) == 0x8000 && packet.get(boot + 28, 6) == client.mac)
+            precondition(packet.get(boot + 236, 4) == 0x6382_5363)
+            precondition(packet.get(options, 3) == (offer == nil ? 0x350101 : 0x350103))
+            if offer != nil {
+                precondition(packet.get(options + 12) == 0x3204 && packet.get(options + 14, 4) == lease.address)
+                precondition(packet.get(options + 18) == 0x3604 && packet.get(options + 20, 4) == lease.server)
+            }
+        }
+        func response(_ message: UInt8, short: Bool = false) -> NetworkFrame {
+            var f = NetworkFrame()
+            f.ethernet(from: 0x0211_2233_4455, to: client.mac)
+            f.put(34, 67)
+            f.put(36, 68)
+            f.put(boot, 0x0201_0600, 4)
+            f.put(boot + 4, UInt64(client.transaction), 4)
+            f.put(boot + 16, lease.address, 4)
+            f.put(boot + 28, client.mac, 6)
+            f.put(boot + 236, 0x6382_5363, 4)
+            // Pad, message, server, lease, mask, two routers, two resolvers.
+            var values: [UInt8] = [0, 53, 1, message, 54, 4, 192, 168, 64, 1, 51, 4, 0, 0, 14, 0]
+            if !short {
+                values += [1, 4, 255, 255, 254, 0, 3, 8, 192, 168, 64, 1, 192, 168, 64, 2,
+                           6, 8, 192, 168, 64, 53, 192, 168, 64, 54, 99, 1, 42]
+            }
+            values += [255, 0, 0, 0]
+            for i in values.indices { f.bytes[options + i] = values[i] }
+            f.count = options + values.count
+            f.put(38, UInt64(f.count - 34))
+            f.finish(from: lease.server, to: message == 5 ? lease.address : 0xffff_ffff, proto: 17)
+            return f
+        }
+        var offer = response(2)
+        var ack = response(5, short: true)
+        precondition(client.reply(&offer, offer: nil) == lease)
+        precondition(client.reply(&ack, offer: lease) == lease)
+        precondition(client.reply(&ack, offer: nil) == nil && client.reply(&offer, offer: lease) == nil)
+        for cutoff in 0..<(offer.count - 3) {
+            var f = offer
+            f.count = cutoff
+            if cutoff >= boot {
+                f.put(38, UInt64(cutoff - 34))
+                f.finish(from: lease.server, to: 0xffff_ffff, proto: 17)
+            }
+            precondition(client.reply(&f, offer: nil) == nil)
+        }
+        // Mismatched identifiers, missing fields, zero lease, noncontiguous
+        // mask, off-link gateway, malformed length and duplicate server.
+        for (i, value) in [(34, 1), (boot + 4, 0), (boot + 28, 0), (boot + 236, 0),
+                           (options + 3, 5), (options + 4, 90), (options + 5, 255),
+                           (options + 10, 54), (options + 14, 0), (options + 21, 1), (options + 26, 62),
+                           (options + 33, 7), (options + 34, 127), (options + 43, 255)] {
+            var f = offer
+            f.bytes[i] = UInt8(value)
+            f.finish(from: lease.server, to: 0xffff_ffff, proto: 17)
+            precondition(client.reply(&f, offer: nil) == nil)
+        }
+        var bad = ack
+        bad.bytes[options + 9] = 2
+        bad.finish(from: lease.server, to: lease.address, proto: 17)
+        precondition(client.reply(&bad, offer: lease) == nil)
+        var nic = NetworkDriver()
+        precondition(nic.start())
+        nic.queued = [ack, offer, bad, ack]
+        precondition(client.acquire(&nic, clock: { 0 }) == lease)
+        precondition(nic.output.count == 2 && nic.replenishments == 4)
+
+        var silent = NetworkDriver()
+        precondition(silent.start())
+        var ticks: UInt64 = 0
+        precondition(client.acquire(&silent, clock: { ticks += 1_000_000_000; return ticks }) == nil)
+        precondition(silent.output.count == 4 && silent.output.last?.get(12) == 0x0806)
+        var arp = NetworkFrame()
+        arp.arp(routerMAC, to: guest, replyTo: client.mac)
+        arp.put(28, router, 4)
+        precondition(client.gatewayReply(arp))
+        arp.put(28, lease.router, 4)
+        precondition(!client.gatewayReply(arp))
     }
 
     static func capacity() {

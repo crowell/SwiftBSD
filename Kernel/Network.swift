@@ -16,13 +16,33 @@ enum Network {
         #endif
     }
 
+    #if arch(x86_64) && NATIVE_DISK && !XFCE && VIRTIO
+    static var usingE1000: Bool { access { $0.driver.usingE1000 } }
+    #endif
     static var interfaceRunning: Bool { access { $0.driver.online } }
     static var interfaceMAC: UInt64 { access { $0.driver.mac } }
     static var interfaceIPv4: UInt32? { interfaceRunning ? UInt32(NetworkAddress.guest) : nil }
-    static let interfaceMask: UInt32 = 0xffff_ff00
+    static var interfaceMask: UInt32 { UInt32(NetworkAddress.mask) }
     static let interfaceMTU: UInt32 = 1500
 
-    static func initialize() -> Bool { access { $0.driver.start() } }
+    static func initialize() -> Bool {
+        access { stack in
+            guard stack.driver.start() else { return false }
+            #if NATIVE_DISK && !XFCE
+            let seed = cpu_random() ^ SystemInfo.monotonicTicks ^ stack.driver.mac
+            let client = NetworkDHCP(mac: stack.driver.mac, transaction: UInt32(truncatingIfNeeded: seed))
+            guard let lease = client.acquire(&stack.driver, clock: { timestamp }) else {
+                stack.driver.markOffline()
+                Console.write("No DHCP reply or QEMU gateway\n")
+                return false
+            }
+            NetworkAddress.configure(guest: lease.address, router: lease.router,
+                                     mask: lease.mask, dns: lease.dns)
+            #endif
+            return true
+        }
+    }
+
     static var timestamp: UInt64? {
         let hz = SystemInfo.frequency
         guard hz >= 1000, hz <= 16_000_000_000 else { return nil }
@@ -177,7 +197,8 @@ struct NetworkStack {
               packet.get(38, 4) == NetworkAddress.guest else { return }
         let source = packet.get(28, 4)
         let mac = packet.get(22, 6)
-        guard source >> 8 == NetworkAddress.guest >> 8, source != NetworkAddress.guest,
+        guard source & NetworkAddress.mask == NetworkAddress.guest & NetworkAddress.mask,
+              source != NetworkAddress.guest,
               mac != 0, mac & (1 << 40) == 0, mac == packet.get(6, 6) else { return }
         if packet.get(20) == 1 {
             var response = NetworkFrame()
@@ -199,8 +220,8 @@ struct NetworkStack {
         }
     }
 
-    // The QEMU user-mode network is 10.0.2.0/24. Resolve the gateway or a
-    // directly attached neighbor. Only replies to a tracked request are used.
+    // Resolve the gateway or a directly attached neighbor. Only replies
+    // to a tracked request are used.
     private mutating func resolve(_ hop: UInt64, now: UInt64) -> UInt64? {
         var index: Int?
         for i in 0..<neighbors.count where neighbors[i].ip == hop {
