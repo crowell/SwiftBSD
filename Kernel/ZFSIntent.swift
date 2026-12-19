@@ -91,14 +91,71 @@ struct ZFSIntent {
     // not active yet, so use its reserved boot memory. At runtime grow
     // from the private physical page budget and release it on open error.
     private struct Index {
+        // Every entry occupies exactly one cache line and never crosses a
+        // 4 KiB frame. Names still come from checksum-verified ZIL blocks.
+        // The in-memory hash is only a filter, checked by a byte comparison.
+        private typealias Packed = InlineArray<64, UInt8>
+        static let stride = 64
+        static let last = (1 << 21) - 1
+
+        private static func links(_ a: UInt32, _ b: UInt32, _ c: UInt32) -> UInt64 {
+            precondition(a <= last && b <= last && c <= last)
+            return UInt64(a) | (UInt64(b) << 21) | (UInt64(c) << 42)
+        }
+
+        private static func pack(_ op: Record) -> Packed {
+            var data = Packed(repeating: 0)
+            data.put(8, op.object)
+            data.put(16, op.offset)
+            if op.kind >= 9 {
+                // Data, truncate and setattr never use name chains.
+                data.put(0, op.kind)
+                data.put(24, op.length)
+                data.put(32, op.end)
+                data.put(40, op.nameHash) // two 32-bit nanosecond fields
+                data.put(48, UInt64(op.byObject) | (UInt64(op.byRange) << 32))
+            } else {
+                precondition(op.length <= 255 && op.targetLength < 1024)
+                let sizes = (op.length << 8) | (UInt64(op.targetLength) << 16)
+                data.put(0, sizes | op.kind | (op.directory ? 1 << 32 : 0))
+                data.put(24, op.destination)
+                data.put(32, op.replaced)
+                data.put(40, op.nameHash | (op.targetHash << 32))
+                data.put(48, links(op.byObject, op.byParent, op.bySource))
+                data.put(56, links(op.byReplacement, op.byTarget, op.byDeparture))
+            }
+            return data
+        }
+
+        private static func unpack(_ bytes: Span<UInt8>) -> Record {
+            let kind = UInt64(bytes[0])
+            let object = bytes.zfs64(8), offset = bytes.zfs64(16)
+            if kind >= 9 {
+                return Record(kind: kind, object: object, offset: offset, length: bytes.zfs64(24),
+                              nameHash: bytes.zfs64(40), end: bytes.zfs64(32),
+                              byObject: bytes.zfs32(48), byRange: bytes.zfs32(52))
+            }
+            let a = bytes.zfs64(48), b = bytes.zfs64(56), mask = UInt64(last)
+            return Record(kind: kind, object: object, offset: offset, length: UInt64(bytes[1]),
+                          nameHash: UInt64(bytes.zfs32(40)), targetLength: Int(bytes.zfs32(0) >> 16),
+                          targetHash: UInt64(bytes.zfs32(44)), replaced: bytes.zfs64(32),
+                          byObject: UInt32(a & mask), byReplacement: UInt32(b & mask),
+                          byParent: UInt32((a >> 21) & mask), bySource: UInt32(a >> 42),
+                          byTarget: UInt32((b >> 21) & mask), destination: bytes.zfs64(24),
+                          byDeparture: UInt32(b >> 42), directory: bytes[4] != 0)
+        }
+
+
         #if NATIVE_ROOT && hasFeature(Embedded)
         #if NATIVE_DISK
         private var pages = UserSpace.SharedPages()
         #endif
         var runtime = false
-        // Every record fits in one physical page, including padding.
-        private static let stride = 128
-        mutating func trim(_ n: Int) {}
+        mutating func trim(_ n: Int) {
+            #if NATIVE_DISK
+            if runtime { precondition(pages.resize((n * Self.stride + 4095) / 4096)) }
+            #endif
+        }
         mutating func reserve(_ index: Int) -> Bool {
             precondition(BootRecords.bytes >= ZFSIntent.replayBytes)
             let end = (index + 1) * Self.stride
@@ -120,21 +177,7 @@ struct ZFSIntent {
 
         mutating func append(_ record: Record, at index: Int) {
             let offset = index * Self.stride
-            var data = InlineArray<112, UInt8>(repeating: 0)
-            data.put(0, record.kind)
-            data.put(8, record.object)
-            data.put(16, record.offset)
-            data.put(24, record.length)
-            data.put(32, record.nameHash)
-            data.put(40, UInt64(record.targetLength))
-            data.put(48, record.targetHash)
-            data.put(56, record.replaced)
-            data.put(64, record.end)
-            data.put(72, UInt64(record.byObject) | (UInt64(record.byReplacement) << 32))
-            data.put(80, UInt64(record.byParent) | (UInt64(record.bySource) << 32))
-            data.put(88, UInt64(record.byTarget) | (UInt64(record.byRange) << 32))
-            data.put(96, record.destination)
-            data.put(104, UInt64(record.byDeparture) | (record.directory ? 1 << 32 : 0))
+            let data = Self.pack(record)
             let bytes = data.span
             #if NATIVE_DISK
             if runtime {
@@ -145,18 +188,8 @@ struct ZFSIntent {
             precondition(BootRecords.write(at: offset, bytes: bytes))
         }
 
-        private static func unpack(_ bytes: Span<UInt8>) -> Record {
-            Record(kind: bytes.zfs64(0), object: bytes.zfs64(8), offset: bytes.zfs64(16),
-                   length: bytes.zfs64(24), nameHash: bytes.zfs64(32), targetLength: Int(bytes.zfs64(40)),
-                   targetHash: bytes.zfs64(48), replaced: bytes.zfs64(56), end: bytes.zfs64(64),
-                   byObject: bytes.zfs32(72), byReplacement: bytes.zfs32(76),
-                   byParent: bytes.zfs32(80), bySource: bytes.zfs32(84),
-                   byTarget: bytes.zfs32(88), byRange: bytes.zfs32(92),
-                   destination: bytes.zfs64(96), byDeparture: bytes.zfs32(104), directory: bytes[108] != 0)
-        }
-
         subscript(_ link: UInt32) -> Record {
-            let offset = (Int(link) - 1) * Self.stride, length = 112
+            let offset = (Int(link) - 1) * Self.stride, length = Self.stride
             #if NATIVE_DISK
             if runtime {
                 return pages.withChunk(at: offset, count: length, Self.unpack)!
@@ -165,16 +198,17 @@ struct ZFSIntent {
             return BootRecords.read(at: offset, count: length, Self.unpack)!
         }
         #else
-        private var entries = [Record]()
+        private var entries = [Packed]()
         mutating func trim(_ n: Int) { entries.removeLast(entries.count - n) }
         var runtime = false
         mutating func reserve(_ index: Int) -> Bool { true }
         mutating func discard() {}
         mutating func append(_ record: Record, at index: Int) {
-            if index == entries.count { entries.append(record) }
-            else { entries[index] = record }
+            let data = Self.pack(record)
+            if index == entries.count { entries.append(data) }
+            else { entries[index] = data }
         }
-        subscript(_ link: UInt32) -> Record { entries[Int(link) - 1] }
+        subscript(_ link: UInt32) -> Record { Self.unpack(entries[Int(link) - 1].span) }
         #endif
     }
 
@@ -288,10 +322,10 @@ struct ZFSIntent {
     private var bank = 0
     private var bankWidth: Int { (capacity + 2048) / 2048 }
     private var canRotate: Bool { bankWidth * 2 <= regionCount }
-    private var regions = InlineArray<1024, UInt32>(repeating: 0)
+    private var regions = InlineArray<2048, UInt32>(repeating: 0)
     #else
     private let bank = 0
-    private var regions = InlineArray<512, UInt32>(repeating: 0)
+    private var regions = InlineArray<1024, UInt32>(repeating: 0)
     #endif
     private var regionCount = 0
 
@@ -423,10 +457,10 @@ struct ZFSIntent {
         var words = ZFSBuffer(repeating: 0)
         for i in order where candidates[i] {
             guard let map = mos.object(buf.span.zfs64(i * 8), on: disk, cache: &cache, read: read),
-                  map.type == 8, map.raw[4] == 7, map.bonusSize >= 24 else { return false }
+                  map.type == 8, map.raw[4] == 7, map.bonusSize >= 24 else { return regionCount >= 512 }
             let length = map.raw.span.zfs64(map.bonus + 8)
             if map.lastBlock != 0 || length == 0 || length > map.blockSize { continue }
-            guard map.load(0, on: disk, into: &words, cache: &cache, read: read) else { return false }
+            guard map.load(0, on: disk, into: &words, cache: &cache, read: read) else { return regionCount >= 512 }
             if let touched = Self.touchedRegions(words.span.extracting(0..<Int(length)), msShift: disk.msShift,
                                                   ashift: disk.ashift, allocated: map.raw.span.zfs64(map.bonus + 16)) {
                 include(i, shift: disk.msShift, excluding: touched)
@@ -473,7 +507,8 @@ struct ZFSIntent {
         // for each byte claimed when OpenZFS replays the pending data.
         let total = ((disk.allocationSectors * 512) >> disk.msShift) << disk.msShift
         guard used < total, total - used >= 6 * 8192 else { return empty }
-        capacity = min(min(512, regionCount) * 2048, Int((total - used) / (3 * 8192))) - 1
+        let slots = min(Self.replayBytes / Index.stride, Index.last + 1)
+        capacity = min(min(slots, regionCount * 2048), Int((total - used) / (3 * 8192))) - 1
         guard sequence < UInt64.max - UInt64(capacity + 1) else { return empty }
         records.runtime = runtime
         enabled = disk.clean
@@ -925,7 +960,7 @@ struct ZFSIntent {
 
     // No changes to live data until the caller's atomic head replacement.
     #if ZFS_ROTATION_TESTS
-    private typealias Drops = InlineArray<16384, UInt64>
+    private typealias Drops = InlineArray<32768, UInt64>
 
     // Keep all namespace and attribute operations, partial overlaps and
     // truncates. A hash collision just misses an opportunity to drop data.
@@ -1305,7 +1340,7 @@ struct ZFSIntent {
     private static func key(_ name: Span<UInt8>) -> UInt64 {
         var hash: UInt64 = 14695981039346656037
         for i in 0..<name.count { hash = (hash ^ UInt64(name[i])) &* 1099511628211 }
-        return hash
+        return hash & 0xffff_ffff
     }
 
     private static func attrs(_ block: Span<UInt8>) -> Creation {
