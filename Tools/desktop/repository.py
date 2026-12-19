@@ -126,17 +126,17 @@ def checksum(source):
     return "2$" + "".join(alphabet[(value >> shift) & 31] for shift in range(0, 512, 5))
 
 
-def check_row(name, row):
+def check_row(name, row, *, max_bytes=48 * MIB):
     if not re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9_+.-]*", name) or row["name"] != name:
         raise ValueError("unexpected package name")
     if (not re.fullmatch(r"All/Hashed/[A-Za-z0-9_+.,~-]+\$[a-z1-9]{8}\.pkg", row["path"])
             or not re.fullmatch(r"2\$[a-z1-9]{103}", row["sum"])
-            or not 0 < row["pkgsize"] <= 48 * MIB or row["prefix"] != "/usr/local"):
+            or not 0 < row["pkgsize"] <= max_bytes or row["prefix"] != "/usr/local"):
         raise ValueError(f"{name}: unsupported package format, size or prefix")
 
 
 @contextmanager
-def cached(path, url, limit, offline):
+def cached(path, url, limit, offline, *, timeout=90):
     """Only publish downloaded data after the caller verifies it."""
     if path.exists() or offline:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
@@ -147,7 +147,7 @@ def cached(path, url, limit, offline):
     with tempfile.TemporaryDirectory(dir=path.parent) as work:
         pending = Path(work) / "download"
         subprocess.run(["curl", "--disable", "--fail", "--silent", "--show-error",
-                        "--proto", "=https", "--max-time", "90", "--max-filesize", str(limit),
+                        "--proto", "=https", "--max-time", str(timeout), "--max-filesize", str(limit),
                         "--output", pending, url], check=True)
         if pending.stat().st_size > limit:
             raise ValueError("download exceeded size limit")

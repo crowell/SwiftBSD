@@ -4,11 +4,15 @@
 python3 -B Tests/installed_dbus.py --arch amd64 --fs ufs --fetch disk.raw
 python3 -B Tests/installed_dbus.py --arch arm64 --fs ufs --accel hvf disk.raw
 python3 -B Tests/installed_dbus.py --arch arm64 --fs ufs --stock disk.raw
+python3 -B Tests/installed_dbus.py --arch arm64 --fs ufs --xorg-xfce --fetch disk.raw
 
 Use a clean native console disk. Both the FreeBSD staging helper and SwiftBSD
 run with no NIC and only receive a disposable disk copy. --fetch allows the
 host to populate missing signed-catalogue packages and reference media.
 --stock runs the identical install inside a stock FreeBSD chroot for comparison.
+--xorg-xfce runs pkg install xorg xfce (including D-Bus), then checks package
+integrity and desktop binaries without starting X. Use a clean 12 GiB or larger
+disk for this test. Expect about 600 MiB of authenticated FreeBSD downloads.
 """
 import argparse
 import io
@@ -62,6 +66,7 @@ umount /mnt/dev
 GUEST = r"""
 set -eu
 cd /root/dbus-test
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 pkg() { /usr/local/sbin/pkg -R /root/dbus-test/repos "$@"; }
 if [ "$1" = install ]; then
     if pw groupshow messagebus >/dev/null 2>&1 || pw usershow messagebus >/dev/null 2>&1; then
@@ -69,11 +74,23 @@ if [ "$1" = install ]; then
         exit 1
     fi
     ./pkg-static -R /root/dbus-test/repos add /root/dbus-test/pkg.pkg
-    pkg install -y dbus
+    if [ "$desktop" = yes ]; then
+        pkg install -y xorg xfce
+    else
+        pkg install -y dbus
+    fi
 fi
 pkg info -e dbus
-pkg check -d -a
-pkg check -s -a
+pkg check -q -d -a
+pkg check -q -s -a
+if [ "$desktop" = yes ]; then
+    pkg info -e xorg
+    pkg info -e xfce
+    for cmd in startx Xorg startxfce4 xfce4-terminal; do
+        command -v "$cmd" || exit 1
+    done
+    echo "XORG-XFCE-PASS-$1"
+fi
 id messagebus
 pw groupshow messagebus
 pw usershow messagebus
@@ -96,7 +113,8 @@ def fetch(abi, name, row, online):
     limit = row["pkgsize"] if row else 32 << 20
     remote = row["path"] if row else leaf
     url = f"https://pkg.FreeBSD.org/FreeBSD:15:{abi}/quarterly/{remote}"
-    with repository.cached(path, url, limit, not online) as stream:
+    timeout = 600 if limit > (48 << 20) else 90
+    with repository.cached(path, url, limit, not online, timeout=timeout) as stream:
         if row is None:
             return repository.signed_index(stream, directory)
         # The verified bytes themselves enter the staging archive.
@@ -109,8 +127,18 @@ def payload(args, work):
     abi = "amd64" if args.arch == "amd64" else "aarch64"
     (CACHE / abi).mkdir(parents=True, exist_ok=True)
     data, digest = fetch(abi, "packagesite", None, args.fetch)
-    rows = repository.closure(repository.packages(data, abi), ["pkg", "dbus"], False)
-    print(f"{abi} signed quarterly catalogue {digest}, dbus {rows['dbus']['version']}", flush=True)
+    desktop = getattr(args, "xorg_xfce", False)
+    roots = ["pkg", "xorg", "xfce"] if desktop else ["pkg", "dbus"]
+    rows = repository.closure(repository.packages(data, abi), roots, False)
+    # LLVM alone exceeds the desktop probe's 48 MiB bound. Constrain the
+    # larger graph independently to fit the FreeBSD helper's memory disk.
+    for name, row in rows.items():
+        repository.check_row(name, row, max_bytes=(512 if desktop else 48) << 20)
+    staging_limit = (1024 if desktop else 96) << 20
+    if sum(row["pkgsize"] for row in rows.values()) > staging_limit:
+        raise ValueError("Package selection too large for the staging memory disk")
+    print(f"{abi} signed quarterly catalogue {digest}, {len(rows)} packages, "
+          f"dbus {rows['dbus']['version']}", flush=True)
     if args.fs == "ufs":
         options = "nosuid" if args.stock else "nosuid,noexec"
         mount = UFS_CHECK + f"mount -o {options} /dev/vtbd2p2 /mnt"
@@ -122,10 +150,10 @@ def payload(args, work):
     path = work / "packages.tar"
     with tarfile.open(path, "x") as archive:
         installer.add(archive, "run.sh", script.encode())
-        installer.add(archive, "test.sh", GUEST.encode())
+        settings = "desktop=yes\n" if desktop else "desktop=no\n"
+        installer.add(archive, "test.sh", (settings + GUEST).encode())
         local = []
         for name, row in rows.items():
-            repository.check_row(name, row)
             leaf = name + ".pkg"
             installer.add(archive, leaf, fetch(abi, name, row, args.fetch))
             local.append(dict(row, path=leaf, repopath=leaf))
@@ -141,14 +169,24 @@ def stage(args, work, disk, log):
                                         accel=args.accel if args.stock else None)
     ref.CACHE.mkdir(parents=True, exist_ok=True)
     media = ref.media(cpu, args.fetch, work)
-    cmd = ref.command(cpu, qemu, firmware, media, payload(args, work), accel, memory_mib=3072)
+    desktop = getattr(args, "xorg_xfce", False)
+    cmd = ref.command(cpu, qemu, firmware, media, payload(args, work), accel,
+                      memory_mib=4096 if desktop else 3072)
     cmd += ["-drive", f"file={disk},if=virtio,format=raw"]
     print(f"FreeBSD {cpu} log {log}", flush=True)
-    output = ref.run(cpu, cmd, log, volume_mib=160, timeout=420)
+    output = ref.run(cpu, cmd, log, volume_mib=1280 if desktop else 160,
+                     timeout=7200 if desktop and args.stock else 600)
     if b"DBUS-STAGED" not in output.splitlines():
         raise RuntimeError(f"FreeBSD staging failed, see {log}")
     if args.stock:
         verify(output, "install")
+        if desktop:
+            verify_desktop(output, "install")
+
+
+def verify_desktop(output, phase):
+    if f"XORG-XFCE-PASS-{phase}".encode() not in output.splitlines():
+        raise RuntimeError(f"Xorg or Xfce package checks failed in {phase}")
 
 
 def verify(output, phase):
@@ -165,12 +203,14 @@ def verify(output, phase):
 def exercise(argv, args, phase):
     prompt = b"root@swiftbsd:~ # "
     start = time.monotonic()
+    desktop = getattr(args, "xorg_xfce", False)
+    timeout = 14400 if desktop else 600
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as guest:
         def expect(marker):
             output = bytearray()
             while marker not in output:
-                if time.monotonic() - start > 600 or len(output) > 4 << 20 or b"FAIL " in output:
+                if time.monotonic() - start > timeout or len(output) > 4 << 20 or b"FAIL " in output:
                     raise RuntimeError(f"Failed to reach {marker!r} in {phase}")
                 if not select.select([guest.stdout], [], [], 1)[0]:
                     continue
@@ -201,6 +241,8 @@ def exercise(argv, args, phase):
             if guest.wait(timeout=20):
                 raise RuntimeError("SwiftBSD shutdown failed")
             verify(result, phase)
+            if desktop:
+                verify_desktop(result, phase)
         finally:
             if guest.poll() is None:
                 guest.kill()
@@ -217,6 +259,7 @@ def main():
                         default="arm64" if platform.machine() in ("arm64", "aarch64") else "amd64")
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--stock", action="store_true", help="run the install under FreeBSD GENERIC")
+    parser.add_argument("--xorg-xfce", action="store_true", help="install and check the full Xorg and Xfce graph")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
     source = boot.source(args.image)
@@ -236,7 +279,8 @@ def main():
         if boot.fingerprint(source.stat()) != original:
             raise RuntimeError("Input disk changed during the test")
     checks = "FreeBSD chroot install" if args.stock else "SwiftBSD install and cold-boot account checks"
-    print(f"PASS {args.arch} {args.fs} offline D-Bus {checks}")
+    packages = "Xorg, Xfce and D-Bus" if args.xorg_xfce else "D-Bus"
+    print(f"PASS {args.arch} {args.fs} offline {packages} {checks}")
 
 
 if __name__ == "__main__":

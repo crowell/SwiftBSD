@@ -37,6 +37,12 @@ class Repository(unittest.TestCase):
         with self.assertRaises(ValueError):
             repository.check_row("app", dict(self.rows["app"], path="../elsewhere"))
         repository.check_row("app", dict(self.rows["app"], pkgsize=(16 << 20) + 1))
+        large = dict(self.rows["app"], pkgsize=270 << 20)
+        with self.assertRaises(ValueError):
+            repository.check_row("app", large)
+        repository.check_row("app", large, max_bytes=512 << 20)
+        with self.assertRaises(ValueError):
+            repository.check_row("app", dict(large, pkgsize=(512 << 20) + 1), max_bytes=512 << 20)
 
     def test_ambiguous_names_and_abi_filter(self):
         row = dict(self.rows["app"], abi="FreeBSD:15:amd64")
