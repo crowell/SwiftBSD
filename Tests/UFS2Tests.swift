@@ -3,11 +3,19 @@ import Foundation
 private final class Disk: UFSWritableDevice {
     var writes = 0
     var failFlush = false
-    func flush() -> Bool { !failFlush }
+    var flushes = 0
+    var failWriteAt: Int?
+    var failFlushAt: Int?
+    func flush() -> Bool {
+        flushes += 1
+        if let failFlushAt, flushes == failFlushAt { return false }
+        return !failFlush
+    }
     func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
         precondition(bytes.count >= 512 && bytes.count <= 65536 && bytes.count % 512 == 0)
         precondition(sector < sectors && UInt64(bytes.count / 512) <= sectors - sector)
         writes += 1
+        if let failWriteAt, writes == failWriteAt { return false }
         let start = Int(sector) * 512
         for i in 0..<bytes.count { data[start + i] = bytes[i] }
         return true
@@ -494,6 +502,7 @@ struct UFS2Tests {
     private static func writes(_ path: String) throws {
         let url = URL(fileURLWithPath: path)
         let original = try Data(contentsOf: url)
+        try pairedOverwrites(original, at: url.appendingPathExtension("pair"))
         let disk = Disk(original)
         let fs = UFS2(disk)!
         precondition(fs.writable())
@@ -693,6 +702,85 @@ struct UFS2Tests {
         let failedWrites = disk.writes
         precondition(!fs.writable() && !UFS2(disk)!.writable() && create("refuse") == nil && disk.writes == failedWrites)
         print("UFS2 sparse and multi-group writes through triple indirection, block size \(fs.blockSize), cold reads and failure guards passed")
+    }
+
+    private static func pairedOverwrites(_ original: Data, at output: URL) throws {
+        let seed = Disk(original)
+        let fs = UFS2(seed)!
+        precondition(fs.writable())
+        let now: UInt64 = 1_700_000_100
+        let parent = fs.lookup("/dir".utf8Span.span)!
+        let left = fs.create(parent, "paired-left".utf8Span.span,
+                             mode: 0o600, uid: 0, gid: 0, now: now)!
+        let right = fs.create(parent, "paired-right".utf8Span.span,
+                              mode: 0o600, uid: 0, gid: 0, now: now)!
+        let zeros = [UInt8](repeating: 0, count: 512)
+        precondition(fs.write(left, offset: 0, from: zeros.span, now: now) == 512)
+        precondition(fs.write(right, offset: 0, from: zeros.span, now: now) == 512)
+        let prepared = seed.data
+        let a = [UInt8](repeating: 0xa5, count: 512)
+        let b = [UInt8](repeating: 0x5a, count: 512)
+
+        func attempt(writeFailure: Int? = nil, flushFailure: Int? = nil) -> Disk {
+            let disk = Disk(prepared)
+            disk.failWriteAt = writeFailure
+            disk.failFlushAt = flushFailure
+            let current = UFS2(disk)!
+            precondition(current.writeExistingSectorPair(left, offset: 1, from: a.span,
+                                                          right, offset: 0, from: b.span, now: now + 1) == .unavailable)
+            precondition(disk.writes == 0 && disk.flushes == 0)
+            precondition(current.writeExistingSectorPair(left, offset: 0, from: a.span,
+                                                          left, offset: 0, from: b.span, now: now + 1) == .unavailable)
+            precondition(disk.writes == 0 && disk.flushes == 0)
+            let hole = current.lookup("/sparse".utf8Span.span)!
+            precondition(current.writeExistingSectorPair(hole, offset: 0, from: a.span,
+                                                          right, offset: 0, from: b.span, now: now + 1) == .unavailable)
+            precondition(disk.writes == 0 && disk.flushes == 0)
+            let result = current.writeExistingSectorPair(left, offset: 0, from: a.span,
+                                                          right, offset: 0, from: b.span, now: now + 1)
+            precondition(result == (writeFailure == nil && flushFailure == nil ? .committed : .failed))
+            return disk
+        }
+
+        let committed = attempt()
+        precondition(committed.writes == 6 && committed.flushes == 4)
+        let cold = UFS2(committed)!
+        precondition(cold.writable())
+        precondition(read(cold, cold.stat(left.inode)!, 0, 512) == a)
+        precondition(read(cold, cold.stat(right.inode)!, 0, 512) == b)
+        precondition(cold.stat(left.inode)?.mtime == now + 1)
+        precondition(cold.stat(right.inode)?.mtime == now + 1)
+        try committed.data.write(to: output, options: .withoutOverwriting)
+
+        // All failures before the final metadata flush leave the marker
+        // dirty. The clean-marker flush is safe to retry because both data
+        // and inode updates have already been flushed by that point.
+        for n in 2...5 {
+            let disk = attempt(writeFailure: n)
+            disk.failWriteAt = nil
+            precondition(disk.data[sb + 209] == 0 && !UFS2(disk)!.writable())
+            if n == 3 && fs.blockSize == 32768 {
+                try disk.data.write(to: output.appendingPathExtension("dirty"),
+                                    options: .withoutOverwriting)
+            }
+        }
+        let failedBegin = attempt(writeFailure: 1)
+        failedBegin.failWriteAt = nil
+        precondition(failedBegin.data[sb + 209] == 1 && UFS2(failedBegin)!.writable())
+        let failedClean = attempt(writeFailure: 6)
+        failedClean.failWriteAt = nil
+        precondition(failedClean.data[sb + 209] == 0 && !UFS2(failedClean)!.writable())
+        for n in 1...3 {
+            let disk = attempt(flushFailure: n)
+            disk.failFlushAt = nil
+            precondition(disk.data[sb + 209] == 0 && !UFS2(disk)!.writable())
+        }
+        let failedCleanFlush = attempt(flushFailure: 4)
+        failedCleanFlush.failFlushAt = nil
+        let safe = UFS2(failedCleanFlush)!
+        precondition(read(safe, safe.stat(left.inode)!, 0, 512) == a)
+        precondition(read(safe, safe.stat(right.inode)!, 0, 512) == b)
+        print("UFS2 paired existing-sector overwrite ordering and failure guards passed")
     }
 
     static func main() throws {

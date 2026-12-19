@@ -1189,6 +1189,71 @@ extension UFS2 where Device: UFSWritableDevice {
         return true
     }
 
+    // A deliberately narrow transaction input. The boot CPU validates both
+    // mappings and copies both payloads before marking the volume dirty.
+    // Nothing here owns a live user pointer or a mutable inode table entry.
+    private struct PreparedSectorOverwrite {
+        let inode: UInt64
+        let blockSector: UInt64
+        let sector: UInt64
+        var image = InlineArray<256, UInt8>(repeating: 0)
+        var payload = UFSSector(repeating: 0)
+    }
+
+    private func prepareSectorOverwrite(_ handle: UFSInode, offset: UInt64,
+                                        from source: Span<UInt8>,
+                                        _ edit: inout UFSChange) -> PreparedSectorOverwrite? {
+        guard handle.regular, source.count == 512, offset % 512 == 0 else { return nil }
+        var block = UFSSector(repeating: 0)
+        guard let file = loadInode(handle, &block, &edit), file.regular,
+              offset <= file.size, 512 <= file.size - offset else { return nil }
+        let number = offset / blockSize
+        var cache = Indirect()
+        guard let base = fileSector(file, block: number, cache: &cache), base > start,
+              allocated((base - start) / (fragmentSize / 512),
+                        number < 12 ? min(blockSize, file.size - number * blockSize) : blockSize,
+                        &edit) else { return nil }
+        var plan = PreparedSectorOverwrite(inode: file.inode, blockSector: base,
+                                           sector: base + offset % blockSize / 512)
+        let slot = Int(file.inode % 2) * 256
+        let inode = block.span.extracting(slot..<(slot + 256))
+        for i in 0..<256 { plan.image[i] = inode[i] }
+        for i in 0..<512 { plan.payload[i] = source[i] }
+        return plan
+    }
+
+    // Only unavailable permits a caller to use the ordinary write path.
+    // Failed means the dirty transition may already have reached the disk.
+    enum SectorPairResult: Equatable { case unavailable, committed, failed }
+
+    // BSP-only groundwork for independent data writes. This commits two
+    // existing, sector-aligned file extents under one dirty superblock
+    // interval. I/O is still serialized; a future paired device submission
+    // must preserve these same barriers and keep metadata on the BSP.
+    // The pair is not an atomic user operation: an interrupted data write
+    // leaves the volume dirty for foreground fsck.
+    func writeExistingSectorPair(_ left: UFSInode, offset leftOffset: UInt64,
+                                 from leftBytes: Span<UInt8>, _ right: UFSInode,
+                                 offset rightOffset: UInt64, from rightBytes: Span<UInt8>,
+                                 now: UInt64) -> SectorPairResult {
+        var edit = UFSChange()
+        guard loadSuper(&edit),
+              let first = prepareSectorOverwrite(left, offset: leftOffset, from: leftBytes, &edit),
+              let second = prepareSectorOverwrite(right, offset: rightOffset, from: rightBytes, &edit),
+              first.inode != second.inode, first.blockSector != second.blockSector,
+              first.sector != second.sector else { return .unavailable }
+        // A successful begin has durably published the dirty marker before
+        // either payload can reach the device. Do not call finish on failure.
+        guard begin(&edit),
+              device.write(first.sector, from: first.payload.span),
+              device.write(second.sector, from: second.payload.span),
+              device.flush(),
+              saveInode(first.inode, first.image.span, now: now),
+              saveInode(second.inode, second.image.span, now: now)
+        else { return .failed }
+        return finish(&edit, now: now) ? .committed : .failed
+    }
+
     private func update(_ handle: UFSInode, offset: UInt64, bytes: Span<UInt8>,
                         length: UInt64?, now: UInt64) -> Bool {
         var edit = UFSChange()

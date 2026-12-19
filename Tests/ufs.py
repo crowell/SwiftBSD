@@ -95,13 +95,38 @@ for dev in vtbd2 vtbd3 vtbd4; do
     cmp /tmp/expected /mnt/link
     umount /mnt
 done
+for dev in vtbd5 vtbd6 vtbd7; do
+    fsck_ufs -fn "/dev/$dev" > /tmp/check 2>&1 || { cat /tmp/check; exit 1; }
+    awk '
+        /^\\*\\* / { if ($3 == "5") complete++; next }
+        /^[0-9]+ files, [0-9]+ used, [0-9]+ free / { summary++; next }
+        NF { unexpected++ }
+        END { exit !(complete == 1 && summary == 1 && !unexpected) }
+    ' /tmp/check
+    mount -o ro "/dev/$dev" /mnt
+    cmp /tmp/pair-left /mnt/dir/paired-left
+    cmp /tmp/pair-right /mnt/dir/paired-right
+    umount /mnt
+done
+# The second data write failed after a durable dirty marker and the first
+# payload. Recover this private snapshot with stock FreeBSD fsck.
+fsck_ufs -fy /dev/vtbd8 > /tmp/recover 2>&1 || test "$?" -eq 4
+cat /tmp/recover
+fsck_ufs -fn /dev/vtbd8 > /tmp/check 2>&1 || { cat /tmp/check; exit 1; }
+cat /tmp/check
+mount -o ro /dev/vtbd8 /mnt
+dd if=/dev/zero of=/tmp/zero bs=512 count=1 2>/dev/null
+cmp /tmp/pair-left /mnt/dir/paired-left
+cmp /tmp/zero /mnt/dir/paired-right
+umount /mnt
+echo PAIR-RECOVERY-OK
 echo REFERENCE-DONE
 """
 
 
-def bundle(path, script, filename, sample):
+def bundle(path, script, filename, sample, extras=()):
     with tarfile.open(path, "x") as tar:
-        for name, data in (("run.sh", script), (filename, sample)):
+        for name, data in (("run.sh", script), (filename, sample), *extras):
             entry = tarfile.TarInfo(name)
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
@@ -143,10 +168,14 @@ def main():
         expected = sample[:offset] + marker + sample[offset + len(marker):]
         verify = work / "check.tar"
         length = (160 if args.large else 24) << 20
-        bundle(verify, CHECK.replace(b"@NATIVE_BYTES@", str(length).encode("ascii")), "expected", expected)
+        bundle(verify, CHECK.replace(b"@NATIVE_BYTES@", str(length).encode("ascii")), "expected", expected,
+               extras=(("pair-left", bytes([0xa5]) * 512), ("pair-right", bytes([0x5a]) * 512)))
         argv = REFERENCE["command"](args.cpu, qemu, firmware, media, verify, args.accel)
         for volume in volumes:
             argv.extend(["-drive", f"file={volume}.swift,if=virtio,format=raw,snapshot=on"])
+        for volume in volumes:
+            argv.extend(["-drive", f"file={volume}.pair,if=virtio,format=raw,snapshot=on"])
+        argv.extend(["-drive", f"file={volumes[1]}.pair.dirty,if=virtio,format=raw,snapshot=on"])
         REFERENCE["run"](args.cpu, argv, CACHE / f"ufs-check-{args.cpu}.log")
         print(f"FreeBSD {args.cpu} fsck_ufs and cold mount verified all three edited disks")
 
