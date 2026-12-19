@@ -149,11 +149,13 @@ struct Scheduler {
 
         mutating func noteUserWork(_ productive: Bool) {
             if productive {
+                if cpu.shortCalls == 0 { return }
                 cpu.shortCalls = 0
                 cpu.workerHint = true
             } else {
-                cpu.shortCalls = min(8, cpu.shortCalls &+ 1)
-                cpu.workerHint = cpu.shortCalls < 8
+                if cpu.shortCalls == 8 { return }
+                cpu.shortCalls &+= 1
+                if cpu.shortCalls == 8 { cpu.workerHint = false }
             }
         }
 
