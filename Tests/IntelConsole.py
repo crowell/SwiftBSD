@@ -2,6 +2,8 @@
 
 Example: python3 -B Tests/IntelConsole.py .build/uefi/SwiftBSD.img
 Use --login for Multi.img. No serial stream or guest memory is inspected.
+For an installed UTM guest, use --utm-sata --verify-root zfs disk.raw
+or --utm-sata --verify-root ufs disk.raw. Writes go to a temporary snapshot.
 """
 import argparse
 import os
@@ -108,13 +110,24 @@ def main():
     parser.add_argument("--native", action="store_true")
     parser.add_argument("--verify-root", choices=("ufs", "zfs"),
                         help="check mount and writes on an installed AHCI or NVMe disk")
-    parser.add_argument("--utm", action="store_true", help="use the bsdinstall UTM machine settings")
-    parser.add_argument("--bus", choices=("virtio", "nvme", "sata"), default="virtio")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--utm", action="store_true", help="use the bsdinstall UTM machine settings")
+    profile.add_argument("--utm-sata", action="store_true",
+                         help="UTM Skylake guest with virtio-vga and a disk on SATA port 1 "
+                              "(implies --login --native --bus sata)")
+    parser.add_argument("--bus", choices=("virtio", "nvme", "sata"))
     parser.add_argument("--qemu", default=os.getenv("QEMU_X86", "qemu-system-x86_64"))
     parser.add_argument("--code", default=os.getenv("OVMF_CODE", firmware + "/edk2-x86_64-code.fd"))
     parser.add_argument("--variables", default=os.getenv("OVMF_VARS", firmware + "/edk2-i386-vars.fd"))
     parser.add_argument("--format", default=os.getenv("OVMF_VARS_FORMAT"))
     args = parser.parse_args()
+    if args.utm_sata:
+        if args.bus and args.bus != "sata":
+            parser.error("--utm-sata requires a SATA disk")
+        args.bus = "sata"
+        args.login = args.native = True
+    elif not args.bus:
+        args.bus = "virtio"
     source = None
     if args.verify_root:
         if not (args.login and args.native and args.bus in ("sata", "nvme")):
@@ -124,21 +137,31 @@ def main():
     fmt = args.format or ("qcow2" if args.variables.startswith(firmware) else "raw")
     cpu = "Broadwell-noTSX,-hypervisor,-avx,-fsgsbase,-pcid,-tsc-deadline,-invpcid"
     machine, ram = "q35", "2560M" if args.login else "1G"
+    video = "VGA"
     if args.utm:
         machine, cpu, ram = "q35,vmport=off", "max,-avx,-fsgsbase", "3584M"
+    elif args.utm_sata:
+        machine = "q35,vmport=off,i8042=on,hpet=off"
+        cpu, ram, video = "Skylake-Client", "4096M", "virtio-vga"
     argv = [args.qemu, "-machine", machine, "-nodefaults", "-cpu", cpu, "-accel", "tcg",
             "-m", ram, "-smp", "1", "-display", "none",
-            "-device", "VGA", "-serial", "none", "-monitor", "none", "-qmp", "stdio",
+            "-device", video, "-serial", "none", "-monitor", "none", "-qmp", "stdio",
             "-nic", "none", "-no-reboot",
             "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=" + args.code,
             "-drive", f"if=pflash,unit=1,format={fmt},snapshot=on,file={args.variables}"]
-    if args.utm:
+    if args.utm or args.utm_sata:
         # QEMU honors the virtual power-off port when the hypervisor
         # bit is visible. Keep the final screen available for QMP.
         argv += ["-no-shutdown", "-device", "virtio-rng-pci"]
     if not args.image.is_file():
         parser.error("expected a regular disk image")
     device = {"virtio": "virtio-blk-pci", "nvme": "nvme,serial=SwiftBSD", "sata": "ide-hd,bus=ide.0"}
+    if args.utm_sata:
+        # Keep the empty CD on port 0 and the USB pointing devices. A USB
+        # keyboard would take keystrokes away from the PS/2 controller.
+        argv += ["-device", "ide-cd,bus=ide.0", "-device", "qemu-xhci,id=usb",
+                 "-device", "usb-tablet,bus=usb.0", "-device", "usb-mouse,bus=usb.0"]
+        device["sata"] = "ide-hd,bus=ide.1,bootindex=1"
     argv += ["-drive", f"if=none,id=installed,format=raw,snapshot=on,file={str(args.image).replace(',', ',,')}",
              "-device", f"{device[args.bus]},drive=installed"]
     with tempfile.TemporaryDirectory() as tmp:
