@@ -229,9 +229,13 @@ python3 -B Tools/abi/reference.py arm64 --image .build/ipc.img --only socketat s
 For an SMP comparison, run the same [thread affinity and arithmetic
 probe](../../Tests/smp.c) on both kernels. Build the SwiftBSD test images
 first. The stock runner reuses their ELF binaries and checks that FreeBSD
-actually brought up the requested CPU count. The elapsed time in microseconds
-covers the threaded workload. Keep the acceleration mode and CPU count
-the same when comparing kernels.
+actually brought up the requested CPU count. Both guests get 2 GiB of RAM.
+The elapsed time in microseconds covers the threaded workload. A separate
+file and pipe test exercises the ordinary dispatcher on pinned CPUs.
+SwiftBSD verifies per-CPU syscall counts. The GENERIC run checks the same
+results without the SwiftBSD diagnostic. The final file loop reports
+nanoseconds per open, write, seek, read, close and byte comparison together.
+Keep the acceleration mode and CPU count the same when comparing kernels.
 
 ```sh
 make check-smp SMP_CPUS=4

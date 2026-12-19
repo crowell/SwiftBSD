@@ -307,6 +307,39 @@ check_pipe(void)
     return 0;
 }
 
+// Record the cost of ordinary dispatch separately from the compute loop.
+// One runnable caller, a warm mutable file, and no work stealing or spinner.
+// Include the same open/write/seek/read/close and byte check on each CPU.
+static int
+time_dispatch(unsigned cpu)
+{
+    CHECK(pin(cpu) == 0);
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/smp-loop-%d-%u", getpid(), cpu);
+    int fd = openat(AT_FDCWD, path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    const size_t size = 8192;
+    CHECK(write(fd, source, size) == (ssize_t)size && close(fd) == 0);
+    struct timespec start, stop;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    const unsigned rounds = 64;
+    for (unsigned i = 0; i < rounds; i++) {
+        source[i] ^= 0x5a;
+        fd = openat(AT_FDCWD, path, O_RDWR);
+        CHECK(fd >= 0 && write(fd, source, size) == (ssize_t)size);
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        CHECK(read(fd, dest, size) == (ssize_t)size);
+        CHECK(close(fd) == 0 && memcmp(source, dest, size) == 0);
+    }
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &stop) == 0);
+    CHECK(unlink(path) == 0 && sched_getcpu() == (int)cpu);
+    long long ns = (long long)(stop.tv_sec - start.tv_sec) * 1000000000 +
+        stop.tv_nsec - start.tv_nsec;
+    CHECK(ns > 0);
+    printf("smp file loop cpu=%u rounds=%u mean-ns=%lld\n", cpu, rounds, ns / rounds);
+    return 0;
+}
+
 int
 main(void)
 {
@@ -345,6 +378,8 @@ main(void)
         (stop.tv_nsec - start.tv_nsec) / 1000);
     CHECK(check_dispatch() == 0);
     CHECK(check_pipe() == 0);
+    CHECK(time_dispatch(0) == 0);
+    if (cpus > 1) CHECK(time_dispatch(cpus - 1) == 0);
     puts("smp probe passed");
     return 0;
 }

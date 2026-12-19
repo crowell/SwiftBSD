@@ -64,6 +64,9 @@ def main():
             raise RuntimeError("Incomplete file dispatch probe")
         if f"smp pipe dispatch cpu={args.cpus-1} counters=0 passed".encode() not in data.splitlines():
             raise RuntimeError("Incomplete GENERIC pipe dispatch probe")
+        for line in data.splitlines():
+            if line.startswith(b"smp file loop "):
+                print(line.decode())
         print(f"{args.arch} cpus={args.cpus} smp elapsed-us={elapsed(data, args.cpus)}")
         return 0
 
