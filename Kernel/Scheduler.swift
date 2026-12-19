@@ -1578,6 +1578,13 @@ struct Scheduler {
                 }
                 #endif
             }
+            #if FULL_BASE && !NATIVE_DISK
+            if let hint = slots.span[slot]!.cpu.readHint,
+               let ticket = slots.span[slot]!.process.fs.workerImmutableRead(hint) {
+                jobs[cpu].immutableRead = ticket
+                jobs[cpu].immutableOffset = ticket.offset
+            }
+            #endif
             jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
         }
         jobs[primary].frame = task.frame
@@ -1608,6 +1615,13 @@ struct Scheduler {
                 }
                 #endif
             }
+            #if FULL_BASE && !NATIVE_DISK
+            if let hint = task.cpu.readHint,
+               let ticket = task.process.fs.workerImmutableRead(hint) {
+                jobs[primary].immutableRead = ticket
+                jobs[primary].immutableOffset = ticket.offset
+            }
+            #endif
         }
         jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
         for cpu in 0..<4 where indices[cpu] >= 0 {
@@ -1622,6 +1636,22 @@ struct Scheduler {
             jobs[cpu].batchTicks = batch
         }
         SMP.run(&jobs, mask: mask)
+        #if FULL_BASE && !NATIVE_DISK
+        // All workers have joined before the boot CPU changes any open
+        // description. Every eligible ticket was unique before submission;
+        // a sibling process cannot have consumed the same offset in flight.
+        for cpu in 0..<4 where processes[cpu] >= 0 {
+            if let ticket = jobs[cpu].immutableRead,
+               jobs[cpu].immutableOffset != ticket.offset {
+                slots.span[processes[cpu]]!.process.fs.commitWorkerImmutableRead(
+                    ticket, to: jobs[cpu].immutableOffset)
+            }
+        }
+        if let ticket = jobs[primary].immutableRead,
+           jobs[primary].immutableOffset != ticket.offset {
+            task.process.fs.commitWorkerImmutableRead(ticket, to: jobs[primary].immutableOffset)
+        }
+        #endif
         for cpu in 0..<4 where mask & (1 << cpu) != 0 {
             unsafe TopMemory.events.syscalls &+= jobs[cpu].fastCalls
             unsafe TopMemory.events.smpFastCalls[cpu] &+= jobs[cpu].fastCalls
@@ -2591,6 +2621,19 @@ struct Scheduler {
             } else {
                 task.cpu.preadHint = nil
             }
+            #if FULL_BASE && !NATIVE_DISK
+            if SMP.userCount > 1 {
+                if r.x8 == 3, r.x2 > 0 && r.x2 <= 256,
+                   case .value(let bytes) = result, bytes > 0 {
+                    if task.cpu.readHint != r.x0 {
+                        task.cpu.readHint = r.x0
+                        task.noteUserWork(true)
+                    }
+                } else if task.cpu.readHint != nil {
+                    task.cpu.readHint = nil
+                }
+            }
+            #endif
             // A process resuming a blocked read may enter a long compute
             // phase immediately, as with workers released through a pipe.
             // Give it a bounded AP chance after the deferred read completes.

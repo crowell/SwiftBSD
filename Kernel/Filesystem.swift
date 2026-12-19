@@ -2928,6 +2928,61 @@ struct Filesystem {
         #endif
     }
 
+    // A positioned read does not change the open description. Sequential
+    // read needs one owner for the offset: dup and fork can share a File even
+    // when their descriptor tables are private, so require one reference.
+    // No boot-CPU filesystem mutation can run until this worker round joins.
+    struct WorkerImmutableRead {
+        let fd: Int
+        let slot: Int
+        let identity: UInt64
+        let flags: UInt32
+        let index: Int
+        let offset: Int
+        let payload: BaseImage.WorkerPayload
+    }
+
+    func workerImmutableRead(_ rawFD: UInt64) -> WorkerImmutableRead? {
+        #if FULL_BASE && !NATIVE_DISK
+        guard fileGroup == 0, !capabilityMode, !hasLimits,
+              rawFD < UInt64(descriptors.count),
+              let handle = descriptors[Int(rawFD)], handle.capability.allows(1),
+              let file = Table.file(handle.slot), file.references == 1,
+              file.readable, !file.stream,
+              case .base(let index) = file.node,
+              let payload = BaseImage.workerPayload(index)
+        else { return nil }
+        return WorkerImmutableRead(fd: Int(rawFD), slot: handle.slot,
+                                   identity: file.descriptionID, flags: file.flags,
+                                   index: index,
+                                   offset: file.offset, payload: payload)
+        #else
+        return nil
+        #endif
+    }
+
+    // The caller has joined all workers before committing. A failed check is
+    // a kernel ownership bug: user code already observed successful reads.
+    func commitWorkerImmutableRead(_ snapshot: WorkerImmutableRead, to end: Int) {
+        #if FULL_BASE && !NATIVE_DISK
+        precondition(end >= snapshot.offset && end <= max(snapshot.offset, snapshot.payload.count))
+        precondition(snapshot.fd < descriptors.count &&
+                     descriptors[snapshot.fd]?.slot == snapshot.slot &&
+                     descriptors[snapshot.fd]?.capability.allows(1) == true)
+        let committed = Table.access { table in
+            guard let file = table.files[snapshot.slot], file.references == 1,
+                  file.descriptionID == snapshot.identity,
+                  file.flags == snapshot.flags,
+                  file.offset == snapshot.offset, file.readable,
+                  case .base(let index) = file.node, index == snapshot.index
+            else { return false }
+            table.files[snapshot.slot]?.offset = end
+            return true
+        }
+        precondition(committed)
+        #endif
+    }
+
     #if NATIVE_DISK && hasFeature(Embedded)
     struct WorkerNativePread {
         var length: Int
