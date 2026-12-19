@@ -39,18 +39,40 @@ struct VirtioDevice {
 
     #if arch(x86_64)
     private static func locate(_ kind: Kind) -> UInt32? {
-        // Only QEMU TCG, bus 0, function 0, fixed slots. Never select
-        // another disk, in particular the UEFI boot device.
+        // Only QEMU TCG, bus 0, function 0. Disk selection stays pinned
+        // to slot 5 so we never claim another disk, e.g. the UEFI volume.
         guard kind != .entropy, x86_tcg_features() != 0 else { return nil }
-        let selector: UInt32 = kind == .block ? 0x8000_2800 : 0x8000_3000
+        let preferred: UInt32 = kind == .block ? 0x8000_2800 : 0x8000_3000
         let saved = virtio_read32(0xcf8)
         defer { virtio_write32(0xcf8, saved) }
-        func config(_ offset: UInt32) -> UInt32 {
+        func read(_ selector: UInt32, _ offset: UInt32) -> UInt32 {
             virtio_write32(0xcf8, selector | offset)
             return virtio_read32(0xcfc)
         }
-        guard config(0) == (kind == .block ? 0x1001_1af4 : 0x1000_1af4),
-              config(8) & 255 == 0, config(0x2c) >> 16 == kind.rawValue else { return nil }
+        func matches(_ slot: UInt32) -> Bool {
+            read(slot, 0) == (kind == .block ? 0x1001_1af4 : 0x1000_1af4) &&
+                read(slot, 8) & 255 == 0 && read(slot, 0x2c) >> 16 == kind.rawValue
+        }
+        let selector: UInt32
+        if matches(preferred) {
+            selector = preferred
+        } else {
+            // UTM can assign the NIC a different slot. Prefer slot 6 when
+            // present. Otherwise require exactly one legacy virtio-net
+            // identity before changing any device's PCI command register.
+            guard kind == .network else { return nil }
+            var found: UInt32?
+            for slot in UInt32(0)..<32 where slot != 6 {
+                let candidate = 0x8000_0000 | slot << 11
+                if matches(candidate) {
+                    guard found == nil else { return nil }
+                    found = candidate
+                }
+            }
+            guard let found else { return nil }
+            selector = found
+        }
+        func config(_ offset: UInt32) -> UInt32 { read(selector, offset) }
         let bar = config(0x10)
         guard bar & 3 == 1, bar >= 0x1001, bar < 0xffc0 else { return nil }
         // MSI-X changes the legacy config layout. Require firmware to

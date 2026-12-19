@@ -184,6 +184,9 @@ $(OUT)/Net.elf: $(DEVICE_OBJS) $(OUT)/net.o
 network smoke-network: $(OUT)/Net.img $(OUT)/base.img $(MACHINE)
 	$(COMMAND) $(X86_DEVICES) $(X86_VOLUME) $(X86_NET)
 smoke-network: COMMAND = python3 Tests/Network.py
+.PHONY: check-network-pci
+check-network-pci: $(OUT)/Net.img $(OUT)/base.img $(MACHINE)
+	python3 Tests/NetworkPCI.py $(X86_DEVICES) $(X86_VOLUME)
 desktop smoke-desktop: GRAPHICS = -vga none $(SCREEN)
 smoke-desktop: COMMAND = python3 Tests/Display.py --capture $(OUT)/desktop.ppm
 smoke-system: COMMAND = python3 Tests/boot.py --system
