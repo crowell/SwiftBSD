@@ -6368,6 +6368,23 @@ struct Filesystem {
         return Pipes.socketInfo(i) == nil
     }
 
+    // A pipe endpoint owns its incoming queue. Reading it frees space for
+    // the peer writer; writing it makes the peer reader ready. A retained
+    // open description keeps the endpoint stable across fd replacement.
+    func pipePeerToWake(_ r: UserFrame, held: Int?) -> Int? {
+        guard r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121,
+              case .channel(let index, _, _) = ioNode(r.x0, held: held),
+              Pipes.socketInfo(index) == nil else { return nil }
+        return index ^ 1
+    }
+
+    static func waitingPipeEndpoint(_ held: Int) -> Int? {
+        guard let file = Table.file(held),
+              case .channel(let index, _, _) = file.node,
+              Pipes.socketInfo(index) == nil else { return nil }
+        return index
+    }
+
     // Nonblocking flags take precedence. After an unrelated wakeup retry
     // the I/O first, preserving the original deadline if it still blocks.
     func shouldBlock(_ r: UserFrame, deadline: inout UInt64?) -> Bool {

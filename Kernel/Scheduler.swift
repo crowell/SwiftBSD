@@ -839,6 +839,54 @@ struct Scheduler {
     // No other task can enter an I/O wait until we put the running task
     // back. Repeated reads and writes in one slice only need one wake scan.
     private var didWakeIO = false
+    private var wokePipe = InlineArray<6, UInt64>(repeating: 0)
+
+    private static func pipeWakeMatches(_ state: State?, held: Int?,
+                                        targets: Span<UInt64>) -> Bool {
+        guard case .io(let reason) = state else { return false }
+        switch reason {
+        case .some(.console): return false
+        case .some(.read), .some(.write):
+            // Named FIFO rendezvous and missing held references retain the
+            // broad behavior. A retained pipe description is unambiguous.
+            guard let held, let waiting = Filesystem.waitingPipeEndpoint(held) else { return true }
+            guard waiting >= 0 && waiting < 384 else { return true }
+            return targets[waiting >> 6] & (UInt64(1) << UInt64(waiting & 63)) != 0
+        default: return true // poll, select, kevent or an unknown source
+        }
+    }
+
+    private mutating func wakePipe(_ endpoint: Int) {
+        if didWakeIO { return }
+        // The largest built-in pipe table has 384 endpoints. If a future
+        // profile grows it, preserve correctness by using the broad scan.
+        guard endpoint >= 0 && endpoint < 384 else { wakeIO(); return }
+        let word = endpoint >> 6
+        let bit = UInt64(1) << UInt64(endpoint & 63)
+        wokePipe[word] |= bit
+    }
+
+    private mutating func flushPipeWakes() {
+        if didWakeIO { return }
+        let targets = wokePipe
+        var pending = false
+        for i in 0..<targets.count where targets[i] != 0 { pending = true; break }
+        if !pending { return }
+        // A running task can touch several pipes during one slice. Scan
+        // waiters once, after all its writes, before choosing the next task.
+        if peerBound > 0 {
+            for i in 0..<peerBound where Self.pipeWakeMatches(threads[i]?.state,
+                                                               held: threads[i]?.blockedIO,
+                                                               targets: targets.span) {
+                threads[i]?.state = .ready
+            }
+        }
+        for i in 0..<slots.count where Self.pipeWakeMatches(slots[i]?.state,
+                                                              held: slots[i]?.blockedIO,
+                                                              targets: targets.span) {
+            slots[i]?.state = .ready
+        }
+    }
 
     private mutating func wakeIO() {
         if didWakeIO { return }
@@ -2295,7 +2343,9 @@ struct Scheduler {
                    task.process.fs.waitingOnPipe(r, held: task.blockedIO),
                    task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
                     task.pipeWritten += n
-                    wakeIO()
+                    if let endpoint = task.process.fs.pipePeerToWake(r, held: task.blockedIO) {
+                        wakePipe(endpoint)
+                    } else { wakeIO() }
                     task.state = .io(.write)
                     task.retry = true
                     return
@@ -2346,6 +2396,10 @@ struct Scheduler {
                     #endif
                 }
                 if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
+                let pipePeer: Int?
+                if case .value(let n) = result, n > 0 {
+                    pipePeer = task.process.fs.pipePeerToWake(r, held: task.blockedIO)
+                } else { pipePeer = nil }
                 if let slot = task.blockedIO {
                     Filesystem.releaseIO(slot)
                     task.blockedIO = nil
@@ -2362,10 +2416,15 @@ struct Scheduler {
                     // can make a partial segment visible to a reader.
                     if case .value = result,
                        (level == 0xffff && option == 0x1002) || (level == 6 && option == 4) { wakeIO() }
-                case 4, 6, 56, 90, 92, 121, 575:
+                case 4, 121:
+                    terminalEvents(&task)
+                    if let pipePeer { wakePipe(pipePeer) } else { wakeIO() }
+                case 3, 120:
+                    if let pipePeer { wakePipe(pipePeer) } else { wakeIO() }
+                case 6, 56, 90, 92, 575:
                     terminalEvents(&task)
                     wakeIO()
-                case 3, 27...30, 98, 120, 131, 133, 134, 471...474, 539, 541, 587: wakeIO()
+                case 27...30, 98, 131, 133, 134, 471...474, 539, 541, 587: wakeIO()
                 default: break
                 }
             }
@@ -2668,7 +2727,9 @@ struct Scheduler {
                 while let jid = jails.ownerExit() { terminateJail(jid) }
             }
             closeProcesses()
+            flushPipeWakes()
             didWakeIO = false
+            wokePipe = InlineArray<6, UInt64>(repeating: 0)
             unsafe TopMemory.events.switches &+= 1
             active = next(after: active)
         }
