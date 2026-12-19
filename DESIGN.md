@@ -123,17 +123,21 @@ before instruction-cache invalidation.
 See the [SMP migration plan](Docs/SMP.md) for the ownership changes and
 acceptance tests for independent kernel execution.
 
-The boot CPU owns scheduler slots, VM allocation, devices and mutable
-filesystem state. Secondary CPUs run independent user threads and processes
-on private kernel stacks. A process slot holds shared state and a handle to
-the selected thread. All threads, including the initial thread, keep their
-frames and blocking operations in fixed storage. A CPU binds the process
-and thread generations, PID, TID and VM owner for each execution interval.
-The boot CPU joins workers before
-mutating shared kernel state and does not schedule while borrowing a buffer.
-Secondary CPUs can answer bounded batches of `getpid`, `getppid`, `getuid`,
-`geteuid`, `getgid` and `getegid` from immutable per-job snapshots. Other
-syscalls still return to the boot CPU.
+Each CPU selects work, enters user mode and handles traps on its own
+kernel stack. A process slot holds shared state and a handle to the
+selected thread. Threads keep their frames and blocking operations in
+fixed storage. A CPU binds the process and thread generations, PID, TID
+and VM owner for each execution interval.
+
+The scheduler takes exclusive access to the process directory to change
+the run queues and grant a CPU a lease on a VM. A CPU can service a batch
+of identity calls from a private snapshot. For live file and pipe I/O it
+takes shared access to the directory, validates the caller and claims
+the object. The sole CPU using a VM can also change private mappings.
+These operations can overlap across CPUs. A blocking call, a conflicting
+claim or a change to a shared mapping can require exclusive dispatch on
+the calling CPU. CPU 0 continues to poll devices and maintain deadlines.
+
 Interrupt code saves the user context and returns to the scheduler. It never
 runs the Swift allocator or filesystem. A timer can preempt a user loop.
 A syscall budget also rotates runnable processes. Nice changes the budget.
@@ -151,15 +155,16 @@ arithmetic and fixed storage. The following boundaries require manual review.
 * The raw RAM helpers in [Memory.swift](Kernel/Memory.swift) must receive
   validated addresses and lengths. Static literal buffers and the assembly
   call that runs a saved user frame also need explicit unsafe operations.
-* The scheduler borrows the fixed process table for the duration of
-  `Scheduler.run`. Its private directory skips the process under exclusive
-  dispatch. Entries must stay within this borrow. A separate fixed thread
-  table checks the generation on every access. Only the dispatcher resolves
-  these handles. Workers receive snapshots, with no process table pointers.
-* The frame bitmap, open file table and pipe queues use
-  `nonisolated(unsafe)` storage in Embedded Swift. Only the boot CPU touches
-  them. General concurrent syscall execution needs synchronized ownership
-  before secondary CPUs can enter these paths.
+* The scheduler lends pointers to the process table and I/O queues to
+  the CPU loops. These pointers must stay inside the scheduler lifetime.
+  All CPUs join before the borrow ends. A lookup under a shared directory
+  grant must check the process generation and the state of its VM.
+* The frame allocator, open file table and pipe queues use
+  `nonisolated(unsafe)` storage in Embedded Swift. Under a shared directory
+  grant the frame pool and file metadata have separate locks. File and
+  pipe transfers keep an object claim across the data copy. The
+  [native disk path](Kernel/UFSWriteConcurrency.md) also orders cache
+  changes, queue submissions and commit barriers.
 * The boot loaders, register save and restore paths, MMU, interrupt
   controllers, serial I/O and cache maintenance are trusted machine code.
   Compiler checking cannot establish the correctness of those contracts.

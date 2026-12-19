@@ -21,9 +21,10 @@ kernel concurrency.
 Each online user CPU selects work, enters user mode and handles its own
 traps. [Step 2G](#2g-blocking-and-wakeups) adds directed wakeups and
 retained I/O continuations to the independent scheduler.
-[Step 3](#step-3-measurements) removes Giant. Different CPUs can run live
-file and pipe transfers concurrently. A shared directory lock still
-serializes operations that need exclusive access. References to Giant in
+[Step 3](#step-3-measurements) removes Giant. Different CPUs can handle
+private VM changes and independent file and pipe transfers concurrently.
+The scheduler still takes an exclusive directory grant when changing the
+set of runnable tasks or the lifetime of a shared object. References to Giant in
 the 2A through 2G sections describe the earlier implementation.
 
 ## FreeBSD 15.2 reference
@@ -322,12 +323,138 @@ and cancellation with every secondary queued.
 * [Pipe.swift](../Kernel/Pipe.swift) claims both ends of one pair for
   eligible ready pipe and stream transfers. Other pairs can transfer
   simultaneously. If waiters are present, the normal wakeup path takes over.
-* A conflict, fault, shared or copy-on-write page, watched file or
-  blocking operation returns to exclusive dispatch before committing a
-  prefix. Scheduling, descriptor creation and teardown, VM changes,
-  native UFS/ZFS I/O, package extent growth and device operations still
-  take the writer grant. A writer excludes all these readers. The small
-  storage profile without package support uses exclusive I/O throughout.
+* For private anonymous memory the last active translation lease can
+  change mappings under a directory read grant. New leases cannot appear
+  until the caller publishes both sets of page-table entries and the VM
+  generation. The frame allocator has a separate ticket. Zero filling,
+  page table updates and local TLB invalidation occur outside that ticket.
+  A frame can be reused only after both translations are invalidated.
+  The fast path covers ordinary anonymous allocations up to 4 MiB,
+  first writes to the zero page and protection changes or removal of
+  eligible private ranges. A sibling using the same VM, shared frames,
+  executable mappings, wired pages and complex placements go through
+  the original VM dispatcher.
+* [Native I/O](../Kernel/UFSWriteConcurrency.md) uses an inode claim,
+  a CPU-owned DMA area and a per-volume grant. On a VirtIO root, reads
+  on different files overlap. UFS can issue writes to independent extents
+  at the same time. UFS allocation and ZFS log appends each need an
+  exclusive volume grant. Neither takes exclusive ownership of the VM.
+* Scheduling, descriptor creation and teardown, blocking I/O, conflicts,
+  watched files, mapped files, nonresident buffers, special device I/O
+  and package snapshot extent growth can still need the directory writer.
+  The writer excludes all readers. A fallback happens before committing
+  an operation. A failed device operation returns its result to the caller
+  without replaying a partially completed write.
+
+### Native I/O and private mappings
+
+[NativeSMP.c](../Tests/NativeSMP.c) runs under FreeBSD 15.2 GENERIC and
+SwiftBSD on a disposable copy of the same installed root. Each guest has
+four ARM64 CPUs, 3 GiB of RAM, VirtIO storage and HVF acceleration. Each
+worker is a process pinned to its own CPU. A pipe releases all workers
+after setup. Times cover the earliest start to the last finish, including
+the final file sync. Each cell is the median of three runs. More workers
+do proportionally more work.
+
+Each process alternates read-only and read/write protection 128 times on
+256 KiB, then maps, touches and unmaps 256 KiB 128 times in a separate
+phase. The read phase checks all bytes of 128 reads of the same 32 KiB.
+The write phase overwrites that range 12 times and calls `fsync`.
+In the mixed phase even workers read and odd workers change protections.
+With one worker that phase is a second read test. These are small hot
+working sets. Results include cache behavior and the two kernels' different
+write policies. SwiftBSD flushes each UFS commit group, even before the
+application calls `fsync`.
+
+#### UFS2
+
+| Work per process | Workers | Before (µs) | After (µs) | FreeBSD (µs) |
+|---|---:|---:|---:|---:|
+| Protection changes | 1 | 832 | 316 | 85 |
+| Protection changes | 2 | 2,078 | 451 | 133 |
+| Protection changes | 4 | 4,181 | 660 | 106 |
+| Map, touch, unmap | 1 | 1,052 | 504 | 231 |
+| Map, touch, unmap | 2 | 2,802 | 793 | 280 |
+| Map, touch, unmap | 4 | 5,768 | 1,568 | 386 |
+| Read and verify | 1 | 1,651 | 1,401 | 1,945 |
+| Read and verify | 2 | 1,982 | 1,505 | 2,035 |
+| Read and verify | 4 | 3,500 | 1,834 | 2,083 |
+| Overwrite and sync | 1 | 4,036 | 4,578 | 280 |
+| Overwrite and sync | 2 | 7,383 | 5,205 | 329 |
+| Overwrite and sync | 4 | 15,173 | 6,296 | 461 |
+| Reads and protection changes | 1 | 1,651 | 1,384 | 1,968 |
+| Reads and protection changes | 2 | 2,305 | 1,516 | 1,985 |
+| Reads and protection changes | 4 | 3,972 | 1,748 | 2,042 |
+
+#### ZFS
+
+| Work per process | Workers | Before (µs) | After (µs) | FreeBSD (µs) |
+|---|---:|---:|---:|---:|
+| Read and verify | 1 | 21,411 | 5,892 | 2,050 |
+| Read and verify | 2 | 42,752 | 6,008 | 2,070 |
+| Read and verify | 4 | 85,090 | 6,513 | 2,109 |
+| Overwrite and sync | 1 | 3,249 | 3,588 | 462 |
+| Overwrite and sync | 2 | 6,731 | 6,721 | 482 |
+| Overwrite and sync | 4 | 13,420 | 12,770 | 544 |
+| Reads and protection changes | 1 | 26,742 | 6,203 | 2,043 |
+| Reads and protection changes | 2 | 27,793 | 6,269 | 2,055 |
+| Reads and protection changes | 4 | 54,092 | 6,599 | 2,081 |
+
+The baseline was `bf02f4f`. The new measurements used `3684b47`.
+FreeBSD ran the same ELF as SwiftBSD within each pair. The baseline used
+`--allow-serial-baseline` to omit the new diagnostic assertion. The timed
+loops stayed the same. Outside those loops the probe checks offsets,
+partial writes, growth, truncation and fork isolation. The final run also
+checks `O_APPEND` with both `write` and `pwrite`, and `fdatasync`.
+
+For four UFS writers the median fell from 15.17 to 6.30 ms. One writer
+took 4.58 ms, up from 4.04 ms. The single-writer samples were 4.58, 5.32
+and 4.41 ms. Grouping helps concurrent writers but a lone writer still
+pays for each commit. GENERIC completed the four-writer test in 0.46 ms.
+
+ZFS reads scaled to four workers in 6.51 ms, up from 5.89 ms for one
+worker. The pool still commits log writes in order. One writer took
+3.59 ms, up from 3.25 ms on the baseline. Four writers took 12.77 ms,
+roughly 23 times as long as GENERIC.
+
+A final FreeBSD boot checked all four SwiftBSD byte patterns on each
+filesystem. UFS passed `fsck_ufs -fn`. FreeBSD also found the package
+database after SwiftBSD installed and verified the cached `pkg` 2.9.2
+archive. FreeBSD imported the ZFS pool and finished a scrub with zero
+errors.
+
+`kern.swiftbsd.smp_overlap` reports observations since boot. Bit values 1,
+2 and 4 indicate overlapping page-table edits, outstanding read requests
+and outstanding write requests respectively. Value 8 records a VM edit
+overlapping native I/O and 16 records overlapping file reads, including
+cache hits. UFS returned 31 and ZFS returned 27. Outstanding requests
+measure software submission through reaping. They do not measure parallel
+execution inside a physical drive.
+
+#### Reproduce
+
+Build the native login EFI application, then pass an installed ARM64 raw
+image to the harness. It works on a private copy and replaces the loader
+only on that copy. Add `--pkg-archive /path/to/pkg.pkg` for the UFS package check.
+For ZFS use `--fs zfs` with a ZFS installation. After the GENERIC timing
+run FreeBSD reimports the copy to seed a small log head before SwiftBSD
+boots.
+
+```sh
+make -f Arch/uefi/Makefile native-arm64-efi NATIVE_LOGIN=1 ACCEL=hvf
+python3 Tests/native_pread.py --arch arm64 --fs ufs --accel hvf --cpus 4 \
+  --app .build/uefi/NativeLoginARM64-hvf/EFI/BOOT/BOOTAA64.EFI \
+  --probe-mode smp --samples 3 /path/to/installed-ufs.raw
+```
+
+For the separate [tiny UFS read test](../Tests/NativePread.c), replace
+`--probe-mode smp --samples 3` with `--probe-mode pread --core-only`.
+On the baseline, four pinned readers completed 10,000 one-byte reads each
+in 341 ms but failed the per-CPU fast-call assertion. With disk-based
+invalidation they took 2.54 ms in one run. Each secondary recorded at
+least 9,990 fast calls. Concurrent writes, shared mapping visibility,
+capability checks and descriptor reuse passed. This test mode omits the
+known issue with renaming over an open file.
 
 ### ARM64 HVF results
 

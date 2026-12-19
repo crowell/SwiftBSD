@@ -56,10 +56,11 @@ The kernel builds with Swift’s strict memory safety checks and
 `-no-allocations`. The [design notes](DESIGN.md) explain how the kernel
 boots, manages memory and isolates unsafe operations.
 
-Up to four CPUs can run user threads and service system calls. Independent
-in-memory file and pipe transfers can overlap. Native disk I/O and changes
-to virtual memory still serialize. Xorg uses software rendering. Physical
-Intel hardware remains unverified.
+Up to four CPUs can run user threads and service system calls. Private
+memory mappings, pipes and independent file transfers can run in parallel.
+On VirtIO disks, UFS groups writes to separate extents under one commit.
+ZFS orders writes through one intent log. Xorg uses software rendering.
+Physical Intel hardware remains unverified.
 
 - [Boot options, package disks and serial login](Docs/Running.md)
 - [FreeBSD compatibility and known gaps](COMPATIBILITY.md)
