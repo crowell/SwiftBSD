@@ -1,0 +1,117 @@
+{
+  "freebsd-src": {
+    "revision": "b88a355f2f3deff6bcc9275ced4d7268ea4718eb",
+    "files": {
+      "sys/compat/linuxkpi/common/include/linux/pci.h": {
+        "sha256": "bdcd3c6aea847cd78bbe312886e3157aa2c6b88f9420b14fa6526b5222c43529",
+        "extract": {
+          "linux_pci.inc": [
+            [1, 32],
+            [77, 85],
+            [91, 91],
+            [103, 105],
+            [1384, 1405]
+          ]
+        }
+      },
+      "sys/modules/iwlwifi/Makefile": {
+        "sha256": "a10f520a1fb8931f2e879106c22b7fe077d71983622fe6c3ad23a78148a9f15e",
+        "extract": {
+          "iwl.mk": [
+            [80, 82]
+          ]
+        }
+      },
+      "sys/contrib/dev/iwlwifi/pcie/drv.c": {
+        "sha256": "20e215ffa6b79f21ac549d0c79595b662e69686fe39e60aebe4da42bff806664",
+        "extract": {
+          "iwl_ids.inc": [
+            [1, 6],
+            [35, 559]
+          ]
+        }
+      },
+      "sys/contrib/dev/iwlwifi/iwl-csr.h": {
+        "sha256": "5029b5fcf8519c644f340392d6cfacbb3701e96de6844f97130012132fee4706",
+        "extract": {
+          "iwl-csr.h": []
+        }
+      },
+      "sys/contrib/dev/iwlwifi/iwl-io.c": {
+        "sha256": "bb1ba7807f02ec851ec59cde4b054c9a70f902578e555f63f8c310e913a37bab",
+        "extract": {
+          "iwl_io.inc": [
+            [1, 5],
+            [20, 67]
+          ]
+        }
+      }
+    }
+  },
+  "drm-kmod": {
+    "revision": "5012c9fb3e2f693f9036a6c0b75c3602b21e9e63",
+    "files": {
+      "include/drm/intel/pciids.h": {
+        "sha256": "869924c68266074efba7b4908e17aee741bcbd81f722e80b34b6ce76810b229f",
+        "extract": {
+          "pciids.h": []
+        }
+      },
+      "drivers/gpu/drm/i915/i915_pci.c": {
+        "sha256": "17dce1aeee2ed0ed616222e66d979f829b7030388a03832e47e4e511154b69dd",
+        "extract": {
+          "i915_ids.inc": [
+            [1, 24],
+            [795, 873]
+          ]
+        }
+      },
+      "include/drm/display/drm_dp.h": {
+        "sha256": "f4a043a8c7971fb04372a32bc96fc4d6d31f1d7fccdd84e6e52a8a50a47b3ac4",
+        "extract": {
+          "drm_dp.h": []
+        }
+      },
+      "include/drm/display/drm_dp_helper.h": {
+        "sha256": "7fa9340fdddcb74032c89ebd9627836d67611b4c23b8aba06ab29f2d7a8cf880",
+        "extract": {
+          "dp_message.inc": [
+            [1, 22],
+            [319, 325]
+          ]
+        }
+      },
+      "drivers/gpu/drm/display/drm_dp_helper.c": {
+        "sha256": "fd80d03b1ca10824d555eab24917d34128e4f472196f7d6de757ed23a1d44ccc",
+        "extract": {
+          "dp_status.inc": [
+            [1, 22],
+            [75, 149]
+          ]
+        }
+      },
+      "drivers/gpu/drm/i915/display/intel_dp_aux_regs.h": {
+        "sha256": "694c67360055fba5668baff645f0d624645bd17aeb143d976d2e11b2fc3ce37d",
+        "extract": {
+          "aux_regs.inc": [
+            [1, 4],
+            [62, 62]
+          ]
+        }
+      },
+      "drivers/gpu/drm/i915/display/intel_dp_aux.c": {
+        "sha256": "f5743ebedd7be5d6487e4d3af6faa5da47570ffec985aa75475576846c6894c1",
+        "extract": {
+          "aux_pack.inc": [
+            [1, 5],
+            [33, 53]
+          ],
+          "aux_transfer.inc": [
+            [1, 5],
+            [442, 540]
+          ]
+        }
+      }
+    }
+  }
+}
