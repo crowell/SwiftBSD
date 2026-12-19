@@ -54,6 +54,22 @@ zpool export zroot
 """
 
 
+def temporary_file(check, token):
+    # Start with nonzero inline data and grow past both the 64 KiB and
+    # 128 KiB inline capacities. The scratch file lives on this boot only.
+    path = f"/tmp/test-{token}"
+    marker = len(token) + 1  # echo includes a newline
+    tail = marker + 3 * 65536
+    check(f"echo {token} > {path} && /rescue/dd if=/dev/zero bs=65536 count=3 >> {path} 2>/dev/null "
+          f"&& echo {token} >> {path} && /usr/bin/stat -f %z {path}", str(tail + marker))
+    check(f"/rescue/dd if={path} bs={tail} skip=1 2>/dev/null", token)
+    check(f"/usr/bin/truncate -s 98304 {path} && echo cut-{token} >> {path} && /usr/bin/stat -f %z {path}",
+          str(98304 + 4 + marker))
+    check(f"/rescue/dd if={path} bs={marker} count=1 2>/dev/null && "
+          f"/rescue/dd if={path} bs=32768 skip=3 2>/dev/null", f"{token}\ncut-{token}")
+    check(f"/bin/rm {path} && echo removed", "removed")
+
+
 def swiftbsd(command, log, args, token, *, cold):
     """Log in over serial, requiring output lines distinct from echoed commands."""
     machine = b"SwiftBSD | ARM64 |" if args.arch == "arm64" else b"SwiftBSD | x86_64 |"
@@ -116,6 +132,13 @@ def swiftbsd(command, log, args, token, *, cold):
             else:
                 check(f"cat {existing}", token)
                 check(f"cat {created}", f"first\n{token}")
+            if args.metadata:
+                if not cold:
+                    check(f"/bin/chmod 0751 {created} && TZ=UTC0 /usr/bin/touch -t 202311142213.20 {created} "
+                          "&& echo changed", "changed")
+                check(f"/usr/bin/stat -f '%Lp %m' {created}", "751 1700000000")
+                if not cold:
+                    temporary_file(check, token)
             if args.indirect:
                 # Sixteen 64 KiB writes cross the direct-pointer range even
                 # at the largest UFS2 block size. Place nonzero markers at
@@ -209,6 +232,12 @@ cmp /tmp/existing /mnt/root/swiftbsd.txt
 cmp /tmp/created /mnt/root/test-{token}
 cmp /tmp/second /mnt/root/test-{token}-cold
 """
+    if args.metadata:
+        script += f"""
+attributes=$(/usr/bin/stat -f '%Lp %m' /mnt/root/test-{token})
+echo "Installed mode and mtime $attributes"
+test "$attributes" = '751 1700000000'
+"""
     if args.indirect:
         script += f"cmp /tmp/bulk /mnt/root/bulk-{token}\n"
     if args.directories:
@@ -250,6 +279,8 @@ def main():
                         help="write and verify a 1 MiB file crossing the UFS2 direct block limit")
     parser.add_argument("--directories", action="store_true",
                         help="exercise native directory operations and verify their contents after reboot")
+    parser.add_argument("--metadata", action="store_true",
+                        help="verify chmod and touch after reboot and from FreeBSD, plus large /tmp writes and truncation")
     parser.add_argument("--fetch", action="store_true", help="fetch pinned FreeBSD media if missing")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
