@@ -435,6 +435,22 @@ smp_user_run:
 9:  mov $-1, %rax
     ret
 
+// Only the first user entry in a job needs the BSP's fresh translations.
+// The BSP cannot edit page tables before joining this worker, so direct
+// retries avoid a CR3 reload for a process sharing the active root.
+.global smp_user_retry
+smp_user_retry:
+    test %rdx, %rdx
+    jnz 1f
+    jmp *user_entry(,%rsi,8)
+1:  mov %cr3, %rcx
+    push %rcx
+    mov %rdx, %cr3
+    call *user_entry(,%rsi,8)
+    pop %rdx
+    mov %rdx, %cr3
+    ret
+
 .bss
 user_online: .zero 4
 .section .rodata,"a",@progbits

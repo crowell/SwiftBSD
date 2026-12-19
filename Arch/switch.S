@@ -92,6 +92,26 @@ smp_user_run:
     ic iallu
     dsb ish
     isb
+    b run_user
+
+// No BSP page-table or executable-code mutation can occur between pure
+// syscalls in one SMP job. Reuse this CPU's translations on later entries.
+// The original root is restored before Swift touches its private job again.
+.global smp_user_retry
+smp_user_retry:
+    clrex
+    cbz x2, run_user
+    mrs x3, ttbr0_el1
+    stp x3, x30, [sp, #-16]!
+    dsb ish
+    msr ttbr0_el1, x2
+    isb
+    bl run_user
+    ldp x2, x30, [sp], #16
+    dsb ish
+    msr ttbr0_el1, x2
+    isb
+    ret
 
 .global run_user
 run_user:

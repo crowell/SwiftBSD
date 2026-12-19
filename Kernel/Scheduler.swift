@@ -117,8 +117,11 @@ struct Scheduler {
             frame = job.frame
             cpu.last = UInt8(core)
             threadUsage.user &+= job.ticks
+            threadUsage.system &+= job.systemTicks
             processUsage.user &+= job.ticks
-            cpu.usage.charge(until: job.stop, ticks: job.ticks, hz: SystemInfo.frequency)
+            processUsage.system &+= job.systemTicks
+            cpu.usage.charge(until: job.stop, ticks: job.ticks &+ job.systemTicks,
+                             hz: SystemInfo.frequency)
             unsafe SystemInfo.accounting.user(job.ticks, on: core, nice: process.resources.nice > 0)
             if job.exit == .max {
                 unsafe TopMemory.events.interrupts &+= 1
@@ -1464,15 +1467,36 @@ struct Scheduler {
         }
         if mask == 1 { return unsafe run_user(&task.frame) }
         var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
+        #if ABI_OBSERVE
+        let batch: UInt64 = 0 // every syscall must enter the ABI recorder
+        #else
+        let batch = max(1, SystemInfo.frequency / 100)
+        #endif
         for cpu in 0..<4 where processes[cpu] >= 0 {
-            jobs[cpu].frame = slots.span[processes[cpu]]!.frame
+            let slot = processes[cpu]
+            jobs[cpu].frame = slots.span[slot]!.frame
             jobs[cpu].translationRoot = roots[cpu]
+            jobs[cpu].pid = slots.span[slot]!.process.pid
+            jobs[cpu].ppid = slots.span[slot]!.process.ppid
+            jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
         }
         jobs[primary].frame = task.frame
+        jobs[primary].pid = task.process.pid
+        jobs[primary].ppid = task.process.ppid
+        jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
         for cpu in 0..<4 where indices[cpu] >= 0 {
             jobs[cpu].frame = threads.span[indices[cpu]]!.frame
+            jobs[cpu].pid = task.process.pid
+            jobs[cpu].ppid = task.process.ppid
+            jobs[cpu].batchTicks = batch
         }
         SMP.run(&jobs, mask: mask)
+        for cpu in 0..<4 where mask & (1 << cpu) != 0 {
+            unsafe TopMemory.events.syscalls &+= jobs[cpu].fastCalls
+            if cpu != 0 {
+                unsafe SystemInfo.accounting.system(jobs[cpu].systemTicks, on: cpu)
+            }
+        }
         // A worker pinned to an AP can run without a boot-CPU job. Count
         // only the interval spent waiting for the other CPUs to return.
         var earliest = jobs[primary].start
@@ -1518,9 +1542,12 @@ struct Scheduler {
             threads[index]!.frame = job.frame
             threads[index]!.cpu.last = UInt8(cpu)
             threads[index]!.threadUsage.user &+= job.ticks
-            threads[index]!.cpu.usage.charge(until: job.stop, ticks: job.ticks, hz: SystemInfo.frequency)
+            threads[index]!.threadUsage.system &+= job.systemTicks
+            threads[index]!.cpu.usage.charge(until: job.stop, ticks: job.ticks &+ job.systemTicks,
+                                             hz: SystemInfo.frequency)
             unsafe SystemInfo.accounting.user(job.ticks, on: cpu, nice: task.process.resources.nice > 0)
             task.processUsage.user &+= job.ticks
+            task.processUsage.system &+= job.systemTicks
             // Two stores can fault on the same copy-on-write page.
             // Re-execute the faulting instruction alone under the updated
             // mappings, never redeliver a stale translation fault.

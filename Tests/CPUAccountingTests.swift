@@ -14,6 +14,12 @@ struct CPUAccountingTests {
         precondition(rows[0] == 127 && rows[1] == 0 && rows[2] == 127)
         precondition(rows[3] == 127 && rows[4] == 127)
         precondition(rows[6] == 127 && rows[9] == 381 && rows[14] == 508)
+        var parallel = CPUAccounting()
+        parallel.user(1000, on: 1, nice: false)
+        parallel.system(500, on: 1)
+        let worker = parallel.counters(now: 2000, frequency: 1000, cpus: 2,
+                                       aggregate: false)
+        precondition(worker[5] == 127 && worker[7] == 63 && worker[9] == 63)
         precondition(sum[4] == 1016)
         cpu.update(4999, frequency: 1000, runnable: 2)
         precondition(cpu.load[0] == 0)

@@ -5,6 +5,7 @@ struct CPUAccounting {
     private struct Core {
         var user: UInt64 = 0
         var nice: UInt64 = 0
+        var system: UInt64 = 0
     }
     private var cores = InlineArray<4, Core>(repeating: Core())
     private var waiting: UInt64 = 0
@@ -16,11 +17,15 @@ struct CPUAccounting {
         else { cores[cpu].user &+= ticks }
     }
 
+    // Worker-local syscall batches report their elapsed privileged time
+    // after the BSP joins them. Other shared kernel work still runs on CPU 0.
+    mutating func system(_ ticks: UInt64, on cpu: Int) { cores[cpu].system &+= ticks }
+
     mutating func idle(_ ticks: UInt64) { waiting &+= ticks }
     mutating func interrupt(_ ticks: UInt64) { interrupts &+= ticks }
 
-    // Kernel execution is serialized on the boot CPU. Workers park
-    // between user rounds. A parked CPU must still be visible to top.
+    // Workers park between rounds. Their completed kernel batches count as
+    // system time on the CPU that actually executed them.
     func counters(now: UInt64, frequency: UInt64, cpus: Int, aggregate: Bool)
         -> InlineArray<20, UInt64> {
         var result = InlineArray<20, UInt64>(repeating: 0)
@@ -32,7 +37,7 @@ struct CPUAccounting {
             let core = cores[i]
             let offset = aggregate ? 0 : i * 5
             let other = now - min(now, core.user &+ core.nice)
-            let idle = i == 0 ? min(waiting, other) : other
+            let idle = i == 0 ? min(waiting, other) : other - min(core.system, other)
             let intr = i == 0 ? min(interrupts, other - idle) : 0
             result[offset] &+= convert(core.user)
             result[offset + 1] &+= convert(core.nice)

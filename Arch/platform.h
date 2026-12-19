@@ -78,6 +78,9 @@ word smp_cpu_id(void);
 word smp_user_init(word cpu, word, word, word);
 // root is a complete TTBR0_EL1 (including ASID) or CR3. Zero keeps the shared root.
 word smp_user_run(word frame, word cpu, word root, word reserved);
+// Re-enter the same unmoved user address space during a bounded pure-syscall
+// batch. The first entry must always use smp_user_run to refresh local TLBs.
+word smp_user_retry(word frame, word cpu, word root, word reserved);
 
 // Polled, legacy virtio. The queue indices are 16-bit DMA fields.
 unsigned short virtio_acquire(word address);

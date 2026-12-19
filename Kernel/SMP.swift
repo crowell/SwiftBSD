@@ -52,9 +52,16 @@ extension SMP {
     struct Job {
         var frame = UserFrame()
         var translationRoot: UInt64 = 0
+        // Immutable snapshots of process-local values. A worker may answer
+        // these calls without touching the boot CPU's scheduler or VM state.
+        var pid: UInt64 = 0
+        var ppid: UInt64 = 0
+        var batchTicks: UInt64 = 0
         var start: UInt64 = 0
         var stop: UInt64 = 0
-        var ticks: UInt64 { stop &- start }
+        var ticks: UInt64 = 0
+        var systemTicks: UInt64 = 0
+        var fastCalls: UInt64 = 0
         var exit: UInt64 = 0
         var pageFault: Bool {
             #if arch(x86_64)
@@ -75,16 +82,9 @@ extension SMP {
                 smp_submit(i, runWorker, address, i, 0, 0)
             }
             if mask & 1 != 0 {
-                let job = unsafe bytes.baseAddress!.assumingMemoryBound(to: Job.self)
-                if unsafe job.pointee.translationRoot != 0 {
-                    // A primary pinned to a secondary may leave CPU 0
-                    // available to run an independent process.
-                    _ = runWorker(base, 0, 0, 0)
-                } else {
-                    unsafe job.pointee.start = clock_ticks()
-                    unsafe job.pointee.exit = run_user(&job.pointee.frame)
-                    unsafe job.pointee.stop = clock_ticks()
-                }
+                // A primary pinned to a secondary may leave CPU 0
+                // available to run an independent process.
+                _ = runWorker(base, 0, 0, 0)
             }
             for i in 1..<userCount where mask & (1 << i) != 0 { _ = smp_join(i) }
         }
@@ -95,10 +95,43 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
     let job = unsafe UnsafeMutablePointer<SMP.Job>(bitPattern: UInt(address))!
     unsafe job.pointee.start = clock_ticks()
     let root = unsafe job.pointee.translationRoot
-    unsafe job.pointee.exit = withUnsafeMutablePointer(to: &job.pointee.frame) { frame in
-        smp_user_run(UInt64(UInt(bitPattern: frame)), cpu, root, d)
+    // Only these two process-local calls are handled concurrently. Both
+    // values are copied before dispatch, so no worker reads shared Swift
+    // state. The count and time limits prevent a tight syscall loop from
+    // renewing its hardware quantum indefinitely. The final trap returns
+    // to the BSP for normal scheduling, tracing and signal delivery.
+    while true {
+        let entered = clock_ticks()
+        let exit = unsafe withUnsafeMutablePointer(to: &job.pointee.frame) { frame in
+            if cpu == 0 && root == 0 { return unsafe run_user(frame) }
+            let address = UInt64(UInt(bitPattern: frame))
+            if unsafe job.pointee.fastCalls == 0 { return smp_user_run(address, cpu, root, d) }
+            return smp_user_retry(address, cpu, root, d)
+        }
+        let trapped = clock_ticks()
+        unsafe job.pointee.ticks &+= trapped &- entered
+        #if arch(x86_64)
+        let syscall = exit == 0
+        #else
+        let syscall = exit >> 26 == 0x15 && exit & 0xffff == 0
+        #endif
+        let number = unsafe job.pointee.frame.x8
+        let fastCalls = unsafe job.pointee.fastCalls
+        let budget = unsafe job.pointee.batchTicks
+        let withinBudget = trapped &- (unsafe job.pointee.start) < budget
+        if syscall && fastCalls < 1023 && withinBudget && (number == 20 || number == 39) {
+            let pid = unsafe job.pointee.pid
+            let ppid = unsafe job.pointee.ppid
+            let value = number == 20 ? pid : ppid
+            unsafe ResultCode.value(value).apply(to: &job.pointee.frame)
+            unsafe job.pointee.fastCalls &+= 1
+            continue
+        }
+        unsafe job.pointee.exit = exit
+        break
     }
     unsafe job.pointee.stop = clock_ticks()
+    unsafe job.pointee.systemTicks = job.pointee.stop &- job.pointee.start &- job.pointee.ticks
     return cpu
 }
 #endif
