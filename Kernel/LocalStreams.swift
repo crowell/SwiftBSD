@@ -297,7 +297,7 @@ struct LocalStreams {
         var listener: LocalPeer?
         var endpoint: Int?
         var backlog = 0
-        var pending = InlineArray<8, Int>(repeating: 0)
+        var pending = ListenSlots<Int>(repeating: 0)
         var waiting = 0
         var noSignal = false
         var timeouts = Pipes.Timeouts()

@@ -18,7 +18,7 @@ struct PosixTimers {
         let value, count: UInt64
     }
 
-    private var timers = InlineArray<32, Timer?>(repeating: nil)
+    private var timers = PosixTimerSlots<Timer?>(repeating: nil)
     private var used: UInt32 = 0
     private(set) var active: UInt32 = 0
     var allocated: Bool { used != 0 }

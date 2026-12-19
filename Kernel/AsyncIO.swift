@@ -24,8 +24,8 @@ struct AsyncIO {
         let result: ResultCode
     }
 
-    private var queue = InlineArray<16, Request?>(repeating: nil)
-    private var done = InlineArray<16, Completion?>(repeating: nil)
+    private var queue = AsyncSlots<Request?>(repeating: nil)
+    private var done = AsyncSlots<Completion?>(repeating: nil)
     private var queued = 0
     private var finished = 0
     private var initialized = false
@@ -207,7 +207,7 @@ struct AsyncIO {
             else { return .error(14) }
             if notify != 0 { return .error(45) }
         }
-        var keys = InlineArray<16, UInt64>(repeating: 0)
+        var keys = AsyncSlots<UInt64>(repeating: 0)
         if count > 0 {
             guard UserSpace.read(suspend ? r.x0 : r.x1, UInt64(count * 8), { bytes in
                 for i in 0..<count { keys[i] = Self.word(bytes, i * 8) }

@@ -71,7 +71,7 @@ struct Ksem {
         }
     }
 
-    private var objects = InlineArray<30, Object?>(repeating: nil) // SEM_MAX
+    private var objects = KsemSlots<Object?>(repeating: nil) // SEM_MAX
 
     private mutating func collect(_ i: Int) {
         if objects[i]?.length == 0 && objects[i]?.descriptions == 0 && objects[i]?.waiters == 0 {

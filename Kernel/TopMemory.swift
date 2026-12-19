@@ -35,6 +35,52 @@ enum TopMemory {
     static var swapPagesIn: UInt64 { SwapDevice.pagesIn }
     static var swapPagesOut: UInt64 { SwapDevice.pagesOut }
 
+    // The boot CPU serializes user exits, including those saved by
+    // secondary CPUs. Counters persist across process and scheduler exits.
+    struct Events {
+        var switches: UInt64 = 0
+        var syscalls: UInt64 = 0
+        var interrupts: UInt64 = 0
+        var traps: UInt64 = 0
+        var faults: UInt64 = 0
+        var forks: UInt64 = 0
+        var vforks: UInt64 = 0
+        var rforks: UInt64 = 0
+        var forkPages: UInt64 = 0
+        var vforkPages: UInt64 = 0
+        var rforkPages: UInt64 = 0
+
+        mutating func fork(syscall: UInt64, flags: UInt64, data: UInt64, stack: UInt64) {
+            // kern_fork.c classifies the effective flags. rfork(RFSPAWN)
+            // uses vfork flags and a descriptor adds RFPROCDESC. Count
+            // only vm_dsize and vm_ssize in pages for a committed child.
+            let pages = (data + stack) / 4096
+            if syscall == 2 || (syscall == 251 && flags == 0x14) { // RFFDG | RFPROC
+                forks &+= 1
+                forkPages &+= pages
+            } else if syscall == 66 || (syscall == 251 && flags == 1 << 31) {
+                vforks &+= 1
+                vforkPages &+= pages
+            } else {
+                rforks &+= 1
+                rforkPages &+= pages
+            }
+        }
+    }
+
+    nonisolated(unsafe) static var events = Events()
+    static var switches: UInt64 { unsafe events.switches }
+    static var syscalls: UInt64 { unsafe events.syscalls }
+    static var interrupts: UInt64 { unsafe events.interrupts }
+    static var traps: UInt64 { unsafe events.traps }
+    static var faults: UInt64 { unsafe events.faults }
+    static var forks: UInt64 { unsafe events.forks }
+    static var vforks: UInt64 { unsafe events.vforks }
+    static var rforks: UInt64 { unsafe events.rforks }
+    static var forkPages: UInt64 { unsafe events.forkPages }
+    static var vforkPages: UInt64 { unsafe events.vforkPages }
+    static var rforkPages: UInt64 { unsafe events.rforkPages }
+
     struct Tasks {
         var virtualPages: UInt64 = 0
         private(set) var runnable: UInt16 = 0

@@ -507,12 +507,37 @@ struct SystemInfo {
         case argMax
         case secureLevel
         case hostname
+        case hostID
         case clockrate
+        case nodeProc
+        case procAll
+        case procPid
+        case procPgrp
+        case procSid
+        case procTty
+        case procUid
+        case procRuid
+        case procProc
+        case procRgid
+        case procGid
+        case procPathname
+        case procPidTd
+        case procPgrpTd
+        case procSidTd
+        case procTtyTd
+        case procUidTd
+        case procRuidTd
+        case procProcTd
+        case procRgidTd
+        case procGidTd
+        case procFiledesc
+        case procCwd
         case posixVersion
         case groups
         case jobControl
         case savedIDs
         case boottime
+        case domainname
         case osreldate
         case bootfile
         case maxFD
@@ -530,9 +555,20 @@ struct SystemInfo {
         case shmAttachments
         case shmAll
         case maxSockbuf
+        case somaxconn
+        case soacceptqueue
+        case semmni
+        case semmns
+        case semmnu
+        case semmsl
+        case semopm
+        case semume
+        case semvmx
+        case semaem
         case psStrings
         case userStack
         case iovMax
+        case hostUUID
         case random
         case ident
         case build
@@ -552,6 +588,7 @@ struct SystemInfo {
         case sysVShm
         case sysVSem
         case sysVMsg
+        case posixShm
         case nodeKernRacct
         case racct
         case nodeKernSched
@@ -588,6 +625,7 @@ struct SystemInfo {
         case supportedArch
         case openFiles
         case disks
+        case bootID
         case nodeVm
         case vmTotal
         case loadavg
@@ -611,6 +649,20 @@ struct SystemInfo {
         case pageBytes
         case pageCache
         case userWire
+        case faults
+        case forks
+        case vforks
+        case rforks
+        case forkPages
+        case vforkPages
+        case rforkPages
+        case swapIn
+        case swapOut
+        case nodeVmStatsSys
+        case switches
+        case syscalls
+        case traps
+        case interrupts
         case swapReserved
         case domains
         case nodeVfs
@@ -689,6 +741,32 @@ struct SystemInfo {
         case userPosix2Upe
         case userStreamMax
         case userTznameMax
+        case nodePosix
+        case rtAsynchronousIo
+        case rtMappedFiles
+        case rtMemlock
+        case rtMemlockRange
+        case rtMemoryProtection
+        case rtMessagePassing
+        case rtPrioritizedIo
+        case rtPriorityScheduling
+        case rtRealtimeSignals
+        case rtSemaphores
+        case rtFsync
+        case rtSharedMemoryObjects
+        case rtSynchronizedIo
+        case rtTimers
+        case rtAioListioMax
+        case rtAioMax
+        case rtAioPrioDeltaMax
+        case rtDelaytimerMax
+        case rtMqOpenMax
+        case rtPagesize
+        case rtRtsigMax
+        case rtSemNsemsMax
+        case rtSemValueMax
+        case rtSigqueueMax
+        case rtTimerMax
         case localBase
         case nodeSecurity
         case nodeSecurityJail
@@ -723,6 +801,9 @@ struct SystemInfo {
         case bibaEnabled
         #endif
         case nodeSecurityBsd
+        case seeUIDs
+        case seeGIDs
+        case seeJails
         case mapAtZero
 
         func withInfo<T>(_ body: (UInt64, String, String) -> T) -> T {
@@ -737,12 +818,37 @@ struct SystemInfo {
             case .argMax: body(0x001_008, "kern.argmax", "Maximum argument bytes for exec")
             case .secureLevel: body(0x001_009, "kern.securelevel", "System security level")
             case .hostname: body(0x001_00a, "kern.hostname", "System host name")
+            case .hostID: body(0x001_00b, "kern.hostid", "Host ID")
             case .clockrate: body(0x001_00c, "kern.clockrate", "System and statistics clock rates")
+            case .nodeProc: body(0x001_00e, "kern.proc", "Process table")
+            case .procAll: body(0x001_00e_000, "kern.proc.all", "Process table")
+            case .procPid: body(0x001_00e_001, "kern.proc.pid", "Process table")
+            case .procPgrp: body(0x001_00e_002, "kern.proc.pgrp", "Process table")
+            case .procSid: body(0x001_00e_003, "kern.proc.sid", "Process table")
+            case .procTty: body(0x001_00e_004, "kern.proc.tty", "Process table")
+            case .procUid: body(0x001_00e_005, "kern.proc.uid", "Process table")
+            case .procRuid: body(0x001_00e_006, "kern.proc.ruid", "Process table")
+            case .procProc: body(0x001_00e_008, "kern.proc.proc", "Process table")
+            case .procRgid: body(0x001_00e_00a, "kern.proc.rgid", "Process table")
+            case .procGid: body(0x001_00e_00b, "kern.proc.gid", "Process table")
+            case .procPathname: body(0x001_00e_00c, "kern.proc.pathname", "Process executable path")
+            case .procPidTd: body(0x001_00e_011, "kern.proc.pid_td", "Process table")
+            case .procPgrpTd: body(0x001_00e_012, "kern.proc.pgrp_td", "Process table")
+            case .procSidTd: body(0x001_00e_013, "kern.proc.sid_td", "Process table")
+            case .procTtyTd: body(0x001_00e_014, "kern.proc.tty_td", "Process table")
+            case .procUidTd: body(0x001_00e_015, "kern.proc.uid_td", "Process table")
+            case .procRuidTd: body(0x001_00e_016, "kern.proc.ruid_td", "Process table")
+            case .procProcTd: body(0x001_00e_018, "kern.proc.proc_td", "Process table")
+            case .procRgidTd: body(0x001_00e_01a, "kern.proc.rgid_td", "Process table")
+            case .procGidTd: body(0x001_00e_01b, "kern.proc.gid_td", "Process table")
+            case .procFiledesc: body(0x001_00e_021, "kern.proc.filedesc", "Open file descriptors")
+            case .procCwd: body(0x001_00e_02a, "kern.proc.cwd", "Process current working directory")
             case .posixVersion: body(0x001_011, "kern.posix1version", "POSIX version")
             case .groups: body(0x001_012, "kern.ngroups", "Maximum supplementary groups per process")
             case .jobControl: body(0x001_013, "kern.job_control", "Job control supported")
             case .savedIDs: body(0x001_014, "kern.saved_ids", "Saved user and group IDs supported")
             case .boottime: body(0x001_015, "kern.boottime", "System boot time")
+            case .domainname: body(0x001_016, "kern.domainname", "Name of the current YP/NIS domain")
             case .osreldate: body(0x001_018, "kern.osreldate", "Kernel version number")
             case .bootfile: body(0x001_01a, "kern.bootfile", "Path of the booted kernel")
             case .maxFD: body(0x001_01b, "kern.maxfilesperproc", "Open file limit per process")
@@ -760,9 +866,20 @@ struct SystemInfo {
             case .shmAttachments: body(0x001_01e_409, "kern.ipc.shmseg", "Shared memory attachments per process")
             case .shmAll: body(0x001_01e_40a, "kern.ipc.shmall", "Shared memory page limit")
             case .maxSockbuf: body(0x001_01e_40b, "kern.ipc.maxsockbuf", "Maximum local socket buffer size")
+            case .somaxconn: body(0x001_01e_40c, "kern.ipc.somaxconn", "Maximum socket listen backlog")
+            case .soacceptqueue: body(0x001_01e_40d, "kern.ipc.soacceptqueue", "Maximum socket listen backlog")
+            case .semmni: body(0x001_01e_40e, "kern.ipc.semmni", "Semaphore identifier limit")
+            case .semmns: body(0x001_01e_40f, "kern.ipc.semmns", "Total number of semaphores")
+            case .semmnu: body(0x001_01e_410, "kern.ipc.semmnu", "Number of semaphore undo structures")
+            case .semmsl: body(0x001_01e_411, "kern.ipc.semmsl", "Maximum semaphores per set")
+            case .semopm: body(0x001_01e_412, "kern.ipc.semopm", "Maximum operations per semop call")
+            case .semume: body(0x001_01e_413, "kern.ipc.semume", "Maximum undo entries per process")
+            case .semvmx: body(0x001_01e_414, "kern.ipc.semvmx", "Maximum semaphore value")
+            case .semaem: body(0x001_01e_415, "kern.ipc.semaem", "Maximum adjustment on exit")
             case .psStrings: body(0x001_020, "kern.ps_strings", "Address of process argument information")
             case .userStack: body(0x001_021, "kern.usrstack", "Top of initial user stack")
             case .iovMax: body(0x001_023, "kern.iov_max", "Maximum I/O vectors per call")
+            case .hostUUID: body(0x001_024, "kern.hostuuid", "Host UUID")
             case .random: body(0x001_025, "kern.arandom", "Random bytes")
             case .ident: body(0x001_400, "kern.ident", "Kernel identifier")
             case .build: body(0x001_401, "kern.build_id", "Kernel build identifier")
@@ -782,6 +899,7 @@ struct SystemInfo {
             case .sysVShm: body(0x001_405_405, "kern.features.sysv_shm", "System V shared memory support")
             case .sysVSem: body(0x001_405_406, "kern.features.sysv_sem", "System V semaphore support")
             case .sysVMsg: body(0x001_405_407, "kern.features.sysv_msg", "System V message queue support")
+            case .posixShm: body(0x001_405_408, "kern.features.posix_shm", "POSIX shared memory support")
             case .nodeKernRacct: body(0x001_406, "kern.racct", "kern.racct settings")
             case .racct: body(0x001_406_400, "kern.racct.enable", "Resource accounting enabled")
             case .nodeKernSched: body(0x001_407, "kern.sched", "Scheduler settings")
@@ -818,6 +936,7 @@ struct SystemInfo {
             case .supportedArch: body(0x001_444, "kern.supported_archs", "Supported executable architectures")
             case .openFiles: body(0x001_445, "kern.openfiles", "Allocated open file descriptions")
             case .disks: body(0x001_446, "kern.disks", "Attached block device names")
+            case .bootID: body(0x001_447, "kern.boot_id", "Random boot ID")
             case .nodeVm: body(0x002, "vm", "Virtual memory")
             case .vmTotal: body(0x002_001, "vm.vmtotal", "Virtual memory totals and scheduler queues")
             case .loadavg: body(0x002_002, "vm.loadavg", "Load averages over 1, 5 and 15 minutes")
@@ -841,6 +960,20 @@ struct SystemInfo {
             case .pageBytes: body(0x002_406_400_408, "vm.stats.vm.v_page_size", "Bytes per virtual memory page")
             case .pageCache: body(0x002_406_400_409, "vm.stats.vm.v_cache_count", "Pages in the legacy cache queue")
             case .userWire: body(0x002_406_400_40a, "vm.stats.vm.v_user_wire_count", "User-wired pages")
+            case .faults: body(0x002_406_400_40b, "vm.stats.vm.v_vm_faults", "Page faults")
+            case .forks: body(0x002_406_400_40c, "vm.stats.vm.v_forks", "Fork calls creating processes")
+            case .vforks: body(0x002_406_400_40d, "vm.stats.vm.v_vforks", "Virtual memory sharing forks")
+            case .rforks: body(0x002_406_400_40e, "vm.stats.vm.v_rforks", "Other process creations")
+            case .forkPages: body(0x002_406_400_40f, "vm.stats.vm.v_forkpages", "Data and stack pages at fork")
+            case .vforkPages: body(0x002_406_400_410, "vm.stats.vm.v_vforkpages", "Data and stack pages at vfork")
+            case .rforkPages: body(0x002_406_400_411, "vm.stats.vm.v_rforkpages", "Data and stack pages at rfork")
+            case .swapIn: body(0x002_406_400_412, "vm.stats.vm.v_swapin", "Swap read operations")
+            case .swapOut: body(0x002_406_400_413, "vm.stats.vm.v_swapout", "Swap write operations")
+            case .nodeVmStatsSys: body(0x002_406_401, "vm.stats.sys", "System statistics")
+            case .switches: body(0x002_406_401_400, "vm.stats.sys.v_swtch", "Context switches")
+            case .syscalls: body(0x002_406_401_401, "vm.stats.sys.v_syscall", "System calls")
+            case .traps: body(0x002_406_401_402, "vm.stats.sys.v_trap", "Traps")
+            case .interrupts: body(0x002_406_401_403, "vm.stats.sys.v_intr", "Hardware interrupts")
             case .swapReserved: body(0x002_407, "vm.swap_reserved", "Bytes reserved for swap backing")
             case .domains: body(0x002_408, "vm.ndomains", "Number of memory domains")
             case .nodeVfs: body(0x003, "vfs", "File systems")
@@ -919,6 +1052,32 @@ struct SystemInfo {
             case .userPosix2Upe: body(0x008_012, "user.posix2_upe", "User portability utilities support")
             case .userStreamMax: body(0x008_013, "user.stream_max", "Minimum supported open stream limit")
             case .userTznameMax: body(0x008_014, "user.tzname_max", "Maximum time zone name length")
+            case .nodePosix: body(0x009, "p1003_1b", "POSIX real-time features and limits")
+            case .rtAsynchronousIo: body(0x009_001, "p1003_1b.asynchronous_io", "Asynchronous I/O")
+            case .rtMappedFiles: body(0x009_002, "p1003_1b.mapped_files", "Memory mapped files")
+            case .rtMemlock: body(0x009_003, "p1003_1b.memlock", "Process memory locking option")
+            case .rtMemlockRange: body(0x009_004, "p1003_1b.memlock_range", "Memory range locking option")
+            case .rtMemoryProtection: body(0x009_005, "p1003_1b.memory_protection", "Memory protection option")
+            case .rtMessagePassing: body(0x009_006, "p1003_1b.message_passing", "POSIX message queues")
+            case .rtPrioritizedIo: body(0x009_007, "p1003_1b.prioritized_io", "Prioritized I/O")
+            case .rtPriorityScheduling: body(0x009_008, "p1003_1b.priority_scheduling", "Priority scheduling")
+            case .rtRealtimeSignals: body(0x009_009, "p1003_1b.realtime_signals", "Real-time signals")
+            case .rtSemaphores: body(0x009_00a, "p1003_1b.semaphores", "POSIX semaphores")
+            case .rtFsync: body(0x009_00b, "p1003_1b.fsync", "File synchronization")
+            case .rtSharedMemoryObjects: body(0x009_00c, "p1003_1b.shared_memory_objects", "POSIX shared memory")
+            case .rtSynchronizedIo: body(0x009_00d, "p1003_1b.synchronized_io", "Synchronized I/O option")
+            case .rtTimers: body(0x009_00e, "p1003_1b.timers", "POSIX timers")
+            case .rtAioListioMax: body(0x009_00f, "p1003_1b.aio_listio_max", "Maximum list I/O requests")
+            case .rtAioMax: body(0x009_010, "p1003_1b.aio_max", "Maximum outstanding asynchronous I/O requests")
+            case .rtAioPrioDeltaMax: body(0x009_011, "p1003_1b.aio_prio_delta_max", "Maximum asynchronous I/O priority adjustment")
+            case .rtDelaytimerMax: body(0x009_012, "p1003_1b.delaytimer_max", "Maximum timer overrun count")
+            case .rtMqOpenMax: body(0x009_013, "p1003_1b.mq_open_max", "Maximum open message queue descriptors")
+            case .rtPagesize: body(0x009_014, "p1003_1b.pagesize", "Page size in bytes")
+            case .rtRtsigMax: body(0x009_015, "p1003_1b.rtsig_max", "Number of real-time signals")
+            case .rtSemNsemsMax: body(0x009_016, "p1003_1b.sem_nsems_max", "POSIX semaphore objects")
+            case .rtSemValueMax: body(0x009_017, "p1003_1b.sem_value_max", "Maximum POSIX semaphore value")
+            case .rtSigqueueMax: body(0x009_018, "p1003_1b.sigqueue_max", "Queued signal limit")
+            case .rtTimerMax: body(0x009_019, "p1003_1b.timer_max", "Timer slots including interval timers")
             case .localBase: body(0x008_015, "user.localbase", "Local software prefix")
             case .nodeSecurity: body(0x400, "security", "Security policies")
             case .nodeSecurityJail: body(0x400_400, "security.jail", "Jail settings")
@@ -953,13 +1112,16 @@ struct SystemInfo {
             case .bibaEnabled: body(0x400_401_403_400, "security.mac.biba.enabled", "Biba policy enabled")
             #endif
             case .nodeSecurityBsd: body(0x400_402, "security.bsd", "security.bsd settings")
+            case .seeUIDs: body(0x400_402_001, "security.bsd.see_other_uids", "Show processes belonging to other users")
+            case .seeGIDs: body(0x400_402_002, "security.bsd.see_other_gids", "Show processes belonging to other groups")
+            case .seeJails: body(0x400_402_003, "security.bsd.see_jail_proc", "Show processes in child jails")
             case .mapAtZero: body(0x400_402_400, "security.bsd.map_at_zero", "Allow user mappings at address zero")
             }
         }
 
         var directory: Bool {
             switch self {
-            case .nodeKern: true
+            case .nodeKern, .nodeProc: true
             case .nodeKernIpc: true
             case .nodeKernFeatures: true
             case .nodeKernRacct: true
@@ -973,7 +1135,7 @@ struct SystemInfo {
             case .nodeKernTimecounter: true
             case .nodeVm: true
             case .nodeVmStats: true
-            case .nodeVmStatsVm: true
+            case .nodeVmStatsVm, .nodeVmStatsSys: true
             case .nodeVfs: true
             case .nodeVfsInotify: true
             case .nodeNet: true
@@ -992,7 +1154,7 @@ struct SystemInfo {
             #endif
             case .nodeHw: true
             case .nodeHwBus: true
-            case .nodeUser: true
+            case .nodeUser, .nodePosix: true
             case .nodeSecurity: true
             case .nodeSecurityJail: true
             case .nodeSecurityJailParam: true
@@ -1118,10 +1280,17 @@ struct SystemInfo {
             case .cpuTime, .cpuTimes: body(7, "LU")
             case .ccpu, .total: body(6, "IU")
             case .active, .inactive, .laundry, .wired, .free: body(15, "IU")
-            case .swapPagesIn, .swapPagesOut: body(9, "QU")
+            case .faults, .forks, .vforks, .rforks, .forkPages,
+                 .vforkPages, .rforkPages, .swapIn, .swapOut, .switches,
+                 .syscalls, .traps, .interrupts, .swapPagesIn, .swapPagesOut: body(9, "QU")
             case .bufspace: body(7, "L")
             case .swapMax: body(8, "LU")
             case .clockrate: body(5, "S,clockinfo")
+            case .procAll: body(5, "S,proc")
+            case .procPid, .procPgrp, .procSid, .procTty, .procUid, .procRuid,
+                 .procProc, .procRgid, .procGid, .procPathname, .procPidTd, .procPgrpTd,
+                 .procSidTd, .procTtyTd, .procUidTd, .procRuidTd, .procProcTd, .procRgidTd,
+                 .procGidTd, .procFiledesc, .procCwd: body(1, "N")
             case .vmTotal: body(5, "S,vmtotal")
             case .loadavg: body(5, "S,loadavg")
             case .swapCount, .dmmax, .lastPID, .fscale: body(2, "I")
@@ -1130,8 +1299,12 @@ struct SystemInfo {
             case .macLabeled, .swapTotal: body(9, "QU")
             case .availPages: body(7, "L")
             case .physMem, .realMem, .maxUserWired, .localSendSpace, .localReceiveSpace: body(8, "LU")
-            case .random, .devname: body(5, "")
+            case .random, .devname, .bootID: body(5, "")
+            case .hostID: body(8, "LU")
             case .racct: body(10, "CU")
+            case .somaxconn, .soacceptqueue: body(6, "IU")
+            case .semmni, .semmns, .semmnu, .semmsl, .semopm, .semume, .semvmx, .semaem,
+                 .seeUIDs, .seeGIDs, .seeJails, .posixShm: body(2, "I")
             case .openFiles, .domains, .userMount, .sysVShm, .sysVSem, .sysVMsg: body(2, "I")
             case .boottime: body(5, "S,timeval")
             case .jailID, .jailParent, .jailChildren, .jailChildLimit: body(2, "I")
@@ -1151,6 +1324,13 @@ struct SystemInfo {
                  .mapAtZero, .pidMax, .osreldate, .maxProc, .maxFiles,
                  .msgmni, .msgmnb, .msgtql, .msgmax, .msgssz, .msgseg,
                  .inotifyEvents, .argMax, .groups, .maxFD, .maxUserProc, .byteOrder: body(2, "I")
+            case .rtAsynchronousIo, .rtMappedFiles, .rtMemlock, .rtMemlockRange,
+                 .rtMemoryProtection, .rtMessagePassing, .rtPrioritizedIo, .rtPriorityScheduling,
+                 .rtRealtimeSignals, .rtSemaphores, .rtFsync, .rtSharedMemoryObjects,
+                 .rtSynchronizedIo, .rtTimers, .rtAioListioMax, .rtAioMax,
+                 .rtAioPrioDeltaMax, .rtDelaytimerMax, .rtMqOpenMax, .rtPagesize,
+                 .rtRtsigMax, .rtSemNsemsMax, .rtSemValueMax, .rtSigqueueMax,
+                 .rtTimerMax: body(2, "I")
             case .userCsPath, .schedName, .counterName, .supportedArch: body(3, "A")
             case .userBcBaseMax, .userBcDimMax, .userBcScaleMax, .userBcStringMax: body(2, "I")
             case .userCollWeightsMax, .userExprNestMax, .userLineMax, .userReDupMax: body(2, "I")
@@ -1164,6 +1344,20 @@ struct SystemInfo {
             default: body(3, "A")
             }
         }
+    }
+
+    // Only the whole-table requests need a scheduler snapshot by name.
+    // Other KERN_PROC handlers take a fourth component via __sysctl.
+    static func namedProcessTable(_ r: UserFrame) -> UInt64? {
+        guard r.x8 == 570, r.x1 >= 13, r.x1 <= 18 else { return nil }
+        return UserSpace.read(r.x0, r.x1) { name -> UInt64? in
+            let n = name.count - (name[name.count - 1] == 46 ? 1 : 0)
+            let text = name.extracting(0..<n)
+            if text.equals("kern.proc.all") { return 0 }
+            if text.equals("kern.proc.proc") { return 8 }
+            if text.equals("kern.proc.proc_td") { return 24 }
+            return nil
+        } ?? nil
     }
 
     static func sysctl(_ r: UserFrame, uid: UInt64, jailHost: Span<UInt8> = .init()) -> ResultCode {
@@ -1211,7 +1405,8 @@ struct SystemInfo {
         if !key.available { return .error(2) }
         if !translate && r.x4 != 0 {
             guard query == 0 else { return .error(1) }
-            if key.ifoffSetting || key == .maxUserWired {
+            if key.ifoffSetting || key == .maxUserWired || key == .hostID ||
+               key == .domainname || key == .hostUUID {
                 guard uid == 0 else { return .error(1) }
             } else if key != .devname { // devname takes a device number as input
                 guard uid == 0, let expected = key.fixedSetting else { return .error(1) }
@@ -1242,6 +1437,10 @@ struct SystemInfo {
                 for i in 0..<bytes.count { bytes[i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
             }
         }
+        // FreeBSD vm_meter.c retains 32-bit reads for old consumers.
+        func event(_ value: UInt64) -> ResultCode {
+            number(value, r.x2 != 0 && space == 4 ? 4 : 8)
+        }
         func string(_ text: String) -> ResultCode {
             let value = text.utf8Span.span
             return reply(UInt64(value.count + 1)) { bytes in
@@ -1268,6 +1467,10 @@ struct SystemInfo {
                     if !bytes.isEmpty { bytes[0] = kind }
                     if bytes.count >= 4 {
                         switch key {
+                        case .hostID, .domainname, .hostUUID, .bootID:
+                            bytes[1] = 0x80
+                            bytes[2] = 4
+                            bytes[3] = key == .bootID ? 0x80 : 0xc4
                         case .jailID, .jailPath: bytes[2] = 8; bytes[3] = 0x80 // CTLFLAG_RDTUN
                         case .maxUserWired, .jailName, .jailHostname, .jailPersist, .jailChildLimit, .jailIPv4, .jailIPv6:
                             bytes[3] = 0xc0
@@ -1279,7 +1482,13 @@ struct SystemInfo {
             }
         }
         switch key {
-        case .nodeKern: return .error(21)
+        case .nodeKern, .nodeProc: return .error(21)
+        // The scheduler handles process table reads and PID arguments.
+        // A handler reached here lacks its required numeric selector.
+        case .procAll, .procPid, .procPgrp, .procSid, .procTty, .procUid,
+             .procRuid, .procProc, .procRgid, .procGid, .procPathname, .procPidTd,
+             .procPgrpTd, .procSidTd, .procTtyTd, .procUidTd, .procRuidTd, .procProcTd,
+             .procRgidTd, .procGidTd, .procFiledesc, .procCwd: return .error(22)
         case .nodeKernIpc: return .error(21)
         case .nodeKernFeatures: return .error(21)
         case .nodeKernRacct: return .error(21)
@@ -1293,7 +1502,7 @@ struct SystemInfo {
         case .nodeKernTimecounter: return .error(21)
         case .nodeVm: return .error(21)
         case .nodeVmStats: return .error(21)
-        case .nodeVmStatsVm: return .error(21)
+        case .nodeVmStatsVm, .nodeVmStatsSys: return .error(21)
         case .nodeVfs: return .error(21)
         case .nodeVfsInotify: return .error(21)
         case .nodeNet: return .error(21)
@@ -1312,7 +1521,22 @@ struct SystemInfo {
         #endif
         case .nodeHw: return .error(21)
         case .nodeHwBus: return .error(21)
-        case .nodeUser: return .error(21)
+        case .nodeUser, .nodePosix: return .error(21)
+        // Match the FreeBSD POSIX option registry. Options without a
+        // registered version read zero even when libc supplies a constant.
+        case .rtAsynchronousIo, .rtMappedFiles, .rtMessagePassing, .rtPriorityScheduling,
+             .rtRealtimeSignals, .rtSemaphores, .rtFsync, .rtSharedMemoryObjects,
+             .rtTimers: return number(200112)
+        case .rtMemlock, .rtMemlockRange, .rtMemoryProtection, .rtPrioritizedIo,
+             .rtSynchronizedIo, .rtAioPrioDeltaMax: return number(0)
+        case .rtAioListioMax, .rtAioMax: return number(RealtimeCapacity.aio)
+        case .rtDelaytimerMax, .rtSemValueMax: return number(UInt64(Int32.max))
+        case .rtMqOpenMax: return number(UInt64(DescriptorCapacity.perProcess))
+        case .rtPagesize: return number(4096)
+        case .rtRtsigMax: return number(62)
+        case .rtSemNsemsMax: return number(RealtimeCapacity.semaphores)
+        case .rtSigqueueMax: return number(RealtimeCapacity.queuedSignals)
+        case .rtTimerMax: return number(RealtimeCapacity.timers)
         case .nodeSecurity: return .error(21)
         case .nodeSecurityJail: return .error(21)
         case .nodeSecurityJailParam: return .error(21)
@@ -1462,8 +1686,20 @@ struct SystemInfo {
         case .dmmax: return number(UInt64(SwapDevice.blocks - SwapDevice.usable))
         case .swapMax: return number(UInt64(SwapDevice.usable), 8)
         case .bufspace: return number(TopMemory.bufferBytes, 8)
-        case .swapPagesIn: return number(TopMemory.swapPagesIn, 8)
-        case .swapPagesOut: return number(TopMemory.swapPagesOut, 8)
+        case .faults: return event(TopMemory.faults)
+        case .forks: return event(TopMemory.forks)
+        case .vforks: return event(TopMemory.vforks)
+        case .rforks: return event(TopMemory.rforks)
+        case .forkPages: return event(TopMemory.forkPages)
+        case .vforkPages: return event(TopMemory.vforkPages)
+        case .rforkPages: return event(TopMemory.rforkPages)
+        case .switches: return event(TopMemory.switches)
+        case .syscalls: return event(TopMemory.syscalls)
+        case .traps: return event(TopMemory.traps)
+        case .interrupts: return event(TopMemory.interrupts)
+        // SwapDevice transfers exactly one page per operation.
+        case .swapPagesIn, .swapIn: return event(TopMemory.swapPagesIn)
+        case .swapPagesOut, .swapOut: return event(TopMemory.swapPagesOut)
         case .active: return number(UInt64(TopMemory.active))
         case .inactive: return number(UInt64(TopMemory.inactive))
         case .laundry: return number(UInt64(TopMemory.laundry))
@@ -1621,6 +1857,15 @@ struct SystemInfo {
         case .maxFD: return number(UInt64(DescriptorCapacity.perProcess))
         case .maxProc, .maxUserProc: return number(UserSpace.pidMax)
         case .maxFiles: return number(UInt64(DescriptorCapacity.system))
+        case .seeUIDs, .seeGIDs, .seeJails, .posixShm: return number(1)
+        case .somaxconn, .soacceptqueue: return number(DescriptorCapacity.backlog)
+        case .semmni: return number(SemaphoreCapacity.sets)
+        case .semmns, .semmsl: return number(SemaphoreCapacity.cells)
+        case .semmnu: return number(ProcessCapacity.count)
+        case .semopm: return number(SemaphoreCapacity.operations)
+        case .semume: return number(SemaphoreCapacity.undo)
+        case .semvmx: return number(UInt64(SemaphoreCapacity.maximum))
+        case .semaem: return number(UInt64(SemaphoreCapacity.adjustment))
         case .msgmni: return number(MessageCapacity.queues)
         case .msgmnb: return number(MessageCapacity.perQueue)
         case .msgtql: return number(MessageCapacity.messages)
@@ -1640,6 +1885,8 @@ struct SystemInfo {
         case .ostype: return string("FreeBSD")
         case .release: return string("15.2-RELEASE")
         case .version: return string("FreeBSD 15.2-RELEASE (SwiftBSD)")
+        case .hostID, .hostUUID, .domainname, .bootID:
+            return hostInfo(key, r, jailed: !jailHost.isEmpty, reply: reply)
         case .hostname:
             if jailHost.isEmpty { return string("swiftbsd") }
             return reply(UInt64(jailHost.count)) { bytes in
@@ -1798,5 +2045,96 @@ extension SystemInfo {
             }
         }
         return ok ? .value(ntp.state) : .error(14)
+    }
+}
+
+// FreeBSD kern_mib.c keeps host identity in the prison and one random
+// boot ID for the whole kernel. A jail with its own hostname starts with
+// the default identity. Jails.sysctl disallows writes in that profile.
+extension SystemInfo {
+    private typealias HostReply = (UInt64, (inout MutableSpan<UInt8>) -> Void) -> ResultCode
+
+    private struct HostIdentity: Sendable {
+        var id = InlineArray<8, UInt8>(repeating: 0)
+        var domain = InlineArray<256, UInt8>(repeating: 0)
+        var uuid = InlineArray<64, UInt8>(repeating: 0)
+        var boot = InlineArray<16, UInt8>(repeating: 0)
+        var seeded = false
+
+        init() {
+            let initial = "00000000-0000-0000-0000-000000000000".utf8Span.span
+            for i in 0..<initial.count { uuid[i] = initial[i] }
+        }
+
+        // Copy out the old value first. A short destination or failed
+        // copyin must leave the stored value unchanged.
+        private static func exchange(_ field: inout MutableSpan<UInt8>, _ r: UserFrame,
+                                     text: Bool, reply: HostReply) -> ResultCode {
+            var size = field.count
+            if text {
+                size = 1
+                while size < field.count && field[size - 1] != 0 { size += 1 }
+            }
+            let result = reply(UInt64(size)) { output in
+                for i in 0..<output.count { output[i] = field[i] }
+            }
+            guard case .value = result, r.x4 != 0 else { return result }
+            let limit = UInt64(field.count)
+            if text ? r.x5 >= limit : r.x5 < limit { return .error(22) }
+            let count = text ? r.x5 : limit
+            if count != 0 {
+                guard UserSpace.read(r.x4, count, { input in
+                    for i in 0..<input.count { field[i] = input[i] }
+                    return true
+                }) == true else { return .error(14) }
+            }
+            if text { field[Int(count)] = 0 }
+            return result
+        }
+
+        mutating func call(_ key: Key, _ r: UserFrame, reply: HostReply) -> ResultCode {
+            switch key {
+            case .hostID:
+                var field = id.mutableSpan
+                return Self.exchange(&field, r, text: false, reply: reply)
+            case .domainname:
+                var field = domain.mutableSpan
+                return Self.exchange(&field, r, text: true, reply: reply)
+            case .hostUUID:
+                var field = uuid.mutableSpan
+                return Self.exchange(&field, r, text: true, reply: reply)
+            case .bootID:
+                guard r.x4 == 0 else { return .error(1) }
+                if !seeded {
+                    var bytes = boot.mutableSpan
+                    guard SystemInfo.random(&bytes) else { return .error(6) } // ENXIO
+                    seeded = true
+                }
+                return reply(16) { output in
+                    for i in 0..<output.count { output[i] = boot[i] }
+                }
+            default: return .error(2)
+            }
+        }
+    }
+
+    #if hasFeature(Embedded)
+    // The boot CPU handles syscalls after joining all guest workers.
+    private nonisolated(unsafe) static var identity = HostIdentity()
+    #else
+    private static let identity = Mutex(HostIdentity())
+    #endif
+
+    private static func hostInfo(_ key: Key, _ r: UserFrame, jailed: Bool, reply: HostReply) -> ResultCode {
+        if jailed && key != .bootID {
+            guard r.x4 == 0 else { return .error(1) }
+            var local = HostIdentity()
+            return local.call(key, r, reply: reply)
+        }
+        #if hasFeature(Embedded)
+        return unsafe identity.call(key, r, reply: reply)
+        #else
+        return identity.withLock { $0.call(key, r, reply: reply) }
+        #endif
     }
 }

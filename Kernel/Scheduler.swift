@@ -334,7 +334,9 @@ struct Scheduler {
     }
 
     private mutating func processInfo(_ r: UserFrame, current: Task) -> ResultCode? {
-        ProcessInfo.call(r, pathname: { pid in
+        let selector = SystemInfo.namedProcessTable(r)
+        if r.x8 == 570 && selector == nil { return nil }
+        return ProcessInfo.call(r, namedTable: selector, pathname: { pid in
             if pid == 0xffff_ffff || pid == current.process.pid { return current.process.info.image }
             guard pid > 0, pid <= slots.count, let target = slots.span[Int(pid) - 1],
                   current.process.jid == 0 || target.process.jid == current.process.jid else { return nil }
@@ -511,6 +513,8 @@ struct Scheduler {
             #endif
             slots[i] = child
             unsafe SystemInfo.accounting.lastPID = child.process.pid
+            unsafe TopMemory.events.fork(syscall: syscall, flags: parent.frame.x0 & 0xffff_ffff,
+                                         data: child.process.memory.data, stack: child.process.memory.stack)
             // FreeBSD copies out after fork1 commits. EFAULT leaves both
             // the child and the parent's installed descriptor alive.
             if let returnedFD, !UserSpace.write(parent.frame.x0, 4, { $0.put(0, returnedFD, width: 4) }) {
@@ -1314,11 +1318,17 @@ struct Scheduler {
             if job.exit == .max {
                 // A timeshare timer has no syscall state to decode. Make
                 // this thread eligible for the very next parallel round.
+                unsafe TopMemory.events.interrupts &+= 1
                 task.process.resources.sample(job.frame.pc)
                 task.processUsage.involuntary &+= 1
                 threads[index]!.threadUsage.involuntary &+= 1
             } else {
-                if fault { threads[index]!.cpu.retryFault = true }
+                if fault {
+                    // This hardware trap is consumed here. Only a fresh
+                    // trap on retry can enter the VM fault handler.
+                    unsafe TopMemory.events.traps &+= 1
+                    threads[index]!.cpu.retryFault = true
+                }
                 else { threads[index]!.cpu.pending = job.exit }
                 // Drain sibling exits before the primary gets a fresh
                 // quantum. Otherwise syscall-heavy threads run in series.
@@ -1429,18 +1439,28 @@ struct Scheduler {
                 case .indirect(let number): trace.indirect(number)
                 #endif
                 case .preempt:
+                    unsafe TopMemory.events.interrupts &+= 1
                     if task.process.resources.scheduling.kind == .roundRobin { task.realtimeOrder = 0 }
                     task.process.resources.sample(task.frame.pc)
                     unsafe SystemInfo.accounting.interrupt(clock_ticks() &- since)
                     if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }
                     return
                 case .retry:
+                    unsafe TopMemory.events.traps &+= 1
+                    unsafe TopMemory.events.faults &+= 1
                     task.threadUsage.faults &+= 1
                     task.processUsage.faults &+= 1
                     // A resolved page fault consumes one step of this slice.
                     // Retry the store without rotating the entire run queue.
                     continue
                 case .signal(let signal, let code, let address):
+                    unsafe TopMemory.events.traps &+= 1
+                    #if arch(x86_64)
+                    let pageFault = exit & 255 == 14
+                    #else
+                    let pageFault = exit >> 26 == 0x24 || exit >> 26 == 0x20
+                    #endif
+                    if pageFault { unsafe TopMemory.events.faults &+= 1 }
                     if let fatal = task.process.signals.fault(&task.frame, signal, code: code, address: address) {
                         finish(&task, fatal)
                         return
@@ -1450,6 +1470,8 @@ struct Scheduler {
                 }
             }
             let retrying = task.retry
+            // A blocked syscall can resume several times after one entry.
+            if !retrying { unsafe TopMemory.events.syscalls &+= 1 }
             task.retry = false
             let r = task.frame
             #if ABI_OBSERVE
@@ -1891,7 +1913,7 @@ struct Scheduler {
             case 202, 570:
                 sampleVMTotal(r, current: task)
                 if task.process.fs.fileGroup != 0 { publishFiles(task) }
-                if r.x8 == 202, let reply = processInfo(r, current: task) { result = reply }
+                if let reply = processInfo(r, current: task) { result = reply }
                 else if task.process.jid != 0 { result = jails.sysctl(r, jid: task.process.jid) }
                 else { result = task.process.dispatch(r) }
             case 560: // kevent, consume changes only on the initial syscall
@@ -2355,6 +2377,7 @@ struct Scheduler {
             }
             closeProcesses()
             didWakeIO = false
+            unsafe TopMemory.events.switches &+= 1
             active = next(after: active)
         }
     }

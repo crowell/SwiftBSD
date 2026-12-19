@@ -93,6 +93,14 @@ struct ProcessInfoTests {
         }
 
         precondition(query() == nil && snapshots == 0) // unrelated MIB
+        for selector: UInt64 in [0, 8, 24] {
+            let named = UserFrame(x8: 570)
+            let result = ProcessInfo.call(named, namedTable: selector) { output, _, includeThreads in
+                precondition(includeThreads == (selector != 8))
+                output = rows
+            }
+            precondition(result == .value(0) && UserSpace.word(32) == 3 * 1088)
+        }
         UserSpace.put(8, 14 << 32 | 1)
         precondition(query() == .value(0) && UserSpace.word(32) == 3 * 1088)
         request.x2 = 64

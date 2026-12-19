@@ -329,17 +329,26 @@ struct ProcessInfo {
                       groups: ids, groupCount: 1 + copied, groupOverflow: copied < groups.count)
     }
 
-    static func call(_ r: UserFrame, pathname: (UInt64) -> Image? = { _ in nil },
+    static func call(_ r: UserFrame, namedTable: UInt64? = nil, pathname: (UInt64) -> Image? = { _ in nil },
                      files: (UInt64, Bool) -> ResultCode = { _, _ in .error(2) },
                      populate: (inout Rows, inout ThreadSlots<Thread?>, Bool) -> Void) -> ResultCode? {
-        guard r.x8 == 202 else { return nil } // __sysctl
-        let n = r.x1 & 0xffff_ffff
-        guard n == 3 || n == 4 else { return nil }
-        guard let mib = UserSpace.read(r.x0, n * 4, { bytes in
-            (bytes.littleWord(at: 0), bytes.littleWord(at: 4) >> 32,
-             n == 4 ? bytes.littleWord(at: 8) >> 32 : 0)
-        }) else { return .error(14) }
-        guard mib.0 == (14 << 32 | 1) else { return nil } // CTL_KERN, KERN_PROC
+        let n: UInt64
+        let mib: (UInt64, UInt64, UInt64)
+        if r.x8 == 570 {
+            guard let namedTable else { return nil }
+            n = 3
+            mib = (14 << 32 | 1, namedTable, 0)
+        } else {
+            guard r.x8 == 202 else { return nil }
+            n = r.x1 & 0xffff_ffff
+            guard n == 3 || n == 4 else { return nil }
+            guard let input = UserSpace.read(r.x0, n * 4, { bytes in
+                (bytes.littleWord(at: 0), bytes.littleWord(at: 4) >> 32,
+                 n == 4 ? bytes.littleWord(at: 8) >> 32 : 0)
+            }) else { return .error(14) }
+            guard input.0 == (14 << 32 | 1) else { return nil } // CTL_KERN, KERN_PROC
+            mib = input
+        }
         if mib.1 == 33 || mib.1 == 42 { // KERN_PROC_FILEDESC, KERN_PROC_CWD
             guard n == 4 else { return .error(22) }
             guard r.x4 == 0 else { return .error(1) }

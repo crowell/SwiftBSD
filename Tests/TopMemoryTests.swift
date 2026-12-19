@@ -41,6 +41,14 @@ struct TopMemoryTests {
     }
 
     static func main() {
+        var events = TopMemory.Events()
+        for (op, flags) in [(2, 0), (251, 0x14), (66, 0), (251, 1 << 31),
+                            (251, 0x10), (518, 0), (600, 1 << 31)] {
+            events.fork(syscall: UInt64(op), flags: UInt64(flags), data: 12288, stack: 8192)
+        }
+        precondition(events.forks == 2 && events.forkPages == 10)
+        precondition(events.vforks == 2 && events.vforkPages == 10)
+        precondition(events.rforks == 3 && events.rforkPages == 15)
         var frames = FrameAllocator()
         check(frames, active: 0, wired: 0)
         let page = frames.take()!

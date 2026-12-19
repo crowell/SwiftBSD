@@ -56,7 +56,7 @@ struct SysVSemaphores {
     private struct Request {
         let tid: UInt64, pid: UInt64
         let index: Int, sequence: UInt64
-        var ops = InlineArray<100, Op>(repeating: Op())
+        var ops = SemaphoreOps<Op>(repeating: Op())
         var count = 0
         var blocked = 0
     }
@@ -65,7 +65,7 @@ struct SysVSemaphores {
         var delta: Int16
     }
     private struct Undo {
-        var entries = InlineArray<50, Adjustment?>(repeating: nil)
+        var entries = SemaphoreUndo<Adjustment?>(repeating: nil)
 
         mutating func adjust(_ index: Int, _ op: Op) -> UInt64? {
             var target: Int?
@@ -76,7 +76,7 @@ struct SysVSemaphores {
             }
             let prior = target.map { Int(entries[$0]?.delta ?? 0) } ?? 0
             let delta = prior - Int(op.change)
-            guard (-16384...16384).contains(delta) else { return 34 } // SEMAEM
+            guard (-SemaphoreCapacity.adjustment...SemaphoreCapacity.adjustment).contains(delta) else { return 34 } // SEMAEM
             guard let i = target else { return 22 }
             entries[i] = delta == 0 ? nil : Adjustment(index: UInt16(index), number: op.number, delta: Int16(delta))
             return nil
@@ -84,9 +84,9 @@ struct SysVSemaphores {
     }
 
     // SEMMNI, SEMMNS, SEMUME, SEMOPM. At most one pending semop per thread.
-    private var sets = InlineArray<50, Set?>(repeating: nil)
-    private var serial = InlineArray<50, UInt64>(repeating: 0)
-    private var cells = InlineArray<340, Cell>(repeating: Cell())
+    private var sets = SemaphoreSets<Set?>(repeating: nil)
+    private var serial = SemaphoreSets<UInt64>(repeating: 0)
+    private var cells = SemaphoreCells<Cell>(repeating: Cell())
     private var used = 0
     private var undo = ProcessSlots<Undo>(repeating: Undo())
     private var pending = ThreadWaitSlots<Request?>(repeating: nil)
@@ -184,7 +184,7 @@ struct SysVSemaphores {
                 // FreeBSD retains the valid prefix if a later entry is out of range.
                 for j in 0..<set.size {
                     let v = Self.word(bytes, 2 * j, 2)
-                    guard v <= 32767 else { return false }
+                    guard v <= SemaphoreCapacity.maximum else { return false }
                     cells[set.start + j].value = UInt16(v)
                 }
                 return true
@@ -208,7 +208,7 @@ struct SysVSemaphores {
             case 5: return .value(UInt64(cells[offset].value))
             case 8:
                 let value = arg & 0xffff_ffff
-                guard value <= 32767 else { return .error(34) }
+                guard value <= SemaphoreCapacity.maximum else { return .error(34) }
                 cells[offset].value = UInt16(value)
                 clearUndo(i, number: number)
                 revision &+= 1
@@ -237,7 +237,7 @@ struct SysVSemaphores {
                 }
                 return .error(28)
             }
-            if op.change > 0 && next > 32767 { return .error(34) }
+            if op.change > 0 && next > SemaphoreCapacity.maximum { return .error(34) }
             staged[offset].value = UInt16(next)
             staged[offset].pid = UInt32(request.pid)
         }
@@ -285,7 +285,7 @@ struct SysVSemaphores {
         }
         let index = Int(r.x0 & 0xffff)
         guard index < sets.count else { return .error(22) }
-        guard r.x2 <= 100 else { return .error(7) }
+        guard r.x2 <= SemaphoreCapacity.operations else { return .error(7) }
         var request = Request(tid: tid, pid: pid, index: index, sequence: serial[index])
         request.count = Int(r.x2)
         if r.x2 > 0 {

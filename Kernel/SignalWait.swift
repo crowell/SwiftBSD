@@ -77,7 +77,7 @@ struct PendingSignals {
     mutating func add(_ signal: UInt64, _ notice: SignalNotice) -> Bool {
         if notice.code == 0 || signal == 9 || signal == 17 {
             coalesced.insert(signal)
-        } else if count < 32 || (notice.timerID != nil && count < entries.count) {
+        } else if count < RealtimeCapacity.queuedSignals || (notice.timerID != nil && count < entries.count) {
             entries[count] = notice
             entries[count].number = UInt32(signal)
             count += 1

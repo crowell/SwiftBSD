@@ -97,7 +97,9 @@ struct SystemInfoTests {
             ("vm.stats.vm.v_laundry_count", 4), ("vm.stats.vm.v_wire_count", 4),
             ("vm.stats.vm.v_free_count", 4), ("vm.stats.vm.v_page_count", 4),
             ("vm.stats.vm.v_swappgsin", 8), ("vm.stats.vm.v_swappgsout", 8),
-            ("vm.dmmax", 4), ("vm.swap_maxpages", 8)
+            ("vm.dmmax", 4), ("vm.swap_maxpages", 8),
+            ("vm.stats.sys.v_syscall", 8), ("vm.stats.vm.v_forkpages", 8),
+            ("kern.boot_id", 16), ("kern.hostid", 8), ("kern.ipc.somaxconn", 4)
         ] {
             var req = named(key)
             precondition(SystemInfo.call(req, uid: 1000) == .value(0))
@@ -110,6 +112,44 @@ struct SystemInfoTests {
             UserSpace.put(64, UInt64(length - 1))
             precondition(SystemInfo.call(req) == .error(12) && UserSpace.word(64) == UInt64(length - 1))
         }
+        for (key, selector) in [("kern.proc.all", 0), ("kern.proc.proc.", 8), ("kern.proc.proc_td", 24)] {
+            precondition(SystemInfo.namedProcessTable(named(key)) == UInt64(selector))
+        }
+        precondition(SystemInfo.namedProcessTable(named("kern.proc.pid")) == nil)
+        let legacy = named("vm.stats.sys.v_syscall")
+        UserSpace.put(64, 4)
+        precondition(SystemInfo.call(legacy) == .value(0) && UserSpace.word(64) == 4)
+
+        var host = named("kern.hostid")
+        host.x4 = 512
+        host.x5 = 8
+        UserSpace.put(512, 0x100000008)
+        precondition(SystemInfo.sysctl(host, uid: 1000) == .error(1))
+        host.x5 = 7
+        precondition(SystemInfo.call(host) == .error(22))
+        host.x5 = 8
+        UserSpace.put(64, 7)
+        precondition(SystemInfo.call(host) == .error(12))
+        UserSpace.put(64, 8)
+        precondition(SystemInfo.call(host) == .value(0) && UserSpace.word(128) == 0)
+        precondition(SystemInfo.call(named("kern.hostid")) == .value(0) && UserSpace.word(128) == 0x100000008)
+        let jail = Array("test".utf8)
+        precondition(SystemInfo.sysctl(named("kern.hostid"), uid: 0, jailHost: jail.span) == .value(0))
+        precondition(UserSpace.word(128) == 0)
+        var domain = named("kern.domainname")
+        domain.x4 = 512
+        domain.x5 = 256
+        precondition(SystemInfo.call(domain) == .error(22))
+        domain.x5 = 3
+        UserSpace.put(512, 0x636261)
+        precondition(SystemInfo.call(domain) == .value(0))
+        precondition(SystemInfo.call(named("kern.domainname")) == .value(0))
+        precondition(UserSpace.word(64) == 4 && UserSpace.word(128) & 0xffff_ffff == 0x636261)
+        var boot = named("kern.boot_id")
+        precondition(SystemInfo.call(boot) == .value(0) && UserSpace.word(64) == 16)
+        boot.x4 = 512
+        boot.x5 = 16
+        precondition(SystemInfo.call(boot) == .error(1))
         var wire = named("vm.max_user_wired")
         wire.x4 = 512
         wire.x5 = 8
@@ -383,6 +423,23 @@ struct SystemInfoTests {
         precondition(call([0, 4] + page)[0] == 6)
         precondition(call([0, 5] + page).last == 0)
         precondition(call([6, 2]).last == 0 && call([6, 6]).count == 8)
+        precondition(resolve("kern.proc.all") == [1, 14, 0])
+        precondition(resolve("kern.proc.pid_td") == [1, 14, 17])
+        precondition(resolve("kern.proc.filedesc") == [1, 14, 33])
+        precondition(resolve("kern.proc.cwd") == [1, 14, 42])
+        precondition(call([0, 4, 1, 14, 0])[0] == 5)
+        precondition(call([0, 4, 1, 14, 1])[0] == 1)
+        precondition(resolve("kern.hostid") == [1, 11])
+        precondition(resolve("kern.domainname") == [1, 22])
+        precondition(resolve("kern.hostuuid") == [1, 36])
+        precondition(resolve("vm.vmtotal") == [2, 1])
+        precondition(resolve("p1003_1b.pagesize") == [9, 20])
+        precondition(call([9, 20]) == [0, 16, 0, 0])
+        precondition(call([9, 16]) == [16, 0, 0, 0])
+        precondition(call([9, 22]) == [30, 0, 0, 0])
+        precondition(call(resolve("kern.ipc.semmns")) == [84, 1, 0, 0])
+        precondition(call(resolve("kern.ipc.semopm")) == [100, 0, 0, 0])
+        precondition(call(resolve("kern.ipc.somaxconn")) == [8, 0, 0, 0])
         precondition(resolve("kern.clockrate") == [1, 12])
         precondition(call(resolve("kern.hz")) == [100, 0, 0, 0])
         precondition(call(resolve("kern.iov_max")) == [0, 4, 0, 0])
@@ -402,7 +459,7 @@ struct SystemInfoTests {
             if name == "security.bsd.map_at_zero" { break }
             cursor = entry
         }
-        precondition(seen.count > 160 && seen.contains("vm.stats.vm"))
+        precondition(seen.count > 245 && seen.contains("vm.stats.vm"))
         precondition(seen.contains("security.jail.param.host.hostname"))
         precondition(!seen.contains("security.mac.ifoff") && !seen.contains("vm.swap_info.0"))
     }
