@@ -1569,6 +1569,9 @@ struct Filesystem {
     private struct File {
         var node: Node
         var flags: UInt32
+        // Identifies one open description, not an fd or a reusable table slot.
+        // dup and fork retain this value; a new open receives a new one.
+        let descriptionID: UInt64
         #if NATIVE_DISK
         var nativeIncarnation: UInt64 = 0
         #endif
@@ -1638,6 +1641,14 @@ struct Filesystem {
         var mounts = InlineArray<8, Mounted?>(repeating: nil)
         var live: UInt64 = 0
         var nextMount: UInt64 = 6
+        private var nextDescriptionID: UInt64 = 1
+
+        mutating func freshDescriptionID() -> UInt64 {
+            // Wrapping would let an old worker snapshot name a new open.
+            precondition(nextDescriptionID != .max)
+            defer { nextDescriptionID += 1 }
+            return nextDescriptionID
+        }
 
         #if XFCE
         static let volatileCapacity = 131072
@@ -2787,6 +2798,77 @@ struct Filesystem {
         return descriptors[i]?.capability
     }
 
+    // A future worker may use these scalar fields without borrowing Table.
+    // The snapshot itself does not authorize I/O: the boot CPU must recheck
+    // the descriptor immediately before submitting a worker round.
+    struct WorkerDescriptionSnapshot {
+        let fd: Int
+        let slot: Int
+        let identity: UInt64
+        let flags: UInt32
+        let writable: Bool
+        let canWrite: Bool
+        let canPwrite: Bool
+        let nativeIndex: Int?
+        let nativeIncarnation: UInt64
+    }
+
+    // Called only on the boot CPU. The scoped reference holds the open
+    // description across close/dup/fd reuse, including while workers run.
+    // It does not pin user pages or grant parallel access to Table or UFS.
+    mutating func withWorkerDescription<T>(_ rawFD: UInt64,
+                                           _ body: (inout Filesystem, WorkerDescriptionSnapshot) -> T) -> T? {
+        guard rawFD < UInt64(descriptors.count),
+              let handle = descriptors[Int(rawFD)] else { return nil }
+        let snapshot: WorkerDescriptionSnapshot? = Table.access { table in
+            guard let file = table.files[handle.slot] else { return nil }
+            table.files[handle.slot]?.references += 1
+            #if NATIVE_DISK
+            let nativeIndex: Int?
+            if case .base(let index) = file.node { nativeIndex = index }
+            else { nativeIndex = nil }
+            let nativeIncarnation = file.nativeIncarnation
+            #else
+            let nativeIndex: Int? = nil
+            let nativeIncarnation: UInt64 = 0
+            #endif
+            return WorkerDescriptionSnapshot(
+                fd: Int(rawFD), slot: handle.slot, identity: file.descriptionID,
+                flags: file.flags, writable: !file.pathOnly && file.flags & 3 != 0,
+                canWrite: !file.pathOnly && file.flags & 3 != 0 && handle.capability.allows(2),
+                canPwrite: !file.pathOnly && file.flags & 3 != 0 && handle.capability.allows(14),
+                nativeIndex: nativeIndex, nativeIncarnation: nativeIncarnation
+            )
+        }
+        guard let snapshot else { return nil }
+        defer { Table.release(snapshot.slot) }
+        return body(&self, snapshot)
+    }
+
+    // Only the boot CPU calls this while it owns the filesystem round.
+    // A reduced per-fd right, closed/reused fd, or replaced description
+    // invalidates a pending worker operation even if its old slot is pinned.
+    func workerDescriptionMatches(_ snapshot: WorkerDescriptionSnapshot,
+                                  positionedWrite: Bool) -> Bool {
+        guard snapshot.fd < descriptors.count,
+              let handle = descriptors[snapshot.fd], handle.slot == snapshot.slot,
+              snapshot.writable,
+              handle.capability.allows(positionedWrite ? 14 : 2),
+              positionedWrite ? snapshot.canPwrite : snapshot.canWrite,
+              let file = Table.file(snapshot.slot), file.descriptionID == snapshot.identity,
+              file.flags == snapshot.flags
+        else { return false }
+        #if NATIVE_DISK
+        if file.nativeIncarnation != snapshot.nativeIncarnation { return false }
+        switch file.node {
+        case .base(let index): return snapshot.nativeIndex == index
+        default: return snapshot.nativeIndex == nil
+        }
+        #else
+        return true
+        #endif
+    }
+
     private mutating func inheritCapability(_ parent: Capability, at fd: Int) {
         guard parent.restricted else { return }
         Table.access { $0.commandLists.retain(parent) }
@@ -2938,7 +3020,7 @@ struct Filesystem {
                 serialGeneration = table.serialGeneration
             }
             let status = (flags & (Self.pathFlag | 0x4000f)) | (pathEvents ? 0x0080_0000 : 0)
-            var opened = File(node: node, flags: status,
+            var opened = File(node: node, flags: status, descriptionID: table.freshDescriptionID(),
                               chargeUID: UInt32(truncatingIfNeeded: chargeUID), lock: lock)
             #if NATIVE_DISK
             if case .base(let i) = node { opened.nativeIncarnation = NativeFiles.incarnation(i) }
@@ -5131,7 +5213,8 @@ struct Filesystem {
                         if existing == nil {
                             table.volume[i].special = .fifo(fifo.input, owner: UInt32(truncatingIfNeeded: uid))
                         }
-                        table.files[slot] = File(node: entry, flags: flags & 15, fifo: fifo, lock: lock)
+                        table.files[slot] = File(node: entry, flags: flags & 15,
+                                                 descriptionID: table.freshDescriptionID(), fifo: fifo, lock: lock)
                         table.notify.wake = true
                     }
                     if flags & 4 == 0 && !fifo.connected {

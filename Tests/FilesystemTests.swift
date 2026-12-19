@@ -243,6 +243,84 @@ struct FSTests {
         fs.onExit()
     }
 
+    // A worker round may outlive the fd that selected it. Hold the open
+    // description, then prove that dup/fork retain identity while close,
+    // reuse and a narrowed per-fd right invalidate the old fd snapshot.
+    private static func workerDescriptionLifetime() {
+        var fs = Filesystem()
+        func frame(_ number: UInt64, _ a: UInt64, _ b: UInt64 = 0, _ c: UInt64 = 0) -> UserFrame {
+            .init(x0: a, x1: b, x2: c, x3: 0, x4: 0, x5: 0, x8: number)
+        }
+        let path = Array("/tmp/worker-description".utf8) + [0]
+        UserSpace.memory.replaceSubrange(1..<(1 + path.count), with: path)
+        precondition(fs.call(frame(5, 1, 0x202, 0o600)) == .value(3))
+        var oldIdentity: UInt64 = 0
+        var oldSlot = -1
+        precondition(fs.withWorkerDescription(3) { owner, held in
+            oldIdentity = held.identity
+            oldSlot = held.slot
+            precondition(oldIdentity != 0 && held.canWrite && held.canPwrite)
+            precondition(owner.workerDescriptionMatches(held, positionedWrite: false))
+            precondition(owner.workerDescriptionMatches(held, positionedWrite: true))
+            precondition(owner.call(frame(41, 3)) == .value(4))
+            precondition(owner.withWorkerDescription(4) { _, alias in
+                alias.identity == held.identity && alias.slot == held.slot
+            } == true)
+            var child = owner
+            child.onFork()
+            precondition(child.withWorkerDescription(3) { _, inherited in
+                inherited.identity == held.identity && inherited.slot == held.slot
+            } == true)
+            child.onExit()
+            precondition(owner.call(frame(6, 3)) == .value(0))
+            precondition(owner.call(frame(6, 4)) == .value(0))
+            precondition(owner.call(frame(5, 1, 0x202, 0o600)) == .value(3))
+            precondition(!owner.workerDescriptionMatches(held, positionedWrite: false))
+            precondition(owner.withWorkerDescription(3) { _, reopened in
+                reopened.identity != held.identity && reopened.slot != held.slot
+            } == true)
+            return true
+        } == true)
+        precondition(fs.call(frame(6, 3)) == .value(0))
+        precondition(fs.call(frame(5, 1, 0x202, 0o600)) == .value(3))
+        precondition(fs.withWorkerDescription(3) { _, reopened in
+            reopened.slot == oldSlot && reopened.identity != oldIdentity
+        } == true)
+
+        precondition(fs.call(frame(6, 3)) == .value(0))
+        precondition(fs.call(frame(5, 1)) == .value(3))
+        precondition(fs.withWorkerDescription(3) { owner, readonly in
+            !readonly.writable && !readonly.canWrite && !readonly.canPwrite &&
+            !owner.workerDescriptionMatches(readonly, positionedWrite: false)
+        } == true)
+        precondition(fs.call(frame(6, 3)) == .value(0))
+        precondition(fs.call(frame(5, 1, 0x202, 0o600)) == .value(3))
+        precondition(fs.call(frame(41, 3)) == .value(4))
+
+        // CAP_READ alone removes CAP_WRITE and CAP_PWRITE on this fd.
+        precondition(UserSpace.write(3000, 16) { out in
+            out.put(0, (1 << 57) | 1)
+            out.put(8, (1 << 58) | ((1 << 25) - 1))
+        })
+        precondition(fs.withWorkerDescription(3) { owner, prior in
+            precondition(owner.capabilityCall(frame(533, 3, 3000)) == .value(0))
+            precondition(!owner.workerDescriptionMatches(prior, positionedWrite: false))
+            precondition(!owner.workerDescriptionMatches(prior, positionedWrite: true))
+            return true
+        } == true)
+        precondition(fs.withWorkerDescription(3) { _, limited in
+            !limited.canWrite && !limited.canPwrite
+        } == true)
+        precondition(fs.withWorkerDescription(4) { owner, alias in
+            alias.canWrite && alias.canPwrite &&
+            owner.workerDescriptionMatches(alias, positionedWrite: true)
+        } == true)
+        precondition(fs.call(frame(6, 3)) == .value(0))
+        precondition(fs.call(frame(6, 4)) == .value(0))
+        precondition(fs.call(frame(10, 1)) == .value(0))
+        fs.onExit()
+    }
+
     static func main() throws {
         let archive = URL(fileURLWithPath: CommandLine.arguments[1])
         Platform.world = Array(try Data(contentsOf: archive))
@@ -252,6 +330,7 @@ struct FSTests {
         revokeConsole()
         liveKernelDevices()
         sharedMemory()
+        workerDescriptionLifetime()
 
         var fs = Filesystem()
         func path(_ value: String) -> UInt64 {
