@@ -101,9 +101,12 @@ extension SMP {
         var preadPayload: BaseImage.WorkerPayload?
         #if NATIVE_DISK
         var nativePread: Filesystem.WorkerNativePread?
+        var nativeRead: Filesystem.WorkerNativeRead?
         #endif
         #if FULL_BASE && !NATIVE_DISK
         var immutableRead: Filesystem.WorkerImmutableRead?
+        #endif
+        #if FULL_BASE
         var immutableOffset: Int = 0
         #endif
         var batchTicks: UInt64 = 0
@@ -145,18 +148,24 @@ private protocol SequentialReadMode {
     static var enabled: Bool { get }
 }
 private enum OrdinaryWorker: SequentialReadMode { static let enabled = false }
-#if FULL_BASE && !NATIVE_DISK
+#if FULL_BASE
 private enum SequentialWorker: SequentialReadMode { static let enabled = true }
 #endif
 
 // Select a specialized loop once per joined round. Most jobs have no
-// immutable read ticket and pay no extra per-syscall branch.
+// sequential read ticket and pay no extra per-syscall branch.
 private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
-    #if FULL_BASE && !NATIVE_DISK
+    #if FULL_BASE
     let job = unsafe UnsafeMutablePointer<SMP.Job>(bitPattern: UInt(address))!
+    #if NATIVE_DISK
+    if unsafe job.pointee.nativeRead != nil {
+        return runWorkerLoop(SequentialWorker.self, address, cpu, c, d)
+    }
+    #else
     if unsafe job.pointee.immutableRead != nil {
         return runWorkerLoop(SequentialWorker.self, address, cpu, c, d)
     }
+    #endif
     #endif
     return runWorkerLoop(OrdinaryWorker.self, address, cpu, c, d)
 }
@@ -197,10 +206,10 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         let fastCalls = unsafe job.pointee.fastCalls
         let budget = unsafe job.pointee.batchTicks
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
-        #if FULL_BASE && !NATIVE_DISK
+        #if FULL_BASE
         if mode.enabled && syscall && fastCalls < 1023 && withinBudget && number == 3,
            unsafe job.pointee.copyoutSlot >= 0,
-           unsafe fastImmutableRead(job, entry, number) { continue }
+           unsafe fastSequentialRead(job, entry, number) { continue }
         #endif
         // Realtime queries can run on the caller's CPU using a complete
         // snapshot of the guest clock mapping. The immutable mapping also
@@ -375,8 +384,8 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
 
 #if FULL_BASE && !NATIVE_DISK
 @inline(never)
-private func fastImmutableRead(_ job: UnsafeMutablePointer<SMP.Job>, _ entry: UInt64,
-                               _ number: UInt64) -> Bool {
+private func fastSequentialRead(_ job: UnsafeMutablePointer<SMP.Job>, _ entry: UInt64,
+                                _ number: UInt64) -> Bool {
     guard let ticket = unsafe job.pointee.immutableRead else { return false }
     let indirect = entry == 0 || entry == 198
     let fd = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
@@ -400,6 +409,39 @@ private func fastImmutableRead(_ job: UnsafeMutablePointer<SMP.Job>, _ entry: UI
         }
     }
     guard copied >= 0 else { return false }
+    unsafe job.pointee.immutableOffset += copied
+    if indirect { unsafe job.pointee.frame.x8 = number }
+    unsafe ResultCode.value(UInt64(copied)).apply(to: &job.pointee.frame)
+    unsafe job.pointee.fastCalls &+= 1
+    return true
+}
+#endif
+
+#if FULL_BASE && NATIVE_DISK
+@inline(never)
+private func fastSequentialRead(_ job: UnsafeMutablePointer<SMP.Job>, _ entry: UInt64,
+                                _ number: UInt64) -> Bool {
+    guard let ticket = unsafe job.pointee.nativeRead,
+          let payload = unsafe job.pointee.nativePread else { return false }
+    let indirect = entry == 0 || entry == 198
+    let fd = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
+    let output = indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1
+    let count = indirect ? unsafe job.pointee.frame.x3 : unsafe job.pointee.frame.x2
+    guard fd == UInt64(ticket.fd), count > 0 && count <= 256 else { return false }
+    let offset = unsafe job.pointee.immutableOffset
+    guard offset >= 0 else { return false }
+    let copied: Int
+    if offset >= payload.length {
+        copied = 0
+    } else {
+        let n = min(Int(count), payload.length - offset)
+        guard UserSpace.workerWritePrivate(unsafe job.pointee.copyoutSlot,
+                                           stackBytes: unsafe job.pointee.stackBytes,
+                                           at: output,
+                                           from: payload.bytes.span.extracting(offset..<(offset + n)))
+        else { return false }
+        copied = n
+    }
     unsafe job.pointee.immutableOffset += copied
     if indirect { unsafe job.pointee.frame.x8 = number }
     unsafe ResultCode.value(UInt64(copied)).apply(to: &job.pointee.frame)

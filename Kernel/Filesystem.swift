@@ -2989,6 +2989,67 @@ struct Filesystem {
         var bytes: InlineArray<256, UInt8>
     }
 
+    // A sequential read additionally owns the open description's offset.
+    // The payload is the same BSP-owned copy used by native pread; workers
+    // never inspect the UFS vnode, registry or descriptor table.
+    struct WorkerNativeRead {
+        let fd: Int
+        let slot: Int
+        let identity: UInt64
+        let flags: UInt32
+        let index: Int
+        let incarnation: UInt64
+        let inode: UInt64
+        let offset: Int
+        let length: Int
+    }
+
+    func workerNativeRead(_ rawFD: UInt64) -> (WorkerNativeRead, WorkerNativePread)? {
+        guard fileGroup == 0, !capabilityMode, !hasLimits,
+              rawFD < UInt64(descriptors.count),
+              let handle = descriptors[Int(rawFD)], handle.capability.allows(1),
+              let file = Table.file(handle.slot), file.references == 1,
+              file.readable, !file.stream, file.offset >= 0,
+              case .base(let index) = file.node, NativeFiles.owns(index),
+              let info = NativeFiles.stat(index),
+              info.mode & 0o170000 == 0o100000, info.size <= 256,
+              file.nativeIncarnation != 0,
+              file.nativeIncarnation == NativeFiles.incarnation(index),
+              let payload = workerNativePread(rawFD), payload.length == Int(info.size)
+        else { return nil }
+        return (WorkerNativeRead(fd: Int(rawFD), slot: handle.slot,
+                                 identity: file.descriptionID, flags: file.flags,
+                                 index: index, incarnation: file.nativeIncarnation,
+                                 inode: info.inode, offset: file.offset,
+                                 length: payload.length), payload)
+    }
+
+    // Called only after every AP joins. No BSP filesystem operation can run
+    // between the snapshot and this commit; a changed description or native
+    // inode is a kernel ownership error, never a recoverable user error.
+    func commitWorkerNativeRead(_ snapshot: WorkerNativeRead, to end: Int) {
+        precondition(end >= snapshot.offset && end <= max(snapshot.offset, snapshot.length))
+        precondition(snapshot.fd < descriptors.count &&
+                     descriptors[snapshot.fd]?.slot == snapshot.slot &&
+                     descriptors[snapshot.fd]?.capability.allows(1) == true)
+        precondition(!NativeFiles.zfs &&
+                     NativeFiles.incarnation(snapshot.index) == snapshot.incarnation &&
+                     NativeFiles.stat(snapshot.index)?.inode == snapshot.inode &&
+                     NativeFiles.stat(snapshot.index)?.size == UInt64(snapshot.length))
+        let committed = Table.access { table in
+            guard let file = table.files[snapshot.slot], file.references == 1,
+                  file.descriptionID == snapshot.identity,
+                  file.flags == snapshot.flags,
+                  file.nativeIncarnation == snapshot.incarnation,
+                  file.offset == snapshot.offset, file.readable,
+                  case .base(let index) = file.node, index == snapshot.index
+            else { return false }
+            table.files[snapshot.slot]?.offset = end
+            return true
+        }
+        precondition(committed)
+    }
+
     // Only UFS has passed the installed-disk and cold-import gates for this
     // fast path. A native vnode is mutable, so never expose its cache or
     // filesystem state to a worker. The boot CPU copies the tiny regular file

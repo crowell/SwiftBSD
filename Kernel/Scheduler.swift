@@ -1579,18 +1579,23 @@ struct Scheduler {
                         jobs[cpu].preadPayload = payload
                     }
                 }
+                #elseif NATIVE_DISK
+                if hint & SMP.sequentialReadTag != 0 {
+                    let fd = hint & ~SMP.sequentialReadTag
+                    if let (ticket, payload) = slots.span[slot]!.process.fs.workerNativeRead(fd) {
+                        jobs[cpu].nativeRead = ticket
+                        jobs[cpu].nativePread = payload
+                        jobs[cpu].immutableOffset = ticket.offset
+                    }
+                } else if let snapshot = slots.span[slot]!.process.fs.workerNativePread(hint) {
+                    jobs[cpu].preadDescriptor = hint
+                    jobs[cpu].nativePread = snapshot
+                }
                 #else
                 if let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
                     jobs[cpu].preadDescriptor = hint
                     jobs[cpu].preadPayload = payload
                 }
-                #if NATIVE_DISK
-                if jobs[cpu].preadDescriptor == .max,
-                   let snapshot = slots.span[slot]!.process.fs.workerNativePread(hint) {
-                    jobs[cpu].preadDescriptor = hint
-                    jobs[cpu].nativePread = snapshot
-                }
-                #endif
                 #endif
             }
             jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
@@ -1624,18 +1629,23 @@ struct Scheduler {
                         jobs[primary].preadPayload = payload
                     }
                 }
+                #elseif NATIVE_DISK
+                if hint & SMP.sequentialReadTag != 0 {
+                    let fd = hint & ~SMP.sequentialReadTag
+                    if let (ticket, payload) = task.process.fs.workerNativeRead(fd) {
+                        jobs[primary].nativeRead = ticket
+                        jobs[primary].nativePread = payload
+                        jobs[primary].immutableOffset = ticket.offset
+                    }
+                } else if let snapshot = task.process.fs.workerNativePread(hint) {
+                    jobs[primary].preadDescriptor = hint
+                    jobs[primary].nativePread = snapshot
+                }
                 #else
                 if let payload = task.process.fs.workerImmutablePread(hint) {
                     jobs[primary].preadDescriptor = hint
                     jobs[primary].preadPayload = payload
                 }
-                #if NATIVE_DISK
-                if jobs[primary].preadDescriptor == .max,
-                   let snapshot = task.process.fs.workerNativePread(hint) {
-                    jobs[primary].preadDescriptor = hint
-                    jobs[primary].nativePread = snapshot
-                }
-                #endif
                 #endif
             }
         }
@@ -1666,6 +1676,19 @@ struct Scheduler {
         if let ticket = jobs[primary].immutableRead,
            jobs[primary].immutableOffset != ticket.offset {
             task.process.fs.commitWorkerImmutableRead(ticket, to: jobs[primary].immutableOffset)
+        }
+        #endif
+        #if NATIVE_DISK
+        for cpu in 0..<4 where processes[cpu] >= 0 {
+            if let ticket = jobs[cpu].nativeRead,
+               jobs[cpu].immutableOffset != ticket.offset {
+                slots.span[processes[cpu]]!.process.fs.commitWorkerNativeRead(
+                    ticket, to: jobs[cpu].immutableOffset)
+            }
+        }
+        if let ticket = jobs[primary].nativeRead,
+           jobs[primary].immutableOffset != ticket.offset {
+            task.process.fs.commitWorkerNativeRead(ticket, to: jobs[primary].immutableOffset)
         }
         #endif
         for cpu in 0..<4 where mask & (1 << cpu) != 0 {
@@ -2628,8 +2651,9 @@ struct Scheduler {
             // the serial one-process loop would pay that cost without ever
             // submitting a worker. A mutable file gets one optimistic round
             // and then cools normally. The boot CPU validates the live fd,
-            // rights and immutable backing before every actual submission.
-            #if FULL_BASE && !NATIVE_DISK
+            // rights and backing before every actual submission. A native
+            // UFS ticket carries a frozen BSP copy, not a live vnode.
+            #if FULL_BASE
             if r.x8 == 475, case .value = result, SMP.userCount > 1,
                r.x0 < UInt64(DescriptorCapacity.perProcess) {
                 if task.cpu.preadHint != r.x0 {

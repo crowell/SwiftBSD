@@ -30,7 +30,7 @@ def build(args, work):
     flags = ["-DALLOW_SERIAL_BASELINE"] if args.allow_serial_baseline else []
     subprocess.run([args.clang, f"--target={cpu}-unknown-freebsd15.2",
                     f"--sysroot={work}", "-fuse-ld=lld", "-Wall", "-Werror", "-O2",
-                    "-fPIE", "-pie", *flags, Path(__file__).with_name("NativePread.c"),
+                    "-fPIE", "-pie", *flags, args.probe_source,
                     "-o", program], check=True)
     return program.read_bytes()
 
@@ -86,7 +86,7 @@ def reference(args, work, media, runtime, token, *, prepare):
     output = installer.reference.run(args.arch, cmd, log)
     if b"REFERENCE-DONE" not in output.splitlines():
         raise RuntimeError(f"FreeBSD native probe failed: {log}")
-    if prepare and b"Native tiny pread passed" not in output:
+    if prepare and args.success_marker not in output:
         raise RuntimeError(f"FreeBSD reference program failed: {log}")
 
 
@@ -126,9 +126,9 @@ def swiftbsd(args, work, runtime, token):
             send("root")
             mode = " core" if args.core_only else ""
             result = send(f"(cd /root/native-pread-{token} && ./probe{mode}) && echo PREAD-''OK")
-            if b"Native tiny pread passed" not in result or b"PREAD-OK" not in result:
+            if args.success_marker not in result or b"PREAD-OK" not in result:
                 raise RuntimeError(f"SwiftBSD native pread failed: {log}")
-            if args.cpus > 1 and b"native pread CPU1 fastcalls=" not in result:
+            if args.cpus > 1 and args.fastcall_marker not in result:
                 raise RuntimeError(f"No native AP execution: {log}")
             if args.pkg_archive:
                 before = send("/sbin/sysctl -n kern.swiftbsd.smp_fastcalls")
@@ -167,6 +167,12 @@ def main():
     parser.add_argument("--cpus", choices=(1, 4), type=int, default=4)
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--clang", type=Path, default=ROOT / ".tools/swift/usr/bin/clang")
+    parser.add_argument("--probe-source", type=Path,
+                        default=Path(__file__).with_name("NativePread.c"),
+                        help="FreeBSD probe C source to stage on the installed root")
+    parser.add_argument("--success-marker", type=str, default="Native tiny pread passed")
+    parser.add_argument("--fastcall-marker", type=str,
+                        default="native pread CPU1 fastcalls=")
     parser.add_argument("--accel", choices=("hvf", "tcg"))
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--allow-serial-baseline", action="store_true")
@@ -177,6 +183,9 @@ def main():
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("image", type=Path, help="installed raw image to copy before test")
     args = parser.parse_args()
+    args.probe_source = args.probe_source.expanduser().resolve(strict=True)
+    args.success_marker = args.success_marker.encode("ascii")
+    args.fastcall_marker = args.fastcall_marker.encode("ascii")
     if args.pkg_archive:
         args.pkg_archive = args.pkg_archive.expanduser().resolve(strict=True)
         if args.fs != "ufs":
