@@ -352,6 +352,25 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                                         "conv=notrunc status=none && sync")
                         console.run(f'test "$(stat -f %z {sparse})" = 34359738369 && '
                                     f'test "$(tail -c 1 {sparse})" = X')
+                        if args.fs == "ufs":
+                            console.run(f'blocks=$(stat -f %b {sparse}) && test "$blocks" -gt 0 && '
+                                        f'test "$blocks" -lt 2048 && echo "$blocks" >{sparse}.blocks')
+                    if getattr(args, "check_writeback", False):
+                        target = f"/data/home/.rewrite-{token}"
+                        if not reopen:
+                            console.run(f"f={target}; dd if=/dev/zero of=$f bs=65536 count=32 status=none && "
+                                        "printf AB | dd of=$f bs=1 seek=4095 conv=notrunc status=none && "
+                                        "printf A >>$f && sync")
+                            console.run("set -- $(df -k / | tail -1); before=$4; test $before -gt 0")
+                            console.run("dd if=/dev/zero of=$f bs=65536 count=32 conv=notrunc status=none && "
+                                        "printf XY | dd of=$f bs=1 seek=2097152 conv=notrunc status=none && sync")
+                            if args.fs == "zfs":
+                                # Allow unrelated log entries such as session state. A
+                                # wholesale rewrite would consume more than 2 MiB.
+                                console.run('set -- $(df -k / | tail -1); echo "$before $4"; '
+                                            'test "$4" -lt "$before" && test $((before - $4)) -lt 512')
+                        console.run(f'test "$(stat -f %z {target})" = 2097154 && '
+                                    f'test "$(tail -c 2 {target})" = XY')
                     if getattr(args, "check_links", False):
                         home = f"/data/home/test-{token}"
                         page = "/usr/local/share/swiftbsd/index.html"

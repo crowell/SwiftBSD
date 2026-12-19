@@ -205,6 +205,44 @@ enum NativeDesktop {
         return true
     }
 
+    // A writable shared mapping remains a possible writer at every
+    // barrier. Before appending an entire 64 KiB block to a finite ZIL,
+    // compare it with the last committed view, including pending records.
+    // Never use a checksum in place of byte equality. Leave new bytes
+    // and ordinary small pwrite ranges on the direct path.
+    @inline(never)
+    private static func filterUnchanged(_ i: Int, size: Int, start: Int, range: Range<Int>,
+                                        _ bytes: borrowing PackagePayload, _ pool: inout PackagePool) -> Bool {
+        guard let prior = NativeFiles.stat(node(i)) else { return false }
+        if prior.size == 0 { return true }
+        let end = Int(min(UInt64(size), prior.size))
+        var buffer = InlineArray<65536, UInt8>(repeating: 0)
+        for block in range where pool.blocks[block].dirtyPages == .max {
+            let offset = (block - range.lowerBound) * 65536
+            if offset >= end { break }
+            let n = min(65536, size - offset)
+            // Partial pages straddling the old EOF must be rewritten.
+            let length = n <= end - offset ? n : (end - offset) & ~4095
+            if length == 0 { continue }
+            var chunk = buffer.mutableSpan._consumingExtracting(0..<length)
+            guard read(i, at: offset, into: &chunk) else { return false }
+            let first = start + offset
+            let old = chunk.span
+            let unchanged = bytes.withBytes(first..<(first + length)) { current -> UInt16 in
+                var same: UInt16 = 0
+                for p in stride(from: 0, to: length, by: 4096) {
+                    let page = p..<min(p + 4096, length)
+                    if current.extracting(page).zfsEquals(old.extracting(page)) {
+                        same |= UInt16(1) << (p / 4096)
+                    }
+                }
+                return same
+            }
+            pool.blocks[block].dirtyPages &= ~unchanged
+        }
+        return true
+    }
+
     private static func save(_ i: Int, _ file: TemporaryFile, in dir: Int,
                              _ bytes: borrowing PackagePayload, _ pool: inout PackagePool) -> Bool {
         let leaf = file.name.bytes.span.extracting(0..<file.name.count)
@@ -237,6 +275,10 @@ enum NativeDesktop {
             // SQLite frequently changes one page in a much larger extent.
             // Coalesce adjacent dirty pages, clipping the last at EOF.
             let range = file.run
+            if NativeFiles.zfs {
+                guard filterUnchanged(i, size: file.size, start: start, range: range, bytes, &pool)
+                    else { return false }
+            }
             let base = range.lowerBound * 16
             let end = base + (file.size + 4095) / 4096
             var cursor = base

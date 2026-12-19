@@ -38,9 +38,17 @@ done
         script += f"""
 f=/mnt/data/home/.sparse-{token}
 test "$(stat -f %z "$f")" = 34359738369
+test "$(stat -f %b "$f")" -gt 0
 test "$(stat -f %b "$f")" -lt 4096
+{'test "$(stat -f %b "$f")" = "$(cat "$f.blocks")"' if args.fs == "ufs" else ""}
 test "$(tail -c 1 "$f")" = X
 echo VERIFIED-SPARSE
+"""
+    if getattr(args, "writeback", False):
+        script += f"""
+f=/mnt/data/home/.rewrite-{token}
+(dd if=/dev/zero bs=65536 count=32 status=none && printf XY) | cmp - "$f"
+echo VERIFIED-WRITEBACK
 """
     if args.editors:
         script += """
@@ -126,6 +134,8 @@ def main():
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--sparse", action="store_true",
                         help="exercise a 32 GiB hole on a smaller root filesystem")
+    parser.add_argument("--writeback", action="store_true",
+                        help="rewrite 2 MiB, verify changed pages and bound the ZFS write volume")
     parser.add_argument("--editors", action="store_true",
                         help="install Vim and Neovim, type into both and verify their saved files")
     parser.add_argument("--firefox", action="store_true",
@@ -165,6 +175,7 @@ def main():
         profile.inspect_disk = True
         profile.check_links = args.links
         profile.check_sparse = args.sparse
+        profile.check_writeback = args.writeback
         profile.check_editors = args.editors
         smoke(profile, disk, token=token, firefox=args.firefox)
         smoke(profile, disk, token=token, reopen=True, firefox=args.firefox)
