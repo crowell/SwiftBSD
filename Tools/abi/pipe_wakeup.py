@@ -58,7 +58,8 @@ def main():
     if not qemu:
         parser.error("Install the matching QEMU emulator")
     build = reference.BUILD if arm else reference.BUILD / "x86_64"
-    kernel = args.kernel or build / ("base.elf" if arm else "Full.img")
+    arm_kernel = "base-hvf.elf" if args.accel == "hvf" else "base.elf"
+    kernel = args.kernel or build / (arm_kernel if arm else "Full.img")
     if args.only != "freebsd" and not kernel.is_file():
         parser.error(f"Build {kernel} or pass --kernel")
     args.log_dir.mkdir(exist_ok=True, parents=True)
@@ -82,6 +83,8 @@ def main():
                 accel = "tcg,thread=multi" if args.accel == "tcg" else "hvf"
                 argv = reference.command(args.arch, qemu, firmware, disk, payload,
                                          accel, memory_mib=2048, cpus=cpus)
+                if not arm:
+                    argv[argv.index("-cpu") + 1] = "max,-avx,-fsgsbase"
                 reference.run(args.arch, argv, log, volume_mib=8,
                               exercise=lambda send, until: exercise(send, until, digest))
                 report(log)
@@ -93,6 +96,7 @@ def main():
                 if args.accel == "hvf" and arm:
                     argv[argv.index("-machine") + 1] = "virt,gic-version=3"
                     argv[argv.index("-cpu") + 1] = "host"
+                    argv += ["-device", "virtio-rng-device"]
                 with reference.console(argv, log) as (guest, _, send, until):
                     until(b"RETURN for /bin/sh:")
                     send("")
