@@ -8,6 +8,9 @@ struct ChildTrace {
     var signal: UInt64 = 0
     var resumeSignal = false
     var resumeEntry = false
+    // PT_SUSPEND is a debugger hold on this thread, independent of the
+    // process-wide trace stop. PT_RESUME clears it before PT_CONTINUE.
+    var suspended = false
     var executing = false
     var restoredFrame = false
     private var number: UInt64 = 0

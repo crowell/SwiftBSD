@@ -160,6 +160,16 @@ struct Credentials {
     var realGID: UInt64 { group.real }
     var savedGID: UInt64 { group.saved }
 
+    // FreeBSD permits cross-UID process visibility by default. A prison
+    // boundary and MAC label still hide a target from procctl readers.
+    func canSee(_ target: borrowing Credentials) -> Bool {
+        #if MAC_BIBA
+        return target.groups.biba.effective.dominates(groups.biba.effective)
+        #else
+        return true
+        #endif
+    }
+
     // Cross-process p_candebug for one prison without MAC or ptrace.
     // A descriptor acquired before a credential change is not sufficient.
     // Callers allow the current process separately, as FreeBSD does.

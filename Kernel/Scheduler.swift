@@ -2133,6 +2133,7 @@ struct Scheduler {
             case 75 where r.x2 & 0xffff_ffff == 10, 544 where r.x2 & 0xffff_ffff == 1:
                 result = protect(r, current: &task)
             case 544 where (2...6).contains(r.x2 & 0xffff_ffff): result = reapControl(r, &task)
+            case 544 where r.x2 & 0xffff_ffff == 14: result = aslrStatus(r, current: task)
             case 544: result = task.procctl(r)
             case 232, 234, 247:
                 result = cpuClock(r, current: task) ?? task.process.dispatch(r)
@@ -2503,6 +2504,7 @@ struct Scheduler {
                 if case .zombie = state { continue }
                 // Keep the common non-threaded path free of register copies.
                 if slots[i]!.peers == 0 {
+                    if slots[i]!.debug.suspended { continue }
                     switch state {
                     case .ready: return i
                     case .io(let reason):
@@ -3649,6 +3651,23 @@ extension Scheduler {
 // can trace the child and its followed descendants. No external attach,
 // arbitrary signal injection, memory writes or register changes.
 extension Scheduler {
+    // SwiftBSD currently loads PIE and the runtime linker at fixed bases.
+    // FreeBSD's PROC_ASLR_NOFORCE is therefore the truthful status: no
+    // per-process override and no PROC_ASLR_ACTIVE bit.
+    private func aslrStatus(_ r: UserFrame, current: Task) -> ResultCode {
+        guard r.x0 & 0xffff_ffff == 0 else { return .error(22) } // P_PID
+        let pid = r.x1 == 0 ? current.process.pid : r.x1
+        guard pid > 0 && pid <= UInt64(slots.count) else { return .error(3) }
+        if pid != current.process.pid {
+            guard let target = slots.span[Int(pid - 1)],
+                  target.process.jid == current.process.jid,
+                  current.process.credentials.canSee(target.process.credentials)
+            else { return .error(3) }
+            if case .zombie = target.state { return .error(3) }
+        }
+        return UserSpace.write(r.x3, 4) { $0.put(0, 3, width: 4) } ? .value(0) : .error(14)
+    }
+
     private mutating func traceStop(_ task: inout Task, flags: UInt64, signal: UInt16 = 5) {
         task.debug.flags = flags
         task.debug.signal = flags == 0 ? UInt64(signal) : 0
@@ -3714,12 +3733,20 @@ extension Scheduler {
             if request == 11 {
                 slots[index]?.traceMask = nil
                 slots[index]?.debug.owner = 0
+                slots[index]?.debug.suspended = false
             } else if request >= 20 {
                 slots[index]?.traceMask = mask | (request == 20 ? 2 : request == 21 ? 4 : 6)
             }
             if data != 0 { slots[index]?.debug.resumeSignal = true }
             else { slots[index]?.process.signals.traceNotice = nil }
             slots[index]?.stopped = false
+            return .value(0)
+        case 18, 19: // PT_SUSPEND and PT_RESUME are thread holds, not continues.
+            // The current cooperative trace model can represent the sole
+            // LWP's hold. Preserve EOPNOTSUPP for multi-LWP targets until
+            // each saved Thread carries a separate debugger suspension.
+            guard child.peers == 0 else { return .error(45) }
+            slots[index]?.debug.suspended = request == 18
             return .value(0)
         case 12: // PT_IO
             guard task.process.fs.sameRoot(as: child.process.fs) else { return .error(1) }

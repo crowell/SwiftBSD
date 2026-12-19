@@ -59,6 +59,11 @@ exercise(int descriptor)
     CHECK((kp.ki_flag & 0x800) && kp.ki_stat == 4); // P_TRACED, SSTOP
     CHECK(TRACE(PT_GETNUMLWPS, NULL, 0) == 1);
     CHECK(TRACE(PT_GETLWPLIST, &tid, 1) == 1 && tid > 0);
+    int aslr = 0;
+    CHECK(procctl(P_PID, child, PROC_ASLR_STATUS, &aslr) == 0);
+    CHECK((aslr & ~PROC_ASLR_ACTIVE) == PROC_ASLR_NOFORCE);
+    CHECK(TRACE(PT_SUSPEND, NULL, 0) == 0);
+    CHECK(TRACE(PT_RESUME, NULL, 0) == 0);
     CHECK(TRACE(PT_GETLWPLIST, &tid, 0) == -1 && errno == EINVAL);
     CHECK(TRACE(PT_GET_EVENT_MASK, &events, sizeof(events)) == 0 && events == PTRACE_DEFAULT);
     if (descriptor == 2) {
