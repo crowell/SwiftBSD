@@ -746,7 +746,14 @@ struct ZFSIntent {
     }
 
     func size(_ object: UInt64, base: UInt64) -> UInt64 {
+        sizeOverride(object, base: base) ?? base
+    }
+
+    // A write into a hole can leave the length unchanged. Preserve the
+    // distinction between that case and a fully committed payload.
+    func sizeOverride(_ object: UInt64, base: UInt64) -> UInt64? {
         let end = latest(object)
+        guard end != 0 else { return nil }
         return end & Self.truncated != 0 ? end & ~Self.truncated : max(end, base)
     }
 

@@ -145,6 +145,22 @@ struct ZFSTests {
         } == nil)
     }
 
+    private static func allocation() {
+        func blocks(_ value: UInt64, inBytes: Bool) -> UInt64? {
+            var data = [UInt8](repeating: 0, count: 512)
+            data[0] = 19
+            data[7] = inBytes ? 1 : 0
+            data.replaceSubrange(24..<32, with: words(value))
+            return ZFSNode(data.span, at: 0)!.allocatedBlocks
+        }
+        precondition(blocks(0, inBytes: true) == 1)
+        precondition(blocks(8, inBytes: false) == 9)
+        precondition(blocks(4096, inBytes: true) == 9)
+        precondition(blocks(4096 + 255, inBytes: true) == 9)
+        precondition(blocks(4096 + 256, inBytes: true) == 10)
+        precondition(blocks(.max, inBytes: false) == nil)
+    }
+
     private static func bootReads(_ disk: Disk, sample: [UInt8]) {
         guard var pool = disk.open() else { fatalError("boot pool not readable") }
         func load(_ n: Int, expect: Bool) -> [UInt8] {
@@ -176,6 +192,10 @@ struct ZFSTests {
         precondition(pool.info("/".utf8Span.span, read: disk.read)?.directory == true)
         precondition(pool.info("/boot".utf8Span.span, read: disk.read)?.directory == true)
         precondition(pool.info("/boot/raw".utf8Span.span, read: disk.read)?.regular == true)
+        for path in ["/boot/empty", "/boot/sparse", "/boot/data", "/boot/raw"] {
+            let file = pool.info(path.utf8Span.span, read: disk.read)!
+            print("ALLOCATION \(path) \(file.size) \(file.allocatedBlocks!)")
+        }
         var names = Set<String>()
         precondition(pool.visit(in: "/boot".utf8Span.span, read: disk.read) { name, file in
             var bytes = [UInt8]()
@@ -258,6 +278,7 @@ struct ZFSTests {
         compression()
         spaceMaps()
         bounds()
+        allocation()
         print("ZFS checksum, LZ4 and bounds checks passed")
         if CommandLine.arguments.count == 1 { return }
         precondition(CommandLine.arguments.count == 3)

@@ -5,6 +5,13 @@ struct ZFSNode {
     var type: UInt8 { raw[0] }
     var blockSize: Int { raw.span.zfs16(8) * 512 }
     var lastBlock: UInt64 { raw.span.zfs64(16) }
+    // FreeBSD's dmu_object_size_from_db rounds dn_used to 512-byte
+    // units and includes the dnode itself. We accept single-slot nodes.
+    var allocatedBlocks: UInt64? {
+        let used = raw.span.zfs64(24)
+        let sectors = raw[7] & 1 == 0 ? used : (used >> 9) + ((used >> 8) & 1)
+        return sectors < Int64.max ? sectors + 1 : nil
+    }
     var bonus: Int { 64 + Int(raw[3]) * 128 }
     var bonusSize: Int { raw.span.zfs16(10) }
 

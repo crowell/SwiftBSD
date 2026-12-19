@@ -19,6 +19,7 @@ struct ZFSFile {
     let object, size: UInt64
     fileprivate(set) var mode, uid, gid: UInt64
     let links, mtime: UInt64
+    fileprivate(set) var allocatedBlocks: UInt64?
     var regular: Bool { mode & 0o170000 == 0o100000 }
     var directory: Bool { mode & 0o170000 == 0o040000 }
     var symlink: Bool { mode & 0o170000 == 0o120000 }
@@ -288,12 +289,21 @@ struct ZFS {
         guard let node = meta.object(object, on: disk, cache: &cache, read: read),
               let file = attributes(node, object: object, read: read) else { return nil }
         if !file.regular && !file.directory { return file }
-        let (size, links) = file.directory
-            ? intent.directoryCounts(object, size: file.size, links: file.links)
-            : (intent.size(object, base: file.size), intent.links(object, base: file.links))
+        let size, links: UInt64
+        var blocks: UInt64?
+        if file.directory {
+            (size, links) = intent.directoryCounts(object, size: file.size, links: file.links)
+        } else {
+            // Log writes have no final compressed allocation until replay.
+            let pending = intent.sizeOverride(object, base: file.size)
+            size = pending ?? file.size
+            links = intent.links(object, base: file.links)
+            if pending == nil { blocks = node.allocatedBlocks }
+        }
         return adjusted(ZFSFile(object: object, size: size, mode: file.mode,
                                 uid: file.uid, gid: file.gid, links: links, mtime: file.mtime,
-                                flags: file.flags, generation: file.generation, identity: identity))
+                                allocatedBlocks: blocks, flags: file.flags,
+                                generation: file.generation, identity: identity))
     }
 
     mutating func visit(in path: Span<UInt8>, read: ZFSRead,

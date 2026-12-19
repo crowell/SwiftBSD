@@ -31,6 +31,10 @@ zfs set compression=off swiftfixture
 cp /tmp/sample boot/raw
 touch boot/empty
 cp /tmp/sample boot/a-name-long-enough-to-force-a-fat-zap-directory-on-disk
+zpool sync swiftfixture
+for file in boot/empty boot/sparse boot/data boot/raw; do
+    stat -f 'ALLOCATION /%N %z %b' "$file"
+done
 cd /
 zpool export swiftfixture
 zpool create -o cachefile=none -o ashift=9 -m none other /dev/vtbd3
@@ -62,8 +66,8 @@ def fixture(cpu, work, fetch, accel):
         with volume.open("xb") as out:
             out.truncate(128 << 20)
         argv += ["-drive", f"file={volume},if=virtio,format=raw"]
-    REFERENCE["run"](cpu, argv, CACHE / f"zfs-{cpu}.log")
-    return volumes
+    output = REFERENCE["run"](cpu, argv, CACHE / f"zfs-{cpu}.log")
+    return volumes, [line for line in output.splitlines() if line.startswith(b"ALLOCATION ")]
 
 
 def main():
@@ -74,8 +78,12 @@ def main():
     args = parser.parse_args()
     CACHE.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
-        volumes = fixture(args.cpu, Path(tmp), args.fetch, args.accel)
-        subprocess.run([ROOT / ".build/test-ZFS", *volumes], check=True)
+        volumes, expected = fixture(args.cpu, Path(tmp), args.fetch, args.accel)
+        result = subprocess.check_output([ROOT / ".build/test-ZFS", *volumes])
+        print(result.decode(), end="")
+        actual = [line for line in result.splitlines() if line.startswith(b"ALLOCATION ")]
+        if len(expected) != 4 or expected != actual:
+            raise RuntimeError(f"FreeBSD allocation mismatch: {expected!r} vs {actual!r}")
 
 
 if __name__ == "__main__":
