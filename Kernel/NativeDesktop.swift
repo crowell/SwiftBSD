@@ -12,7 +12,81 @@ enum NativeDesktop {
         var dirty = false
         var recycled = false
     }
-    nonisolated(unsafe) private static var slots = InlineArray<131072, Binding>(repeating: Binding())
+    // Preserve the existing fast path and tmpfs layout. Beyond the
+    // reserved prefix allocate one page at a time from private RAM.
+    // The same page holds the inode, its disk binding and its hash link.
+    // Frame geometry is fixed before the desktop root is attached.
+    static let inlineLimit = 131072
+    private struct Row: BitwiseCopyable {
+        var file = TemporaryFile()
+        var binding = Binding()
+        var next: UInt32 = 0
+    }
+    private struct ExtensionRows {
+        private var pages = UserSpace.SharedPages()
+        private var end = NativeDesktop.inlineLimit
+        private static var perPage: Int { 4096 / MemoryLayout<Row>.stride }
+        private func offset(_ i: Int) -> Int {
+            let n = i - NativeDesktop.inlineLimit
+            return n / Self.perPage * 4096 + (n % Self.perPage) * MemoryLayout<Row>.stride
+        }
+        mutating func reserve(_ i: Int) -> Bool {
+            if i < end { return true }
+            let needed = (i - NativeDesktop.inlineLimit) / Self.perPage + 1
+            guard pages.resize(needed) else { return false }
+            // A zeroed page is not a Swift value. Initialize each row
+            // before publishing it, including its enum discriminators.
+            while end <= i {
+                let index = end
+                end += 1
+                self[index] = Row()
+            }
+            return true
+        }
+        subscript(_ i: Int) -> Row {
+            get {
+                // firstVacant and shell setup may peek one past the last
+                // allocated row. Do not charge a page for this read.
+                if i >= end { return Row() }
+                return pages.withChunk(at: offset(i), count: MemoryLayout<Row>.size) {
+                    $0.withUnsafeBufferPointer { bytes in
+                        unsafe UnsafeRawBufferPointer(bytes).load(as: Row.self)
+                    }
+                }!
+            }
+            set {
+                precondition(i >= NativeDesktop.inlineLimit && i < end)
+                let location = offset(i)
+                let stored = withUnsafeBytes(of: newValue) { bytes in
+                    unsafe pages.writeChunk(at: location, bytes: bytes.bindMemory(to: UInt8.self).span)
+                }
+                precondition(stored)
+            }
+        }
+    }
+    nonisolated(unsafe) private static var extra = ExtensionRows()
+    static func reserve(_ i: Int) -> Bool {
+        if i < inlineLimit { return true }
+        return unsafe extra.reserve(i)
+    }
+    static func extraFile(_ i: Int) -> TemporaryFile { unsafe extra[i].file }
+    static func setExtraFile(_ i: Int, _ file: TemporaryFile) { unsafe extra[i].file = file }
+    static func extraLink(_ i: Int) -> UInt32 { unsafe extra[i].next }
+    static func setExtraLink(_ i: Int, _ link: UInt32) { unsafe extra[i].next = link }
+    private struct Bindings {
+        private var initial = InlineArray<131072, Binding>(repeating: Binding())
+        subscript(_ i: Int) -> Binding {
+            get {
+                if i < initial.count { return initial[i] }
+                return unsafe extra[i].binding
+            }
+            set {
+                if i < initial.count { initial[i] = newValue }
+                else { unsafe extra[i].binding = newValue }
+            }
+        }
+    }
+    nonisolated(unsafe) private static var slots = Bindings()
     nonisolated(unsafe) private static var data = 0
     nonisolated(unsafe) private static var shadow = 0
 
@@ -81,7 +155,7 @@ enum NativeDesktop {
         let complete = NativeFiles.visit(source, pinned: mark) { name, id in
             if parent == -4 && name.equals(".swiftbsd") { return true }
             guard let info = NativeFiles.stat(id), info.size <= DataVolume.maxFileSize,
-                  end < DataVolume.slots.upperBound else { success = false; return false }
+                  end < DataVolume.slots.upperBound, reserve(end) else { success = false; return false }
             let kind = info.mode & 0o170000
             if parent <= -7 && DataVolume.accountParent(parent) {
                 guard kind == 0o100000 && info.uid == 0 && info.gid == 0,

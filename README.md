@@ -164,7 +164,9 @@ Press Return **in the host terminal** to sync and shut down. Launch
 again to reuse installed software. Use `--online --smoke` for the live
 test on a disposable disk. A plain `--smoke` uses staged packages only.
 
-**Capacity and compatibility.** A new online desktop uses a 16 GiB
+**Capacity and compatibility.** The [native desktop](Arch/uefi/BSDINSTALL.md)
+uses the installed filesystem and grows its file table from RAM. The
+separate online snapshot desktop described here uses a 16 GiB
 sparse disk with two snapshots. Each holds about 7.9 GiB of data and
 131,040 entries including directories, the database and cached archives.
 Each nonempty file consumes at least one 64 KiB block. Check space and

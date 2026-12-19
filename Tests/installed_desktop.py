@@ -15,6 +15,39 @@ from installed_root import ROOT, SCRUB, UFS, ZFS, boot, installer
 import desktop_boot
 
 
+def populate(args, disk, work, runtime):
+    """Exercise growth past the old desktop table on an independent UFS copy."""
+    script = """set -eu
+test -c /dev/vtbd2p2
+mount /dev/vtbd2p2 /mnt
+base=/mnt/data/home/overflow
+test -d /mnt/data/home
+mkdir "$base"
+dirs=$(jot -w '%03d' 132 0)
+names=$(jot -w '%03d' 1000 0)
+for i in $dirs; do
+    dir="$base/d$i"
+    mkdir "$dir"
+    for n in $names; do : > "$dir/f$n"; done
+done
+echo swiftbsd-132000 > "$base/d131/last"
+umount /mnt
+echo CREATED-132000
+echo REFERENCE-DONE
+"""
+    payload = work / "files.tar"
+    with tarfile.open(payload, "x") as archive:
+        installer.add(archive, "run.sh", script.encode("ascii"))
+    qemu, firmware, accel = runtime
+    media = installer.reference.media(args.arch, args.fetch, work)
+    cmd = installer.reference.command(args.arch, qemu, firmware, media, payload, accel, memory_mib=3072)
+    cmd += ["-drive", f"file={disk},if=virtio,format=raw"]
+    data = installer.reference.run(args.arch, cmd, work / "populate.log", timeout=900)
+    if b"CREATED-132000" not in data.splitlines():
+        raise RuntimeError("Failed to populate the private UFS desktop")
+    print("PASS FreeBSD prepared 132,000 files under /data/home", flush=True)
+
+
 def reference(args, disk, work, runtime, token, *, after_checkpoint=False):
     # Do not run the installed payload in the reference VM. Require the
     # home marker, database and program to be ordinary files on p2.
@@ -33,6 +66,18 @@ for f in /mnt/data/home/.boot-check-{token} /mnt/data/pkgdb/local.sqlite /mnt/us
     test "$(stat -f %d "$f")" = "$(stat -f %d /mnt)"
     stat -f '%N %z %p' "$f"
 done
+"""
+    if getattr(args, "many_files", False):
+        script += f"""
+base=/mnt/data/home/overflow
+for i in $(jot -w '%03d' 132 0); do
+    set -- "$base/d$i"/f*
+    test "$#" = 1000
+done
+test "$(cat "$base/d131/last")" = swiftbsd-132000
+test "$(cat "$base/d131/new")" = "{token}"
+test "$base/d131/new" -ef "$base/d131/link"
+echo VERIFIED-MANY-FILES
 """
     if args.sparse:
         script += f"""
@@ -134,6 +179,8 @@ def main():
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--sparse", action="store_true",
                         help="exercise a 32 GiB hole on a smaller root filesystem")
+    parser.add_argument("--many-files", action="store_true",
+                        help="create 132,000 files in FreeBSD before booting the UFS desktop")
     parser.add_argument("--writeback", action="store_true",
                         help="rewrite 2 MiB, verify changed pages and bound the ZFS write volume")
     parser.add_argument("--editors", action="store_true",
@@ -145,6 +192,8 @@ def main():
                         help="reboot after stock ZFS replay, append through a hardlink and verify a second replay")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
+    if args.many_files and args.fs != "ufs":
+        parser.error("--many-files requires --fs ufs")
     if args.checkpoint and (args.fs != "zfs" or not args.links):
         parser.error("--checkpoint requires --fs zfs --links")
     if (args.firefox or args.editors) and not args.online:
@@ -171,6 +220,9 @@ def main():
         disk.chmod(0o600)
         profile = desktop_boot.options(args.arch, args.fs, qemu, firmware, disk, accel, "raw",
                                        controller=args.controller)
+        if args.many_files:
+            populate(args, disk, work, runtime)
+        profile.check_many_files = args.many_files
         profile.test_online = args.online
         profile.inspect_disk = True
         profile.check_links = args.links

@@ -57,7 +57,14 @@ struct DataVolume {
     private static var mediaSectors: UInt64 { VirtioBlock.sectors }
     #endif
     static var expanded: Bool { mediaSectors > sectors }
-    static var records: Int { expanded ? 131040 : 8192 }
+    static var records: Int {
+        #if NATIVE_DISK
+        // Budget one addressable native entry per managed frame. Slots
+        // are charged only when touched. Keep snapshot geometry fixed.
+        if NativeDesktop.active && expanded { return FrameAllocator.capacity - firstSlot }
+        #endif
+        return expanded ? 131040 : 8192
+    }
     static var blockCount: Int {
         #if NATIVE_DISK
         if NativeDesktop.active { return Int(mediaSectors / 128) }
@@ -134,6 +141,9 @@ struct DataVolume {
     private var parts = InlineArray<1024, DirectoryPart>(repeating: DirectoryPart())
 
     private mutating func invalidateDirectory(_ index: Int) {
+        #if NATIVE_DISK
+        if NativeDesktop.active { return }
+        #endif
         parts[(index - Self.slots.lowerBound) / 128].banks = 0
     }
 
@@ -152,7 +162,8 @@ struct DataVolume {
             if entry.reusable(i) { continue }
             if entry.links == 0 { stable = false }
             count += 1
-            blocks += PackagePool.count(entry.size)
+            let length = PackagePool.count(entry.size)
+            blocks = min(blocks, Int.max - length) + length
         }
         if stable { totals = (count, blocks) }
         return (count, blocks)
@@ -371,7 +382,6 @@ struct DataVolume {
                   let loaded = NativeDesktop.mount(&files) else { return false }
             end = loaded
             generation = 1
-            for i in active { store.used += PackagePool.count(files[i].size) }
             return true
         }
         #endif
@@ -498,7 +508,24 @@ struct DataVolume {
     // The complete name and parent on the inode disambiguate collisions.
     struct NameIndex {
         private var heads = InlineArray<8192, UInt32>(repeating: 0)
-        private var next = InlineArray<131072, UInt32>(repeating: 0)
+        private struct Links {
+            private var initial = InlineArray<131072, UInt32>(repeating: 0)
+            subscript(_ i: Int) -> UInt32 {
+                get {
+                    #if NATIVE_DISK
+                    if i >= initial.count { return NativeDesktop.extraLink(i) }
+                    #endif
+                    return initial[i]
+                }
+                set {
+                    #if NATIVE_DISK
+                    if i >= initial.count { NativeDesktop.setExtraLink(i, newValue); return }
+                    #endif
+                    initial[i] = newValue
+                }
+            }
+        }
+        private var next = Links()
 
         private static func bucket(_ parent: Int, _ name: Span<UInt8>) -> Int {
             var hash = UInt32(truncatingIfNeeded: parent) &* 16777619
@@ -1111,7 +1138,6 @@ struct DataVolume {
             pool.release(i, files[i].run)
             files[i].extent = -1
             files[i].size = size
-            store.used += delta
             changed(i)
             return nil
         }
@@ -1168,8 +1194,16 @@ struct DataVolume {
         return nil
     }
 
+    private var snapshotStorage: Bool {
+        #if NATIVE_DISK
+        return !NativeDesktop.active
+        #else
+        return true
+        #endif
+    }
+
     mutating func discard(_ i: Int, _ files: inout Files) {
-        if Self.expanded {
+        if Self.expanded && snapshotStorage {
             if staged == i { store.staged = nil }
             store.used -= PackagePool.count(files[i].size)
             store.forget(i)
@@ -1214,7 +1248,7 @@ struct DataVolume {
             }
         }
         if let error = pool.resize(i, size, &files, bytes) { return error }
-        store.used += delta
+        if snapshotStorage { store.used += delta }
         return nil
     }
 

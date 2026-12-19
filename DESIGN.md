@@ -177,6 +177,17 @@ followed by the writable file slots. ARM64 places the window at
 `0x68000000` and amd64 at `0x30000000`. The physical page allocator never
 owns these pages. Other profiles do not reserve this window.
 
+The [native Xfce desktop](Arch/uefi/BSDINSTALL.md) uses ordinary files
+on the root filesystem. At startup its in-memory name index is rebuilt
+from the disk. The reserved inode window contains 131,040 persistent
+slots. Additional rows hold the inode, its native binding and the name
+hash link together on private pages allocated before publication. A row
+never crosses a page boundary. Upper indices for volatile files still map
+to the inline tail. Each parent bucket's enumeration bitmap wraps after
+131,072 slots and can suggest extra candidates. The directory walk still
+checks the actual parent and name of every candidate. The volume geometry
+and on-disk formats of older snapshot desktops remain unchanged.
+
 The Xfce package profile keeps serial `SwiftBSD-pkg3` and the immutable
 sector-zero signature. Geometry selects either the old 1.5 GiB disk
 or a v7 disk of 4–64 GiB in whole GiB increments. Each half contains

@@ -70,7 +70,10 @@ struct PackageInodes {
     // Constructing the surrounding filesystem table as a temporary would
     // otherwise consume the entire kernel stack on the first filesystem call.
     private var buffer = unsafe UnsafeMutableBufferPointer<TemporaryFile>(start: nil, count: 0)
-    var count: Int { unsafe buffer.count }
+    private(set) var count = 0
+    // Persistent metadata beyond the inline window grows in private
+    // pages. Volatile slots stay in the original tail of the window.
+    private var extraCount = 0
     mutating func initialize() {
         precondition(count == 0)
         #if arch(x86_64)
@@ -81,7 +84,11 @@ struct PackageInodes {
         let expanded = DataVolume.expanded
         let start = expanded ? PackagePayload.base + UInt64(PackagePayload.size) : legacy
         let end = expanded ? PackagePayload.end : legacy + (10 << 20)
-        let n = DataVolume.fileCount
+        count = DataVolume.fileCount
+        #if NATIVE_DISK
+        extraCount = max(0, DataVolume.slots.upperBound - NativeDesktop.inlineLimit)
+        #endif
+        let n = count - extraCount
         precondition(n * MemoryLayout<TemporaryFile>.stride <= end - start)
         let p = unsafe UnsafeMutablePointer<TemporaryFile>(bitPattern: UInt(start))!
         unsafe p.initialize(repeating: TemporaryFile(), count: n)
@@ -93,12 +100,25 @@ struct PackageInodes {
         subscript(_ i: Int) -> TemporaryFile { storage[i] }
     }
     subscript(_ i: Int) -> TemporaryFile {
-        get {
+        @inline(never) get {
             precondition(i >= 0 && i < count)
+            #if NATIVE_DISK
+            if i >= NativeDesktop.inlineLimit {
+                if i < DataVolume.slots.upperBound { return NativeDesktop.extraFile(i) }
+                return unsafe buffer[i - extraCount]
+            }
+            #endif
             return unsafe buffer[i]
         }
-        set {
+        @inline(never) set {
             precondition(i >= 0 && i < count)
+            #if NATIVE_DISK
+            if i >= NativeDesktop.inlineLimit {
+                if i < DataVolume.slots.upperBound { NativeDesktop.setExtraFile(i, newValue) }
+                else { unsafe buffer[i - extraCount] = newValue }
+                return
+            }
+            #endif
             unsafe buffer[i] = newValue
         }
     }

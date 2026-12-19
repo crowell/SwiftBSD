@@ -355,6 +355,12 @@ def smoke(args, disk=None, *, token=None, reopen=False, firefox=False):
                         if args.fs == "ufs":
                             console.run(f'blocks=$(stat -f %b {sparse}) && test "$blocks" -gt 0 && '
                                         f'test "$blocks" -lt 2048 && echo "$blocks" >{sparse}.blocks')
+                    if getattr(args, "check_many_files", False):
+                        console.run('d=/data/home/overflow/d131; test "$(cat $d/last)" = swiftbsd-132000 && '
+                                    'test -f $d/f999 && test ! -s $d/f999 && test -f /data/home/overflow/d000/f000')
+                        if not reopen:
+                            console.run(f"echo {token} >$d/tmp && mv $d/tmp $d/new && ln $d/new $d/link && sync")
+                        console.run(f'test "$(cat $d/link)" = {token} && test $d/link -ef $d/new && test ! -e $d/tmp')
                     if getattr(args, "check_writeback", False):
                         target = f"/data/home/.rewrite-{token}"
                         if not reopen:

@@ -325,8 +325,8 @@ struct TemporaryFile {
     var links: Int { aliases + (name.count == 0 ? 0 : 1) }
     #if PACKAGES && XFCE
     var extent = 0
-    // Two Int32s fit in the previous single link counter. Even 131040
-    // maximum-length names occupy less than 36 MiB of dirent records.
+    // Two Int32s fit in the previous single link counter. Even a million
+    // maximum-length names occupy less than 280 MiB of dirent records.
     struct Children {
         var directories: Int32 = 0
         var bytes: Int32 = 0
@@ -1665,6 +1665,9 @@ struct Filesystem {
                 if free == nil && volume[i].name.count == 0 { free = i }
             }
             guard let i = free else { return }
+            #if NATIVE_DISK && XFCE
+            if NativeDesktop.active && !NativeDesktop.reserve(i) { return }
+            #endif
             let size = Int(info.size)
             #if XFCE
             guard reserve(i, size) == nil else { return }
@@ -1910,7 +1913,7 @@ struct Filesystem {
         }
 
         // One 64-word bitset per parent bucket. Each bit covers 32
-        // consecutive slots in the 131072-slot table. Collisions and old
+        // consecutive slots, wrapping every 131072 slots. Collisions and old
         // bits left behind by renames can only trigger extra checks. The
         // inode's parent and live name are authoritative, and scanning in
         // slot order preserves directory offsets for small read buffers.
@@ -1926,7 +1929,7 @@ struct Filesystem {
             var cursor = start
             while cursor < end {
                 let word = cursor / 2048
-                let candidates = children[bucket + word] & (UInt64.max << (cursor / 32 % 64))
+                let candidates = children[bucket + (word & 63)] & (UInt64.max << (cursor / 32 % 64))
                 if candidates == 0 { cursor = (word + 1) * 2048; continue }
                 let first = word * 2048 + candidates.trailingZeroBitCount * 32
                 if first >= end { return nil }
@@ -1978,7 +1981,7 @@ struct Filesystem {
 
         mutating func insertName(_ i: Int) {
             names.insert(i, volume.span)
-            children[Self.childIndex(volume[i].parent) + i / 2048] |= 1 << (i / 32 % 64)
+            children[Self.childIndex(volume[i].parent) + (i / 2048 & 63)] |= 1 << (i / 32 % 64)
             countDirectory(i, 1)
             // Leave unnamed but still open or mapped slots to reusable().
             while firstVacant < DataVolume.slots.upperBound && volume[firstVacant].name.count != 0 {
@@ -3820,6 +3823,9 @@ struct Filesystem {
             var entries = table.inodes(disk: disk, creating: true)
             while let i = entries.next() {
                 guard table.volume[i].reusable(i) else { continue }
+                #if NATIVE_DISK && PACKAGES && XFCE
+                if disk && NativeDesktop.active && !NativeDesktop.reserve(i) { return .error(28) }
+                #endif
                 #if PACKAGES
                 var changes = DataQuota.Changes(repeating: nil)
                 if disk && table.disk.accounting && !alias {

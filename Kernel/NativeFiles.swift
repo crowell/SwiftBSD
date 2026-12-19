@@ -47,9 +47,8 @@ enum NativeFiles {
         return (total / 512, free / 512, writable ? min(free, budget) / 512 : 0)
     }
 
-    // Logical holes take no payload blocks. The desktop accounts for file
-    // lengths in 64 KiB units across fewer than 2^17 slots. Reserving one
-    // high bit keeps the sum representable even if every slot is sparse.
+    // Logical holes take no payload blocks. Reserve a high bit so
+    // rounding up a byte count cannot overflow signed offsets.
     static var maximumFileSize: Int {
         let limit = Int.max / 2
         guard let fs = unsafe ufs else { return limit }

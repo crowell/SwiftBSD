@@ -258,9 +258,14 @@ python3 -B Tests/installed_root.py --arch arm64 --accel hvf --fs zfs SwiftBSD-ar
 
 * The kernel pins boot binaries and selected configuration in memory.
   Additional native vnode entries grow on demand from the frame allocator.
-  The desktop cache still has 131,040 file slots and a 640 MiB window
-  for resident payloads on expanded media. It streams large files and
-  evicts clean unpinned data. A single mapping must fit the window.
+  The native desktop keeps the first 131,040 persistent file slots in
+  reserved RAM. More entries grow on demand from private pages. The
+  addressable range depends on the boot memory layout, one slot per
+  managed frame less 32 reserved indices. Actual capacity also depends
+  on available memory and disk space. The legacy v7 snapshot format
+  retains its 131,040-slot table. Expanded media use a 640 MiB resident
+  payload cache. Large files can stream through it, but an individual
+  mapping must fit in the window.
 * UFS2 writes require a clean installer-labelled `SwiftBSD_RW` volume.
   The writer supports direct through triple-indirect maps, sparse files,
   growth across cylinder groups, truncation, hard links, symlinks,
@@ -294,7 +299,16 @@ home and root markers, the SQLite header and the installed ELF.
 Use `--online` for quarterly or omit it for the offline fixture.
 Add `--links` to exercise replacement, symlinks, hard links, chained moves
 and modes. Use `--sparse` to write one byte after a 32 GiB hole on the
-20 GiB disk and check its physical allocation from FreeBSD. The extended `--online --firefox` regression also asks Xfce
+20 GiB disk and check its physical allocation from FreeBSD. On UFS this
+also checks the exact 512-byte block count against SwiftBSD. Pending
+ZFS data can report a logical estimate until OpenZFS commits the log.
+Add `--writeback` to rewrite a 2 MiB file, check the final bytes and
+limit ZFS log consumption when most of the bytes are unchanged.
+For UFS, `--many-files` asks stock FreeBSD to prepare 132,000 files
+under the home directory before launching Xfce. The test creates more
+files and hard links, reboots, then checks the results from FreeBSD.
+
+The extended `--online --firefox` regression also asks Xfce
 Terminal to install Firefox, tests a browser tab after a cold boot, and
 checks the libdeflate hard links from FreeBSD. Use a disposable disk
 and allow time and space for the dependency downloads. Use
