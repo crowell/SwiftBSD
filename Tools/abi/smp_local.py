@@ -50,7 +50,8 @@ def report(log, cpus, swiftbsd):
             raise ValueError(f"missing per-CPU fastcall counts in {log}")
         for mode, row in zip(variants, fast):
             values = [int(item) for item in row.split()]
-            if len(values) != cpus or (cpus > 1 and any(n == 0 for n in values[1:])):
+            if len(values) != cpus or (cpus > 1 and mode.endswith("indirect") and
+                                      any(n <= 27000 for n in values[1:])):
                 raise ValueError(f"{mode} did not execute on each AP in {log}")
             print(f"{log.name}: {mode} per-CPU fastcalls {values}", flush=True)
     elif fast:
@@ -103,7 +104,7 @@ def main():
                 log = args.log_dir / f"smp-local-{args.arch}-{cpus}-freebsd.log"
                 accel = "tcg,thread=multi" if args.accel == "tcg" else "hvf"
                 argv = reference.command(args.arch, qemu, firmware, disk, payload,
-                                         accel, memory_mib=2048, cpus=cpus)
+                                         accel, memory_mib=4096, cpus=cpus)
                 reference.run(args.arch, argv, log, volume_mib=8,
                               exercise=lambda send, until: exercise(send, until, digest))
                 report(log, cpus, False)

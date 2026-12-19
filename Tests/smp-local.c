@@ -141,7 +141,12 @@ run(int cpus, int mode)
             printf(" %ju", (uintmax_t)(after[i] - before[i]));
         }
         putchar('\n');
-        if (cpus > 1) for (int i = 1; i < cpus; ++i) CHECK(after[i] > before[i]);
+        // Raw syscall(2) must prove the requested operation ran on every
+        // AP. A direct libc wrapper may use a user-space fast clock/CPU
+        // mechanism, so its behavioral check is separate.
+        if (cpus > 1 && (mode & 1))
+            for (int i = 1; i < cpus; ++i)
+                CHECK(after[i] - before[i] > LOOPS * 9 / 10);
     }
 }
 

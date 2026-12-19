@@ -1558,6 +1558,7 @@ struct Scheduler {
             jobs[cpu].effectiveUID = slots.span[slot]!.process.credentials.uid
             jobs[cpu].realGID = slots.span[slot]!.process.credentials.realGID
             jobs[cpu].effectiveGID = slots.span[slot]!.process.credentials.groups.effective
+            jobs[cpu].setugid = slots.span[slot]!.process.credentials.setugid
             jobs[cpu].copyoutSlot = slot
             jobs[cpu].stackBytes = slots.span[slot]!.process.memory.stack
             jobs[cpu].clockFrequency = SystemInfo.frequency
@@ -1577,6 +1578,7 @@ struct Scheduler {
         jobs[primary].effectiveUID = task.process.credentials.uid
         jobs[primary].realGID = task.process.credentials.realGID
         jobs[primary].effectiveGID = task.process.credentials.groups.effective
+        jobs[primary].setugid = task.process.credentials.setugid
         if !solo && task.peers == 0 {
             jobs[primary].copyoutSlot = activeSlot
             jobs[primary].stackBytes = task.process.memory.stack
@@ -1597,6 +1599,7 @@ struct Scheduler {
             jobs[cpu].effectiveUID = task.process.credentials.uid
             jobs[cpu].realGID = task.process.credentials.realGID
             jobs[cpu].effectiveGID = task.process.credentials.groups.effective
+            jobs[cpu].setugid = task.process.credentials.setugid
             jobs[cpu].batchTicks = batch
         }
         SMP.run(&jobs, mask: mask)

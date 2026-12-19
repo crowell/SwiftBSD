@@ -73,6 +73,9 @@ extension SMP {
         var effectiveUID: UInt64 = 0
         var realGID: UInt64 = 0
         var effectiveGID: UInt64 = 0
+        // Credentials are process-local and cannot change until all workers
+        // return to the boot CPU. sched_getcpu instead reports this worker.
+        var setugid: Bool = false
         // Only jobs with an exclusive process VM receive a copyout slot.
         // Sibling threads still return pointer syscalls to the BSP.
         var copyoutSlot: Int = -1
@@ -258,6 +261,8 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         case 25: value = unsafe job.pointee.effectiveUID
         case 43: value = unsafe job.pointee.effectiveGID
         case 47: value = unsafe job.pointee.realGID
+        case 253: value = unsafe job.pointee.setugid ? 1 : 0
+        case 581: value = cpu
         default: value = nil
         }
         if syscall && fastCalls < 1023 && withinBudget, let value {
