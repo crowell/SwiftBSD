@@ -57,6 +57,18 @@ while [ "$d" -lt 65 ]; do
 done
 """
 
+# One byte at 32 GiB must not be charged as 32 GiB of disk allocation.
+# FreeBSD tail opens a named file via Casper and receives the descriptor
+# over a Unix socket, so this also checks descriptor passing at login.
+SPARSE = """
+test "$(stat -f %z sparse)" = 34359738369
+test "$(tail -c 1 sparse)" = X
+blocks=$(stat -f %b sparse)
+test "$blocks" -gt 0
+test "$blocks" -lt 2048
+test "$blocks" = "$(cat sparse.blocks)"
+"""
+
 
 def stock(args, work, log, media, runtime, token, *, prepare):
     folder = f"/mnt/root/entries-{token}"
@@ -67,7 +79,7 @@ def stock(args, work, log, media, runtime, token, *, prepare):
         if not args.create:
             script += POPULATE
     else:
-        script += UFS + f"cd {folder}\n" + WALK
+        script += UFS + f"cd {folder}\n" + WALK + SPARSE
         script += f"""
 test "$(cat d64/f127)" = {token}
 test "$(cat d1/f1)" = reused
@@ -90,6 +102,9 @@ if [ "$phase" = write ]; then
     echo reused >d1/f1
     echo {token} >pending
     mv pending published
+    printf X | /rescue/dd of=sparse bs=1 count=1 seek=34359738368 conv=notrunc status=none
+    sync
+    stat -f %b sparse >sparse.blocks
 else
     echo persisted >cold
 fi
@@ -97,6 +112,7 @@ test "$(cat d64/f127)" = {token}
 test "$(cat d1/f1)" = reused
 test "$(cat published)" = {token}
 test ! -e pending
+{SPARSE}
 sync
 echo ENTRIES-$n-$phase-{token}
 """
