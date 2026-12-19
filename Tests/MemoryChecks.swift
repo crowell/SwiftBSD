@@ -137,6 +137,109 @@ enum MemoryChecks {
         else { Console.failure("VM worker copyout stack cleanup") }
     }
 
+    private static func workerPageCopy(initial: Int) {
+        let base = AnonymousMemory.lowerBound + 8 * 4096
+        let page: UInt64 = 4096
+        let edge = base + page - 512
+        let stack = UInt64(InitialStack.maximumBytes)
+        var source = InlineArray<1024, UInt8>(repeating: 0)
+        for i in 0..<source.count { source[i] = UInt8(truncatingIfNeeded: i) }
+        var output = InlineArray<1024, UInt8>(repeating: 0xa5)
+        guard UserSpace.populate(base, 2 * page, 3),
+              UserSpace.write(edge, 1024, { bytes in
+                  for i in 0..<bytes.count { bytes[i] = 0x55 }
+              }),
+              UserSpace.workerWritePrivatePage(0, stackBytes: stack, at: edge,
+                                               from: source.span)
+        else { Console.failure("VM worker page setup") }
+        let copied: Bool
+        do {
+            var bytes = output.mutableSpan
+            copied = UserSpace.workerReadPrivatePage(0, stackBytes: stack, at: edge,
+                                                     into: &bytes)
+        }
+        guard copied else { Console.failure("VM worker page copyin") }
+        for i in 0..<source.count where output[i] != source[i] {
+            Console.failure("VM worker page contents")
+        }
+
+        // The second page must be valid before either half of copyout or
+        // copyin can change the first half. A protected page is a fallback
+        // to the BSP's ordinary fault/protection path.
+        let replacement = InlineArray<1024, UInt8>(repeating: 0xee)
+        guard UserSpace.change(base + page, page, 0),
+              !UserSpace.workerWritePrivatePage(0, stackBytes: stack, at: edge,
+                                                from: replacement.span),
+              UserSpace.read(edge, 512, { bytes in
+                  for i in 0..<bytes.count where bytes[i] != source[i] { return false }
+                  return true
+              }) == true
+        else { Console.failure("VM worker page partial copyout") }
+        var rejected = InlineArray<1024, UInt8>(repeating: 0xa5)
+        let failed: Bool
+        do {
+            var bytes = rejected.mutableSpan
+            failed = !UserSpace.workerReadPrivatePage(0, stackBytes: stack, at: edge,
+                                                      into: &bytes)
+        }
+        guard failed else { Console.failure("VM worker page protected copyin") }
+        for i in 0..<rejected.count where rejected[i] != 0xa5 {
+            Console.failure("VM worker page partial copyin")
+        }
+
+        // The page-sized API must reject one extra byte before visiting any
+        // leaf. The smaller legacy helper retains its 256-byte contract.
+        guard UserSpace.change(base + page, page, 3) else {
+            Console.failure("VM worker page restore")
+        }
+        var tooLarge = InlineArray<4097, UInt8>(repeating: 0x7d)
+        let oversizedRead: Bool
+        do {
+            var bytes = tooLarge.mutableSpan
+            oversizedRead = !UserSpace.workerReadPrivatePage(0, stackBytes: stack,
+                                                            at: base, into: &bytes)
+        }
+        guard oversizedRead,
+              !UserSpace.workerWritePrivatePage(0, stackBytes: stack, at: base,
+                                                from: tooLarge.span),
+              UserSpace.change(base, 2 * page, nil),
+              UserSpace.availableFrames == initial
+        else { Console.failure("VM worker page bounds or cleanup") }
+        for i in 0..<tooLarge.count where tooLarge[i] != 0x7d {
+            Console.failure("VM worker oversized copyin mutated output")
+        }
+
+        // A reserved anonymous page still backed by the global zero page
+        // needs the BSP's normal demand-zero fault before either worker API
+        // can read or write its physical frame.
+        guard UserSpace.populate(base, page, 3) else { Console.failure("VM worker zero setup") }
+        var one = InlineArray<1, UInt8>(repeating: 0xa5)
+        let pendingRead: Bool
+        do {
+            var bytes = one.mutableSpan
+            pendingRead = UserSpace.workerReadPrivatePage(0, stackBytes: stack,
+                                                         at: base, into: &bytes)
+        }
+        guard !pendingRead, one[0] == 0xa5,
+              !UserSpace.workerWritePrivatePage(0, stackBytes: stack, at: base,
+                                                from: replacement.span.extracting(0..<1)),
+              UserSpace.read(base, 1, { $0[0] }) == 0
+        else { Console.failure("VM worker pending zero fallback") }
+        let residentRead: Bool
+        do {
+            var bytes = one.mutableSpan
+            residentRead = UserSpace.workerReadPrivatePage(0, stackBytes: stack,
+                                                          at: base, into: &bytes)
+        }
+        guard residentRead, one[0] == 0,
+              UserSpace.workerWritePrivatePage(0, stackBytes: stack, at: base,
+                                               from: replacement.span.extracting(0..<1)),
+              UserSpace.read(base, 1, { $0[0] }) == 0xee,
+              UserSpace.change(base, page, nil),
+              UserSpace.availableFrames == initial
+        else { Console.failure("VM worker resident zero page") }
+    }
+
     private static func residency(initial: Int) {
         let base = AnonymousMemory.highStart
         let page: UInt64 = 4096
@@ -642,6 +745,7 @@ enum MemoryChecks {
         #if PACKAGES
         workerCopyin(initial: initial)
         workerCopyout(initial: initial)
+        workerPageCopy(initial: initial)
         residency(initial: initial)
         sharedObject(initial: initial)
         library(initial: initial)

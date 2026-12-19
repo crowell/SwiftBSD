@@ -1136,6 +1136,57 @@ enum UserSpace {
         return physical
     }
 
+    // This range is usable only while the BSP holds the same joined SMP
+    // round that prepared the worker's page tables. In particular, no VM
+    // mutation, frame release, fork or process-slot reuse may run during a
+    // worker copy. Future independent kernel entry must acquire a VM lease
+    // before using this translation.
+    private static func workerPrivateRange(_ index: Int, stackBytes: UInt64,
+                                           at address: UInt64, count: Int) -> (UInt64, Bool)? {
+        guard index >= 0 && index < pidMax, count >= 0 && count <= Int(page),
+              address >= AnonymousMemory.lowerBound, address < stackTop,
+              UInt64(count) <= stackTop - address,
+              stackBytes >= UInt64(InitialStack.maximumBytes),
+              stackBytes <= ProcessResources.maximumStack,
+              stackBytes <= stackTop - trampoline else { return nil }
+        let table = base(index)
+        guard hasTables(table) else { return nil }
+        return (table, address >= stackTop - stackBytes)
+    }
+
+    // One page of private input, even when it straddles two physical pages.
+    // No pointer or frame escapes the joined worker round. Larger and shared
+    // buffers must use the BSP until there is an independently pinned VM view.
+    static func workerReadPrivatePage(_ index: Int, stackBytes: UInt64,
+                                      at address: UInt64,
+                                      into output: inout MutableSpan<UInt8>) -> Bool {
+        let count = output.count
+        guard let (table, stack) = workerPrivateRange(index, stackBytes: stackBytes,
+                                                       at: address, count: count) else { return false }
+        // A zero-byte read succeeds for a bounded user address without
+        // touching its leaf or the destination, even if that page is absent.
+        // The caller must keep the SMP round held through both passes below:
+        // otherwise a second-page fault could leave a partial result.
+        var offset = 0
+        // Validate the entire range before exposing even the first byte.
+        while offset < count {
+            let va = address + UInt64(offset)
+            guard workerReadableFrame(table, va, stack: stack) != nil else { return false }
+            offset += min(count - offset, Int(page - (va & mask)))
+        }
+        offset = 0
+        while offset < count {
+            let va = address + UInt64(offset)
+            let length = min(count - offset, Int(page - (va & mask)))
+            guard let physical = workerReadableFrame(table, va, stack: stack) else { return false }
+            RAM.read(physical + (va & mask), length) { bytes in
+                for i in 0..<length { output[offset + i] = bytes[i] }
+            }
+            offset += length
+        }
+        return true
+    }
+
     static func workerReadPrivate(_ index: Int, stackBytes: UInt64, at address: UInt64,
                                   count: Int, into output: inout InlineArray<256, UInt8>) -> Bool {
         guard index >= 0 && index < pidMax, count >= 0 && count <= output.count,
@@ -1175,6 +1226,31 @@ enum UserSpace {
     // The BSP holds the round through the preflight and copy, so a rejected
     // second page never leaves a partially written first page. COW, shared,
     // file-backed and pending-zero pages use the ordinary BSP copyout path.
+    static func workerWritePrivatePage(_ index: Int, stackBytes: UInt64, at address: UInt64,
+                                       from input: Span<UInt8>) -> Bool {
+        let count = input.count
+        guard let (table, stack) = workerPrivateRange(index, stackBytes: stackBytes,
+                                                       at: address, count: count) else { return false }
+        // Zero bytes succeed at a bounded address without touching a leaf.
+        var offset = 0
+        while offset < count {
+            let va = address + UInt64(offset)
+            guard workerWritableFrame(table, va, stack: stack) != nil else { return false }
+            offset += min(count - offset, Int(page - (va & mask)))
+        }
+        offset = 0
+        while offset < count {
+            let va = address + UInt64(offset)
+            let length = min(count - offset, Int(page - (va & mask)))
+            guard let physical = workerWritableFrame(table, va, stack: stack) else { return false }
+            RAM.edit(physical + (va & mask), length) { bytes in
+                for i in 0..<length { bytes[i] = input[offset + i] }
+            }
+            offset += length
+        }
+        return true
+    }
+
     static func workerWritePrivate(_ index: Int, stackBytes: UInt64, at address: UInt64,
                                    from input: Span<UInt8>) -> Bool {
         let count = input.count
