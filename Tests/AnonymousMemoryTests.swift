@@ -27,9 +27,11 @@ struct AnonymousMemoryTests {
     static func main() {
         var arena = AnonymousMemory()
         func map(_ bytes: UInt64, hint: UInt64 = 0, prot: UInt64 = 3,
-                 flags: UInt64 = 0x1002, fd: UInt64 = .max, offset: UInt64 = 0) -> UInt64? {
+                 flags: UInt64 = 0x1002, fd: UInt64 = .max, offset: UInt64 = 0,
+                 stack: Bool = false) -> UInt64? {
             guard let start = arena.allocate(hint: hint, length: bytes, protection: prot,
-                                             flags: flags, descriptor: fd, offset: offset) else { return nil }
+                                             flags: flags, descriptor: fd, offset: offset,
+                                             stack: stack) else { return nil }
             precondition(arena.error == 0)
             UserSpace.mark(start, bytes, mapped: true)
             return start
@@ -61,6 +63,20 @@ struct AnonymousMemoryTests {
 
         let base = AnonymousMemory.lowerBound
         let size = AnonymousMemory.upperBound - base
+        UserSpace.mark(base, size, mapped: false)
+        arena = AnonymousMemory()
+        // libthr allocates 2 MiB plus the low guard page. A hint in the
+        // reserved main stack area is advisory, and a live guard or stack
+        // must remain mapped when placement falls back below it.
+        let top = AnonymousMemory.upperBound
+        let length: UInt64 = 0x201000
+        precondition(map(length, hint: 0x7dfe000, stack: true) == top - length)
+        precondition(map(length, hint: 0x7bfd000, stack: true) == top - 2 * length)
+        precondition(map(1) == base)
+        let requested = base + 0x300000
+        precondition(map(length, hint: requested, stack: true) == requested)
+        precondition(map(8192, hint: requested, flags: 0x1000_1002, stack: true) == requested - 65536)
+        precondition(map(1, hint: base, stack: true) == base + 4096)
         UserSpace.mark(base, size, mapped: false)
         arena = AnonymousMemory()
         precondition(map(4096, prot: 1, flags: 0x2000) == nil && arena.error == 22)

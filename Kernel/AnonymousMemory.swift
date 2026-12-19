@@ -115,7 +115,7 @@ struct AnonymousMemory {
 
     mutating func allocate(hint: UInt64, length: UInt64, protection: UInt64,
                            flags: UInt64, descriptor: UInt64, offset: UInt64,
-                           extended: Bool = false) -> UInt64? {
+                           extended: Bool = false, stack: Bool = false) -> UInt64? {
         error = 22 // EINVAL
         guard UserPage.allows(protection, alias: 0),
               descriptor == 0xffff_ffff || descriptor == .max, offset == 0,
@@ -149,6 +149,30 @@ struct AnonymousMemory {
         guard length <= upper - lower else { return nil }
         let size = (length + pageMask) & ~pageMask
         let last = upper - size
+        // libthr hints successively lower stack bases beneath the main
+        // thread. Its first hints can land in the reserved trampoline gap.
+        // Search down from the nearest usable address without moving the
+        // next-fit cursor used by heaps and libraries. Hints are advisory.
+        if stack && !exclusive && !extended && hint >= lower {
+            #if XFCE || NATIVE_DISK
+            let ceiling = hint < Self.highStart ? UserSpace.trampoline : 0
+            #else
+            let ceiling = upper
+            #endif
+            if ceiling >= lower + size {
+                var start = min(hint, ceiling - size) & ~mask
+                while start >= lower {
+                    var end = start + size
+                    while end > start && !UserSpace.occupied(end - 4096) { end -= 4096 }
+                    if end == start { error = 0; return start }
+                    // The occupied page is the highest possible end of
+                    // the next candidate interval.
+                    let limit = end - 4096
+                    if limit < lower + size { break }
+                    start = (limit - size) & ~mask
+                }
+            }
+        }
         func find(from first: UInt64, through limit: UInt64) -> UInt64? {
             var start = (first + mask) & ~mask
             while start <= limit {

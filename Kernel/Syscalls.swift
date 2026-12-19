@@ -425,7 +425,7 @@ struct Process {
         func place(_ memory: inout AnonymousMemory, _ extended: Bool) -> UInt64? {
             guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: prot,
                                            flags: guardOnly ? flags : options, descriptor: fd,
-                                           offset: r.x5, extended: extended) else { return nil }
+                                           offset: r.x5, extended: extended, stack: mode & 0x400 != 0) else { return nil }
             #if XFCE && PACKAGES
             if extended {
                 return UserSpace.installExtended(va, r.x1, prot, guardOnly: guardOnly) ? va : nil
