@@ -34,10 +34,14 @@ def timings(data, cpus):
         raise RuntimeError("Missing or invalid GENERIC pipe timing")
     if b"smp shared offset passed" not in data.splitlines():
         raise RuntimeError("Incomplete GENERIC shared offset probe")
-    mutable = re.findall(rb"^smp mutable workers=(\d+) rounds=128 elapsed-us=(\d+)$", data, re.M)
-    if len(mutable) != 1 or int(mutable[0][0]) != cpus or not int(mutable[0][1]):
-        raise RuntimeError("Missing or invalid GENERIC mutable file timing")
-    return [(int(cpu), int(t)) for cpu, t in files], int(pipe[0]), int(mutable[0][1])
+    parallel = {}
+    for kind in ("mutable", "rings"):
+        prefix = f"smp {kind} workers={cpus} rounds=128 elapsed-us=".encode()
+        matches = re.findall(rb"^" + prefix + rb"(\d+)$", data, re.M)
+        if len(matches) != 1 or not int(matches[0]):
+            raise RuntimeError(f"Missing or invalid GENERIC {kind} timing")
+        parallel[kind] = int(matches[0])
+    return [(int(cpu), int(t)) for cpu, t in files], int(pipe[0]), parallel
 
 
 def main():
@@ -81,11 +85,12 @@ def main():
             raise RuntimeError("Incomplete file dispatch probe")
         if f"smp pipe dispatch cpu={args.cpus-1} counters=0 passed".encode() not in data.splitlines():
             raise RuntimeError("Incomplete GENERIC pipe dispatch probe")
-        files, pipe, mutable = timings(data, args.cpus)
+        files, pipe, parallel = timings(data, args.cpus)
         for cpu, ns in files:
             print(f"smp file loop cpu={cpu} rounds=64 mean-ns={ns}")
         print(f"smp pipe roundtrip rounds=128 mean-ns={pipe}")
-        print(f"smp mutable workers={args.cpus} rounds=128 elapsed-us={mutable}")
+        for kind, duration in parallel.items():
+            print(f"smp {kind} workers={args.cpus} rounds=128 elapsed-us={duration}")
         print(f"{args.arch} cpus={args.cpus} smp elapsed-us={elapsed(data, args.cpus)}")
         return 0
 

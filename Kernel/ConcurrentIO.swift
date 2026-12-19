@@ -78,15 +78,18 @@ extension SMP {
         return body()
     }
 
-    // No collision between unrelated inode numbers. The metadata lock
-    // serializes both transitions. A conflicting operation can always
-    // redispatch exclusively without having changed an offset or any bytes.
-    private nonisolated(unsafe) static var owners = InlineArray<4, Int>(repeating: -1)
+    // The metadata ticket serializes both transitions. A conflicting
+    // operation redispatches before changing offsets or queue state.
+    enum Object: Equatable {
+        case inode(Int)
+        case pair(Int)
+    }
+    private nonisolated(unsafe) static var owners = InlineArray<4, Object?>(repeating: nil)
 
-    static func claimInode(_ index: Int, cpu: Int) -> Bool {
-        precondition(unsafe owners[cpu] == -1)
-        for i in 0..<4 where unsafe owners[i] == index { return false }
-        unsafe owners[cpu] = index
+    static func claim(_ object: Object, cpu: Int) -> Bool {
+        precondition(unsafe owners[cpu] == nil)
+        for i in 0..<4 where unsafe owners[i] == object { return false }
+        unsafe owners[cpu] = object
         return true
     }
 
@@ -114,9 +117,9 @@ extension SMP {
     }
     #endif
 
-    static func releaseInode(_ index: Int, cpu: Int) {
-        precondition(unsafe owners[cpu] == index)
-        unsafe owners[cpu] = -1
+    static func release(_ object: Object, cpu: Int) {
+        precondition(unsafe owners[cpu] == object)
+        unsafe owners[cpu] = nil
     }
 }
 

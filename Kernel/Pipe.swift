@@ -92,14 +92,75 @@ enum Pipes {
     private static var table = Table(repeating: Endpoint())
     #endif
 
-    // Giant serializes pipe operations and the insertion of waiters.
-    // No interrupt handler accesses this table. Never suspend inside access.
-    private static func access<T>(_ body: (inout Table) -> T) -> T {
+    #if hasFeature(Embedded)
+    // Pair indices stay valid until all CPUs have joined. Exclusive
+    // dispatch may borrow the table. Shared handlers claim both endpoints
+    // under one pair number and borrow just their own queue.
+    private nonisolated(unsafe) static var live: UnsafeMutableBufferPointer<Endpoint>?
+
+    static func pin(_ body: () -> Void) {
+        var bytes = unsafe table.mutableSpan
+        bytes.withUnsafeMutableBufferPointer { buffer in
+            unsafe live = buffer
+            defer { unsafe live = nil }
+            body()
+        }
+    }
+
+    static func transfer(_ index: Int, vm: Int, writing: Bool, address: UInt64, count: Int) -> UInt64? {
+        let endpoints = unsafe live!
+        let peer = index ^ 1
+        // Datagram boundaries, EOF, partial writes and blocked continuations
+        // use the existing handlers. Never commit a prefix before fallback.
+        guard count > 0, unsafe endpoints[peer].references > 0,
+              !(unsafe endpoints[index].datagram), !(unsafe endpoints[index].seqpacket),
+              !(unsafe endpoints[index].sendingFile), !(unsafe endpoints[index].sendClosed),
+              !(unsafe endpoints[peer].receiveClosed) else { return nil }
+        let target = writing ? peer : index
+        let used = unsafe endpoints[target].used
+        let capacity = unsafe endpoints[target].ringSize
+        let head = unsafe endpoints[target].head
+        if writing {
+            guard unsafe endpoints[target].space >= count else { return nil }
+            let start = (head + used) % capacity
+            let first = min(count, capacity - start)
+            guard UserSpace.residentInput(vm, address, count, { data in
+                func store(_ ring: inout QueueBytes) {
+                    var bytes = ring.mutableSpan
+                    UserSpace.copy(data.extracting(0..<first), into: &bytes, at: start)
+                    if first < count { UserSpace.copy(data.extracting(first..<count), into: &bytes) }
+                }
+                unsafe store(&endpoints[target].bytes)
+            }) else { return nil }
+            unsafe endpoints[target].used += count
+            unsafe endpoints[target].arrivals &+= 1
+            return UInt64(count)
+        }
+        let n = min(count, used)
+        let first = min(n, capacity - head)
+        guard n > 0, UserSpace.residentOutput(vm, address, n, { output in
+            let data = unsafe endpoints[target].bytes.span
+            UserSpace.copy(data.extracting(head..<(head + first)), into: &output)
+            if first < n { UserSpace.copy(data.extracting(0..<(n - first)), into: &output, at: first) }
+        }) else { return nil }
+        unsafe endpoints[target].head = (head + n) % capacity
+        unsafe endpoints[target].used -= n
+        unsafe endpoints[target].drains &+= 1
+        return UInt64(n)
+    }
+    #endif
+
+    private static func access<T>(_ body: (inout MutableSpan<Endpoint>) -> T) -> T {
         #if hasFeature(Embedded)
-        unsafe body(&table)
+        if let buffer = unsafe live {
+            var span = unsafe buffer.mutableSpan
+            return body(&span)
+        }
+        var span = unsafe table.mutableSpan
         #else
-        body(&table)
+        var span = table.mutableSpan
         #endif
+        return body(&span)
     }
 
     static func allocate(socket: Bool = false, seqpacket: Bool = false, datagram: Bool = false) -> (Int, Int)? {

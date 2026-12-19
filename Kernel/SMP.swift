@@ -83,6 +83,25 @@ private func probeCPU(_ cpu: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> U
 }
 
 extension SMP {
+    // Keep the descriptor dispatch set and counter layout together.
+    enum FileCall: UInt64 {
+        case read = 3, write = 4, pread = 475, pwrite = 476
+        case seek = 478, stat = 551, flags = 92
+
+        var index: Int {
+            switch self {
+            case .read: 0
+            case .write: 1
+            case .pread: 2
+            case .pwrite: 3
+            case .seek: 4
+            case .stat: 5
+            case .flags: 6
+            }
+        }
+        static let calls: InlineArray<7, FileCall> = [.read, .write, .pread, .pwrite, .seek, .stat, .flags]
+    }
+
     struct Job {
         var identity: Identity?
         var frame = UserFrame()
@@ -133,7 +152,7 @@ extension SMP {
         var ticks: UInt64 = 0
         var systemTicks: UInt64 = 0
         var runtime: UInt64 = 0
-        var transfers = InlineArray<4, UInt64>(repeating: 0)
+        var transfers = InlineArray<7, UInt64>(repeating: 0)
         var ioCalls: UInt64 = 0
         var fastCalls: UInt64 = 0
         var trapCPU: UInt8 = .max
@@ -253,17 +272,26 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
            unsafe job.pointee.copyoutSlot >= 0,
            unsafe fastSequentialRead(job, entry, number) { continue }
         #endif
-        if syscall && fastCalls < 1023 && withinBudget && entry == number &&
-           (number == 3 || number == 4 || number == 475 || number == 476),
-           unsafe job.pointee.runtime != 0,
-           let bytes = unsafe Scheduler.concurrentIO(job.pointee.runtime, identity: job.pointee.identity!,
-                                                     vm: job.pointee.vmSlot, cpu: Int(cpu),
-                                                     frame: job.pointee.frame) {
-            let index = number < 5 ? Int(number) - 3 : Int(number) - 473
-            unsafe job.pointee.transfers[index] &+= 1
-            unsafe job.pointee.ioCalls &+= 1
-            unsafe ResultCode.value(bytes).apply(to: &job.pointee.frame)
-            continue
+        if syscall && fastCalls < 1023 && withinBudget, let call = SMP.FileCall(rawValue: number),
+           unsafe job.pointee.runtime != 0 {
+            var frame = unsafe job.pointee.frame
+            if entry != number {
+                // All these ABIs have at most four arguments. Keep the
+                // original trap intact if full dispatch needs to retry.
+                frame.x8 = number
+                frame.x0 = frame.x1
+                frame.x1 = frame.x2
+                frame.x2 = frame.x3
+                frame.x3 = frame.x4
+            }
+            if let value = unsafe Scheduler.concurrentIO(job.pointee.runtime, identity: job.pointee.identity!,
+                                                         vm: job.pointee.vmSlot, cpu: Int(cpu), frame: frame) {
+                unsafe job.pointee.transfers[call.index] &+= 1
+                unsafe job.pointee.ioCalls &+= 1
+                unsafe job.pointee.frame.x8 = number
+                unsafe ResultCode.value(value).apply(to: &job.pointee.frame)
+                continue
+            }
         }
         // Realtime queries can run on the caller's CPU using a complete
         // snapshot of the guest clock mapping. The immutable mapping also

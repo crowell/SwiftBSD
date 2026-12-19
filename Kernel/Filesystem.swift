@@ -5585,25 +5585,65 @@ struct Filesystem {
         let inode, offset, payload, count: Int
     }
 
+    private func concurrentMetadata(_ r: UserFrame, cpu: Int, vm: Int, handle: Descriptor) -> UInt64? {
+        let slot = handle.slot
+        if r.x8 == 551 {
+            let fields: Node.StatFields? = SMP.metadata {
+                guard let file = Table.file(slot), case .temporary(let i) = file.node,
+                      !Table.onDisk(i), file.fifo == nil, SMP.claim(.inode(i), cpu: cpu) else { return nil }
+                defer { SMP.release(.inode(i), cpu: cpu) }
+                #if MAC_BIBA
+                guard file.node.biba.dominates(groups.biba.effective) else { return nil }
+                #endif
+                return file.node.statFields()
+            }
+            guard let fields else { return nil }
+            return UserSpace.residentOutput(vm, r.x1, 224) { fields.encode(into: &$0) } ? 0 : nil
+        }
+        return SMP.metadata {
+            guard let file = Table.file(slot), case .temporary(let i) = file.node,
+                  !Table.onDisk(i), !file.pathOnly, file.fifo == nil else { return nil }
+            if r.x8 == 92 {
+                if r.x1 == 1 { return (handle.closeOnExec ? 1 : 0) | (handle.closeOnFork ? 4 : 0) }
+                return r.x1 == 3 ? UInt64(file.flags) : nil
+            }
+            guard r.x8 == 478, r.x2 <= 2, SMP.claim(.inode(i), cpu: cpu) else { return nil }
+            defer { SMP.release(.inode(i), cpu: cpu) }
+            guard let next = Self.seekOffset(file, r) else { return nil }
+            Table.access { $0.files[slot]!.offset = next }
+            return UInt64(next)
+        }
+    }
+
     // The directory read grant keeps the descriptor and open description
     // alive. Resolve the actual flags and offset at entry, including dup and
     // fork aliases. Contention or a possible fault goes to ordinary dispatch
     // with no changes to file state or user memory.
-    func concurrentIO(_ r: UserFrame, cpu: Int, vm: Int) -> UInt64? {
+    func concurrentIO(_ r: UserFrame, cpu: Int, vm: Int, allowChannels: Bool) -> UInt64? {
         #if STORAGE && !PACKAGES
         return nil
         #else
-        guard r.x0 < descriptors.count, let descriptor = descriptors[Int(r.x0)],
-              r.x2 > 0 && r.x2 <= Int.max, fileGroup == 0 else { return nil }
+        guard r.x0 < descriptors.count, let descriptor = descriptors[Int(r.x0)], fileGroup == 0 else { return nil }
+        if r.x8 == 478 || r.x8 == 551 || r.x8 == 92 {
+            return concurrentMetadata(r, cpu: cpu, vm: vm, handle: descriptor)
+        }
+        guard r.x2 > 0 && r.x2 <= Int.max else { return nil }
         let slot = descriptor.slot
         let writing = r.x8 == 4 || r.x8 == 476
         let positioned = r.x8 == 475 || r.x8 == 476
+        var channel: Int?
         let transfer: Transfer? = SMP.metadata {
             Table.access { table -> Transfer? in
-                guard let file = table.files[slot], case .temporary(let i) = file.node,
-                      file.fifo == nil, !file.pathOnly, !Table.onDisk(i),
-                      table.notify.active == 0, !table.volume[i].isDirectory,
+                guard let file = table.files[slot], file.fifo == nil, !file.pathOnly,
                       writing ? file.flags & 3 != 0 : file.readable else { return nil }
+                if case .channel(let i, _, _) = file.node {
+                    if allowChannels && !positioned && SMP.claim(.pair(i >> 1), cpu: cpu) {
+                        channel = i
+                    }
+                    return nil
+                }
+                guard case .temporary(let i) = file.node, !Table.onDisk(i),
+                      table.notify.active == 0, !table.volume[i].isDirectory else { return nil }
                 let size = table.volume[i].size
                 guard size <= Table.volatileCapacity, !positioned || r.x3 <= Int.max else { return nil }
                 #if PACKAGES
@@ -5623,9 +5663,13 @@ struct Filesystem {
                     guard start + count <= size else { return nil }
                     #endif
                 }
-                guard SMP.claimInode(i, cpu: cpu) else { return nil }
+                guard SMP.claim(.inode(i), cpu: cpu) else { return nil }
                 return Transfer(inode: i, offset: start, payload: table.payloadOffset(i) + start, count: count)
             }
+        }
+        if let channel {
+            defer { SMP.metadata { SMP.release(.pair(channel >> 1), cpu: cpu) } }
+            return Pipes.transfer(channel, vm: vm, writing: writing, address: r.x1, count: Int(r.x2))
         }
         guard let t = transfer else { return nil }
         #if SINGLE_USER && !MULTIUSER
@@ -5637,7 +5681,7 @@ struct Filesystem {
         let end = clock_ticks()
         #endif
         return SMP.metadata {
-            defer { SMP.releaseInode(t.inode, cpu: cpu) }
+            defer { SMP.release(.inode(t.inode), cpu: cpu) }
             guard copied else { return nil }
             Table.access { table in
                 if !positioned { table.files[slot]!.offset = t.offset + t.count }
@@ -5756,6 +5800,12 @@ struct Filesystem {
         if shared && total > 0 { Table.access { $0.files[slot]?.offset = file.offset } }
         if let error { return .error(error) }
         return .value(total)
+    }
+
+    private static func seekOffset(_ file: File, _ r: UserFrame) -> Int? {
+        let start = r.x2 == 0 ? 0 : r.x2 == 1 ? file.offset : Int(file.node.size)
+        let (next, overflow) = start.addingReportingOverflow(Int(truncatingIfNeeded: r.x1))
+        return !overflow && next >= 0 ? next : nil
     }
 
     private static func write(_ file: File, _ r: UserFrame, limit: inout FileSizeLimit) -> (ResultCode, Int) {
@@ -8204,9 +8254,7 @@ struct Filesystem {
             case 478: // lseek
                 guard !file.stream else { return .error(29) }
                 guard r.x2 <= 2 else { return .error(22) }
-                let start = r.x2 == 0 ? 0 : r.x2 == 1 ? file.offset : Int(file.node.size)
-                let (next, overflow) = start.addingReportingOverflow(Int(truncatingIfNeeded: r.x1))
-                guard !overflow, next >= 0 else { return .error(22) }
+                guard let next = Self.seekOffset(file, r) else { return .error(22) }
                 if case .shm = file.node, next > file.node.size { return .error(22) }
                 Table.access { $0.files[handle.slot]?.offset = next }
                 return .value(UInt64(next))

@@ -1797,8 +1797,8 @@ struct Scheduler {
         task.cpu.usage.charge(until: job.stop, ticks: job.ticks &+ job.systemTicks, hz: SystemInfo.frequency)
         unsafe SystemInfo.accounting.user(job.ticks, on: Int(cpu), nice: task.process.resources.nice > 0)
         unsafe SystemInfo.accounting.system(job.systemTicks, on: Int(cpu))
-        for i in 0..<4 where job.transfers[i] != 0 {
-            let number = i < 2 ? 3 + i : 473 + i
+        for i in 0..<job.transfers.count where job.transfers[i] != 0 {
+            let number = Int(SMP.FileCall.calls[i].rawValue)
             unsafe TopMemory.events.dispatched[Int(cpu)][number] &+= job.transfers[i]
             unsafe TopMemory.events.syscalls &+= job.transfers[i]
         }
@@ -2995,7 +2995,8 @@ struct Scheduler {
         if entry.task.process.fs.capabilityMode || entry.task.process.fs.hasLimits,
            entry.task.process.fs.capabilityDenial(frame, pid: entry.task.process.pid) != nil { return nil }
         guard !ThreadHandle.observesRegularFile() else { return nil }
-        return entry.task.process.fs.concurrentIO(frame, cpu: cpu, vm: vm)
+        return entry.task.process.fs.concurrentIO(frame, cpu: cpu, vm: vm,
+                                                   allowChannels: !ThreadHandle.hasWaiters)
     }
 
     private mutating func parallel(_ queues: inout ProcessSlots<AsyncIO>,
@@ -3331,7 +3332,7 @@ struct Scheduler {
         slots[active]?.task.isReaper = true
         slots[active]?.task.subtree = process.pid
         if SMP.userCount > 1 {
-            parallel(&queues, &environment)
+            Pipes.pin { parallel(&queues, &environment) }
         } else {
             var job = SMP.Job()
             while true {

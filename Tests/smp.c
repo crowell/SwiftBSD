@@ -4,6 +4,7 @@
 #include <sys/capsicum.h>
 #include <sys/cpuset.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/thr.h>
 #include <sys/wait.h>
@@ -414,8 +415,46 @@ mutable_worker(unsigned cpu)
     }
     CHECK(clock_gettime(CLOCK_MONOTONIC, &ended[cpu]) == 0);
     CHECK(lseek(fd, 0, SEEK_CUR) == io_size);
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0 && st.st_size == io_size && S_ISREG(st.st_mode));
+    CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR);
+    CHECK(fcntl(fd, F_GETFD) == 0);
+    CHECK(syscall(SYS_lseek, fd, (off_t)-1, SEEK_END) == io_size - 1);
+    CHECK(read(fd, dst[cpu], 1) == 1 && dst[cpu][0] == src[cpu][io_size - 1]);
     CHECK(close(fd) == 0 && unlink(path) == 0);
     return 0;
+}
+
+// A non-divisor of the ring size exercises wraparound in each direction.
+// Keep producer and consumer on the same CPU for this throughput test.
+// check_pipe() and time_pipe() separately test blocking and cross-CPU wakes.
+static atomic_uint pipes_ready;
+
+static int
+pipe_worker(unsigned cpu)
+{
+    int ends[2];
+    CHECK(pin(cpu) == 0 && pipe(ends) == 0);
+    atomic_fetch_add(&pipes_ready, 1);
+    while (atomic_load(&pipes_ready) < cpus) sched_yield();
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &started[cpu]) == 0);
+    for (unsigned i = 0; i < io_rounds; ++i) {
+        const ssize_t n = 3073;
+        src[cpu][0] = i;
+        src[cpu][n - 1] = cpu ^ i;
+        CHECK(write(ends[1], src[cpu], n) == n);
+        CHECK(read(ends[0], dst[cpu], n) == n);
+        CHECK(memcmp(src[cpu], dst[cpu], n) == 0);
+    }
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &ended[cpu]) == 0);
+    CHECK(close(ends[0]) == 0 && close(ends[1]) == 0);
+    return 0;
+}
+
+static void *
+pipe_thread(void *arg)
+{
+    return (void *)(uintptr_t)pipe_worker((uintptr_t)arg);
 }
 
 static void *
@@ -425,13 +464,13 @@ mutable_thread(void *arg)
 }
 
 static int
-time_mutable(void)
+time_parallel(int pipes)
 {
     pthread_t threads[4];
     alarm(30);
     for (uintptr_t i = 1; i < cpus; ++i)
-        CHECK(pthread_create(&threads[i], NULL, mutable_thread, (void *)i) == 0);
-    CHECK(mutable_worker(0) == 0);
+        CHECK(pthread_create(&threads[i], NULL, pipes ? pipe_thread : mutable_thread, (void *)i) == 0);
+    CHECK((pipes ? pipe_worker(0) : mutable_worker(0)) == 0);
     long long first = INT64_MAX, last = 0;
     for (unsigned i = 0; i < cpus; ++i) {
         void *status;
@@ -443,7 +482,7 @@ time_mutable(void)
     }
     alarm(0);
     CHECK(last > first);
-    printf("smp mutable workers=%u rounds=%d elapsed-us=%lld\n",
+    printf("smp %s workers=%u rounds=%d elapsed-us=%lld\n", pipes ? "rings" : "mutable",
         cpus, io_rounds, (last - first) / 1000);
     return 0;
 }
@@ -551,7 +590,8 @@ main(void)
     if (cpus > 1) CHECK(time_dispatch(cpus - 1) == 0);
     CHECK(time_pipe() == 0);
     puts("smp pipe roundtrip passed");
-    CHECK(time_mutable() == 0);
+    CHECK(time_parallel(0) == 0);
+    CHECK(time_parallel(1) == 0);
     CHECK(shared_offset() == 0);
     puts("smp probe passed");
     return 0;

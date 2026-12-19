@@ -222,10 +222,11 @@ def run(argv, probes=THREADS, *, workers=0, timeout=180):
     lines = output.splitlines()
     missing = [marker.decode() for marker in expected if marker not in lines]
     if probes is SMP:
-        prefix = f"smp mutable workers={cpus} rounds=128 elapsed-us=".encode()
-        times = [line[len(prefix):] for line in lines if line.startswith(prefix)]
-        if len(times) != 1 or not times[0].isdigit() or int(times[0]) == 0:
-            missing.append("valid mutable file timing")
+        for kind in ("mutable", "rings"):
+            prefix = f"smp {kind} workers={cpus} rounds=128 elapsed-us=".encode()
+            times = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+            if len(times) != 1 or not times[0].isdigit() or int(times[0]) == 0:
+                missing.append(f"valid {kind} timing")
     if probes is RCTL and not any(line.startswith(b"process:") and
                                   line.endswith(b":nthr:deny=2") for line in lines):
         raise SystemExit("Missing thread limit in rctl output")
