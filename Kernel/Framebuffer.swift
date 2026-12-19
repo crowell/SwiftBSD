@@ -156,6 +156,9 @@ enum Framebuffer {
         access { state in
             guard state.owner == nil else { return false }
             #if GOP
+            if let surface {
+                state.mouse.setScreen(width: Int(surface.width), height: Int(surface.height))
+            }
             if VideoConsole.hasPS2 { PS2Controller.mouse(enable: true) { state.scan($0) } }
             #endif
             state.owner = slot

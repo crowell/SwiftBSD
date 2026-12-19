@@ -30,9 +30,12 @@ static void grow_frames(BootServices *bs) {
     // Q35 can move RAM above the PCI hole even for a 3.5 GiB guest.
     // Stay below the supervisor alias at 6 GiB. Never infer the bank
     // size from installed RAM or touch pages EFI has not granted.
-    n = 2048 * 256 - native_extension;
-    while (n && !reserve(bs, 4ULL << 30, n)) n -= 128 * 256;
-    native_high = n;
+    // Adjacent EFI descriptors need not support one large allocation.
+    const size_t step = 128 * 256;
+    native_high = 0;
+    while (native_high < 2048 * 256 - native_extension &&
+           reserve(bs, (4ULL << 30) + (native_high << 12), step))
+        native_high += step;
 #endif
 }
 
@@ -40,8 +43,10 @@ static void release_frames(BootServices *bs) {
     if (native_extension > included_pages)
         bs->release(EXTENSION_BASE, native_extension - included_pages);
     native_extension = 0;
-    if (native_high) bs->release(4ULL << 30, native_high);
-    native_high = 0;
+    while (native_high) {
+        native_high -= 128 * 256;
+        bs->release((4ULL << 30) + (native_high << 12), 128 * 256);
+    }
 }
 #endif
 
@@ -127,7 +132,9 @@ static void find_usb(BootServices *bs) {
         if (base < 0x10000000 || base >= (1ULL << 48) || (base & (ehci ? 4095 : 16383))) continue;
         usb_bar = base;
         usb_selector = (ehci ? 0x10000 : 0) | (bus << 8) | (slot << 3) | function;
-        if (ehci) break;
+        // The built-in Q35 controller is 00:1d.7. An extra EHCI for
+        // USB redirection can appear before it in the handle list.
+        if (ehci && !bus && slot == 0x1d && function == 7) break;
     }
     bs->free_pool(handles);
 }
