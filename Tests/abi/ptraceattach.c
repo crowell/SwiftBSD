@@ -78,6 +78,76 @@ int main(void)
     CHECK(kill(target, SIGKILL) == 0);
     CHECK(waitpid(target, &status, 0) == target && WIFSIGNALED(status) &&
           WTERMSIG(status) == SIGKILL);
+
+    // FreeBSD accepts a signal on PT_DETACH after a synthetic attach stop,
+    // but has no real signal notification to forward. The target remains.
+    target = fork();
+    CHECK(target >= 0);
+    if (target == 0) {
+        volatile sig_atomic_t spinning = 0;
+        for (;;) spinning++;
+    }
+    tracer = fork();
+    CHECK(tracer >= 0);
+    if (tracer == 0) {
+        CHECK(ptrace(PT_ATTACH, target, NULL, 0) == 0);
+        CHECK(waitpid(target, &status, 0) == target && WIFSTOPPED(status) &&
+              WSTOPSIG(status) == SIGSTOP);
+        CHECK(ptrace(PT_DETACH, target, (caddr_t)1, SIGTERM) == 0);
+        _exit(0);
+    }
+    CHECK(waitpid(tracer, &status, 0) == tracer && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0);
+    pid_t observed = 0;
+    for (int i = 0; i < 10 && observed == 0; i++) {
+        observed = waitpid(target, &status, WNOHANG);
+        if (observed == 0) usleep(100000);
+    }
+    CHECK(observed == 0);
+    CHECK(kill(target, SIGKILL) == 0);
+    CHECK(waitpid(target, &status, 0) == target && WIFSIGNALED(status) &&
+          WTERMSIG(status) == SIGKILL);
+
+    // A real traced SIGUSR1 stop supplies a notification. PT_DETACH may
+    // replace it with SIGTERM, which the original parent then reaps.
+    target = fork();
+    CHECK(target >= 0);
+    if (target == 0) {
+        volatile sig_atomic_t spinning = 0;
+        for (;;) spinning++;
+    }
+    tracer = fork();
+    CHECK(tracer >= 0);
+    if (tracer == 0) {
+        CHECK(ptrace(PT_ATTACH, target, NULL, 0) == 0);
+        CHECK(waitpid(target, &status, 0) == target && WIFSTOPPED(status) &&
+              WSTOPSIG(status) == SIGSTOP);
+        CHECK(ptrace(PT_CONTINUE, target, (caddr_t)1, 0) == 0);
+        CHECK(kill(target, SIGUSR1) == 0);
+        CHECK(waitpid(target, &status, 0) == target && WIFSTOPPED(status) &&
+              WSTOPSIG(status) == SIGUSR1);
+        CHECK(ptrace(PT_DETACH, target, (caddr_t)1, SIGTERM) == 0);
+        _exit(0);
+    }
+    CHECK(waitpid(tracer, &status, 0) == tracer && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0);
+    CHECK(waitpid(target, &status, 0) == target && WIFSIGNALED(status) &&
+          WTERMSIG(status) == SIGTERM);
+
+    // The tracer may replace a SIGSTOP event with a different signal on
+    // PT_CONTINUE. The tracee must receive that signal, not SIGSTOP again.
+    target = fork();
+    CHECK(target >= 0);
+    if (target == 0) {
+        CHECK(ptrace(PT_TRACE_ME, 0, NULL, 0) == 0);
+        CHECK(raise(SIGSTOP) == 0);
+        for (;;) pause();
+    }
+    CHECK(waitpid(target, &status, 0) == target && WIFSTOPPED(status) &&
+          WSTOPSIG(status) == SIGSTOP);
+    CHECK(ptrace(PT_CONTINUE, target, (caddr_t)1, SIGTERM) == 0);
+    CHECK(waitpid(target, &status, 0) == target && WIFSIGNALED(status) &&
+          WTERMSIG(status) == SIGTERM);
     puts("ptraceattach probe passed");
     return 0;
 }

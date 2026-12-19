@@ -3996,20 +3996,37 @@ extension Scheduler {
             return .value(0)
         case 7, 9, 11, 20, 21, 22: // PT_CONTINUE, PT_STEP, PT_DETACH, syscall stops
             guard data <= 128 else { return .error(22) }
-            guard request == 9 || request == 11 || address == 1,
-                  data == 0 || (child.debug.signal == data && child.process.signals.traceNotice != nil)
-            else { return .error(45) }
+            guard request == 9 || request == 11 || address == 1 else { return .error(45) }
             if request == 11 {
                 slots[index]?.traceMask = nil
                 slots[index]?.debug.owner = 0
                 slots[index]?.debug.suspended = false
+                slots[index]?.debug.resumeSignal = false
+                slots[index]?.process.signals.traceNotice = nil
             } else if request >= 20 {
                 slots[index]?.traceMask = mask | (request == 20 ? 2 : request == 21 ? 4 : 6)
             }
             if request == 9 { slots[index]?.frame.pstate |= ChildTrace.stepMask }
-            if data != 0 { slots[index]?.debug.resumeSignal = true }
-            else { slots[index]?.process.signals.traceNotice = nil }
+            if data != 0 && request != 11 {
+                // The debugger may replace a stopped signal with any valid
+                // signal. Keep its original siginfo only when forwarding
+                // the same notification, and synthesize a fresh one for an
+                // injected signal or a synthetic attach/exec stop.
+                if child.debug.signal != data || child.process.signals.traceNotice == nil {
+                    slots[index]?.process.signals.traceNotice = SignalNotice()
+                }
+                slots[index]?.debug.signal = data
+                slots[index]?.debug.resumeSignal = true
+            } else { slots[index]?.process.signals.traceNotice = nil }
             slots[index]?.stopped = false
+            // FreeBSD only forwards a nonzero detach signal when there is
+            // a real stopped signal notification. PT_ATTACH's synthetic
+            // SIGSTOP has none, so PT_DETACH there accepts but drops data.
+            if request == 11 && data != 0,
+               let previous = child.process.signals.traceNotice {
+                let notice = data == child.debug.signal ? previous : SignalNotice()
+                guard sendToSlot(data, index, notice: notice) != nil else { return .error(11) }
+            }
             return .value(0)
         case 16, 17: // PT_CLEARSTEP, PT_SETSTEP on a stopped LWP.
             if request == 16 { slots[index]?.frame.pstate &= ~ChildTrace.stepMask }
