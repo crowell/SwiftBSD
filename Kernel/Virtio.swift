@@ -230,6 +230,7 @@ struct VirtQueue {
     private var blockWritable = false
     private var blockPaired = false
     private var blockQueue = false
+    private var independent = false
 
     mutating func setup(_ device: VirtioDevice, index: UInt16, dma: UInt64) -> Bool {
         let queues: UInt16 = device.kind == .network ? 2 : 1
@@ -285,21 +286,40 @@ struct VirtQueue {
         guard blockQueue else { return false }
         let head: UInt16 = paired ? 3 : 0
         if paired {
-            guard length > 0, length <= 65536, count >= 6,
+            guard !independent, length > 0, length <= 65536, count >= 6,
                   !blockPaired, sent &- received == 1, pending[0] != 0,
                   blockLength == length, blockWritable == writable else { return false }
         } else if sent != received { return false }
-        guard descriptor(head, address: header, length: 16, writable: false,
-                         next: length == 0 ? head + 2 : head + 1),
-              descriptor(head + 2, address: header + 16, length: 1, writable: true) else { return false }
-        if length != 0 && !descriptor(head + 1, address: data, length: length, writable: writable, next: head + 2) {
-            return false
-        }
+        guard chain(head, header, data, length, writable) else { return false }
         if !paired {
+            independent = false
             blockLength = length
             blockWritable = writable
             blockPaired = false
         } else { blockPaired = true }
+        publish(head, writableBytes: writable ? length + 1 : 1)
+        return true
+    }
+
+    private func chain(_ head: UInt16, _ header: UInt64, _ data: UInt64,
+                       _ length: UInt32, _ writable: Bool) -> Bool {
+        descriptor(head, address: header, length: 16, writable: false,
+                   next: length == 0 ? head + 2 : head + 1) &&
+        descriptor(head + 2, address: header + 16, length: 1, writable: true) &&
+        (length == 0 || descriptor(head + 1, address: data, length: length,
+                                   writable: writable, next: head + 2))
+    }
+
+    // Each CPU owns a fixed three-descriptor chain. A used entry returns
+    // only that chain, even if the device completed another request first.
+    mutating func submitBlock(cpu: Int, header: UInt64, data: UInt64, length: UInt32,
+                              writable: Bool) -> Bool {
+        guard blockQueue, (0..<4).contains(cpu), count >= 12, length <= 131072,
+              length % 512 == 0, length > 0 || !writable, sent == received || independent
+        else { return false }
+        let head = UInt16(cpu * 3)
+        guard chain(head, header, data, length, writable) else { return false }
+        independent = true
         publish(head, writableBytes: writable ? length + 1 : 1)
         return true
     }

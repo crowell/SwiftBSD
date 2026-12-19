@@ -68,6 +68,22 @@ struct VirtioDevice {
         descriptorAddress(2) == 65552 && descriptorAddress(5) == 65584
     }
     static func main() {
+        var multi = VirtQueue()
+        precondition(multi.setup(VirtioDevice(size: 16), index: 0, dma: 0))
+        func submit(_ cpu: Int) -> Bool {
+            multi.submitBlock(cpu: cpu, header: 65536 + UInt64(cpu) * 32,
+                              data: 69632 + UInt64(cpu) * 131072, length: 32768, writable: cpu % 2 == 0)
+        }
+        precondition(submit(0) && !request(&multi, second: true))
+        precondition(submit(3) && submit(1) && submit(2) && !submit(1) && !submit(4))
+        precondition(!request(&multi, second: false))
+        complete(0, 6, 32769)
+        precondition(multi.pop()?.id == 6 && submit(2) && !submit(0))
+        for (index, cpu) in [3, 1, 2, 0].enumerated() {
+            complete(UInt16(index + 1), UInt32(3 * cpu), cpu % 2 == 0 ? 32769 : 1)
+            precondition(multi.pop()?.id == UInt16(3 * cpu))
+        }
+        precondition(request(&multi, second: false) && !submit(3))
         var small = VirtQueue()
         precondition(small.setup(VirtioDevice(size: 4), index: 0, dma: 0))
         precondition(request(&small, second: false) && !request(&small, second: true))
