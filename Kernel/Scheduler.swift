@@ -3902,7 +3902,32 @@ extension Scheduler {
         if case .zombie = child.state { return .error(3) }
         let lwp = r.x2 & 0xffff_ffff
         if descriptor && lwp != 0xffff_ffff && lwp != child.tid { return .error(3) }
+        guard task.process.credentials.canSee(child.process.credentials) else { return .error(3) }
         guard task.process.credentials.canDebug(child.process.credentials) else { return .error(1) }
+        if request == 10 { // PT_ATTACH: give a live sole-LWP process a trace stop.
+            guard !child.traced else { return .error(16) }
+            // A shared or borrowed address space cannot be stopped in
+            // isolation by this scheduler. Keep that limitation explicit.
+            guard child.peers == 0, child.borrowedVM == nil, child.waitByPID
+            else { return .error(45) }
+            // FreeBSD rejects tracing an ancestor from an already-traced
+            // process, which would make a debugger/tracee wait cycle.
+            if task.traced {
+                var ancestor = task.process.ppid
+                for _ in 0..<slots.count {
+                    if ancestor == pid { return .error(22) }
+                    guard ancestor > 0, ancestor <= UInt64(slots.count),
+                          let next = slots.span[Int(ancestor - 1)] else { break }
+                    ancestor = next.process.ppid
+                }
+            }
+            var target = child
+            target.traceMask = 1 // PTRACE_DEFAULT = PTRACE_EXEC
+            target.debug.owner = task.process.pid
+            traceStop(&target, flags: 0, signal: 17) // SIGSTOP
+            slots[index] = target
+            return .value(0)
+        }
         guard let mask = child.traceMask else { return .error(1) }
         // WNOWAIT leaves jobEvent pending. A plain job stop does not confer
         // any inspection rights, even on a parent with a process descriptor.
