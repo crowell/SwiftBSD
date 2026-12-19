@@ -306,6 +306,22 @@ timer profile. The guest image and reference media are disposable. Both kernels 
 EFAULT for a result crossing an unmapped page; stock FreeBSD can already have
 modified the first page, while SwiftBSD validates the whole result first.
 
+The [realtime SMP probe](smp_wallclock.py) compares raw `gettimeofday` and
+`clock_gettime` with stock FreeBSD on one and four CPUs. It also checks the
+optional timezone output, invalid pointers, `CLOCK_SECOND`, unpinned workers,
+per-core fast-call counts, overlapping execution and agreement with the
+guest's wall clock. A worker uses a boot-CPU snapshot of the guest's complete
+time mapping for each joined round; clock adjustments remain serialized.
+`--require-fast` verifies that the repeated raw calls actually execute on
+secondary CPUs. Omit it with a pre-feature kernel for an A/B timing control.
+
+```sh
+make .build/xfce-packages-hvf.elf ACCEL=hvf
+make -f Arch/x86_64/Makefile .build/x86_64/XfcePackages.img
+python3 -B Tools/abi/smp_wallclock.py --arch arm64 --accel hvf --cpus 1 4 --require-fast
+python3 -B Tools/abi/smp_wallclock.py --arch amd64 --cpus 1 4 --require-fast
+```
+
 The [positioned-read SMP probe](smp_pread.py) compares direct and indirect
 `pread` against stock FreeBSD on one and four pinned processes. It checks
 offset preservation, EOF and invalid-pointer ordering, Capsicum, descriptor
