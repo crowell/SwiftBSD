@@ -409,21 +409,23 @@ struct ZFSIntent {
                        on disk: ZFSVdev, cache: inout ZFSCache, read: ZFSRead) -> Bool {
         var objectSet = ZFSBuffer(repeating: 0)
         guard disk.fetch(root, type: 11, level: 0, into: &objectSet, read: read) else { return false }
-        let bp = objectSet.span.extracting(528..<656)
-        // Only single-DVA, little-endian, uncompressed ZILOG2 log heads.
-        guard bp.zfs64(0) == 8, bp.zfs64(48) == 0x8009_0902_0007_0007,
-              bp.extracting(16..<48).zfsZero, bp.extracting(56..<80).zfsZero,
-              bp.zfs64(80) > 0, bp.zfs64(80) <= disk.txg, bp.zfs64(88) == 0,
-              bp.zfs64(112) == id, bp.zfs64(120) > 0, bp.zfs64(120) < UInt64.max - 2048,
-              disk.txg < UInt64.max, disk.allocationSectors >= 8, disk.ashift <= 12,
-              bp.zfs64(8) <= disk.allocationSectors - 8, bp.zfs64(8) % 8 == 0,
-              objectSet.span.extracting(512..<528).zfsZero,
-              objectSet.span.extracting(656..<704).zfsZero else { return true }
-        head = bp.zfs64(8)
-        guid0 = bp.zfs64(96)
-        guid1 = bp.zfs64(104)
-        dataset = id
-        sequence = bp.zfs64(120)
+        do {
+            let bp = objectSet.span.extracting(528..<656)
+            // Only single-DVA, little-endian, uncompressed ZILOG2 log heads.
+            guard bp.zfs64(0) == 8, bp.zfs64(48) == 0x8009_0902_0007_0007,
+                  bp.extracting(16..<48).zfsZero, bp.extracting(56..<80).zfsZero,
+                  bp.zfs64(80) > 0, bp.zfs64(80) <= disk.txg, bp.zfs64(88) == 0,
+                  bp.zfs64(112) == id, bp.zfs64(120) > 0, bp.zfs64(120) < UInt64.max - 2048,
+                  disk.txg < UInt64.max, disk.allocationSectors >= 8, disk.ashift <= 12,
+                  bp.zfs64(8) <= disk.allocationSectors - 8, bp.zfs64(8) % 8 == 0,
+                  objectSet.span.extracting(512..<528).zfsZero,
+                  objectSet.span.extracting(656..<704).zfsZero else { return true }
+            head = bp.zfs64(8)
+            guid0 = bp.zfs64(96)
+            guid1 = bp.zfs64(104)
+            dataset = id
+            sequence = bp.zfs64(120)
+        }
         txg = disk.txg + 1
         var buf = ZILBlock(repeating: 0)
         guard load(-1, into: &buf, read: read) else { return false }
@@ -455,8 +457,24 @@ struct ZFSIntent {
         }
         guard valid(-1, block: &buf), buf.span.zfs64(136) == 184 else { return false }
         headed = true
+        // After eight validated records, reuse the object-set buffer for
+        // 64 KiB reads. Stop at each verified 16 MiB region boundary.
+        // Consecutive regions may be far apart on the device.
+        var cursor = 0, batchBytes = 0
         while count <= capacity {
-            guard load(count, into: &buf, read: read) else { return false }
+            if count < 8 {
+                guard load(count, into: &buf, read: read) else { return false }
+            } else {
+                if cursor == batchBytes {
+                    let slots = min(8, min(2048 - count % 2048, capacity + 1 - count))
+                    batchBytes = slots * 8192
+                    cursor = 0
+                    var batch = objectSet.mutableSpan._consumingExtracting(0..<batchBytes)
+                    guard read(sector(count), &batch), batch.count == batchBytes else { return false }
+                }
+                for i in 0..<8192 { buf[i] = objectSet[cursor + i] }
+                cursor += 8192
+            }
             if buf.span.zfsZero {
                 if count == capacity { return true }
                 // A blank inside a longer chain must not silently discard

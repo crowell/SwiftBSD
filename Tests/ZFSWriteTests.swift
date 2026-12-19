@@ -7,6 +7,8 @@ private final class Disk {
     var written: [UInt64] = []
     private var seen = Set<UInt64>()
     var reads = 0
+    var batchReads = 0
+    var lost: UInt64?
     var corrupt: UInt64?
     var blank: UInt64?
     var flushes = 0
@@ -23,13 +25,24 @@ private final class Disk {
     func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
         precondition(!bytes.isEmpty && bytes.count <= 65536 && bytes.count % 512 == 0)
         precondition(sector < sectors && UInt64(bytes.count / 512) <= sectors - sector)
+        let end = sector + UInt64(bytes.count / 512)
+        if let lost, sector <= lost && lost < end { return false }
+        if bytes.count == 65536 && seen.contains(sector) {
+            precondition((sector - 8192) >> 15 == (end - 1 - 8192) >> 15)
+            batchReads += 1
+        }
         try! file.seek(toOffset: sector * 512)
         let data = [UInt8](try! file.read(upToCount: bytes.count)!)
         precondition(data.count == bytes.count)
         for i in 0..<bytes.count { bytes[i] = data[i] }
         reads += 1
-        if blank == sector { bytes.update(repeating: 0) }
-        if corrupt == sector { bytes[480] ^= 1 }
+        if let blank, sector <= blank && blank < end {
+            let start = Int(blank - sector) * 512
+            for i in start..<min(bytes.count, start + 8192) { bytes[i] = 0 }
+        }
+        if let corrupt, sector <= corrupt && corrupt < end {
+            bytes[Int(corrupt - sector) * 512 + 480] ^= 1
+        }
         return true
     }
 
@@ -92,10 +105,14 @@ struct ZFSWriteTests {
         precondition(pool.write(original, offset: 0, from: pattern.span, read: disk.read,
                                 write: disk.write, flush: disk.flush))
         precondition(disk.contents(path, pool) == pattern)
+        let changed = pool.info(path.utf8Span.span, read: disk.read)!
+        precondition(changed.allocatedBlocks == nil)
         precondition(pool.truncate(original, size: 1, read: disk.read, write: disk.write, flush: disk.flush))
         precondition(pool.truncate(original, size: 5, read: disk.read, write: disk.write, flush: disk.flush))
         precondition(disk.contents(path, pool) == [97, 0, 0, 0, 0])
         precondition(pool.truncate(original, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
+        let truncated = pool.info(path.utf8Span.span, read: disk.read)!
+        precondition(truncated.allocatedBlocks == nil && truncated.size == 0)
         precondition(pool.write(original, offset: 0, from: "SwiftBSD ZFS\n".utf8Span.span, read: disk.read,
                                 write: disk.write, flush: disk.flush))
         let added = pool.create(newPath.utf8Span.span, mode: 0o644, uid: 0, gid: 0,
@@ -260,6 +277,33 @@ struct ZFSWriteTests {
         precondition(!pool.write(file, offset: UInt64(Int64.max) - UInt64(chunk.count - 1), from: chunk.span,
                                  read: disk.read, write: disk.write, flush: disk.flush))
         precondition(disk.written.count == before)
+    }
+
+    // Exclude the head from the record count. Metadata and random
+    // reads resolving names are included in the request budget.
+    private static func verifyReplay(_ disk: Disk) {
+        let records = disk.written.count - 1
+        let before = disk.reads, batches = disk.batchReads
+        let pool = disk.open()!
+        precondition(pool.writable && pool.pendingTransactions == records)
+        let requests = disk.reads - before
+        precondition(requests <= (records + 7) / 8 + 128)
+        precondition(disk.batchReads - batches >= records / 8 - 1)
+        print("ZFS replay", records, "records in", requests, "reads")
+
+        // Faults in the middle of a batch, across a 16 MiB boundary,
+        // and at the end of a long chain must still stop recovery.
+        disk.lost = disk.written[13] + 3
+        precondition(disk.open() == nil)
+        disk.lost = nil
+        for index in [13, 2048, 2049, records - 1] {
+            disk.corrupt = disk.written[index] + 4
+            precondition(disk.open() == nil)
+            disk.corrupt = nil
+            disk.blank = disk.written[index]
+            precondition(disk.open() == nil)
+            disk.blank = nil
+        }
     }
 
     private static func verifyLarge(_ disk: Disk, _ pool: ZFS) {
@@ -574,6 +618,7 @@ struct ZFSWriteTests {
             moveTree(disk)
             unicodeNames(disk)
             large(disk)
+            verifyReplay(disk)
         case "retire":
             // OpenZFS replay advanced the TXG, retired the original chain
             // and allocated another blank head. Verify a second chain.
