@@ -224,7 +224,10 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                                      vmSlot: job.pointee.vmSlot,
                                      translationRoot: job.pointee.translationRoot)
     UserSpace.enterWindow(owner.translationRoot, slot: owner.vmSlot, cpu: cpu)
-    defer { UserSpace.leaveWindow() }
+    defer {
+        if owner.translationRoot != 0 { precondition(smp_vm_root() == owner.translationRoot) }
+        UserSpace.leaveWindow()
+    }
     SMP.bind(cpu, owner)
     defer {
         let completed = SMP.unbind(cpu)

@@ -814,6 +814,8 @@ enum UserSpace {
             // Copy identity mappings, devices, stacks and the supervisor
             // gap. Only the user and alias directories are private.
             RAM.copy(from: root, to: address, count: 3 * page)
+            // An otherwise unused tail must contain no valid descriptors.
+            RAM.zero(address + 3 * page, page)
             #if arch(x86_64)
             let top = address + page
             RAM.set(address, top | 7)
@@ -1014,7 +1016,7 @@ enum UserSpace {
     }
 
     static func reserveProcess(_ index: Int, preserving: Int = 0) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
+        requireQuiescent(index)
         guard free >= preserving else { return false }
         #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if index >= fixedSlots {
@@ -1038,6 +1040,7 @@ enum UserSpace {
     static func workerRoot(_ index: Int, cpu: Int) -> UInt64 {
         if SMP.count > 1 { SMP.requireGiant() }
         let window = Window.worker(cpu)
+        precondition(window.address != installed.address)
         if window.table == 0 { window.prepare() }
         select(index, in: window, live: false)
         #if arch(arm64)
@@ -1517,6 +1520,7 @@ enum UserSpace {
     // alias and protection paths. Any failed commit unwinds empty pairs.
     static func installExtended(_ address: UInt64, _ count: UInt64, _ prot: UInt64,
                                 guardOnly: Bool = false) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         guard address >= AnonymousMemory.extendedStart && address < AnonymousMemory.extendedEnd,
               address & mask == 0, count > 0, count <= AnonymousMemory.extendedEnd - address,
               !guardOnly || prot == 0 else { return false }
@@ -1665,6 +1669,7 @@ enum UserSpace {
     // leaf tables, even when the reservation spans gigabytes. Only private
     // anonymous pages can be committed in this arena.
     static func hideSparse(_ range: Range<UInt64>) {
+        if SMP.count > 1 { SMP.requireGiant() }
         let list = sparseList(leaves)
         for i in 0..<sparseSlots {
             let start = RAM.get(list + i * 8)
@@ -2108,6 +2113,7 @@ enum UserSpace {
     // Shared mappings still pin the inode. Only walk live tables when
     // every remaining alias is private and a slot really must be released.
     static func detachPrivateViews(_ index: Int) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         guard canDetachPrivateViews(index) else { return false }
         var remaining = unsafe views.borrowed[viewIndex(index)]
         let start = PackagePayload.base + UInt64(PackagePayload.offset(index))
@@ -2482,8 +2488,14 @@ enum UserSpace {
         if table == leaves { flush_tlb() }
     }
 
+    private static func requireQuiescent(_ index: Int) {
+        if SMP.count > 1 {
+            SMP.requireGiant()
+            precondition(SMP.activeCPUs(index) == 0)
+        }
+    }
+
     static func destroy(_ index: Int) {
-        if SMP.count > 1 { SMP.requireGiant() }
         let table = base(index)
         guard hasTables(table) else { return }
         resetProcess(index)
@@ -2502,7 +2514,7 @@ enum UserSpace {
     // A failed RFSPAWN exec may be retried while still borrowing the
     // parent's address space. Keep the reserved slot until child exit.
     static func resetProcess(_ index: Int) {
-        if SMP.count > 1 { SMP.requireGiant() }
+        requireQuiescent(index)
         precondition(hasTables(base(index)))
         discard(base(index))
         #if arch(arm64)
@@ -2925,6 +2937,7 @@ enum UserSpace {
                               linker: ELFImage? = nil, library: Span<UInt8>? = nil,
                               stackLimit: UInt64? = nil) -> MemoryUsage? {
         var memory = MemoryUsage()
+        if SMP.count > 1 { SMP.requireGiant() }
         let requested = stackLimit ?? ProcessResources.initialStack
         guard requested <= ProcessResources.maximumStack else { return nil }
         memory.stack = max(UInt64(InitialStack.maximumBytes), (requested + mask) & ~mask)
@@ -3081,8 +3094,7 @@ enum UserSpace {
     }
 
     static func populate(_ address: UInt64, _ count: UInt64, _ prot: UInt64) -> Bool {
-        if SMP.count > 1 { SMP.requireGiant() }
-        return installMapping(address, count, prot, nil, replacing: false)
+        installMapping(address, count, prot, nil, replacing: false)
     }
 
     #if arch(x86_64)
@@ -3181,6 +3193,7 @@ enum UserSpace {
                                _ data: Span<UInt8>?, replacing: Bool, shared: Bool = false,
                                removed: (UInt64) -> Void = { _ in },
                                outOfMemory: () -> Void = {}) -> Bool {
+        if SMP.count > 1 { SMP.requireGiant() }
         var prior: UInt64 = 0
         var refunded = 0
         #if XFCE && PACKAGES

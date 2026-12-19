@@ -103,6 +103,47 @@ enum AddressSpaceChecks {
         return 1
     }
 
+    // A writer outside the user round must retry without holding Giant.
+    // Let CPU 0 keep a translation cached while CPU 1 waits to split a
+    // COW mapping. After handoff CPU 0 must see the replacement frame,
+    // even though it still has the same root and process selected.
+    private static func writer(_ seed: UInt64) -> UInt64 {
+        SMP.acquireKernel()
+        defer { SMP.releaseKernel() }
+        guard SMP.activeCPUs(0) == 0 else { return 0 }
+        UserSpace.activate(0)
+        return UserSpace.write(data, 1, { $0[0] = UInt8(seed + 9) }) ? 1 : 0
+    }
+
+    private static func handoff(_ seed: UInt64) {
+        var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
+        jobs[0].identity = SMP.Identity(process: 1, slot: 0, generation: seed)
+        jobs[0].vmSlot = 0
+        SMP.depart(jobs.span, mask: 1)
+        let first = smp_ticket_tail(SMP.Lock.giant.rawValue)
+        smp_submit(1, { seed, _, _, _ in AddressSpaceChecks.writer(seed) }, seed, 0, 0, 0)
+        // Only the writer requests tickets until resumeKernel. The second
+        // ticket proves it hit the active round and released its first.
+        let deadline = clock_ticks() &+ 5 * clock_frequency()
+        while smp_ticket_tail(SMP.Lock.giant.rawValue) &- first < 2 {
+            if clock_ticks() >= deadline { Console.failure("SMP VM writer retry") }
+            smp_relax()
+        }
+        guard UserSpace.read(data, 1, { $0[0] }) == UInt8(seed) else {
+            Console.failure("SMP VM early mutation")
+        }
+        // CPU 0 is the round's sole participant. CPU 1 needs Giant to
+        // finish its separate write, so join only after releasing it.
+        SMP.resumeKernel(1)
+        SMP.releaseKernel()
+        SMP.requireUnlocked()
+        let result = smp_join(1)
+        SMP.acquireKernel()
+        guard result == 1, UserSpace.read(data, 1, { $0[0] }) == UInt8(seed + 9),
+              UserSpace.write(data, 1, { $0[0] = UInt8(seed) })
+        else { Console.failure("SMP VM stale translation after handoff") }
+    }
+
     private static func readers(_ seed: UInt64, rotate: Int, shared: Bool) {
         let n = Int(SMP.count), mask = UInt8((1 << n) - 1)
         var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
@@ -153,6 +194,7 @@ enum AddressSpaceChecks {
             for cpu in 1..<n where !UserSpace.clone(into: slot(Int(cpu))) {
                 Console.failure("SMP VM clone")
             }
+            if n > 1 { handoff(seed) }
             SMP.releaseKernel()
             for cpu in 1..<n {
                 smp_submit(cpu, { id, seed, _, _ in AddressSpaceChecks.split(id, seed) }, cpu, seed, 0, 0)
