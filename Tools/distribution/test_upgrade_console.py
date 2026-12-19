@@ -43,12 +43,12 @@ class UpgradeTests(unittest.TestCase):
     def test_helper_checks_prior_loader_before_replacing_and_exports_cleanly(self):
         for fs in ("ufs", "zfs"):
             path = self.root / (fs + ".tar")
-            tool.payload(path, fs, 1024, tool.RELEASE_EFI, b"new loader")
+            tool.payload(path, fs, 1024, tool.RELEASE_LOADERS, b"new loader")
             with tarfile.open(path) as archive:
                 self.assertEqual(archive.extractfile("new.efi").read(), b"new loader")
                 script = archive.extractfile("run.sh").read().decode()
             move = script.index('mv -f "$tmp" loader.efi')
-            for token in (tool.RELEASE_EFI, 'test ! -L loader.efi', tool.digest(b"new loader"), 'fsync "$tmp"'):
+            for token in (*tool.RELEASE_LOADERS, 'test ! -L loader.efi', tool.digest(b"new loader"), 'fsync "$tmp"'):
                 self.assertLess(script.index(token), move)
             self.assertNotIn("zpool import -f", script)
             self.assertIn("cd /mnt\n" + tool.installer.CONSOLE_PKG + "\ncd /", script)
@@ -59,6 +59,17 @@ class UpgradeTests(unittest.TestCase):
             self.assertLess(script.index(finish), script.index("REFERENCE-DONE"))
             if fs == "ufs":
                 self.assertEqual(script.count("fsck_ufs -fn"), 2)
+
+    def test_custom_previous_loader_replaces_the_release_allowlist(self):
+        prior = tool.digest(b"prior")
+        dest = self.root / "custom.tar"
+        tool.payload(dest, "ufs", 1024, (prior,), b"new")
+        with tarfile.open(dest) as archive:
+            script = archive.extractfile("run.sh").read().decode()
+        self.assertIn(prior, script)
+        self.assertLess(script.index(tool.digest(b"new")), script.index(prior))
+        for release in tool.RELEASE_LOADERS:
+            self.assertNotIn(release, script)
 
     def test_refuse_existing_or_unsafe_paths(self):
         link = self.root / "link.raw"
@@ -72,7 +83,7 @@ class UpgradeTests(unittest.TestCase):
 
     def run_upgrade(self, *, race=False, fail=False):
         def replace(args, disk, work, previous, app):
-            self.assertEqual(previous, tool.RELEASE_EFI)
+            self.assertEqual(previous, tool.RELEASE_LOADERS)
             self.assertEqual(disk.parent, work)
             self.assertFalse(disk.samefile(self.disk))
             self.assertEqual(disk.read_bytes(), self.data)

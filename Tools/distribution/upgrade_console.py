@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Upgrade a powered-off SwiftBSD amd64 console disk to a new file.
 
-Start with a trusted raw, standalone qcow2 or UTM console from the 51b3d85 installer.
+Start with a trusted raw, standalone qcow2 or UTM console from a supported installer.
 Power off the VM completely before copying. Never use a suspended guest.
 Build with make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1, then run
 
   python3 -B Tools/distribution/upgrade_console.py --fs zfs disk.raw --output new.qcow2
 
-Keep a copy of each EFI binary to supply as --previous-app on the next run.
+The 51b3d85, b891927 and 1b0c174 console loaders are recognized automatically.
+Keep any other EFI binary to supply as --previous-app on the next run.
 The offline verification boot requires the original console login settings.
 Keep the original image for rollback. This tool does not edit a VM bundle.
 """
@@ -32,8 +33,12 @@ else:
 BUILD = Path(__file__).resolve().parents[2] / ".build"
 APP = BUILD / "uefi/NativeLogin/EFI/BOOT/BOOTX64.EFI"
 MANIFEST = BUILD / "x86_64/native-login.bin"
-# amd64 FreeBSD 15.2 console installer built at SwiftBSD 51b3d85.
-RELEASE_EFI = "1a7c7c251a0a97e625d803680f3d1dc1536a8f4ebe9999dbb9f18afb55693d16"
+# amd64 FreeBSD 15.2 console installers built at 51b3d85, b891927 and 1b0c174.
+RELEASE_LOADERS = (
+    "1a7c7c251a0a97e625d803680f3d1dc1536a8f4ebe9999dbb9f18afb55693d16",
+    "9650ff5f93294a0c15d8cf7277747afcdae4a4ca2f0a26ab6fe26b0cccdd4850",
+    "8b1bb92e6a5e3135d0baff30188cf4e6bb1f9ea3f78a4b30cf71f97c2f1bd529",
+)
 RELEASE_MANIFEST = "926a1e1ff9a676671156c74e56ef8b4e70a32dc36dde3a956c17d4efdc2933c2"
 
 
@@ -93,10 +98,11 @@ test ! -L /mnt/boot
 cd /mnt/boot
 test -f loader.efi
 test ! -L loader.efi
-if [ "$(sha256 -q loader.efi)" != "{previous}" ]; then
-    echo "Unexpected existing loader. For an upgraded disk supply its exact --previous-app."
-    exit 1
-fi
+case "$(sha256 -q loader.efi)" in
+    {digest(app)}) echo "The requested kernel is already installed"; exit 1 ;;
+    {"|".join(previous)}) ;;
+    *) echo "Unexpected existing loader. Supply its exact --previous-app."; exit 1 ;;
+esac
 test -f loader.freebsd.efi
 test ! loader.efi -ef loader.freebsd.efi
 tmp="$(mktemp .loader.XXXXXX)"
@@ -157,8 +163,8 @@ def upgrade(args):
     dest = installer.destination(args.output)
     manifest = images.source(args.manifest).read_bytes()
     app = kernel(args.app, manifest)
-    previous = digest(kernel(args.previous_app, manifest)) if args.previous_app else RELEASE_EFI
-    if previous == digest(app):
+    previous = (digest(kernel(args.previous_app, manifest)),) if args.previous_app else RELEASE_LOADERS
+    if previous == (digest(app),):
         raise ValueError("The requested kernel is identical to the prior one")
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".console-upgrade-") as temp:
         work = Path(temp)

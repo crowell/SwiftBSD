@@ -332,6 +332,46 @@ The offline checks cover the desktop boot manifest and round trips
 between profiles on a disposable bundle. Starting the converted desktop
 inside UTM still needs a live test.
 
+### Upgrade the console in an existing UTM machine
+
+For a trusted amd64 UFS console on macOS, you can keep the same UTM
+machine, firmware, network and drive settings. Back up the VM first.
+Use one standalone qcow2 disk with no snapshots and no paired desktop
+profile. Save your work in the guest, run `sync && /sbin/reboot -pq`,
+wait for power-off and quit UTM completely with **Command-Q**.
+
+With QEMU and Python 3 installed, run this in the SwiftBSD checkout.
+Use the matching console EFI and manifest from your new build.
+
+```sh
+vm="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents/SwiftBSD.utm"
+python3 -B Tools/distribution/utm_upgrade.py "$vm" --fetch \
+  --app BOOTX64.EFI --manifest native-login.bin
+```
+
+The helper checks UFS with FreeBSD, replaces the loader on a private
+copy and verifies a writable console login in an offline QEMU snapshot.
+It exchanges the original and updated disks in one filesystem operation.
+Open the same machine in UTM and press **Play**. Keep the adjacent
+`SwiftBSD.utm.console-upgrade` directory. It holds the inactive disk.
+Changes on the two disks are independent. The update keeps a console
+kernel and does not start a desktop.
+
+To change versions, shut down the guest and quit UTM again, then run
+one of these commands with the same VM path.
+
+```sh
+# Select the original disk.
+python3 -B Tools/distribution/utm_upgrade.py "$vm" --restore
+# Return to the upgraded disk.
+python3 -B Tools/distribution/utm_upgrade.py "$vm" --resume
+```
+
+Both upgrade tools recognize the original `51b3d85`, `b891927` and
+`1b0c174` console loaders. For a different trusted previous build,
+provide its EFI file with `--previous-app`. For another upgrade or to
+keep a separate UTM machine, use the copy workflow below.
+
 ### Upgrade a copy of an amd64 console
 
 Changing the network adapter restores DNS and HTTPS on the original
