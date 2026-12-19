@@ -1,15 +1,20 @@
 """Test the UTM bundles without launching UTM or touching any existing VM."""
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import uuid
 
-import utm
+if __package__:
+    from . import utm
+else:
+    import utm
 
 
 class UTMTests(unittest.TestCase):
@@ -96,6 +101,83 @@ class UTMTests(unittest.TestCase):
         args = config["QEMU"]["AdditionalArguments"]
         self.assertIn("-nic none", args)
         self.assertIn("-device virtio-blk-pci,drive=driveSystem,bootindex=1", args)
+
+    def test_recover_refuses_unsafe_sources(self):
+        disk = self.root / "disk.raw"
+        disk.write_bytes(bytes(510) + b"\x55\xaaEFI PART" + bytes(504))
+        link = self.root / "symlink.raw"
+        link.symlink_to(disk)
+        with self.assertRaises(ValueError):
+            utm.create("arm64", self.bundle, self.root, recover=disk)
+        with self.assertRaises(ValueError):
+            utm.create("amd64", self.bundle, self.root, recover=link)
+        os.link(disk, self.root / "alias.raw")
+        with self.assertRaisesRegex(ValueError, "hard links"):
+            utm.create("amd64", self.bundle, self.root, recover=disk)
+        backing = self.root / "chain.qcow2"
+        backing.write_bytes(b"QFI\xfb" + (3).to_bytes(4, "big") + (512).to_bytes(8, "big") + bytes(496))
+        with self.assertRaisesRegex(ValueError, "backing file"):
+            utm.create("amd64", self.bundle, self.root, recover=backing)
+        self.assertFalse(self.bundle.exists())
+
+    def test_recover_refuses_active_disk(self):
+        disk = self.root / "disk.raw"
+        disk.write_bytes(bytes(1024))
+        # macOS QEMU can disable locking entirely. Exercise that case too.
+        script = ("import fcntl,sys; f=open(sys.argv[1], 'r+b'); "
+                  "sys.platform=='darwin' or fcntl.lockf(f,fcntl.LOCK_EX); print('open',flush=True); input()")
+        with subprocess.Popen([sys.executable, "-c", script, disk], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline(), b"open\n")
+                with self.assertRaisesRegex(ValueError, "Power off"):
+                    utm.create("amd64", self.bundle, self.root, recover=disk)
+            finally:
+                holder.communicate(b"\n")
+        self.assertFalse(self.bundle.exists())
+
+    def test_recover_refuses_ambiguous_or_external_bundle_drives(self):
+        source = self.root / "old.utm"
+        source.mkdir()
+        config = utm.installer_configuration("amd64", "old")
+        plist = source / "config.plist"
+        with self.assertRaises(ValueError):
+            utm.create("amd64", source / "nested.utm", self.root, recover=source)
+        for names in ([], ["a.raw", "b.raw"], ["../../outside.raw"], ["/outside.raw"]):
+            config["Drive"] = [{"ImageType": "Disk", "ImageName": name} for name in names]
+            plist.write_bytes(plistlib.dumps(config))
+            with self.assertRaises(ValueError):
+                utm.create("amd64", self.bundle, self.root, recover=source)
+        self.assertFalse(self.bundle.exists())
+
+    @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img not installed")
+    def test_recover_raw_then_utm(self):
+        source = self.root / "installed disk.raw"
+        raw = bytes(510) + b"\x55\xaaEFI PART" + bytes(504) + b"a" * 512
+        source.write_bytes(raw)
+        utm.create("amd64", self.bundle, self.root, recover=source)
+        self.assertEqual(source.read_bytes(), raw)
+        original = self.bundle / "Data" / utm.DISK_IMAGE
+        contents = original.read_bytes()
+        next_vm = self.root / "second.utm"
+        utm.create("amd64", next_vm, self.root, recover=self.bundle)
+        self.assertEqual(original.read_bytes(), contents)
+        disk = next_vm / "Data" / utm.DISK_IMAGE
+        self.assertFalse(disk.samefile(original))
+        subprocess.run(["qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", source, disk], check=True)
+        config = plistlib.loads((next_vm / "config.plist").read_bytes())
+        self.assertEqual(config["System"]["Target"], "q35")
+        self.assertEqual(config["Display"][0]["Hardware"], "VGA")
+        self.assertTrue(config["QEMU"]["PS2Controller"])
+        self.assertEqual(config["Input"]["UsbBusSupport"], "Disabled")
+        self.assertEqual(config["Network"], [])
+        drive, = config["Drive"]
+        self.assertEqual(drive["ImageName"], disk.name)
+        self.assertIn("-device ide-hd,bus=ide.0,drive=driveSystem,bootindex=1",
+                      config["QEMU"]["AdditionalArguments"])
+        with self.assertRaises(FileExistsError):
+            utm.create("amd64", self.bundle, self.root, recover=source)
+        self.assertEqual(original.read_bytes(), contents)
 
     def test_never_replace(self):
         self.bundle.mkdir()

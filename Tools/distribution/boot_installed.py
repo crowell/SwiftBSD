@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -52,6 +53,88 @@ def disk_format(path):
     if head[510:520] != b"\x55\xaaEFI PART":
         raise ValueError("Expected a GPT raw image or standalone qcow2")
     return "raw"
+
+
+def fingerprint(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def source(path):
+    path = path.expanduser()
+    path = path.parent.resolve(strict=True) / path.name
+    if Path("/dev") in path.parents or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Use a regular raw or standalone qcow2 file, without symlinks")
+    return path
+
+
+def image_format(path):
+    kind = path.suffix.lower().lstrip(".")
+    if kind not in ("raw", "qcow2"):
+        raise ValueError("Use a .raw or .qcow2 image")
+    return kind
+
+
+def stage(image, private, *, guard=None):
+    # Keep the source away from both QEMU and qemu-img. Check the opened
+    # regular file against the original inode and reject a changing input.
+    info = image.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Expected a regular disk image")
+    original = fingerprint(info)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(image, flags), "rb") as src, private.open("xb") as dst:
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode) or fingerprint(info) != original:
+            raise ValueError("The input image changed before copying")
+        if guard:
+            guard(image, src.fileno())
+        # Preserve large empty regions of raw desktop images.
+        blank = bytes(2 << 20)
+        remaining = info.st_size
+        while remaining:
+            data = src.read(min(remaining, len(blank)))
+            if not data:
+                raise ValueError("Truncated source image")
+            if data == blank:
+                dst.seek(len(data), os.SEEK_CUR)
+            else:
+                dst.write(data)
+            remaining -= len(data)
+        dst.truncate(info.st_size)
+        if guard:
+            guard(image, src.fileno())
+        if fingerprint(os.fstat(src.fileno())) != original:
+            raise ValueError("Power off the guest before copying its disk")
+    return original
+
+
+def standalone(path, expected):
+    # disk_format checks backing offsets and the external-data bit before
+    # any image-driver call. Also reject external-data extensions even when
+    # a malformed header failed to declare the incompatible feature.
+    if disk_format(path) != expected:
+        raise ValueError("Image contents and filename extension disagree")
+    if expected == "raw":
+        return
+    with path.open("rb") as file:
+        head = file.read(104)
+        version = struct.unpack_from(">I", head, 4)[0]
+        shift = struct.unpack_from(">I", head, 20)[0]
+        offset = 72 if version == 2 else struct.unpack_from(">I", head, 100)[0]
+        if not 9 <= shift <= 21 or offset < (72 if version == 2 else 104) or offset % 8:
+            raise ValueError("Invalid qcow2 header")
+        while offset <= (1 << shift) - 8:
+            file.seek(offset)
+            extension = file.read(8)
+            if len(extension) != 8:
+                break
+            magic, size = struct.unpack(">II", extension)
+            if magic == 0:
+                return
+            if magic == 0x44415441:
+                raise ValueError("External qcow2 data files are not supported")
+            offset += 8 + ((size + 7) & ~7)
+    raise ValueError("Incomplete qcow2 header extensions")
 
 
 def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, network=False, writable=False,
