@@ -2328,7 +2328,16 @@ struct Scheduler {
             case 544 where r.x2 & 0xffff_ffff == 13: result = aslrControl(r, current: &task)
             case 544 where r.x2 & 0xffff_ffff == 14: result = aslrStatus(r, current: task)
             case 544: result = task.procctl(r)
-            case 232, 234, 247:
+            case 232:
+                // Realtime clocks do not consult task CPU usage. Keep their
+                // serial fallback out of the process-clock dispatcher as well.
+                switch r.x0 & 0xffff_ffff {
+                case 0, 9, 10, 13:
+                    result = SystemInfo.call(r, uid: task.process.uid) ?? .error(78)
+                default:
+                    result = cpuClock(r, current: task) ?? task.process.dispatch(r)
+                }
+            case 234, 247:
                 result = cpuClock(r, current: task) ?? task.process.dispatch(r)
             case 235...239:
                 result = task.process.signals.timers.call(r)
