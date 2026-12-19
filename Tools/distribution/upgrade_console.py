@@ -106,6 +106,8 @@ test "$(sha256 -q "$tmp")" = "{digest(app)}"
 fsync "$tmp"
 mv -f "$tmp" loader.efi
 cmp /tmp/new.efi loader.efi
+cd /mnt
+{installer.CONSOLE_PKG}
 cd /
 sync
 {finish}

@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -77,6 +78,36 @@ class InstallTests(unittest.TestCase):
                 self.assertIn(sha, script)
         with self.assertRaises(ValueError):
             installer.plan("amd64", "ufs", digest, "/dev/ada0")
+
+    def run_pkg_setup(self):
+        # fsync(1) ships with the FreeBSD installer and may be absent on the host.
+        script = "set -e\nfsync() { test -s \"$1\"; }\n" + installer.CONSOLE_PKG
+        subprocess.run(["sh", "-c", script], cwd=self.root, check=True)
+
+    def test_console_pkg_config_only_when_absent(self):
+        for fs in ("ufs", "zfs"):
+            for arch in ("amd64", "arm64"):
+                self.assertIn(installer.CONSOLE_PKG, installer.plan(arch, fs, "hash"))
+                self.assertNotIn(installer.CONSOLE_PKG, installer.plan(arch, fs, "hash", desktop=True))
+        conf = self.root / "usr/local/etc/pkg.conf"
+        self.run_pkg_setup()
+        self.assertEqual(conf.read_bytes(), b"PKG_RWHICH_DATABASE: no\n")
+        self.assertEqual(conf.stat().st_mode & 0o777, 0o644)
+        conf.write_bytes(b"PKG_RWHICH_DATABASE: yes\n")
+        self.run_pkg_setup()
+        self.assertEqual(conf.read_bytes(), b"PKG_RWHICH_DATABASE: yes\n")
+
+    def test_console_pkg_config_preserves_links(self):
+        outside = self.root / "outside"
+        (self.root / "usr/local/etc").mkdir(parents=True)
+        (self.root / "usr/local/etc/pkg.conf").symlink_to(outside)
+        self.run_pkg_setup()
+        self.assertFalse(outside.exists())
+        (self.root / "usr/local").rename(self.root / "original")
+        (self.root / "usr/local").symlink_to(outside)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_pkg_setup()
+        self.assertFalse(outside.exists())
 
     def test_reject_existing_output_and_dangling_link(self):
         self.output.symlink_to(self.root / "missing")

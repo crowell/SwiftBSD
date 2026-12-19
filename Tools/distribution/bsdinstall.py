@@ -83,6 +83,22 @@ def base_archive(arch, fetch):
     return base, digest
 
 
+# The optional reverse file index exceeds pkg's safe extraction budget
+# in the console tmpfs. Keep normal signed catalogues and package checks.
+# Run relative to the root of an offline installation. Preserve the user's
+# configuration and refuse to walk symlinks into the installer.
+CONSOLE_PKG = """for dir in usr usr/local usr/local/etc; do
+    test ! -L "$dir"
+    if [ ! -d "$dir" ]; then mkdir "$dir"; fi
+done
+conf=usr/local/etc/pkg.conf
+if [ ! -e "$conf" ] && [ ! -L "$conf" ]; then
+    echo 'PKG_RWHICH_DATABASE: no' > "$conf"
+    chmod 644 "$conf"
+    fsync "$conf"
+fi"""
+
+
 def plan(arch, fs, app_sha, target="vtbd2", *, desktop=False):
     """A bsdinstall script for our private VM or the media's placeholder."""
     if target not in ("vtbd2", "SWIFTBSD_TARGET"):
@@ -107,7 +123,7 @@ cmp /boot/boot1.efi /boot/efi/efi/freebsd/loader.efi
 echo swiftbsd-native > /etc/hostname
 dd if=/dev/zero of=/root/swiftbsd.txt bs=4096 count=1
 chmod 600 /root/swiftbsd.txt
-{'mkdir -p /usr/local' if desktop else ''}
+{'mkdir -p /usr/local' if desktop else '(cd / && ' + CONSOLE_PKG + ')'}
 {'install -d -m 700 /data/home /data/.swiftbsd /data/pkgdb /data/cache' if desktop else ''}
 fsync /root/swiftbsd.txt
 echo

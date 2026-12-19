@@ -43,6 +43,12 @@ No row implies full conformance.
   ZFS intent capacity depends on pool geometry, space and the replay
   index. [Renew the log offline](Arch/uefi/BSDINSTALL.md#renew-a-swiftbsd-zfs-log)
   before it fills. Use a disposable disk for testing.
+* [Installed consoles](Arch/uefi/BSDINSTALL.md#install-packages-on-a-networked-console)
+  bootstrap the signed FreeBSD pkg on a writable UFS2 or ZFS root. They
+  use the root filesystem for installed binaries and package databases.
+  New console configurations skip the optional `pkg rwhich` index because
+  the extracted index can exceed the temporary filesystem's budget.
+  Fetching a catalogue for kernel modules does not enable loading them.
 * Ordinary image boots keep the base read-only and persist only `/data`.
   [Serial package boots](README.md#install-freebsd-packages-in-a-serial-guest)
   link `/usr/local` to `/data/local`. [Desktop package boots](README.md#install-from-xfce-terminal)

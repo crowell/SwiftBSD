@@ -51,6 +51,8 @@ class UpgradeTests(unittest.TestCase):
             for token in (tool.RELEASE_EFI, 'test ! -L loader.efi', tool.digest(b"new loader"), 'fsync "$tmp"'):
                 self.assertLess(script.index(token), move)
             self.assertNotIn("zpool import -f", script)
+            self.assertIn("cd /mnt\n" + tool.installer.CONSOLE_PKG + "\ncd /", script)
+            self.assertLess(move, script.index(tool.installer.CONSOLE_PKG))
             self.assertNotIn("/boot/efi/", script)
             finish = "zpool export zroot" if fs == "zfs" else "umount /mnt"
             self.assertLess(move, script.index(finish))

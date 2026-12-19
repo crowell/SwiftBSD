@@ -301,9 +301,18 @@ pkg install -y tree
 /usr/local/bin/tree --version
 ```
 
-The guest uses FreeBSD's HTTPS repositories and signing keys. The initial
-catalogue import can take several minutes in software emulation. Check
-for signature or fork errors even if the command exits successfully.
+The guest uses FreeBSD's HTTPS repositories and signing keys. The console
+installer and upgrade helper set `PKG_RWHICH_DATABASE: no` in
+`/usr/local/etc/pkg.conf` only when the file is absent. The optional
+reverse file index for `pkg rwhich` can exceed pkg's extraction budget in
+`/tmp`. The setting keeps the full ports catalogue, package searches and
+signature checks enabled. If a previous configuration enables that index
+and reports `repository archive entry is too large: files`, try
+`pkg -o PKG_RWHICH_DATABASE=no update -f` for one refresh.
+
+The initial catalogue import can take several minutes in software
+emulation. Check for signature or fork errors even if the command exits
+successfully.
 Use `df -h /` to check available space. On ZFS, large updates also
 consume space in the [intent log](#persistence-tests-and-limits).
 
