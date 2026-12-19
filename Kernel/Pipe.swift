@@ -243,6 +243,7 @@ enum Pipes {
     // Poll/select/kevent can register several endpoints. The upper bound
     // matches the largest table above, with independent read/write lanes.
     struct Interests {
+        var regularFile = false
         private var bits = InlineArray<12, UInt64>(repeating: 0)
         mutating func watch(_ index: Int, writing: Bool) {
             let word = index >> 6

@@ -6736,6 +6736,7 @@ struct Filesystem {
                                  ready: status.ready, revision: status.revision)
         }
         if !file.stream {
+            pipeInterests.regularFile = true
             let size = file.node.size
             let remain = size - min(size, UInt64(file.offset))
             let inode = file.node.temporaryIndex.flatMap { Table.onDisk($0) ? nil : $0 }
@@ -6876,11 +6877,19 @@ struct Filesystem {
     // A pipe endpoint owns its incoming queue. Reading it frees space for
     // the peer writer; writing it makes the peer reader ready. A retained
     // open description keeps the endpoint stable across fd replacement.
-    func pipePeerToWake(_ r: UserFrame, held: Int?) -> Int? {
-        guard r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121,
-              case .channel(let index, _, _) = ioNode(r.x0, held: held),
-              Pipes.socketInfo(index) == nil else { return nil }
-        return index ^ 1
+    enum IOChange {
+        case rescan, regularFile, pipe(Int, writing: Bool)
+    }
+
+    func ioChange(_ r: UserFrame, held: Int?) -> IOChange {
+        guard r.x8 == 3 || r.x8 == 4 || r.x8 == 120 || r.x8 == 121 else { return .rescan }
+        let fd = Int(Int32(truncatingIfNeeded: r.x0))
+        guard let slot = held ?? (fd >= 0 && fd < descriptors.count ? descriptors[fd]?.slot : nil),
+              let file = Table.file(slot) else { return .rescan }
+        if case .channel(let index, _, _) = file.node, Pipes.socketInfo(index) == nil {
+            return .pipe(index ^ 1, writing: r.x8 == 3 || r.x8 == 120)
+        }
+        return file.stream ? .rescan : .regularFile
     }
 
     // Wake decisions use the pinned description. The original fd may

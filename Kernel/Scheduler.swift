@@ -53,9 +53,18 @@ struct Scheduler {
         var threadUsage = ResourceUsage()
         var cpu = SMP.Context()
 
-        func eligible(endpoint: Int?, writing: Bool) -> Bool {
+        func eligible(_ change: Filesystem.IOChange) -> Bool {
             guard case .io(let reason) = state else { return false }
-            if let endpoint {
+            switch change {
+            case .rescan: break
+            case .regularFile:
+                // The offset or size can affect a knote on a regular file.
+                // A poll of that kqueue uses the same registration path.
+                switch reason {
+                case .select, .kevent: return pipeInterests.regularFile
+                default: return false
+                }
+            case .pipe(let endpoint, let writing):
                 switch reason {
                 case .select, .kevent:
                     return pipeInterests.contains(endpoint, writing: writing)
@@ -142,7 +151,7 @@ struct Scheduler {
             if unsafe sleepers[word] == 0 { unsafe occupied &= ~(1 << word) }
         }
 
-        static func wakeIO(endpoint: Int?, writing: Bool) -> UInt8 {
+        static func wakeIO(_ change: Filesystem.IOChange) -> UInt8 {
             var pending = unsafe occupied
             var targets: UInt8 = 0
             while pending != 0 {
@@ -156,7 +165,7 @@ struct Scheduler {
                         unregisterIO(slot)
                         continue
                     }
-                    if unsafe cells[slot].payload!.eligible(endpoint: endpoint, writing: writing) {
+                    if unsafe cells[slot].payload!.eligible(change) {
                         unsafe cells[slot].payload!.state = .ready
                         targets |= 1 << (unsafe cells[slot].payload!.cpu.trapCPU)
                         unregisterIO(slot)
@@ -1118,8 +1127,8 @@ struct Scheduler {
 
     // Wake the CPUs that own the saved continuation immediately. An
     // event racing a secondary's transition to sleep leaves a notification.
-    private mutating func wakeIO(endpoint: Int? = nil, writing: Bool = false) {
-        let targets = ThreadHandle.wakeIO(endpoint: endpoint, writing: writing)
+    private mutating func wakeIO(_ change: Filesystem.IOChange = .rescan) {
+        let targets = ThreadHandle.wakeIO(change)
         if targets != 0 { wakeCPUs(targets) }
     }
 
@@ -2621,9 +2630,7 @@ struct Scheduler {
                task.process.fs.waitingOnPipe(r, held: task.blockedIO),
                task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
                 task.pipeWritten += n
-                if let endpoint = task.process.fs.pipePeerToWake(r, held: task.blockedIO) {
-                    wakeIO(endpoint: endpoint)
-                } else { wakeIO() }
+                wakeIO(task.process.fs.ioChange(r, held: task.blockedIO))
                 task.state = .io(.write)
                 task.retry = true
                 return .stop
@@ -2675,10 +2682,10 @@ struct Scheduler {
                 #endif
             }
             if case .error(4) = result, r.x8 == 3 { task.process.signals.post(2) }
-            let pipePeer: Int?
+            let change: Filesystem.IOChange
             if ThreadHandle.hasWaiters, case .value(let n) = result, n > 0 {
-                pipePeer = task.process.fs.pipePeerToWake(r, held: task.blockedIO)
-            } else { pipePeer = nil }
+                change = task.process.fs.ioChange(r, held: task.blockedIO)
+            } else { change = .rescan }
             if let slot = task.blockedIO {
                 Filesystem.releaseIO(slot)
                 task.blockedIO = nil
@@ -2697,9 +2704,9 @@ struct Scheduler {
                    (level == 0xffff && option == 0x1002) || (level == 6 && option == 4) { wakeIO() }
             case 4, 121:
                 terminalEvents(&task)
-                if let pipePeer { wakeIO(endpoint: pipePeer) } else { wakeIO() }
+                wakeIO(change)
             case 3, 120:
-                if let pipePeer { wakeIO(endpoint: pipePeer, writing: true) } else { wakeIO() }
+                wakeIO(change)
             case 6, 56, 90, 92, 575:
                 terminalEvents(&task)
                 wakeIO()
@@ -2985,8 +2992,12 @@ struct Scheduler {
         precondition(cpu == smp_cpu_id())
         let runtime = unsafe UnsafePointer<Runtime>(bitPattern: UInt(address))!.pointee
         var job = SMP.Job()
+        var idleStart: UInt64?
         while true {
-            let waiting = clock_ticks()
+            // Charge idle time on the next acquisition. Taking Giant just
+            // to account for the sleep would queue us twice per wake.
+            let waiting = idleStart ?? clock_ticks()
+            idleStart = nil
             SMP.enterScheduler()
             let start = clock_ticks()
             if cpu == 0 { unsafe SystemInfo.accounting.idle(start &- waiting) }
@@ -3009,10 +3020,8 @@ struct Scheduler {
             case .idle(let deadline):
                 if cpu == 0 {
                     let before = clock_ticks()
+                    idleStart = before
                     if before < deadline { _ = clock_wait(deadline) }
-                    SMP.enterScheduler()
-                    unsafe SystemInfo.accounting.idle(clock_ticks() &- before)
-                    SMP.releaseKernel()
                 } else { smp_park(cpu) }
             }
         }
