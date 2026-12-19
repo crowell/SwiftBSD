@@ -57,14 +57,21 @@ def run_benchmark(console, args):
         f"(worker={worker}; {script}; echo $? >/tmp/bench-{worker}.exit) &"
         for worker in range(args.workers)
     )
+    # One independent user-mode workload checks that a filesystem syscall
+    # storm does not suppress genuine AP compute. Keep it outside the file
+    # workers' subshell so their wait measures only file creation.
+    burn = (f"awk 'BEGIN {{ x=0; for (i=0; i<{args.burn_iterations}; i++) x+=i; print x }}' "
+            ">/tmp/bench-cpu.out & ") if args.mixed_cpu else ""
     marker = len(console.log)
     start = time.monotonic()
-    console.run(f"({workers} wait; echo BENCH_DONE) &", quiet=True)
+    console.run(f"{burn}({workers} wait; echo BENCH_DONE) &", quiet=True)
     if not console.until(b"BENCH_DONE\n", start=marker, timeout=1200):
         raise TimeoutError("file creation")
     elapsed = time.monotonic() - start
     after = cp_times(console, args.cpus)
     syscalls = number(console, "vm.stats.sys.v_syscall") - calls
+    if args.mixed_cpu:
+        console.run("wait; test -s /tmp/bench-cpu.out", quiet=True)
     console.run(
         f"test $(find /data/bench -type f | wc -l) -eq {args.files * args.workers}"
         + " && test \"$(cat /data/bench/w0-0)\" = x",
@@ -85,6 +92,7 @@ def run_benchmark(console, args):
         "workers": args.workers, "files_per_worker": args.files,
         "create_seconds": round(elapsed, 3), "sync_seconds": round(sync_seconds, 3),
         "syscalls": syscalls, "cpu_user_nice_system_intr_idle_percent": percentages,
+        "mixed_cpu": args.mixed_cpu,
         "kernel": str(args.kernel),
     }), flush=True)
 
@@ -98,9 +106,14 @@ def main():
     parser.add_argument("--cpus", type=int, choices=(1, 2, 4), required=True)
     parser.add_argument("--workers", type=int, choices=(1, 2, 4), default=4)
     parser.add_argument("--files", type=int, default=2000)
+    parser.add_argument("--mixed-cpu", action="store_true",
+                        help="run an independent awk compute process during file creation")
+    parser.add_argument("--burn-iterations", type=int, default=30_000_000)
     args = parser.parse_args()
     if not 1 <= args.files <= 5000:
         parser.error("--files must be between 1 and 5000")
+    if not 1 <= args.burn_iterations <= 100_000_000:
+        parser.error("--burn-iterations must be between 1 and 100000000")
     if args.arch == "x86_64" and args.accel == "hvf":
         parser.error("amd64 HVF requires an amd64 host")
     args.kernel = args.kernel.resolve(strict=True)
