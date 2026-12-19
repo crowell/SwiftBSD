@@ -95,22 +95,25 @@ def usb_pointers(c):
     pointer("abs", x, y, False)
     if not c.until(b"MotionNotify event", start, timeout=12):
         raise RuntimeError("Missing USB tablet motion in Xorg")
-    for absolute, dx in ((True, 0), (False, 32), (True, 0)):
+    # The final move exceeds one SysMouse packet. A button transition
+    # in the same tablet report must happen at the final position.
+    for absolute, target in ((True, 290), (False, 322), (True, 290), (True, 160), (True, 456)):
         select(absolute)
         start = len(c.log)
         for down in (True, False):
             if absolute:
-                pointer("abs", x, y, down)
+                pointer("abs", target * 32768 // width, y, down)
             else:
-                pointer("rel", dx if down else 0, 0, down)
+                pointer("rel", 32 if down else 0, 0, down)
         if not c.until(b"ButtonRelease event", start, timeout=12):
             raise RuntimeError("Missing button release in Xorg")
         if not c.until(b"same_screen", c.log.index(b"ButtonRelease event", start), timeout=5):
             raise RuntimeError("Incomplete xev event")
         events = c.log[start:]
-        match = re.search(rb"ButtonPress event.*?ButtonRelease event.*?root:\((\d+),(\d+)\)", events, re.S)
-        if not match or abs(int(match[1]) - (290 + dx)) > 2 or abs(int(match[2]) - 232) > 2:
-            raise RuntimeError(f"Incorrect pointer location or missing click: {events!r}")
+        for event in (b"ButtonPress", b"ButtonRelease"):
+            match = re.search(event + rb" event.*?root:\((\d+),(\d+)\)", events, re.S)
+            if not match or abs(int(match[1]) - target) > 2 or abs(int(match[2]) - 232) > 2:
+                raise RuntimeError(f"Incorrect {event!r} at x={target}: {events!r}")
     c.run('kill "$probe"')
     print("PASS Xorg USB tablet, captured mouse and tablet resynchronization", flush=True)
 
