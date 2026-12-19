@@ -175,6 +175,51 @@ private struct SerialLine {
     }
 }
 
+#if (PACKAGES && XFCE) || (NATIVE_DISK && !XFCE)
+// pw(8) and pwd_mkdb(8) write regular sibling files and atomically
+// rename them. Only these names, ownership and modes may shadow /etc.
+enum AccountFile {
+    case group, master, passwd, pwd, spwd
+
+    init?(_ name: Span<UInt8>, temporary: Bool) {
+        if !temporary {
+            if name.equals("group") { self = .group }
+            else if name.equals("master.passwd") { self = .master }
+            else if name.equals("passwd") { self = .passwd }
+            else if name.equals("pwd.db") { self = .pwd }
+            else if name.equals("spwd.db") { self = .spwd }
+            else { return nil }
+            return
+        }
+        if name.equals("pwd.db.tmp") { self = .pwd; return }
+        if name.equals("spwd.db.tmp") { self = .spwd; return }
+        let start: Int
+        if name.count == 12 && name.extracting(0..<6).equals("group.") {
+            self = .group
+            start = 6
+        } else if (name.count == 9 || name.count == 14) && name.extracting(0..<3).equals("pw.") {
+            if name.count == 14 {
+                guard name.extracting(9..<14).equals(".orig") else { return nil }
+                self = .passwd
+            } else { self = .master }
+            start = 3
+        } else { return nil }
+        for i in start..<(start + 6) {
+            switch name[i] {
+            case 48...57, 65...90, 97...122: break
+            default: return nil
+            }
+        }
+    }
+
+    var mode: UInt64 { self == .master || self == .spwd ? 0o600 : 0o644 }
+
+    func accepts(_ file: FilePermissions) -> Bool {
+        file.uid == 0 && file.gid == 0 && file.mode & ~mode == 0
+    }
+}
+#endif
+
 // The effective owner class takes precedence over group and other bits.
 // Descriptors retain the access granted at open, including across login.
 struct FilePermissions {
@@ -590,6 +635,11 @@ struct Filesystem {
                 if name.equals("tmp") { return .dir(.tmp) }
                 if name.equals("dev") { return .dir(.dev) }
             }
+            #if NATIVE_DISK && !XFCE
+            if let parent = baseIndex, let account = NativeFiles.accountOverride(parent, name) {
+                return .base(account)
+            }
+            #endif
             #if PACKAGES
             if name.equals("shells"), let copy = Table.access({ $0.shellList }), copy.image == index {
                 return .temporary(copy.slot)
@@ -683,6 +733,9 @@ struct Filesystem {
                     if NativeDesktop.active && writableParent != nil { return }
                     #endif
                     NativeFiles.visit(index) { name, child in
+                        #if !XFCE
+                        if NativeFiles.privateAccounts(index, name) { return true }
+                        #endif
                         #if PACKAGES && XFCE
                         if index == BaseImage.root && Filesystem.dataMounted && name.equals("data") { return true }
                         if let overlay, Table.access({ $0.diskChild(overlay, name) }) != nil { return true }
@@ -2622,6 +2675,13 @@ struct Filesystem {
             releaseDrained(slot)
         }
 
+        #if NATIVE_DISK && !XFCE
+        func hasOtherDescription(_ node: Node, excluding slot: Int = -1) -> Bool {
+            for index in 0..<files.count where index != slot && files[index]?.node == node { return true }
+            return false
+        }
+        #endif
+
         private static func releaseDrained(_ slot: Int) {
             access { table in
                 guard let file = table.files[slot] else { return }
@@ -2629,6 +2689,12 @@ struct Filesystem {
                     table.files[slot]?.references -= 1
                     return
                 }
+                #if NATIVE_DISK && !XFCE
+                if case .base(let i) = file.node, NativeFiles.retired(i),
+                   !table.hasOtherDescription(file.node, excluding: slot) {
+                    NativeFiles.closeRetired(i)
+                }
+                #endif
                 // O_PATH pins the inode without opening a device, FIFO or
                 // ordinary file. Never invoke a device close or emit IN_CLOSE.
                 if file.pathOnly {
@@ -3294,6 +3360,9 @@ struct Filesystem {
                     guard alias(number) else { return .error(45) }
                     return .found(target)
                 }
+                #if NATIVE_DISK && !XFCE
+                if let base = dir.baseIndex, NativeFiles.privateAccounts(base, name) { return .error(13) }
+                #endif
                 guard let raw = boundary ? current : dir.child(name) else {
                     if i == path.count || (mkdir && next == path.count) {
                         return .missing(dir, TemporaryFile.Name(name))
@@ -4204,6 +4273,18 @@ struct Filesystem {
     }
 
     #if NATIVE_DISK
+    #if !XFCE
+    private func publishAccount(_ source: Int, replacing id: Int, uid: UInt64) -> ResultCode? {
+        guard let account = NativeFiles.accountTarget(id) else { return nil }
+        guard uid == 0, NativeFiles.writable else { return .error(30) }
+        // flopen(3) keeps the previous database locked across rename.
+        // Check again on close because O_EMPTY_PATH can reopen a held fd.
+        if NativeFiles.pinned(id) { return .error(16) }
+        let keepOld = NativeFiles.owns(id) && Table.access { $0.hasOtherDescription(.base(id)) }
+        return NativeFiles.publishAccount(source, replacing: id, account: account, keepOld: keepOld)
+    }
+    #endif
+
     private enum NativeRemoval { case unlink, move, replace }
     private func nativeRemoval(_ entry: Node, uid: UInt64, operation: NativeRemoval = .unlink) -> UInt64? {
         // Removing or renaming a symlink changes its parent's directory
@@ -4336,6 +4417,11 @@ struct Filesystem {
                 if exchange { return .error(45) }
                 if from.directory == nil && node.directory != nil { return .error(21) }
                 if from.directory != nil && node.directory == nil { return .error(20) }
+                #if !XFCE
+                if let id = node.baseIndex, let result = publishAccount(i, replacing: id, uid: uid) {
+                    return result
+                }
+                #endif
                 guard let id = node.baseIndex, let info = NativeFiles.stat(id),
                       let leaf = NativeFiles.name(id) else { return .error(30) }
                 if let error = nativeRemoval(node, uid: uid, operation: .replace) { return .error(error) }
@@ -6771,6 +6857,11 @@ struct Filesystem {
         guard number < descriptors.count, let handle = descriptors[Int(number)],
               let file = Table.file(handle.slot), case .base(let i) = file.node,
               NativeFiles.owns(i), file.node.mode & 0o170000 == 0o100000 else { return nil }
+        #if !XFCE
+        // A detached file is an immutable snapshot. MAP_SHARED must
+        // never fault pages from a reused disk inode or the new pathname.
+        if NativeFiles.retired(i) { return nil }
+        #endif
         let writable = file.flags & 3 == 2 && handle.capability.allows(30) && NativeFiles.editable(i, directory: false)
         return (i, file.readable, writable)
     }

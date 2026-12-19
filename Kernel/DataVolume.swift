@@ -569,48 +569,7 @@ struct DataVolume {
         }
     }
 
-    // pw(8) and pwd_mkdb(8) write regular sibling files and atomically
-    // rename them. Only these names, ownership and modes may shadow /etc.
-    enum Account {
-        case group, master, passwd, pwd, spwd
-
-        init?(_ name: Span<UInt8>, temporary: Bool) {
-            if !temporary {
-                if name.equals("group") { self = .group }
-                else if name.equals("master.passwd") { self = .master }
-                else if name.equals("passwd") { self = .passwd }
-                else if name.equals("pwd.db") { self = .pwd }
-                else if name.equals("spwd.db") { self = .spwd }
-                else { return nil }
-                return
-            }
-            if name.equals("pwd.db.tmp") { self = .pwd; return }
-            if name.equals("spwd.db.tmp") { self = .spwd; return }
-            let start: Int
-            if name.count == 12 && name.extracting(0..<6).equals("group.") {
-                self = .group
-                start = 6
-            } else if (name.count == 9 || name.count == 14) && name.extracting(0..<3).equals("pw.") {
-                if name.count == 14 {
-                    guard name.extracting(9..<14).equals(".orig") else { return nil }
-                    self = .passwd
-                } else { self = .master }
-                start = 3
-            } else { return nil }
-            for i in start..<(start + 6) {
-                switch name[i] {
-                case 48...57, 65...90, 97...122: break
-                default: return nil
-                }
-            }
-        }
-
-        var mode: UInt64 { self == .master || self == .spwd ? 0o600 : 0o644 }
-
-        func accepts(_ file: FilePermissions) -> Bool {
-            file.uid == 0 && file.gid == 0 && file.mode & ~mode == 0
-        }
-    }
+    typealias Account = AccountFile
 
     static func accountParent(_ parent: Int) -> Bool {
         parent <= -7 && BaseImage.path(-7 - parent, { $0.equals("/etc") }) == true

@@ -96,6 +96,9 @@ enum NativeFiles {
             Console.write(" on / (ufs")
         }
         unsafe mounted = true
+        #if !XFCE
+        guard loadAccounts() else { Console.failure("invalid installed account store") }
+        #endif
         if writable { Console.write(", read/write)\n") }
         else { Console.write(", read-only)\n") }
         return true
@@ -115,6 +118,9 @@ extension NativeFiles {
         var generation: UInt64 = 0
         var next = 0
         var pins = 0
+        #if !XFCE
+        var retired: Int?
+        #endif
     }
 
     // Page-local entries keep stable indices while the registry grows.
@@ -385,7 +391,7 @@ extension NativeFiles {
         let count = unsafe used
         for n in lower..<count {
             let item = unsafe entries[n]
-            if item.file?.parent != parent { continue }
+            if item.file?.parent != parent || item.file?.links == 0 { continue }
             if !body(item.leaf.bytes.span.extracting(0..<item.leaf.count), first + n) { break }
         }
         return true
@@ -393,6 +399,12 @@ extension NativeFiles {
 
     static func read(_ i: Int, offset: UInt64, into bytes: inout MutableSpan<UInt8>) -> Int? {
         guard let info = stat(i) else { return nil }
+        #if !XFCE
+        if let slot = unsafe entries[i - first].retired {
+            guard offset <= info.size, UInt64(bytes.count) <= info.size - offset else { return nil }
+            return readRetired(slot, offset: offset, into: &bytes)
+        }
+        #endif
         #if hasFeature(Embedded)
         // If a mapped prefix overlaps the request, satisfy the read from
         // shared frames first. A short read ends at the cache boundary.
@@ -445,6 +457,9 @@ extension NativeFiles {
         guard writable else { return false }
         if !directory {
             guard let info = stat(i) else { return false }
+            #if !XFCE
+            if unsafe info.parent == overrides { return false }
+            #endif
             // A no-follow metadata operation names the symlink itself.
             // Do not relax the regular-file check for data writes.
             let link = metadataOnly && info.mode & 0o170000 == 0o120000 && info.links == 1
@@ -455,7 +470,7 @@ extension NativeFiles {
                 var count: UInt64 = 0
                 let end = unsafe used
                 for slot in 0..<end {
-                    guard let alias = unsafe entries[slot].file, alias.inode == info.inode else { continue }
+                    guard let alias = unsafe entries[slot].file, alias.links != 0, alias.inode == info.inode else { continue }
                     guard editable(alias.parent, directory: true) else { return false }
                     count += 1
                 }
@@ -495,6 +510,7 @@ extension NativeFiles {
     private static func refreshAliases(_ inode: UInt64) -> Bool {
         let end = unsafe used
         for slot in 0..<end where unsafe entries[slot].file?.inode == inode {
+            if unsafe entries[slot].file?.links == 0 { continue }
             guard refresh(first + slot) else { return false }
         }
         return true
@@ -524,7 +540,8 @@ extension NativeFiles {
         return folder || info.links == 1 || refreshAliases(info.inode)
     }
 
-    static func rename(_ i: Int, to leaf: TemporaryFile.Name, replacing target: Int?, into parent: Int? = nil) -> Bool {
+    static func rename(_ i: Int, to leaf: TemporaryFile.Name, replacing target: Int?, into parent: Int? = nil,
+                       retainTarget: Bool = false) -> Bool {
         guard let info = stat(i), let old = name(i), editable(info.parent, directory: true) else { return false }
         let destination = parent ?? info.parent
         guard editable(destination, directory: true) else { return false }
@@ -558,7 +575,7 @@ extension NativeFiles {
             }) == true else { return false }
         }
         if let target, let meta = stat(target) {
-            unlink(target, release: true)
+            unlink(target, release: !retainTarget)
             if meta.links > 1 && meta.mode & 0o170000 != 0o040000 { _ = refreshAliases(meta.inode) }
         }
         unlink(i, release: false)
@@ -573,7 +590,9 @@ extension NativeFiles {
         unsafe buckets[slot] = i
         if owns(info.parent) { _ = refresh(info.parent) }
         if destination != info.parent && owns(destination) { _ = refresh(destination) }
-        return refresh(i)
+        // The swap has already committed. The caller must finish detaching
+        // an open predecessor even if rereading the new metadata fails.
+        return refresh(i) || retainTarget
     }
 
     #if XFCE && PACKAGES
@@ -722,5 +741,160 @@ extension NativeFiles {
         return info.links > 1 ? refreshAliases(info.inode) : refresh(i)
     }
 }
+
+#if !XFCE
+// The EFI loader reads the original /etc files into fixed-size slots.
+// Keep those originals bootable. Each pw(8) rename commits one replacement
+// to a private directory on the same filesystem as its temporary file.
+extension NativeFiles {
+    private static let accountDirectory = ".swiftbsd-pw"
+    private nonisolated(unsafe) static var etc = -1
+    private nonisolated(unsafe) static var overrides = -1
+
+    static func privateAccounts(_ parent: Int, _ name: Span<UInt8>) -> Bool {
+        unsafe parent == etc && name.equals(accountDirectory)
+    }
+
+    // Enumerate once, before login. A failed read or bad metadata must
+    // never look like a missing override and restore the factory password.
+    private static func loadAccounts() -> Bool {
+        guard let parent = BaseImage.lookup(BaseImage.root, "etc".utf8Span.span) else { return false }
+        unsafe etc = parent
+        var storage: Int?
+        var valid = true
+        guard visit(parent, { name, index in
+            if name.equals(accountDirectory) {
+                if storage != nil { valid = false; return false }
+                storage = index
+            }
+            return true
+        }), valid else { return false }
+        guard let storage else { return true }
+        guard let meta = stat(storage), meta.mode == 0o040700, meta.uid == 0, meta.gid == 0,
+              visit(storage, { name, id in
+                  guard let kind = AccountFile(name, temporary: false),
+                        let info = stat(id), validAccount(info, kind),
+                        BaseImage.lookup(parent, name) != nil else { valid = false; return false }
+                  return true
+              }), valid else { return false }
+        unsafe overrides = storage
+        return true
+    }
+
+    private static func accountStorage() -> Int? {
+        if unsafe overrides >= 0 { return unsafe overrides }
+        guard let dir = unsafe create(etc, accountDirectory.utf8Span.span, mode: 0o700,
+                                      uid: 0, gid: 0, folder: true) else { return nil }
+        unsafe overrides = dir
+        return dir
+    }
+
+    private static func validAccount(_ info: BaseImage.Metadata, _ type: AccountFile) -> Bool {
+        info.links == 1 && info.mode & 0o170000 == 0o100000 &&
+            type.accepts(FilePermissions(uid: info.uid, gid: info.gid, mode: info.mode & 0o7777))
+    }
+
+    static func accountOverride(_ parent: Int, _ name: Span<UInt8>) -> Int? {
+        guard unsafe parent == etc && overrides >= 0 else { return nil }
+        return unsafe find(overrides, name)
+    }
+
+    static func accountTarget(_ index: Int) -> AccountFile? {
+        guard let info = BaseImage.stat(index) else { return nil }
+        if owns(index) {
+            guard unsafe info.parent == overrides, let leaf = name(index) else { return nil }
+            return AccountFile(leaf.bytes.span.extracting(0..<leaf.count), temporary: false)
+        }
+        guard unsafe info.parent == etc else { return nil }
+        return BaseImage.path(index) { AccountFile($0.extracting(5...), temporary: false) } ?? nil
+    }
+
+    // Only unlinked versions with live open descriptions need private
+    // pages. A slot cannot outlive the last descriptor for that version.
+    private struct OldAccount {
+        var pages = UserSpace.SharedPages()
+        var occupied = false
+    }
+    private nonisolated(unsafe) static var oldAccounts = OpenFileSlots<OldAccount>(repeating: OldAccount())
+
+    private static func saveAccount(_ index: Int, size: Int) -> Int? {
+        var slot = 0
+        while unsafe slot < oldAccounts.count && oldAccounts[slot].occupied { slot += 1 }
+        guard unsafe slot < oldAccounts.count && oldAccounts[slot].pages.resize((size + 4095) / 4096)
+        else { return nil }
+        var page = InlineArray<4096, UInt8>(repeating: 0)
+        var offset = 0
+        while offset < size {
+            let n = min(size - offset, page.count)
+            var part = page.mutableSpan._consumingExtracting(0..<n)
+            guard read(index, offset: UInt64(offset), into: &part) == n,
+                  unsafe oldAccounts[slot].pages.writeChunk(at: offset, bytes: part.span) else {
+                unsafe oldAccounts[slot].pages.destroy()
+                return nil
+            }
+            offset += n
+        }
+        unsafe oldAccounts[slot].occupied = true
+        return slot
+    }
+
+    static func retired(_ index: Int) -> Bool {
+        unsafe owns(index) && entries[index - first].retired != nil
+    }
+
+    static func closeRetired(_ index: Int) {
+        guard owns(index), let slot = unsafe entries[index - first].retired else { return }
+        unsafe oldAccounts[slot].pages.destroy()
+        unsafe oldAccounts[slot].occupied = false
+        unsafe entries[index - first] = Entry(next: free)
+        unsafe free = index
+    }
+
+    private static func readRetired(_ slot: Int, offset: UInt64, into bytes: inout MutableSpan<UInt8>) -> Int? {
+        var done = 0
+        while done < bytes.count {
+            guard let n = unsafe oldAccounts[slot].pages.withChunk(at: Int(offset) + done,
+                count: bytes.count - done, { input in
+                    for j in 0..<input.count { bytes[done + j] = input[j] }
+                    return input.count
+                }) else { return nil }
+            done += n
+        }
+        return done
+    }
+
+    static func publishAccount(_ source: Int, replacing target: Int, account: AccountFile, keepOld: Bool) -> ResultCode {
+        if pinned(source) { return .error(16) }
+        guard let input = stat(source), unsafe input.parent == etc,
+              let old = name(source), validAccount(input, account),
+              AccountFile(old.bytes.span.extracting(0..<old.count), temporary: true) == account,
+              let info = BaseImage.stat(target), validAccount(info, account),
+              let leaf = name(target) ?? (BaseImage.path(target) { TemporaryFile.Name($0.extracting(5...)) }),
+              let storage = accountStorage() else { return .error(30) }
+        let prior = owns(target) ? target : nil
+        guard lookup(storage, leaf.bytes.span.extracting(0..<leaf.count)) == prior else { return .error(5) }
+        var saved: Int?
+        if keepOld {
+            guard let slot = saveAccount(target, size: Int(info.size)) else { return .error(12) }
+            saved = slot
+        }
+        guard rename(source, to: leaf, replacing: prior, into: storage, retainTarget: saved != nil) else {
+            if let saved {
+                unsafe oldAccounts[saved].pages.destroy()
+                unsafe oldAccounts[saved].occupied = false
+            }
+            return .error(5)
+        }
+        if let saved {
+            unsafe entries[target - first].retired = saved
+            unsafe entries[target - first].file = .init(mode: info.mode, uid: info.uid, gid: info.gid,
+                size: info.size, inode: info.inode, links: 0, mtime: info.mtime, parent: storage,
+                allocatedBlocks: info.allocatedBlocks, atime: info.atime, atimeNanos: info.atimeNanos,
+                mtimeNanos: info.mtimeNanos)
+        }
+        return .value(0)
+    }
+}
+#endif
 
 #endif
