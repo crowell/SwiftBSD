@@ -1553,6 +1553,7 @@ struct Scheduler {
             jobs[cpu].translationRoot = roots[cpu]
             jobs[cpu].pid = slots.span[slot]!.process.pid
             jobs[cpu].ppid = slots.span[slot]!.process.ppid
+            jobs[cpu].tid = slots.span[slot]!.tid
             jobs[cpu].realUID = slots.span[slot]!.process.credentials.realUID
             jobs[cpu].effectiveUID = slots.span[slot]!.process.credentials.uid
             jobs[cpu].realGID = slots.span[slot]!.process.credentials.realGID
@@ -1566,6 +1567,7 @@ struct Scheduler {
         jobs[primary].frame = task.frame
         jobs[primary].pid = task.process.pid
         jobs[primary].ppid = task.process.ppid
+        jobs[primary].tid = task.tid
         jobs[primary].realUID = task.process.credentials.realUID
         jobs[primary].effectiveUID = task.process.credentials.uid
         jobs[primary].realGID = task.process.credentials.realGID

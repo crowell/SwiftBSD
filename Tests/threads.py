@@ -45,7 +45,7 @@ def build(clang, archive, image, probes=THREADS):
         subprocess.run(["tar", "-xJf", "-", "-C", root, "./usr/include", "./usr/lib",
                         "./lib", "./libexec"], stdin=source, check=True)
         for name, path in probes:
-            links = ["-pthread"] if name in ("pthread", "smp", "hot", "altstack", "exterr", "sigwait", "rctl") else []
+            links = ["-pthread"] if name in ("pthread", "smp", "thrself", "hot", "altstack", "exterr", "sigwait", "rctl") else []
             if name == "sysarch" and machine == 62: links = ["-pthread"]
             if name == "mqueue": links = ["-lrt"]
             # fexecve this same probe after chroot without an ELF interpreter.

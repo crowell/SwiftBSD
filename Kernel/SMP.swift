@@ -64,6 +64,7 @@ extension SMP {
         // these calls without touching the boot CPU's scheduler or VM state.
         var pid: UInt64 = 0
         var ppid: UInt64 = 0
+        var tid: UInt64 = 0
         var realUID: UInt64 = 0
         var effectiveUID: UInt64 = 0
         var realGID: UInt64 = 0
@@ -143,6 +144,26 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
         let fastCalls = unsafe job.pointee.fastCalls
         let budget = unsafe job.pointee.batchTicks
         let withinBudget = trapped &- (unsafe job.pointee.start) < budget
+        // thr_self only copies this thread's immutable ID. The worker may
+        // write it when the process owns its VM exclusively and the entire
+        // destination is backed by private, already writable pages. Other
+        // mappings return to the BSP for normal fault and COW handling.
+        if syscall && fastCalls < 1023 && withinBudget && number == 432,
+           unsafe job.pointee.copyoutSlot >= 0 {
+            let output = entry == 0 || entry == 198
+                ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
+            let tid = unsafe job.pointee.tid
+            var bytes = InlineArray<8, UInt8>(repeating: 0)
+            for i in 0..<8 { bytes[i] = UInt8(truncatingIfNeeded: tid >> (i * 8)) }
+            if UserSpace.workerWritePrivate(unsafe job.pointee.copyoutSlot,
+                                            stackBytes: unsafe job.pointee.stackBytes,
+                                            at: output, from: bytes.span) {
+                if entry == 0 || entry == 198 { unsafe job.pointee.frame.x8 = number }
+                unsafe ResultCode.value(0).apply(to: &job.pointee.frame)
+                unsafe job.pointee.fastCalls &+= 1
+                continue
+            }
+        }
         if syscall && fastCalls < 1023 && withinBudget && number == 234,
            unsafe job.pointee.copyoutSlot >= 0 {
             let indirect = entry == 0 || entry == 198
