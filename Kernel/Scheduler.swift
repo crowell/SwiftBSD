@@ -35,6 +35,7 @@ struct Scheduler {
         var pipeInterests = Pipes.Interests()
         var blockedIO: Int?
         var pipeWritten: UInt64 = 0
+        var vectors: UserSpace.PipeVectors?
         var sending: SendFile?
         var waitingFIFO: Int?
         var pending = PendingSignals()
@@ -68,7 +69,7 @@ struct Scheduler {
                 }
             }
             if let held = blockedIO {
-                let amount = frame.x8 == 4 ? frame.x2 - pipeWritten : UInt64.max
+                let amount = (vectors?.total ?? (frame.x8 == 4 ? frame.x2 : UInt64.max)) - pipeWritten
                 return Filesystem.canRetryIO(held, writing: frame.x8 == 4 || frame.x8 == 121,
                                              remaining: amount)
             }
@@ -165,9 +166,18 @@ struct Scheduler {
             return targets
         }
 
+        func discardVectors() {
+            precondition(live)
+            if var plan = unsafe Self.cells[identity.slot].payload!.vectors {
+                plan.release()
+                unsafe Self.cells[identity.slot].payload!.vectors = nil
+            }
+        }
+
         func release() {
             precondition(live)
             Self.unregisterIO(identity.slot)
+            discardVectors()
             unsafe Self.cells[identity.slot].payload = nil
         }
 
@@ -2584,7 +2594,10 @@ struct Scheduler {
             return .yield
         default:
             let transfer: ResultCode
-            if let slot = task.blockedIO {
+            if let slot = task.blockedIO, let vectors = task.current.record.vectors {
+                precondition(r.x8 == 121)
+                transfer = Pipes.writev(Filesystem.waitingPipeEndpoint(slot)!, vectors, written: task.pipeWritten)
+            } else if let slot = task.blockedIO {
                 var request = r
                 if task.pipeWritten != 0 {
                     request.x1 += task.pipeWritten
@@ -2593,11 +2606,18 @@ struct Scheduler {
                 transfer = task.process.fs.resumeIO(slot, request, uid: task.process.uid, pid: task.process.pid)
             } else {
                 transfer = task.process.dispatch(r)
+                if r.x8 == 121 {
+                    task.current.record.vectors = task.process.fs.pendingVectors
+                    task.process.fs.pendingVectors = nil
+                }
             }
             // A blocking pipe write may span several ring fills. Keep
             // the original frame and an open-file reference while the
             // reader drains each prefix. Never replay committed bytes.
-            if r.x8 == 4, case .value(let n) = transfer, n != 0, n < r.x2 - task.pipeWritten,
+            let vectorPlan = r.x8 == 121 ? task.current.record.vectors : nil
+            if r.x8 == 4 || vectorPlan != nil,
+               case .value(let n) = transfer, n != 0,
+               n < (vectorPlan?.total ?? r.x2) - task.pipeWritten,
                task.process.fs.waitingOnPipe(r, held: task.blockedIO),
                task.process.fs.waitForIO(r, held: &task.blockedIO, deadline: &task.timeout) {
                 task.pipeWritten += n
@@ -2632,6 +2652,7 @@ struct Scheduler {
                 task.retry = true
                 return .stop
             }
+            if vectorPlan != nil { task.current.discardVectors() }
             if task.pipeWritten == 0 {
                 result = transfer
             } else {
@@ -3264,9 +3285,11 @@ struct Scheduler {
         guard case .zombie(let status) = slots[root]!.task.state else { preconditionFailure() }
         queues[root].discard()
         for i in 0..<peerBound {
+            threads[i]?.discardVectors()
             if let slot = threads[i]?.record.blockedIO { Filesystem.releaseIO(slot) }
         }
         for i in 0..<slots.count where i != active && slots[i] != nil {
+            slots[i]?.task.current.discardVectors()
             if let slot = slots[i]?.task.blockedIO { Filesystem.releaseIO(slot) }
             queues[i].discard()
             slots[i]?.task.userTrace.close()
@@ -3913,6 +3936,8 @@ extension Scheduler {
                 thread.processWait = nil
             }
             if let slot = thread.blockedIO {
+                thread.vectors?.release()
+                thread.vectors = nil
                 Filesystem.releaseIO(slot)
                 thread.blockedIO = nil
             }

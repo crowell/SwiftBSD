@@ -588,6 +588,28 @@ enum Pipes {
         return enqueue(index, Int(count), file: file, eor: eor) { queue, n in queue.stage(address, n, offset: 0) }
     }
 
+    #if hasFeature(Embedded)
+    static func writev(_ index: Int, _ vectors: UserSpace.PipeVectors,
+                       written: UInt64) -> ResultCode {
+        precondition(written <= vectors.total)
+        return enqueue(index, Int(vectors.total - written)) { queue, n in
+            var skip = written
+            var copied = 0
+            for i in 0..<vectors.count {
+                let part = vectors.element(i)
+                if skip >= part.length { skip -= part.length; continue }
+                let length = min(Int(part.length - skip), n - copied)
+                guard part.address <= UInt64.max - skip,
+                      queue.stage(part.address + skip, length, offset: copied) else { return false }
+                skip = 0
+                copied += length
+                if copied == n { return true }
+            }
+            return false
+        }
+    }
+    #endif
+
     static func writev(_ index: Int, _ address: UInt64, _ count: UInt64, eor: Bool = false) -> ResultCode {
         guard count <= 1024 else { return .error(22) }
         if count == 0 { return write(index, 0, 0) }

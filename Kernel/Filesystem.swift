@@ -3415,6 +3415,10 @@ struct Filesystem {
     var pollTimer: UInt64?
     var pollConsole = false
     var pipeInterests = Pipes.Interests()
+    #if hasFeature(Embedded)
+    // Transferred to the calling thread before the dispatcher can yield.
+    var pendingVectors: UserSpace.PipeVectors?
+    #endif
     static var systemOpenFiles: UInt64 {
         Table.access { table in
             var n: UInt64 = 0
@@ -7999,7 +8003,18 @@ struct Filesystem {
                 if case .pty(let i, let master) = file.node {
                     return Self.terminalIO(i, master: master, r)
                 }
-                if case .channel(let i, _, _) = file.node { return Self.channelIO(i, r) }
+                if case .channel(let i, _, _) = file.node {
+                    #if hasFeature(Embedded)
+                    if r.x8 == 121 && mayYield && file.flags & 4 == 0 && Pipes.socketInfo(i) == nil {
+                        var vectors = UserSpace.PipeVectors()
+                        if let error = vectors.capture(r.x1, r.x2) { return .error(error) }
+                        precondition(pendingVectors == nil)
+                        pendingVectors = vectors
+                        return Pipes.writev(i, vectors, written: 0)
+                    }
+                    #endif
+                    return Self.channelIO(i, r)
+                }
                 if file.node == .random {
                     if r.x8 == 4 { return Self.feedRandom(r.x1, r.x2, 0) }
                     return Self.vectors(r, start: 0, Self.feedRandom)

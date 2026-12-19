@@ -16,6 +16,7 @@
 #include <sys/thr.h>
 #include <sys/timerfd.h>
 #include <sys/user.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -94,13 +95,15 @@ struct writer {
     int fd;
     ssize_t written;
     int signal;
+    struct iovec *iov;
 };
 
 static void *
 send_payload(void *args)
 {
     struct writer *w = args;
-    w->written = write(w->fd, payload, sizeof(payload));
+    w->written = w->iov ? writev(w->fd, w->iov, 1024) :
+        write(w->fd, payload, sizeof(payload));
     w->signal = received;
     return NULL;
 }
@@ -168,14 +171,25 @@ pipe_progress(void)
     for (size_t i = 0; i < sizeof(payload); ++i)
         payload[i] = (i ^ (i >> 8) ^ (i >> 16)) & 255;
     enum { DRAIN, INTERRUPT, CLOSE_READER };
-    for (int mode = DRAIN; mode <= CLOSE_READER; ++mode) {
+    for (int trial = 0; trial < 6; ++trial) {
+        int mode = trial % 3;
         unsigned char chunk[3071];
+        struct iovec parts[1024] = {0};
+        // Split inside a ring fill, across descriptor pages and around
+        // empty entries. Only the final element contains the suffix.
+        parts[0] = (struct iovec){payload, 8119};
+        parts[258] = (struct iovec){payload + 8119, 90001};
+        parts[515] = (struct iovec){payload + 98120, 70000};
+        parts[1023] = (struct iovec){payload + 168120, sizeof(payload) - 168120};
         pthread_t thread;
         CHECK(pipe(p) == 0);
-        struct writer w = { .fd = p[1] };
+        struct writer w = { .fd = p[1], .iov = trial >= 3 ? parts : NULL };
         CHECK(pthread_create(&thread, NULL, send_payload, &w) == 0);
         struct pollfd incoming = { .fd = p[0], .events = POLLIN };
         CHECK(poll(&incoming, 1, 5000) == 1 && (incoming.revents & POLLIN));
+        // The first bytes prove that writev imported the table. A retry
+        // must neither reread these user descriptors nor replay the prefix.
+        if (w.iov) memset(parts, 0, sizeof(parts));
         if (mode == INTERRUPT)
             CHECK(pthread_kill(thread, SIGUSR1) == 0);
         if (mode == CLOSE_READER) {

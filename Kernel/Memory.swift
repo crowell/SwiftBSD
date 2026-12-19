@@ -1867,6 +1867,55 @@ enum UserSpace {
         backing & (external | anonymous | 1) == (external | anonymous | 1)
     }
 
+    // Import the iovec table once. Only descriptors live in private wired
+    // pages (1..4). The data is still copied from the caller on demand,
+    // after restoring that process's VM. Giant serializes these frame ops.
+    struct PipeVectors {
+        private var pages = InlineArray<4, UInt64>(repeating: 0)
+        private(set) var count = 0
+        private(set) var total: UInt64 = 0
+
+        mutating func capture(_ address: UInt64, _ n: UInt64) -> UInt64? {
+            precondition(count == 0)
+            guard n <= 1024 else { return 22 }
+            let needed = (Int(n) + 255) / 256
+            if n == 0 { return nil }
+            let copied = UserSpace.read(address, n * 16) { bytes in
+                guard needed <= free else { return false }
+                for i in 0..<needed {
+                    let start = i * 4096
+                    pages[i] = acquire(pinned: true)
+                    RAM.copy(bytes.extracting(start..<min(start + 4096, bytes.count)), to: pages[i])
+                }
+                return true
+            }
+            guard let copied else { return 14 }
+            guard copied else { return 12 }
+            count = Int(n)
+            for i in 0..<count {
+                let length = element(i).length
+                guard length <= UInt64(Int.max) - total else { release(); return 22 }
+                total += length
+            }
+            return nil
+        }
+
+        func element(_ index: Int) -> (address: UInt64, length: UInt64) {
+            precondition(index >= 0 && index < count)
+            return RAM.read(pages[index / 256] + UInt64(index % 256) * 16, 16) {
+                ($0.littleWord(at: 0), $0.littleWord(at: 8))
+            }
+        }
+
+        mutating func release() {
+            for i in 0..<((count + 255) / 256) {
+                unsafe frames.release(frameIndex(pages[i]), pinned: true)
+            }
+            count = 0
+            total = 0
+        }
+    }
+
     // POSIX objects and System V segments own each frame exactly once,
     // even with many mappings in one or more processes.
     struct SharedPages {
