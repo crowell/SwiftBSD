@@ -217,12 +217,12 @@ extension Filesystem {
         case 472, 473: return UInt32(truncatingIfNeeded: r.x4) == 0
         case 202: // permit scalar OS/hardware identity queries, never process listings
             guard r.x4 == 0 else { return false }
-            if r.x1 == 4 { // CTLFLAG_CAPRD: kern.proc.nfds.0, caller's descriptor count
-                return UserSpace.read(r.x0, 16, { data in
-                    for i in 0..<16 {
-                        let expected: UInt8 = i == 0 ? 1 : i == 4 ? 14 : i == 8 ? 43 : 0
-                        if data[i] != expected { return false }
-                    }
+            // CTLFLAG_CAPRD belongs to the kern.proc.nfds node. Its
+            // handler validates the argument count and requires PID zero.
+            if r.x1 >= 3 && r.x1 <= 24 {
+                return UserSpace.read(r.x0, 12, { data in
+                    let node: InlineArray<12, UInt8> = [1, 0, 0, 0, 14, 0, 0, 0, 43, 0, 0, 0]
+                    for i in 0..<node.count where data[i] != node[i] { return false }
                     return true
                 }) == true
             }

@@ -115,6 +115,10 @@ main(void)
     CHECK(cap_enter() == 0);
     CHECK(descriptors() == count);
     CHECK(query(KERN_PROC_GROUPS, -1, actual, &n) == -1 && errno == ECAPMODE);
+    CHECK(query(KERN_PROC_NFDS, self, &value, &(size_t){sizeof(value)}) == -1 && errno == EINVAL);
+    mib[2] = KERN_PROC_NFDS;
+    CHECK(sysctl(mib, 3, NULL, &n, NULL, 0) == -1 && errno == EINVAL);
+    CHECK(sysctl(mib, 5, NULL, &n, NULL, 0) == -1 && errno == EINVAL);
     puts("procdetail probe passed");
     return 0;
 }
