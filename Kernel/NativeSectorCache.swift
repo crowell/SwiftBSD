@@ -3,7 +3,9 @@
 // walks read 512-byte records, while updates inspect a full filesystem block.
 // Tag individual sectors so both paths can reuse the same bytes. The device
 // still receives every write and flush, in order. No dirty data lives here.
-struct NativeSectorCache {
+// A read borrows the static cache in place. With a copyable value the
+// embedded compiler can snapshot all 2 MiB even for a single sector.
+struct NativeSectorCache: ~Copyable {
     private var tags = InlineArray<4096, UInt64>(repeating: 0)
     private var bytes = InlineArray<2097152, UInt8>(repeating: 0)
 
