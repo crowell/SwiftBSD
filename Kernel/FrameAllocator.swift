@@ -79,10 +79,9 @@ struct FrameAllocator {
         return index
     }
 
-    #if XFCE && PACKAGES && arch(x86_64)
-    // The upper process slots can borrow whole, aligned runs of low RAM.
+    // Page tables and temporary file buffers borrow aligned runs of RAM.
     // Check both residency and uncommitted credits before touching a bit.
-    func tablesAvailable(first: Int, count: Int) -> Bool {
+    func runAvailable(first: Int, count: Int) -> Bool {
         precondition(first >= 0 && first % 64 == 0 && count > 0 &&
                      count % 64 == 0 && first + count <= Self.capacity)
         guard free >= count else { return false }
@@ -90,14 +89,14 @@ struct FrameAllocator {
         return true
     }
 
-    mutating func reserveTables(first: Int, count: Int) -> Bool {
-        guard tablesAvailable(first: first, count: count) else { return false }
+    mutating func reserveRun(first: Int, count: Int) -> Bool {
+        guard runAvailable(first: first, count: count) else { return false }
         for i in (first / 64)..<((first + count) / 64) { available[i] = 0 }
         free -= count
         return true
     }
 
-    mutating func releaseTables(first: Int, count: Int) {
+    mutating func releaseRun(first: Int, count: Int) {
         precondition(first >= 0 && first % 64 == 0 && count > 0 &&
                      count % 64 == 0 && first + count <= Self.capacity)
         for i in (first / 64)..<((first + count) / 64) {
@@ -106,7 +105,22 @@ struct FrameAllocator {
         }
         free += count
     }
-    #endif
+
+    // Each bitmap word covers 64 frames. The caller supplies a single
+    // contiguous supervisor mapping, excluding gaps between RAM banks.
+    mutating func reserveBuffer(count: Int, in bank: Range<Int>) -> Int? {
+        precondition(count > 0 && count % 64 == 0 && bank.lowerBound >= 0 &&
+                     bank.upperBound <= Self.capacity && bank.lowerBound % 64 == 0)
+        guard count <= free && count <= bank.count else { return nil }
+        var first = bank.lowerBound / 64
+        for word in first..<(bank.upperBound / 64) {
+            if available[word] != .max { first = word + 1; continue }
+            if word + 1 - first == count / 64 {
+                return reserveRun(first: first * 64, count: count) ? first * 64 : nil
+            }
+        }
+        return nil
+    }
 
     // Clone preflights the complete child's budget before retaining pages.
     // Each physical page has at most one owner per process.

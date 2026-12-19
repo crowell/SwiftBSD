@@ -177,6 +177,9 @@ enum Mounts {
         #if PACKAGES && XFCE
         let cache = needTmp ? Filesystem.temporaryBlocks : (used: 0, available: 0)
         let tmp = (UInt64(DataVolume.slotBytes), UInt64(cache.used + cache.available), UInt64(cache.available))
+        #elseif NATIVE_DISK && !STORAGE
+        let pages = needTmp ? Filesystem.temporaryPages : (used: 0, available: 0)
+        let tmp = (UInt64(4096), UInt64(pages.used + pages.available), UInt64(pages.available))
         #else
         let tmp = (UInt64(usage.slotBytes), UInt64(usage.capacity), UInt64(usage.capacity - usage.used))
         #endif

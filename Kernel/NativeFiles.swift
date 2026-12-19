@@ -273,13 +273,15 @@ extension NativeFiles {
     private static func metadata(_ file: UFSInode, _ parent: Int) -> BaseImage.Metadata {
         .init(mode: file.mode, uid: file.uid, gid: file.gid, size: file.size,
               inode: (1 << 32) + file.inode, links: file.links, mtime: file.mtime,
-              parent: parent, allocatedBlocks: file.blocks)
+              parent: parent, allocatedBlocks: file.blocks,
+              atime: file.atime, atimeNanos: file.atimeNanos, mtimeNanos: file.mtimeNanos)
     }
 
     private static func metadata(_ file: ZFSFile, _ parent: Int) -> BaseImage.Metadata {
         .init(mode: file.mode, uid: file.uid, gid: file.gid, size: file.size,
               inode: (1 << 48) + file.object, links: file.links, mtime: file.mtime,
-              parent: parent, allocatedBlocks: file.allocatedBlocks)
+              parent: parent, allocatedBlocks: file.allocatedBlocks,
+              atime: file.atime, atimeNanos: file.atimeNanos, mtimeNanos: file.mtimeNanos)
     }
 
     private static func inode(_ i: Int, on fs: UFS2<RootPartition>) -> UFSInode? {
@@ -406,7 +408,13 @@ extension NativeFiles {
     }
 
     static func contents<T>(_ index: Int, _ body: (Span<UInt8>) -> T) -> T? {
-        guard let file = stat(index), file.size <= 65536 else { return nil }
+        guard let file = stat(index) else { return nil }
+        if file.size > 65536 {
+            return UserSpace.withNativeBuffer(file.size) { bytes -> T? in
+                guard read(index, offset: 0, into: &bytes) == Int(file.size) else { return nil }
+                return body(bytes.span)
+            } ?? nil
+        }
         var buffer = InlineArray<65536, UInt8>(repeating: 0)
         var part = buffer.mutableSpan._consumingExtracting(0..<Int(file.size))
         guard file.size == 0 || read(index, offset: 0, into: &part) == Int(file.size) else { return nil }
@@ -415,10 +423,14 @@ extension NativeFiles {
 
     // Only the distribution installer replaces boot files. A second name
     // for a pinned binary must not bypass the immutable executable cache.
-    static func editable(_ i: Int, directory: Bool) -> Bool {
+    static func editable(_ i: Int, directory: Bool, timestamp: Bool = false) -> Bool {
         guard writable else { return false }
         if !directory {
-            guard let info = stat(i), info.mode & 0o176000 == 0o100000 else { return false }
+            guard let info = stat(i) else { return false }
+            // lutimes and utimensat(AT_SYMLINK_NOFOLLOW) name the link
+            // itself. Do not relax the regular-file check for data writes.
+            let link = timestamp && info.mode & 0o170000 == 0o120000 && info.links == 1
+            guard link || info.mode & 0o176000 == 0o100000 else { return false }
             if info.links > 1 {
                 // A link hidden by a pinned boot entry never enters the
                 // registry. Require every link to be accounted for.
@@ -536,7 +548,8 @@ extension NativeFiles {
         let next = unsafe buckets[slot]
         unsafe entries[i - first].file = .init(mode: info.mode, uid: info.uid, gid: info.gid, size: info.size,
             inode: info.inode, links: info.links, mtime: info.mtime, parent: destination,
-            allocatedBlocks: info.allocatedBlocks)
+            allocatedBlocks: info.allocatedBlocks, atime: info.atime,
+            atimeNanos: info.atimeNanos, mtimeNanos: info.mtimeNanos)
         unsafe entries[i - first].leaf = leaf
         unsafe entries[i - first].next = next
         unsafe buckets[slot] = i
@@ -602,6 +615,8 @@ extension NativeFiles {
         return register(name, metadata(file, parent), generation: file.generation)
     }
 
+    #endif
+
     static func attributes(_ i: Int, _ attrs: FilePermissions) -> Bool {
         guard let info = stat(i) else { return false }
         if info.mode & 0o170000 == 0o120000 { return true }
@@ -620,7 +635,24 @@ extension NativeFiles {
         }
         return info.links > 1 && info.mode & 0o170000 == 0o100000 ? refreshAliases(info.inode) : refresh(i)
     }
-    #endif
+
+    static func setTimes(_ i: Int, access: FileTime?, modified: FileTime?, now: FileTime) -> Bool {
+        guard let info = stat(i),
+              editable(i, directory: info.mode & 0o170000 == 0o040000, timestamp: true) else { return false }
+        let atime = access.map { ($0.seconds, $0.nanos) }
+        let mtime = modified.map { ($0.seconds, $0.nanos) }
+        if let fs = unsafe ufs {
+            guard let file = inode(i, on: fs),
+                  fs.setTimes(file, access: atime, modified: mtime, now: (now.seconds, now.nanos)) else { return false }
+        } else {
+            guard path(i, { path in
+                unsafe pool?.setTimes(path, access: atime, modified: mtime, read: VirtioBlock.readRoot,
+                                      write: VirtioBlock.writeRoot, flush: VirtioBlock.flushRoot,
+                                      aliasesVerified: info.links > 1) != nil
+            }) == true else { return false }
+        }
+        return refreshPayload(i)
+    }
 
     private static var now: UInt64 { FileTime.now?.seconds ?? 0 }
 

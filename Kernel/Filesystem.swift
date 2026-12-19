@@ -1126,6 +1126,17 @@ struct Filesystem {
                     #endif
                     let start = table.payloadOffset(i)
                     let end = start + table.volume[i].size
+                    #if NATIVE_DISK && !STORAGE
+                    let length = table.volume[i].size
+                    if length > Table.volatileCapacity {
+                        // Only full-image consumers need contiguous scratch.
+                        // Ordinary file reads go directly to their destination.
+                        return UserSpace.withNativeBuffer(UInt64(length)) { buffer -> T? in
+                            guard table.copyTemporary(i, at: 0, into: &buffer) else { return nil }
+                            return body(buffer.span)
+                        } ?? nil
+                    }
+                    #endif
                     #if PACKAGES
                     return table.bytes.withBytes(start..<end, body)
                     #else
@@ -1151,6 +1162,19 @@ struct Filesystem {
                 guard table.volume[i].extent < 0 && table.direct(i, size) else { return nil }
                 return table.disk.window(i, size: size, at: offset, count: count, body)
             }) { return result }
+            #elseif NATIVE_DISK && !STORAGE
+            if case .temporary(let i) = self {
+                return Table.access { table in
+                    let length = table.volume[i].size
+                    guard offset < length, count > 0 else { return .value(0) }
+                    let n = min(length - offset, count)
+                    if offset >= Table.volatileCapacity {
+                        return table.tails[i].withChunk(at: offset - Table.volatileCapacity, count: n, body) ?? .error(5)
+                    }
+                    let start = table.payloadOffset(i) + offset
+                    return body(table.bytes.span.extracting(start..<(start + min(n, Table.volatileCapacity - offset))))
+                }
+            }
             #endif
             return contents { bytes -> ResultCode in
                 guard offset < bytes.count else { return .value(0) }
@@ -1307,7 +1331,14 @@ struct Filesystem {
                     times.modified.store(&data, at: 64)
                     times.changed.store(&data, at: 80)
                     times.birth.store(&data, at: 96)
-                } else { data.put(64, info?.mtime ?? 0) }
+                } else if let info {
+                    data.put(64, info.mtime)
+                    #if NATIVE_DISK
+                    data.put(48, info.atime)
+                    data.put(56, info.atimeNanos)
+                    data.put(72, info.mtimeNanos)
+                    #endif
+                }
                 data.put(112, length)
                 data.put(120, blocks)
                 data.put(128, ioSize, width: 4)
@@ -1610,6 +1641,8 @@ struct Filesystem {
         static func capacity(_ index: Int) -> Int {
             #if PACKAGES && XFCE
             return onDisk(index) ? DataVolume.maxFileSize : DataVolume.capacity
+            #elseif NATIVE_DISK && !STORAGE
+            return volatileCapacity + FrameAllocator.capacity * 4096
             #else
             return onDisk(index) ? diskCapacity : volatileCapacity
             #endif
@@ -1750,6 +1783,57 @@ struct Filesystem {
         var bytes = InlineArray<2097152, UInt8>(repeating: 0)
         #endif
 
+        #if NATIVE_DISK && !STORAGE
+        // Keep small console tmpfs files inline. Each inode owns the pages
+        // beyond that prefix, including while unlinked but still open.
+        var tails = InlineArray<32, UserSpace.SharedPages>(repeating: UserSpace.SharedPages())
+
+        mutating func releaseUnused(_ i: Int) {
+            if volume[i].links == 0 && volume[i].opens == 0 { tails[i].destroy() }
+        }
+
+        mutating func resizeTail(_ i: Int, to length: Int) -> Bool {
+            let extra = max(0, length - Self.volatileCapacity)
+            guard tails[i].resize((extra + 4095) / 4096) else { return false }
+            // Newly allocated frames are zeroed. Also discard the old
+            // suffix of a partially retained frame after a truncate.
+            if length < volume[i].size && extra % 4096 != 0 { tails[i].clearTail(from: extra) }
+            return true
+        }
+
+        func copyTemporary(_ i: Int, at offset: Int, into output: inout MutableSpan<UInt8>) -> Bool {
+            let prefix = Self.volatileCapacity
+            guard offset >= 0, output.count <= volume[i].size - offset else { return false }
+            let head = min(output.count, max(0, prefix - offset))
+            let start = payloadOffset(i) + offset
+            for j in 0..<head { output[j] = bytes[start + j] }
+            var done = head
+            while done < output.count {
+                guard let n = tails[i].withChunk(at: offset + done - prefix, count: output.count - done, { chunk in
+                    for j in 0..<chunk.count { output[done + j] = chunk[j] }
+                    return chunk.count
+                }) else { return false }
+                done += n
+            }
+            return true
+        }
+
+        mutating func storeTemporary(_ i: Int, _ input: Span<UInt8>, at offset: Int) {
+            let prefix = Self.volatileCapacity
+            let head = min(input.count, max(0, prefix - offset))
+            let start = payloadOffset(i) + offset
+            for j in 0..<head { bytes[start + j] = input[j] }
+            var done = head
+            while done < input.count {
+                let at = offset + done - prefix
+                let n = min(input.count - done, 4096 - at % 4096)
+                let ok = tails[i].writeChunk(at: at, bytes: input.extracting(done..<(done + n)))
+                precondition(ok)
+                done += n
+            }
+        }
+        #endif
+
         mutating func changed(_ index: Int, payload: Bool = false) {
             #if STORAGE
             if Self.onDisk(index) { snapshot(index, payload: payload) }
@@ -1783,6 +1867,16 @@ struct Filesystem {
                     return result
                 }
                 defer { if changingName { table.trimTemporary() } }
+                #elseif NATIVE_DISK && !STORAGE
+                // Unlink or rename can remove the final alias of either inode.
+                let original = table.volume[index].linked ?? index
+                let victim = replacing.map { table.volume[$0].linked ?? $0 }
+                defer {
+                    if changingName {
+                        table.releaseUnused(original)
+                        if let victim { table.releaseUnused(victim) }
+                    }
+                }
                 #endif
                 return body(&table.volume)
             }
@@ -2260,6 +2354,9 @@ struct Filesystem {
 
         mutating func unpin(_ index: Int) {
             volume[index].opens -= 1
+            #if NATIVE_DISK && !STORAGE
+            releaseUnused(index)
+            #endif
             #if PACKAGES
             if volume[index].opens == 0 && volume[index].links == 0 {
                 #if XFCE
@@ -2282,6 +2379,10 @@ struct Filesystem {
                 #if PACKAGES && XFCE
                 invalidate(index, old..<length)
                 bytes.clear((start + old)..<(start + length))
+                #elseif NATIVE_DISK && !STORAGE
+                if old < Self.volatileCapacity {
+                    for i in old..<min(length, Self.volatileCapacity) { bytes[start + i] = 0 }
+                }
                 #else
                 for i in old..<length { bytes[start + i] = 0 }
                 #endif
@@ -2318,6 +2419,9 @@ struct Filesystem {
                 }
                 if let e = table.reserve(index, Int(length)) { return .error(e) }
                 #endif
+                #if NATIVE_DISK && !STORAGE
+                if !table.resizeTail(index, to: Int(length)) { return .error(28) }
+                #endif
                 table.setSize(index, Int(length))
                 #if PACKAGES
                 if table.disk.accounting { table.publish(changes) }
@@ -2345,14 +2449,22 @@ struct Filesystem {
                 }
                 if let e = table.reserve(index, length) { return .error(e) }
                 #endif
+                #if NATIVE_DISK && !STORAGE
+                if offset + input.count > table.volume[index].size &&
+                    !table.resizeTail(index, to: offset + input.count) { return .error(28) }
+                #endif
                 if offset > table.volume[index].size { table.setSize(index, offset) }
                 table.changed(index, payload: true)
+                #if NATIVE_DISK && !STORAGE
+                table.storeTemporary(index, input, at: offset)
+                #else
                 let start = table.payloadOffset(index) + offset
                 #if PACKAGES && XFCE
                 table.invalidate(index, offset..<(offset + input.count))
                 table.bytes.store(input, at: start)
                 #else
                 for i in 0..<input.count { table.bytes[start + i] = input[i] }
+                #endif
                 #endif
                 table.volume[index].size = max(table.volume[index].size, offset + input.count)
                 if !input.isEmpty { table.modified(index) }
@@ -3578,6 +3690,17 @@ struct Filesystem {
     #endif
     #endif
 
+    #if NATIVE_DISK && !STORAGE
+    static var temporaryPages: (used: Int, available: Int) {
+        Table.access { table in
+            var used = 0
+            for i in 0..<table.volume.count where !table.volume[i].reusable(i) {
+                used += (table.volume[i].size + 4095) / 4096
+            }
+            return (used, UserSpace.free)
+        }
+    }
+    #endif
     var temporaryUsage: (used: Int, capacity: Int, slotBytes: Int) { usage(disk: false) }
 
     // Accounting and user tracing pin an inode across rename and unlink.
@@ -4941,7 +5064,17 @@ struct Filesystem {
             } ? .value(UInt64(n)) : .error(14)
         }
         let result: ResultCode
-        #if PACKAGES && XFCE
+        #if NATIVE_DISK && !STORAGE
+        if case .temporary(let i) = file.node, file.node.size > Table.volatileCapacity {
+            let n = min(Int(count), max(0, Int(file.node.size) - file.offset))
+            if n == 0 { return .value(0) }
+            var ok = false
+            guard UserSpace.write(address, UInt64(n), { output in
+                ok = Table.access { $0.copyTemporary(i, at: file.offset, into: &output) }
+            }) else { return .error(14) }
+            result = ok ? .value(UInt64(n)) : .error(5)
+        } else { result = file.node.contents(copy) ?? .error(9) }
+        #elseif PACKAGES && XFCE
         if case .temporary(let i) = file.node, let direct = Table.access({ table -> ResultCode? in
             let size = table.volume[i].size
             guard table.volume[i].extent < 0 && table.direct(i, size) else { return nil }
@@ -6162,7 +6295,14 @@ struct Filesystem {
         if entry.mount == 4 && Self.dataFailed { return .error(30) }
         #endif
         if entry.mountReadOnly { return .error(30) }
-        guard var attributes = entry.permissions else {
+        var current = entry.permissions
+        #if NATIVE_DISK
+        if let i = entry.baseIndex, let file = NativeFiles.stat(i) {
+            guard NativeFiles.editable(i, directory: entry.directory != nil) else { return .error(30) }
+            current = FilePermissions(uid: file.uid, gid: file.gid, mode: file.mode & 0o1777)
+        }
+        #endif
+        guard var attributes = current else {
             // Fixed devfs entries belong to root. A non-owner fails the
             // ownership check before attempting a change to their metadata.
             return .error(entry.device && uid != 0 ? 1 : 30)
@@ -6180,6 +6320,11 @@ struct Filesystem {
             let mask: UInt64 = entry.device ? 0o7777 : sticky ? 0o1777 : 0o777
             attributes.mode = value & mask
         }
+        #if NATIVE_DISK
+        if let i = entry.baseIndex, NativeFiles.owns(i) {
+            return NativeFiles.attributes(i, attributes) ? .value(0) : .error(5)
+        }
+        #endif
         if let i = entry.temporaryIndex {
             #if PACKAGES && XFCE
             if Table.withVolume({ files in
@@ -6382,12 +6527,22 @@ struct Filesystem {
             #endif
             Table.access { table in
                 table.changed(index, payload: true)
+                #if NATIVE_DISK && !STORAGE
+                let zeros = InlineArray<4096, UInt8>(repeating: 0)
+                var at = Int(offset)
+                while at < end {
+                    let n = min(Int(end) - at, zeros.count)
+                    table.storeTemporary(index, zeros.span.extracting(0..<n), at: at)
+                    at += n
+                }
+                #else
                 let base = table.payloadOffset(index)
                 #if PACKAGES && XFCE
                 table.invalidate(index, Int(offset)..<Int(end))
                 table.bytes.clear((base + Int(offset))..<(base + Int(end)))
                 #else
                 for i in Int(offset)..<Int(end) { table.bytes[base + i] = 0 }
+                #endif
                 #endif
                 table.modified(index)
             }
@@ -6445,24 +6600,43 @@ struct Filesystem {
         #if MAC_BIBA
         guard groups.biba.effective.dominates(entry.biba) else { return .error(13) }
         #endif
-        if entry.mount == 1 || entry.mountReadOnly { return .error(30) }
+        if entry.mountReadOnly { return .error(30) }
         if entry.mount == 5 { return .error(22) }
         #if STORAGE
         if entry.mount == 4 && Self.dataFailed { return .error(30) }
         #endif
-        // Data v1 has no timestamp fields. Do not acknowledge a change
-        // which the on-disk record cannot represent.
-        guard let i = entry.temporaryIndex else { return .error(45) }
-        #if !PACKAGES
-        guard !Table.onDisk(i) else { return .error(45) }
+        var owner = entry.permissions?.uid
+        #if NATIVE_DISK
+        if entry.mount == 1 {
+            guard let i = entry.baseIndex, let file = NativeFiles.stat(i),
+                  NativeFiles.editable(i, directory: entry.directory != nil, timestamp: true) else { return .error(30) }
+            owner = file.uid
+        }
+        #else
+        if entry.mount == 1 { return .error(30) }
         #endif
-        if uid != 0 && uid != entry.permissions?.uid {
+        if uid != 0 && uid != owner {
             guard access.nanos == now && modified.nanos == now else { return .error(1) }
             if let error = entry.access(2, uid: uid, groups: groups) { return .error(error) }
         }
         guard let stamp = FileTime.now else { return .error(5) }
         if access.nanos == now { access = stamp }
         if modified.nanos == now { modified = stamp }
+        #if NATIVE_DISK
+        if entry.mount == 1, let i = entry.baseIndex {
+            // FreeBSD's VNOVAL seconds sentinel, like UTIME_OMIT, preserves
+            // the existing on-disk value including its nanoseconds.
+            let a = access.nanos == omit || access.seconds == .max ? nil : access
+            let m = modified.nanos == omit || modified.seconds == .max ? nil : modified
+            if a == nil && m == nil { return .value(0) }
+            return NativeFiles.setTimes(i, access: a, modified: m, now: stamp) ? .value(0) : .error(5)
+        }
+        #endif
+        // Data v1 has no timestamp fields.
+        guard let i = entry.temporaryIndex else { return .error(45) }
+        #if !PACKAGES
+        guard !Table.onDisk(i) else { return .error(45) }
+        #endif
         Table.edit(i) { volume in
             // A seconds field of -1 is the kernel's VNOVAL sentinel.
             if access.nanos != omit && access.seconds != .max { volume[i].times.access = access }

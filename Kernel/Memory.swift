@@ -737,7 +737,7 @@ enum UserSpace {
             let index = remaining.trailingZeroBitCount
             if index < fixedSlots { return index }
             let first = frameIndex(base(index))
-            if unsafe frames.tablesAvailable(first: first, count: Int(2 * tableBytes / page)) { return index }
+            if unsafe frames.runAvailable(first: first, count: Int(2 * tableBytes / page)) { return index }
             remaining &= remaining - 1
         }
         return nil
@@ -755,7 +755,7 @@ enum UserSpace {
             #if arch(x86_64)
             let count = Int(2 * tableBytes / page)
             guard free - preserving >= count,
-                  unsafe frames.reserveTables(first: frameIndex(table), count: count)
+                  unsafe frames.reserveRun(first: frameIndex(table), count: count)
             else { return false }
             #endif
             RAM.zero(table, 2 * tableBytes)
@@ -1870,7 +1870,7 @@ enum UserSpace {
             if leaves == table { activate(0) }
             RAM.set(current + 16, RAM.get(current + 16) & ~(1 << index))
             #if arch(x86_64)
-            unsafe frames.releaseTables(first: frameIndex(table), count: Int(2 * tableBytes / page))
+            unsafe frames.releaseRun(first: frameIndex(table), count: Int(2 * tableBytes / page))
             #endif
         }
         #endif
@@ -1919,6 +1919,33 @@ enum UserSpace {
         #endif
         return pool + UInt64(index - upperCount) * page
     }
+
+    #if NATIVE_DISK
+    private static func reserveNativeBuffer(_ count: Int) -> Int? {
+        if let first = unsafe frames.reserveBuffer(count: count, in: 0..<upperCount) { return first }
+        #if XFCE && PACKAGES && arch(x86_64)
+        // RAM.direct switches from the supervisor alias to an identity
+        // mapping at the end of the user range. Never straddle that switch.
+        let lower = frameIndex(end)
+        if let first = unsafe frames.reserveBuffer(count: count, in: upperCount..<lower) { return first }
+        #else
+        let lower = upperCount
+        #endif
+        return unsafe frames.reserveBuffer(count: count, in: lower..<FrameAllocator.capacity)
+    }
+
+    // A private snapshot for ELF loading and mmap. The loader copies
+    // mutable file bytes into separately charged user pages synchronously.
+    static func withNativeBuffer<T>(_ size: UInt64, _ body: (inout MutableSpan<UInt8>) -> T) -> T? {
+        guard size > 0, size <= UInt64(free) * page else { return nil }
+        let pages = (Int((size + mask) / page) + 63) & ~63
+        guard let first = reserveNativeBuffer(pages) else { return nil }
+        defer { unsafe frames.releaseRun(first: first, count: pages) }
+        let address = frameAddress(first)
+        RAM.zero(address, size)
+        return RAM.edit(address, Int(size), body)
+    }
+    #endif
 
     private static func frameIndex(_ pa: UInt64) -> Int {
         precondition(inPool(pa) && pa & mask == 0)

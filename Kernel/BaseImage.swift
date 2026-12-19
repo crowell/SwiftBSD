@@ -18,6 +18,9 @@ enum BaseImage {
         // Native vnode snapshots can report allocation in 512-byte units.
         // The boot manifest itself contains logical lengths only.
         var allocatedBlocks: UInt64?
+        var atime: UInt64 = 0
+        var atimeNanos: UInt64 = 0
+        var mtimeNanos: UInt64 = 0
         #endif
     }
 

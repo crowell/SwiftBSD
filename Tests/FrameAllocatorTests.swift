@@ -31,6 +31,7 @@ struct FrameAllocatorTests {
         for index in allocated { pool.release(index) }
         precondition(pool.free == FrameAllocator.capacity)
         reservations(&pool)
+        buffers(&pool)
         for _ in 0..<FrameAllocator.capacity { pool.reserveZero() }
         precondition(pool.free == 0 && pool.take() == nil)
         pool.releaseZero()
@@ -40,6 +41,35 @@ struct FrameAllocatorTests {
         pool.release(privatePage)
         precondition(pool.deferred == 0 && pool.free == FrameAllocator.capacity)
         print("Physical frame allocation, sharing, exhaustion and reuse tests passed")
+    }
+
+    static func buffers(_ pool: inout FrameAllocator) {
+        let capacity = FrameAllocator.capacity
+        let bank = 0..<capacity
+        // A large executable and a nested interpreter must not overlap
+        // existing page tables, one another, or separate physical banks.
+        let pages = 45 * 64
+        precondition(pool.reserveRun(first: 0, count: 64))
+        precondition(pool.reserveBuffer(count: pages, in: 64..<pages) == nil)
+        let image = pool.reserveBuffer(count: pages, in: bank)!
+        precondition(image == 64 && pool.free == capacity - pages - 64)
+        precondition(!pool.reserveRun(first: image + 64, count: 64))
+        let linker = pool.reserveBuffer(count: 64, in: bank)!
+        precondition(linker == image + pages)
+        pool.releaseRun(first: image, count: pages)
+        precondition(pool.reserveBuffer(count: pages + 64, in: 0..<(linker + 64)) == nil)
+        pool.releaseRun(first: linker, count: 64)
+        pool.releaseRun(first: 0, count: 64)
+        precondition(pool.free == capacity)
+
+        // Free bitmap words alone cannot cover deferred COW charges.
+        pool.reserveZero()
+        precondition(pool.reserveBuffer(count: capacity, in: bank) == nil)
+        pool.releaseZero()
+        precondition(pool.reserveBuffer(count: capacity, in: bank) == 0)
+        precondition(pool.free == 0 && pool.take() == nil)
+        pool.releaseRun(first: 0, count: capacity)
+        precondition(pool.free == capacity)
     }
 
     static func reservations(_ pool: inout FrameAllocator) {
