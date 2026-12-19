@@ -1,12 +1,16 @@
 // One core. The active address space has a fixed, supervisor-only
 // virtual alias. Never dereference addresses supplied by the guest directly.
 private enum RAM {
-    // The x86 package profile reuses the frame pool's old identity range
+    // Large x86 profiles reuse the frame pool's old identity range
     // for user mappings. Access frame contents via a dedicated supervisor
     // mapping. Table and device physical addresses remain identity mapped.
     private static func direct(_ address: UInt64) -> UInt {
         #if arch(x86_64) && PACKAGES && XFCE
         if address >= 0x1800_0000 && address < 0x4000_0000 {
+            return UInt(0x1_c000_0000 + address)
+        }
+        #elseif arch(x86_64) && NATIVE_DISK && !XFCE
+        if address >= 0x1800_0000 && address < 0x3c00_0000 {
             return UInt(0x1_c000_0000 + address)
         }
         #endif
@@ -320,7 +324,7 @@ enum UserSpace {
         RAM.set(root, low | 7)
         RAM.set(low, high | 7)
         let start: UInt64 = 0x1000_0000
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         let identityEnd = pool
         #else
         let identityEnd = poolEnd
@@ -393,6 +397,21 @@ enum UserSpace {
             let directory = i < 1024 ? volume : storage
             let flags: UInt64 = i * block < poolEnd ? 0x83 : 0x81
             RAM.set(directory + 8 * (i & 511), i * block | flags | nx)
+        }
+        #elseif NATIVE_DISK && !XFCE
+        // User VAs overlap the frame pool. Keep all frame access in a
+        // supervisor-only PDPT slot, leaving page tables identity mapped.
+        precondition(pool == AnonymousMemory.highStart && poolEnd == 0x3c00_0000)
+        // The optional GOP framebuffer uses scratch pages [4, 36).
+        let lowFrames = scratch + 36 * page
+        precondition(lowFrames + page <= current)
+        RAM.zero(lowFrames, page)
+        RAM.set(low + 7 * 8, lowFrames | 3 | nx)
+        for i in (pool / block)..<(poolEnd / block) {
+            RAM.set(lowFrames + 8 * i, i * block | nx | 0x83)
+        }
+        for i in (tables / block)..<(Platform.imageStart / block) {
+            RAM.set(high + 8 * i, i * block | nx | 0x83)
         }
         #endif
         RAM.set(low + (alias >> 30) * 8, aliasDirectory | 3 | nx)
@@ -491,7 +510,14 @@ enum UserSpace {
         RAM.set(low + 8 * (0x0800_0000 / block), 0x0800_0000 | 0x405 | pxn | uxn)
         RAM.set(low + 8 * (0x0900_0000 / block), 0x0900_0000 | 0x405 | pxn | uxn)
         let start: UInt64 = 0x4000_0000
-        for i in 0..<((poolEnd - start) / block) {
+        #if NATIVE_DISK && !XFCE
+        let identityEnd = Platform.imageStart
+        RAM.zero(aliasDirectory, page)
+        RAM.set(root + (alias >> 30) * 8, aliasDirectory | 3)
+        #else
+        let identityEnd = poolEnd
+        #endif
+        for i in 0..<((identityEnd - start) / block) {
             let pa = start + i * block
             var pte = pa | normal | 1 | uxn
             if pa < writable_start() { pte |= readOnly }
@@ -571,11 +597,18 @@ enum UserSpace {
     // base image (slot 1) and the local APIC (slot 3). It consumes no RAM.
     private static let alias: UInt64 = 0x8000_0000
     private static let aliasDirectory = scratch + 3 * page
+    #elseif NATIVE_DISK && !XFCE
+    // The arm64 login image occupies L1 slot 2. Keep the active user
+    // alias in a separate slot so its size cannot overlap that image.
+    private static let alias: UInt64 = 0xc000_0000
+    private static let aliasDirectory = scratch + page
     #else
     private static let alias = poolEnd
     #endif
     private static let tableBytes = end / block * page
-    #if !XFCE || !PACKAGES
+    #if NATIVE_DISK && !XFCE
+    private static let tables = poolEnd
+    #elseif !XFCE || !PACKAGES
     private static let tables = root + (2 << 20)
     // The first 17 slots fit below virtio DMA. Leave [root+20, root+32)
     // MiB for DMA and [root+32, root+33) for UEFI bootstrap page tables.
@@ -670,6 +703,10 @@ enum UserSpace {
         precondition(end == 1 << 30 && tables >= Platform.imageStart + (1 << 30))
         RAM.zero(current, page)
         setupPairs()
+        #elseif NATIVE_DISK && !XFCE
+        precondition(end <= tables && tables + 2 * tableBytes * pidMax <= Platform.imageStart)
+        precondition(boundWord(base(Int(pidMax) - 1)) + 8 <= zeroPage)
+        RAM.zero(current, page)
         #else
         #if VIRTIO
         precondition(tables + 2 * tableBytes * firstSlots <= VirtioDMA.storage)
@@ -693,20 +730,22 @@ enum UserSpace {
     private static func base(_ index: Int) -> UInt64 {
         precondition(index >= 0 && index < pidMax)
         let i = UInt64(index)
-        #if !XFCE || !PACKAGES
-        if i >= firstSlots { return extraTables + (i - firstSlots) * 2 * tableBytes }
-        #elseif arch(x86_64)
+        #if XFCE && PACKAGES
+        #if arch(x86_64)
         // The lower 32 table pairs fit between the base and package cache.
         // Grow downwards through the identity-mapped tail of the frame
         // pool on demand, opposite to the allocator's normal scan order.
         if i >= fixedSlots { return poolEnd - (i - fixedSlots + 1) * 2 * tableBytes }
         #endif
+        #elseif !NATIVE_DISK || XFCE
+        if i >= firstSlots { return extraTables + (i - firstSlots) * 2 * tableBytes }
+        #endif
         return tables + i * 2 * tableBytes
     }
 
-    #if XFCE && PACKAGES
+    #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
     private static func tableIndex(_ table: UInt64) -> UInt64 {
-        #if arch(x86_64)
+        #if arch(x86_64) && XFCE
         if table < tables {
             precondition(table >= end && table < poolEnd)
             return fixedSlots + (poolEnd - table) / (2 * tableBytes) - 1
@@ -775,7 +814,7 @@ enum UserSpace {
         let flags: UInt64 = 7
         #else
         let userDirectory = low
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         let kernelDirectory = aliasDirectory
         #else
         let kernelDirectory = high + 8 * ((alias / block) & 511)
@@ -786,8 +825,8 @@ enum UserSpace {
         switchSparse(leaves, active: false)
         #endif
         // Break before make. Invalidate both views before changing the PAs.
-        #if XFCE
-        // Preserve the EL1-only GIC, UART, RTC and virtio block mappings.
+        #if XFCE || NATIVE_DISK
+        // Preserve the privileged kernel or MMIO mappings.
         // There are no user PTEs or supervisor aliases for this gap.
         RAM.zero(userDirectory, stackTop / block * 8)
         RAM.zero(userDirectory + AnonymousMemory.highStart / block * 8,
@@ -798,7 +837,7 @@ enum UserSpace {
         RAM.zero(kernelDirectory, end / block * 8)
         flush_tlb()
         for i in 0..<(end / block) {
-            #if XFCE
+            #if XFCE || NATIVE_DISK
             if i >= stackTop / block && i < AnonymousMemory.highStart / block { continue }
             #endif
             let table = next + i * page
@@ -1141,6 +1180,8 @@ enum UserSpace {
             }
             return true
         }
+        #endif
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if address < AnonymousMemory.highStart && (address >= stackTop || length > stackTop - address) { return false }
         #endif
         return address < end && length <= end - address
@@ -1155,7 +1196,7 @@ enum UserSpace {
     // AnonymousMemory only queries page-aligned addresses within the arena.
     static func occupied(_ va: UInt64) -> Bool {
         precondition(va >= AnonymousMemory.lowerBound && va < AnonymousMemory.upperBound)
-        #if XFCE
+        #if XFCE || NATIVE_DISK
         if va >= trampoline && va < AnonymousMemory.highStart { return true }
         #endif
         return RAM.get(slot(va)) != 0
@@ -1790,7 +1831,7 @@ enum UserSpace {
         RAM.set(slot + tableBytes, 0)
     }
 
-    #if PACKAGES && XFCE
+    #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
     // A high mapping can only be installed through mappingLimit or clone.
     // Track its furthest page per process so fork/exec of a small command
     // need only visit the original low pages. Unmap may overestimate.
@@ -1800,7 +1841,7 @@ enum UserSpace {
     #endif
 
     private static func pageCount(_ table: UInt64) -> UInt64 {
-        #if PACKAGES && XFCE
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         guard hasTables(table) else { return 0 }
         return max(stackTop / page, RAM.get(boundWord(table)))
         #else
@@ -1855,6 +1896,8 @@ enum UserSpace {
             returnPair(pair)
         }
         RAM.zero(sparseList(table), sparseSlots * 8)
+        #endif
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         RAM.set(boundWord(table), 0)
         #endif
         if table == leaves { flush_tlb() }
@@ -1970,8 +2013,10 @@ enum UserSpace {
         #if arch(arm64)
         RAM.copy(from: guardMap, to: guardBase(index), count: guardBytes)
         #endif
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         RAM.set(boundWord(target), pageCount(source))
+        #endif
+        #if XFCE && PACKAGES
         RAM.copy(from: sparseList(source), to: sparseList(target), count: sparseSlots * 8)
         #endif
         clonePages(source, target, pageCount(source))
@@ -2394,7 +2439,7 @@ enum UserSpace {
         guard address < AnonymousMemory.upperBound, count <= AnonymousMemory.upperBound - address else { return nil }
         #endif
         let limit = (address + count + mask) & ~mask
-        #if XFCE
+        #if XFCE || NATIVE_DISK
         if address < AnonymousMemory.highStart && limit > trampoline { return nil }
         #endif
         var va = address
@@ -2410,7 +2455,7 @@ enum UserSpace {
             }
             va += page
         }
-        #if XFCE && PACKAGES
+        #if (XFCE && PACKAGES) || (NATIVE_DISK && !XFCE)
         if limit > stackTop && limit <= end {
             let bound = boundWord(leaves)
             RAM.set(bound, max(RAM.get(bound), limit / page))
@@ -2924,7 +2969,7 @@ enum UserSpace {
             return prot == 3 && limit <= AnonymousMemory.lowerBound &&
                 accessible(address, count, writing: true)
         }
-        #if XFCE
+        #if XFCE || NATIVE_DISK
         if !stack && address < AnonymousMemory.highStart && limit > trampoline { return false }
         #endif
         var va = address
@@ -3107,7 +3152,7 @@ enum UserSpace {
     static func inheritZero(_ va: UInt64, _ count: UInt64) -> Bool {
         guard va >= AnonymousMemory.lowerBound, va & mask == 0, count > 0,
               accessible(va, count) else { return false }
-        #if XFCE
+        #if XFCE || NATIVE_DISK
         if va < AnonymousMemory.highStart && va + count > trampoline { return false }
         #endif
         var address = va

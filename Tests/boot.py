@@ -168,7 +168,8 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             sys.exit("Long execve argument did not survive page boundaries")
         required += [b"affinity=0", b"pid -1 mask: 0", b"hw.pagesize: 4096", b"full-tree",
                      b"base-ok", b"SerrOFQ", b"applecherrywalnut", b"root /bin/sh",
-                     b"hw.availpages: 65536", b"AT_EXECPATH:\t/bin/ps", b"AT_CANARYLEN:\t64"]
+                     b"hw.availpages: 147456" if native_login else b"hw.availpages: 65536",
+                     b"AT_EXECPATH:\t/bin/ps", b"AT_CANARYLEN:\t64"]
         if native_rw:
             if pc:
                 if not any(line.startswith(pc + b" boot controller ") for line in lines):

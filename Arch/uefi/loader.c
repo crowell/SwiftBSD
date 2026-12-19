@@ -19,6 +19,10 @@ extern _Noreturn void enter_kernel(uint64_t root, uint64_t entry, uint64_t ram,
 // Match the EFI layout in Kernel/Memory.swift. Leave the firmware and
 // ACPI allocations near the top of low RAM untouched.
 #define LOW_LIMIT 0x90000000U
+#elif defined(NATIVE_ROOT) && defined(FULL_BASE)
+// The installed console uses 576 MiB of frames and a 64 MiB table
+// reservation between the kernel arena and the login image.
+#define LOW_LIMIT 0x40000000U
 #else
 #define LOW_LIMIT 0x28000000U
 #endif
@@ -182,6 +186,8 @@ Status efi_main(void *image, SystemTable *system) {
     if (!reserve_kernel(bs, base, pages)) {
 #ifdef XFCE_PACKAGES
         return unsupported(system, L"SwiftBSD: need free RAM from 256 to 2304 MiB.\r\n");
+#elif defined(NATIVE_ROOT) && defined(FULL_BASE)
+        return unsupported(system, L"SwiftBSD: need free RAM from 256 to 1024 MiB.\r\n");
 #else
         return unsupported(system, L"SwiftBSD: need free RAM from 256 to 640 MiB.\r\n");
 #endif

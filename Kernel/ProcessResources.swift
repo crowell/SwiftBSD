@@ -192,6 +192,10 @@ struct ProcessResources {
         case 5, 6, 10: return 256 << 20
         #endif
         case 15: return 384 * 16384
+        #elseif NATIVE_DISK
+        case 5, 6: return UInt64(FrameAllocator.capacity) << 12
+        case 10: return AnonymousMemory.upperBound
+        case 15: return 8 * 16384
         #else
         case 5, 6, 10: return 128 << 20    // resident and virtual address space
         case 15: return 8 * 16384       // pipe queues

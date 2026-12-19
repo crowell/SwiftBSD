@@ -102,6 +102,11 @@ struct AnonymousMemory {
     #elseif XFCE
     static let highStart: UInt64 = 0x0a20_0000
     static let upperBound: UInt64 = 0x1000_0000
+    #elseif NATIVE_DISK
+    // Keep the kernel, firmware handoff, and device mappings outside
+    // both user arenas. The console can allocate a contiguous 384 MiB.
+    static let highStart: UInt64 = 0x1800_0000
+    static let upperBound: UInt64 = 0x3000_0000
     #else
     static let upperBound: UInt64 = 0x0700_0000
     #endif
@@ -147,7 +152,7 @@ struct AnonymousMemory {
         func find(from first: UInt64, through limit: UInt64) -> UInt64? {
             var start = (first + mask) & ~mask
             while start <= limit {
-                #if XFCE
+                #if XFCE || NATIVE_DISK
                 if start < Self.highStart && start + size > UserSpace.trampoline {
                     start = (Self.highStart + mask) & ~mask
                     continue

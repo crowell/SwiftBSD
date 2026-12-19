@@ -169,8 +169,9 @@ or `--arch amd64 --uefi tcg --cron --test`.
 
 The [FreeBSD installer profile](BSDINSTALL.md) produces an experimental
 amd64 USB installer and UFS2 or ZFS login disks. It uses the same GOP,
-PS/2 and serial console support as these text images. It reserves the
-compact range and a separate area starting at 1 GiB, rounded up to the
+PS/2 and serial console support as these text images. The installed
+kernel reserves RAM from 256 MiB up to 1 GiB for the kernel, page tables
+and user frames, plus a separate area starting at 1 GiB, rounded up to the
 next 2 MiB boundary for the installed login files.
 
 These instructions have been tested in QEMU with OVMF. A physical PC
