@@ -19,7 +19,8 @@ struct ZFSIdentity: Equatable {
 struct ZFSFile {
     let object, size: UInt64
     fileprivate(set) var mode, uid, gid: UInt64
-    let links, mtime: UInt64
+    let links: UInt64
+    fileprivate(set) var atime, atimeNanos, mtime, mtimeNanos: UInt64
     fileprivate(set) var allocatedBlocks: UInt64?
     var regular: Bool { mode & 0o170000 == 0o100000 }
     var directory: Bool { mode & 0o170000 == 0o040000 }
@@ -166,8 +167,11 @@ struct ZFS {
         let fields = base + header
         var file = ZFSFile(object: object, size: node.raw.span.zfs64(fields + 8), mode: node.raw.span.zfs64(fields),
                            uid: node.raw.span.zfs64(fields + 24), gid: node.raw.span.zfs64(fields + 32),
-                           links: node.raw.span.zfs64(fields + 120), mtime: node.raw.span.zfs64(fields + 72),
+                           links: node.raw.span.zfs64(fields + 120),
+                           atime: node.raw.span.zfs64(fields + 56), atimeNanos: node.raw.span.zfs64(fields + 64),
+                           mtime: node.raw.span.zfs64(fields + 72), mtimeNanos: node.raw.span.zfs64(fields + 80),
                            generation: node.raw.span.zfs64(fields + 16), identity: identity)
+        guard file.atimeNanos < 1_000_000_000, file.mtimeNanos < 1_000_000_000 else { return nil }
         file.flags = node.raw.span.zfs64(fields + 48)
         guard file.directory ? node.type == 20 : node.type == 19 else { return nil }
         // Inline symlink targets after an optional project ID and ACL.
@@ -258,11 +262,15 @@ struct ZFS {
     }
 
     private func adjusted(_ file: ZFSFile) -> ZFSFile {
-        guard let attrs = intent.ownership(file.object) else { return file }
+        let attrs = intent.attributes(file.object)
         var value = file
-        value.mode = (file.mode & 0o170000) | attrs.mode
-        value.uid = attrs.uid
-        value.gid = attrs.gid
+        if let ownership = attrs.ownership {
+            value.mode = (file.mode & 0o170000) | ownership.mode
+            value.uid = ownership.uid
+            value.gid = ownership.gid
+        }
+        if let access = attrs.access { (value.atime, value.atimeNanos) = access }
+        if let modified = attrs.modified { (value.mtime, value.mtimeNanos) = modified }
         return value
     }
 
@@ -274,7 +282,8 @@ struct ZFS {
         default: (size, links) = (intent.size(object, base: 0), intent.links(object, base: 1))
         }
         return adjusted(ZFSFile(object: object, size: size, mode: attrs.mode, uid: attrs.uid, gid: attrs.gid,
-                                links: links, mtime: attrs.time, generation: txg + 1, identity: identity))
+                                links: links, atime: attrs.time, atimeNanos: 0, mtime: attrs.time, mtimeNanos: 0,
+                                generation: txg + 1, identity: identity))
     }
 
     mutating func visitCreated(in path: Span<UInt8>, read: ZFSRead,
@@ -289,7 +298,7 @@ struct ZFS {
     private mutating func committed(_ object: UInt64, read: ZFSRead) -> ZFSFile? {
         guard let node = meta.object(object, on: disk, cache: &cache, read: read),
               let file = attributes(node, object: object, read: read) else { return nil }
-        if !file.regular && !file.directory { return file }
+        if !file.regular && !file.directory { return file.symlink ? adjusted(file) : file }
         let size, links: UInt64
         var blocks: UInt64?
         if file.directory {
@@ -302,7 +311,9 @@ struct ZFS {
             if pending == nil { blocks = node.allocatedBlocks }
         }
         return adjusted(ZFSFile(object: object, size: size, mode: file.mode,
-                                uid: file.uid, gid: file.gid, links: links, mtime: file.mtime,
+                                uid: file.uid, gid: file.gid, links: links,
+                                atime: file.atime, atimeNanos: file.atimeNanos,
+                                mtime: file.mtime, mtimeNanos: file.mtimeNanos,
                                 allocatedBlocks: blocks, flags: file.flags,
                                 generation: file.generation, identity: identity))
     }
@@ -390,6 +401,22 @@ struct ZFS {
               file.directory || (file.regular && file.links > 0 &&
                   (file.links == 1 || aliasesVerified || intent.created(file.object))) else { return nil }
         let operation = ZFSIntent.Operation.setattr(mode: mode, uid: uid, gid: gid)
+        guard intent.append(file.object, on: disk, at: 0, bytes: Span(), operation: operation,
+                            read: read, write: write, flush: flush) else { return nil }
+        return adjusted(file)
+    }
+
+    // The VFS resolves symlinks unless AT_SYMLINK_NOFOLLOW was requested.
+    // Seconds retain the signed time_t bit pattern, including pre-epoch dates.
+    mutating func setTimes(_ path: Span<UInt8>, access: (UInt64, UInt64)?, modified: (UInt64, UInt64)?,
+                           read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool,
+                           aliasesVerified: Bool = false) -> ZFSFile? {
+        guard let file = info(path, read: read) else { return nil }
+        if access == nil && modified == nil { return file }
+        guard writable, file.editable,
+              file.directory || ((file.regular || file.symlink) && file.links > 0 &&
+                  (file.links == 1 || aliasesVerified || intent.created(file.object))) else { return nil }
+        let operation = ZFSIntent.Operation.setTimes(access: access, modified: modified)
         guard intent.append(file.object, on: disk, at: 0, bytes: Span(), operation: operation,
                             read: read, write: write, flush: flush) else { return nil }
         return adjusted(file)

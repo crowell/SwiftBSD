@@ -320,6 +320,54 @@ struct ZFSWriteTests {
     private static let alias = "/root/dir/alias"
     private static let target = "../created.txt"
     private static let longTarget = String(repeating: "x", count: 1023)
+    private static let stamp = "/root/timestamps"
+
+    private static func timestamps(_ disk: Disk) {
+        var pool = disk.open()!
+        let name = stamp.utf8Span.span
+        let file = pool.create(name, mode: 0o600, uid: 0, gid: 0, read: disk.read,
+                               write: disk.write, flush: disk.flush)!
+        let before = disk.written.count
+        precondition(pool.setTimes(name, access: nil, modified: nil, read: disk.read,
+                                   write: disk.write, flush: disk.flush)?.object == file.object)
+        precondition(pool.setTimes(name, access: (1, 1_000_000_000), modified: nil,
+                                   read: disk.read, write: disk.write, flush: disk.flush) == nil)
+        precondition(pool.setTimes(name, access: nil, modified: (1, .max),
+                                   read: disk.read, write: disk.write, flush: disk.flush) == nil)
+        precondition(pool.setTimes("/root/protected".utf8Span.span, access: nil, modified: (1, 2),
+                                   read: disk.read, write: disk.write, flush: disk.flush) == nil)
+        precondition(disk.written.count == before)
+
+        let both = pool.setTimes(name, access: (0, 0), modified: (12, 34),
+                                 read: disk.read, write: disk.write, flush: disk.flush)!
+        precondition((both.atime, both.atimeNanos) == (0, 0) && (both.mtime, both.mtimeNanos) == (12, 34))
+        let partial = pool.setTimes(name, access: (1_600_000_000, 999_999_999), modified: nil,
+                                    read: disk.read, write: disk.write, flush: disk.flush)!
+        precondition((partial.mtime, partial.mtimeNanos) == (12, 34))
+        precondition(pool.setattr(name, mode: 0o640, uid: 38, gid: 44,
+                                  read: disk.read, write: disk.write, flush: disk.flush) != nil)
+        let final = pool.setTimes(name, access: nil, modified: (1_700_000_000, 123_456_789),
+                                  read: disk.read, write: disk.write, flush: disk.flush)!
+        precondition((final.atime, final.atimeNanos) == (1_600_000_000, 999_999_999))
+        precondition(final.mode == 0o100640 && final.uid == 38 && final.gid == 44)
+        for other in [path, "/root/dir", alias] {
+            precondition(pool.setTimes(other.utf8Span.span, access: nil, modified: (1_650_000_000, 987_654_321),
+                                       read: disk.read, write: disk.write, flush: disk.flush) != nil)
+        }
+    }
+
+    private static func verifyTimes(_ disk: Disk, _ original: ZFS) {
+        var pool = original
+        let file = pool.info(stamp.utf8Span.span, read: disk.read)!
+        precondition(file.mode == 0o100640 && file.uid == 38 && file.gid == 44)
+        precondition((file.atime, file.atimeNanos) == (1_600_000_000, 999_999_999))
+        precondition((file.mtime, file.mtimeNanos) == (1_700_000_000, 123_456_789))
+        for other in [path, "/root/dir", alias] {
+            let entry = pool.info(other.utf8Span.span, read: disk.read)!
+            precondition((entry.mtime, entry.mtimeNanos) == (1_650_000_000, 987_654_321))
+        }
+    }
+
     private static func links(_ disk: Disk) {
         var pool = disk.open()!
         let temp = "/root/dir/intermediate".utf8Span.span
@@ -418,13 +466,15 @@ struct ZFSWriteTests {
         let bytes = "update".utf8Span.span
         let count = disk.written.count
         // A committed hard link may refer to a pinned executable. Without
-        // explicit verification by the VFS all four operations must fail.
+        // explicit verification by the VFS all mutations must fail.
         precondition(!pool.link(name, to: alias, read: disk.read, write: disk.write, flush: disk.flush))
         precondition(!pool.truncate(file, size: 0, read: disk.read, write: disk.write, flush: disk.flush))
         precondition(pool.writeSome(file, offset: 0, from: bytes, read: disk.read,
                                     write: disk.write, flush: disk.flush) == nil)
         precondition(pool.setattr(name, mode: 0o640, uid: 0, gid: 0, read: disk.read,
                                   write: disk.write, flush: disk.flush) == nil)
+        precondition(pool.setTimes(name, access: nil, modified: (10, 20), read: disk.read,
+                                   write: disk.write, flush: disk.flush) == nil)
         precondition(disk.written.count == count)
         precondition(pool.link(name, to: alias, read: disk.read, write: disk.write, flush: disk.flush,
                                aliasesVerified: true))
@@ -436,6 +486,9 @@ struct ZFSWriteTests {
         precondition(pool.setattr(alias, mode: 0o640, uid: 0, gid: 0, read: disk.read,
                                   write: disk.write, flush: disk.flush, aliasesVerified: true) != nil)
         precondition(pool.info(name, read: disk.read)?.mode == 0o100640)
+        precondition(pool.setTimes(alias, access: nil, modified: (10, 20), read: disk.read,
+                                   write: disk.write, flush: disk.flush, aliasesVerified: true) != nil)
+        precondition(pool.info(name, read: disk.read)?.mtimeNanos == 20)
         precondition(pool.unlink(alias, read: disk.read, write: disk.write, flush: disk.flush))
     }
 
@@ -448,7 +501,7 @@ struct ZFSWriteTests {
         let expected = Array((initial ? "linked" : "update").utf8)
         precondition(disk.contents(source, pool) == expected)
         precondition(disk.contents(destination, pool) == expected)
-        if !initial { precondition(alias.mode == 0o100640) }
+        if !initial { precondition(alias.mode == 0o100640 && (alias.mtime, alias.mtimeNanos) == (10, 20)) }
         var count = 0
         precondition(pool.visit(in: "/root".utf8Span.span, read: disk.read) { name, attrs in
             if attrs.object == file.object {
@@ -617,6 +670,7 @@ struct ZFSWriteTests {
             hardLinks(disk)
             moveTree(disk)
             unicodeNames(disk)
+            timestamps(disk)
             large(disk)
             verifyReplay(disk)
         case "retire":
@@ -651,6 +705,7 @@ struct ZFSWriteTests {
             precondition(disk.contents(path, pool) == Array(path.utf8))
         }
         verifyLinks(disk, pool)
+        verifyTimes(disk, pool)
         verifyHardLinks(disk, pool)
         verifyTree(disk, pool)
         verifyUnicode(disk, pool)

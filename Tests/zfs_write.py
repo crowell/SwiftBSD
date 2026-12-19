@@ -55,6 +55,10 @@ CHECK = """set -eu
 kldload -n zfs
 zpool import -N swiftwrite
 zfs mount swiftwrite/ROOT/default
+test "$(stat -f '%a %m %Lp %u %g' /tmp/test/root/timestamps)" = "1600000000 1700000000 640 38 44"
+for entry in swiftbsd.txt dir dir/alias; do
+    test "$(stat -f '%m' "/tmp/test/root/$entry")" = 1650000000
+done
 test "$(cat /tmp/test/root/protected)" = "original"
 test ! -e /tmp/test/root/locked/child
 test "$(cat /tmp/test/root/created.txt)" = "SwiftBSD created twice"

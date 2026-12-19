@@ -38,11 +38,24 @@ struct ZFSIntent {
     enum Operation {
         case data, create(Creation), remove(directory: Bool), link, rename(replacing: UInt64, into: UInt64, directory: Bool)
         case setattr(mode: UInt64, uid: UInt64, gid: UInt64)
+        case setTimes(access: (UInt64, UInt64)?, modified: (UInt64, UInt64)?)
+    }
+
+    // FreeBSD sys/vnode.h masks used by OpenZFS lr_setattr_t.
+    private static let ownershipMask: UInt64 = 0x0e // AT_MODE | AT_UID | AT_GID
+    private static let accessMask: UInt64 = 0x100
+    private static let modifiedMask: UInt64 = 0x200
+
+    struct Attributes {
+        var ownership: (mode: UInt64, uid: UInt64, gid: UInt64)?
+        var access, modified: (UInt64, UInt64)?
     }
 
     private struct Record {
         // For namespace operations, offset identifies the directory.
-        // For SETATTR, offset holds permissions and length packs the two IDs.
+        // TX_SETATTR uses end for the mask. Ownership records store mode
+        // and packed IDs in offset and length. Time records use them for
+        // the two seconds fields and pack nanoseconds into nameHash.
         var kind: UInt64 = 0
         var object: UInt64 = 0
         var offset: UInt64 = 0
@@ -604,12 +617,22 @@ struct ZFSIntent {
               data.zfs64(208) == UInt64(index + 1), data.zfs64(216) > 0 else { return nil }
         let a = data.zfs64(216), b = data.zfs64(224), n = data.zfs64(232)
         if kind == 11 {
-            // FreeBSD AT_MODE | AT_UID | AT_GID. No fuid domains,
-            // timestamps or optional extended attribute payload.
-            let uid = data.zfs64(240), gid = data.zfs64(248)
-            guard used == 296, b == 0x0e, n <= 0o1777, uid < UInt32.max, gid < UInt32.max,
-                  data.extracting(256..<296).zfsZero else { return nil }
-            return Record(kind: kind, object: a, offset: n, length: uid | (gid << 32))
+            // Fixed lr_setattr_t only. No FUID domains or extended payload.
+            guard used == 296 else { return nil }
+            if b == Self.ownershipMask {
+                let uid = data.zfs64(240), gid = data.zfs64(248)
+                guard n <= 0o1777, uid < UInt32.max, gid < UInt32.max,
+                      data.extracting(256..<296).zfsZero else { return nil }
+                return Record(kind: kind, object: a, offset: n, length: uid | (gid << 32), end: b)
+            }
+            let atime = data.zfs64(264), an = data.zfs64(272)
+            let mtime = data.zfs64(280), mn = data.zfs64(288)
+            guard b != 0, b & ~(Self.accessMask | Self.modifiedMask) == 0,
+                  data.extracting(232..<264).zfsZero, an < 1_000_000_000, mn < 1_000_000_000,
+                  b & Self.accessMask != 0 || (atime == 0 && an == 0),
+                  b & Self.modifiedMask != 0 || (mtime == 0 && mn == 0) else { return nil }
+            return Record(kind: kind, object: a, offset: atime, length: mtime,
+                          nameHash: an | (mn << 32), end: b)
         }
         if kind == 1 || kind == 2 || kind == 4 || kind == 5 || kind == 6 || kind == 7 || kind == 8 {
             var event = Record(kind: kind, offset: a)
@@ -682,10 +705,26 @@ struct ZFSIntent {
             block.put(136, 296)
             block.put(184, 11)
             block.put(216, object)
-            block.put(224, 0x0e)
+            block.put(224, Self.ownershipMask)
             block.put(232, mode)
             block.put(240, uid)
             block.put(248, gid)
+        case let .setTimes(access, modified):
+            block.put(136, 296)
+            block.put(184, 11)
+            block.put(216, object)
+            var mask: UInt64 = 0
+            if let access {
+                mask |= Self.accessMask
+                block.put(264, access.0)
+                block.put(272, access.1)
+            }
+            if let modified {
+                mask |= Self.modifiedMask
+                block.put(280, modified.0)
+                block.put(288, modified.1)
+            }
+            block.put(224, mask)
         case .link:
             guard n > 0 && n <= 255 else { return false }
             block.put(136, 232 + ((n + 8) & ~7))
@@ -856,16 +895,29 @@ struct ZFSIntent {
 
     func created(_ object: UInt64) -> Bool { creation(object) != 0 }
 
-    func ownership(_ object: UInt64) -> (mode: UInt64, uid: UInt64, gid: UInt64)? {
+    // Newest value wins independently for each masked field. An omitted
+    // timestamp must not undo an earlier transaction for the same object.
+    func attributes(_ object: UInt64) -> Attributes {
+        var result = Attributes()
         var i = objects[Self.bucket(object)]
         while i != 0 {
             let op = records[i]
-            if op.object == object && op.kind == 11 {
-                return (op.offset, op.length & 0xffff_ffff, op.length >> 32)
-            }
             i = op.byObject
+            guard op.object == object else { continue }
+            if op.creation { break }
+            guard op.kind == 11 else { continue }
+            if op.end == Self.ownershipMask && result.ownership == nil {
+                result.ownership = (op.offset, op.length & 0xffff_ffff, op.length >> 32)
+            }
+            if op.end & Self.accessMask != 0 && result.access == nil {
+                result.access = (op.offset, op.nameHash & 0xffff_ffff)
+            }
+            if op.end & Self.modifiedMask != 0 && result.modified == nil {
+                result.modified = (op.length, op.nameHash >> 32)
+            }
+            if result.ownership != nil && result.access != nil && result.modified != nil { break }
         }
-        return nil
+        return result
     }
 
     func linkSize(_ object: UInt64) -> UInt64 {
