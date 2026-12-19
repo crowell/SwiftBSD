@@ -66,6 +66,10 @@ struct ProcessInfoTests {
         info.rename(Array("/bin/ps".utf8).span)
         rows[16] = info.record(pid: 3, ppid: 2, uid: 1000, group: 3, session: 2,
                                tty: (34, 3), state: .running)
+        rows[2]?.thread.sleepSeconds = 7
+        rows[2]?.residentSeconds = 21
+        rows[16]?.thread.pctCPU = 3150 // multiple runnable threads can exceed one CPU
+        rows[16]?.thread.lastCPU = 2
         var request = UserFrame()
         var snapshots = 0
         func query(_ selector: UInt64 = 8, _ argument: UInt64? = nil) -> ResultCode? {
@@ -93,6 +97,9 @@ struct ProcessInfoTests {
         precondition(query() == .value(0) && UserSpace.word(32) == 3 * 1088)
         request.x2 = 64
         precondition(query() == .value(0))
+        precondition(UserSpace.word(64 + 1088 + 316) == (21 << 32 | 7))
+        precondition(UserSpace.word(64 + 2 * 1088 + 308) == 3150)
+        precondition(UserSpace.word(64 + 2 * 1088 + 568) == (2 << 32 | 2))
         precondition(name(0) == "init" && name(1) == "sh" && name(2) == "ps")
         precondition(UserSpace.word(64) == 1088 && UserSpace.word(72) == 0)
         precondition(UserSpace.word(64 + 1088 + 72) == (1 << 32 | 2))

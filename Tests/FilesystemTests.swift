@@ -393,6 +393,17 @@ struct FSTests {
         precondition(call(54, 0, 0x20007461) == .value(0))
         precondition(call(54, 0, 0x40047463, 3000) == .value(0) && word(3000, 4) == 2)
         precondition(call(90, 0, 0) == .value(0) && call(90, 0, 2) == .value(2))
+        precondition(call(54, 2, 0x4004741a, 3000) == .value(0) && word(3000, 4) == 0)
+        precondition(call(54, 0, 0x4004741a, 8190) == .error(14))
+        precondition(call(54, 0, 0x40087468, 3000) == .value(0) && word(3000, 8) == 24 | (80 << 16))
+        UserSpace.memory[3000] = 30
+        UserSpace.memory[3002] = 132
+        precondition(call(54, 2, 0x80087467, 3000) == .value(0))
+        precondition(Filesystem.resizedConsole()?.group == 2)
+        precondition(call(54, 2, 0x80087467, 3000) == .value(0))
+        precondition(Filesystem.resizedConsole() == nil)
+        precondition(call(54, 0, 0x80087467, 8190) == .error(14))
+        precondition(call(54, 0, 0x40087468, 3100) == .value(0) && word(3100, 8) == 30 | (132 << 16))
         precondition(call(54, 2, 0x402c7413, 3000) == .value(0))
         precondition(word(3000, 4) == 0x100 && word(3012, 4) == 0x10b)
         precondition(word(3016, 1) == 4 && word(3040, 4) == 115200)

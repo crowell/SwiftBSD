@@ -328,6 +328,7 @@ struct Pseudoterminal {
             guard group > 0 && group <= Int32.max else { return .error(22) }
             foreground = group
             return .value(0)
+        case 0x4004_741a: return value(0) // TIOCGETD, TTYDISC
         case 0x4008_7468: return value(winsize, 8)
         case 0x8008_7467:
             guard let size = UserSpace.read(address, 8, { word($0, 0, 8) }) else { return .error(14) }

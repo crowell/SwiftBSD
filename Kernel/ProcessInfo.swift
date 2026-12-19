@@ -51,6 +51,9 @@ struct ProcessInfo {
         let runnable: Bool
         var ioWait: IOWaitReason?
         var usage = Usage()
+        var pctCPU: UInt64 = 0
+        var sleepSeconds: UInt64 = 0
+        var lastCPU: UInt8 = 0
     }
     enum State: Equatable {
         case running, runnable, sleeping, stopped
@@ -87,6 +90,8 @@ struct ProcessInfo {
         fileprivate let groupOverflow: Bool
         var started: (seconds: UInt64, micros: UInt64) = (0, 0)
         var children = Usage()
+        var residentSeconds: UInt64 = 0
+        var hadThreads = false
         var footprint = MemoryUsage()
         var protection = Protection.normal
 
@@ -147,6 +152,9 @@ struct ProcessInfo {
                 put(288, footprint.data / 4096, 8)
                 put(296, footprint.stack / 4096, 8)
             }
+            put(308, thread.pctCPU)
+            put(316, thread.sleepSeconds)
+            put(320, residentSeconds)
             put(328, thread.usage.runtime, 8)
             put(336, started.seconds, 8)
             put(344, started.micros, 8)
@@ -154,6 +162,7 @@ struct ProcessInfo {
             put(360, children.runtime % 1_000_000, 8)
             // P_INMEM, P_CONTROLT, P_JAILED, P_TRACED, P_PROTECTED
             var flags: UInt64 = 0x10000000 | (tty == nil ? 0 : 2) | (jid == 0 ? 0 : 0x01000000) | (traced ? 0x800 : 0)
+            if hadThreads || threadCount > 1 { flags |= 0x80 } // P_HADTHREADS
             if protection != .normal { flags |= 0x00100000 }
             put(368, flags)
             if protection == .inheritable { put(580, 1) } // ki_flag2, P2_INHERIT_PROTECTED
@@ -194,10 +203,11 @@ struct ProcessInfo {
                 bytes[base + 484 + i] = loginClass[i]
             }
             put(560, tty?.device ?? .max, 8) // ki_tdev or NODEV
-            if state != .running {
-                put(392, .max, 1) // NOCPU_OLD
-                put(568, .max) // NOCPU
-            }
+            let last = UInt64(thread.lastCPU)
+            put(392, state == .running ? last : .max, 1)
+            put(393, last, 1)
+            put(568, state == .running ? last : .max)
+            put(572, last)
             if groupOverflow { put(588, 0x8000_0000) } // KI_CRF_GRP_OVERFLOW
             put(592, running?.jid == jid ? 0 : jid)
             put(596, UInt64(threadCount))

@@ -2,7 +2,7 @@
 import Synchronization
 #endif
 
-// FreeBSD LP64 sysctls and timekeeping for the single-CPU kernel.
+// FreeBSD LP64 sysctls, timekeeping and scheduler counters.
 struct SystemInfo {
     private struct Clock {
         let frequency: UInt64
@@ -20,6 +20,8 @@ struct SystemInfo {
         }
     }
     private static let clock = Clock()
+    // Single writer on the boot CPU after all worker contexts have joined.
+    nonisolated(unsafe) static var accounting = CPUAccounting()
     static func start() { _ = clock }
     static var frequency: UInt64 { clock.frequency }
     static var bootEpoch: UInt64? { origin?.seconds }
@@ -499,6 +501,11 @@ struct SystemInfo {
         case maxFD = 0x1001b, maxUserProc = 0x1001c, byteOrder = 0x60004
         case random = 0x10025, pidMax = 0x10402, devname = 0x10403, console = 0x10404, secureLevel = 0x10009
         case guest = 0x1040a
+        case ccpu = 0x1040b, fscale, cpuTime, cpuTimes, lastPID
+        case clockrate = 0x1000c, loadavg = 0x20002, bufspace = 0x30402
+        case swapMax = 0x20404, dmmax
+        case active = 0x0002_0406_0400_0400, inactive, wired, free, total, laundry
+        case swapPagesIn = 0x0002_0406_0400_0406, swapPagesOut
         case maxUserWired = 0x20403
         case swapTotal = 0x20400, swapCount = 0x20401, swapInfo = 0x20402, firstSwap = 0x204020000
         case inotifyEvents = 0x0003_0401_0400
@@ -589,6 +596,24 @@ struct SystemInfo {
             case .console: body("kern.console")
             case .localSendSpace: body("net.local.stream.sendspace")
             case .localReceiveSpace: body("net.local.stream.recvspace")
+            case .ccpu: body("kern.ccpu")
+            case .fscale: body("kern.fscale")
+            case .cpuTime: body("kern.cp_time")
+            case .cpuTimes: body("kern.cp_times")
+            case .lastPID: body("kern.lastpid")
+            case .clockrate: body("kern.clockrate")
+            case .loadavg: body("vm.loadavg")
+            case .bufspace: body("vfs.bufspace")
+            case .swapMax: body("vm.swap_maxpages")
+            case .dmmax: body("vm.dmmax")
+            case .active: body("vm.stats.vm.v_active_count")
+            case .inactive: body("vm.stats.vm.v_inactive_count")
+            case .wired: body("vm.stats.vm.v_wire_count")
+            case .free: body("vm.stats.vm.v_free_count")
+            case .total: body("vm.stats.vm.v_page_count")
+            case .laundry: body("vm.stats.vm.v_laundry_count")
+            case .swapPagesIn: body("vm.stats.vm.v_swappgsin")
+            case .swapPagesOut: body("vm.stats.vm.v_swappgsout")
             case .guest: body("kern.vm_guest")
             #if MAC_BIBA
             case .biba: body("security.mac.biba")
@@ -730,6 +755,24 @@ struct SystemInfo {
             if Key.rootMountHold.withName({ name.equals($0) }) { return .rootMountHold }
             if Key.localBase.withName({ name.equals($0) }) { return .localBase }
             if name.equals("vm.max_user_wired") { return .maxUserWired }
+            if Key.ccpu.withName({ name.equals($0) }) { return .ccpu }
+            if Key.fscale.withName({ name.equals($0) }) { return .fscale }
+            if Key.cpuTime.withName({ name.equals($0) }) { return .cpuTime }
+            if Key.cpuTimes.withName({ name.equals($0) }) { return .cpuTimes }
+            if Key.lastPID.withName({ name.equals($0) }) { return .lastPID }
+            if Key.clockrate.withName({ name.equals($0) }) { return .clockrate }
+            if Key.loadavg.withName({ name.equals($0) }) { return .loadavg }
+            if Key.bufspace.withName({ name.equals($0) }) { return .bufspace }
+            if Key.swapMax.withName({ name.equals($0) }) { return .swapMax }
+            if Key.dmmax.withName({ name.equals($0) }) { return .dmmax }
+            if Key.active.withName({ name.equals($0) }) { return .active }
+            if Key.inactive.withName({ name.equals($0) }) { return .inactive }
+            if Key.wired.withName({ name.equals($0) }) { return .wired }
+            if Key.free.withName({ name.equals($0) }) { return .free }
+            if Key.total.withName({ name.equals($0) }) { return .total }
+            if Key.laundry.withName({ name.equals($0) }) { return .laundry }
+            if Key.swapPagesIn.withName({ name.equals($0) }) { return .swapPagesIn }
+            if Key.swapPagesOut.withName({ name.equals($0) }) { return .swapPagesOut }
             if name.equals("vm.swap_total") { return .swapTotal }
             if name.equals("vm.nswapdev") { return .swapCount }
             if name.equals("vm.swap_info") { return .swapInfo }
@@ -807,7 +850,15 @@ struct SystemInfo {
             #endif
             case .mac, .ifoff, .swapInfo: body(1, "N")
             case .firstSwap: body(5, "S,xswdev")
-            case .swapCount: body(2, "I")
+            case .cpuTime, .cpuTimes: body(7, "LU")
+            case .ccpu, .total: body(6, "IU")
+            case .active, .inactive, .laundry, .wired, .free: body(15, "IU")
+            case .swapPagesIn, .swapPagesOut: body(9, "QU")
+            case .bufspace: body(7, "L")
+            case .swapMax: body(8, "LU")
+            case .clockrate: body(5, "S,clockinfo")
+            case .loadavg: body(5, "S,loadavg")
+            case .swapCount, .dmmax, .lastPID, .fscale: body(2, "I")
             case .ifoffEnabled, .ifoffLoop, .ifoffOther, .ifoffBPF: body(2, "I")
             case .cpuSetMinimum, .macVersion: body(6, "IU")
             case .macLabeled, .swapTotal: body(9, "QU")
@@ -969,6 +1020,54 @@ struct SystemInfo {
             guard let next = UserSpace.read(r.x4, 8, { $0.littleWord(at: 0) }) else { return .error(14) }
             UserSpace.maxUserWired = next
             return old
+        case .ccpu: return number(0) // FreeBSD ULE, see sched_shim.c
+        case .fscale: return number(CPUAccounting.scale)
+        case .lastPID: return number(unsafe accounting.lastPID)
+        case .clockrate:
+            return reply(20) { bytes in
+                for i in 0..<bytes.count {
+                    let v: UInt64
+                    switch i / 4 {
+                    case 0: v = 100
+                    case 1: v = 10000
+                    case 2: v = 0
+                    default: v = CPUAccounting.statHz
+                    }
+                    bytes[i] = UInt8(truncatingIfNeeded: v >> (8 * (i % 4)))
+                }
+            }
+        case .cpuTime, .cpuTimes:
+            #if hasFeature(Embedded)
+            let cpus = Int(SMP.userCount)
+            #else
+            let cpus = 1
+            #endif
+            let sums = unsafe accounting.counters(now: monotonicTicks, frequency: frequency,
+                                                   cpus: cpus, aggregate: key == .cpuTime)
+            return reply(key == .cpuTime ? 40 : UInt64(40 * cpus)) { bytes in
+                for i in 0..<bytes.count {
+                    bytes[i] = UInt8(truncatingIfNeeded: sums[i / 8] >> (8 * (i % 8)))
+                }
+            }
+        case .loadavg:
+            let load = unsafe accounting.load
+            return reply(24) { bytes in
+                for i in 0..<bytes.count {
+                    let v = i < 12 ? load[i / 4] : i >= 16 && i < 20 ? CPUAccounting.scale : 0
+                    bytes[i] = UInt8(truncatingIfNeeded: v >> (8 * (i % 4)))
+                }
+            }
+        case .dmmax: return number(UInt64(SwapDevice.blocks - SwapDevice.usable))
+        case .swapMax: return number(UInt64(SwapDevice.usable), 8)
+        case .bufspace: return number(TopMemory.bufferBytes, 8)
+        case .swapPagesIn: return number(TopMemory.swapPagesIn, 8)
+        case .swapPagesOut: return number(TopMemory.swapPagesOut, 8)
+        case .active: return number(UInt64(TopMemory.active))
+        case .inactive: return number(UInt64(TopMemory.inactive))
+        case .laundry: return number(UInt64(TopMemory.laundry))
+        case .wired: return number(UInt64(TopMemory.wired))
+        case .free: return number(UInt64(TopMemory.free))
+        case .total: return number(UInt64(TopMemory.total))
         case .swapTotal: return number(SwapDevice.active ? UInt64(SwapDevice.blocks) * 4096 : 0, 8)
         case .swapCount: return number(SwapDevice.active ? 1 : 0)
         case .swapInfo: return .error(22) // the handler requires an index
@@ -1085,7 +1184,8 @@ struct SystemInfo {
         case .exterrStrings: return number(1) // ExtendedError stores the format alongside its arguments.
         case .cpuSetSize: return number(128)
         case .cpuSetMinimum, .smpThreads: return number(1)
-        case .ncpu, .smpMaxCPUs, .smpCPUs, .smpCores, .smpMaxID, .smpActive:
+        case .smpMaxCPUs: return number(4) // compiled worker slots including the boot CPU
+        case .ncpu, .smpCPUs, .smpCores, .smpMaxID, .smpActive:
             #if hasFeature(Embedded)
             let count = SMP.userCount
             #else

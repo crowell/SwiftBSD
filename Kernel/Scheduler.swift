@@ -86,6 +86,7 @@ struct Scheduler {
         var threadLimit: UInt64?
         #endif
         var peers = 0
+        var hadThreads = false
         var eventWait = Kqueue.Wait()
         var umtx = UserMutex()
         var wakePending = false
@@ -236,7 +237,7 @@ struct Scheduler {
         }
         var timeout: UInt64?
 
-        func record(running: Bool, includeThreads: Bool) -> ProcessInfo.Record {
+        func record(running: Bool, includeThreads: Bool, at now: UInt64) -> ProcessInfo.Record {
             let status: ProcessInfo.State
             switch state {
             case .ready: status = running ? .running : .runnable
@@ -261,6 +262,12 @@ struct Scheduler {
             // PROC and PID aggregate every thread. ALL and INC_THREAD
             // expose only the named thread's counters in each record.
             row.thread.usage = (includeThreads ? threadUsage : usage).snapshot
+            let hz = SystemInfo.frequency
+            row.thread.lastCPU = cpu.last
+            row.thread.pctCPU = cpu.usage.percent(at: now, hz: hz)
+            if status == .sleeping { row.thread.sleepSeconds = (now &- cpu.usage.last) / hz }
+            row.residentSeconds = (now &- started) / hz
+            row.hadThreads = hadThreads
             row.children = children.snapshot
             row.footprint = process.memory
             row.protection = protection
@@ -299,18 +306,28 @@ struct Scheduler {
                   current.process.fs.sameRoot(as: target.process.fs) else { return .error(1) }
             return target.process.fs.processFiles(r, cwdOnly: cwdOnly)
         }) { rows, peers, includeThreads in
+            let now = clock_ticks()
             for i in 0..<slots.count where current.process.jid == 0 || slots.span[i]?.process.jid == current.process.jid {
-                rows[i] = slots.span[i]?.record(running: false, includeThreads: includeThreads)
+                rows[i] = slots.span[i]?.record(running: false, includeThreads: includeThreads, at: now)
             }
-            rows[Int(current.process.pid) - 1] = current.record(running: true, includeThreads: includeThreads)
-            guard includeThreads && peerBound != 0 else { return }
+            rows[Int(current.process.pid) - 1] = current.record(running: true, includeThreads: includeThreads, at: now)
+            guard peerBound != 0 else { return }
             for i in 0..<peerBound {
                 guard let t = threads.span[i] else { continue }
                 let ready: Bool
                 if case .ready = t.state { ready = true } else { ready = false }
+                let pct = t.cpu.usage.percent(at: now, hz: SystemInfo.frequency)
+                if !includeThreads {
+                    let slot = Int(t.pid) - 1
+                    rows[slot]?.thread.pctCPU &+= pct
+                    if ready && rows[slot]?.state == .sleeping { rows[slot]?.state = .runnable }
+                    continue
+                }
                 peers[i] = .init(pid: t.pid, tid: t.tid, name: t.name, priority: t.priority.value,
                                  priorityClass: t.priority.kind.rawValue,
-                                 runnable: ready, ioWait: t.state.ioWait, usage: t.threadUsage.snapshot)
+                                 runnable: ready, ioWait: t.state.ioWait, usage: t.threadUsage.snapshot,
+                                 pctCPU: pct, sleepSeconds: ready ? 0 : (now &- t.cpu.usage.last) / SystemInfo.frequency,
+                                 lastCPU: t.cpu.last)
             }
         }
     }
@@ -451,6 +468,7 @@ struct Scheduler {
             child.frame.x1 = 1
             #endif
             slots[i] = child
+            unsafe SystemInfo.accounting.lastPID = child.process.pid
             // FreeBSD copies out after fork1 commits. EFAULT leaves both
             // the child and the parent's installed descriptor alive.
             if let returnedFD, !UserSpace.write(parent.frame.x0, 4, { $0.put(0, returnedFD, width: 4) }) {
@@ -902,6 +920,14 @@ struct Scheduler {
     }
 
     private mutating func terminalEvents(_ current: inout Task) {
+        if let resize = Filesystem.resizedConsole() {
+            if current.process.group == resize.group && current.process.fs.controllingTTY?.device == resize.device {
+                postProcess(28, to: &current.process)
+            }
+            for i in 0..<slots.count where slots[i]?.process.group == resize.group {
+                if slots[i]?.process.fs.controllingTTY?.device == resize.device { post(28, to: i) }
+            }
+        }
         while let event = Pseudoterminal.nextEvent() {
             // A reused PID or a terminal slot recycled by another session
             // must never identify a target by process-group number alone.
@@ -1160,7 +1186,7 @@ struct Scheduler {
     private var observedParallel = false
     #endif
 
-    private mutating func runRound(_ task: inout Task, userTicks: inout UInt64?,
+    private mutating func runRound(_ task: inout Task, userTicks: inout UInt64?, joined: inout UInt64,
                                     rotate: inout Bool) -> UInt64 {
         if let exit = task.cpu.pending {
             task.cpu.pending = nil
@@ -1200,6 +1226,17 @@ struct Scheduler {
             jobs[cpu].frame = threads.span[indices[cpu]]!.frame
         }
         SMP.run(&jobs, mask: mask)
+        // A worker pinned to an AP can run without a boot-CPU job. Count
+        // only the interval spent waiting for the other CPUs to return.
+        var earliest = jobs[primary].start
+        var latest = jobs[primary].stop
+        for cpu in 0..<4 where mask & (1 << cpu) != 0 {
+            earliest = min(earliest, jobs[cpu].start)
+            latest = max(latest, jobs[cpu].stop)
+        }
+        let waiting = latest - (mask & 1 == 0 ? earliest : jobs[0].stop)
+        unsafe SystemInfo.accounting.idle(waiting)
+        joined = latest - jobs[primary].stop
         #if SINGLE_USER && !MULTIUSER
         // Require overlapping execution intervals on distinct physical
         // workers. Merely finding two runnable threads is insufficient.
@@ -1221,6 +1258,8 @@ struct Scheduler {
             threads[index]!.frame = job.frame
             threads[index]!.cpu.last = UInt8(cpu)
             threads[index]!.threadUsage.user &+= job.ticks
+            threads[index]!.cpu.usage.charge(until: job.stop, ticks: job.ticks, hz: SystemInfo.frequency)
+            unsafe SystemInfo.accounting.user(job.ticks, on: cpu, nice: task.process.resources.nice > 0)
             task.processUsage.user &+= job.ticks
             // Two stores can fault on the same copy-on-write page.
             // Re-execute the faulting instruction alone under the updated
@@ -1253,13 +1292,17 @@ struct Scheduler {
         // another process's ticks. The trap interval includes the switch
         // stub, everything else in the slice is charged to system time.
         var since = clock_ticks()
+        let began = since
+        var parked: UInt64 = 0
         let initialThread = task.tid
         var yielded = false
         defer {
             if task.process.fs.fileGroup != 0 { publishFiles(task) }
-            let ticks = clock_ticks() &- since
+            let end = clock_ticks()
+            let ticks = end &- since
             task.processUsage.system &+= ticks
             if task.tid == initialThread {
+                task.cpu.usage.charge(until: end, ticks: (end &- began) &- parked, hz: SystemInfo.frequency)
                 task.threadUsage.system &+= ticks
                 if case .ready = task.state, !yielded && !task.stopped {
                     task.threadUsage.involuntary &+= 1
@@ -1324,15 +1367,19 @@ struct Scheduler {
                 task.processUsage.system &+= before &- since
                 task.threadUsage.system &+= before &- since
                 var userTicks: UInt64?
+                var joined: UInt64 = 0
                 let exit = SMP.userCount == 1 ? unsafe run_user(&task.frame) :
-                    runRound(&task, userTicks: &userTicks, rotate: &rotate)
+                    runRound(&task, userTicks: &userTicks, joined: &joined, rotate: &rotate)
                 since = clock_ticks()
                 let elapsed = since &- before
                 let user = min(userTicks ?? elapsed, elapsed)
+                unsafe SystemInfo.accounting.user(user, on: Int(task.cpu.last), nice: task.process.resources.nice > 0)
                 task.processUsage.user &+= user
                 task.threadUsage.user &+= user
-                task.processUsage.system &+= elapsed - user
-                task.threadUsage.system &+= elapsed - user
+                let stall = min(joined, elapsed - user)
+                parked &+= stall
+                task.processUsage.system &+= elapsed - user - stall
+                task.threadUsage.system &+= elapsed - user - stall
                 let trap = Process.trap(&task.frame, esr: exit, isChild: task.process.pid != root + 1)
                 switch trap {
                 case .syscall: break
@@ -1342,6 +1389,7 @@ struct Scheduler {
                 case .preempt:
                     if task.process.resources.scheduling.kind == .roundRobin { task.realtimeOrder = 0 }
                     task.process.resources.sample(task.frame.pc)
+                    unsafe SystemInfo.accounting.interrupt(clock_ticks() &- since)
                     if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }
                     return
                 case .retry:
@@ -2038,6 +2086,19 @@ struct Scheduler {
             #elseif GRAPHICS
             Display.tick()
             #endif
+            let uptime = SystemInfo.monotonicTicks
+            let frequency = SystemInfo.frequency
+            if unsafe SystemInfo.accounting.due(uptime, frequency: frequency) {
+                var runnable = 0
+                for i in 0..<slots.count where slots.span[i]?.stopped == false {
+                    if case .ready = slots.span[i]?.state { runnable += 1 }
+                }
+                for j in 0..<peerBound {
+                    if let peer = threads.span[j], case .ready = peer.state,
+                       slots.span[Int(peer.pid) - 1]?.stopped == false { runnable += 1 }
+                }
+                unsafe SystemInfo.accounting.update(uptime, frequency: frequency, runnable: runnable)
+            }
             let now = clock_ticks()
             var earliest: UInt64?
             var pending = armed
@@ -2132,7 +2193,9 @@ struct Scheduler {
             if pendingIO && earliest == nil {
                 // Bound polling even when every task waits indefinitely.
                 // No timed wait should be failed for this optional idle.
+                let start = clock_ticks()
                 _ = clock_wait(now &+ max(1, SystemInfo.frequency / 1000))
+                unsafe SystemInfo.accounting.idle(clock_ticks() &- start)
                 continue
             }
             if let deadline = earliest {
@@ -2140,7 +2203,10 @@ struct Scheduler {
                 // a usable APIC. Recheck the original deadline on every wake.
                 let slice = SystemInfo.frequency / (pendingIO ? 1000 : 2)
                 let until = now + min(deadline - now, slice)
-                if clock_wait(until) == 0 {
+                let start = clock_ticks()
+                let woke = clock_wait(until)
+                unsafe SystemInfo.accounting.idle(clock_ticks() &- start)
+                if woke == 0 {
                     for j in 0..<peerBound where threads[j] != nil {
                         Self.clockFailure(&threads[j]!)
                     }
@@ -2158,6 +2224,7 @@ struct Scheduler {
         // Timers, procctl and process descriptors each use a bit per PID.
         precondition(slots.count <= UInt64.bitWidth && UInt64(slots.count) + 100000 < nextID)
         root = Int(process.pid) - 1
+        unsafe SystemInfo.accounting.lastPID = process.pid
         var active = root
         // One queue per process, shared by its threads. Keep these outside
         // Task so fork never copies file references or inherits completions.
@@ -2546,6 +2613,7 @@ extension Scheduler {
             if priority.realtime { hasRealtime = true }
             nextID += 1
             task.peers += 1
+            task.hadThreads = true
             peerBound = max(peerBound, i + 1)
             threads[i] = Thread(pid: task.process.pid, tid: id, frame: frame, mask: task.process.signals.block,
                                 priority: priority, domainPolicy: task.domainPolicy,

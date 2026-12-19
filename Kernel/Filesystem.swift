@@ -1946,6 +1946,8 @@ struct Filesystem {
         // /dev/console and /dev/ttyu0 name the same serial device.
         var terminal = FilePermissions()
         var serialGeneration: UInt64 = 0
+        var serialSize: UInt64 = 24 | (80 << 16)
+        var resizedGroup: UInt64?
         var randomInput: UInt64 = 0
         private var runtimeMounted = false
         private var logMounted = false
@@ -2879,6 +2881,14 @@ struct Filesystem {
         }
         guard let fg = line.foreground, Table.access({ $0.serialGeneration }) == serialGeneration else { return nil }
         return (Node.console.inode, fg)
+    }
+
+    static func resizedConsole() -> (group: UInt64, device: UInt64)? {
+        Table.access { table in
+            guard let group = table.resizedGroup else { return nil }
+            table.resizedGroup = nil
+            return (group, Node.console.inode)
+        }
     }
 
     func writeConsole(_ byte: UInt8) { line.output(byte) }
@@ -6866,6 +6876,8 @@ struct Filesystem {
                     if device == .console {
                         guard table.serialGeneration < .max else { return .error(35) }
                         table.serialGeneration += 1
+                        table.resizedGroup = nil
+                        table.serialSize = 24 | (80 << 16)
                     }
                     found = true
                 }
@@ -7536,7 +7548,25 @@ struct Filesystem {
                     return UserSpace.write(r.x2, 4) { $0.put(0, Pipes.count(i), width: 4) } ? .value(0) : .error(14)
                 }
                 guard file.node == .console else { return .error(25) }
-                return line.ioctl(r.x1, r.x2)
+                switch r.x1 {
+                case 0x4004_741a: // TIOCGETD, FreeBSD TTYDISC
+                    return UserSpace.write(r.x2, 4) { $0.put(0, 0, width: 4) } ? .value(0) : .error(14)
+                case 0x4008_7468: // TIOCGWINSZ
+                    let size = Table.access { $0.serialSize }
+                    return UserSpace.write(r.x2, 8) { $0.put(0, size) } ? .value(0) : .error(14)
+                case 0x8008_7467: // TIOCSWINSZ is shared across fork and exec
+                    guard let size = UserSpace.read(r.x2, 8, { data -> UInt64 in
+                        var value: UInt64 = 0
+                        for i in 0..<8 { value |= UInt64(data[i]) << (8 * i) }
+                        return value
+                    }) else { return .error(14) }
+                    Table.access { table in
+                        if table.serialSize != size { table.resizedGroup = line.foreground }
+                        table.serialSize = size
+                    }
+                    return .value(0)
+                default: return line.ioctl(r.x1, r.x2)
+                }
             case 6:
                 close(fd)
                 return .value(0)

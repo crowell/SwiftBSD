@@ -13,6 +13,7 @@ enum SMP {
     struct Context {
         var affinity = SMP.userMask
         var last: UInt8 = 0
+        var usage = CPUAccounting.Window(at: clock_ticks())
         var pending: UInt64?
         var retryFault = false
     }

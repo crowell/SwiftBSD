@@ -120,6 +120,8 @@ receive_signals(int master, int slave, int notify)
     // must stay pending until the atomic mask change below.
     CHECK(sigprocmask(SIG_BLOCK, &blocked, NULL) == 0);
     CHECK(foreground(master, slave) == 0);
+    int discipline = -1;
+    CHECK(ioctl(slave, TIOCGETD, &discipline) == 0 && discipline == TTYDISC);
     struct termios modes;
     CHECK(tcgetattr(slave, &modes) == 0);
     modes.c_lflag |= ISIG;

@@ -88,6 +88,28 @@ struct SystemInfoTests {
             UserSpace.put(64, 96)
             return UserFrame(x0: 256, x1: n, x2: 128, x3: 64, x8: 570)
         }
+        // top aborts if any value has the wrong LP64 size.
+        for (key, length) in [
+            ("kern.ccpu", 4), ("kern.lastpid", 4), ("kern.fscale", 4),
+            ("kern.cp_time", 40), ("kern.cp_times", 40), ("kern.clockrate", 20),
+            ("kern.smp.maxcpus", 4), ("vm.loadavg", 24), ("vfs.bufspace", 8),
+            ("vm.stats.vm.v_active_count", 4), ("vm.stats.vm.v_inactive_count", 4),
+            ("vm.stats.vm.v_laundry_count", 4), ("vm.stats.vm.v_wire_count", 4),
+            ("vm.stats.vm.v_free_count", 4), ("vm.stats.vm.v_page_count", 4),
+            ("vm.stats.vm.v_swappgsin", 8), ("vm.stats.vm.v_swappgsout", 8),
+            ("vm.dmmax", 4), ("vm.swap_maxpages", 8)
+        ] {
+            var req = named(key)
+            precondition(SystemInfo.call(req, uid: 1000) == .value(0))
+            precondition(UserSpace.word(64) == UInt64(length))
+            if key == "vm.loadavg" { precondition(UserSpace.word(144) == 2048) }
+            if key == "kern.ccpu" { precondition(UserSpace.word(128) & 0xffff_ffff == 0) }
+            req.x2 = 0
+            precondition(SystemInfo.call(req) == .value(0) && UserSpace.word(64) == UInt64(length))
+            req.x2 = 128
+            UserSpace.put(64, UInt64(length - 1))
+            precondition(SystemInfo.call(req) == .error(12) && UserSpace.word(64) == UInt64(length - 1))
+        }
         var wire = named("vm.max_user_wired")
         wire.x4 = 512
         wire.x5 = 8
