@@ -786,6 +786,9 @@ struct Filesystem {
     // original slot after link resolution, pinned across unlink and rename.
     enum ExecutableFile: Equatable {
         case immutable(UInt64), temporary(Int)
+        #if NATIVE_DISK
+        case detached
+        #endif
     }
 
     private enum Node: Equatable {
@@ -4201,7 +4204,8 @@ struct Filesystem {
     }
 
     #if NATIVE_DISK
-    private func nativeRemoval(_ entry: Node, uid: UInt64, moving: Bool = false) -> UInt64? {
+    private enum NativeRemoval { case unlink, move, replace }
+    private func nativeRemoval(_ entry: Node, uid: UInt64, operation: NativeRemoval = .unlink) -> UInt64? {
         // Removing or renaming a symlink changes its parent's directory
         // entry. Never follow the target or grant write access to it.
         guard let i = entry.baseIndex, let info = NativeFiles.stat(i),
@@ -4209,11 +4213,13 @@ struct Filesystem {
         let parent = Node.dir(info.parent == BaseImage.root ? .root : .base(info.parent))
         if let e = parent.access(3, uid: uid, groups: groups) { return e }
         if uid != 0 && uid != info.uid && parent.mode & 0o1000 != 0 && parent.metadata?.uid != uid { return 1 }
-        if moving { return nil }
-        // UFS removes the final link immediately. Never recycle a live inode.
+        if operation == .move { return nil }
+        // A descriptor or shared mapping still needs the old disk vnode.
+        // An executing ELF has already been copied into user pages.
         if NativeFiles.pinned(i) { return 16 }
         return Table.access { table in
-            if let file = entry.executableFile, table.running(file) { return 26 }
+            if operation != .replace || info.links != 1,
+               let file = entry.executableFile, table.running(file) { return 26 }
             for index in 0..<table.files.count where table.files[index]?.node == entry { return 16 }
             return nil
         }
@@ -4309,10 +4315,11 @@ struct Filesystem {
         }
         #if NATIVE_DISK
         if let i = from.baseIndex, NativeFiles.stat(i) != nil {
-            if let error = nativeRemoval(from, uid: uid, moving: true) { return .error(error) }
+            if let error = nativeRemoval(from, uid: uid, operation: .move) { return .error(error) }
             let name: TemporaryFile.Name
             let parent: Int
             var replace: Int?
+            var oldText: ExecutableFile?
             switch target {
             case .error(let error): return .error(error)
             case .missing(let dir, let leaf, let whiteout):
@@ -4331,7 +4338,8 @@ struct Filesystem {
                 if from.directory != nil && node.directory == nil { return .error(20) }
                 guard let id = node.baseIndex, let info = NativeFiles.stat(id),
                       let leaf = NativeFiles.name(id) else { return .error(30) }
-                if let error = nativeRemoval(node, uid: uid) { return .error(error) }
+                if let error = nativeRemoval(node, uid: uid, operation: .replace) { return .error(error) }
+                if info.links == 1 { oldText = node.executableFile }
                 if let directory = node.directory {
                     var empty = true
                     directory.visit { component, _ in
@@ -4352,7 +4360,17 @@ struct Filesystem {
                     ancestor = info.parent
                 }
             }
-            return NativeFiles.rename(i, to: name, replacing: replace, into: parent) ? .value(0) : .error(5)
+            guard NativeFiles.rename(i, to: name, replacing: replace, into: parent) else { return .error(5) }
+            if let oldText {
+                // Only after commit may a new file reuse this inode.
+                // Keep every process slot occupied across fork and exit.
+                Table.access { table in
+                    for slot in 0..<table.images.count where table.images[slot] == oldText {
+                        table.images[slot] = .detached
+                    }
+                }
+            }
+            return .value(0)
         }
         #endif
         guard let index = from.temporaryIndex else { return .error(30) }
@@ -8334,6 +8352,9 @@ extension Filesystem {
                 case .temporary(let i): emit(.temporary(i), fd: -5)
                 case .immutable(let inode):
                     if let node = imageNode(inode, uid: 0) { emit(node, fd: -5) }
+                #if NATIVE_DISK
+                case .detached: break
+                #endif
                 }
             }
             if controllingTTY != nil {
