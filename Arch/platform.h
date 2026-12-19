@@ -75,6 +75,9 @@ word smp_start(void);
 void smp_submit(word cpu, smp_work work, word a, word b, word c, word d);
 word smp_join(word cpu);
 word smp_cpu_id(void);
+// Zero for a stack belonging to another CPU. Call on the normal kernel
+// stack, never on an exception/interrupt stack.
+word smp_stack_remaining(word cpu);
 #if defined(__x86_64__)
 word smp_idle_fault_test(word, word, word, word);
 #endif

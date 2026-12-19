@@ -99,6 +99,11 @@ struct Scheduler {
         var domainPolicy: UInt32 = 2 // first touch
         var threadUsage = ResourceUsage()
         var cpu = SMP.Context()
+        var execution: SMP.Execution {
+            SMP.Execution(pid: process.pid, tid: tid,
+                          vmSlot: borrowedVM ?? Int(process.pid - 1), translationRoot: 0)
+        }
+
         // A different process may enter user mode only when its next
         // action is an ordinary user return. Deferred copyout, signal
         // delivery and accounting timers need its own kernel context.
@@ -1540,7 +1545,7 @@ struct Scheduler {
                 if spare == 0 { break }
             }
         }
-        if mask == 1 && task.cpu.clockBurst < 2 { return unsafe run_user(&task.frame) }
+        if mask == 1 && task.cpu.clockBurst < 2 { return SMP.enterUser(&task.frame, on: 0) }
         // Every submitted slot is cleared before publication, including
         // when an fd hint was invalidated by close, rights reduction or exec.
         SMP.clearWorkerFstats()
@@ -1555,6 +1560,7 @@ struct Scheduler {
             let slot = processes[cpu]
             jobs[cpu].frame = slots.span[slot]!.frame
             jobs[cpu].translationRoot = roots[cpu]
+            jobs[cpu].vmSlot = slot
             jobs[cpu].pid = slots.span[slot]!.process.pid
             jobs[cpu].ppid = slots.span[slot]!.process.ppid
             jobs[cpu].tid = slots.span[slot]!.tid
@@ -1616,6 +1622,7 @@ struct Scheduler {
         jobs[primary].pid = task.process.pid
         jobs[primary].ppid = task.process.ppid
         jobs[primary].tid = task.tid
+        jobs[primary].vmSlot = task.borrowedVM ?? activeSlot
         jobs[primary].realUID = task.process.credentials.realUID
         jobs[primary].effectiveUID = task.process.credentials.uid
         jobs[primary].realGID = task.process.credentials.realGID
@@ -1673,6 +1680,8 @@ struct Scheduler {
         jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
         for cpu in 0..<4 where indices[cpu] >= 0 {
             jobs[cpu].frame = threads.span[indices[cpu]]!.frame
+            jobs[cpu].tid = threads.span[indices[cpu]]!.tid
+            jobs[cpu].vmSlot = activeSlot
             jobs[cpu].pid = task.process.pid
             jobs[cpu].ppid = task.process.ppid
             jobs[cpu].realUID = task.process.credentials.realUID
@@ -1805,6 +1814,8 @@ struct Scheduler {
         let began = since
         var parked: UInt64 = 0
         let initialThread = task.tid
+        SMP.bind(0, task.execution)
+        defer { _ = SMP.unbind(0) }
         let savedExit = task.cpu.pending != nil || task.debug.resumeEntry
         var yielded = false
         defer {
@@ -1915,7 +1926,7 @@ struct Scheduler {
                 var userTicks: UInt64?
                 var joined: UInt64 = 0
                 let resolvingPending = task.cpu.pending != nil
-                let exit = SMP.userCount == 1 ? unsafe run_user(&task.frame) :
+                let exit = SMP.userCount == 1 ? SMP.enterUser(&task.frame, on: 0) :
                     runRound(&task, slot: activeSlot, userTicks: &userTicks,
                              joined: &joined, rotate: &rotate, scan: &scan)
                 since = clock_ticks()
@@ -2261,7 +2272,7 @@ struct Scheduler {
                 finish(&task, 0)
                 return
             case 432:
-                result = ThreadStart.store(task.tid, at: r.x0) ? .value(0) : .error(14)
+                result = ThreadStart.store(SMP.current.tid, at: r.x0) ? .value(0) : .error(14)
             case 464: result = setThreadName(r, &task)
             case 166, 466: result = rtprio(r, &task)
             case 328, 330: result = schedulingQuery(r, task)
@@ -2409,6 +2420,8 @@ struct Scheduler {
                     task.debug.clearDBRegsOnExec()
                     #endif
                     task.threadID = nil
+                    _ = SMP.unbind(0)
+                    SMP.bind(0, task.execution)
                     task.threadName = nil
                     task.wakePending = false
                     task.extended = ExtendedError()

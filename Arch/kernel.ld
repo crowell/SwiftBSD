@@ -27,6 +27,7 @@ SECTIONS {
         *(.bss .bss.* COMMON)
         . = ALIGN(16);
         bss_end = .;
+        stack_bottom = .;
         . += 8M;
         stack_top = .;
     } :rw

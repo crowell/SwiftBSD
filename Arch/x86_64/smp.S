@@ -430,6 +430,25 @@ smp_cpu_id:
     pop %rbx
     ret
 
+.global smp_stack_remaining
+smp_stack_remaining:
+    test %rdi, %rdi
+    jz 1f
+    imul $AP_STACK, %rdi, %rdx
+    add $ap_stacks, %rdx
+    lea -AP_STACK(%rdx), %rcx
+    jmp 2f
+1:  mov $stack_bottom, %ecx
+    mov $stack_top, %edx
+2:  xor %eax, %eax
+    cmp %rcx, %rsp
+    jbe 3f
+    cmp %rdx, %rsp
+    ja 3f
+    mov %rsp, %rax
+    sub %rcx, %rax
+3:  ret
+
 .global smp_submit
 smp_submit:
     shl $6, %edi

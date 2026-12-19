@@ -4,6 +4,7 @@
 #include <sys/cpuset.h>
 #include <sys/sysctl.h>
 #include <sys/syscall.h>
+#include <sys/thr.h>
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
@@ -19,6 +20,7 @@ static _Thread_local unsigned cookie;
 static atomic_uint arrived;
 static unsigned cpus;
 static uint64_t result[4];
+static long tids[4];
 static volatile uint64_t pages[256][512];
 
 static int
@@ -31,6 +33,7 @@ check_cpu(unsigned cpu)
     CHECK(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(got), &got) == 0);
     CHECK(CPU_CMP(&mask, &got) == 0 && sched_getcpu() == (int)cpu);
     CHECK(syscall(SYS_sched_getcpu) == (int)cpu);
+    CHECK(thr_self(&tids[cpu]) == 0 && tids[cpu] > 0);
     cookie = 1234 + cpu;
     atomic_fetch_add(&arrived, 1);
     for (unsigned k = 0; atomic_load(&arrived) != cpus; ++k) {
@@ -44,6 +47,18 @@ check_cpu(unsigned cpu)
         for (unsigned k = 0; k < 4000000 / cpus; ++k)
             value = value * 6364136223846793005ULL + 1;
         CHECK(sched_getcpu() == (int)cpu && cookie == 1234 + cpu);
+    }
+    // Force a handoff on every CPU, including the boot CPU, then return
+    // to the original affinity. A CPU-local TID cached across jobs fails.
+    for (unsigned step = 1; step <= cpus; step++) {
+        unsigned target = (cpu + step) % cpus;
+        CPU_ZERO(&mask);
+        CPU_SET(target, &mask);
+        CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(mask), &mask) == 0);
+        CHECK(sched_yield() == 0);
+        long tid;
+        CHECK(thr_self(&tid) == 0 && tid == tids[cpu]);
+        CHECK(syscall(SYS_sched_getcpu) == (int)target && cookie == 1234 + cpu);
     }
     result[cpu] = value;
     return 0;
@@ -99,6 +114,7 @@ main(void)
     CHECK(clock_gettime(CLOCK_MONOTONIC, &stop) == 0);
     for (unsigned i = 0; i < cpus; ++i) {
         CHECK(result[i] == expected(i));
+        for (unsigned j = 0; j < i; j++) CHECK(tids[i] != tids[j]);
         for (unsigned p = 0; p < nitems(pages); ++p)
             CHECK(pages[p][i] == p + 1234 + i);
     }

@@ -15,6 +15,24 @@ smp_cpu_id:
     and x0, x0, #255
     ret
 
+.global smp_stack_remaining
+smp_stack_remaining:
+    cbz x0, 1f
+    ldr x1, =.Lstacks
+    add x2, x1, x0, lsl #17
+    sub x1, x2, #32, lsl #12
+    b 2f
+1:  ldr x1, =stack_bottom
+    ldr x2, =stack_top
+2:  mov x0, sp
+    cmp x0, x2
+    b.hi 3f
+    subs x0, x0, x1
+    csel x0, x0, xzr, hs
+    ret
+3:  mov x0, xzr
+    ret
+
 .global smp_start
 smp_start:
     stp x29, x30, [sp, #-48]!

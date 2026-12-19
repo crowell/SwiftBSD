@@ -61,6 +61,7 @@ enum SMP {
     static func start() {
         let n = smp_start()
         guard n > 0 && n <= 4 else { Console.failure("invalid CPU count") }
+        initializeCPU(0)
         if n == 1 { return }
         for i in 1..<n { smp_submit(i, probeCPU, i, 0x1254, i + 17, 0xfeed_face) }
         for i in 1..<n where smp_join(i) != i { Console.failure("CPU rendezvous") }
@@ -94,6 +95,7 @@ enum SMP {
 
 private func probeCPU(_ cpu: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> UInt64 {
     if b != 0x1254 || c != cpu + 17 || d != 0xfeed_face { return 0 }
+    SMP.initializeCPU(cpu)
     return smp_cpu_id()
 }
 
@@ -101,6 +103,7 @@ extension SMP {
     struct Job {
         var frame = UserFrame()
         var translationRoot: UInt64 = 0
+        var vmSlot: Int = -1
         // Immutable snapshots of process-local values. A worker may answer
         // these calls without touching the boot CPU's scheduler or VM state.
         var pid: UInt64 = 0
@@ -153,6 +156,10 @@ extension SMP {
     // Each secondary owns a distinct whole Job until it publishes its
     // return. No thread can enter a syscall while these pointers are live.
     static func run(_ jobs: inout InlineArray<4, Job>, mask: UInt8) {
+        // CPU 0 may run another process while the selected thread runs
+        // on a secondary. Suspend its dispatch binding for the whole round.
+        let dispatcher = unbind(0)
+        defer { bind(0, dispatcher) }
         withUnsafeMutableBytes(of: &jobs) { bytes in
             let base = UInt64(UInt(bitPattern: bytes.baseAddress!))
             for i in 1..<userCount where mask & (1 << i) != 0 {
@@ -199,20 +206,26 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                                                     _ address: UInt64, _ cpu: UInt64,
                                                     _ c: UInt64, _ d: UInt64) -> UInt64 {
     let job = unsafe UnsafeMutablePointer<SMP.Job>(bitPattern: UInt(address))!
+    let owner = unsafe SMP.Execution(pid: job.pointee.pid, tid: job.pointee.tid,
+                                     vmSlot: job.pointee.vmSlot,
+                                     translationRoot: job.pointee.translationRoot)
+    SMP.bind(cpu, owner)
+    defer {
+        let completed = SMP.unbind(cpu)
+        precondition(completed == owner)
+    }
     unsafe job.pointee.start = clock_ticks()
-    let root = unsafe job.pointee.translationRoot
+    #if arch(x86_64)
+    let root = owner.translationRoot
+    #endif
     // Identity results and the clock resolution are copied before dispatch.
     // The clock copyout additionally checks immutable user tables and private
     // frames. Other syscalls return to the BSP for normal scheduling, tracing
     // and signal delivery. The count and time bounds limit a tight loop.
     while true {
         let entered = clock_ticks()
-        let exit = unsafe withUnsafeMutablePointer(to: &job.pointee.frame) { frame in
-            if cpu == 0 && root == 0 { return unsafe run_user(frame) }
-            let address = UInt64(UInt(bitPattern: frame))
-            if unsafe job.pointee.fastCalls == 0 { return smp_user_run(address, cpu, root, d) }
-            return smp_user_retry(address, cpu, root, d)
-        }
+        let retry = unsafe job.pointee.fastCalls != 0
+        let exit = unsafe SMP.enterUser(&job.pointee.frame, on: cpu, retry: retry)
         let trapped = clock_ticks()
         unsafe job.pointee.ticks &+= trapped &- entered
         #if arch(x86_64)
@@ -331,7 +344,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
            unsafe job.pointee.copyoutSlot >= 0 {
             let output = entry == 0 || entry == 198
                 ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
-            let tid = unsafe job.pointee.tid
+            let tid = owner.tid
             var bytes = InlineArray<8, UInt8>(repeating: 0)
             for i in 0..<8 { bytes[i] = UInt8(truncatingIfNeeded: tid >> (i * 8)) }
             if UserSpace.workerWritePrivate(unsafe job.pointee.copyoutSlot,
@@ -394,7 +407,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         #endif
         let value: UInt64?
         switch number {
-        case 20: value = unsafe job.pointee.pid
+        case 20: value = owner.pid
         case 39: value = unsafe job.pointee.ppid
         case 24: value = unsafe job.pointee.realUID
         case 25: value = unsafe job.pointee.effectiveUID
