@@ -87,6 +87,9 @@ extension SMP {
         var wallClock: SystemInfo.WallClock?
         var preadDescriptor: UInt64 = .max
         var preadPayload: BaseImage.WorkerPayload?
+        #if NATIVE_DISK
+        var nativePread: Filesystem.WorkerNativePread?
+        #endif
         var batchTicks: UInt64 = 0
         var start: UInt64 = 0
         var stop: UInt64 = 0
@@ -185,13 +188,12 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
                 continue
             }
         }
-        // Only the boot CPU reads descriptor tables, then freezes the
-        // immutable image range in this Job until SMP.run joins every worker.
-        // A different fd, mutable vnode, restricted capability, long read or
-        // non-private destination returns to ordinary BSP dispatch.
+        // Only the boot CPU reads descriptor tables. An image range or a
+        // complete tiny native-file copy is frozen in this Job until every
+        // worker joins. Different fds, restricted capabilities, long reads
+        // and non-private destinations return to ordinary BSP dispatch.
         if syscall && fastCalls < 1023 && withinBudget && number == 475,
-           unsafe job.pointee.copyoutSlot >= 0,
-           let payload = unsafe job.pointee.preadPayload {
+           unsafe job.pointee.copyoutSlot >= 0 {
             let indirect = entry == 0 || entry == 198
             let fd = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
             let output = indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1
@@ -199,7 +201,7 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
             let position = indirect ? unsafe job.pointee.frame.x4 : unsafe job.pointee.frame.x3
             let descriptor = unsafe job.pointee.preadDescriptor
             if fd == descriptor && count <= 256 && position <= Int.max {
-                let copied = BaseImage.workerContents(payload) { source -> Int in
+                func copy(_ source: Span<UInt8>) -> Int {
                     let offset = Int(position)
                     let n = min(Int(count), max(0, source.count - offset))
                     if n == 0 { return 0 }
@@ -208,6 +210,15 @@ private func runWorker(_ address: UInt64, _ cpu: UInt64, _ c: UInt64, _ d: UInt6
                                                         at: output,
                                                         from: source.extracting(offset..<(offset + n))) ? n : -1
                 }
+                var copied: Int?
+                if let payload = unsafe job.pointee.preadPayload {
+                    copied = BaseImage.workerContents(payload, copy)
+                }
+                #if NATIVE_DISK
+                if copied == nil, let native = unsafe job.pointee.nativePread {
+                    copied = copy(native.bytes.span.extracting(0..<native.length))
+                }
+                #endif
                 if let copied, copied >= 0 {
                     if indirect { unsafe job.pointee.frame.x8 = number }
                     unsafe ResultCode.value(UInt64(copied)).apply(to: &job.pointee.frame)

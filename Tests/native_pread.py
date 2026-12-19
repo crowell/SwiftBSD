@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Paired tiny native-file pread probe on a private installed UFS/ZFS disk.
+
+The source disk is never attached to QEMU. Stock FreeBSD prepares a copy,
+SwiftBSD runs the same executable on its native root, then FreeBSD checks it.
+"""
+import argparse
+import os
+from pathlib import Path
+import secrets
+import select
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+from installed_root import ROOT, SCRUB, UFS, ZFS, boot, installer
+
+
+def build(args, work):
+    base, _ = installer.base_archive(args.arch, args.fetch)
+    cpu = "aarch64" if args.arch == "arm64" else "x86_64"
+    subprocess.run(["tar", "-xJf", base, "-C", work,
+                    "./usr/include", "./usr/lib", "./lib", "./libexec"], check=True)
+    program = work / "probe"
+    flags = ["-DALLOW_SERIAL_BASELINE"] if args.allow_serial_baseline else []
+    subprocess.run([args.clang, f"--target={cpu}-unknown-freebsd15.2",
+                    f"--sysroot={work}", "-fuse-ld=lld", "-Wall", "-Werror", "-O2",
+                    "-fPIE", "-pie", *flags, Path(__file__).with_name("NativePread.c"),
+                    "-o", program], check=True)
+    return program.read_bytes()
+
+
+def reference(args, work, media, runtime, token, *, prepare):
+    folder = f"/mnt/root/native-pread-{token}"
+    setup = UFS if args.fs == "ufs" else ZFS
+    if prepare:
+        setup = setup.replace("mount -o ro ", "mount -o rw ")
+    script = "set -eu\n" + setup
+    if prepare:
+        script += (f"mkdir {folder}\ncp /tmp/probe {folder}/probe\n"
+                   f"chmod 755 {folder}/probe\n(cd {folder} && ./probe)\n")
+        if args.app:
+            script += ("cp /tmp/loader /mnt/boot/loader.efi\n"
+                       "cmp /tmp/loader /mnt/boot/loader.efi\n")
+    else:
+        script += f"test -x {folder}/probe\n"
+    if args.fs == "ufs":
+        script += "umount /mnt\n"
+    elif prepare:
+        script += "zpool export zroot\n"
+    else:
+        script += SCRUB
+    script += "echo REFERENCE-DONE\n"
+    payload = work / ("prepare.tar" if prepare else "verify.tar")
+    with tarfile.open(payload, "x") as archive:
+        installer.add(archive, "run.sh", script.encode("ascii"))
+        if prepare:
+            installer.add(archive, "probe", build(args, work))
+            if args.app:
+                installer.add(archive, "loader", installer.application(args.app, args.arch))
+    qemu, firmware, accel = runtime
+    cmd = installer.reference.command(args.arch, qemu, firmware, media, payload,
+                                      accel, memory_mib=3072)
+    cmd += ["-drive", f"file={work / 'installed.raw'},if=virtio,format=raw"]
+    log = args.logs / ("prepare.log" if prepare else "verify.log")
+    output = installer.reference.run(args.arch, cmd, log)
+    if b"REFERENCE-DONE" not in output.splitlines():
+        raise RuntimeError(f"FreeBSD native probe failed: {log}")
+    if prepare and b"Native tiny pread passed" not in output:
+        raise RuntimeError(f"FreeBSD reference program failed: {log}")
+
+
+def swiftbsd(args, work, runtime, token):
+    qemu, firmware, accel = runtime
+    cmd = boot.boot_command(args.arch, qemu, firmware, work / "installed.raw",
+                            accel, writable=True, cpus=args.cpus)
+    log = args.logs / "swiftbsd.log"
+    data = bytearray()
+    with log.open("wb") as output, subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT) as guest:
+        def wait(marker, start=0, timeout=180):
+            deadline = time.monotonic() + timeout
+            while data.find(marker, start) < 0:
+                if time.monotonic() > deadline or len(data) > 4 << 20:
+                    raise RuntimeError(f"SwiftBSD missing {marker!r}: {log}")
+                if not select.select([guest.stdout], [], [], 1)[0]:
+                    continue
+                part = os.read(guest.stdout.fileno(), 8192)
+                if not part:
+                    raise RuntimeError(f"SwiftBSD exited before {marker!r}: {log}")
+                data.extend(part)
+                output.write(part)
+                output.flush()
+
+        def send(line, marker=b"root@swiftbsd:~ # ", timeout=180):
+            start = len(data)
+            guest.stdin.write(line.encode("ascii") + b"\r")
+            guest.stdin.flush()
+            wait(marker, start, timeout)
+            return bytes(data[start:]).replace(b"\r", b"")
+
+        try:
+            wait(f"on / ({args.fs}, read/write)".encode())
+            wait(b"login: ")
+            send("root")
+            result = send(f"(cd /root/native-pread-{token} && ./probe) && echo PREAD-''OK")
+            if b"Native tiny pread passed" not in result or b"PREAD-OK" not in result:
+                raise RuntimeError(f"SwiftBSD native pread failed: {log}")
+            if args.cpus > 1 and b"native pread AP fastcalls=" not in result:
+                raise RuntimeError(f"No native AP execution: {log}")
+            send("/sbin/reboot -pq", b"System halted", 30)
+            if guest.wait(timeout=20):
+                raise RuntimeError(f"SwiftBSD shutdown failed: {log}")
+        finally:
+            if guest.poll() is None:
+                guest.kill()
+    print(f"SwiftBSD {args.arch} {args.fs} native pread passed: {log}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=("arm64", "amd64"), required=True)
+    parser.add_argument("--fs", choices=("ufs", "zfs"), required=True)
+    parser.add_argument("--cpus", choices=(1, 4), type=int, default=4)
+    parser.add_argument("--app", type=Path, required=True)
+    parser.add_argument("--clang", type=Path, default=ROOT / ".tools/swift/usr/bin/clang")
+    parser.add_argument("--accel", choices=("hvf", "tcg"))
+    parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--allow-serial-baseline", action="store_true")
+    parser.add_argument("--log-dir", type=Path)
+    parser.add_argument("image", type=Path, help="installed raw image to copy before test")
+    args = parser.parse_args()
+    source = args.image.expanduser().resolve(strict=True)
+    if boot.disk_format(source) != "raw":
+        raise ValueError("Expected an installed raw image")
+    runtime = boot.runtime(args.arch, firmware=os.getenv("QEMU_FIRMWARE"), accel=args.accel)
+    token = secrets.token_hex(4)
+    args.logs = args.log_dir or ROOT / ".build/native-pread" / f"{args.arch}-{args.fs}-{token}"
+    args.logs.mkdir(parents=True)
+    cache = installer.reference.CACHE
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as directory:
+        work = Path(directory)
+        media = installer.reference.media(args.arch, args.fetch, work)
+        disk = work / "installed.raw"
+        if sys.platform == "darwin":
+            subprocess.run(["cp", "-c", source, disk], check=True)
+        else:
+            shutil.copyfile(source, disk)
+        if source.samefile(disk):
+            raise ValueError("Expected an independent private disk")
+        disk.chmod(0o600)
+        reference(args, work, media, runtime, token, prepare=True)
+        swiftbsd(args, work, runtime, token)
+        reference(args, work, media, runtime, token, prepare=False)
+        print(f"FreeBSD {args.arch} {args.fs} cold filesystem check passed", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

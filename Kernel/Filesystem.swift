@@ -2835,6 +2835,43 @@ struct Filesystem {
         #endif
     }
 
+    #if NATIVE_DISK && hasFeature(Embedded)
+    struct WorkerNativePread {
+        var length: Int
+        var bytes: InlineArray<256, UInt8>
+    }
+
+    // A native vnode is mutable, so never expose its cache or filesystem
+    // state to a worker. The boot CPU copies the entire tiny regular file
+    // while it owns the filesystem and VM state. It then holds the SMP round
+    // until every worker returns; other writes, renames, closes and new
+    // mappings cannot execute during that interval. A live native mapping
+    // is excluded because user stores could change its bytes independently.
+    func workerNativePread(_ rawFD: UInt64) -> WorkerNativePread? {
+        guard !capabilityMode, !hasLimits, rawFD < UInt64(descriptors.count),
+              let handle = descriptors[Int(rawFD)],
+              let file = Table.file(handle.slot), file.readable, !file.stream,
+              case .base(let index) = file.node, NativeFiles.owns(index),
+              let info = NativeFiles.stat(index),
+              info.mode & 0o170000 == 0o100000, info.size <= 256,
+              info.inode == file.node.inode, info.size == file.node.size,
+              !PosixSHM.access({ $0.hasNative(info.inode) })
+        else { return nil }
+        #if !XFCE
+        // Account replacement can preserve an unlinked old version in a
+        // private slot. Leave its read and close lifecycle on the BSP.
+        if NativeFiles.retired(index) { return nil }
+        #endif
+        var bytes = InlineArray<256, UInt8>(repeating: 0)
+        let length = Int(info.size)
+        if length > 0 {
+            var part = bytes.mutableSpan._consumingExtracting(0..<length)
+            guard NativeFiles.read(index, offset: 0, into: &part) == length else { return nil }
+        }
+        return WorkerNativePread(length: length, bytes: bytes)
+    }
+    #endif
+
     // FreeBSD vn_rlimit_fsizex clips a crossing write. Only a nonempty
     // write starting at or beyond the process limit generates SIGXFSZ.
     // Keep the signal distinct from EFBIG due to filesystem capacity.

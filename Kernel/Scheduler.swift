@@ -1565,10 +1565,18 @@ struct Scheduler {
             jobs[cpu].clockFrequency = SystemInfo.frequency
             jobs[cpu].clockEpochTicks = SystemInfo.monotonicEpochTicks
             jobs[cpu].wallClock = wallSnapshot
-            if let hint = slots.span[slot]!.cpu.preadHint,
-               let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
-                jobs[cpu].preadDescriptor = hint
-                jobs[cpu].preadPayload = payload
+            if let hint = slots.span[slot]!.cpu.preadHint {
+                if let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
+                    jobs[cpu].preadDescriptor = hint
+                    jobs[cpu].preadPayload = payload
+                }
+                #if NATIVE_DISK
+                if jobs[cpu].preadDescriptor == .max,
+                   let snapshot = slots.span[slot]!.process.fs.workerNativePread(hint) {
+                    jobs[cpu].preadDescriptor = hint
+                    jobs[cpu].nativePread = snapshot
+                }
+                #endif
             }
             jobs[cpu].batchTicks = slots.span[slot]!.traceMask == nil ? batch : 0
         }
@@ -1587,10 +1595,18 @@ struct Scheduler {
             jobs[primary].clockFrequency = SystemInfo.frequency
             jobs[primary].clockEpochTicks = SystemInfo.monotonicEpochTicks
             jobs[primary].wallClock = wallSnapshot
-            if let hint = task.cpu.preadHint,
-               let payload = task.process.fs.workerImmutablePread(hint) {
-                jobs[primary].preadDescriptor = hint
-                jobs[primary].preadPayload = payload
+            if let hint = task.cpu.preadHint {
+                if let payload = task.process.fs.workerImmutablePread(hint) {
+                    jobs[primary].preadDescriptor = hint
+                    jobs[primary].preadPayload = payload
+                }
+                #if NATIVE_DISK
+                if jobs[primary].preadDescriptor == .max,
+                   let snapshot = task.process.fs.workerNativePread(hint) {
+                    jobs[primary].preadDescriptor = hint
+                    jobs[primary].nativePread = snapshot
+                }
+                #endif
             }
         }
         jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
