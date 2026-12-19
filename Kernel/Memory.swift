@@ -460,9 +460,15 @@ enum UserSpace {
         #if NATIVE_DISK && !XFCE
         RAM.zero(volume, page)
         RAM.set(low + 8, volume | 3 | nx)
+        // The optional extension may cross into PDPT slot 2. Keep
+        // scratch pages [4, 36) for GOP and page 36 for low frames.
+        let extensionTable = scratch + 37 * page
+        RAM.zero(extensionTable, page)
+        RAM.set(low + 16, extensionTable | 3 | nx)
         for i in 0..<(UInt64(upperCount) * page / block) {
             let pa = upperPool + i * block
-            RAM.set(volume + ((pa / block) & 511) * 8, pa | 0x83 | nx)
+            let directory = pa < 2 << 30 ? volume : extensionTable
+            RAM.set(directory + ((pa / block) & 511) * 8, pa | 0x83 | nx)
         }
         #else
         RAM.set(low + 8, volume | 1)
@@ -543,10 +549,14 @@ enum UserSpace {
         let volume = scratch
         RAM.zero(volume, page)
         RAM.set(root + 16, volume | 3)
+        let extensionTable = scratch + 2 * page
+        RAM.zero(extensionTable, page)
+        RAM.set(root + 24, extensionTable | 3)
         for i in 0..<((UInt64(Platform.imageWindow) + UInt64(upperCount) * page) / block) {
             let pa = Platform.imageStart + i * block
             let flags = pa < upperPool ? readOnly : 0
-            RAM.set(volume + i * 8, pa | normal | 1 | pxn | uxn | flags)
+            let directory = i < 512 ? volume : extensionTable
+            RAM.set(directory + (i & 511) * 8, pa | normal | 1 | pxn | uxn | flags)
         }
         #else
         RAM.set(root + 16, 0x8000_0000 | normal | 1 | pxn | uxn | readOnly)
@@ -627,8 +637,8 @@ enum UserSpace {
     private static let poolEnd = pool + (768 << 20)
     #elseif NATIVE_DISK && !XFCE
     private static var upperPool: UInt64 { Platform.imageEnd }
-    private static let upperCount = FrameAllocator.highCount
-    private static let poolEnd = pool + UInt64(FrameAllocator.capacity - upperCount) * page
+    private static var upperCount: Int { FrameAllocator.highCount }
+    private static let poolEnd = pool + (576 << 20)
     #else
     private static let upperCount = 0
     private static let poolEnd = pool + UInt64(FrameAllocator.capacity) * page
@@ -645,16 +655,19 @@ enum UserSpace {
     private static let tables: UInt64 = 0xf000_0000
     private static let aliasDirectory = scratch + page
     #endif
+    #elseif NATIVE_DISK && !XFCE
+    // Keep the active alias above both native RAM banks on either CPU.
+    private static let alias: UInt64 = 6 << 30
+    #if arch(x86_64)
+    private static let aliasDirectory = scratch + 3 * page
+    #else
+    private static let aliasDirectory = scratch + page
+    #endif
     #elseif arch(x86_64)
     // Place this virtual view in its own PDPT slot, between the read-only
     // base image (slot 1) and the local APIC (slot 3). It consumes no RAM.
     private static let alias: UInt64 = 0x8000_0000
     private static let aliasDirectory = scratch + 3 * page
-    #elseif NATIVE_DISK && !XFCE
-    // The arm64 login image occupies L1 slot 2. Keep the active user
-    // alias in a separate slot so its size cannot overlap that image.
-    private static let alias: UInt64 = 0xc000_0000
-    private static let aliasDirectory = scratch + page
     #else
     private static let alias = poolEnd
     #endif
@@ -771,7 +784,8 @@ enum UserSpace {
         RAM.zero(current, page)
         setupPairs()
         #elseif NATIVE_DISK && !XFCE
-        precondition(upperPool + UInt64(upperCount) * page == Platform.imageStart + (768 << 20))
+        precondition(upperCount >= 131072 && upperCount <= 393216 && upperCount % 32768 == 0)
+        precondition(upperPool + UInt64(upperCount) * page <= Platform.imageStart + (2 << 30))
         precondition(end + 2 * tableBytes * (pidMax - fixedSlots) <= poolEnd)
         precondition(tables + 2 * tableBytes * fixedSlots <= Platform.imageStart)
         precondition(boundWord(base(Int(pidMax) - 1)) + 8 <= zeroPage)

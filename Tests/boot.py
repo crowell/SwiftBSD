@@ -166,9 +166,14 @@ with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             required += [b"VM immutable text passed", b"VM checks passed"]
         if b"5001" not in [line.strip() for line in lines]:
             sys.exit("Long execve argument did not survive page boundaries")
+        if native_login:
+            if not any(b"hw.availpages: " + str(278528 + extra * 32768).encode() in lines
+                       for extra in range(9)):
+                sys.exit("Invalid native EFI frame bank size")
+        else:
+            required += [b"hw.availpages: 65536"]
         required += [b"affinity=0", b"pid -1 mask: 0", b"hw.pagesize: 4096", b"full-tree",
                      b"base-ok", b"SerrOFQ", b"applecherrywalnut", b"root /bin/sh",
-                     b"hw.availpages: 278528" if native_login else b"hw.availpages: 65536",
                      b"AT_EXECPATH:\t/bin/ps", b"AT_CANARYLEN:\t64"]
         if native_rw:
             if pc:

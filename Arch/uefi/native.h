@@ -9,6 +9,31 @@
 #define ELF_ABI
 #endif
 
+// The login image and its first 512 MiB of frames are mandatory. Grow
+// the contiguous bank in 128 MiB steps only when EFI actually grants it.
+// The arm64 loader already owns [0xb0000000, 0xc0000000).
+static size_t native_extension;
+#if defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+#ifdef __x86_64__
+#define EXTENSION_BASE 0x70000000ULL
+enum { included_pages = 0 };
+#else
+#define EXTENSION_BASE 0xc0000000ULL
+enum { included_pages = 256 * 256 };
+#endif
+static void grow_frames(BootServices *bs) {
+    size_t n = 1024 * 256 - included_pages;
+    while (n && !reserve(bs, EXTENSION_BASE, n)) n -= 128 * 256;
+    native_extension = included_pages + n;
+}
+
+static void release_frames(BootServices *bs) {
+    if (native_extension > included_pages)
+        bs->release(EXTENSION_BASE, native_extension - included_pages);
+    native_extension = 0;
+}
+#endif
+
 typedef struct {
     BootServices *bs;
     Block *io;
@@ -17,7 +42,7 @@ typedef struct {
 } Partition;
 
 typedef uint64_t (ELF_ABI *Transfer)(uint64_t, uint64_t, uint64_t, uint64_t);
-typedef uint64_t (ELF_ABI *Populate)(uint64_t, uint64_t, Transfer);
+typedef uint64_t (ELF_ABI *Populate)(uint64_t, uint64_t, Transfer, uint64_t);
 extern uint64_t on_boot_stack(uintptr_t, uint64_t (*)(Partition *), Partition *);
 
 static uint64_t ELF_ABI transfer(uint64_t context, uint64_t sector, uint64_t dst, uint64_t bytes) {
@@ -49,7 +74,7 @@ static uint64_t ELF_ABI transfer(uint64_t context, uint64_t sector, uint64_t dst
 }
 
 static uint64_t populate(Partition *p) {
-    return ((Populate)NATIVE_ENTRY)((uintptr_t)p, p->sectors, transfer);
+    return ((Populate)NATIVE_ENTRY)((uintptr_t)p, p->sectors, transfer, native_extension);
 }
 
 #ifdef __x86_64__

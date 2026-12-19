@@ -107,7 +107,7 @@ static const uint64_t extra_address = 4ULL << 30;
 _Static_assert(volume + (1U << 30) <= LOW_LIMIT, "volume exceeds low reservation");
 #elif defined(NATIVE_ROOT)
 // Reserve the 256 MiB login window and 512 MiB of user frames together.
-// Leave the top 256 MiB of this GiB available to Q35 firmware.
+// Optional frames beyond this range require another EFI reservation.
 enum { extra_address = 0x40000000, extra_pages = (256 + 512) * 256 };
 // The linked login manifest is a four-byte prefix length followed by
 // SBF1. Its read-only pages must end before the second frame bank.
@@ -221,7 +221,13 @@ Status efi_main(void *image, SystemTable *system) {
     for (size_t i = 0; i < kernel.size; ++i)
         ((uint8_t *)base)[i] = kernel.bytes[i];
 #ifdef NATIVE_ROOT
+#if defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+    grow_frames(bs);
+#endif
     if (!native_load(system, image, base, 0x14000000)) {
+#if defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+        release_frames(bs);
+#endif
 #ifdef FULL_BASE
         bs->release(extra_address, extra_pages);
 #endif
@@ -246,6 +252,9 @@ Status efi_main(void *image, SystemTable *system) {
         Status status = bs->memory_map(&size, (void *)0x17000000, &key, &stride, &version);
         if (status != 0) {
             if (!retry) {
+#if defined(NATIVE_ROOT) && defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+                release_frames(bs);
+#endif
 #ifdef FULL_BASE
                 bs->release(extra_address, extra_pages);
 #endif

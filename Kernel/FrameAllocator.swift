@@ -28,11 +28,13 @@ struct FrameAllocator {
     private var available = InlineArray<2560, UInt64>(repeating: .max)
     typealias Owners = InlineArray<163840, UInt8>
     #elseif NATIVE_DISK
-    // 576 MiB below the page tables plus 512 MiB after the login image.
-    static let highCount = 131072
-    static let capacity = 147456 + highCount
-    private var available = InlineArray<4352, UInt64>(repeating: .max)
-    typealias Owners = InlineArray<278528, UInt8>
+    // 576 MiB below the page tables and 512 to 1536 MiB after the
+    // login image. EFI fixes the size once, before the frame allocator
+    // exists. Ignore all bitmap words beyond the actual reservation.
+    static var highCount: Int { 131072 + Int(unsafe BootIdentity.extraFrames) }
+    static var capacity: Int { 147456 + highCount }
+    private var available = InlineArray<8448, UInt64>(repeating: .max)
+    typealias Owners = InlineArray<540672, UInt8>
     #else
     static let capacity = 65536
     private var available = InlineArray<1024, UInt64>(repeating: .max)

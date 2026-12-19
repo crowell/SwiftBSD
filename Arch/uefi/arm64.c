@@ -25,6 +25,9 @@ enum {
 };
 
 static void release_ram(BootServices *bs) {
+#if defined(NATIVE_ROOT) && defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+    release_frames(bs);
+#endif
     bs->release(scratch, high_pages);
     release_kernel(bs, start, low_pages);
 }
@@ -102,6 +105,9 @@ Status efi_main(void *image, SystemTable *system) {
     for (size_t i = 0; i < length; ++i) ((uint8_t *)start)[i] = dtb[i];
     for (size_t i = 0; i < kernel.size; ++i) ((uint8_t *)entry)[i] = kernel.bytes[i];
 #ifdef NATIVE_ROOT
+#if defined(FULL_BASE) && !defined(XFCE_PACKAGES)
+    grow_frames(bs);
+#endif
     if (!native_load(system, image, entry, tables)) {
         release_ram(bs);
         return unsupported(system, L"SwiftBSD: cannot load installed userland.\r\n");
