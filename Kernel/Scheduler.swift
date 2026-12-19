@@ -1779,6 +1779,17 @@ struct Scheduler {
                     let pageFault = exit >> 26 == 0x24 || exit >> 26 == 0x20
                     #endif
                     if pageFault { unsafe TopMemory.events.faults &+= 1 }
+                    if task.traced && signal == 5 {
+                        // A breakpoint or single-step trap is reported to
+                        // the debugger before the child's SIGTRAP action.
+                        // The debugger can suppress it or forward it on
+                        // PT_CONTINUE, exactly like a queued trace signal.
+                        var notice = SignalNotice()
+                        notice.code = code
+                        task.process.signals.traceNotice = notice
+                        traceStop(&task, flags: 0, signal: signal)
+                        return
+                    }
                     if let fatal = task.process.signals.fault(&task.frame, signal, code: code, address: address) {
                         finish(&task, fatal)
                         return

@@ -76,6 +76,9 @@ initialize_user_\cpu:
     addq $16, %rdx
     decl %ecx
     jnz 1b
+    // INT3 is a software interrupt. Its gate must be callable from ring 3
+    // or the CPU raises #GP with the IDT selector instead of #BP.
+    orw $0x6000, idt_\cpu+3*16+4(%rip)
     leaq unexpected_irq_\cpu(%rip), %rdx
     movl $222, %ecx
 2:  gate 2
@@ -287,10 +290,9 @@ exceptions_\cpu:
 .endr
 fault_\cpu:
     cld
-    // #PF from a user write may resume at the faulting instruction.
-    // Save all registers before decoding its error code or reading CR2.
-    cmpq $14, (%rsp)
-    jne fatal_fault_\cpu
+    // Every user exception must preserve a debugger-visible register
+    // frame. In particular #BP and #DB cannot reuse the last syscall's
+    // saved GPRs, and a recoverable #PF must retry the same instruction.
     cmpq $0x23, 24(%rsp)
     jne fatal_fault_\cpu
     cmpq $0x1b, 48(%rsp)
@@ -298,7 +300,11 @@ fault_\cpu:
     save_general current_frame_\cpu
     movq %rcx, 104(%rax)
     movq %r11, 112(%rax)
+    xorl %edx, %edx
+    cmpq $14, (%rsp)
+    jne 1f
     movq %cr2, %rdx
+1:
     movq %rdx, FAR(%rax)
     movq 16(%rsp), %rcx
     movq %rcx, PC(%rax)
@@ -307,7 +313,7 @@ fault_\cpu:
     movq 40(%rsp), %rdx
     movq 8(%rsp), %r8
     shlq $8, %r8
-    orq $14, %r8
+    orq (%rsp), %r8
     btsq $63, %r8
     movq kernel_sp_\cpu(%rip), %rsp
     jmp save_context_\cpu
@@ -322,15 +328,7 @@ fatal_fault_\cpu:
     jne 1f
     movq %cr2, %rdx
     btsq $62, %rdi       // incomplete frame, never retry this #PF
-1:  testb $3, 24(%rsp)
-    jz kernel_exception_\cpu
-    movq current_frame_\cpu(%rip), %rax
-    movq %rsi, PC(%rax)
-    movq %rdx, FAR(%rax)
-    movq %rdi, %r8
-    movq kernel_sp_\cpu(%rip), %rsp
-    jmp resume_kernel_\cpu
-kernel_exception_\cpu:
+1:
     andq $-16, %rsp
     call kernel_fault
     jmp power_off
