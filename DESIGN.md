@@ -125,8 +125,11 @@ acceptance tests for independent kernel execution.
 
 The boot CPU owns scheduler slots, VM allocation, devices and mutable
 filesystem state. Secondary CPUs run independent user threads and processes
-on private kernel stacks. A scheduler slot holds the process, its active
-thread and any blocking operation. The boot CPU joins workers before
+on private kernel stacks. A process slot holds shared state and a handle to
+the selected thread. All threads, including the initial thread, keep their
+frames and blocking operations in fixed storage. A CPU binds the process
+and thread generations, PID, TID and VM owner for each execution interval.
+The boot CPU joins workers before
 mutating shared kernel state and does not schedule while borrowing a buffer.
 Secondary CPUs can answer bounded batches of `getpid`, `getppid`, `getuid`,
 `geteuid`, `getgid` and `getegid` from immutable per-job snapshots. Other
@@ -148,6 +151,11 @@ arithmetic and fixed storage. The following boundaries require manual review.
 * The raw RAM helpers in [Memory.swift](Kernel/Memory.swift) must receive
   validated addresses and lengths. Static literal buffers and the assembly
   call that runs a saved user frame also need explicit unsafe operations.
+* The scheduler borrows the fixed process table for the duration of
+  `Scheduler.run`. Its private directory skips the process under exclusive
+  dispatch. Entries must stay within this borrow. A separate fixed thread
+  table checks the generation on every access. Only the dispatcher resolves
+  these handles. Workers receive snapshots, with no process table pointers.
 * The frame bitmap, open file table and pipe queues use
   `nonisolated(unsafe)` storage in Embedded Swift. Only the boot CPU touches
   them. General concurrent syscall execution needs synchronized ownership

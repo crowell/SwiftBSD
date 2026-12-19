@@ -16,6 +16,12 @@ The dispatcher, VM allocator, file table and devices rely on serialization.
 Existing compute scaling and worker syscall counts do not measure general
 kernel concurrency.
 
+## Current implementation
+
+2A and 2B are in place. The boot CPU still owns the ordinary dispatcher.
+Keep the join until the synchronization and address space changes below.
+The next implementation step is 2D, followed by 2C.
+
 ## FreeBSD 15.2 reference
 
 * [Per-CPU current thread](https://github.com/freebsd/freebsd-src/blob/release/15.2.0/sys/sys/pcpu.h#L176)
@@ -47,6 +53,13 @@ on arm64 and 512 KiB on amd64, compared with the 8 MiB boot stack.
 Exercise repeated trap and timer returns with pinned threads. Check the
 executing CPU, thread identity, stack isolation and teardown after migration.
 
+[CPUContext.swift](../Kernel/CPUContext.swift) keeps a separate context
+per hardware CPU. Each CPU checks its own stack pointer at initialization,
+binding and release. These samples do not bound peak stack usage. CPU 0
+temporarily releases the dispatcher binding during a worker round, because
+it can run a different job. After a successful exec the dispatcher rebinds
+the thread and its new address space.
+
 ### 2B. Stable process and thread ownership
 
 Keep one process record for descriptors, VM, credentials, signal dispositions,
@@ -57,6 +70,20 @@ Use fixed storage, checked generations and scoped access. A Swift mutable
 borrow must never overlap another borrow of the same storage. Retire handles
 only after the final CPU releases them. Cover fork, exec, thread exit, the
 initial thread exiting first, slot reuse, and simultaneous sibling execution.
+
+[Scheduler.swift](../Kernel/Scheduler.swift) borrows a fixed process table
+for one scheduler run. The directory excludes the current process during
+its exclusive dispatch borrow. A process keeps its generation until final
+reaping. Round-robin and real-time selection exchange handles. A sibling
+can outlive the original thread without changing slots. Exec invalidates
+the old thread generation even when the user-visible TID is unchanged.
+
+The serial signal, FIFO and priority APIs still use fields on the selected
+process. Selection saves those fields to the departing thread and restores
+them from the arriving thread. Keep this projection serialized
+until those APIs accept a thread directly. Only the dispatcher may
+resolve handles. Workers receive frame copies and immutable identities.
+The dispatcher checks the returned identities before applying results.
 
 ### 2D. Synchronization needed before independent execution
 
@@ -117,3 +144,45 @@ ownership and narrower locks, then require overlapping handler intervals
 outside lock waits on different CPUs. Validate with pkg, parallel builds and
 desktop responsiveness after that gate. A single runnable thread cannot
 consume four CPUs at once. Keep benchmark images disposable.
+
+## Reproducing the 2A and 2B checks
+
+The following commands use the repository's FreeBSD 15.2 userland and
+verified reference media. Use `--fetch` on the first reference run if the
+mini-memstick is absent.
+
+```sh
+for n in 1 2 4; do
+    make -j2 check-smp SMP_CPUS="$n" || exit 1
+    for arch in arm64 amd64; do
+        python3 -B Tools/abi/smp_reference.py --arch "$arch" --cpus "$n" --accel tcg || exit 1
+    done
+done
+make check-vm
+make -j2 check-stack
+make -j2 check-processes REFERENCE_FLAGS=--accel=tcg
+make -j2 check-threads256 REFERENCE_FLAGS=--accel=tcg
+make -j2 check-abi
+for arch in arm64 amd64; do
+    python3 -B Tools/abi/reference.py "$arch" --accel tcg --only \
+        processfork procdesc scheduling spawn thrcreate sigwait fastblock fexecve || exit 1
+done
+```
+
+At 7c12476, QEMU TCG passed the following checks on both arm64 and amd64.
+
+| Check | SwiftBSD | FreeBSD 15.2 GENERIC |
+| --- | --- | --- |
+| SMP probe, pinned workers, migration, TLS and thread IDs | 1, 2, 4 CPUs | 1, 2, 4 CPUs |
+| Initial thread exit, sibling join, replacement threads and exec | 1, 2, 4 CPUs | 1, 2, 4 CPUs |
+| Process capacity and reuse | Passed | Passed |
+| 256 simultaneous pthread workers | Passed | Passed |
+| ABI suite | Passed | Eight probes listed above passed |
+| VM checks including stale handles after exec and reuse | Passed | Kernel-internal |
+
+The lifetime test in [smp.c](../Tests/smp.c) is outside the timed loop.
+The elapsed time measures user computation with affinity changes. It cannot
+establish concurrent syscall execution. The largest fixed frame in the four
+desktop objects was 912,576 bytes. This passes the 1 MiB regression check
+but exceeds both secondary stack sizes. Audit the actual dispatch call
+chain and provide sufficient stack space before moving it to a secondary.
