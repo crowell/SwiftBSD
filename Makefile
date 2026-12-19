@@ -73,7 +73,8 @@ test: .build/test-KernelModules .build/test-ProcessInfo-XFCE
 .build/test-SystemInfo: Kernel/FrameAllocator.swift
 .build/test-SystemInfo .build/test-UserMutex: Kernel/TopMemory.swift Kernel/CPUAccounting.swift Kernel/BusDevices.swift
 .build/test-TopMemory: Kernel/FrameAllocator.swift Kernel/ProcessSlots.swift
-test: .build/test-TopMemory .build/test-CPUAccounting
+.build/test-ReadyQueues: Kernel/ProcessSlots.swift
+test: .build/test-TopMemory .build/test-CPUAccounting .build/test-ReadyQueues
 .build/test-ELF: Kernel/MemoryUsage.swift Kernel/Executable.swift Kernel/World.swift Kernel/InitialStack.swift
 .build/test-ARM64SignalFrame: SIGNAL_FLAG = -DTEST_ARM64_SIGNAL
 .build/test-AMD64SignalFrame: SIGNAL_FLAG = -DTEST_AMD64_SIGNAL
@@ -92,6 +93,7 @@ test: .build/test-KernelEnvironment .build/test-IOWait .build/test-Credentials .
 	.build/test-SystemInfo
 	.build/test-TopMemory
 	.build/test-CPUAccounting
+	.build/test-ReadyQueues
 	.build/test-ProcessInfo
 	.build/test-ProcessInfo-XFCE
 	.build/test-ARM64SignalFrame

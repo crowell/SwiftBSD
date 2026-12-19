@@ -503,6 +503,30 @@ smp_stack_remaining:
     sub %rcx, %rax
 3:  ret
 
+// Giant serializes the idle mask. Send just one directed wake per park.
+// IF stays clear from idle registration until STI's interrupt shadow.
+.global smp_kick
+smp_kick:
+    shl $6, %edi
+    mov ap_slots+AP_ID(%rdi), %edx
+    mov $(0x4000 + AP_WAKE), %eax
+    jmp ap_send
+
+.global smp_park
+smp_park:
+    push %rbx
+    mov %edi, %ebx
+    call smp_idle_idt
+    shl $6, %ebx
+1:  sti
+    hlt
+    cli
+    cmpl $1, ap_slots+AP_NOTIFIED(%rbx)
+    jne 1b
+    movl $0, ap_slots+AP_NOTIFIED(%rbx)
+    pop %rbx
+    ret
+
 .global smp_submit
 smp_submit:
     shl $6, %edi

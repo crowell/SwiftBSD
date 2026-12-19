@@ -51,6 +51,29 @@ smp_ticket_tail:
     ldar x0, [x1]
     ret
 
+// Private notification word outside the mailbox payload. WFE consumes
+// a previously delivered event if publication raced the idle transition.
+.global smp_kick
+smp_kick:
+    ldr x1, =.Lslots+96
+    add x1, x1, x0, lsl #7
+    mov w2, #1
+    stlr w2, [x1]
+    dsb ishst
+    sev
+    ret
+
+.global smp_park
+smp_park:
+    ldr x1, =.Lslots+96
+    add x1, x1, x0, lsl #7
+    sevl
+1:  wfe
+    ldar w2, [x1]
+    cbz w2, 1b
+    stlr wzr, [x1]
+    ret
+
 .global smp_relax
 smp_relax:
     yield

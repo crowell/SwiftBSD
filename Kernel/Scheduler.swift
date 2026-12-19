@@ -78,6 +78,8 @@ struct Scheduler {
             preconditionFailure()
         }
 
+        static func isLive(_ identity: SMP.Identity) -> Bool { Self(identity).live }
+
         @inline(__always) var live: Bool {
             let i = identity.slot
             return unsafe Self.cells[i].generation == identity.generation && Self.cells[i].payload != nil
@@ -263,67 +265,6 @@ struct Scheduler {
         var execution: SMP.Execution {
             SMP.Execution(identity: current.identity, pid: process.pid, tid: tid,
                           vmSlot: borrowedVM ?? Int(process.pid - 1), translationRoot: 0)
-        }
-
-        // A different process may enter user mode only when its next
-        // action is an ordinary user return. Deferred copyout, signal
-        // delivery and accounting timers need its own kernel context.
-        var workerAffinity: UInt8 {
-            guard case .ready = state, cpu.workerHint, !retry, !stopped, !traced,
-                  !lendingVM, borrowedVM == nil, cpu.pending == nil, !cpu.retryFault,
-                  !debug.resumeEntry, !debug.resumeSignal,
-                  sending == nil, !extended.deferredClear, interruptedSleep == 0,
-                  virtualAlarm.deadline == nil, profileAlarm.deadline == nil,
-                  !process.resources.profiling, !process.resources.scheduling.realtime,
-                  !process.signals.ready else { return 0 }
-            return cpu.affinity
-        }
-
-        mutating func collectWorker(_ job: borrowing SMP.Job, on core: Int) {
-            frame = job.frame
-            cpu.last = UInt8(core)
-            cpu.trapCPU = job.trapCPU
-            let calls = job.fastCalls
-            let ticks = job.ticks
-            let exited = job.exit
-            let fault = job.pageFault
-            let productive = calls > 1 || ticks >= max(1, SystemInfo.frequency / 1000)
-            if productive { noteUserWork(true) }
-            else if exited != .max && !fault { noteUserWork(false) }
-            threadUsage.user &+= job.ticks
-            threadUsage.system &+= job.systemTicks
-            processUsage.user &+= job.ticks
-            processUsage.system &+= job.systemTicks
-            cpu.usage.charge(until: job.stop, ticks: job.ticks &+ job.systemTicks,
-                             hz: SystemInfo.frequency)
-            unsafe SystemInfo.accounting.user(job.ticks, on: core, nice: process.resources.nice > 0)
-            if job.exit == .max {
-                unsafe TopMemory.events.interrupts &+= 1
-                // profil(2) writes through the active user mappings. Only
-                // the selected process can safely receive those samples.
-                precondition(!process.resources.profiling)
-                processUsage.involuntary &+= 1
-                threadUsage.involuntary &+= 1
-            } else if job.pageFault {
-                // The fault address register is local to the worker.
-                // Re-execute with this process selected for ordinary dispatch.
-                unsafe TopMemory.events.traps &+= 1
-                cpu.retryFault = true
-            } else {
-                cpu.pending = job.exit
-            }
-        }
-
-        mutating func noteUserWork(_ productive: Bool) {
-            if productive {
-                if cpu.shortCalls == 0 { return }
-                cpu.shortCalls = 0
-                cpu.workerHint = true
-            } else {
-                if cpu.shortCalls == 8 { return }
-                cpu.shortCalls &+= 1
-                if cpu.shortCalls == 8 { cpu.workerHint = false }
-            }
         }
 
         // SignalState, Filesystem and ProcessResources still expose their
@@ -531,7 +472,7 @@ struct Scheduler {
 
     // The table outlives every slice, including on the desktop where it is
     // too large for the boot stack. The only pointer is borrowed from its
-    // MutableSpan for the duration of run. Never export it to SMP workers.
+    // MutableSpan for the duration of run. Only the CPU holding Giant may follow it.
     nonisolated(unsafe) private static var processes = ProcessSlots<Task?>(repeating: nil)
 
     @safe
@@ -588,13 +529,15 @@ struct Scheduler {
             }
         }
 
-        static func dispatch(_ scheduler: inout Scheduler, _ index: Int, aio: inout AsyncIO,
+        static func dispatch(_ scheduler: inout Scheduler, _ index: Int, cpu: UInt64,
+                             job: inout SMP.Job, aio: inout AsyncIO,
                              environment: inout KernelEnvironment) {
             SMP.requireGiant()
             precondition(scheduler.slots.active == nil && index >= 0 && index < scheduler.slots.count)
             scheduler.slots.active = index
             let storage = unsafe scheduler.slots.storage
-            unsafe scheduler.runSlice(&storage[index]!, slot: index, aio: &aio, environment: &environment)
+            unsafe scheduler.runSlice(&storage[index]!, slot: index, cpu: cpu, job: &job,
+                                      aio: &aio, environment: &environment)
             scheduler.slots.active = nil
         }
     }
@@ -1612,6 +1555,7 @@ struct Scheduler {
     }
 
     private mutating func finish(_ task: inout Task, _ status: UInt16) {
+        SMP.quiesce(task.execution.vmSlot)
         if task.process.jid != 0 { jails.leave(task.process.jid) }
         #if NETWORK
         if task.retry && task.frame.x8 == 154 { Network.stopLockService(task.tid) }
@@ -1694,366 +1638,132 @@ struct Scheduler {
         wakeIO()
     }
 
-    // Kernel entry is serialized. Run eligible siblings together, then
-    // fill spare CPUs with runnable processes in independent address spaces.
-    // The scheduler decodes each saved syscall exactly once after joining.
-    #if SINGLE_USER && !MULTIUSER
-    private var observedParallel = false
-    private var observedProcesses = false
-    #endif
-
-    private mutating func runRound(_ task: inout Task, slot activeSlot: Int,
-                                    userTicks: inout UInt64?, joined: inout UInt64,
-                                    rotate: inout Bool, scan: inout Bool) -> UInt64 {
-        if let exit = task.cpu.pending {
-            task.cpu.pending = nil
-            // Charge the saved user interval once, when the worker joined.
-            userTicks = 0
-            rotate = true
-            return exit
-        }
-        let primary = task.cpu.affinity.trailingZeroBitCount
-        let solo = task.cpu.retryFault || hasRealtime || task.traced ||
-            task.lendingVM || task.borrowedVM != nil
-        if solo || task.peers != 0 || task.traceMask != nil || task.process.signals.ready {
-            task.cpu.clockBurst = 0
-        }
-        // A worker fault needs the process's own mappings for one
-        // serial retry. Give the other faulting workers a turn before
-        // this thread can consume a whole slice on the boot CPU.
-        if task.cpu.retryFault { rotate = true }
-        task.cpu.retryFault = false
-        task.cpu.last = UInt8(primary)
-        task.cpu.trapCPU = 0 // direct CPU 0 entry unless a job supplies its hardware ID
-        var mask: UInt8 = 1 << primary
-        var indices = InlineArray<4, Int>(repeating: -1)
-        if !solo && task.peers != 0 {
-            let cursor = task.cursor < peerBound ? task.cursor : 0
-            for offset in 0..<peerBound {
-                let i = (cursor + offset) % peerBound
-                guard let peer = threads[i]?.record, peer.pid == task.process.pid,
-                      case .ready = peer.state, !peer.retry, !peer.priority.realtime,
-                      peer.cpu.pending == nil, !peer.cpu.retryFault,
-                      peer.sending == nil, !peer.extended.deferredClear, peer.interruptedSleep == 0,
-                      peer.pending.mask.lo == 0 && peer.pending.mask.hi == 0 else { continue }
-                let available = peer.cpu.affinity & ~mask
-                if available == 0 { continue }
-                let cpu = available.trailingZeroBitCount
-                indices[cpu] = i
-                mask |= 1 << cpu
-                if mask == SMP.userMask { break }
-            }
-        }
-        // Scan at most once per slice. A process blocked in a short
-        // syscall loop should not pay for a full PID scan on every exit.
-        var processes = InlineArray<4, Int>(repeating: -1)
-        var spare = SMP.userMask & ~mask
-        if !solo && scan && spare != 0 {
-            scan = false
-            let first = Int(task.process.pid) % slots.count
-            for distance in 0..<slots.count {
-                let slot = (first + distance) % slots.count
-                guard let eligible = slots[slot]?.task.workerAffinity else { continue }
-                let available = eligible & spare
-                if available == 0 { continue }
-                let cpu = available.trailingZeroBitCount
-                processes[cpu] = slot
-                mask |= 1 << cpu
-                spare &= ~(1 << cpu)
-                if spare == 0 { break }
-            }
-        }
-        if mask == 1 && task.cpu.clockBurst < 2 { return SMP.runSolo(&task.frame) }
-        // Every submitted slot is cleared before publication, including
-        // when an fd hint was invalidated by close, rights reduction or exec.
-        SMP.clearWorkerFstats()
-        var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
-        let wallSnapshot = SystemInfo.wall
+    // Prepare one CPU-private return frame. No borrow of a task, thread
+    // cell or open file survives the transition out of Giant.
+    @inline(never)
+    private func prepare(_ task: inout Task, slot activeSlot: Int, cpu: UInt64, job: inout SMP.Job) {
+        precondition(!task.cpu.running && task.cpu.affinity & (1 << cpu) != 0)
+        task.cpu.running = true
+        task.cpu.last = UInt8(cpu)
+        let solo = hasRealtime || task.traced || task.lendingVM || task.borrowedVM != nil
         #if ABI_OBSERVE
-        let batch: UInt64 = 0 // every syscall must enter the ABI recorder
+        let batch: UInt64 = 0
         #else
         let batch = max(1, SystemInfo.frequency / 100)
         #endif
-        for cpu in 0..<4 where processes[cpu] >= 0 {
-            let slot = processes[cpu]
-            jobs[cpu].identity = slots[slot]!.task.current.identity
-            jobs[cpu].frame = slots[slot]!.task.frame
-            jobs[cpu].vmSlot = slot
-            jobs[cpu].pid = slots[slot]!.task.process.pid
-            jobs[cpu].ppid = slots[slot]!.task.process.ppid
-            jobs[cpu].tid = slots[slot]!.task.tid
-            jobs[cpu].realUID = slots[slot]!.task.process.credentials.realUID
-            jobs[cpu].effectiveUID = slots[slot]!.task.process.credentials.uid
-            jobs[cpu].realGID = slots[slot]!.task.process.credentials.realGID
-            jobs[cpu].effectiveGID = slots[slot]!.task.process.credentials.groups.effective
-            jobs[cpu].setugid = slots[slot]!.task.process.credentials.setugid
-            jobs[cpu].copyoutSlot = slot
-            jobs[cpu].stackBytes = slots[slot]!.task.process.memory.stack
-            jobs[cpu].clockFrequency = SystemInfo.frequency
-            jobs[cpu].clockEpochTicks = SystemInfo.monotonicEpochTicks
-            jobs[cpu].wallClock = wallSnapshot
-            if let hint = slots[slot]!.task.cpu.preadHint {
-                #if FULL_BASE && !NATIVE_DISK
-                if hint & SMP.sequentialReadTag != 0 {
-                    let fd = hint & ~SMP.sequentialReadTag
-                    if let ticket = slots[slot]!.task.process.fs.workerImmutableRead(fd) {
-                        jobs[cpu].immutableRead = ticket
-                        jobs[cpu].immutableOffset = ticket.offset
-                    }
-                } else if hint & SMP.fstatTag != 0 {
-                    SMP.prepareWorkerFstat(cpu,
-                        slots[slot]!.task.process.fs.workerFstat(hint & ~SMP.fstatTag))
-                } else {
-                    if let payload = slots[slot]!.task.process.fs.workerImmutablePread(hint) {
-                        jobs[cpu].preadDescriptor = hint
-                        jobs[cpu].preadPayload = payload
-                    }
-                }
-                #elseif NATIVE_DISK
-                if hint & SMP.sequentialReadTag != 0 {
-                    let fd = hint & ~SMP.sequentialReadTag
-                    if let (ticket, payload) = slots[slot]!.task.process.fs.workerNativeRead(fd) {
-                        jobs[cpu].nativeRead = ticket
-                        jobs[cpu].nativePread = payload
-                        jobs[cpu].immutableOffset = ticket.offset
-                    }
-                } else if hint & SMP.fstatTag != 0 {
-                    SMP.prepareWorkerFstat(cpu,
-                        slots[slot]!.task.process.fs.workerFstat(hint & ~SMP.fstatTag))
-                } else if let snapshot = slots[slot]!.task.process.fs.workerNativePread(hint) {
-                    jobs[cpu].preadDescriptor = hint
-                    jobs[cpu].nativePread = snapshot
-                }
-                #else
-                if hint & SMP.fstatTag != 0 {
-                    SMP.prepareWorkerFstat(cpu,
-                        slots[slot]!.task.process.fs.workerFstat(hint & ~SMP.fstatTag))
-                } else if let payload = slots[slot]!.task.process.fs.workerImmutablePread(hint) {
-                    jobs[cpu].preadDescriptor = hint
-                    jobs[cpu].preadPayload = payload
-                }
-                #endif
-            }
-            jobs[cpu].batchTicks = slots[slot]!.task.traceMask == nil ? batch : 0
-        }
-        jobs[primary].identity = task.current.identity
-        jobs[primary].frame = task.frame
-        jobs[primary].pid = task.process.pid
-        jobs[primary].ppid = task.process.ppid
-        jobs[primary].tid = task.tid
-        jobs[primary].vmSlot = task.borrowedVM ?? activeSlot
-        jobs[primary].realUID = task.process.credentials.realUID
-        jobs[primary].effectiveUID = task.process.credentials.uid
-        jobs[primary].realGID = task.process.credentials.realGID
-        jobs[primary].effectiveGID = task.process.credentials.groups.effective
-        jobs[primary].setugid = task.process.credentials.setugid
+        job = SMP.Job()
+        job.identity = task.current.identity
+        job.frame = task.frame
+        job.pid = task.process.pid
+        job.ppid = task.process.ppid
+        job.tid = task.tid
+        job.vmSlot = task.borrowedVM ?? activeSlot
+        job.realUID = task.process.credentials.realUID
+        job.effectiveUID = task.process.credentials.uid
+        job.realGID = task.process.credentials.realGID
+        job.effectiveGID = task.process.credentials.groups.effective
+        job.setugid = task.process.credentials.setugid
         if !solo && task.peers == 0 {
-            jobs[primary].copyoutSlot = activeSlot
-            jobs[primary].stackBytes = task.process.memory.stack
-            jobs[primary].clockFrequency = SystemInfo.frequency
-            jobs[primary].clockEpochTicks = SystemInfo.monotonicEpochTicks
-            jobs[primary].wallClock = wallSnapshot
+            job.copyoutSlot = activeSlot
+            job.stackBytes = task.process.memory.stack
+            job.clockFrequency = SystemInfo.frequency
+            job.clockEpochTicks = SystemInfo.monotonicEpochTicks
+            job.wallClock = SystemInfo.wall
             if let hint = task.cpu.preadHint {
                 #if FULL_BASE && !NATIVE_DISK
                 if hint & SMP.sequentialReadTag != 0 {
                     let fd = hint & ~SMP.sequentialReadTag
                     if let ticket = task.process.fs.workerImmutableRead(fd) {
-                        jobs[primary].immutableRead = ticket
-                        jobs[primary].immutableOffset = ticket.offset
+                        job.immutableRead = ticket
+                        job.immutableOffset = ticket.offset
                     }
                 } else if hint & SMP.fstatTag != 0 {
-                    SMP.prepareWorkerFstat(primary,
-                        task.process.fs.workerFstat(hint & ~SMP.fstatTag))
+                    job.stat = task.process.fs.workerFstat(hint & ~SMP.fstatTag)
                 } else {
                     if let payload = task.process.fs.workerImmutablePread(hint) {
-                        jobs[primary].preadDescriptor = hint
-                        jobs[primary].preadPayload = payload
+                        job.preadDescriptor = hint
+                        job.preadPayload = payload
                     }
                 }
                 #elseif NATIVE_DISK
                 if hint & SMP.sequentialReadTag != 0 {
                     let fd = hint & ~SMP.sequentialReadTag
                     if let (ticket, payload) = task.process.fs.workerNativeRead(fd) {
-                        jobs[primary].nativeRead = ticket
-                        jobs[primary].nativePread = payload
-                        jobs[primary].immutableOffset = ticket.offset
+                        job.nativeRead = ticket
+                        job.nativePread = payload
+                        job.immutableOffset = ticket.offset
                     }
                 } else if hint & SMP.fstatTag != 0 {
-                    SMP.prepareWorkerFstat(primary,
-                        task.process.fs.workerFstat(hint & ~SMP.fstatTag))
+                    job.stat = task.process.fs.workerFstat(hint & ~SMP.fstatTag)
                 } else if let snapshot = task.process.fs.workerNativePread(hint) {
-                    jobs[primary].preadDescriptor = hint
-                    jobs[primary].nativePread = snapshot
+                    job.preadDescriptor = hint
+                    job.nativePread = snapshot
                 }
                 #else
                 if hint & SMP.fstatTag != 0 {
-                    SMP.prepareWorkerFstat(primary,
-                        task.process.fs.workerFstat(hint & ~SMP.fstatTag))
+                    job.stat = task.process.fs.workerFstat(hint & ~SMP.fstatTag)
                 } else if let payload = task.process.fs.workerImmutablePread(hint) {
-                    jobs[primary].preadDescriptor = hint
-                    jobs[primary].preadPayload = payload
+                    job.preadDescriptor = hint
+                    job.preadPayload = payload
                 }
                 #endif
             }
         }
-        jobs[primary].batchTicks = !solo && task.traceMask == nil ? batch : 0
-        for cpu in 0..<4 where indices[cpu] >= 0 {
-            jobs[cpu].identity = threads[indices[cpu]]!.identity
-            jobs[cpu].frame = threads[indices[cpu]]!.record.frame
-            jobs[cpu].tid = threads[indices[cpu]]!.record.tid
-            jobs[cpu].vmSlot = activeSlot
-            jobs[cpu].pid = task.process.pid
-            jobs[cpu].ppid = task.process.ppid
-            jobs[cpu].realUID = task.process.credentials.realUID
-            jobs[cpu].effectiveUID = task.process.credentials.uid
-            jobs[cpu].realGID = task.process.credentials.realGID
-            jobs[cpu].effectiveGID = task.process.credentials.groups.effective
-            jobs[cpu].setugid = task.process.credentials.setugid
-            jobs[cpu].batchTicks = batch
-        }
-        SMP.run(&jobs, mask: mask)
-        // Resolve identities again before publishing any results. The
-        // scheduler may recycle neither a PID nor a thread across a join.
-        precondition(jobs[primary].identity == task.current.identity)
-        for cpu in 0..<4 where processes[cpu] >= 0 {
-            precondition(jobs[cpu].identity == slots[processes[cpu]]!.task.current.identity)
-        }
-        for cpu in 0..<4 where indices[cpu] >= 0 {
-            precondition(jobs[cpu].identity == threads[indices[cpu]]!.identity)
-        }
+        job.batchTicks = !solo && task.traceMask == nil ? batch : 0
+        job.version = SMP.version(job.vmSlot)
+    }
+
+    private mutating func collect(_ job: borrowing SMP.Job, in task: inout Task, cpu: UInt64) {
+        let identity = job.identity, origin = job.trapCPU
+        precondition(identity == task.current.identity && task.cpu.running && origin == cpu)
+        task.cpu.running = false
+        task.cpu.trapCPU = job.trapCPU
+        task.frame = job.frame
         #if FULL_BASE && !NATIVE_DISK
-        // All workers have joined before the boot CPU changes any open
-        // description. Every eligible ticket was unique before submission;
-        // a sibling process cannot have consumed the same offset in flight.
-        for cpu in 0..<4 where processes[cpu] >= 0 {
-            if let ticket = jobs[cpu].immutableRead,
-               jobs[cpu].immutableOffset != ticket.offset {
-                slots[processes[cpu]]!.task.process.fs.commitWorkerImmutableRead(
-                    ticket, to: jobs[cpu].immutableOffset)
-            }
-        }
-        if let ticket = jobs[primary].immutableRead,
-           jobs[primary].immutableOffset != ticket.offset {
-            task.process.fs.commitWorkerImmutableRead(ticket, to: jobs[primary].immutableOffset)
+        if let ticket = job.immutableRead, job.immutableOffset != ticket.offset {
+            task.process.fs.commitWorkerImmutableRead(ticket, to: job.immutableOffset)
         }
         #endif
         #if NATIVE_DISK
-        for cpu in 0..<4 where processes[cpu] >= 0 {
-            if let ticket = jobs[cpu].nativeRead,
-               jobs[cpu].immutableOffset != ticket.offset {
-                slots[processes[cpu]]!.task.process.fs.commitWorkerNativeRead(
-                    ticket, to: jobs[cpu].immutableOffset)
-            }
-        }
-        if let ticket = jobs[primary].nativeRead,
-           jobs[primary].immutableOffset != ticket.offset {
-            task.process.fs.commitWorkerNativeRead(ticket, to: jobs[primary].immutableOffset)
+        if let ticket = job.nativeRead, job.immutableOffset != ticket.offset {
+            task.process.fs.commitWorkerNativeRead(ticket, to: job.immutableOffset)
         }
         #endif
-        for cpu in 0..<4 where mask & (1 << cpu) != 0 {
-            unsafe TopMemory.events.syscalls &+= jobs[cpu].fastCalls
-            unsafe TopMemory.events.smpFastCalls[cpu] &+= jobs[cpu].fastCalls
-            if cpu != 0 {
-                unsafe SystemInfo.accounting.system(jobs[cpu].systemTicks, on: cpu)
-            }
-        }
-        // A worker pinned to an AP can run without a boot-CPU job. Count
-        // only the interval spent waiting for the other CPUs to return.
-        var earliest = jobs[primary].start
-        var latest = jobs[primary].stop
-        for cpu in 0..<4 where mask & (1 << cpu) != 0 {
-            earliest = min(earliest, jobs[cpu].start)
-            latest = max(latest, jobs[cpu].stop)
-        }
-        let waiting = latest - (mask & 1 == 0 ? earliest : jobs[0].stop)
-        unsafe SystemInfo.accounting.idle(waiting)
-        joined = latest - jobs[primary].stop
-        #if SINGLE_USER && !MULTIUSER
-        // Require overlapping execution intervals on distinct physical
-        // workers. Merely finding two runnable threads is insufficient.
-        if !observedParallel && mask.nonzeroBitCount > 1 {
-            for cpu in 0..<4 where indices[cpu] >= 0 {
-                if jobs[cpu].start < jobs[primary].stop && jobs[primary].start < jobs[cpu].stop {
-                    observedParallel = true
-                    Console.write("\nSMP parallel user threads\n")
-                    break
-                }
-            }
-        }
-        if !observedProcesses {
-            for cpu in 0..<4 where processes[cpu] >= 0 {
-                if jobs[cpu].start < jobs[primary].stop && jobs[primary].start < jobs[cpu].stop {
-                    observedProcesses = true
-                    Console.write("\nSMP parallel user processes\n")
-                    break
-                }
-            }
-        }
-        #endif
-        for cpu in 0..<4 where processes[cpu] >= 0 {
-            slots[processes[cpu]]!.task.collectWorker(jobs[cpu], on: cpu)
-            if jobs[cpu].exit != .max { rotate = true }
-        }
-        task.frame = jobs[primary].frame
-        task.cpu.trapCPU = jobs[primary].trapCPU
-        userTicks = jobs[primary].ticks
-        for cpu in 0..<4 where indices[cpu] >= 0 {
-            let index = indices[cpu]
-            let job = jobs[cpu]
-            threads[index]!.record.frame = job.frame
-            threads[index]!.record.cpu.last = UInt8(cpu)
-            threads[index]!.record.cpu.trapCPU = job.trapCPU
-            threads[index]!.record.threadUsage.user &+= job.ticks
-            threads[index]!.record.threadUsage.system &+= job.systemTicks
-            threads[index]!.record.cpu.usage.charge(until: job.stop, ticks: job.ticks &+ job.systemTicks,
-                                             hz: SystemInfo.frequency)
-            unsafe SystemInfo.accounting.user(job.ticks, on: cpu, nice: task.process.resources.nice > 0)
-            task.processUsage.user &+= job.ticks
-            task.processUsage.system &+= job.systemTicks
-            // Two stores can fault on the same copy-on-write page.
-            // Re-execute the faulting instruction alone under the updated
-            // mappings, never redeliver a stale translation fault.
-            if job.exit == .max {
-                // A timeshare timer has no syscall state to decode. Make
-                // this thread eligible for the very next parallel round.
-                unsafe TopMemory.events.interrupts &+= 1
-                task.process.resources.sample(job.frame.pc)
-                task.processUsage.involuntary &+= 1
-                threads[index]!.record.threadUsage.involuntary &+= 1
-            } else {
-                if job.pageFault {
-                    // This hardware trap is consumed here. Only a fresh
-                    // trap on retry can enter the VM fault handler.
-                    unsafe TopMemory.events.traps &+= 1
-                    threads[index]!.record.cpu.retryFault = true
-                }
-                else { threads[index]!.record.cpu.pending = job.exit }
-                // Drain sibling exits before the primary gets a fresh
-                // quantum. Otherwise syscall-heavy threads run in series.
-                rotate = true
-            }
-        }
-        return jobs[primary].exit
+        task.threadUsage.user &+= job.ticks
+        task.threadUsage.system &+= job.systemTicks
+        task.processUsage.user &+= job.ticks
+        task.processUsage.system &+= job.systemTicks
+        task.cpu.usage.charge(until: job.stop, ticks: job.ticks &+ job.systemTicks, hz: SystemInfo.frequency)
+        unsafe SystemInfo.accounting.user(job.ticks, on: Int(cpu), nice: task.process.resources.nice > 0)
+        unsafe SystemInfo.accounting.system(job.systemTicks, on: Int(cpu))
+        unsafe TopMemory.events.syscalls &+= job.fastCalls
+        unsafe TopMemory.events.smpFastCalls[Int(cpu)] &+= job.fastCalls
     }
 
-    private mutating func runSlice(_ task: inout Task, slot activeSlot: Int, aio: inout AsyncIO,
+    private mutating func runSlice(_ task: inout Task, slot activeSlot: Int, cpu: UInt64,
+                                   job: inout SMP.Job, aio: inout AsyncIO,
                                    environment: inout KernelEnvironment) {
-        // Count only time in this slice. A sleeping task never receives
-        // another process's ticks. The trap interval includes the switch
-        // stub, everything else in the slice is charged to system time.
+        // The uniprocessor can retain the task across user entry. On SMP
+        // this function always returns to the per-CPU loop before entry.
+        let independent = SMP.userCount > 1
+        let returning = job.identity != nil
+        let staleFault = returning && job.pageFault && job.version != SMP.version(job.vmSlot)
+        if returning {
+            collect(job, in: &task, cpu: cpu)
+            job.identity = nil
+        }
         var since = clock_ticks()
         let began = since
-        var parked: UInt64 = 0
         let initialThread = task.tid
-        SMP.bind(0, task.execution)
-        defer { _ = SMP.unbind(0) }
-        let savedExit = task.cpu.pending != nil || task.debug.resumeEntry
+        SMP.bind(cpu, task.execution)
+        defer { _ = SMP.unbind(cpu) }
+        let savedExit = returning || task.debug.resumeEntry
         var yielded = false
         defer {
             // A signal can arrive after a worker trap or trace stop, before its
             // saved syscall runs. Re-check it after that syscall installs
             // its wait, just as if the signal had arrived one step later.
-            if savedExit && task.tid == initialThread && task.process.signals.ready {
+            if savedExit && job.identity == nil && task.tid == initialThread && task.process.signals.ready {
                 task.notifySelected()
             }
             if task.process.fs.fileGroup != 0 { publishFiles(task) }
@@ -2061,9 +1771,10 @@ struct Scheduler {
             let ticks = end &- since
             task.processUsage.system &+= ticks
             if task.tid == initialThread {
-                task.cpu.usage.charge(until: end, ticks: (end &- began) &- parked, hz: SystemInfo.frequency)
+                task.cpu.usage.charge(until: end, ticks: end &- began, hz: SystemInfo.frequency)
                 task.threadUsage.system &+= ticks
-                if case .ready = task.state, !yielded && !task.stopped {
+                if job.identity != nil { /* same slice continues in user mode */ }
+                else if case .ready = task.state, !yielded && !task.stopped {
                     task.threadUsage.involuntary &+= 1
                     task.processUsage.involuntary &+= 1
                 } else if case .zombie = task.state {
@@ -2074,9 +1785,21 @@ struct Scheduler {
                 }
             }
         }
-        var rotate = false, scan = true
+        if returning {
+            // A sibling may have resolved the same COW fault or replaced
+            // the mapping while we waited. Retry through a fresh window.
+            if !staleFault {
+                switch handleEntry(job.exit, task: &task, aio: &aio, environment: &environment) {
+                case .again: break
+                case .stop: return
+                case .yield: yielded = true; return
+                }
+            }
+            if task.cpu.budget <= 1 || task.stopped || hasRealtime ||
+               task.cpu.affinity & (1 << cpu) == 0 || task.tid != initialThread { return }
+            task.cpu.budget -= 1
+        }
         for step in 0..<task.process.resources.sliceBudget {
-            if rotate { return }
             #if NETWORK
             if step & 7 == 0 && Network.service() { wakeIO() }
             #else
@@ -2102,10 +1825,7 @@ struct Scheduler {
                 task.complete(result, r)
             }
             if task.extended.deferredClear && !task.extended.clear() { task.process.signals.post(11) }
-            if task.process.signals.ready || task.traced || task.traceMask != nil || task.retry {
-                task.cpu.clockBurst = 0
-            }
-            let entry: Entry
+            let entry: UInt64?
             if !task.retry && !task.debug.resumeEntry {
                 // A blocked syscall can finish through several wake paths.
                 // Observe it once here, with its final user return frame.
@@ -2133,7 +1853,7 @@ struct Scheduler {
                 // Each frame changes the mask for the next delivery. An
                 // unblocked higher signal can therefore run first, while
                 // another instance of the same number waits for sigreturn.
-                delivery: while task.cpu.pending == nil {
+                delivery: while true {
                     switch task.process.signals.deliver(&task.frame, traced: task.traced) {
                     case .none: break delivery
                     case .caught: task.caughtSignal()
@@ -2150,43 +1870,27 @@ struct Scheduler {
                         return
                     }
                 }
+                if independent {
+                    if task.cpu.affinity & (1 << cpu) != 0 && !task.stopped {
+                        prepare(&task, slot: activeSlot, cpu: cpu, job: &job)
+                    }
+                    return
+                }
                 let before = clock_ticks()
                 task.processUsage.system &+= before &- since
                 task.threadUsage.system &+= before &- since
-                var userTicks: UInt64?
-                var joined: UInt64 = 0
-                let resolvingPending = task.cpu.pending != nil
-                let exit = SMP.userCount == 1 ? SMP.runSolo(&task.frame) :
-                    runRound(&task, slot: activeSlot, userTicks: &userTicks,
-                             joined: &joined, rotate: &rotate, scan: &scan)
+                entry = SMP.runSolo(&task.frame)
                 since = clock_ticks()
                 let elapsed = since &- before
-                let user = min(userTicks ?? elapsed, elapsed)
-                unsafe SystemInfo.accounting.user(user, on: Int(task.cpu.last), nice: task.process.resources.nice > 0)
-                task.processUsage.user &+= user
-                task.threadUsage.user &+= user
-                let stall = min(joined, elapsed - user)
-                parked &+= stall
-                task.processUsage.system &+= elapsed - user - stall
-                task.threadUsage.system &+= elapsed - user - stall
-                entry = Entry(exit: exit, user: user, saved: resolvingPending)
+                unsafe SystemInfo.accounting.user(elapsed, on: 0, nice: task.process.resources.nice > 0)
+                task.processUsage.user &+= elapsed
+                task.threadUsage.user &+= elapsed
             } else {
                 // A blocked or traced call resumes on its original CPU.
                 // Its arguments were already decoded at the first trap.
-                entry = Entry(exit: nil, user: 0, saved: true)
+                entry = nil
             }
-            let outcome: Outcome
-            if task.cpu.trapCPU == 0 {
-                outcome = handleEntry(entry, task: &task, aio: &aio, environment: &environment)
-            } else {
-                let reply = transfer(entry, task: &task, aio: &aio, environment: &environment)
-                // The same thread ran on the AP during service. Only the
-                // gap between mailbox service and round trip is off-CPU.
-                since &+= reply.wait
-                parked &+= reply.wait
-                outcome = reply.outcome
-            }
-            switch outcome {
+            switch handleEntry(entry, task: &task, aio: &aio, environment: &environment) {
             case .again: continue
             case .stop: return
             case .yield: yielded = true; return
@@ -2194,134 +1898,29 @@ struct Scheduler {
         }
     }
 
-    private struct Entry {
-        let exit: UInt64?
-        let user: UInt64
-        let saved: Bool
-    }
-
-    private enum Outcome: UInt64 { case again, stop, yield }
-
-    // The directory excludes the selected process for the entire slice.
-    // Transfer the four exclusive borrows together. The submitting CPU
-    // does not access their storage until the mailbox acquire at join.
-    // No pointer survives the nested scopes or is stored in a blocked call.
-    @unsafe private struct Handoff {
-        let scheduler: UnsafeMutablePointer<Scheduler>
-        let task: UnsafeMutablePointer<Task>
-        let aio: UnsafeMutablePointer<AsyncIO>
-        let environment: UnsafeMutablePointer<KernelEnvironment>
-        let owner: SMP.Execution
-        let entry: Entry
-        var serviceTicks: UInt64 = 0
-    }
-
-    @inline(never)
-    private mutating func transfer(_ entry: Entry, task: inout Task, aio: inout AsyncIO,
-                                   environment: inout KernelEnvironment) -> (outcome: Outcome, wait: UInt64) {
-        let cpu = UInt64(task.cpu.trapCPU)
-        precondition(cpu > 0 && cpu < SMP.userCount)
-        let owner = SMP.unbind(0)
-        precondition(owner == task.execution)
-        let result = withUnsafeMutablePointer(to: &self) { scheduler in
-            withUnsafeMutablePointer(to: &task) { selected in
-                withUnsafeMutablePointer(to: &aio) { queue in
-                    withUnsafeMutablePointer(to: &environment) { env in
-                        var handoff = unsafe Handoff(scheduler: scheduler, task: selected, aio: queue,
-                                                     environment: env, owner: owner, entry: entry)
-                        return withUnsafeMutablePointer(to: &handoff) { pointer in
-                            SMP.releaseKernel()
-                            SMP.requireUnlocked()
-                            let start = clock_ticks()
-                            smp_submit(cpu, { address, id, _, _ in
-                                Scheduler.receive(address, id)
-                            }, UInt64(UInt(bitPattern: pointer)), cpu, 0, 0)
-                            let raw = smp_join(cpu)
-                            let waited = clock_ticks() &- start
-                            SMP.acquireKernel()
-                            let service = unsafe pointer.pointee.serviceTicks
-                            let wait = unsafe SystemInfo.accounting.handoff(roundTrip: waited, service: service)
-                            return (Outcome(rawValue: raw)!, wait)
-                        }
-                    }
-                }
-            }
-        }
-        // Exec may have released a borrowed VM. Exit can have retired
-        // the whole table. Do not reinstall a dead slot.
-        if case .zombie = task.state {} else if task.execution.vmSlot != owner.vmSlot {
-            UserSpace.activate(task.execution.vmSlot)
-        }
-        SMP.bind(0, task.execution)
-        return result
-    }
-
-    private static func receive(_ address: UInt64, _ cpu: UInt64) -> UInt64 {
-        precondition(cpu == smp_cpu_id() && cpu != 0)
-        SMP.acquireKernel()
-        defer { SMP.releaseKernel() }
-        let start = clock_ticks()
-        let request = unsafe UnsafeMutablePointer<Handoff>(bitPattern: UInt(address))!
-        let work = unsafe request.pointee
-        precondition(unsafe work.task.pointee.execution == work.owner)
-        let owner = unsafe work.owner
-        UserSpace.activate(owner.vmSlot)
-        SMP.bind(cpu, owner)
-        let outcome = unsafe work.scheduler.pointee.handleEntry(work.entry, task: &work.task.pointee,
-                                                                aio: &work.aio.pointee,
-                                                                environment: &work.environment.pointee)
-        let final = SMP.unbind(cpu)
-        precondition(unsafe final.identity == work.task.pointee.current.identity)
-        let elapsed = clock_ticks() &- start
-        if unsafe work.entry.exit == UInt64.max {
-            unsafe SystemInfo.accounting.interrupt(elapsed, on: Int(cpu))
-        } else {
-            unsafe SystemInfo.accounting.system(elapsed, on: Int(cpu))
-        }
-        unsafe request.pointee.serviceTicks = elapsed
-        return outcome.rawValue
-    }
+    private enum Outcome { case again, stop, yield }
 
     // Trap decoding, indirect arguments, fault recovery and tracing all
     // use the same activated VM as the production syscall handler.
     @inline(never)
-    private mutating func handleEntry(_ entry: Entry, task: inout Task, aio: inout AsyncIO,
+    private mutating func handleEntry(_ entry: UInt64?, task: inout Task, aio: inout AsyncIO,
                                       environment: inout KernelEnvironment) -> Outcome {
-        if let exit = entry.exit {
+        if let exit = entry {
             let interruptStart = exit == .max ? clock_ticks() : 0
             let trap = Process.trap(&task.frame, esr: exit, isChild: task.process.pid != root + 1)
-            // Preserve the existing worker eligibility policy. A saved
-            // exit has already contributed its user interval at join.
-            let longUser = entry.user >= max(1, SystemInfo.frequency / 1000)
-            if !entry.saved {
-                if case .syscall = trap {
-                    switch task.frame.x8 {
-                    #if arch(arm64)
-                    case 20, 24, 25, 39, 43, 47, 116, 232, 234, 253, 581: task.noteUserWork(true)
-                    #else
-                    case 20, 24, 25, 39, 43, 47, 116, 232, 234, 253, 581: task.noteUserWork(true)
-                    #endif
-                    default: task.noteUserWork(longUser)
-                    }
-                } else if longUser { task.noteUserWork(true) }
-            }
             switch trap {
             case .syscall: break
             #if ABI_OBSERVE
             case .indirect(let number): trace.indirect(number)
             #endif
             case .preempt:
-                task.cpu.clockBurst = 0
                 unsafe TopMemory.events.interrupts &+= 1
                 if task.process.resources.scheduling.kind == .roundRobin { task.realtimeOrder = 0 }
                 task.process.resources.sample(task.frame.pc)
-                if task.cpu.trapCPU == 0 {
-                    unsafe SystemInfo.accounting.interrupt(clock_ticks() &- interruptStart, on: 0)
-                }
+                unsafe SystemInfo.accounting.interrupt(clock_ticks() &- interruptStart, on: Int(task.cpu.trapCPU))
                 if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }
                 return .stop
             case .retry:
-                task.cpu.clockBurst = 0
                 unsafe TopMemory.events.traps &+= 1
                 unsafe TopMemory.events.faults &+= 1
                 task.threadUsage.faults &+= 1
@@ -2330,7 +1929,6 @@ struct Scheduler {
                 // Retry the store without rotating the entire run queue.
                 return .again
             case .signal(let signal, let code, let address):
-                task.cpu.clockBurst = 0
                 unsafe TopMemory.events.traps &+= 1
                 if signal == 5 && code == 2 {
                     // A debugger step is complete. A later PT_CONTINUE
@@ -2368,7 +1966,6 @@ struct Scheduler {
     @inline(never)
     private mutating func dispatchSyscall(_ task: inout Task, aio: inout AsyncIO,
                                           environment: inout KernelEnvironment) -> Outcome {
-        let activeSlot = Int(task.process.pid - 1)
         let cpu = SMP.userCount == 1 ? 0 : smp_cpu_id()
         precondition(cpu == UInt64(task.cpu.trapCPU))
         let retrying = task.retry
@@ -2391,8 +1988,15 @@ struct Scheduler {
         if !retrying && r.x8 < 640 {
             unsafe TopMemory.events.dispatched[Int(cpu)][Int(r.x8)] &+= 1
         }
-        let previousClockBurst = task.cpu.clockBurst
-        task.cpu.clockBurst = 0
+        #if SINGLE_USER && !MULTIUSER
+        let ioStart = clock_ticks()
+        defer {
+            if cpu != 0 && (r.x8 == 499 || r.x8 == 3 || r.x8 == 4 || r.x8 == 6) {
+                intervals[Int(cpu)].ioStart = ioStart
+                intervals[Int(cpu)].ioEnd = clock_ticks()
+            }
+        }
+        #endif
         #if ABI_OBSERVE
         if !retrying { trace.enter(r, root: task.process.uid == 0) }
         #endif
@@ -2788,8 +2392,6 @@ struct Scheduler {
                 task.threadName = nil
                 task.wakePending = false
                 task.extended = ExtendedError()
-                task.cpu.workerHint = true
-                task.cpu.shortCalls = 0
                 task.enforceOnExec = false
                 task.barrier = MemoryBarrier()
                 task.process.resources.stopProfiling()
@@ -3042,13 +2644,8 @@ struct Scheduler {
         if case .error(let code) = result { task.process.info.observe(r.x8, code) }
         #endif
         task.complete(result, r)
-        // A successful small read nominates its descriptor for the next
-        // SMP round. Do not inspect the vnode on every read:
-        // the serial one-process loop would pay that cost without ever
-        // submitting a worker. A mutable file gets one optimistic round
-        // and then cools normally. The boot CPU validates the live fd,
-        // rights and backing before every actual submission. A native
-        // UFS ticket carries a frozen BSP copy, not a live vnode.
+        // A hint nominates a descriptor for a private batch. Validate
+        // credentials, rights, identity and backing again on each entry.
         if SMP.userCount <= 1 {
             task.cpu.preadHint = nil
         } else {
@@ -3058,13 +2655,11 @@ struct Scheduler {
                 let tagged = r.x0 | SMP.fstatTag
                 if task.cpu.preadHint != tagged {
                     task.cpu.preadHint = tagged
-                    task.noteUserWork(true)
                 }
             } else if r.x8 == 475, case .value = result,
                r.x0 < UInt64(DescriptorCapacity.perProcess) {
                 if task.cpu.preadHint != r.x0 {
                     task.cpu.preadHint = r.x0
-                    task.noteUserWork(true)
                 }
             } else if r.x8 == 3,
                       r.x2 > 0 && r.x2 <= 256,
@@ -3073,7 +2668,6 @@ struct Scheduler {
                 let tagged = r.x0 | SMP.sequentialReadTag
                 if task.cpu.preadHint != tagged {
                     task.cpu.preadHint = tagged
-                    task.noteUserWork(true)
                 }
             } else {
                 task.cpu.preadHint = nil
@@ -3084,36 +2678,15 @@ struct Scheduler {
                 let tagged = r.x0 | SMP.fstatTag
                 if task.cpu.preadHint != tagged {
                     task.cpu.preadHint = tagged
-                    task.noteUserWork(true)
                 }
             } else if r.x8 == 475, case .value = result {
                 if task.cpu.preadHint != r.x0 {
                     task.cpu.preadHint = r.x0
-                    task.noteUserWork(true)
                 }
             } else {
                 task.cpu.preadHint = nil
             }
             #endif
-        }
-        // A process resuming a blocked read may enter a long compute
-        // phase immediately, as with workers released through a pipe.
-        // Give it a bounded AP chance after the deferred read completes.
-        if retrying && r.x8 == 3, case .value = result {
-            task.cpu.shortCalls = 0
-            task.cpu.workerHint = true
-        }
-        #if arch(arm64)
-        let clockBurstCall = r.x8 == 234 || r.x8 == 232
-        #else
-        let clockBurstCall = r.x8 == 234
-        #endif
-        if clockBurstCall && r.x0 & 0xffff_ffff == 4 && r.x1 != 0,
-           case .value(0) = result, !task.traced, task.traceMask == nil,
-           task.peers == 0, !hasRealtime, !task.lendingVM, task.borrowedVM == nil,
-           UserSpace.workerCanWriteTimespec(activeSlot, stackBytes: task.process.memory.stack,
-                                            at: r.x1) {
-            task.cpu.clockBurst = min(2, previousClockBurst + 1)
         }
         if r.x8 == 327 || r.x8 == 329, case .value = result {
             task.realtimeOrder = 0
@@ -3200,7 +2773,240 @@ struct Scheduler {
         return chosen
     }
 
-    private mutating func next(after previous: Int) -> Int {
+    // Giant protects the process directory, wait conditions and run queues.
+    // The scheduler ticket protects only the much shorter translation leases.
+    private var ready = ReadyQueues()
+    private var busy: UInt8 = 0
+    private var sleeping: UInt8 = 0
+    private var stopping = false
+    private var idleDeadline: UInt64 = 0
+
+    private mutating func wakeCPUs(_ mask: UInt8) {
+        var pending = sleeping & mask
+        sleeping &= ~pending
+        while pending != 0 {
+            let cpu = pending.trailingZeroBitCount
+            pending &= pending - 1
+            smp_kick(UInt64(cpu))
+        }
+    }
+
+    private mutating func enqueue(_ handle: ThreadHandle, process: Int, resumed: Bool) {
+        guard !handle.record.cpu.running, case .ready = handle.record.state else {
+            handle.record.cpu.readyOrder = 0
+            return
+        }
+        let priority = handle.record.priority
+        if priority.realtime { hasRealtime = true }
+        if handle.record.cpu.readyOrder == 0 {
+            nextOrder &+= 1
+            handle.record.cpu.readyOrder = nextOrder
+        }
+        let mask = resumed || handle.record.retry ? UInt8(1) << handle.record.cpu.trapCPU :
+            handle.record.cpu.affinity
+        ready.enqueue(process: process, thread: handle.identity.slot, mask: mask,
+                      last: handle.record.cpu.last, rank: priority.realtime ? priority.rank : 255,
+                      order: handle.record.cpu.readyOrder)
+    }
+
+    // A sibling can become the selected handle while this thread is in
+    // user mode. Find the original stable cell, never a cached peer index.
+    private mutating func select(_ slot: Int, thread: Int) {
+        if slots[slot]!.task.current.identity.slot == thread { return }
+        for i in 0..<peerBound where threads[i]?.identity.slot == thread {
+            threads.select(i, in: &slots[slot]!.task)
+            return
+        }
+        preconditionFailure()
+    }
+
+    private mutating func pick(cpu: Int, now: UInt64, earliest: inout UInt64?, inputReady: inout Bool?) -> Int {
+        ready.reset(busy: busy)
+        hasRealtime = false
+        for slot in 0..<slots.count {
+            guard let entry = slots[slot], !entry.task.stopped, !entry.task.lendingVM else { continue }
+            if case .zombie = entry.task.state { continue }
+            entry.task.withThread { Self.expire(&$0, now, &earliest, &inputReady) }
+            if !entry.task.debug.suspended {
+                enqueue(entry.task.current, process: slot, resumed: entry.task.debug.resumeEntry)
+            }
+        }
+        for i in 0..<peerBound {
+            guard let thread = threads[i] else { continue }
+            let slot = Int(thread.record.pid) - 1
+            guard slots[slot]?.task.stopped == false, slots[slot]?.task.lendingVM == false else { continue }
+            enqueue(thread, process: slot, resumed: false)
+        }
+        let item = ready.candidate(on: cpu)
+        wakeCPUs(ready.targets & ~(1 << cpu))
+        guard let item else {
+            // CPU 0 maintains device polling and timer deadlines even if
+            // all runnable threads are pinned to other CPUs.
+            if cpu == 0 {
+                idleDeadline = min(earliest ?? .max, now &+ max(1, SystemInfo.frequency / 1000))
+            } else {
+                sleeping |= 1 << cpu
+            }
+            return -1
+        }
+        select(item.process, thread: item.thread)
+        let entry = slots[item.process]!
+        entry.task.current.record.cpu.readyOrder = 0
+        entry.task.current.record.cpu.budget = entry.task.process.resources.sliceBudget
+        return item.process
+    }
+
+    // These pointers exist for exactly one scheduler lifetime. Only the
+    // holder of Giant dereferences them and every access ends before that
+    // CPU can release Giant, run a user frame or park. All loops terminate
+    // and join before leaving the nested borrow scopes.
+    @unsafe private struct Runtime {
+        let scheduler: UnsafeMutablePointer<Scheduler>
+        let queues: UnsafeMutablePointer<ProcessSlots<AsyncIO>>
+        let environment: UnsafeMutablePointer<KernelEnvironment>
+    }
+
+    private mutating func parallel(_ queues: inout ProcessSlots<AsyncIO>,
+                                   _ environment: inout KernelEnvironment) {
+        busy = 0
+        sleeping = 0
+        stopping = false
+        withUnsafeMutablePointer(to: &self) { scheduler in
+            withUnsafeMutablePointer(to: &queues) { bank in
+                withUnsafeMutablePointer(to: &environment) { env in
+                    var runtime = unsafe Runtime(scheduler: scheduler, queues: bank, environment: env)
+                    withUnsafePointer(to: &runtime) { pointer in
+                        let address = UInt64(UInt(bitPattern: pointer))
+                        for cpu in 1..<SMP.userCount {
+                            smp_submit(cpu, { a, id, _, _ in Scheduler.cpuLoop(a, id) }, address, cpu, 0, 0)
+                        }
+                        SMP.releaseKernel()
+                        _ = Scheduler.cpuLoop(address, 0)
+                        SMP.requireUnlocked()
+                        for cpu in 1..<SMP.userCount { precondition(smp_join(cpu) == cpu) }
+                        SMP.acquireKernel()
+                    }
+                }
+            }
+        }
+    }
+
+    private enum Action {
+        case run, retry, idle(UInt64), stop
+    }
+
+    @inline(never)
+    private static func cpuLoop(_ address: UInt64, _ cpu: UInt64) -> UInt64 {
+        precondition(cpu == smp_cpu_id())
+        let runtime = unsafe UnsafePointer<Runtime>(bitPattern: UInt(address))!.pointee
+        var job = SMP.Job()
+        while true {
+            let waiting = clock_ticks()
+            SMP.enterScheduler()
+            let start = clock_ticks()
+            if cpu == 0 { unsafe SystemInfo.accounting.idle(start &- waiting) }
+            let action = unsafe runtime.scheduler.pointee.turn(cpu, job: &job, queues: &runtime.queues.pointee,
+                                                              environment: &runtime.environment.pointee)
+            if cpu != 0 { unsafe SystemInfo.accounting.system(clock_ticks() &- start, on: Int(cpu)) }
+            SMP.releaseKernel()
+            switch action {
+            case .stop: return cpu
+            case .run: SMP.execute(&job, on: cpu)
+            case .retry: continue
+            case .idle(let deadline):
+                if cpu == 0 {
+                    let before = clock_ticks()
+                    if before < deadline { _ = clock_wait(deadline) }
+                    SMP.enterScheduler()
+                    unsafe SystemInfo.accounting.idle(clock_ticks() &- before)
+                    SMP.releaseKernel()
+                } else { smp_park(cpu) }
+            }
+        }
+    }
+
+    #if SINGLE_USER && !MULTIUSER
+    private struct Interval {
+        var pid: UInt64 = 0
+        var start: UInt64 = 0
+        var end: UInt64 = 0
+        var ioStart: UInt64 = 0
+        var ioEnd: UInt64 = 0
+    }
+    private var intervals = InlineArray<4, Interval>(repeating: Interval())
+    private var observedParallel = false
+    private var observedProcesses = false
+    private var observedDispatch = false
+
+    private mutating func observe(_ job: borrowing SMP.Job, on cpu: Int) {
+        let start = job.start, stop = job.stop, pid = job.pid, fastCalls = job.fastCalls
+        for i in 0..<4 where i != cpu {
+            let previous = intervals[i]
+            if start < previous.end && previous.start < stop {
+                if !observedParallel && pid == previous.pid {
+                    observedParallel = true
+                    Console.write("\nSMP parallel user threads\n")
+                }
+                if !observedProcesses && pid != previous.pid {
+                    observedProcesses = true
+                    Console.write("\nSMP parallel user processes\n")
+                }
+            }
+            if cpu == 0 && !observedDispatch && fastCalls == 0 &&
+                start < previous.ioStart && previous.ioEnd < stop {
+                observedDispatch = true
+                Console.write("\nSMP independent file dispatch\n")
+            }
+        }
+        intervals[cpu].pid = pid
+        intervals[cpu].start = start
+        intervals[cpu].end = stop
+    }
+    #endif
+
+    @inline(never)
+    private mutating func turn(_ cpu: UInt64, job: inout SMP.Job, queues: inout ProcessSlots<AsyncIO>,
+                               environment: inout KernelEnvironment) -> Action {
+        let core = Int(cpu)
+        busy &= ~(1 << cpu)
+        if stopping { return .stop }
+        let active: Int
+        if let owner = job.identity {
+            active = Int(job.pid - 1)
+            // Exit and exec can retire a sibling after its lease was
+            // acknowledged but before its frame reached the dispatcher.
+            guard let entry = slots[active], entry.task.current.identity.process == owner.process,
+                  ThreadHandle.isLive(owner) else {
+                job.identity = nil
+                return .retry
+            }
+            select(active, thread: owner.slot)
+            #if SINGLE_USER && !MULTIUSER
+            observe(job, on: core)
+            #endif
+        } else {
+            active = next(after: root, cpu: core)
+            if active < 0 { return .idle(idleDeadline) }
+        }
+        UserSpace.activate(slots[active]!.task.borrowedVM ?? active)
+        Directory.dispatch(&self, active, cpu: cpu, job: &job, aio: &queues[active], environment: &environment)
+        if let owner = job.identity {
+            UserSpace.leaveWindow()
+            job.translationRoot = UserSpace.workerRoot(job.vmSlot, cpu: core)
+            SMP.reserveUser(core, owner, vm: job.vmSlot)
+            busy |= 1 << cpu
+            return .run
+        }
+        if case .zombie = slots[active]!.task.state, active == root {
+            stopping = true
+            wakeCPUs(SMP.userMask)
+            return .stop
+        }
+        afterSlice(active, queues: &queues)
+        return .retry
+    }
+
+    private mutating func next(after previous: Int, cpu: Int = 0) -> Int {
         while true {
             #if NETWORK
             if Network.service() { wakeIO() }
@@ -3252,6 +3058,9 @@ struct Scheduler {
                 for j in 0..<peerBound where threads[j] != nil {
                     Self.expire(&threads[j]!.record, now, &earliest, &inputReady)
                 }
+            }
+            if SMP.userCount > 1 {
+                return pick(cpu: cpu, now: now, earliest: &earliest, inputReady: &inputReady)
             }
             if hasRealtime {
                 // A system call cancels the one-shot hardware timer. A
@@ -3365,58 +3174,70 @@ struct Scheduler {
         slots.install(Task(process: process, frame: Process.entry(pc: pc, stack: stack)), at: active)
         slots[active]?.task.isReaper = true
         slots[active]?.task.subtree = process.pid
-        while true {
-            UserSpace.activate(slots[active]!.task.borrowedVM ?? active)
-            Directory.dispatch(&self, active, aio: &queues[active], environment: &environment)
-            if case .zombie = slots[active]!.task.state { queues[active].discard() }
-            #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
-            if slots[active]!.task.desktopSession && slots[active]!.task.process.uid != 0 {
-                slots[active]!.task.desktopSession = false
-                Display.rootSession(false)
+        if SMP.userCount > 1 {
+            parallel(&queues, &environment)
+        } else {
+            var job = SMP.Job()
+            while true {
+                UserSpace.activate(slots[active]!.task.borrowedVM ?? active)
+                Directory.dispatch(&self, active, cpu: 0, job: &job, aio: &queues[active],
+                                   environment: &environment)
+                if active == root, case .zombie = slots[active]!.task.state { break }
+                afterSlice(active, queues: &queues)
+                active = next(after: active)
             }
-            #endif
-            if case .zombie(let status) = slots[active]!.task.state, active == root {
-                for i in 0..<peerBound {
-                    if let slot = threads[i]?.record.blockedIO { Filesystem.releaseIO(slot) }
-                }
-                for i in 0..<slots.count where i != active && slots[i] != nil {
-                    if let slot = slots[i]?.task.blockedIO { Filesystem.releaseIO(slot) }
-                    queues[i].discard()
-                    slots[i]?.task.userTrace.close()
-                    // Release a shared table only at its last live member.
-                    let sharing = slots[i]!.task.process.fs.fileGroup >> i > 1
-                    slots[i]?.task.process.fs.onExit(sharing: sharing)
-                    UserSpace.destroy(i)
-                }
-                sharedMemory.shutdown()
-                let signal = status & 0x7f
-                return signal == 0 ? UInt64(status >> 8) : 128 + UInt64(signal)
-            }
-            if slots[active]!.task.hasDescriptor {
-                let exited: Bool
-                if case .zombie = slots[active]!.task.state { exited = true } else { exited = false }
-                Filesystem.updateProcess(active, uid: slots[active]!.task.process.credentials.realUID,
-                                         gid: slots[active]!.task.process.credentials.realGID, exited: exited)
-            }
-            // CPU timers advance only with this process's charged ticks,
-            // across all of its threads. Never arm a wall-clock wakeup for
-            // a sleeping process. Post after the slice so a signal
-            // can interrupt the syscall that just put the caller to sleep.
-            let user = slots[active]!.task.processUsage.user
-            let virtual = slots[active]!.task.virtualAlarm.expire(user)
-            let profile = slots[active]!.task.profileAlarm.expire(user &+ slots[active]!.task.processUsage.system)
-            if virtual { post(26, to: active) } // SIGVTALRM
-            if profile { post(27, to: active) } // SIGPROF
-            if jails.owners != 0 {
-                while let jid = jails.ownerExit() { terminateJail(jid) }
-            }
-            closeProcesses()
-            flushPipeWakes()
-            didWakeIO = false
-            wokePipe = InlineArray<6, UInt64>(repeating: 0)
-            unsafe TopMemory.events.switches &+= 1
-            active = next(after: active)
         }
+        active = root
+        guard case .zombie(let status) = slots[root]!.task.state else { preconditionFailure() }
+        queues[root].discard()
+        for i in 0..<peerBound {
+            if let slot = threads[i]?.record.blockedIO { Filesystem.releaseIO(slot) }
+        }
+        for i in 0..<slots.count where i != active && slots[i] != nil {
+            if let slot = slots[i]?.task.blockedIO { Filesystem.releaseIO(slot) }
+            queues[i].discard()
+            slots[i]?.task.userTrace.close()
+            // Release a shared table only at its last live member.
+            let sharing = slots[i]!.task.process.fs.fileGroup >> i > 1
+            slots[i]?.task.process.fs.onExit(sharing: sharing)
+            UserSpace.destroy(i)
+        }
+        sharedMemory.shutdown()
+        let signal = status & 0x7f
+        return signal == 0 ? UInt64(status >> 8) : 128 + UInt64(signal)
+    }
+
+    private mutating func afterSlice(_ active: Int, queues: inout ProcessSlots<AsyncIO>) {
+        if case .zombie = slots[active]!.task.state { queues[active].discard() }
+        #if GRAPHICS && STORAGE && MULTIUSER && !FRAMEBUFFER
+        if slots[active]!.task.desktopSession && slots[active]!.task.process.uid != 0 {
+            slots[active]!.task.desktopSession = false
+            Display.rootSession(false)
+        }
+        #endif
+        if slots[active]!.task.hasDescriptor {
+            let exited: Bool
+            if case .zombie = slots[active]!.task.state { exited = true } else { exited = false }
+            Filesystem.updateProcess(active, uid: slots[active]!.task.process.credentials.realUID,
+                                     gid: slots[active]!.task.process.credentials.realGID, exited: exited)
+        }
+        // CPU timers advance only with this process's charged ticks,
+        // across all of its threads. Never arm a wall-clock wakeup for
+        // a sleeping process. Post after the slice so a signal
+        // can interrupt the syscall that just put the caller to sleep.
+        let user = slots[active]!.task.processUsage.user
+        let virtual = slots[active]!.task.virtualAlarm.expire(user)
+        let profile = slots[active]!.task.profileAlarm.expire(user &+ slots[active]!.task.processUsage.system)
+        if virtual { post(26, to: active) } // SIGVTALRM
+        if profile { post(27, to: active) } // SIGPROF
+        if jails.owners != 0 {
+            while let jid = jails.ownerExit() { terminateJail(jid) }
+        }
+        closeProcesses()
+        flushPipeWakes()
+        didWakeIO = false
+        wokePipe = InlineArray<6, UInt64>(repeating: 0)
+        unsafe TopMemory.events.switches &+= 1
     }
 }
 

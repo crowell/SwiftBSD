@@ -1,34 +1,10 @@
 #if hasFeature(Embedded)
-// Giant serializes kernel mutations. Dispatch owns every submitted
-// buffer until join, including on early user exits. APs run with interrupts
+// Giant serializes kernel mutations. Each CPU owns its user job
+// until it publishes the saved frame. APs run with interrupts
 // masked in the kernel and have their own exception stacks and user timers.
 enum SMP {
     nonisolated(unsafe) private static var online: UInt64 = 1
     nonisolated(unsafe) private static var enabled: UInt64 = 1
-    // The BSP publishes each selected CPU's complete record before submit.
-    // It does not edit these slots until every submitted worker has joined.
-    // A fixed bank keeps the common SMP.Job and runRound frame unchanged.
-    nonisolated(unsafe) private static var fstatSlots =
-        InlineArray<4, Filesystem.WorkerFstat?>(repeating: nil)
-    nonisolated(unsafe) private static var fstatMask: UInt8 = 0
-
-    static func clearWorkerFstats() {
-        // Invalidate all previous records without touching their 224-byte
-        // payloads on unrelated clock/read rounds.
-        unsafe fstatMask = 0
-    }
-
-    @inline(never)
-    static func prepareWorkerFstat(_ cpu: Int, _ candidate: Filesystem.WorkerFstat?) {
-        guard let snapshot = candidate else { return }
-        unsafe fstatSlots[cpu] = snapshot
-        unsafe fstatMask |= 1 << cpu
-    }
-
-    static func workerFstat(_ cpu: UInt64) -> Filesystem.WorkerFstat? {
-        guard unsafe fstatMask & (1 << cpu) != 0 else { return nil }
-        return unsafe fstatSlots[Int(cpu)]
-    }
     // A successful sequential read tags the existing positioned-read hint.
     // Real descriptors are below 768; the tag never reaches a syscall.
     static let sequentialReadTag: UInt64 = 1 << 63
@@ -44,19 +20,14 @@ enum SMP {
         // Latched at trap return. Scheduling, affinity changes and a wait
         // can all intervene before the syscall finally completes.
         var trapCPU: UInt8 = 0
-        // Give a new process a bounded chance to run on another CPU. Once
-        // it demonstrates a short syscall loop, keep it on the boot CPU
-        // until it spends a measurable interval in user mode again.
-        var workerHint = true
-        var shortCalls: UInt8 = 0
+        // Set under Giant before user entry. The owner alone publishes
+        // its frame after trapping. Waiters retain their original trap CPU.
+        var running = false
+        var readyOrder: UInt64 = 0
+        var budget = 0
         var usage = CPUAccounting.Window(at: clock_ticks())
-        var pending: UInt64?
-        var retryFault = false
-        // Two consecutive private monotonic clock calls can enter a bounded
-        // CPU0-only batch. An isolated query does not slow the next syscall.
-        var clockBurst: UInt8 = 0
         // Last successful AP-eligible file descriptor and operation.
-        // The boot CPU revalidates it before each round; this is a hint,
+        // Dispatch revalidates it before each user entry; this is a hint,
         // never authority to use a stale fd after close, dup or exec.
         var preadHint: UInt64?
     }
@@ -116,6 +87,8 @@ extension SMP {
         var frame = UserFrame()
         var translationRoot: UInt64 = 0
         var vmSlot: Int = -1
+        var version: UInt64 = 0
+        var stat: Filesystem.WorkerFstat?
         // Immutable snapshots of process-local values. A worker may answer
         // these calls without touching the boot CPU's scheduler or VM state.
         var pid: UInt64 = 0
@@ -134,7 +107,7 @@ extension SMP {
         var stackBytes: UInt64 = 0
         var clockFrequency: UInt64 = 0
         var clockEpochTicks: UInt64 = 0
-        // The BSP freezes this mapping for one joined worker round. Guest
+        // The caller snapshots this mapping before entering user mode. Guest
         // clock adjustments cannot race a query on another CPU.
         var wallClock: SystemInfo.WallClock?
         var preadDescriptor: UInt64 = .max
@@ -166,38 +139,13 @@ extension SMP {
         }
     }
 
-    // Each secondary owns a distinct whole Job until it publishes its
-    // return. No thread can enter a syscall while these pointers are live.
-    static func run(_ jobs: inout InlineArray<4, Job>, mask: UInt8) {
-        // CPU 0 may run another process while the selected thread runs
-        // on a secondary. Suspend its dispatch binding for the whole round.
-        precondition(mask & ~userMask == 0)
-        let dispatcher = unbind(0)
-        for cpu in 0..<4 where mask & (1 << cpu) != 0 {
-            let slot = jobs[cpu].vmSlot
-            if cpu != 0 || slot != dispatcher.vmSlot {
-                jobs[cpu].translationRoot = UserSpace.workerRoot(slot, cpu: cpu)
-            }
+    // Only the local CPU can access this job while outside Giant. The
+    // job carries a private register image and immutable scalar snapshots.
+    static func execute(_ job: inout Job, on cpu: UInt64) {
+        withUnsafeMutablePointer(to: &job) { pointer in
+            _ = runWorker(UInt64(UInt(bitPattern: pointer)), cpu, 0, 0)
         }
-        depart(jobs.span, mask: mask)
-        defer {
-            resumeKernel(mask)
-            bind(0, dispatcher)
-        }
-        withUnsafeMutableBytes(of: &jobs) { bytes in
-            let base = UInt64(UInt(bitPattern: bytes.baseAddress!))
-            for i in 1..<userCount where mask & (1 << i) != 0 {
-                let address = base + i * UInt64(MemoryLayout<Job>.stride)
-                smp_submit(i, runWorker, address, i, 0, 0)
-            }
-            if mask & 1 != 0 {
-                // A primary pinned to a secondary may leave CPU 0
-                // available to run an independent process.
-                _ = runWorker(base, 0, 0, 0)
-            }
-            requireUnlocked()
-            for i in 1..<userCount where mask & (1 << i) != 0 { _ = smp_join(i) }
-        }
+        returned(Int(cpu), job.identity!, vm: job.vmSlot)
     }
 }
 
@@ -248,7 +196,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
     unsafe job.pointee.start = clock_ticks()
     // Identity results and the clock resolution are copied before dispatch.
     // The clock copyout additionally checks immutable user tables and private
-    // frames. Other syscalls wait for the join before full dispatch, tracing
+    // frames. Other syscalls acquire Giant for full dispatch, tracing
     // and signal delivery. The count and time bounds limit a tight loop.
     while true {
         let entered = clock_ticks()
@@ -307,9 +255,9 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
             }
         }
         // The dispatcher snapshots each descriptor under Giant. An image range or a
-        // complete tiny native-file copy is frozen in this Job until every
-        // worker joins. Different fds, restricted capabilities, long reads
-        // and non-private destinations use ordinary dispatch after the join.
+        // complete tiny native-file copy is frozen in this Job until the
+        // next ordinary trap. Different fds, restricted capabilities, long reads
+        // and non-private destinations use ordinary dispatch under Giant.
         if syscall && fastCalls < 1023 && withinBudget && number == 475,
            unsafe job.pointee.copyoutSlot >= 0 {
             let indirect = entry == 0 || entry == 198
@@ -350,7 +298,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         // joins. A private-page copyout is the only AP-side operation.
         if syscall && fastCalls < 1023 && withinBudget && number == 551,
            unsafe job.pointee.copyoutSlot >= 0,
-           let snapshot = SMP.workerFstat(cpu) {
+           let snapshot = unsafe job.pointee.stat {
             let indirect = entry == 0 || entry == 198
             let fd = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
             let output = indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1
@@ -367,7 +315,7 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
         // thr_self only copies this thread's immutable ID. The worker may
         // write it when the process owns its VM exclusively and the entire
         // destination is backed by private, already writable pages. Other
-        // mappings need ordinary fault and COW handling after the join.
+        // mappings need ordinary fault and COW handling under Giant.
         if syscall && fastCalls < 1023 && withinBudget && number == 432,
            unsafe job.pointee.copyoutSlot >= 0 {
             let output = entry == 0 || entry == 198

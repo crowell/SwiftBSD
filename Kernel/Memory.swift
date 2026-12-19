@@ -1103,9 +1103,11 @@ enum UserSpace {
         // have one current mapping and still be observed through a new one.
         let policy = anonymous | heap | external | UserPage.executable | UserPage.zeroOnFork
         let expected = stack ? UInt64(0) : anonymous
-        guard backing & addressMask == physical,
-              backing & policy == expected,
-              unsafe frames.exclusiveWritable(frameIndex(physical)) else { return nil }
+        // A writable, non-COW anonymous or stack leaf with a writable
+        // supervisor alias has exactly one owner. Fork protects both
+        // aliases before sharing, and waits for this VM's users. Avoid
+        // borrowing the global allocator while other CPUs can mutate it.
+        guard backing & addressMask == physical, backing & policy == expected else { return nil }
         return physical
     }
 

@@ -80,6 +80,10 @@ word smp_ticket_take(word lock);
 void smp_ticket_drop(word lock, word ticket);
 word smp_ticket_tail(word lock);
 void smp_relax(void);
+// Scheduler sleep and wake for a registered secondary. One outstanding
+// notification per CPU, serialized by Giant.
+void smp_park(word cpu);
+void smp_kick(word cpu);
 // Zero for a stack belonging to another CPU. Call on the normal kernel
 // stack, never on an exception/interrupt stack.
 word smp_stack_remaining(word cpu);
