@@ -1160,9 +1160,13 @@ struct Scheduler {
     private var observedParallel = false
     #endif
 
-    private mutating func runRound(_ task: inout Task) -> UInt64 {
+    private mutating func runRound(_ task: inout Task, userTicks: inout UInt64?,
+                                    rotate: inout Bool) -> UInt64 {
         if let exit = task.cpu.pending {
             task.cpu.pending = nil
+            // Charge the saved user interval once, when the worker joined.
+            userTicks = 0
+            rotate = true
             return exit
         }
         let primary = task.cpu.affinity.trailingZeroBitCount
@@ -1210,6 +1214,7 @@ struct Scheduler {
         }
         #endif
         task.frame = jobs[primary].frame
+        userTicks = jobs[primary].ticks
         for cpu in 0..<4 where indices[cpu] >= 0 {
             let index = indices[cpu]
             let job = jobs[cpu]
@@ -1225,12 +1230,22 @@ struct Scheduler {
             #else
             let fault = job.exit >> 26 == 0x24 || job.exit >> 26 == 0x20
             #endif
-            if fault { threads[index]!.cpu.retryFault = true }
-            else { threads[index]!.cpu.pending = job.exit }
+            if job.exit == .max {
+                // A timeshare timer has no syscall state to decode. Make
+                // this thread eligible for the very next parallel round.
+                task.process.resources.sample(job.frame.pc)
+                task.processUsage.involuntary &+= 1
+                threads[index]!.threadUsage.involuntary &+= 1
+            } else {
+                if fault { threads[index]!.cpu.retryFault = true }
+                else { threads[index]!.cpu.pending = job.exit }
+                // Drain sibling exits before the primary gets a fresh
+                // quantum. Otherwise syscall-heavy threads run in series.
+                rotate = true
+            }
         }
         return jobs[primary].exit
     }
-
 
     private mutating func runSlice(_ task: inout Task, aio: inout AsyncIO,
                                    environment: inout KernelEnvironment) {
@@ -1257,9 +1272,9 @@ struct Scheduler {
                 }
             }
         }
-        let budget = task.process.resources.sliceBudget
-        let sharing = task.peers != 0 && SMP.userCount > 1 && !hasRealtime
-        for step in 0..<(sharing ? min(4, budget) : budget) {
+        var rotate = false
+        for step in 0..<task.process.resources.sliceBudget {
+            if rotate { return }
             #if NETWORK
             if step & 7 == 0 && Network.service() { wakeIO() }
             #else
@@ -1308,11 +1323,17 @@ struct Scheduler {
                 let before = clock_ticks()
                 task.processUsage.system &+= before &- since
                 task.threadUsage.system &+= before &- since
-                let exit = SMP.userCount == 1 ? unsafe run_user(&task.frame) : runRound(&task)
-                let trap = Process.trap(&task.frame, esr: exit, isChild: task.process.pid != root + 1)
+                var userTicks: UInt64?
+                let exit = SMP.userCount == 1 ? unsafe run_user(&task.frame) :
+                    runRound(&task, userTicks: &userTicks, rotate: &rotate)
                 since = clock_ticks()
-                task.processUsage.user &+= since &- before
-                task.threadUsage.user &+= since &- before
+                let elapsed = since &- before
+                let user = min(userTicks ?? elapsed, elapsed)
+                task.processUsage.user &+= user
+                task.threadUsage.user &+= user
+                task.processUsage.system &+= elapsed - user
+                task.threadUsage.system &+= elapsed - user
+                let trap = Process.trap(&task.frame, esr: exit, isChild: task.process.pid != root + 1)
                 switch trap {
                 case .syscall: break
                 #if ABI_OBSERVE
