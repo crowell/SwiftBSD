@@ -273,7 +273,12 @@ COW pages, an inherited stack page, unmapped second pages and file-backed
 MAP_SHARED mappings exercise the fallback. The stack test also verifies that
 MAP_FIXED cannot overlay the reserved main stack. Use the package kernel to
 require the shared-file case; the small base kernel does not implement file
-mmap.
+mmap. Before the timed runs, the probe checks a sole CPU0 clock burst, then
+fork, COW and EFAULT transitions. With four guest CPUs, a single pinned
+worker must also report repeated CPU0 fast calls; other syscalls still use
+the direct path. Each child records the interval covering its tight syscall
+loop; the runner reports the span and the interval when every worker was
+active together, separate from setup and wait overhead.
 
 ```sh
 python3 -B Tools/abi/smp_syscalls.py --arch arm64 --cpus 1 4 --require-fast --fetch

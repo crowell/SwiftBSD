@@ -1467,6 +1467,9 @@ struct Scheduler {
         let primary = task.cpu.affinity.trailingZeroBitCount
         let solo = task.cpu.retryFault || hasRealtime || task.traced ||
             task.lendingVM || task.borrowedVM != nil
+        if solo || task.peers != 0 || task.traceMask != nil || task.process.signals.ready {
+            task.cpu.clockBurst = 0
+        }
         // A worker fault needs the process's own mappings for one
         // serial retry. Give the other faulting workers a turn before
         // this thread can consume a whole slice on the boot CPU.
@@ -1514,7 +1517,7 @@ struct Scheduler {
                 if spare == 0 { break }
             }
         }
-        if mask == 1 { return unsafe run_user(&task.frame) }
+        if mask == 1 && task.cpu.clockBurst < 2 { return unsafe run_user(&task.frame) }
         var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
         #if ABI_OBSERVE
         let batch: UInt64 = 0 // every syscall must enter the ABI recorder
@@ -1710,6 +1713,9 @@ struct Scheduler {
                 task.complete(result, r)
             }
             if task.extended.deferredClear && !task.extended.clear() { task.process.signals.post(11) }
+            if task.process.signals.ready || task.traced || task.traceMask != nil || task.retry {
+                task.cpu.clockBurst = 0
+            }
             if !task.retry && !task.debug.resumeEntry {
                 // A blocked syscall can finish through several wake paths.
                 // Observe it once here, with its final user return frame.
@@ -1779,6 +1785,7 @@ struct Scheduler {
                 case .indirect(let number): trace.indirect(number)
                 #endif
                 case .preempt:
+                    task.cpu.clockBurst = 0
                     unsafe TopMemory.events.interrupts &+= 1
                     if task.process.resources.scheduling.kind == .roundRobin { task.realtimeOrder = 0 }
                     task.process.resources.sample(task.frame.pc)
@@ -1786,6 +1793,7 @@ struct Scheduler {
                     if aio.pending { aio.service(limit: task.process.resources.lockLimit); wakeIO() }
                     return
                 case .retry:
+                    task.cpu.clockBurst = 0
                     unsafe TopMemory.events.traps &+= 1
                     unsafe TopMemory.events.faults &+= 1
                     task.threadUsage.faults &+= 1
@@ -1794,6 +1802,7 @@ struct Scheduler {
                     // Retry the store without rotating the entire run queue.
                     continue
                 case .signal(let signal, let code, let address):
+                    task.cpu.clockBurst = 0
                     unsafe TopMemory.events.traps &+= 1
                     if signal == 5 && code == 2 {
                         // A debugger step is complete. A later PT_CONTINUE
@@ -1842,6 +1851,8 @@ struct Scheduler {
             }
             task.retry = false
             let r = task.frame
+            let previousClockBurst = task.cpu.clockBurst
+            task.cpu.clockBurst = 0
             #if ABI_OBSERVE
             if !retrying { trace.enter(r, root: task.process.uid == 0) }
             #endif
@@ -2473,6 +2484,13 @@ struct Scheduler {
             if case .error(let code) = result { task.process.info.observe(r.x8, code) }
             #endif
             task.complete(result, r)
+            if r.x8 == 234 && r.x0 & 0xffff_ffff == 4 && r.x1 != 0,
+               case .value(0) = result, !task.traced, task.traceMask == nil,
+               task.peers == 0, !hasRealtime, !task.lendingVM, task.borrowedVM == nil,
+               UserSpace.workerCanWriteTimespec(activeSlot, stackBytes: task.process.memory.stack,
+                                                at: r.x1) {
+                task.cpu.clockBurst = min(2, previousClockBurst + 1)
+            }
             if r.x8 == 327 || r.x8 == 329, case .value = result {
                 task.realtimeOrder = 0
                 if task.process.resources.scheduling.realtime { hasRealtime = true }

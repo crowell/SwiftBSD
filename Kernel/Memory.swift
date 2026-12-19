@@ -1061,26 +1061,42 @@ enum UserSpace {
         return physical
     }
 
-    static func workerWriteTimespec(_ index: Int, stackBytes: UInt64, at address: UInt64,
-                                    seconds: UInt64, nanos: UInt64) -> Bool {
+    private static func workerTimespecFrames(_ index: Int, stackBytes: UInt64,
+                                             at address: UInt64) -> (UInt64, UInt64?)? {
         // Restrict workers to the permanently allocated lower leaf tables.
         // Sparse, high, guard and unmapped ranges use the BSP's fault path.
         guard index >= 0 && index < pidMax, address >= AnonymousMemory.lowerBound,
-              address < stackTop && 16 <= stackTop - address else { return false }
+              address < stackTop && 16 <= stackTop - address else { return nil }
         guard stackBytes >= UInt64(InitialStack.maximumBytes),
               stackBytes <= ProcessResources.maximumStack,
-              stackBytes <= stackTop - trampoline else { return false }
+              stackBytes <= stackTop - trampoline else { return nil }
         let stack = address >= stackTop - stackBytes
         let table = base(index)
         let first = Int(min(16, page - (address & mask)))
-        guard let physical = workerWritableFrame(table, address, stack: stack) else { return false }
+        guard let physical = workerWritableFrame(table, address, stack: stack) else { return nil }
         let second: UInt64?
         if first < 16 {
             // Validate the second page before writing any byte to the first.
             guard let next = workerWritableFrame(table, address + UInt64(first), stack: stack)
-            else { return false }
+            else { return nil }
             second = next
         } else { second = nil }
+        return (physical, second)
+    }
+
+    // The boot CPU can retain a private-output hint after a successful
+    // clock_getres. Recheck on every worker call because fork, COW, mmap and
+    // faults can change the page between scheduling rounds.
+    static func workerCanWriteTimespec(_ index: Int, stackBytes: UInt64,
+                                       at address: UInt64) -> Bool {
+        workerTimespecFrames(index, stackBytes: stackBytes, at: address) != nil
+    }
+
+    static func workerWriteTimespec(_ index: Int, stackBytes: UInt64, at address: UInt64,
+                                    seconds: UInt64, nanos: UInt64) -> Bool {
+        guard let (physical, second) = workerTimespecFrames(index, stackBytes: stackBytes,
+                                                             at: address) else { return false }
+        let first = Int(min(16, page - (address & mask)))
         func copy(_ pa: UInt64, offset: Int, count: Int, start: Int) {
             RAM.edit(pa + UInt64(offset), count) { output in
                 for i in 0..<count {

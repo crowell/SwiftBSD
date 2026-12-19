@@ -40,6 +40,19 @@ struct sample {
     uint64_t usec;
 };
 
+struct interval {
+    uint64_t start, end;
+    int id;
+};
+
+static uint64_t
+microseconds(void)
+{
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
+}
+
 static void
 sample(struct sample *s)
 {
@@ -60,17 +73,15 @@ sample(struct sample *s)
 
 static void
 worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
-    char *stack_cow)
+    char *stack_cow, int report)
 {
     cpuset_t set, got;
-    char token;
+    char token = 0;
     CPU_ZERO(&set);
     CPU_SET(id, &set);
     CHECK(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(set), &set) == 0);
     CHECK(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, sizeof(got), &got) == 0);
     CHECK(CPU_CMP(&set, &got) == 0);
-    CHECK(write(ready, "r", 1) == 1);
-    CHECK(read(gate, &token, 1) == 0);
     uid_t real_uid = (uid_t)(1100 + id), effective_uid = (uid_t)(2100 + id);
     gid_t real_gid = (gid_t)(3100 + id), effective_gid = (gid_t)(4100 + id);
     char *cross = NULL;
@@ -166,6 +177,11 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
         puts("main-stack fork copyout verified");
     }
     int iterations = mode >= 5 ? RES_ITERATIONS : mode >= 3 ? ITERATIONS / 2 : ITERATIONS;
+    // All workers finish setup before the parent releases this gate. The
+    // measured loop excludes COW, file-mapping and process-start overhead.
+    CHECK(write(ready, "r", 1) == 1);
+    CHECK(read(gate, &token, 1) == 0);
+    struct interval interval = { .start = microseconds(), .id = id };
     for (int i = 0; i < iterations; i++) {
         errno = EBUSY;
         if (mode >= 5) {
@@ -191,6 +207,9 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
         CHECK(errno == EBUSY);
         if (mode == 2 && i % 256 == 0) CHECK(write(sink, &token, 1) == 1);
     }
+    interval.end = microseconds();
+    CHECK(interval.end > interval.start);
+    CHECK(write(report, &interval, sizeof(interval)) == sizeof(interval));
     if (mode == 2) CHECK(close(sink) == 0);
     if (mode >= 5 && mode < 7) CHECK(munmap(output, 4096) == 0);
     if (cross != NULL) CHECK(munmap(cross, 8192) == 0);
@@ -200,7 +219,7 @@ worker(int id, int gate, int ready, pid_t parent, int mode, char *cow,
 static void
 run(int count, int mode)
 {
-    int gate[2], ready[2], status;
+    int gate[2], ready[2], reports[2], status;
     pid_t children[4], parent = getpid();
     struct sample a, b;
     char *cow = NULL;
@@ -216,17 +235,17 @@ run(int count, int mode)
         memset(cow, 0x5a, 8192);
     }
     uint64_t system = 0;
-    char token;
-    CHECK(pipe(gate) == 0 && pipe(ready) == 0);
+    char token = 0;
+    CHECK(pipe(gate) == 0 && pipe(ready) == 0 && pipe(reports) == 0);
     for (int i = 0; i < count; i++) {
         children[i] = fork();
         CHECK(children[i] >= 0);
         if (children[i] == 0) {
-            CHECK(close(gate[1]) == 0 && close(ready[0]) == 0);
-            worker(i, gate[0], ready[1], parent, mode, cow, stack_cow);
+            CHECK(close(gate[1]) == 0 && close(ready[0]) == 0 && close(reports[0]) == 0);
+            worker(i, gate[0], ready[1], parent, mode, cow, stack_cow, reports[1]);
         }
     }
-    CHECK(close(gate[0]) == 0 && close(ready[1]) == 0);
+    CHECK(close(gate[0]) == 0 && close(ready[1]) == 0 && close(reports[1]) == 0);
     for (int i = 0; i < count; i++) CHECK(read(ready[0], &token, 1) == 1);
     CHECK(close(ready[0]) == 0);
     sample(&a);
@@ -238,6 +257,19 @@ run(int count, int mode)
         system += ru.ru_stime.tv_sec * 1000000ULL + ru.ru_stime.tv_usec;
     }
     sample(&b);
+    uint64_t first = UINT64_MAX, last = 0, overlap_start = 0, overlap_end = UINT64_MAX;
+    int seen = 0;
+    for (int i = 0; i < count; i++) {
+        struct interval interval;
+        CHECK(read(reports[0], &interval, sizeof(interval)) == sizeof(interval));
+        CHECK(interval.id >= 0 && interval.id < count && !(seen & (1 << interval.id)));
+        seen |= 1 << interval.id;
+        first = interval.start < first ? interval.start : first;
+        last = interval.end > last ? interval.end : last;
+        overlap_start = interval.start > overlap_start ? interval.start : overlap_start;
+        overlap_end = interval.end < overlap_end ? interval.end : overlap_end;
+    }
+    CHECK(close(reports[0]) == 0 && seen == (1 << count) - 1 && last > first);
     if (cow != NULL) {
         for (int i = 0; i < 16; i++) CHECK(cow[i] == (char)0x5a);
         for (int i = 4096 - 8; i < 4096 + 8; i++) CHECK(cow[i] == (char)0x5a);
@@ -247,6 +279,9 @@ run(int count, int mode)
         for (int i = 0; i < 16; i++) CHECK(stack_cow[i] == (char)0x5a);
     }
     CHECK(b.usec > a.usec);
+    printf("worker intervals mode=%d workers=%d loop-span-us=%ju overlap-us=%ju\n",
+        mode, count, (uintmax_t)(last - first),
+        (uintmax_t)(overlap_end > overlap_start ? overlap_end - overlap_start : 0));
     printf("syscall SMP variant=%s workers=%d calls=%d wall-us=%ju system-us=%ju\n",
         mode == 0 ? "direct" : mode == 1 ? "indirect" :
         mode == 2 ? "mixed" : mode == 3 ? "cred-direct" : mode == 4 ? "cred-indirect" :
@@ -279,6 +314,41 @@ run(int count, int mode)
     }
 }
 
+static void
+clock_burst_transitions(void)
+{
+    uint64_t before[4], after[4];
+    size_t size = sizeof(before);
+    int private_counter = sysctlbyname("kern.swiftbsd.smp_fastcalls", before, &size, NULL, 0) == 0;
+    CHECK((private_counter && size == sizeof(uint64_t) * cpus) ||
+        (!private_counter && errno == ENOENT));
+    struct timespec result;
+    for (int i = 0; i < 64; i++) CHECK(clock_getres(CLOCK_MONOTONIC, &result) == 0);
+    result.tv_sec = 0x5a5a5a5a;
+    result.tv_nsec = 0x5a5a5a5a;
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(clock_getres(CLOCK_MONOTONIC, &result) == 0);
+        CHECK(result.tv_sec == 0 && result.tv_nsec > 0);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(result.tv_sec == 0x5a5a5a5a && result.tv_nsec == 0x5a5a5a5a);
+    for (int i = 0; i < 32; i++) CHECK(clock_getres(CLOCK_MONOTONIC, &result) == 0);
+    errno = 0;
+    CHECK(clock_getres(CLOCK_MONOTONIC, (struct timespec *)(uintptr_t)1) == -1 && errno == EFAULT);
+    CHECK(clock_getres(CLOCK_MONOTONIC, &result) == 0);
+    if (private_counter) {
+        size = sizeof(after);
+        CHECK(sysctlbyname("kern.swiftbsd.smp_fastcalls", after, &size, NULL, 0) == 0);
+        CHECK(size == sizeof(uint64_t) * cpus);
+        if (cpus > 1) CHECK(after[0] >= before[0] + 75);
+    }
+    puts("clock-burst fork/COW/EFAULT transitions verified");
+}
+
 int
 main(void)
 {
@@ -290,6 +360,7 @@ main(void)
     len = 2;
     CHECK(sysctlnametomib("kern.cp_time", total_mib, &len) == 0 && len == 2);
     printf("syscall SMP cpus=%d\n", cpus);
+    clock_burst_transitions();
     for (int mode = 0; mode <= 8; mode++) {
         run(1, mode);
         if (cpus >= 2) run(2, mode);

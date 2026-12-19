@@ -31,6 +31,8 @@ def report(log, cpus, require_fast=False, require_shared=False):
     text = log.read_text(errors="replace").replace("\r", "")
     if f"syscall SMP cpus={cpus}\n" not in text or "syscall SMP probe passed\n" not in text:
         raise ValueError(f"incomplete syscall SMP result in {log}")
+    if text.count("clock-burst fork/COW/EFAULT transitions verified") != 1:
+        raise ValueError(f"clock-burst transition check did not complete in {log}")
     cases = 4 * sum(n for n in (1, 2, 4) if n <= cpus)
     partial = text.count("missing-page-partial=1")
     intact = text.count("missing-page-partial=0")
@@ -50,7 +52,9 @@ def report(log, cpus, require_fast=False, require_shared=False):
     print(f"{log.name}: missing-second-page partial writes={partial}", flush=True)
     rows = re.findall(r"^syscall SMP variant=(direct|indirect|mixed|cred-direct|cred-indirect|res-direct|res-indirect|res-stack-direct|res-stack-indirect) workers=(\d+) calls=(\d+) wall-us=(\d+) system-us=(\d+)$",
                       text, re.M)
-    expected = [(variant, n) for variant in ("direct", "indirect", "mixed", "cred-direct", "cred-indirect", "res-direct", "res-indirect", "res-stack-direct", "res-stack-indirect")
+    variants = ("direct", "indirect", "mixed", "cred-direct", "cred-indirect",
+                "res-direct", "res-indirect", "res-stack-direct", "res-stack-indirect")
+    expected = [(variant, n) for variant in variants
                 for n in (1, 2, 4) if n <= cpus]
     if [(r[0], int(r[1])) for r in rows] != expected:
         raise ValueError(f"incorrect worker counts in {log}")
@@ -69,6 +73,16 @@ def report(log, cpus, require_fast=False, require_shared=False):
         variant = re.search(r"variant=([^ ]+)", section[position]).group(1)
         count = int(re.search(r"workers=(\d+)", section[position]).group(1))
         calls = int(re.search(r"calls=(\d+)", section[position]).group(1))
+        interval = re.fullmatch(r"worker intervals mode=(\d+) workers=(\d+) loop-span-us=(\d+) overlap-us=(\d+)",
+                                section[position - 1]) if position else None
+        if not interval or int(interval[1]) != variants.index(variant) or \
+                int(interval[2]) != count or int(interval[3]) < int(interval[4]) or \
+                int(interval[3]) <= 0:
+            raise ValueError(f"invalid worker overlap interval in {log}")
+        if require_fast and variant.startswith("res-") and count >= 4 and int(interval[4]) == 0:
+            raise ValueError(f"clock-copyout workers did not overlap in {log}")
+        print(f"{log.name}: {variant} workers={count} loop-span={int(interval[3])/1e6:.3f}s "
+              f"all-worker-overlap={int(interval[4])/1e6:.3f}s", flush=True)
         ticks = []
         for i in range(cpus + 1):
             match = re.fullmatch(r"ticks (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)", section[position + i + 1])
@@ -90,6 +104,9 @@ def report(log, cpus, require_fast=False, require_shared=False):
             if require_fast and variant.startswith("res-stack-") and count >= 4 and \
                     min(values) * 4 < (calls // count) * 3:
                 raise ValueError(f"main-stack clock_getres did not repeatedly copy out on every CPU in {log}")
+            if require_fast and variant.startswith("res-") and count == 1 and cpus > 1 and \
+                    values[0] * 4 < (calls // count) * 3:
+                raise ValueError(f"single-worker clock_getres did not batch on CPU0 in {log}")
             print(f"{log.name}: per-core fastcalls {values}", flush=True)
         elif require_fast:
             raise ValueError(f"missing per-core fast-call counts in {log}")
