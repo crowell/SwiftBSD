@@ -37,22 +37,24 @@ for i in 1 2 3 4; do python3.12 -c 'sum(i*i for i in range(100000000))' & done
 wait
 ```
 
-The bootstrap CPU still owns mutable kernel state. It handles native
-filesystem and device calls, VM mapping changes, and other calls after the
-other CPUs return. During bounded rounds, workers can answer selected
-process-local calls and read immutable base-image files into private pages.
-General concurrent kernel execution remains incomplete. A single busy
-process or an operation such as `pkg update` can still spend most of its
-time on CPU 0.
+Ordinary syscalls run on the CPU that took the trap. CPU 0 still schedules
+each user round and waits for all workers to return before handing the
+dispatcher to one CPU at a time under Giant. Workers can also answer
+selected process-local calls and read immutable base-image files during
+a round. A single busy process or an operation such as `pkg update` can
+still spend most of its time on CPU 0. See the [SMP plan](Docs/SMP.md)
+for the remaining scheduling and concurrency work.
+
 The scheduler keeps real-time and traced tasks on a serial path. A worker
 that cannot fit its sparse mappings in the temporary page tables runs on
 its next ordinary turn. ARM64 uses PSCI on QEMU virt.
 amd64 currently requires QEMU TCG with firmware CPU discovery and working
 local APIC timers. Guests without secondary timer support expose one user CPU.
 
-`make check-smp` runs a pinned pthread workload and the normal thread
-suite on both architectures. Use `SMP_CPUS=1` or `SMP_CPUS=2` to compare
-against the four-CPU default for this test. See the [reference tests](Tools/abi/README.md)
+`make check-smp` runs a pinned pthread workload, mutable file and pipe
+I/O and the normal thread suite on both architectures. Use `SMP_CPUS=1`
+or `SMP_CPUS=2` to compare against the four-CPU default for this test.
+See the [reference tests](Tools/abi/README.md)
 to run the identical workload under FreeBSD. The separate
 [process benchmark](Tools/abi/smp_processes.py) compares pinned and unpinned
 forked workers on two and four CPUs. It checks private memory, elapsed
