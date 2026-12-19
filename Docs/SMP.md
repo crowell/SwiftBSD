@@ -18,8 +18,8 @@ kernel concurrency.
 
 ## Current implementation
 
-2A, 2B and 2D are in place. The boot CPU still owns the ordinary dispatcher.
-The next implementation step is 2C. Keep the join as the lifetime boundary.
+2A through 2D are in place. The boot CPU still owns the ordinary dispatcher.
+The next implementation step is 2E. Keep the join as the lifetime boundary.
 
 ## FreeBSD 15.2 reference
 
@@ -119,14 +119,44 @@ architecture. Repeat with one CPU to check the uncontended case.
 
 ### 2C. CPU-local address spaces
 
-Replace the global active supervisor alias in UserSpace.activate/read/write
-with a context for the caller. Cover sparse mappings, fault handling, COW,
-frame ownership and instruction cache synchronization. arm64 currently
-restores TTBR0 before Swift resumes. amd64 retains the worker CR3 until
-smp_user_finish. Define the same lifetime on both architectures. Track
-active CPUs per VM. Quiesce affected CPUs or acknowledge TLB shootdowns before
-reusing frames or moving mapped file views, even while other CPUs run user
-code. Test identical VAs with different data, fork, remap, exit and slot reuse.
+[UserSpace](../Kernel/Memory.swift) reads TTBR0_EL1 or CR3 to locate the
+executing CPU's user leaf tables, supervisor alias and arm64 guard bitmap.
+The boot root serves the selected dispatcher's VM on CPU 0. The other
+CPUs and CPU 0 when running an independent process use private upper
+tables. Each window retains the kernel and device mappings. Threads sharing
+a VM share the same leaf tables. Each window maps the full package guest
+sparse range in both views. The four private directory banks use 2.125 MiB
+of previously reserved RAM in the package profile.
+
+The dispatcher prepares inactive windows under Giant. Each worker installs
+its root before entering user mode and retains it through trap returns
+and Swift handling. It restores the idle root and invalidates local
+translations before publishing its result. arm64 also synchronizes the
+instruction cache. A CPU acquiring Giant after a different CPU invalidates
+its local translations before touching the boot alias.
+
+A VM's active CPU mask records reservations from departure through join,
+including siblings and borrowers. During that interval the dispatcher
+may use only the existing bounded worker operations. VM writers wait for
+**all** participants to quiesce. This protects frame reuse, copy-on-write,
+file view relocation and changes to executable mappings. The scheduler
+checks reservations before granting kernel entry. VM slot allocation and
+teardown also check that the target's mask is empty. Sparse changes update
+all referencing windows. Teardown disconnects borrowed table frames from
+cached roots before returning them to the allocator.
+
+The global join is conservative. Before removing it, provide an independent
+quiescence or acknowledged invalidation protocol for every affected VM,
+including all aliases of a shared file. Never wait in Giant for a worker
+that needs Giant to finish.
+
+[MemoryChecks.swift](../Tests/MemoryChecks.swift) makes a second CPU wait
+to split a live COW mapping. It checks that the writer retried, then
+reads the replacement through CPU 0's unchanged root. Other cases write,
+unmap and remap the same VA in separate processes, rotate the readers,
+check a shared VM mask, then destroy and reuse the same slots. The package
+case also populates 24 distinct GiB regions and uses the last process slot.
+Each iteration checks that the free frame count returns to its initial value.
 
 ### 2E. One syscall path
 
@@ -167,6 +197,63 @@ ownership and narrower locks, then require overlapping handler intervals
 outside lock waits on different CPUs. Validate with pkg, parallel builds and
 desktop responsiveness after that gate. A single runnable thread cannot
 consume four CPUs at once. Keep benchmark images disposable.
+
+## Reproducing the 2D and 2C checks
+
+Run the TCG tests on both architectures. Add `--fetch` on the first
+reference run if the FreeBSD mini-memstick is absent.
+
+```sh
+for n in 1 2 4; do
+    make check-smp check-vm-smp check-vm-smp-packages SMP_CPUS="$n" || exit 1
+done
+for arch in arm64 amd64; do
+    python3 -B Tools/abi/smp_processes.py --arch "$arch" --accel tcg --cpus 1 2 4 || exit 1
+done
+```
+
+On Apple silicon, run the same probes with GICv3 and VirtIO RNG.
+Use a separate output directory to keep the TCG measurements.
+
+```sh
+for n in 1 2 4; do
+    make check-smp-hvf SMP_CPUS="$n" || exit 1
+done
+python3 -B Tools/abi/smp_processes.py --arch arm64 --accel hvf --cpus 1 2 4 \
+    --log-dir .build/smp-hvf
+```
+
+With the kernel at 35a11c7, the thread lifetime and pthread probes,
+ordinary VM checks and package VM checks passed on arm64 TCG, amd64 TCG
+and arm64 HVF with 1, 2 and 4 CPUs. Each VM check also ran two FreeBSD
+programs after the memory tests. The package test exercises the desktop
+memory layout without attaching a data disk or starting Xfce.
+
+The [fork probe](../Tests/smp-processes.c) ran on both SwiftBSD and
+FreeBSD 15.2-RELEASE GENERIC. The runner used the same probe binary,
+2 GiB RAM, CPU count, CPU model flags and accelerator within each pair.
+Boot devices and machine configurations differ. All pinned workers stayed
+on their CPUs. Both pinned and unpinned cases passed the private-page
+and overlapping user execution checks.
+
+Elapsed milliseconds for a fixed amount of work split across one pinned
+process per vCPU, one sample per cell, lower is better.
+
+| Guest | 1 CPU | 2 CPUs | 4 CPUs |
+| --- | ---: | ---: | ---: |
+| arm64 HVF SwiftBSD | 130.3 | 67.8 | 38.6 |
+| arm64 HVF FreeBSD | 155.6 | 79.9 | 40.2 |
+| arm64 TCG SwiftBSD | 1363.1 | 786.0 | 539.3 |
+| arm64 TCG FreeBSD | 1273.5 | 679.7 | 362.2 |
+| amd64 TCG SwiftBSD | 3461.0 | 1672.5 | 861.4 |
+| amd64 TCG FreeBSD | 3590.1 | 1697.8 | 895.3 |
+
+The TCG sweep overlapped other host work, including a kernel build.
+Repeating the four-CPU arm64 TCG pair without a concurrent build gave
+353.1 ms on SwiftBSD and 343.0 ms on FreeBSD. Treat these short runs as
+correctness and scaling checks. They measure user work with COW faults
+and preemption. They do not measure parallel execution of the ordinary
+syscall dispatcher or establish a performance win.
 
 ## Reproducing the 2A and 2B checks
 
