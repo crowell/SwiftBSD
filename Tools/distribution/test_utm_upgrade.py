@@ -101,6 +101,41 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.upgrade.call_args.args[0].min_disk_gib, 12)
         self.assertEqual(self.other.read_bytes(), self.initial[self.disk.name])
 
+    def test_tagged_upgrade_keeps_older_backup_and_checks_switch_order(self):
+        tool.switch(self.bundle, app=self.app)
+        subprocess.run(["qemu-img", "resize", "-q", "-f", "qcow2", self.disk, "4M"], check=True)
+        prior = self.contents()
+        tag = "startx1"
+        tagged = self.root / "Console.utm.console-upgrade-startx1" / "alternate.qcow2"
+        with mock.patch.object(self, "archive", tagged.parent):
+            tool.switch(self.bundle, app=self.app, backup_tag=tag)
+        latest = self.contents()
+        self.assertNotEqual(prior, latest)
+        self.assertEqual(self.other.read_bytes(), self.initial[self.disk.name])
+        self.assertEqual(tagged.read_bytes(), prior[self.disk.name])
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            tool.switch(self.bundle, app=self.app, backup_tag=tag)
+        with self.assertRaisesRegex(ValueError, "VM changed"):
+            tool.switch(self.bundle, restore=True)
+        self.assertEqual(self.contents(), latest)
+        tool.switch(self.bundle, restore=True, backup_tag=tag)
+        self.assertEqual(self.contents(), prior)
+        tool.switch(self.bundle, restore=True)
+        self.assertEqual(self.contents(), self.initial)
+        with self.assertRaisesRegex(ValueError, "VM changed"):
+            tool.switch(self.bundle, backup_tag=tag)
+        tool.switch(self.bundle)
+        self.assertEqual(self.contents(), prior)
+        tool.switch(self.bundle, backup_tag=tag)
+        self.assertEqual(self.contents(), latest)
+
+    def test_invalid_backup_tags_leave_the_vm_alone(self):
+        for tag in ("", ".", "..", "/tmp", "../disk", "x.y", "-a", "a\n", "ß", "A", "a" * 33):
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "backup-tag"):
+                tool.switch(self.bundle, app=self.app, backup_tag=tag)
+        self.upgrade.assert_not_called()
+        self.assertEqual(self.contents(), self.initial)
+
     def test_failure_before_publish_and_retry_after_failed_exchange(self):
         with mock.patch.object(tool.console, "upgrade", side_effect=RuntimeError("login failed")):
             with self.assertRaisesRegex(RuntimeError, "login failed"):

@@ -5,6 +5,9 @@ Use only a trusted, fully stopped console with no snapshots. Quit UTM first.
 Only the system disk is exchanged. Networking, VM identity, settings and
 firmware stay in place. Keep the sibling .utm.console-upgrade directory.
 The two disk versions retain separate changes after the first switch.
+For another upgrade, add --backup-tag startx1 to all three commands. This
+keeps the previous backup and creates .utm.console-upgrade-startx1 beside
+the VM. Restore in reverse upgrade order and resume in upgrade order.
 
   python3 -B Tools/distribution/utm_upgrade.py SwiftBSD.utm --app BOOTX64.EFI --manifest native-login.bin --fetch
   python3 -B Tools/distribution/utm_upgrade.py SwiftBSD.utm --restore
@@ -18,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -58,7 +62,7 @@ def prepare(bundle, archive, profile, before, app, manifest, previous_app, fetch
 
 
 def switch(bundle, *, app=None, manifest=console.MANIFEST, previous_app=None,
-           fetch=False, restore=False, expect_uuid=None, min_disk_gib=None):
+           fetch=False, restore=False, expect_uuid=None, min_disk_gib=None, backup_tag=None):
     profiles.require_quit()
     bundle = bundle.expanduser().absolute()
     if bundle.suffix.lower() != ".utm" or any(p.suffix.lower() == ".utm" for p in bundle.resolve().parents):
@@ -67,8 +71,13 @@ def switch(bundle, *, app=None, manifest=console.MANIFEST, previous_app=None,
         raise ValueError("Choose an upgrade or a restore")
     if min_disk_gib is not None and not app:
         raise ValueError("--min-disk-gib requires --app")
+    suffix = ".console-upgrade"
+    if backup_tag is not None:
+        if not isinstance(backup_tag, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", backup_tag):
+            raise ValueError("Invalid --backup-tag. Use a name like startx1.")
+        suffix += "-" + backup_tag
     profiles.directory(bundle)
-    archive = bundle.with_name(bundle.name + ".console-upgrade")
+    archive = bundle.with_name(bundle.name + suffix)
     fd = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -125,6 +134,8 @@ def main():
     parser.add_argument("--previous-app", type=Path, help="prior trusted EFI for a custom build")
     parser.add_argument("--min-disk-gib", type=int,
                         help="with --app, expand a smaller UFS copy to this size (4–64 GiB)")
+    parser.add_argument("--backup-tag",
+                        help="name this upgrade and use the same name for --restore and --resume")
     parser.add_argument("--fetch", action="store_true", help="download missing pinned FreeBSD helper media")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--app", type=Path, help="prepare and select a copy with this console EFI")
@@ -134,7 +145,7 @@ def main():
     try:
         switch(args.bundle, app=args.app, manifest=args.manifest, previous_app=args.previous_app,
                fetch=args.fetch, restore=args.restore, expect_uuid=args.expect_uuid,
-               min_disk_gib=args.min_disk_gib)
+               min_disk_gib=args.min_disk_gib, backup_tag=args.backup_tag)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))
     print(f"Selected the {'original' if args.restore else 'upgraded'} disk. Open {args.bundle} in UTM when ready.")
