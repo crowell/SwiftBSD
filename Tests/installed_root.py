@@ -70,6 +70,21 @@ def temporary_file(check, token):
     check(f"/bin/rm {path} && echo removed", "removed")
 
 
+def link_checks(check, token, cold):
+    folder = f"/root/links-{token}"
+    if not cold:
+        check(f"/bin/mkdir {folder} && (cd {folder} && /bin/mkdir sub && echo {token} > original "
+              "&& /bin/ln original staged && echo replaced > sub/published "
+              "&& /bin/mv -f staged sub/published && echo linked)", "linked")
+        # The relative target is dangling until the symlink moves into sub.
+        check(f"(cd {folder} && /bin/ln -s ../original draft && /bin/mv draft sub/symbolic "
+              "&& /bin/ln -s absent dangling && /bin/rm dangling && echo moved)", "moved")
+    # An EXDEV copy-and-delete fallback would lose the original inode.
+    check(f"(cd {folder} && test original -ef sub/published && test ! -e staged "
+          "&& test ! -L draft && test ! -L dangling && /usr/bin/readlink sub/symbolic "
+          f"&& /bin/cat sub/symbolic)", f"../original\n{token}")
+
+
 def swiftbsd(command, log, args, token, *, cold):
     """Log in over serial, requiring output lines distinct from echoed commands."""
     machine = b"SwiftBSD | ARM64 |" if args.arch == "arm64" else b"SwiftBSD | x86_64 |"
@@ -139,6 +154,8 @@ def swiftbsd(command, log, args, token, *, cold):
                 check(f"/usr/bin/stat -f '%Lp %m' {created}", "751 1700000000")
                 if not cold:
                     temporary_file(check, token)
+            if args.links:
+                link_checks(check, token, cold)
             if args.indirect:
                 # Sixteen 64 KiB writes cross the direct-pointer range even
                 # at the largest UFS2 block size. Place nonzero markers at
@@ -240,6 +257,17 @@ test "$attributes" = '751 1700000000'
 """
     if args.indirect:
         script += f"cmp /tmp/bulk /mnt/root/bulk-{token}\n"
+    if args.links:
+        script += f"""
+(
+    cd /mnt/root/links-{token}
+    test original -ef sub/published
+    test "$(stat -f %l original)" = 2
+    test "$(readlink sub/symbolic)" = ../original
+    cmp /tmp/existing sub/symbolic
+    test ! -e staged && test ! -L draft && test ! -L dangling
+)
+"""
     if args.directories:
         script += f"""
 cmp /tmp/existing /mnt/root/dir-{token}/final
@@ -279,6 +307,8 @@ def main():
                         help="write and verify a 1 MiB file crossing the UFS2 direct block limit")
     parser.add_argument("--directories", action="store_true",
                         help="exercise native directory operations and verify their contents after reboot")
+    parser.add_argument("--links", action="store_true",
+                        help="verify native hard links, symlinks and cross-directory replacement after reboot")
     parser.add_argument("--metadata", action="store_true",
                         help="verify chmod and touch after reboot and from FreeBSD, plus large /tmp writes and truncation")
     parser.add_argument("--fetch", action="store_true", help="fetch pinned FreeBSD media if missing")
