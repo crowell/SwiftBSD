@@ -2099,6 +2099,44 @@ struct FSTests {
         let url = URL(fileURLWithPath: CommandLine.arguments[2])
         Platform.base = try Data(contentsOf: url, options: .alwaysMapped)
         precondition(BaseImage.active && BaseImage.count > 30_000)
+        // The ordinary fstat serializer and the BSP's AP snapshot must
+        // produce identical FreeBSD stat bytes. Exercise distinct base-image
+        // metadata, a rights reduction, and reuse of the same descriptor.
+        func checkStatSnapshot(_ fd: UInt64) -> [UInt8] {
+            precondition(call(551, fd, 4000, uid: 0) == .value(0))
+            guard let frozen = fs.workerFstat(fd) else {
+                preconditionFailure("regular base file needs a stat snapshot")
+            }
+            let bytes = Array(UserSpace.memory[4000..<4224])
+            for i in 0..<224 { precondition(frozen.bytes[i] == bytes[i]) }
+            return bytes
+        }
+        guard case .value(let statFD) = call(5, path("/rescue/sh"), uid: 0) else {
+            preconditionFailure("base executable open failed")
+        }
+        let executableStat = checkStatSnapshot(statFD)
+        precondition(UserSpace.write(3000, 16) {
+            $0.put(0, (1 << 57) | 0x80000)
+            $0.put(8, 1 << 58)
+        })
+        func restrictStat() -> ResultCode {
+            fs.capabilityCall(.init(x0: statFD, x1: 3000, x2: 0, x3: 0,
+                                    x4: 0, x5: 0, x8: 533))
+        }
+        precondition(restrictStat() == .value(0))
+        _ = checkStatSnapshot(statFD)
+        precondition(UserSpace.write(3000, 16) {
+            $0.put(0, 1 << 57)
+            $0.put(8, 1 << 58)
+        })
+        precondition(restrictStat() == .value(0))
+        precondition(fs.workerFstat(statFD) == nil)
+        precondition(fs.capability(statFD)?.allows(0x80000) == false)
+        precondition(call(6, statFD, uid: 0) == .value(0))
+        precondition(call(5, path("/etc/passwd"), uid: 0) == .value(statFD))
+        let passwdStat = checkStatSnapshot(statFD)
+        precondition(passwdStat != executableStat)
+        precondition(call(6, statFD, uid: 0) == .value(0))
         precondition(call(161, path("/rescue/sh"), 512, uid: 0) == .value(0))
         precondition(call(161, path("/rescue/echo"), 640, uid: 0) == .value(0))
         precondition(UserSpace.memory[512..<540] == UserSpace.memory[640..<668])

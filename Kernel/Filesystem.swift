@@ -1412,6 +1412,148 @@ struct Filesystem {
                 data.put(128, ioSize, width: 4)
             } ? .value(0) : .error(14)
         }
+
+        // Collect every vnode/UFS value before borrowing a user copyout
+        // buffer. The resulting encoder touches only its own scalar fields.
+        struct StatFields {
+            let kind: UInt8 // 1: jail, 2: event, 0: ordinary
+            let deviceID, inode, links, mode, uid, gid, rdev: UInt64
+            let length, blocks, ioSize: UInt64
+            let info: BaseImage.Metadata?
+            let local: (FileTimes, UInt16)?
+
+            func encode(into data: inout MutableSpan<UInt8>) {
+                data.update(repeating: 0) // sys/sys/stat.h
+                if kind == 1 {
+                    data.put(8, inode)
+                    data.put(24, mode, width: 2)
+                    return
+                }
+                if kind == 2 { data.put(24, mode, width: 2); return }
+                data.put(0, deviceID) // st_dev
+                data.put(8, inode)
+                data.put(16, links)
+                data.put(24, mode, width: 2)
+                data.put(28, uid, width: 4)
+                data.put(32, gid, width: 4)
+                data.put(40, rdev)
+                if let (times, flags) = local {
+                    data.put(132, UInt64(flags), width: 4) // st_flags
+                    times.access.store(&data, at: 48)
+                    times.modified.store(&data, at: 64)
+                    times.changed.store(&data, at: 80)
+                    times.birth.store(&data, at: 96)
+                } else if let info {
+                    data.put(64, info.mtime)
+                    #if NATIVE_DISK
+                    data.put(48, info.atime)
+                    data.put(56, info.atimeNanos)
+                    data.put(72, info.mtimeNanos)
+                    #endif
+                }
+                data.put(112, length)
+                data.put(120, blocks)
+                data.put(128, ioSize, width: 4)
+            }
+        }
+
+        func statFields() -> StatFields {
+            let length = size
+            var links: UInt64 = self == .binary ? 6 : directory?.links ?? 1
+            var owner: UInt64 = 0
+            var group: UInt64 = 0
+            var deviceID = Filesystem.publicMount(mount)
+            var ioSize: UInt64 = 4096
+            var blocks = (length + 511) / 512
+            #if NETWORK
+            switch self {
+            #if INTERFACES
+            case .control(_, let uid, let gid):
+                links = 0
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                deviceID = .max
+                ioSize = 16384
+                blocks = 0
+            #endif
+            #if NETWORK && LOCAL_SOCKETS
+            case .local(_, let uid, let gid):
+                links = 0
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                deviceID = .max
+                ioSize = 16384
+                blocks = 0
+            #endif
+            case .inet(_, let uid, let gid):
+                links = 0
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                deviceID = .max
+                ioSize = 16384
+                blocks = 0
+            default: break
+            }
+            #endif
+            if case .channel(let i, let uid, let gid) = self {
+                links = 0
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                if let socket = Pipes.socketInfo(i) {
+                    deviceID = .max // NODEV
+                    ioSize = socket.capacity
+                    blocks = 0
+                } else {
+                    blocks = (length + 4095) / 4096
+                }
+            }
+            if case .notify(let i, let uid, let gid) = self {
+                links = 0
+                owner = UInt64(uid)
+                group = UInt64(gid)
+                blocks = Table.access { UInt64($0.notify.queues[i].count) }
+                ioSize = 272
+            }
+            if self == .random || self == .console { links = 2 }
+            #if GRAPHICS && FRAMEBUFFER && MULTIUSER
+            if self == .video { links = 2 }
+            #endif
+            if case .temporary(let index) = self {
+                links = Table.withVolume { volume in
+                    let file = volume[index]
+                    #if NATIVE_DISK && PACKAGES && XFCE
+                    if let count = NativeDesktop.allocatedBlocks(index, file) { blocks = count }
+                    #endif
+                    return UInt64(file.links)
+                }
+            } else if let i = temporaryIndex, Table.withVolume({ $0[i].name.count }) == 0 {
+                links = 0
+            }
+            let info = metadata
+            #if NATIVE_DISK
+            if let count = info?.allocatedBlocks { blocks = count }
+            #endif
+            let attributes = permissions
+            let local = temporaryIndex.map { index in
+                Table.withVolume { ($0[index].times, $0[index].userFlags) }
+            }
+            let rdev: UInt64
+            if device { rdev = inode }
+            else if case .temporary(let index) = self,
+                    case .device(let number, _) = Table.withVolume({ $0[index].special }) {
+                rdev = number
+            } else { rdev = 0 }
+            let kind: UInt8
+            if case .jail = self { kind = 1 }
+            else if case .event = self { kind = 2 }
+            else { kind = 0 }
+            return StatFields(kind: kind, deviceID: deviceID, inode: inode,
+                              links: info?.links ?? links, mode: mode,
+                              uid: info?.uid ?? attributes?.uid ?? owner,
+                              gid: info?.gid ?? attributes?.gid ?? group,
+                              rdev: rdev, length: length, blocks: blocks,
+                              ioSize: ioSize, info: info, local: local)
+        }
     }
 
     // flock(2) keys locks by vnode, with the open description as owner.
@@ -2909,6 +3051,32 @@ struct Filesystem {
     var groups = GroupSet(0)
     var descriptorLimit = DescriptorCapacity.perProcess
     var fileGroup: UInt64 = 0 // RFPROC peer slots including self, zero for private
+
+    // The BSP creates this complete FreeBSD stat record before submitting a
+    // joined round. An AP only compares fd and copies bytes; it never borrows
+    // the descriptor table, vnode, UFS cache or process credentials. All
+    // mutations of descriptor identity, capabilities and native incarnation
+    // remain serialized on the BSP until the worker joins; the next round
+    // must build a fresh snapshot from the current description.
+    struct WorkerFstat {
+        let fd: Int
+        let bytes: InlineArray<224, UInt8>
+    }
+
+    func workerFstat(_ rawFD: UInt64) -> WorkerFstat? {
+        guard fileGroup == 0, rawFD < UInt64(descriptors.count),
+              let handle = descriptors[Int(rawFD)], handle.capability.allows(0x80000),
+              let file = Table.file(handle.slot),
+              case .base = file.node, file.node.mode & 0o170000 == 0o100000
+        else { return nil }
+        #if MAC_BIBA
+        guard file.node.mount == 5 || file.node.biba.dominates(groups.biba.effective) else { return nil }
+        #endif
+        var bytes = InlineArray<224, UInt8>(repeating: 0)
+        var span = bytes.mutableSpan
+        file.node.statFields().encode(into: &span)
+        return WorkerFstat(fd: Int(rawFD), bytes: bytes)
+    }
 
     // Called only by the boot CPU before it submits an SMP round. The fd,
     // open description, rights and backing vnode cannot change until every

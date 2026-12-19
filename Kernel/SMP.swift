@@ -5,9 +5,34 @@
 enum SMP {
     nonisolated(unsafe) private static var online: UInt64 = 1
     nonisolated(unsafe) private static var enabled: UInt64 = 1
+    // The BSP publishes each selected CPU's complete record before submit.
+    // It does not edit these slots until every submitted worker has joined.
+    // A fixed bank keeps the common SMP.Job and runRound frame unchanged.
+    nonisolated(unsafe) private static var fstatSlots =
+        InlineArray<4, Filesystem.WorkerFstat?>(repeating: nil)
+    nonisolated(unsafe) private static var fstatMask: UInt8 = 0
+
+    static func clearWorkerFstats() {
+        // Invalidate all previous records without touching their 224-byte
+        // payloads on unrelated clock/read rounds.
+        unsafe fstatMask = 0
+    }
+
+    @inline(never)
+    static func prepareWorkerFstat(_ cpu: Int, _ candidate: Filesystem.WorkerFstat?) {
+        guard let snapshot = candidate else { return }
+        unsafe fstatSlots[cpu] = snapshot
+        unsafe fstatMask |= 1 << cpu
+    }
+
+    static func workerFstat(_ cpu: UInt64) -> Filesystem.WorkerFstat? {
+        guard unsafe fstatMask & (1 << cpu) != 0 else { return nil }
+        return unsafe fstatSlots[Int(cpu)]
+    }
     // A successful sequential read tags the existing positioned-read hint.
     // Real descriptors are below 768; the tag never reaches a syscall.
     static let sequentialReadTag: UInt64 = 1 << 63
+    static let fstatTag: UInt64 = 1 << 62
 
     static var count: UInt64 { unsafe online }
     static var userCount: UInt64 { unsafe enabled }
@@ -27,7 +52,7 @@ enum SMP {
         // Two consecutive private monotonic clock calls can enter a bounded
         // CPU0-only batch. An isolated query does not slow the next syscall.
         var clockBurst: UInt8 = 0
-        // Last successful positioned or sequential read descriptor.
+        // Last successful AP-eligible file descriptor and operation.
         // The boot CPU revalidates it before each round; this is a hint,
         // never authority to use a stale fd after close, dup or exec.
         var preadHint: UInt64?
@@ -277,6 +302,25 @@ private func runWorkerLoop<Mode: SequentialReadMode>(_ mode: Mode.Type,
                     unsafe job.pointee.fastCalls &+= 1
                     continue
                 }
+            }
+        }
+        // The BSP encoded a complete 224-byte FreeBSD stat while it owned
+        // the descriptor table. No mutating syscall can run until this Job
+        // joins. A private-page copyout is the only AP-side operation.
+        if syscall && fastCalls < 1023 && withinBudget && number == 551,
+           unsafe job.pointee.copyoutSlot >= 0,
+           let snapshot = SMP.workerFstat(cpu) {
+            let indirect = entry == 0 || entry == 198
+            let fd = indirect ? unsafe job.pointee.frame.x1 : unsafe job.pointee.frame.x0
+            let output = indirect ? unsafe job.pointee.frame.x2 : unsafe job.pointee.frame.x1
+            if fd == UInt64(snapshot.fd) &&
+               UserSpace.workerWritePrivate(unsafe job.pointee.copyoutSlot,
+                                            stackBytes: unsafe job.pointee.stackBytes,
+                                            at: output, from: snapshot.bytes.span) {
+                if indirect { unsafe job.pointee.frame.x8 = number }
+                unsafe ResultCode.value(0).apply(to: &job.pointee.frame)
+                unsafe job.pointee.fastCalls &+= 1
+                continue
             }
         }
         // thr_self only copies this thread's immutable ID. The worker may

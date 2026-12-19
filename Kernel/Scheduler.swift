@@ -1541,6 +1541,9 @@ struct Scheduler {
             }
         }
         if mask == 1 && task.cpu.clockBurst < 2 { return unsafe run_user(&task.frame) }
+        // Every submitted slot is cleared before publication, including
+        // when an fd hint was invalidated by close, rights reduction or exec.
+        SMP.clearWorkerFstats()
         var jobs = InlineArray<4, SMP.Job>(repeating: SMP.Job())
         let wallSnapshot = SystemInfo.wall
         #if ABI_OBSERVE
@@ -1573,6 +1576,9 @@ struct Scheduler {
                         jobs[cpu].immutableRead = ticket
                         jobs[cpu].immutableOffset = ticket.offset
                     }
+                } else if hint & SMP.fstatTag != 0 {
+                    SMP.prepareWorkerFstat(cpu,
+                        slots.span[slot]!.process.fs.workerFstat(hint & ~SMP.fstatTag))
                 } else {
                     if let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
                         jobs[cpu].preadDescriptor = hint
@@ -1587,12 +1593,18 @@ struct Scheduler {
                         jobs[cpu].nativePread = payload
                         jobs[cpu].immutableOffset = ticket.offset
                     }
+                } else if hint & SMP.fstatTag != 0 {
+                    SMP.prepareWorkerFstat(cpu,
+                        slots.span[slot]!.process.fs.workerFstat(hint & ~SMP.fstatTag))
                 } else if let snapshot = slots.span[slot]!.process.fs.workerNativePread(hint) {
                     jobs[cpu].preadDescriptor = hint
                     jobs[cpu].nativePread = snapshot
                 }
                 #else
-                if let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
+                if hint & SMP.fstatTag != 0 {
+                    SMP.prepareWorkerFstat(cpu,
+                        slots.span[slot]!.process.fs.workerFstat(hint & ~SMP.fstatTag))
+                } else if let payload = slots.span[slot]!.process.fs.workerImmutablePread(hint) {
                     jobs[cpu].preadDescriptor = hint
                     jobs[cpu].preadPayload = payload
                 }
@@ -1623,6 +1635,9 @@ struct Scheduler {
                         jobs[primary].immutableRead = ticket
                         jobs[primary].immutableOffset = ticket.offset
                     }
+                } else if hint & SMP.fstatTag != 0 {
+                    SMP.prepareWorkerFstat(primary,
+                        task.process.fs.workerFstat(hint & ~SMP.fstatTag))
                 } else {
                     if let payload = task.process.fs.workerImmutablePread(hint) {
                         jobs[primary].preadDescriptor = hint
@@ -1637,12 +1652,18 @@ struct Scheduler {
                         jobs[primary].nativePread = payload
                         jobs[primary].immutableOffset = ticket.offset
                     }
+                } else if hint & SMP.fstatTag != 0 {
+                    SMP.prepareWorkerFstat(primary,
+                        task.process.fs.workerFstat(hint & ~SMP.fstatTag))
                 } else if let snapshot = task.process.fs.workerNativePread(hint) {
                     jobs[primary].preadDescriptor = hint
                     jobs[primary].nativePread = snapshot
                 }
                 #else
-                if let payload = task.process.fs.workerImmutablePread(hint) {
+                if hint & SMP.fstatTag != 0 {
+                    SMP.prepareWorkerFstat(primary,
+                        task.process.fs.workerFstat(hint & ~SMP.fstatTag))
+                } else if let payload = task.process.fs.workerImmutablePread(hint) {
                     jobs[primary].preadDescriptor = hint
                     jobs[primary].preadPayload = payload
                 }
@@ -2653,35 +2674,53 @@ struct Scheduler {
             // and then cools normally. The boot CPU validates the live fd,
             // rights and backing before every actual submission. A native
             // UFS ticket carries a frozen BSP copy, not a live vnode.
-            #if FULL_BASE
-            if r.x8 == 475, case .value = result, SMP.userCount > 1,
-               r.x0 < UInt64(DescriptorCapacity.perProcess) {
-                if task.cpu.preadHint != r.x0 {
-                    task.cpu.preadHint = r.x0
-                    task.noteUserWork(true)
-                }
-            } else if r.x8 == 3, SMP.userCount > 1,
-                      r.x2 > 0 && r.x2 <= 256,
-                      case .value(let bytes) = result, bytes > 0,
-                      r.x0 < UInt64(DescriptorCapacity.perProcess) {
-                let tagged = r.x0 | SMP.sequentialReadTag
-                if task.cpu.preadHint != tagged {
-                    task.cpu.preadHint = tagged
-                    task.noteUserWork(true)
-                }
-            } else {
+            if SMP.userCount <= 1 {
                 task.cpu.preadHint = nil
-            }
-            #else
-            if r.x8 == 475, case .value = result, SMP.userCount > 1 {
-                if task.cpu.preadHint != r.x0 {
-                    task.cpu.preadHint = r.x0
-                    task.noteUserWork(true)
-                }
             } else {
-                task.cpu.preadHint = nil
+                #if FULL_BASE
+                if r.x8 == 551, case .value = result,
+                   r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                    let tagged = r.x0 | SMP.fstatTag
+                    if task.cpu.preadHint != tagged {
+                        task.cpu.preadHint = tagged
+                        task.noteUserWork(true)
+                    }
+                } else if r.x8 == 475, case .value = result,
+                   r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                    if task.cpu.preadHint != r.x0 {
+                        task.cpu.preadHint = r.x0
+                        task.noteUserWork(true)
+                    }
+                } else if r.x8 == 3,
+                          r.x2 > 0 && r.x2 <= 256,
+                          case .value(let bytes) = result, bytes > 0,
+                          r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                    let tagged = r.x0 | SMP.sequentialReadTag
+                    if task.cpu.preadHint != tagged {
+                        task.cpu.preadHint = tagged
+                        task.noteUserWork(true)
+                    }
+                } else {
+                    task.cpu.preadHint = nil
+                }
+                #else
+                if r.x8 == 551, case .value = result,
+                   r.x0 < UInt64(DescriptorCapacity.perProcess) {
+                    let tagged = r.x0 | SMP.fstatTag
+                    if task.cpu.preadHint != tagged {
+                        task.cpu.preadHint = tagged
+                        task.noteUserWork(true)
+                    }
+                } else if r.x8 == 475, case .value = result {
+                    if task.cpu.preadHint != r.x0 {
+                        task.cpu.preadHint = r.x0
+                        task.noteUserWork(true)
+                    }
+                } else {
+                    task.cpu.preadHint = nil
+                }
+                #endif
             }
-            #endif
             // A process resuming a blocked read may enter a long compute
             // phase immediately, as with workers released through a pipe.
             // Give it a bounded AP chance after the deferred read completes.

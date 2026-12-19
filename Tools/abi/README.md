@@ -358,6 +358,23 @@ python3 -B Tools/abi/smp_pread.py --arch arm64 --accel hvf --cpus 1 4 --packages
 python3 -B Tools/abi/smp_pread.py --arch amd64 --cpus 1 4 --packages-kernel --fetch
 ```
 
+The [fstat SMP probe](smp_fstat.py) compares the exact 224-byte FreeBSD
+`struct stat` record for regular files, then measures direct and indirect
+`fstat` on one, two and four pinned processes. It also checks Capsicum
+rights reduction, invalid and COW destinations, descriptor reuse and exec.
+It compares complete stat bytes after chmod and truncate on `/root` when
+writable, falling back to `/tmp` on read-only installer media.
+SwiftBSD's worker receives a boot-CPU snapshot and may copy it only into
+resident private pages; special nodes retain the serialized path. The
+runner checks worker overlap and per-core fast-call counts. Use disposable
+base images and stock FreeBSD guests, with equal CPU count and acceleration
+for each comparison.
+
+```sh
+python3 -B Tools/abi/smp_fstat.py --arch arm64 --accel hvf --cpus 1 4 --packages-kernel --fetch
+python3 -B Tools/abi/smp_fstat.py --arch amd64 --cpus 1 4 --packages-kernel --fetch
+```
+
 The optional [truss(1) comparison](truss.py) runs the same unmodified
 FreeBSD 15.2 executable on both kernels. Use the single-user kernels
 and base images from `make check-smp`. Omit `--fetch` with cached media.
