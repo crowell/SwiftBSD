@@ -1,4 +1,4 @@
-"""Offline checks for the amd64 console copy-and-upgrade workflow."""
+"""Offline checks for the amd64 and ARM64 console copy-and-upgrade workflow."""
 from argparse import Namespace
 from contextlib import redirect_stdout
 import io
@@ -138,6 +138,75 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"updated")
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.disk.read_bytes(), self.data)
+
+    def test_arm64_requires_explicit_loaders_and_a_standalone_disk(self):
+        self.args.arch = "arm64"
+        prior = self.root / "old.efi"
+        app = self.args.app
+        for old, new, image in ((None, app, self.disk), (prior, None, self.disk),
+                                (prior, app, self.root / "guest.utm")):
+            self.args.previous_app, self.args.app, self.args.image = old, new, image
+            with self.subTest(old=old, new=new, image=image), patch.object(tool.images, "stage") as stage:
+                with self.assertRaisesRegex(ValueError, "ARM64"):
+                    tool.upgrade(self.args)
+                stage.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_arm64_checks_both_manifests_and_requires_hvf_before_staging(self):
+        self.args.arch = "arm64"
+        self.args.previous_app = self.root / "old.efi"
+        with patch.object(tool, "ARM_RELEASE_MANIFEST", tool.digest(b"manifest")), \
+                patch.object(tool.installer, "application", side_effect=lambda path, arch: path.read_bytes()), \
+                patch.object(tool.images, "runtime", return_value=("qemu", "firmware", "tcg")), \
+                patch.object(tool.images, "stage") as stage:
+            for old, new, error in ((b"old", b"new manifest", "manifest"),
+                                    (b"old manifest", b"new manifest manifest", "manifest"),
+                                    (b"old manifest", b"old manifest", "identical"),
+                                    (b"old manifest", b"new manifest", "HVF")):
+                self.args.previous_app.write_bytes(old)
+                self.args.app.write_bytes(new)
+                with self.subTest(old=old, new=new), self.assertRaisesRegex(ValueError, error):
+                    tool.upgrade(self.args)
+            stage.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_arm64_cli_selects_manifest_prior_digest_and_verification_guest(self):
+        old = self.root / "prior.efi"
+        old.write_bytes(b"old manifest")
+
+        def application(path, arch):
+            self.assertEqual(arch, "arm64")
+            return path.read_bytes()
+
+        def replace(args, disk, work, previous, app):
+            self.assertEqual(args.helper_arch, "amd64")
+            self.assertEqual(previous, (tool.digest(old.read_bytes()),))
+            self.assertEqual(app, self.args.app.read_bytes())
+            self.assertFalse(disk.samefile(self.disk))
+            disk.write_bytes(b"updated")
+
+        def boot(cpu, fs, qemu, firmware, disk, accel, login):
+            self.assertEqual((cpu, fs, accel, login), ("arm64", "ufs", "hvf", True))
+            self.assertFalse(self.output.exists())
+            self.assertEqual(disk.read_bytes(), b"updated")
+
+        argv = ["upgrade_console.py", "--arch", "arm64", "--helper-arch", "amd64", "--fs", "ufs",
+                str(self.disk), "--previous-app", str(old), "--app", str(self.args.app),
+                "--output", str(self.output)]
+        with patch.object(tool.sys, "argv", argv), patch.object(tool, "ARM_MANIFEST", self.args.manifest), \
+                patch.object(tool, "ARM_RELEASE_MANIFEST", tool.digest(b"manifest")), \
+                patch.object(tool.installer, "application", side_effect=application) as validate, \
+                patch.object(tool.utm, "require_idle") as idle, \
+                patch.object(tool.images, "runtime", return_value=("qemu", "firmware", "hvf")) as runtime, \
+                patch.object(tool, "replace", side_effect=replace), \
+                patch.object(tool.installer, "boot", side_effect=boot) as verify, redirect_stdout(io.StringIO()):
+            tool.main()
+            runtime.assert_called_once_with("arm64", firmware=tool.os.getenv("QEMU_FIRMWARE"))
+            self.assertEqual(validate.call_count, 2)
+            self.assertEqual(idle.call_count, 2)
+            verify.assert_called_once()
+        self.assertEqual(self.disk.read_bytes(), self.data)
+        self.assertEqual(self.output.read_bytes(), b"updated")
 
     def test_utm_input_keeps_bundle_intact(self):
         bundle = self.root / "Virtual Machine.utm"
