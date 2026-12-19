@@ -19,7 +19,7 @@
 } } while (0)
 
 enum { MAX_CPU = 4, LOOPS = 20000 };
-struct interval { int cpu; uint64_t begin, end; };
+struct interval { int cpu; uint64_t begin, end, first_wall, last_wall; };
 
 static uint64_t
 microseconds(void)
@@ -96,6 +96,8 @@ child(int cpu, int mode, int gate, int ready, int report)
             instant = (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
         }
         CHECK(instant >= previous && errno == EBUSY);
+        if (i == 0) span.first_wall = instant;
+        span.last_wall = instant;
         previous = instant;
     }
     span.end = microseconds();
@@ -110,6 +112,7 @@ run(int cpus, int mode)
     int gate[2], ready[2], report[2], status;
     pid_t children[MAX_CPU];
     uint64_t before[MAX_CPU] = {0}, after[MAX_CPU] = {0};
+    struct timeval wall_before, wall_after;
     CHECK(pipe(gate) == 0 && pipe(ready) == 0 && pipe(report) == 0);
     for (int i = 0; i < cpus; ++i) {
         children[i] = fork();
@@ -123,18 +126,23 @@ run(int cpus, int mode)
     char token;
     for (int i = 0; i < cpus; ++i) CHECK(read(ready[0], &token, 1) == 1);
     int has_fast = fastcalls(before, cpus);
+    CHECK(gettimeofday(&wall_before, NULL) == 0);
     CHECK(close(gate[1]) == 0);
     for (int i = 0; i < cpus; ++i) {
         CHECK(waitpid(children[i], &status, 0) == children[i]);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == i + 1);
     }
+    CHECK(gettimeofday(&wall_after, NULL) == 0);
     CHECK(fastcalls(after, cpus) == has_fast);
+    uint64_t lower = (uint64_t)wall_before.tv_sec * 1000000 + wall_before.tv_usec;
+    uint64_t upper = (uint64_t)wall_after.tv_sec * 1000000 + wall_after.tv_usec;
     uint64_t first = UINT64_MAX, last = 0, overlap_first = 0, overlap_last = UINT64_MAX;
     unsigned seen = 0;
     for (int i = 0; i < cpus; ++i) {
         struct interval span;
         CHECK(read(report[0], &span, sizeof(span)) == sizeof(span));
         CHECK(span.cpu >= 0 && span.cpu < cpus && !(seen & (1U << span.cpu)));
+        CHECK(span.first_wall + 2000000 >= lower && span.last_wall <= upper + 2000000);
         seen |= 1U << span.cpu;
         if (span.begin < first) first = span.begin;
         if (span.end > last) last = span.end;
