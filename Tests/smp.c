@@ -1,6 +1,7 @@
 // Run with the stock FreeBSD libc and libthr. Each job is pinned to one CPU.
 // A lost syscall, wrong TLS base or stale translation fails the probe.
 #include <sys/param.h>
+#include <sys/capsicum.h>
 #include <sys/cpuset.h>
 #include <sys/sysctl.h>
 #include <sys/syscall.h>
@@ -221,6 +222,9 @@ check_dispatch(void)
         CHECK(read(other, dest, 31) == 31);
         CHECK(syscall(SYS_read, fd, dest + 31, size - 31) == (ssize_t)size - 31);
         CHECK(memcmp(source, dest, size) == 0 && read(other, dest, 1) == 0);
+        cap_rights_t rights;
+        CHECK(cap_rights_limit(other, cap_rights_init(&rights, CAP_READ)) == 0);
+        CHECK(write(other, source, 1) == -1 && errno == ENOTCAPABLE);
         CHECK(close(other) == 0 && close(fd) == 0);
         CHECK(close(fd) == -1 && errno == EBADF);
         if (counted) {
@@ -228,7 +232,7 @@ check_dispatch(void)
             CHECK(sysctlbyname(oid, after, &len, NULL, 0) == 0 && len == cpus * sizeof(after[0]));
             CHECK(after[cpu][SYS_openat] > before[cpu][SYS_openat]);
             CHECK(after[cpu][SYS_read] >= before[cpu][SYS_read] + 3);
-            CHECK(after[cpu][SYS_write] > before[cpu][SYS_write]);
+            CHECK(after[cpu][SYS_write] >= before[cpu][SYS_write] + 2);
             CHECK(after[cpu][SYS_close] >= before[cpu][SYS_close] + 3);
         }
         if (cpu > 0) {
@@ -245,6 +249,61 @@ check_dispatch(void)
         CHECK(pthread_join(load, &status) == 0 && status == NULL);
     }
     puts("smp file dispatch passed");
+    return 0;
+}
+
+// More than a pipe can buffer. A sleeping writer must resume on its
+// original CPU without re-entering the syscall or repeating any prefix.
+static unsigned char payload[256 * 1024];
+
+static int
+drain(int fd)
+{
+    CHECK(pin(0) == 0);
+    size_t consumed = 0;
+    for (;;) {
+        ssize_t n = read(fd, dest, sizeof(dest));
+        CHECK(n >= 0);
+        if (!n) break;
+        CHECK((size_t)n <= sizeof(payload) - consumed);
+        CHECK(memcmp(payload + consumed, dest, n) == 0);
+        consumed += n;
+    }
+    CHECK(consumed == sizeof(payload));
+    return 0;
+}
+
+static int
+check_pipe(void)
+{
+    unsigned cpu = cpus - 1;
+    CHECK(pin(cpu) == 0);
+    for (unsigned i = 0; i < sizeof(payload); i++)
+        payload[i] = (unsigned char)(i ^ (i >> 9) ^ (i >> 16));
+    int p[2];
+    CHECK(pipe(p) == 0);
+    pid_t reader = fork();
+    CHECK(reader >= 0);
+    if (reader == 0) {
+        close(p[1]);
+        _exit(drain(p[0]));
+    }
+    CHECK(close(p[0]) == 0);
+    const char *oid = "kern.swiftbsd.smp_dispatch";
+    size_t len = sizeof(before);
+    int counted = sysctlbyname(oid, before, &len, NULL, 0) == 0;
+    CHECK(counted ? len == cpus * sizeof(before[0]) : errno == ENOENT);
+    CHECK(write(p[1], payload, sizeof(payload)) == (ssize_t)sizeof(payload));
+    CHECK(close(p[1]) == 0);
+    int status;
+    CHECK(waitpid(reader, &status, 0) == reader && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(sched_getcpu() == (int)cpu);
+    if (counted) {
+        len = sizeof(after);
+        CHECK(sysctlbyname(oid, after, &len, NULL, 0) == 0 && len == cpus * sizeof(after[0]));
+        CHECK(after[cpu][SYS_write] == before[cpu][SYS_write] + 1);
+    }
+    printf("smp pipe dispatch cpu=%u counters=%d passed\n", cpu, counted);
     return 0;
 }
 
@@ -285,6 +344,7 @@ main(void)
     printf("smp elapsed-us=%lld\n", (long long)(stop.tv_sec - start.tv_sec) * 1000000 +
         (stop.tv_nsec - start.tv_nsec) / 1000);
     CHECK(check_dispatch() == 0);
+    CHECK(check_pipe() == 0);
     puts("smp probe passed");
     return 0;
 }
