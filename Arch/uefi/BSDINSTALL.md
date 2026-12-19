@@ -194,13 +194,15 @@ with SATA and NVMe destinations.
 
 ## Install from the amd64 ISO in UTM
 
-Use the supplied blank `SwiftBSD-Install.utm` machine and
-`SwiftBSD-amd64-bsdinstall.iso`. The machine is configured for
-emulated x86-64, UEFI, a VGA console, a PS/2 keyboard, no networking
-and a 32 GiB sparse virtual disk. It is separate from the Xfce preview.
+Open the preconfigured **`Installer/SwiftBSD-Install.utm`** in the
+Intel download and select `SwiftBSD-amd64-bsdinstall.iso` in its CD
+drive. If you only have the ISO, [create the matching UTM machine](#build-the-iso-and-a-blank-utm-machine)
+with `--network`. This sets up emulated x86-64, UEFI, a VGA console,
+a PS/2 keyboard, outbound NAT and a blank 32 GiB sparse virtual disk.
+The ISO installs the operating system. UTM chooses the network hardware.
+A new VM created in UTM’s wizard can have a different adapter.
 
-1. Open the blank machine in UTM and choose the ISO in its CD drive.
-   Use only one optical drive. The installer expects `cd0`.
+1. Check that just one CD drive is attached. The installer expects `cd0`.
 2. Boot the machine, select **Install** and check the empty virtual disk
    size and model. The USB and optical menus use the same prompts.
    Enter the virtual disk name, then `ufs` or `zfs` and the exact
@@ -223,21 +225,39 @@ For a serial console, use a 16550-compatible COM1 at `0x3f8`.
 
 ### Networking for the amd64 console
 
-The console profile starts offline. Add `--network` to the `utm.py`
-command below for QEMU user networking with outbound NAT and no port
-forwards. To update an existing VM, shut it down, remove the emulated
-E1000 adapter and add these two entries in **QEMU → Arguments**. Remove
-`-nic none` if present. Keep the other settings and the installed disk.
+If `pkg update` reports `Non-recoverable resolver failure` after a
+manual UTM install, check the network adapter. For an existing VM with
+the default **E1000** adapter and **Shared Network**, you can switch to
+VirtIO with QEMU user networking without reinstalling.
+
+Save your work and run `sync && /sbin/reboot -pq` in the guest. Wait for a
+complete shutdown. A suspended VM must be resumed and shut down first.
+Close the UTM settings window. In Terminal on your Mac, run this from
+the SwiftBSD checkout, replacing `SwiftBSD` with the VM’s exact name.
+
+```sh
+osascript Tools/distribution/utm_network.applescript "SwiftBSD"
+```
+
+The helper uses UTM 5.0.9 in Applications. It requires one stopped
+x86-64 QEMU VM with that name, one default Shared E1000 adapter, no port
+forwards and no additional QEMU arguments. It keeps the MAC address and
+disk and sets up outbound NAT without port forwarding. Start the VM in
+UTM after it confirms the change.
+
+For manual setup, shut down the VM. Remove its default E1000 adapter
+and add these two entries in **QEMU → Arguments**. Remove `-nic none` if
+present. Keep the other settings and the installed disk.
 
 ```text
 -netdev user,id=swiftbsd
 -device virtio-net-pci,disable-modern=on,addr=0x06,netdev=swiftbsd
 ```
 
-The installed kernel expects QEMU's `10.0.2.0/24` network. Older images
-require PCI slot 6 to be free for the NIC. The UTM Network panel will
-look empty because QEMU arguments configure this device. After boot,
-check for `IPv4 online` and run these commands inside the guest.
+This configuration uses QEMU's `10.0.2.0/24` network and PCI slot 6.
+The UTM Network panel will look empty because QEMU arguments configure
+the device. After boot, check for `IPv4 online` and run these commands
+inside the guest.
 
 ```sh
 ping -c 1 10.0.2.2
@@ -334,8 +354,11 @@ an empty machine on macOS with UTM installed, run the following.
 python3 -B Tools/distribution/interactive_iso.py \
   --image SwiftBSD-amd64-memstick.img --output SwiftBSD-amd64-bsdinstall.iso \
   --fetch --test --login
-python3 -B Tools/distribution/utm.py amd64 SwiftBSD-Install.utm --bsdinstall
+python3 -B Tools/distribution/utm.py amd64 SwiftBSD-Install.utm --bsdinstall --network
 ```
+
+If you already have the ISO, run only the last command. Omit `--network`
+to create an offline VM.
 
 The ISO builder uses FreeBSD makefs and an EFI El Torito boot image.
 It checks the volume label, boot catalog and SHA-256. Use the ISO as
