@@ -15,9 +15,9 @@ smp_cpu_id:
     and x0, x0, #255
     ret
 
-// Giant has a next-ticket word and the ticket being served. Order
-// allocation before the first check, paired with the release-side DSB.
-// A waiter either sees the handoff or is counted by the notification.
+// Giant has a next-ticket word and the ticket being served. A contended
+// acquire arms the exclusive monitor on the owner before WFE. A store
+// to that word clears the reservation and signals the waiting CPU.
 .global smp_ticket_take
 smp_ticket_take:
     ldr x1, =.Llocks
@@ -27,13 +27,16 @@ smp_ticket_take:
     stxr w3, x2, [x1]
     cbnz w3, 1b
     add x1, x1, #8
-    dmb ish
-2:  ldar x2, [x1]
+    ldar x2, [x1]
+    cmp x2, x0
+    b.eq 4f
+2:  ldaxr x2, [x1]
     cmp x2, x0
     b.eq 3f
     wfe
     b 2b
-3:  ret
+3:  clrex
+4:  ret
 
 .global smp_ticket_drop
 smp_ticket_drop:
@@ -42,13 +45,7 @@ smp_ticket_drop:
     add x2, x2, #8
     add x1, x1, #1
     stlr x1, [x2]
-    // Do not wake every parked CPU on an uncontended syscall.
-    dsb ish
-    ldur x3, [x2, #-8]
-    cmp x3, x1
-    b.eq 1f
-    sev
-1:  ret
+    ret
 
 .global smp_ticket_tail
 smp_ticket_tail:
