@@ -223,6 +223,13 @@ struct VirtQueue {
     // Zero means free. Otherwise store the maximum writable length + 1,
     // including the valid case of a transmit buffer with no writable bytes.
     private var pending = InlineArray<256, UInt32>(repeating: 0)
+    // A block pair owns two disjoint three-descriptor chains. Keep the
+    // first request's shape until both heads complete; a write has only a
+    // one-byte writable status, so pending[0] cannot encode its data length.
+    private var blockLength: UInt32 = 0
+    private var blockWritable = false
+    private var blockPaired = false
+    private var blockQueue = false
 
     mutating func setup(_ device: VirtioDevice, index: UInt16, dma: UInt64) -> Bool {
         let queues: UInt16 = device.kind == .network ? 2 : 1
@@ -238,6 +245,7 @@ struct VirtQueue {
         VirtioDMA.withBytes(dma, 65536) { $0.update(repeating: 0) }
         virtio_release(available, 1) // VRING_AVAIL_F_NO_INTERRUPT
         guard device.bind(dma, count: n) else { return false }
+        blockQueue = device.kind == .block
         count = UInt16(n)
         return true
     }
@@ -263,19 +271,23 @@ struct VirtQueue {
     }
 
     mutating func enqueue(_ id: UInt16, address: UInt64, length: UInt32, writable: Bool) -> Bool {
+        guard !blockQueue else { return false }
         guard descriptor(id, address: address, length: length, writable: writable) else { return false }
         publish(id, writableBytes: writable ? length : 0)
         return true
     }
 
-    // Block chains use descriptors 0...2, plus 3...5 for the optional
-    // paired read. Both heads stay reserved until their completions arrive.
+    // Block chains use descriptors 0...2, plus 3...5 for an optional
+    // paired request. Both heads stay reserved until their completions
+    // arrive; each has its own header, payload and status buffer.
     mutating func request(header: UInt64, data: UInt64, length: UInt32, writable: Bool,
                           paired: Bool = false) -> Bool {
+        guard blockQueue else { return false }
         let head: UInt16 = paired ? 3 : 0
         if paired {
-            guard writable, length > 0, length <= 65536, count >= 6,
-                  sent &- received == 1, pending[0] == length + 2 else { return false }
+            guard length > 0, length <= 65536, count >= 6,
+                  !blockPaired, sent &- received == 1, pending[0] != 0,
+                  blockLength == length, blockWritable == writable else { return false }
         } else if sent != received { return false }
         guard descriptor(head, address: header, length: 16, writable: false,
                          next: length == 0 ? head + 2 : head + 1),
@@ -283,6 +295,11 @@ struct VirtQueue {
         if length != 0 && !descriptor(head + 1, address: data, length: length, writable: writable, next: head + 2) {
             return false
         }
+        if !paired {
+            blockLength = length
+            blockWritable = writable
+            blockPaired = false
+        } else { blockPaired = true }
         publish(head, writableBytes: writable ? length + 1 : 1)
         return true
     }

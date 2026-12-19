@@ -33,18 +33,23 @@ extension Span where Element == UInt8 {
 
 struct VirtioDevice {
     enum Kind { case block, network }
-    let kind = Kind.block
+    let kind: Kind
     let dma: UInt64 = 0
     let size: UInt32
+    init(kind: Kind = .block, size: UInt32) {
+        self.kind = kind
+        self.size = size
+    }
     func select(_ index: UInt16) -> UInt32 { size }
     func bind(_ address: UInt64, count: UInt32) -> Bool { count == size }
     func notify(_ index: UInt16) {}
 }
 
 @main struct VirtQueueTests {
-    static func request(_ queue: inout VirtQueue, second: Bool, length: UInt32 = 512) -> Bool {
+    static func request(_ queue: inout VirtQueue, second: Bool, length: UInt32 = 512,
+                        writable: Bool = true) -> Bool {
         queue.request(header: second ? 65568 : 65536, data: second ? 135168 : 69632,
-                      length: length, writable: true, paired: second)
+                      length: length, writable: writable, paired: second)
     }
     static func complete(_ i: UInt16, _ id: UInt32, _ length: UInt32) {
         VirtioDMA.withBytes(4100 + UInt64(i % 8) * 8, 8) {
@@ -52,13 +57,28 @@ struct VirtioDevice {
         }
         virtio_release(4098, i &+ 1)
     }
+    static func descriptorAddress(_ id: Int) -> UInt64 {
+        var address: UInt64 = 0
+        VirtioDMA.withBytes(UInt64(id * 16), 8) { address = $0.span.littleWord(at: 0) }
+        return address
+    }
+    static func distinctWriteBuffers() -> Bool {
+        descriptorAddress(0) == 65536 && descriptorAddress(3) == 65568 &&
+        descriptorAddress(1) == 69632 && descriptorAddress(4) == 135168 &&
+        descriptorAddress(2) == 65552 && descriptorAddress(5) == 65584
+    }
     static func main() {
         var small = VirtQueue()
         precondition(small.setup(VirtioDevice(size: 4), index: 0, dma: 0))
         precondition(request(&small, second: false) && !request(&small, second: true))
+        var network = VirtQueue()
+        precondition(network.setup(VirtioDevice(kind: .network, size: 8), index: 0, dma: 0))
+        precondition(!request(&network, second: false))
+        precondition(network.enqueue(0, address: 135168, length: 512, writable: false))
 
         var queue = VirtQueue()
         precondition(queue.setup(VirtioDevice(size: 8), index: 0, dma: 0))
+        precondition(!queue.enqueue(0, address: 69632, length: 512, writable: false))
         precondition(!request(&queue, second: true))
         // Cross UInt16 ring rollover with the second read completing first.
         var i: UInt16 = 0
@@ -71,7 +91,8 @@ struct VirtioDevice {
             precondition(virtio_acquire(134 + UInt64(i % 8) * 2) == 3)
             complete(i, 3, 513)
             complete(i &+ 1, 0, 513)
-            precondition(queue.pop()?.id == 3 && !request(&queue, second: false))
+            precondition(queue.pop()?.id == 3 && !request(&queue, second: false) &&
+                         !request(&queue, second: true))
             precondition(queue.pop()?.id == 0 && queue.pop() == nil && !queue.failed)
             i &+= 2
         }
@@ -83,6 +104,22 @@ struct VirtioDevice {
             complete(1, UInt32(id), UInt32(length))
             precondition(bad.pop()?.id == 3 && bad.pop() == nil && bad.failed)
         }
-        print("Virtio paired reads, rollover and malformed completion checks passed")
+        var writes = VirtQueue()
+        precondition(writes.setup(VirtioDevice(size: 8), index: 0, dma: 0))
+        precondition(request(&writes, second: false, writable: false))
+        precondition(!request(&writes, second: true, writable: true))
+        precondition(!request(&writes, second: true, length: 1024, writable: false))
+        precondition(request(&writes, second: true, writable: false))
+        precondition(distinctWriteBuffers())
+        complete(0, 3, 1)
+        precondition(writes.pop()?.id == 3 &&
+                     !request(&writes, second: false, writable: false) &&
+                     !request(&writes, second: true, writable: false))
+        complete(1, 0, 1)
+        precondition(writes.pop()?.id == 0 && writes.pop() == nil && !writes.failed)
+        precondition(request(&writes, second: false, writable: false))
+        complete(2, 0, 2) // A write completion may contain only its status byte.
+        precondition(writes.pop() == nil && writes.failed)
+        print("Virtio paired reads/writes, rollover and malformed completion checks passed")
     }
 }

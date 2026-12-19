@@ -185,6 +185,10 @@ enum VirtioBlock {
             #endif
             let input = command == .read || command == .identify
             let count = second == nil ? 1 : 2
+            // VirtQueue can own two independent write heads, but this
+            // driver and the UFS commit path still serialize writes and
+            // flushes. Do not submit paired writes through this shared DMA
+            // payload until transaction and completion ownership is defined.
             precondition(count == 1 || (command == .read && length <= 65536))
             for i in 0..<count {
                 let request = header + UInt64(i) * 32
