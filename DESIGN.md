@@ -120,6 +120,9 @@ before instruction-cache invalidation.
 
 ## Scheduling and kernel ownership
 
+See the [SMP migration plan](Docs/SMP.md) for the ownership changes and
+acceptance tests for independent kernel execution.
+
 The boot CPU owns scheduler slots, VM allocation, devices and mutable
 filesystem state. Secondary CPUs run independent user threads and processes
 on private kernel stacks. A scheduler slot holds the process, its active
