@@ -4,9 +4,13 @@
 python3 -B Tests/installed_packages.py --arch amd64 disk.raw
 python3 -B Tests/installed_packages.py --arch amd64 --nic e1000 disk.raw
 python3 -B Tests/installed_packages.py --arch arm64 --accel hvf --bootstrap disk.qcow2
+python3 -B Tests/installed_packages.py --arch arm64 --accel hvf --xorg-xfce disk.raw
 
 Opt-in network test. QEMU discards all guest writes. The guest uses its own
 resolver, CA store, trusted fingerprints and FreeBSD package configuration.
+--xorg-xfce installs the quarterly desktop graph on the same root, checks
+package registration and executables, and leaves X stopped. Use a fresh
+32 GiB installation and allow several GiB of temporary host disk space.
 """
 import argparse
 import os
@@ -45,7 +49,20 @@ def command(args, disk):
     return argv
 
 
-def exercise(guest, arch, bootstrap):
+def desktop(run):
+    output = run("pkg install -y xorg xfce", 4 * 3600)
+    packages = run("pkg query '%n' xorg xfce xfce4-terminal", 300)
+    if not {b"xorg", b"xfce", b"xfce4-terminal"}.issubset(packages.splitlines()):
+        raise RuntimeError("Missing desktop package registration")
+    if b"x11/xinit" not in run("pkg which -qo /usr/local/bin/startx", 300).splitlines():
+        raise RuntimeError("Expected startx from the xinit package")
+    executables = ("Xorg", "startx", "startxfce4", "xfce4-terminal")
+    run(" && ".join(f"test -x /usr/local/bin/{name}" for name in executables))
+    run("df -h")
+    return output
+
+
+def exercise(guest, arch, bootstrap, *, xorg_xfce=False):
     prompt = b"root@swiftbsd:~ # "
 
     def expect(marker, timeout):
@@ -61,7 +78,7 @@ def exercise(guest, arch, bootstrap):
             sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
             data.extend(chunk)
-            if len(data) > 4 << 20 or b"FAIL " in data:
+            if len(data) > (32 if xorg_xfce else 4) << 20 or b"FAIL " in data:
                 raise RuntimeError(f"Excessive output or kernel failure before {marker!r}")
         return bytes(data)
 
@@ -72,11 +89,14 @@ def exercise(guest, arch, bootstrap):
     def run(line, timeout=30):
         # Match only a separate line printed by the shell. The terminal
         # echoes the format string, including the unexpanded status.
+        start = time.monotonic()
         send(line + r'''; printf '\nPKG-STATUS-%s\n' "$?"''')
         data = expect(prompt, timeout)
         statuses = [s for s in data.splitlines() if s.startswith(b"PKG-STATUS-")]
         if statuses != [b"PKG-STATUS-0"]:
             raise RuntimeError(f"{line} failed, got {statuses!r}")
+        if xorg_xfce:
+            print(f"\n{line} took {time.monotonic() - start:.2f}s", flush=True)
         return data
 
     banner = expect(b"login: ", 180)
@@ -95,6 +115,10 @@ def exercise(guest, arch, bootstrap):
     if (b"pkg+https://pkg.freebsd.org/" not in output.lower()
             or not re.search(rb"Verifying signature with trusted certificate .*done", output)):
         raise RuntimeError("Expected a fresh, signed FreeBSD package bootstrap over HTTPS")
+    if xorg_xfce:
+        abi = "aarch64" if arch == "arm64" else "amd64"
+        if f"pkg+https://pkg.freebsd.org/freebsd:15:{abi}/quarterly".encode() not in output.lower():
+            raise RuntimeError("Expected the FreeBSD 15 quarterly repository")
     # pkg can return success despite a failed script, a .pkgnew fallback
     # or a failed signature check in one repository. Preserve diagnostics
     # and let the guest finish so the log distinguishes these cases.
@@ -102,18 +126,22 @@ def exercise(guest, arch, bootstrap):
     if not re.search(rb"(?m)^pkg: [1-9][0-9]* packages? installed", run("pkg -N")):
         raise RuntimeError("No registered packages after bootstrap")
     if not bootstrap:
-        update = run("pkg update", 600)
+        update = run("pkg update", 3600 if xorg_xfce else 600)
         if not re.search(rb"FreeBSD(?:-ports)? repository update completed\. [1-9][0-9]* packages processed", update):
             raise RuntimeError("No FreeBSD ports catalogue was processed")
-        transcripts.extend([update, run("pkg install -y tree", 420)])
-        if not re.search(rb"(?m)^tree v?[0-9]+\.", run("/usr/local/bin/tree --version")):
-            raise RuntimeError("Missing tree version")
+        transcripts.append(update)
+        if xorg_xfce:
+            transcripts.append(desktop(run))
+        else:
+            transcripts.append(run("pkg install -y tree", 420))
+            if not re.search(rb"(?m)^tree v?[0-9]+\.", run("/usr/local/bin/tree --version")):
+                raise RuntimeError("Missing tree version")
     send("/sbin/reboot -pq")
     expect(b"System halted", 90)
     if guest.wait(timeout=20):
         raise RuntimeError("QEMU shutdown failed")
     warnings = [line for data in transcripts for line in data.splitlines()
-                if line.startswith((b"pkg:", b"pkg-static:", b"Cannot install ")) or b"Cannot fork" in line]
+                if line.startswith((b"pkg:", b"pkg-static:", b"pw:", b"Cannot install ")) or b"Cannot fork" in line]
     if warnings:
         detail = b"\n".join(dict.fromkeys(warnings)).decode("utf-8", errors="replace")
         raise RuntimeError(f"pkg exited successfully with errors:\n{detail}")
@@ -127,7 +155,9 @@ def main():
     parser.add_argument("--controller", choices=("virtio", "ahci", "nvme"))
     parser.add_argument("--qemu")
     parser.add_argument("--firmware", type=Path, default=os.getenv("QEMU_FIRMWARE"))
-    parser.add_argument("--bootstrap", action="store_true", help="stop after pkg bootstrap and pkg -N")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bootstrap", action="store_true", help="stop after pkg bootstrap and pkg -N")
+    mode.add_argument("--xorg-xfce", action="store_true", help="install xorg and xfce instead of tree")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
     disk = boot.source(args.image)
@@ -137,14 +167,15 @@ def main():
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT) as guest:
             try:
-                exercise(guest, args.arch, args.bootstrap)
+                exercise(guest, args.arch, args.bootstrap, xorg_xfce=args.xorg_xfce)
             finally:
                 if guest.poll() is None:
                     guest.kill()
     finally:
         if boot.fingerprint(disk.stat()) != original:
             raise RuntimeError("The source image changed during the test")
-    result = "pkg bootstrap" if args.bootstrap else "pkg bootstrap, update and tree installation"
+    packages = "xorg and xfce" if args.xorg_xfce else "tree"
+    result = "pkg bootstrap" if args.bootstrap else f"pkg bootstrap, update and {packages} installation"
     print(f"PASS {args.arch} {result} in a disposable snapshot ({args.nic})")
 
 
