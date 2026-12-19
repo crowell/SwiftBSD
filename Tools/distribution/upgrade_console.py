@@ -8,7 +8,7 @@ Build with make -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1, then run
   python3 -B Tools/distribution/upgrade_console.py --fs zfs disk.raw --output new.qcow2
   python3 -B Tools/distribution/upgrade_console.py --fs ufs --min-disk-gib 12 disk.raw --output larger.qcow2
 
-The 51b3d85, b891927, 1b0c174, d79541c and c05cfe6 console loaders are recognized automatically.
+The 51b3d85, b891927, 1b0c174, d79541c, c05cfe6 and e5a79dc console loaders are recognized automatically.
 Keep any other EFI binary to supply as --previous-app on the next run.
 The offline verification boot requires the original console login settings.
 Keep the original image for rollback. This tool does not edit a VM bundle.
@@ -34,13 +34,14 @@ else:
 BUILD = Path(__file__).resolve().parents[2] / ".build"
 APP = BUILD / "uefi/NativeLogin/EFI/BOOT/BOOTX64.EFI"
 MANIFEST = BUILD / "x86_64/native-login.bin"
-# amd64 FreeBSD 15.2 console installers built at 51b3d85, b891927, 1b0c174, d79541c and c05cfe6.
+# amd64 FreeBSD 15.2 console installers built at 51b3d85, b891927, 1b0c174, d79541c, c05cfe6 and e5a79dc.
 RELEASE_LOADERS = (
     "4b2612eb8bb27b6cd31d8fde7e4b320f902f30110d09c4777e411678e2047ff6",
     "1a7c7c251a0a97e625d803680f3d1dc1536a8f4ebe9999dbb9f18afb55693d16",
     "9650ff5f93294a0c15d8cf7277747afcdae4a4ca2f0a26ab6fe26b0cccdd4850",
     "8b1bb92e6a5e3135d0baff30188cf4e6bb1f9ea3f78a4b30cf71f97c2f1bd529",
     "8950796bf79fa0324163292877301112d655aeb691a595af7aa2c1ccf650e8cc",
+    "617022331b4fd35a1d4ae17a2e9ccc70aa54d33a98655ac412b0b9f8cea822bf",
 )
 RELEASE_MANIFEST = "926a1e1ff9a676671156c74e56ef8b4e70a32dc36dde3a956c17d4efdc2933c2"
 

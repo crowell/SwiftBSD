@@ -412,8 +412,8 @@ python3 -B Tools/distribution/utm_upgrade.py "$vm" --backup-tag startx1 --resume
 ```
 
 Both upgrade tools recognize the original `51b3d85`, `b891927`,
-`1b0c174`, `d79541c` and `c05cfe6` console loaders. For a different trusted previous build,
-provide its EFI file with `--previous-app`. For another upgrade or to
+`1b0c174`, `d79541c`, `c05cfe6` and `e5a79dc` console loaders. For a different
+trusted previous build, provide its EFI file with `--previous-app`. For another upgrade or to
 keep a separate UTM machine, use the copy workflow below.
 
 ### Upgrade a copy of an amd64 console
