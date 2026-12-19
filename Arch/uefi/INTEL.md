@@ -38,6 +38,26 @@ USB keyboard support after firmware exit and GPUs are separate concerns.
 
 ## Installed Xfce in QEMU
 
+For a normal UFS login disk, use the [same-system Xorg and Xfce
+instructions](BSDINSTALL.md#start-xfce-in-the-same-amd64-utm-machine).
+To exercise the USB keyboard and each pointing device without COM1
+or PS/2 on a private copy of an installed UFS disk, run
+
+```sh
+python3 -B Tests/native_video.py --arch amd64 --usb utm --virtio-vga SwiftBSD-amd64-ufs.raw
+```
+
+Use `--helper arm64` on an Apple silicon Mac for faster disk preparation.
+To verify a fresh VirtIO installation under UTM's bundled firmware,
+including writable root, input and X11 defaults, run
+
+```sh
+make -f Arch/uefi/Makefile .build/uefi/utm-qemu
+python3 -B Tests/IntelConsole.py --qemu .build/uefi/utm-qemu --utm --verify-root ufs --verify-x11 SwiftBSD-amd64-ufs.raw
+```
+
+### Preloaded Xfce images
+
 Use an [installed amd64 desktop disk](BSDINSTALL.md#amd64-under-qemu).
 Choose `--controller ahci` for ICH9 SATA or `--controller nvme` for NVMe.
 The default remains virtio. The desktop VM keeps its virtual framebuffer,

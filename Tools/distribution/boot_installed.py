@@ -152,7 +152,7 @@ def boot_command(arch, qemu, firmware, disk, accel, *, interactive=False, networ
     fmt = disk_format(disk)
     arm = arch == "arm64"
     cmd = [qemu, "-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot",
-           "-serial", "mon:stdio" if interactive else "stdio", "-m", "3G" if arm else "2560M",
+           "-serial", "mon:stdio" if interactive else "stdio", "-m", "3G" if arm else ("3584M" if graphics else "2560M"),
            "-smp", "1", "-accel", accel]
     if graphics:
         # Headless validation uses the same devices as an interactive

@@ -5,6 +5,8 @@ Use --login for Multi.img. No serial stream or guest memory is inspected.
 For an installed UTM guest, use --utm-sata --verify-root zfs disk.raw
 or --utm-sata --verify-root ufs disk.raw. Writes go to a temporary snapshot.
 Add --usb to disable PS/2 and use UTM's USB keyboard and pointing devices.
+For fresh installations use --utm --verify-root ufs with the same USB
+devices and VirtIO disk as the current bsdinstall template.
 """
 import argparse
 import hashlib
@@ -130,11 +132,16 @@ def main():
     parser.add_argument("--variables", default=os.getenv("OVMF_VARS", firmware + "/edk2-i386-vars.fd"))
     parser.add_argument("--format", default=os.getenv("OVMF_VARS_FORMAT"))
     args = parser.parse_args()
-    if args.usb and not args.utm_sata:
-        parser.error("--usb requires --utm-sata")
-    if args.verify_x11 and not (args.utm_sata or args.login):
-        parser.error("--verify-x11 requires --login or --utm-sata")
-    if args.utm_sata:
+    if args.usb and not (args.utm or args.utm_sata):
+        parser.error("--usb requires --utm or --utm-sata")
+    if args.verify_x11 and not (args.utm or args.utm_sata or args.login):
+        parser.error("--verify-x11 requires --login, --utm or --utm-sata")
+    if args.utm:
+        if args.bus and args.bus != "virtio":
+            parser.error("--utm requires a VirtIO disk")
+        args.login = args.native = args.usb = True
+        args.bus = "virtio"
+    elif args.utm_sata:
         if args.bus and args.bus != "sata":
             parser.error("--utm-sata requires a SATA disk")
         args.bus = "sata"
@@ -143,16 +150,16 @@ def main():
         args.bus = "virtio"
     source = None
     if args.verify_root:
-        if not (args.login and args.native and args.bus in ("sata", "nvme")):
-            parser.error("--verify-root requires --login --native and --bus sata or nvme")
-        ufs = "/dev/ada0p2" if args.bus == "sata" else "/dev/nda0p2"
+        if not (args.login and args.native and (args.utm or args.bus in ("sata", "nvme"))):
+            parser.error("--verify-root requires --utm or a native SATA or NVMe login")
+        ufs = {"virtio": "/dev/vtbd0p2", "sata": "/dev/ada0p2", "nvme": "/dev/nda0p2"}[args.bus]
         source = ufs if args.verify_root == "ufs" else "zroot/ROOT/default"
     fmt = args.format or ("qcow2" if args.variables.startswith(firmware) else "raw")
     cpu = "Broadwell-noTSX,-hypervisor,-avx,-fsgsbase,-pcid,-tsc-deadline,-invpcid"
     machine, ram = "q35", "2560M" if args.login else "1G"
     video = "VGA"
     if args.utm:
-        machine, cpu, ram = "q35,vmport=off", "max,-avx,-fsgsbase", "3584M"
+        machine, cpu, ram = "q35,vmport=off,i8042=off", "max,-avx,-fsgsbase", "3584M"
     elif args.utm_sata:
         machine = "q35,vmport=off,i8042=" + ("off" if args.usb else "on") + ",hpet=off"
         cpu, ram, video = "Skylake-Client", "4096M", "virtio-vga"
@@ -169,7 +176,7 @@ def main():
     if not args.image.is_file():
         parser.error("expected a regular disk image")
     device = {"virtio": "virtio-blk-pci", "nvme": "nvme,serial=SwiftBSD", "sata": "ide-hd,bus=ide.0"}
-    if args.utm_sata:
+    if args.utm or args.utm_sata:
         # UTM's default USB controller on Q35 differs from qemu-xhci.
         # The PS/2 case omits usb-kbd so it cannot intercept keystrokes.
         argv += ["-device", "ide-cd,bus=ide.0"]
@@ -180,6 +187,7 @@ def main():
             argv += ["-device", "qemu-xhci,id=usb",
                      "-device", "usb-tablet,bus=usb.0", "-device", "usb-mouse,bus=usb.0"]
         device["sata"] = "ide-hd,bus=ide.1,bootindex=1"
+        device["virtio"] = "virtio-blk-pci,disable-modern=on,addr=0x05,serial=SwiftBSD-root,bootindex=1"
     argv += ["-drive", f"if=none,id=installed,format=raw,snapshot=on,file={str(args.image).replace(',', ',,')}",
              "-device", f"{device[args.bus]},drive=installed"]
     with tempfile.TemporaryDirectory() as tmp:

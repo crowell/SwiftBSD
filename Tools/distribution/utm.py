@@ -114,7 +114,10 @@ def installer_configuration(arch, name, *, installed=False, network=False):
         config["Input"]["UsbBusSupport"] = "3.0"
     config["Display"][0]["Hardware"] = "VGA"
     config["QEMU"]["MachinePropertyOverride"] = "vmport=off"
-    device = "ide-hd,bus=ide.0" if installed else "virtio-blk-pci"
+    # The installed kernel verifies both slot 5 and the disk serial before
+    # mounting VirtIO read/write. Auto-placement varies with USB and NICs.
+    device = ("ide-hd,bus=ide.0" if installed else
+              "virtio-blk-pci,disable-modern=on,addr=0x05,serial=SwiftBSD-root")
     net = [USER_NETDEV, AMD64_NIC] if network else ["-nic none"]
     config["QEMU"]["AdditionalArguments"] = [
         "-serial none", *net, "-device virtio-rng-pci",

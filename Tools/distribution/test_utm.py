@@ -103,7 +103,7 @@ class UTMTests(unittest.TestCase):
         args = config["QEMU"]["AdditionalArguments"]
         self.assertIn("-nic none", args)
         self.assertNotIn("netdev", " ".join(args))
-        self.assertIn("-device virtio-blk-pci,drive=driveSystem,bootindex=1", args)
+        self.assertIn("-device virtio-blk-pci,disable-modern=on,addr=0x05,serial=SwiftBSD-root,drive=driveSystem,bootindex=1", args)
 
     def test_console_network_opt_in(self):
         for mode in (["--bsdinstall"], ["--recover", "old.qcow2"]):

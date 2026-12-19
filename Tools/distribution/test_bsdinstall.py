@@ -130,6 +130,7 @@ class InstallTests(unittest.TestCase):
                                  [a for a in gui if str(a).startswith("file=")])
                 self.assertEqual("-display" in gui, not interactive)
                 self.assertIn("-serial", gui)
+                self.assertEqual(gui[gui.index("-m") + 1], "3G" if arch == "arm64" else "3584M")
                 self.assertIn("-nic", gui)
                 for device in ("VGA", "ramfb", "virtio-keyboard-device", "virtio-tablet-device"):
                     self.assertNotIn(device, cli)

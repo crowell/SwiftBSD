@@ -170,9 +170,11 @@ or `--arch amd64 --uefi tcg --cron --test`.
 The [FreeBSD installer profile](BSDINSTALL.md) produces an experimental
 amd64 USB installer and UFS2 or ZFS login disks. It uses the same GOP,
 PS/2 and serial console support as these text images. The installed
-kernel reserves RAM from 256 MiB up to 1 GiB for the kernel, page tables
+kernel also supports [direct USB input in UTM](BSDINSTALL.md#if-the-installed-vm-stops-at-the-console-check)
+and can run `startx` from the normal UFS login. It reserves RAM from 256 MiB up to 1 GiB for the kernel, page tables
 and user frames. A second reservation from 1 GiB to 1792 MiB holds
 the 256 MiB login image window and another 512 MiB of user frames.
+If firmware grants it, that bank grows by up to 1 GiB in 128 MiB steps.
 
 These instructions have been tested in QEMU with OVMF. A physical PC
 still needs validation. Use x64 UEFI firmware that permits unsigned
@@ -189,8 +191,9 @@ The UEFI text images support either of these consoles.
   end. It accepts packed 32-bit RGBX or BGRX, at least 640×384 pixels,
   with a 4 KiB-aligned base and at most 64 MiB including line padding.
   The keyboard controller must provide translated scan set 1. The keymap
-  is US English. There is no USB keyboard driver. Firmware USB legacy
-  support works only if it continues PS/2 emulation after handoff.
+  is US English. For a physical PC, firmware USB legacy support needs to
+  continue PS/2 emulation after handoff. The new EHCI and xHCI drivers
+  target the emulated controllers in QEMU.
 * For serial, connect a 16550-compatible COM1 at I/O port `0x3f8` at
   115200 baud, 8N1. A USB serial adapter on the target cannot replace
   COM1. With both consoles available, output goes to both and input is
