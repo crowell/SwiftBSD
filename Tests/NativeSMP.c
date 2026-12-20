@@ -226,6 +226,14 @@ write_checks(void)
         int flags = fcntl(fd, F_GETFL);
         CHECK(flags >= 0 && (flags & modes[i]) != 0);
         CHECK(pwrite(fd, expected, chunk, 0) == chunk);
+        if (modes[i] == O_SYNC) {
+            int other = dup(fd);
+            CHECK(other >= 0 && fcntl(other, F_SETFL, flags & ~O_SYNC) == 0);
+            CHECK(fcntl(fd, F_GETFL) == (flags & ~O_SYNC));
+            CHECK(pwrite(fd, data, chunk, 0) == chunk);
+            CHECK(fcntl(other, F_SETFL, flags) == 0);
+            CHECK(fcntl(fd, F_GETFL) == flags && close(other) == 0);
+        }
         CHECK(pwrite(fd, data, chunk, 0) == chunk);
         CHECK(close(fd) == 0);
     }

@@ -8425,11 +8425,13 @@ struct Filesystem {
                     descriptors[fd]?.closeOnFork = arg & 4 != 0
                     return .value(0)
                 case 3: return .value(UInt64(file.flags)) // F_GETFL
-                case 4: // F_SETFL: O_NONBLOCK, O_APPEND
+                case 4: // F_SETFL
                     // Permit a F_GETFL round trip on O_SEARCH/O_EXEC.
-                    // F_SETFL never changes the access mode.
-                    guard arg & ~(0x4000f | Int(Self.syncFlags)) == 0 else { return .error(22) }
-                    Table.access { $0.files[handle.slot]?.flags = (file.flags & ~12) | (UInt32(arg) & 12) }
+                    // F_SETFL never changes the access mode. Exclusive
+                    // dispatch has already drained any buffered writes.
+                    let mutable = Self.syncFlags | 12 // O_NONBLOCK and O_APPEND
+                    guard arg & ~(0x40003 | Int(mutable)) == 0 else { return .error(22) }
+                    Table.access { $0.files[handle.slot]?.flags = (file.flags & ~mutable) | (UInt32(arg) & mutable) }
                     return .value(0)
                 case 19, 20:
                     guard case .shm(let i) = file.node else { return .error(22) }
