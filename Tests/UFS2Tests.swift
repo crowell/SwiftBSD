@@ -742,7 +742,11 @@ struct UFS2Tests {
             d.grouped = true
             let live = UFS2(d)!
             precondition(!live.canAppend(left, windows: 4)) // pre-write size is stale
-            precondition(live.canAppend(live.stat(left.inode)!, windows: 4))
+            let tail = live.stat(left.inode)!
+            precondition(live.canAppend(tail, windows: 4))
+            precondition(live.canAppend(tail, windows: 4, interval: 512 * 1024))
+            precondition(!live.canAppend(tail, windows: 4, interval: 384 * 1024))
+            precondition(!live.canAppend(tail, windows: 4, interval: 1024 * 1024))
             precondition(live.write(left, offset: 512, from: a.span, now: now) == 512)
             precondition(live.writable() && !UFS2(Disk(d.data))!.writable())
             if failure == 1 { d.failWriteAt = d.writes + 1 }

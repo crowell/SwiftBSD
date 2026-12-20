@@ -1050,11 +1050,18 @@ extension NativeFiles {
         } ?? false
     }
 
+    // The root type is fixed for the lifetime of the mount. ZFS still
+    // reserves the same number of log records for each 64 KiB interval.
+    private static var intervalMask: UInt64 {
+        unsafe ufs == nil ? 65535 : UInt64(VirtioBlock.intervalBytes - 1)
+    }
+
     // Use the low offset bits as the buffer index, so a write can extend
     // either end without moving accepted bytes. Never bridge a gap.
     private static func buffer(_ t: Transfer, _ cpu: Int, _ vm: Int, _ address: UInt64) -> Bool {
         let end = t.offset + UInt64(t.count)
-        guard t.count <= 65536 else { return false }
+        let mask = intervalMask
+        guard UInt64(t.count) <= mask + 1 else { return false }
         let prior = SMP.metadata { unsafe windows[cpu] }
         var first = t.offset, limit = end
         if let old = prior {
@@ -1064,18 +1071,19 @@ extension NativeFiles {
             first = min(old.offset, first)
             limit = max(stop, limit)
         }
-        guard first >> 16 == (limit - 1) >> 16 else { return false }
+        guard first & ~mask == (limit - 1) & ~mask else { return false }
         if limit > t.size {
             // Admit contiguous EOF writes only. Never turn a proven
             // in-place overwrite into an unreserved allocation.
             guard first == t.size else { return false }
             if prior == nil {
                 // A complete interval cannot absorb another append.
-                guard end & 65535 != 0 else { return false }
+                guard end & mask != 0 else { return false }
                 if let fs = unsafe ufs?.usingQueue({ $0.independent = true }) {
                     return volume.read {
                         guard let file = fs.stat(t.number - (1 << 32)), file.generation == t.generation,
-                              file.size == t.size, fs.canAppend(file, windows: 4) else { return false }
+                              file.size == t.size,
+                              fs.canAppend(file, windows: 4, interval: mask + 1) else { return false }
                         return stage(t, cpu, vm, address, first, limit)
                     }
                 }
@@ -1094,7 +1102,7 @@ extension NativeFiles {
     private static func stage(_ t: Transfer, _ cpu: Int, _ vm: Int, _ address: UInt64,
                               _ first: UInt64, _ limit: UInt64) -> Bool {
         guard UserSpace.residentInput(vm, address, t.count, { bytes in
-            VirtioBlock.bufferWrite(cpu, offset: Int(t.offset & 65535), from: bytes)
+            VirtioBlock.bufferWrite(cpu, offset: Int(t.offset & intervalMask), from: bytes)
         }) else { return false }
         if t.size <= 256 { snapshotEpoch.advance() }
         SMP.metadata {
@@ -1134,7 +1142,7 @@ extension NativeFiles {
         guard let t = SMP.metadata({ unsafe windows[slot] }) else { return writebackOK }
         let cpu = Int(smp_cpu_id())
         var result: ResultCode?
-        VirtioBlock.withBufferedWrite(slot, offset: Int(t.offset & 65535), count: t.count) { bytes in
+        VirtioBlock.withBufferedWrite(slot, offset: Int(t.offset & intervalMask), count: t.count) { bytes in
             result = writeTransfer(t, cpu: cpu, bytes: bytes, deferred: true)
         }
         let ok: Bool
