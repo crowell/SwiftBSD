@@ -27,13 +27,23 @@ existing shared mappings are ineligible because stores can bypass disk I/O.
 ## Write buffering
 
 Each CPU can buffer one contiguous range of ordinary writes in 64 KiB
-of kernel memory. The range must fit inside an existing file larger than
-256 bytes, stay within one aligned 64 KiB window and pass the filesystem's
-allocation checks. All source pages must be resident. For UFS, the interval
-must cover whole sectors inside one allocated block. For ZFS, the log
-must have room for a full interval from every CPU. Other writes can still
-use the immediate path. The ZFS reserve ends at the next exclusive
-dispatch, so it does not reduce the capacity available to the scalar path.
+of kernel memory. The range must stay within one aligned 64 KiB window.
+All source pages must be resident. An in-place range must fit inside a
+file larger than 256 bytes. On UFS it must cover whole sectors inside
+one allocated block.
+
+A growing range starts exactly at the committed EOF. The owner includes
+the pending length when resolving append offsets and clipping reads.
+A tiny file snapshot expires when the kernel accepts the first append.
+The next interval uses the size after the preceding commit.
+
+UFS validates the old pointer tree and checks free maps for enough whole
+blocks to grow four full intervals, including up to two new indirect
+tables at each level per CPU. A direct allocation encountering such a
+reservation retries after exclusive dispatch drains the intervals.
+ZFS reserves both log slots and replay index memory for one full interval
+per CPU. Direct writes preserve this reserve. Near capacity the ordinary
+path can still spend all remaining space after draining the intervals.
 
 The kernel copies the bytes before returning to the application. The
 interval can grow in either direction within that window.

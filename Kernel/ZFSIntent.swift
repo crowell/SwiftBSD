@@ -235,6 +235,12 @@ struct ZFSIntent {
     private(set) var highestCreated: UInt64 = 0
     var writable: Bool { enabled && count < capacity }
     var remaining: Int { enabled ? capacity - count : 0 }
+
+    // Reserve replay index memory as well as disk space before accepting
+    // a deferred write. This does not advance the published count.
+    mutating func reserveWrites(_ n: Int) -> Bool {
+        n > 0 && n <= remaining && records.reserve(count + n - 1)
+    }
     var reservedBytes: UInt64 { headed ? UInt64(count + 1) * 8192 : 0 }
 
     private typealias Heads = InlineArray<1024, UInt32>

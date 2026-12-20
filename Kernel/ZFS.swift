@@ -57,6 +57,7 @@ struct ZFS {
         return used + min(totalBytes - used, intent.reservedBytes)
     }
     var remainingTransactions: Int { intent.remaining }
+    mutating func reserveWrites(_ n: Int) -> Bool { intent.reserveWrites(n) }
     var pendingTransactions: Int { intent.count }
     var transactionCapacity: Int { intent.capacity }
     static let maxWriteSize = 8192 - 376

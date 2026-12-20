@@ -937,16 +937,26 @@ extension NativeFiles {
         let offset: UInt64
         let count: Int
         let generation: UInt64
-        let size: UInt64
+        var size: UInt64
         var needsDrain = false
+        var growing: Bool { offset + UInt64(count) > size }
+    }
+
+    // Only this CPU may consume its pending EOF. Other CPUs fail the
+    // inode claim and retry after exclusive dispatch drains all windows.
+    static func logicalSize(_ i: Int, cpu: Int) -> UInt64? {
+        if let prior = unsafe windows[cpu], prior.index == i && prior.growing {
+            return prior.offset + UInt64(prior.count)
+        }
+        return stat(i)?.size
     }
 
     // Under the metadata ticket. Keep writes to aliases requiring
     // registry-wide refresh on the directory writer.
     static func claim(_ i: Int, incarnation id: UInt64, cpu: Int, position: Int, length: Int,
                       writing: Bool) -> Transfer? {
-        guard let info = stat(i), position >= 0,
-              info.size <= Int.max, writing || position < Int(info.size), id != 0, incarnation(i) == id,
+        guard let info = stat(i), position >= 0, let size = logicalSize(i, cpu: cpu),
+              size <= Int.max, writing || position < Int(size), id != 0, incarnation(i) == id,
               info.mode & 0o170000 == 0o100000, VirtioBlock.independentRoot,
               !PosixSHM.access({ $0.hasNative(info.inode) }) else { return nil }
         #if !XFCE
@@ -956,7 +966,7 @@ extension NativeFiles {
         // the per-job snapshot. Live reads would keep consuming the hint
         // before the scheduler could issue it to all pinned readers.
         if !writing && info.size <= 256 && (unsafe ufs != nil) { return nil }
-        let count = writing ? length : min(length, Int(info.size) - position)
+        let count = writing ? length : min(length, Int(size) - position)
         if writing {
             guard unsafe readWrite, info.links == 1, position <= Int.max - count,
                   editablePath(i, directory: false, metadataOnly: false) else { return nil }
@@ -1004,8 +1014,8 @@ extension NativeFiles {
             }
         }
         return withTransferPath(t) { name in
-            volume.read {
-                guard var view = unsafe pool, view.remainingTransactions >= reserve,
+            volume.write {
+                guard unsafe pool?.reserveWrites(reserve) == true, var view = unsafe pool,
                       let file = view.info(name, read: readPublished),
                       file.object + (1 << 48) == t.number, file.size == t.size else { return false }
                 return view.canOverwrite(file, read: readPublished)
@@ -1017,7 +1027,7 @@ extension NativeFiles {
     // either end without moving accepted bytes. Never bridge a gap.
     private static func buffer(_ t: Transfer, _ cpu: Int, _ vm: Int, _ address: UInt64) -> Bool {
         let end = t.offset + UInt64(t.count)
-        guard t.size > 256, end <= t.size, t.count <= 65536 else { return false }
+        guard t.count <= 65536 else { return false }
         let prior = SMP.metadata { unsafe windows[cpu] }
         var first = t.offset, limit = end
         if let old = prior {
@@ -1028,14 +1038,38 @@ extension NativeFiles {
             limit = max(stop, limit)
         }
         guard first >> 16 == (limit - 1) >> 16 else { return false }
-        if let fs = unsafe ufs {
-            guard first % 512 == 0, limit % 512 == 0,
-                  limit - first <= fs.blockSize - first % fs.blockSize else { return false }
+        if limit > t.size {
+            // Admit contiguous EOF writes only. Never turn a proven
+            // in-place overwrite into an unreserved allocation.
+            guard first == t.size else { return false }
+            if prior == nil {
+                // A complete interval cannot absorb another append.
+                guard end & 65535 != 0 else { return false }
+                if let fs = unsafe ufs?.usingQueue({ $0.independent = true }) {
+                    return volume.read {
+                        guard let file = fs.stat(t.number - (1 << 32)), file.generation == t.generation,
+                              file.size == t.size, fs.canAppend(file, windows: 4) else { return false }
+                        return stage(t, cpu, vm, address, first, limit)
+                    }
+                }
+            }
+        } else {
+            guard t.size > 256 else { return false }
+            if let fs = unsafe ufs {
+                guard first % 512 == 0, limit % 512 == 0,
+                      limit - first <= fs.blockSize - first % fs.blockSize else { return false }
+            }
         }
         if prior == nil && !canBuffer(t) { return false }
+        return stage(t, cpu, vm, address, first, limit)
+    }
+
+    private static func stage(_ t: Transfer, _ cpu: Int, _ vm: Int, _ address: UInt64,
+                              _ first: UInt64, _ limit: UInt64) -> Bool {
         guard UserSpace.residentInput(vm, address, t.count, { bytes in
             VirtioBlock.bufferWrite(cpu, offset: Int(t.offset & 65535), from: bytes)
         }) else { return false }
+        if t.size <= 256 { snapshotEpoch.advance() }
         SMP.metadata {
             unsafe windows[cpu] = Transfer(number: t.number, index: t.index, offset: first,
                 count: Int(limit - first), generation: t.generation, size: t.size)
@@ -1081,7 +1115,12 @@ extension NativeFiles {
         if writing && !synchronous && buffer(t, cpu, vm, address) { return .value(UInt64(t.count)) }
         // Only this CPU can acquire a new interval under the shared
         // grant. The claim already checked for a conflicting owner.
-        if t.needsDrain && !drain(cpu) { return .error(5) }
+        var t = t
+        if t.needsDrain {
+            guard drain(cpu), let size = SMP.metadata({ stat(t.index)?.size }) else { return .error(5) }
+            t.size = size
+            if writing && !synchronous && buffer(t, cpu, vm, address) { return .value(UInt64(t.count)) }
+        }
         if !writing {
             if let fs = unsafe ufs?.usingQueue({ $0.independent = true }) {
                 return volume.read {
@@ -1115,7 +1154,15 @@ extension NativeFiles {
         let existing = t.offset % 512 == 0 && count % 512 == 0 &&
             count <= fs.blockSize - t.offset % fs.blockSize && t.offset + count <= t.size
         if !existing {
-            return volume.write { writeUFS(fs, t, cpu: cpu, bytes: bytes, allocate: true) }
+            return volume.write {
+                // A direct allocation must not spend another CPU's space.
+                // Retry it after exclusive dispatch drains the reservations.
+                if !deferred && SMP.metadata({
+                    for i in 0..<4 where unsafe windows[i]?.growing == true { return true }
+                    return false
+                }) { return nil }
+                return writeUFS(fs, t, cpu: cpu, bytes: bytes, allocate: true)
+            }
         }
         return volume.read { writeUFS(fs, t, cpu: cpu, bytes: bytes, allocate: false) }
     }
@@ -1198,7 +1245,7 @@ extension NativeFiles {
             volume.write {
                 if !deferred {
                     let needed = 1 + (bytes.count - 1) / ZFS.maxWriteSize
-                    guard unsafe (pool?.remainingTransactions ?? 0) >= reserve + needed else { return nil }
+                    guard unsafe pool?.reserveWrites(reserve + needed) == true else { return nil }
                 }
                 return commitZFS(t, name: name, bytes: bytes)
             }

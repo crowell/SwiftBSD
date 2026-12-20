@@ -5637,7 +5637,7 @@ struct Filesystem {
                 else { return nil }
                 let offset: Int
                 if writing && file.flags & 8 != 0 {
-                    guard let size = NativeFiles.stat(i)?.size, size <= Int.max else { return nil }
+                    guard let size = NativeFiles.logicalSize(i, cpu: cpu), size <= Int.max else { return nil }
                     offset = Int(size)
                 } else { offset = positioned ? Int(r.x3) : file.offset }
                 guard offset >= 0, !writing || UInt64(offset) + r.x2 <= fileSize.bytes else { return nil }

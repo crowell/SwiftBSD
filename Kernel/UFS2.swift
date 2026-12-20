@@ -1382,6 +1382,25 @@ extension UFS2 where Device: UFSWritableDevice {
         return finish(&edit, now: now)
     }
 
+    // A shared volume grant excludes allocation until the caller has
+    // published its window. Validate the old tree and prove there are
+    // enough whole blocks for every CPU even if all intervals fill up.
+    // A 64 KiB aligned interval spans at most two tables at each level
+    // and includes the old tail if it needs fragment promotion.
+    func canAppend(_ handle: UFSInode, windows: Int) -> Bool {
+        var edit = UFSChange()
+        var block = UFSSector(repeating: 0)
+        guard windows > 0, windows <= 4, handle.regular, handle.size < UInt64(Int64.max),
+              loadSuper(&edit), let file = loadInode(handle, &block, &edit),
+              file.size == handle.size else { return false }
+        let end = (file.size | 65535) + 1
+        let owner = file.inode / inodesPerGroup
+        var plan = UFSResize(file, size: end, writing: file.size..<end, group: owner)
+        let perWindow = Int(65536 / blockSize) + 6
+        return inspect(file, &plan, &edit) && plan.reserve + (plan.tail == 0 ? 0 : 1) <= perWindow &&
+            room(windows * perWindow, tail: 0, from: owner, &edit) != nil
+    }
+
     func write(_ file: UFSInode, offset: UInt64, from bytes: Span<UInt8>, now: UInt64) -> Int? {
         update(file, offset: offset, bytes: bytes, length: nil, now: now) ? bytes.count : nil
     }
