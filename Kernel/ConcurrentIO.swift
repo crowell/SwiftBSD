@@ -268,7 +268,12 @@ struct VolatilePayload {
         if let buffer = unsafe Self.live {
             return unsafe body(buffer.span.extracting(range))
         }
-        return unsafe body(Self.storage.span.extracting(range))
+        // Borrow the static storage in place. A value read can give
+        // even an unrelated caller an 8 MiB temporary on amd64.
+        var bytes = unsafe Self.storage.mutableSpan
+        return bytes.withUnsafeMutableBufferPointer { buffer in
+            unsafe body(buffer.span.extracting(range))
+        }
     }
 }
 #endif
