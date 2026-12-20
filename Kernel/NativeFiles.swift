@@ -220,7 +220,13 @@ enum NativeFiles {
             return false
         }
         if layout.zfs {
-            unsafe pool = ZFS.open(sectors: disk.sectors, runtime: true, read: VirtioBlock.readRoot)
+            #if hasFeature(Embedded) && !ZFS_ROTATION_TESTS
+            let validation: ZFSValidationRead? = ZFSValidationRead()
+            #else
+            let validation: ZFSValidationRead? = nil
+            #endif
+            unsafe pool = ZFS.open(sectors: disk.sectors, runtime: true, validationRead: validation,
+                                   read: VirtioBlock.readRoot)
             guard unsafe pool?.identity == BootIdentity.zfs, VirtioBlock.attachRoot() != nil else {
                 unsafe pool = nil
                 VirtioBlock.disconnect()
@@ -1014,9 +1020,14 @@ extension NativeFiles {
                   editablePath(i, directory: false, metadataOnly: false) else { return nil }
         }
         guard SMP.claim(.native(info.inode), cpu: cpu) else { return nil }
+        // An extractor alternates reads of the archive with appends to
+        // its output. Reading a different inode can leave the output
+        // reserved. All aliases of the output still require writeback.
+        let pending = unsafe windows[cpu]?.number
+        let conflict = writing ? pending != nil : pending == info.inode
         return unsafe Transfer(number: info.inode, index: i, offset: UInt64(position),
                                count: count, generation: entries[i - first].generation, size: info.size,
-                               needsDrain: windows[cpu] != nil || failedWriteback)
+                               needsDrain: conflict || failedWriteback)
     }
 
     // A single mounted volume. Only operations which change UFS allocation

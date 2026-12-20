@@ -934,7 +934,7 @@ struct ZFSIntent {
             enabled = false
             let window = length + 16384
             var target = check.mutableSpan._consumingExtracting(0..<window)
-            guard disk.stillExported(read: read), read(start - 16, &target),
+            guard disk.validationWindow(start - 16, into: &target, read: read),
                   target.count == window, target.span.extracting(8192..<window).zfsZero else { return false }
             var previous = ZILBlock(repeating: 0)
             for i in 0..<8192 { previous[i] = target[i] }

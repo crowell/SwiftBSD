@@ -314,7 +314,11 @@ struct VirtQueue {
     // only that chain, even if the device completed another request first.
     mutating func submitBlock(cpu: Int, header: UInt64, data: UInt64, length: UInt32,
                               writable: Bool) -> Bool {
-        guard blockQueue, (0..<4).contains(cpu), count >= 12, length <= 131072,
+        // Slots 0...3 belong to individual CPUs. A larger ring can
+        // also host a three-way read in slots 4...6. Those slots never
+        // accept writes and cannot overlap the four ordinary chains.
+        let dedicated = (4...6).contains(cpu) && count >= 21 && writable
+        guard blockQueue, (0..<4).contains(cpu) || dedicated, count >= 12, length <= 131072,
               length % 512 == 0, length > 0 || !writable, sent == received || independent
         else { return false }
         let head = UInt16(cpu * 3)

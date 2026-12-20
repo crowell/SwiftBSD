@@ -1,6 +1,24 @@
 // Single-disk OpenZFS vdev. All sectors are 512 bytes and
 // relative to the partition. ZFSIntent handles intent log sectors.
 typealias ZFSRead = (UInt64, inout MutableSpan<UInt8>) -> Bool
+// Optionally read two sectors and a log range in one queue notification.
+// nil means the device cannot group reads. A submitted failure is false.
+#if hasFeature(Embedded)
+// Keep the freestanding device binding free of retained closures.
+struct ZFSValidationRead {
+    func callAsFunction(_ a: UInt64, _ b: UInt64, _ start: UInt64,
+                        _ pair: inout MutableSpan<UInt8>, _ data: inout MutableSpan<UInt8>) -> Bool? {
+        #if NATIVE_DISK && !ZFS_ROTATION_TESTS
+        VirtioBlock.readRootGroup(a, b, start, &pair, &data)
+        #else
+        nil
+        #endif
+    }
+}
+#else
+typealias ZFSValidationRead = (UInt64, UInt64, UInt64, inout MutableSpan<UInt8>,
+                               inout MutableSpan<UInt8>) -> Bool?
+#endif
 typealias ZFSBuffer = InlineArray<131072, UInt8>
 
 // XDR nvlist in vdev_phys_t. Scan the encoded pair lengths, never the
@@ -79,6 +97,7 @@ struct ZFSVdev {
     private let configTXG: UInt64
     private var primaryTrailer = InlineArray<40, UInt8>(repeating: 0)
     private var uberSector: UInt64 = 0
+    var validationRead: ZFSValidationRead?
     private(set) var txg: UInt64 = 0
     private(set) var timestamp: UInt64 = 0
     private(set) var root: ZFSPointer?
@@ -191,18 +210,33 @@ struct ZFSVdev {
     // label signature and the selected MOS pointer against their originals.
     func stillExported(read: ZFSRead) -> Bool {
         guard clean, let root else { return false }
-        var sector = InlineArray<512, UInt8>(repeating: 0)
-        do {
-            var bytes = sector.mutableSpan
-            guard read(255, &bytes) else { return false }
+        var label = InlineArray<512, UInt8>(repeating: 0)
+        var uber = InlineArray<512, UInt8>(repeating: 0)
+        var a = label.mutableSpan, b = uber.mutableSpan
+        return read(255, &a) && read(uberSector, &b) && matches(a.span, b.span, root)
+    }
+
+    private func matches(_ label: Span<UInt8>, _ uber: Span<UInt8>, _ root: ZFSPointer) -> Bool {
+        label.count == 512 && uber.count == 512 &&
+        label.extracting(472..<512).zfsEquals(primaryTrailer.span) &&
+        uber.zfs64(16) == txg && uber.zfs64(32) == timestamp &&
+        uber.extracting(40..<168).zfsEquals(root.raw.span)
+    }
+
+    // The validation window and both identity sectors are read from
+    // the device. No record may be submitted before all three arrive.
+    func validationWindow(_ start: UInt64, into window: inout MutableSpan<UInt8>,
+                          read: ZFSRead) -> Bool {
+        guard clean, let root else { return false }
+        if let validationRead {
+            var pair = InlineArray<1024, UInt8>(repeating: 0)
+            var both = pair.mutableSpan
+            if let ok = validationRead(255, uberSector, start, &both, &window) {
+                guard ok, both.count == 1024 else { return false }
+                return matches(both.span.extracting(0..<512), both.span.extracting(512..<1024), root)
+            }
         }
-        guard sector.span.extracting(472..<512).zfsEquals(primaryTrailer.span) else { return false }
-        do {
-            var bytes = sector.mutableSpan
-            guard read(uberSector, &bytes) else { return false }
-        }
-        return sector.span.zfs64(16) == txg && sector.span.zfs64(32) == timestamp &&
-               sector.span.extracting(40..<168).zfsEquals(root.raw.span)
+        return stillExported(read: read) && read(start, &window)
     }
 
     // Verify a physical copy before decompression. The DVA offset excludes

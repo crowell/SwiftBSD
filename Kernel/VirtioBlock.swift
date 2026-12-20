@@ -290,7 +290,7 @@ enum VirtioBlock {
         var work: SMP.Work?
         var done = false
     }
-    nonisolated(unsafe) private static var pending = InlineArray<4, Completion>(repeating: Completion())
+    nonisolated(unsafe) private static var pending = InlineArray<7, Completion>(repeating: Completion())
 
     static var independentRoot: Bool {
         ring { unsafe disk.root != nil && disk.queue.count >= 12 }
@@ -300,7 +300,7 @@ enum VirtioBlock {
     private static func bufferAddress(_ cpu: Int) -> UInt64 { payload + 131072 * UInt64(cpu + 1) }
 
     private static func failRing(_ message: StaticString) -> Bool {
-        for i in 0..<4 {
+        for i in 0..<7 {
             if let work = unsafe pending[i].work { SMP.finished(work) }
             unsafe pending[i] = Completion()
         }
@@ -311,7 +311,7 @@ enum VirtioBlock {
         guard unsafe disk.root != nil else { return false }
         if let used = unsafe disk.queue.pop() {
             let owner = Int(used.id / 3)
-            guard used.id % 3 == 0, owner < 4, unsafe !pending[owner].done,
+            guard used.id % 3 == 0, owner < 7, unsafe !pending[owner].done,
                   unsafe pending[owner].expected != 0 && pending[owner].expected == used.length
             else { return failRing("unexpected independent completion") }
             var status: UInt8 = 255
@@ -345,7 +345,9 @@ enum VirtioBlock {
         guard unsafe disk.queue.submitBlock(cpu: cpu, header: request, data: buffer,
                                            length: UInt32(n), writable: input)
         else { return failRing("invalid independent request") }
-        let work: SMP.Work? = n == 0 ? nil : input ? .diskRead : .diskWrite
+        // The three validation reads have a single issuer. Do not
+        // count them as overlapping work from independent callers.
+        let work: SMP.Work? = n == 0 || cpu >= 4 ? nil : input ? .diskRead : .diskWrite
         unsafe pending[cpu] = Completion(expected: input ? UInt32(n + 1) : 1, work: work)
         if let work { SMP.started(work) }
         return true
@@ -430,6 +432,33 @@ enum VirtioBlock {
                 return ring { reap(cpu) ?? failRing("independent request timed out") }
             }
         }
+    }
+
+    // The sole volume writer owns these three heads and the spare
+    // 128 KiB between the ordinary CPU buffers and staged writes until
+    // copyout. Other CPUs can still reap completions or issue a flush.
+    // Return nil only before publication, to select sequential reads.
+    static func readRootGroup(_ first: UInt64, _ second: UInt64, _ third: UInt64,
+                              _ pair: inout MutableSpan<UInt8>, _ data: inout MutableSpan<UInt8>) -> Bool? {
+        let base = payload + 5 * 131072
+        let n = data.count
+        guard pair.count == 1024, n > 0, n <= 131072 - 1024, n % 512 == 0 else { return false }
+        let sent: Bool? = ring {
+            guard unsafe disk.queue.count >= 21 else { return nil }
+            // Validate every range before publishing any descriptor.
+            guard rootSector(first, 512) != nil, rootSector(second, 512) != nil,
+                  rootSector(third, n) != nil,
+                  publish(4, .read, first, 512, buffer: base),
+                  publish(5, .read, second, 512, buffer: base + 512),
+                  publish(6, .read, third, n, buffer: base + 1024) else { return false }
+            unsafe disk.queue.notify(disk.device)
+            return true
+        }
+        guard let sent else { return nil }
+        guard sent, waitForCompletion(4), waitForCompletion(5), waitForCompletion(6) else { return false }
+        VirtioDMA.withBytes(base, 1024) { copy($0.span, into: &pair) }
+        VirtioDMA.withBytes(base + 1024, n) { copy($0.span, into: &data) }
+        return true
     }
 
     static func independentRead(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {

@@ -26,8 +26,10 @@ existing shared mappings are ineligible because stores can bypass disk I/O.
 
 ## Write buffering
 
-Each CPU can buffer one contiguous range of ordinary writes in 64 KiB
-of kernel memory. The range must stay within one aligned 64 KiB window.
+Each CPU can buffer one contiguous range of ordinary writes in a
+512 KiB aligned file window. The four buffers occupy 2 MiB of the
+existing 4 MiB block device arena. The kernel copies at most 128 KiB
+from user space per call.
 All source pages must be resident. An in-place range must fit inside a
 file larger than 256 bytes. On UFS it must cover whole sectors inside
 one allocated block.
@@ -51,9 +53,10 @@ A later write replaces overlapping bytes. A gap forces a commit, so the
 kernel never writes uninitialized bytes between two requests.
 
 A pending interval reserves the inode across calls. Another CPU trying
-to use that inode must retry under the directory writer. A read, stat,
-seek or sync on the owning CPU drains pending data before inspecting
-the file. The scheduler drains all pending intervals before exclusive
+to use that inode must retry under the directory writer. The owning CPU
+drains the buffer before a read through any alias of that inode. It can
+read a separate archive while accumulating writes to the extracted file.
+A stat, seek or sync on the owning CPU still drains pending data. The scheduler drains all pending intervals before exclusive
 dispatch, including close, fork, truncate, mapping, exit and reboot.
 This bounds the lifetime of buffered data to a scheduling interval.
 It can also put disk latency on the scheduler during a handoff.
@@ -77,8 +80,11 @@ polls holds no ring ticket. Any CPU can reap a completion. The used ID
 selects the owner, whose expected length and status must both match.
 Failures disconnect the device before its buffers can be recycled.
 
-Legacy requests and independent chains use different directory phases.
-[VirtQueue](Virtio.swift) also rejects attempts to mix them in flight.
+Legacy requests and independent chains cannot mix in flight.
+[VirtQueue](Virtio.swift) checks this on each submission. A ZFS writer
+can use three additional read chains on a sufficiently large queue. The
+writer owns the scratch space between the CPU buffers and UFS staging
+buffers until all three reads have completed and it has copied the data.
 AHCI and NVMe still use the original driver path.
 
 The UFS read cache admits simultaneous hits. A writer invalidates before
@@ -88,6 +94,11 @@ flight and its generation did not change during I/O. Cache ownership never
 spans a request to the device.
 
 ## UFS durability
+
+UFS checks each logical block and its allocation bits before writing.
+Physically consecutive sectors share a request up to the transport
+limit of 128 KiB on the native root. A gap, a partial sector or the
+device limit ends a request. This leaves the metadata barriers in place.
 
 When ARM64 reports CRC32 support, the kernel computes UFS metadata
 checksums with CRC32C instructions. The software implementation remains
@@ -130,15 +141,25 @@ exclusive ownership of the volume. VM work can continue on another CPU.
 Readers take a shared volume grant, use private mutable node caches and
 share a stable replay index. The sector cache can serve committed blocks
 and published log records. Tail validation and read-back verification
-always use device I/O. An append can read the predecessor, blank targets
-and blank successor together if they fit in one 64 KiB request within
-the same log region. Each part is still validated. Rotation tests bypass
-the cache and use separate validation reads.
+always use device I/O. In one log region the predecessor, up to eight
+targets and the blank successor fit in one 80 KiB read. If the queue
+has at least 21 descriptors, the writer submits this read alongside
+the label and uberblock sectors with one notification. Each response
+must match its descriptor, length, status and expected contents before
+the write. Smaller queues and other transports issue separate reads.
+Rotation tests bypass the cache and use separate validation reads.
 
 One writer at a time appends to the pool's single intent log. The volume
 grant protects publication of the record index. Growth of the index
 reserves physical memory under the VM frame allocator ticket. This does
 not change the disk format, log capacity or checkpoint procedure.
+
+A directory listing records the bounds of the registered children for
+up to 64 ZFS directories. Every scan still checks the parent and link
+count of each slot. Registering, moving or dropping a name invalidates
+the affected directories. Removing a directory also invalidates its own
+slot before reuse. The desktop overlay walks the pool whenever it needs
+to identify pinned boot entries.
 
 ## Tests
 

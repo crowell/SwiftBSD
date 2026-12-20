@@ -340,6 +340,41 @@ struct ZFSWriteTests {
             precondition(pool.info(name, read: trial.read)?.size == UInt64(count))
         }
 
+        // Return the log window first, followed by the two identity
+        // sectors. A grouped submission error is final. Only an unsupported
+        // transport can retry validation using individual reads.
+        for fault in 0...5 {
+            let grouped = Trial(disk, after: base)
+            var groups = 0
+            let readSet: ZFSValidationRead = { label, uber, start, pair, window in
+                groups += 1
+                if fault == 1 { return nil }
+                if fault == 2 { return false }
+                guard grouped.read(start, into: &window) else { return false }
+                do {
+                    var b = pair._mutatingExtracting(512..<1024)
+                    guard grouped.read(uber, into: &b) else { return false }
+                }
+                do {
+                    var a = pair._mutatingExtracting(0..<512)
+                    guard grouped.read(label, into: &a) else { return false }
+                }
+                if fault == 3 { pair[480] ^= 1 }
+                if fault == 4 { pair[512 + 16] ^= 1 }
+                if fault == 5 { window[window.count - 1] ^= 1 }
+                return true
+            }
+            var live = ZFS.open(sectors: disk.sectors, validationRead: readSet, read: grouped.read)!
+            let issued = live.writeSome(file, offset: 0, from: bytes.span,
+                                        read: grouped.read, write: grouped.write, flush: grouped.flush)
+            if fault < 2 {
+                precondition(issued == bytes.count && groups == 2 && grouped.writes == 2)
+                check(&live, grouped, bytes.count)
+            } else {
+                precondition(issued == nil && groups == 1 && !live.writable && grouped.writes == 0)
+            }
+        }
+
         // A single record now checks the previous record, destination
         // and blank successor in one read. Reject corruption in each one.
         for slot in 0..<3 {

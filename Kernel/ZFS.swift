@@ -96,9 +96,10 @@ struct ZFS {
         return dsl.raw.span.zfs64(dsl.bonus + 8)
     }
 
-    static func open(sectors: UInt64, runtime: Bool = false, read: ZFSRead) -> Self? {
+    static func open(sectors: UInt64, runtime: Bool = false, validationRead: ZFSValidationRead? = nil,
+                     read: ZFSRead) -> Self? {
         var cache = ZFSCache()
-        guard let disk = ZFSVdev.select(sectors: sectors, read: read), let pointer = disk.root,
+        guard var disk = ZFSVdev.select(sectors: sectors, read: read), let pointer = disk.root,
               let mos = ZFSNode.objectSet(pointer, kind: 1, on: disk, read: read),
               let id = bootDataset(mos, on: disk, cache: &cache, read: read),
               let dataset = mos.object(id, on: disk, cache: &cache, read: read),
@@ -133,6 +134,7 @@ struct ZFS {
               let dsl = mos.object(rootDS, on: disk, cache: &cache, read: read),
               dsl.raw[4] == 12, dsl.bonusSize >= 48 else { return nil }
         let used = dsl.raw.span.zfs64(dsl.bonus + 40)
+        disk.validationRead = validationRead
         var intent = ZFSIntent()
         guard intent.open(ds, dataset: id, mos: mos, meta: meta, used: used, runtime: runtime,
                           on: disk, cache: &cache, read: read) else {

@@ -84,6 +84,23 @@ struct VirtioDevice {
             precondition(multi.pop()?.id == UInt16(3 * cpu))
         }
         precondition(request(&multi, second: false) && !submit(3))
+        // Deliver three validation buffers and a regular CPU request
+        // out of order. A used head can only return its own chain.
+        var grouped = VirtQueue()
+        precondition(grouped.setup(VirtioDevice(size: 32), index: 0, dma: 0))
+        func read(_ slot: Int, _ writable: Bool = true) -> Bool {
+            grouped.submitBlock(cpu: slot, header: 65536 + UInt64(slot) * 32,
+                                data: 69632 + UInt64(slot) * 131072,
+                                length: slot == 6 ? 81920 : 512, writable: writable)
+        }
+        precondition(!read(4, false) && !read(7))
+        precondition(read(4) && read(5) && read(6) && read(2) && !read(5))
+        for (index, slot) in [6, 5, 2, 4].enumerated() {
+            complete(UInt16(index), UInt32(3 * slot), slot == 6 ? 81921 : 513)
+            precondition(grouped.pop()?.id == UInt16(3 * slot))
+        }
+        precondition(request(&grouped, second: false))
+
         var small = VirtQueue()
         precondition(small.setup(VirtioDevice(size: 4), index: 0, dma: 0))
         precondition(request(&small, second: false) && !request(&small, second: true))
