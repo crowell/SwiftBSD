@@ -55,14 +55,14 @@ disabled.
 ## Prebuilt desktop profiles
 
 From the repository root on Apple silicon, use the project's Swift toolchain
-and a standalone QEMU build with HVF, Cocoa, ramfb, virtio-rng and QMP.
+and a standalone QEMU build with HVF, Cocoa, VirtIO GPU, virtio-rng and QMP.
 The package tools need Python 3.9+, curl, OpenSSL and zstd.
 
 ```sh
 python3 Tools/run.py --system --apps --fetch
 ```
 
-QEMU opens a native 1024×768 window. With `--apps` the launcher opens Dillo on
+The ARM64 launcher opens a resizable QEMU window. With `--apps` it opens Dillo on
 a local page and Xfce Terminal with FreeBSD `/bin/sh`. The **SwiftBSD**
 menu and the five icons beside it launch Text Editor (Mousepad), File
 Manager (Thunar), Settings, Terminal and Web Browser. Dillo is a small
@@ -128,9 +128,38 @@ use the guest shell to start the packaged Xorg server and execute
 temporary home, MIME and font settings, GTK caches and a panel layout.
 It starts the private D-Bus session and Xfconf service before launching
 `xfce4-session`. Xfce starts its window manager, settings daemon, panel,
-Thunar and desktop. The drivers use `/dev/fb0`, `/dev/sysmouse` and
-`/dev/ttyv8` (single-user uses `/dev/ttyv0`). CPU execution is hardware accelerated under HVF. The
-framebuffer is software rendered with compositing off.
+Thunar and desktop. Input uses `/dev/sysmouse` and `/dev/ttyv8` (single-user
+uses `/dev/ttyv0`). HVF accelerates the CPU. Xorg renders in software with
+compositing off.
+
+### Resizing the ARM64 desktop
+
+Interactive ARM64 boots through `Tools/run.py` select `--gpu virtio`. Drag the
+window edge and release it. Cocoa waits about one second for resizing to
+settle and can constrain the window to its current aspect ratio. Run
+`xrandr --current` in Xfce Terminal to see the active size. To request a
+different shape, try `xrandr --output Virtual-1 --mode 1280x720`.
+
+The FreeBSD Xorg modesetting driver opens `/dev/dri/card0`. The Swift driver
+supports one 2D display, legacy KMS and 32-bit dumb buffers. It bounds the
+preferred size to 640×480 through 3840×2160. There is no 3D acceleration.
+The launcher listens for DRM hotplug events on `/dev/devctl` in the guest,
+reprobes with `xrandr --query` and applies the preferred mode. This image
+has devd disabled. The event reader owns the single devctl stream.
+
+For a fixed 1024×768 desktop, pass `--gpu ramfb`. This uses scfb on
+`/dev/fb0` and remains the default on amd64 and in headless smoke tests.
+The installed and UTM boot paths keep their existing display drivers.
+
+After building a package desktop, run the regression on a disposable disk.
+
+```sh
+python3 Tools/desktop/smoke.py arm64 --accel hvf --cpus 4 --packages --apps --resize-test
+```
+
+The test sends six host size changes through a private QEMU VNC socket.
+It checks QEMU pixels, RandR, the Xfce panel and desktop at every size.
+No VNC port is opened.
 
 **Use these images only for experiments.** The session runs as root.
 FreeBSD base and packages are read-only. Files saved in `/tmp` are lost

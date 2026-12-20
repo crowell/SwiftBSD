@@ -188,6 +188,42 @@ enum KMS {
             return 0
         }
 
+        // Coalesce the Xorg shadow damage into one rectangular upload.
+        // The GPU reads the actual pixels from the active dumb buffer.
+        // Copy/fill annotations require no emulation on the host.
+        func dirty(_ r: Request) -> UInt64 {
+            guard let i = lookup(r.get(0), fb: true) else { return 2 }
+            let mode = buffers[i].mode
+            let count = r.get(12)
+            guard count <= 256, r.get(4) & ~3 == 0 else { return 22 }
+            var x: UInt64 = 0, y: UInt64 = 0, right = mode.width, bottom = mode.height
+            if count != 0 {
+                let ok = UserSpace.read(r.get(16, 8), count * 8) { clips in
+                    x = mode.width
+                    y = mode.height
+                    right = 0
+                    bottom = 0
+                    func coordinate(_ at: Int) -> UInt64 {
+                        UInt64(clips[at]) | UInt64(clips[at + 1]) << 8
+                    }
+                    for j in 0..<Int(count) {
+                        let x1 = coordinate(j * 8), y1 = coordinate(j * 8 + 2)
+                        let x2 = coordinate(j * 8 + 4), y2 = coordinate(j * 8 + 6)
+                        guard x1 < x2, y1 < y2, x2 <= mode.width, y2 <= mode.height else { return false }
+                        x = min(x, x1)
+                        y = min(y, y1)
+                        right = max(right, x2)
+                        bottom = max(bottom, y2)
+                    }
+                    return true
+                }
+                guard let ok else { return 14 }
+                if !ok { return 22 }
+            }
+            if current != buffers[i].fb { return 0 }
+            return VirtioGPU.damage(x, y, right - x, bottom - y) ? 0 : 5
+        }
+
         mutating func ioctl(_ cmd: UInt64, _ r: inout Request, _ slot: Int, _ writable: Bool) -> UInt64 {
             if cmd == 0x2000641e { // SET_MASTER
                 guard writable, owner == nil || owner == slot else { return 16 }
@@ -252,11 +288,7 @@ enum KMS {
                 guard valid, mode.width == r.get(40, 2), mode.height == r.get(50, 2) else { return 22 }
                 guard VirtioGPU.select(UInt64(i + 2), mode) else { return 5 }
                 current = buffers[i].fb
-            case 0xc01864b1: // DIRTYFB
-                guard let i = lookup(r.get(0), fb: true) else { return 2 }
-                if current != buffers[i].fb { return 0 }
-                let mode = buffers[i].mode
-                return VirtioGPU.damage(0, 0, mode.width, mode.height) ? 0 : 5
+            case 0xc01864b1: return dirty(r)
             default: return 25
             }
             return 0
@@ -292,6 +324,7 @@ enum KMS {
     static func ioctl(_ command: UInt64, _ arg: UInt64, slot: Int, writable: Bool) -> ResultCode {
         let size = (command >> 16) & 8191
         guard size <= 104 else { return .error(25) }
+        if command & 0x40000000 != 0 && !UserSpace.accessible(arg, size, writing: true) { return .error(14) }
         var request = Request()
         if size != 0 {
             guard UserSpace.read(arg, size, { data in

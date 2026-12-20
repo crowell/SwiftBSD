@@ -26,6 +26,10 @@ and its desktop packages, and builds the kernel. QEMU starts a 6 GiB
 guest with Xfce Terminal and the Dillo browser open. To emulate an Intel
 guest, replace `--arch arm64 --accel hvf` with `--arch x86_64`.
 
+On ARM64, drag a corner of the QEMU window and pause for a second.
+Xfce adjusts its resolution. Check the active size with `xrandr --current`.
+Add `--gpu ramfb` to keep a fixed 1024×768 desktop.
+
 The desktop runs as **root** and can reach the host network. Use a
 disposable VM and trusted software.
 

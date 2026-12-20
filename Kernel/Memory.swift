@@ -2380,10 +2380,10 @@ enum UserSpace {
     private static let videoWrite = UserPage.inaccessible
 
     #if arch(arm64) && XFCE && !GOP
-    // Device mappings can survive close, fork and RMFB. Reserve the
-    // scanout pages once at boot and never return live aliases to the VM.
     static func clearScanout(_ address: UInt64, _ length: UInt64) { RAM.zero(address, length) }
 
+    // Device mappings can survive close, fork and RMFB. Reserve the
+    // scanout pages once at boot and never return live aliases to the VM.
     static func reserveScanouts() -> UInt64? {
         let pages = Int((KMS.bufferBytes * 2 + KMS.cursorBytes) / page)
         guard let first = unsafe frames.reserveBuffer(count: pages, in: upperCount..<FrameAllocator.capacity)
