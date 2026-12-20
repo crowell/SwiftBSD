@@ -80,9 +80,9 @@ private struct RootPartition: UFSWritableDevice {
             guard VirtioBlock.independentWrite(sector, from: bytes) else { return false }
             #if !XFCE
             // The volume grant or the sole group coordinator owns metadata
-            // writes. Install only completed small writes while the writer
+            // writes. Include cylinder groups and indirect blocks while the writer
             // count still excludes fills which raced this submission.
-            if bytes.count <= 8192 {
+            if bytes.count <= 65536 {
                 Self.cache.write { unsafe Self.sectorsRead.insert(sector, bytes) }
             }
             #endif
@@ -93,7 +93,13 @@ private struct RootPartition: UFSWritableDevice {
         // Invalidate before submission, including on a partial I/O failure.
         unsafe Self.sectorsRead.invalidate(sector, count: bytes.count)
         #endif
-        return VirtioBlock.writeRoot(sector, from: bytes)
+        guard VirtioBlock.writeRoot(sector, from: bytes) else { return false }
+        #if !XFCE
+        // The directory writer excludes independent reads and writes.
+        // Reuse the exact completed metadata on the next transaction.
+        if bytes.count <= 65536 { unsafe Self.sectorsRead.insert(sector, bytes) }
+        #endif
+        return true
     }
 
     #if hasFeature(Embedded)
@@ -469,6 +475,17 @@ extension NativeFiles {
         return BaseImage.path(parent, { fs.lookup($0, follow: false) }) ?? nil
     }
 
+    // The exclusive path can reuse immutable blocks and published records
+    // too. Mutation callbacks still use the device for export and tail
+    // validation, including verification after a flush.
+    private static func readStable(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        #if ZFS_ROTATION_TESTS
+        VirtioBlock.readRoot(sector, into: &bytes)
+        #else
+        unsafe RootPartition(sectors: BootIdentity.sectors).read(sector, into: &bytes)
+        #endif
+    }
+
     private static func refresh(_ i: Int) -> Bool {
         guard let old = stat(i) else { return false }
         let info: BaseImage.Metadata
@@ -476,7 +493,7 @@ extension NativeFiles {
             guard let file = inode(i, on: fs) else { return false }
             info = metadata(file, old.parent)
         } else {
-            guard let file = path(i, { name in unsafe pool?.info(name, read: VirtioBlock.readRoot) }) ?? nil
+            guard let file = path(i, { name in unsafe pool?.info(name, read: readStable) }) ?? nil
             else { return false }
             info = metadata(file, old.parent)
         }
@@ -514,7 +531,7 @@ extension NativeFiles {
                file.regular || file.directory || file.symlink {
                 return register(name, metadata(file, parent), generation: file.generation)
             }
-        } else if let file = component(parent, name, { path in unsafe pool?.info(path, read: VirtioBlock.readRoot) }) ?? nil {
+        } else if let file = component(parent, name, { path in unsafe pool?.info(path, read: readStable) }) ?? nil {
             return register(name, metadata(file, parent))
         }
         if VirtioBlock.attachRoot() != nil { unsafe misses.insert(parent, name) }
@@ -574,7 +591,7 @@ extension NativeFiles {
         } else {
             var lower = unsafe used, upper = 0, hasPinned = false
             guard BaseImage.path(parent, { path in
-                unsafe pool?.visit(in: path, read: VirtioBlock.readRoot) { name, file in
+                unsafe pool?.visit(in: path, read: readStable) { name, file in
                     if let base = pinnedEntry(parent, name) {
                         hasPinned = true
                         pinned(base)
@@ -625,12 +642,12 @@ extension NativeFiles {
             return fs.read(file, offset: offset, into: &bytes)
         }
         return path(i) { name -> Int? in
-            guard let file = unsafe pool?.info(name, read: VirtioBlock.readRoot) else { return nil }
+            guard let file = unsafe pool?.info(name, read: readStable) else { return nil }
             if file.symlink {
                 guard offset == 0 else { return nil }
-                return unsafe pool?.readLink(file, into: &bytes, read: VirtioBlock.readRoot)
+                return unsafe pool?.readLink(file, into: &bytes, read: readStable)
             }
-            return unsafe pool?.read(file, offset: offset, into: &bytes, read: VirtioBlock.readRoot)
+            return unsafe pool?.read(file, offset: offset, into: &bytes, read: readStable)
         } ?? nil
     }
 
@@ -1324,7 +1341,7 @@ extension NativeFiles {
                   let n = fs.write(file, offset: offset, from: bytes, now: now) else { return nil }
             count = n
         } else {
-            guard let file = path(i, { name in unsafe pool?.info(name, read: VirtioBlock.readRoot) }) ?? nil,
+            guard let file = path(i, { name in unsafe pool?.info(name, read: readStable) }) ?? nil,
                   let n = unsafe pool?.writeSome(file, offset: offset, from: bytes,
                                                read: VirtioBlock.readRoot, write: VirtioBlock.writeRoot,
                                                flush: VirtioBlock.flushRoot,
@@ -1343,7 +1360,7 @@ extension NativeFiles {
             guard let file = inode(i, on: fs),
                   fs.truncate(file, size: size, now: now) else { return false }
         } else {
-            guard let file = path(i, { name in unsafe pool?.info(name, read: VirtioBlock.readRoot) }) ?? nil,
+            guard let file = path(i, { name in unsafe pool?.info(name, read: readStable) }) ?? nil,
                   unsafe pool?.truncate(file, size: size, read: VirtioBlock.readRoot, write: VirtioBlock.writeRoot,
                                        flush: VirtioBlock.flushRoot,
                                        aliasesVerified: file.links > 1 && stat(i)?.links == file.links) == true else { return false }
