@@ -408,6 +408,45 @@ For the earlier kernel, supply its EFI application and add
 `--allow-serial-baseline`. This skips the overlap assertion and the
 new sync-flag checks on both guests in that pair.
 
+### Growing files and installing packages
+
+The [package probe](../Tests/NativePkg.c) ran on ARM64 HVF with four vCPUs,
+3 GiB of RAM and a VirtIO disk. Each sample started from separate copies of
+the same prepared installation. FreeBSD 15.2 GENERIC ran the probe in a
+chroot and SwiftBSD booted the installed root. Times are medians of three
+runs in milliseconds. The columns pair each kernel with its FreeBSD runs.
+Other builds and VM tests shared the host, so small differences can be noise.
+
+| Filesystem and workload | SwiftBSD `6061322` | GENERIC | SwiftBSD `edd7298` | GENERIC |
+|---|---:|---:|---:|---:|
+| UFS2, 1 MiB in 4 KiB writes | 130.516 | 0.944 | 54.414 | 0.954 |
+| UFS2, 1 MiB in 64 KiB writes | 9.677 | 0.594 | 6.941 | 0.586 |
+| UFS2, five packages | 1097.090 | 149.444 | 694.364 | 159.966 |
+| ZFS, 1 MiB in 4 KiB writes | 60.085 | 3.708 | 9.413 | 3.660 |
+| ZFS, 1 MiB in 64 KiB writes | 7.889 | 0.770 | 5.933 | 0.593 |
+| ZFS, five packages | 1025.240 | 141.697 | 680.618 | 128.065 |
+
+File growth includes create, sequential writes, one `fsync` and close.
+The package time sums two `pkg-static add` invocations per run. The first
+installs pkg 2.9.2 with `-f`. The second installs figlet 2.2.5_1,
+oniguruma 6.9.10_1, jq 1.8.2_1 and tree 2.3.2. Local FreeBSD archives
+keep downloads and repository resolution outside the measurements.
+After each SwiftBSD run GENERIC checked the cold disk with `fsck_ufs -fn`
+or a ZFS import and scrub. All twelve copies passed, including byte and
+append checks, `pkg-static check -s` and a jq evaluation.
+
+SwiftBSD now combines adjacent appends, reuses cached blocks, shares the
+[UFS dirty marker](../Kernel/UFSWriteConcurrency.md) across bounded edits
+and reads adjacent ZFS intent log blocks together. Package time fell by
+37% on UFS and 34% on ZFS. Small growing writes on UFS still cost 57 times
+as much as on GENERIC.
+
+To reproduce, use the [native test command](#reproduce) with
+`--probe-mode pkg --samples 3 --package-dir /path/to/cache` in place of
+`--probe-mode smp --samples 3`. Supply the five FreeBSD 15 aarch64 archives
+named `pkg.pkg`, `figlet.pkg`, `oniguruma.pkg`, `jq.pkg` and `tree.pkg`.
+Use a fresh installed image for each filesystem.
+
 ### Native I/O and private mappings
 
 These earlier results measure the first parallel I/O implementation,
