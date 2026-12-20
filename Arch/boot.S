@@ -91,6 +91,15 @@ arm64_crc32_words:
     crc32x w0, w0, x3
     crc32x w0, w0, x4
     ret
+
+// UFS uses the Castagnoli polynomial, unlike v7 data volumes.
+.global arm64_crc32c_words
+arm64_crc32c_words:
+    crc32cx w0, w0, x1
+    crc32cx w0, w0, x2
+    crc32cx w0, w0, x3
+    crc32cx w0, w0, x4
+    ret
 .arch_extension nocrc
 
 .global enable_mmu

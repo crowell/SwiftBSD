@@ -26,6 +26,34 @@ private extension Span where Element == UInt8 {
     // ffs_calc_sbhash and ffs_verify_dinode_ckhash use CRC-32C with
     // an all-ones seed, no final complement and a zeroed check field.
     func ufsCRC(_ initial: UInt32 = .max, zero: Int = -4, polynomial: UInt32 = 0x82f63b78) -> UInt32 {
+        #if arch(arm64) && hasFeature(Embedded) && NATIVE_DISK
+        // UFS inodes, cylinder groups and superblocks consist of whole
+        // 32-byte chunks. Clear just the checksum field in registers.
+        // The loader can run before global storage has been initialized.
+        if polynomial == 0x82f63b78, count % 32 == 0, zero % 4 == 0, arm64_has_crc32() != 0 {
+            var crc = initial
+            let input = bytes
+            var offset = 0
+            while offset < count {
+                var a = input.load(fromByteOffset: offset, as: UInt64.self)
+                var b = input.load(fromByteOffset: offset + 8, as: UInt64.self)
+                var c = input.load(fromByteOffset: offset + 16, as: UInt64.self)
+                var d = input.load(fromByteOffset: offset + 24, as: UInt64.self)
+                if zero >= offset && zero < offset + 32 {
+                    let mask: UInt64 = zero & 4 == 0 ? 0xffff_ffff_0000_0000 : 0x0000_0000_ffff_ffff
+                    switch (zero - offset) / 8 {
+                    case 0: a &= mask
+                    case 1: b &= mask
+                    case 2: c &= mask
+                    default: d &= mask
+                    }
+                }
+                crc = arm64_crc32c_words(crc, a, b, c, d)
+                offset += 32
+            }
+            return crc
+        }
+        #endif
         // Build the byte table locally. The boot loader may call this
         // before the kernel has initialized writable global storage.
         var table = InlineArray<256, UInt32>(repeating: 0)

@@ -95,6 +95,7 @@ private final class Trial {
     let fault: Fault
     var changes: [(sector: UInt64, data: [UInt8])]
     var reads = 0, writes = 0, flushes = 0
+    var damageByte: Int?
 
     init(_ disk: Disk, after previous: Trial? = nil, fault: Fault = .none) {
         self.disk = disk
@@ -115,7 +116,7 @@ private final class Trial {
         }
         if fault == .corrupt(reads) {
             // The MOS pointer check covers the start of its sector.
-            bytes[bytes.count == 512 && sector != 255 ? 16 : bytes.count - 1] ^= 1
+            bytes[damageByte ?? (bytes.count == 512 && sector != 255 ? 16 : bytes.count - 1)] ^= 1
         }
         return true
     }
@@ -379,6 +380,18 @@ struct ZFSWriteTests {
                 precondition(trial.writes == issued)
                 check(&active, trial, group * 8 * unit)
             }
+        }
+
+        // The second batch reads its predecessor, three targets and
+        // successor in a single request. Damage each block separately.
+        for slot in 0..<5 {
+            let trial = Trial(disk, after: base, fault: .corrupt(9))
+            trial.damageByte = 8192 * slot + 480
+            var active = seed
+            let n = active.writeSome(file, offset: 0, from: bytes.span, read: trial.read,
+                                     write: trial.write, flush: trial.flush)
+            precondition(n == 8 * unit && !active.writable && trial.writes == 1 && trial.flushes == 1)
+            check(&active, trial, 8 * unit)
         }
 
         // All exact interruption points are recoverable prefixes. A torn

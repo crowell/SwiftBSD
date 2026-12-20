@@ -5608,19 +5608,19 @@ struct Filesystem {
             }
             guard let (file, inode) = claimed else { return nil }
             defer { SMP.metadata { SMP.release(.native(inode), cpu: cpu) } }
+            if r.x8 == 95 || r.x8 == 550 {
+                return NativeFiles.sync(cpu, inode: inode) ? .value(0) : .error(5)
+            }
             guard NativeFiles.drain(cpu) else { return .error(5) }
             if r.x8 == 551 {
                 let fields = SMP.metadata { file.node.statFields() }
                 return UserSpace.residentOutput(vm, r.x1, 224) { fields.encode(into: &$0) } ? .value(0) : nil
             }
-            if r.x8 == 478 {
-                return SMP.metadata {
-                    guard r.x2 <= 2, let next = Self.seekOffset(file, r) else { return nil }
-                    Table.access { $0.files[handle.slot]!.offset = next }
-                    return .value(UInt64(next))
-                }
+            return SMP.metadata {
+                guard r.x2 <= 2, let next = Self.seekOffset(file, r) else { return nil }
+                Table.access { $0.files[handle.slot]!.offset = next }
+                return .value(UInt64(next))
             }
-            return VirtioBlock.independentFlush() ? .value(0) : .error(5)
         }
         guard r.x8 == 3 || r.x8 == 4 || r.x8 == 475 || r.x8 == 476,
               r.x2 > 0, r.x2 <= 131072 else { return nil }

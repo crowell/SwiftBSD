@@ -1024,6 +1024,14 @@ extension NativeFiles {
         return true
     }
 
+    static func sync(_ cpu: Int, inode: UInt64) -> Bool {
+        // A successful drain returns after the clean UFS superblock
+        // barrier or the ZIL barrier and readback. Only that same inode
+        // may use this commit to satisfy the caller's sync request.
+        let committing = SMP.metadata { unsafe windows[cpu]?.number == inode }
+        return drain(cpu) && (committing || VirtioBlock.independentFlush())
+    }
+
     static func drain(_ slot: Int) -> Bool {
         guard let t = SMP.metadata({ unsafe windows[slot] }) else { return writebackOK }
         let cpu = Int(smp_cpu_id())
