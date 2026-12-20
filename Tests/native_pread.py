@@ -38,15 +38,20 @@ def build(args, work):
     return program.read_bytes()
 
 
-def reference(args, work, media, runtime, token, *, prepare):
+def reference(args, work, media, runtime, token, *, prepare, benchmark=False):
+    packages = args.probe_mode == "pkg"
     folder = f"/mnt/root/native-pread-{token}"
     setup = UFS if args.fs == "ufs" else ZFS
-    if prepare:
+    if prepare or benchmark:
         setup = setup.replace("mount -o ro ", "mount -o rw ")
     script = "set -eu\n" + setup
     if prepare:
         script += (f"mkdir {folder}\ncp /tmp/probe {folder}/probe\n"
-                   f"chmod 755 {folder}/probe\n(cd {folder} && ./probe)\n")
+                   f"chmod 755 {folder}/probe\n")
+        if packages:
+            script += f"cp /tmp/*.pkg /tmp/pkg-static {folder}/\nchmod 755 {folder}/pkg-static\n"
+        else:
+            script += f"(cd {folder} && ./probe)\n"
         if args.pkg_archive:
             script += (f"cp /tmp/pkg.pkg {folder}/pkg.pkg\n"
                        f"cp /tmp/pkg-static {folder}/pkg-static\n"
@@ -56,6 +61,11 @@ def reference(args, work, media, runtime, token, *, prepare):
                        "cmp /tmp/loader /mnt/boot/loader.efi\n")
     else:
         script += f"test -x {folder}/probe\n"
+        if packages:
+            mode = "" if benchmark else " verify"
+            script += ("mount -t devfs devfs /mnt/dev\n"
+                       f"chroot /mnt /bin/sh -c 'cd /root/native-pread-{token} && "
+                       f"./probe{mode}'\numount /mnt/dev\n")
         if args.probe_mode in ("aio-pair", "smp"):
             script += (f"chroot /mnt /bin/sh -c 'cd /root/native-pread-{token} && "
                        "./probe verify'\n")
@@ -67,7 +77,7 @@ def reference(args, work, media, runtime, token, *, prepare):
     if args.fs == "ufs":
         script += "umount /mnt\n"
     elif prepare:
-        if args.probe_mode == "smp":
+        if args.probe_mode == "smp" or packages:
             # The synchronous workload can leave a large OpenZFS log
             # block. Reimport and seed the same small head as bsdinstall.
             script += "zpool export zroot\n" + ZFS
@@ -80,33 +90,52 @@ rm "$tmp"
     else:
         script += SCRUB
     script += "echo REFERENCE-DONE\n"
-    payload = work / ("prepare.tar" if prepare else "verify.tar")
+    stage = "prepare" if prepare else "generic" if benchmark else "verify"
+    payload = work / f"{stage}.tar"
     with tarfile.open(payload, "x") as archive:
         installer.add(archive, "run.sh", script.encode("ascii"))
         if prepare:
             installer.add(archive, "probe", build(args, work))
-            if args.pkg_archive:
+            if packages or args.pkg_archive:
+                path = args.package_dir / "pkg.pkg" if packages else args.pkg_archive
+                if packages:
+                    for name in ("figlet", "oniguruma", "jq", "tree"):
+                        installer.add(archive, name + ".pkg", (args.package_dir / (name + ".pkg")).read_bytes())
                 pkg_static = subprocess.check_output(
-                    ["tar", "-xOf", args.pkg_archive, "/usr/local/sbin/pkg-static"],
+                    ["tar", "-xOf", path, "/usr/local/sbin/pkg-static"],
                     stderr=subprocess.DEVNULL)
-                installer.add(archive, "pkg.pkg", args.pkg_archive.read_bytes())
+                installer.add(archive, "pkg.pkg", path.read_bytes())
                 installer.add(archive, "pkg-static", pkg_static)
             if args.app:
                 installer.add(archive, "loader", installer.application(args.app, args.arch))
     qemu, firmware, accel = runtime
     cmd = installer.reference.command(args.arch, qemu, firmware, media, payload,
                                       accel, memory_mib=3072, cpus=args.cpus)
-    cmd += ["-drive", f"file={work / 'installed.raw'},if=virtio,format=raw"]
-    log = args.logs / ("prepare.log" if prepare else "verify.log")
+    disk = work / ("generic.raw" if benchmark else "installed.raw")
+    cmd += ["-drive", f"file={disk},if=virtio,format=raw"]
+    log = args.logs / f"{stage}.log"
     output = installer.reference.run(args.arch, cmd, log)
     if b"REFERENCE-DONE" not in output.splitlines():
         raise RuntimeError(f"FreeBSD native probe failed: {log}")
-    if prepare and args.success_marker not in output:
+    if packages and not prepare:
+        if args.success_marker not in output:
+            raise RuntimeError(f"FreeBSD package check failed: {log}")
+        if benchmark:
+            report_pkg(output, "GENERIC")
+    if prepare and not packages and args.success_marker not in output:
         raise RuntimeError(f"FreeBSD reference program failed: {log}")
     if args.probe_mode == "smp" and prepare:
         report_smp(output, args.cpus, "GENERIC", args.samples)
     if not prepare and args.probe_mode in ("aio-pair", "smp") and args.success_marker not in output:
         raise RuntimeError(f"FreeBSD cold disk verification failed: {log}")
+
+
+def report_pkg(result, kernel):
+    times = re.findall(rb"^native-pkg (\w+) us=(\d+)$", result, re.M)
+    if [name for name, t in times if int(t)] != [b"grow4k", b"grow64k", b"pkg", b"apps"]:
+        raise RuntimeError(f"incomplete {kernel} package timings")
+    for name, t in times:
+        print(kernel, name.decode(), int(t), flush=True)
 
 
 def report_smp(result, cpus, kernel, samples):
@@ -179,6 +208,8 @@ def swiftbsd(args, work, runtime, token):
                     if not flags:
                         raise RuntimeError("missing overlap evidence")
                     print("SwiftBSD overlap mask", int(flags[1]), flush=True)
+            if args.probe_mode == "pkg":
+                report_pkg(result, "SwiftBSD")
             if args.expect_pair_marker and b"UFS paired sector write committed" not in result:
                 raise RuntimeError(f"UFS pair path was not executed: {log}")
             if args.pkg_archive:
@@ -211,6 +242,16 @@ def swiftbsd(args, work, runtime, token):
     print(f"SwiftBSD {args.arch} {args.fs} native {args.probe_mode} passed: {log}", flush=True)
 
 
+def clone(source, target):
+    if sys.platform == "darwin":
+        subprocess.run(["cp", "-c", source, target], check=True)
+    else:
+        shutil.copyfile(source, target)
+    if source.samefile(target):
+        raise ValueError("Expected an independent private disk")
+    target.chmod(0o600)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("arm64", "amd64"), required=True)
@@ -231,9 +272,11 @@ def main():
                         help="repeat the native SMP workload and report median and raw microseconds")
     parser.add_argument("--core-only", action="store_true",
                         help="run AP/copyout checks before the known open-target rename gap")
-    parser.add_argument("--probe-mode", choices=("pread", "aio-pair", "smp"), default="pread")
+    parser.add_argument("--probe-mode", choices=("pread", "aio-pair", "smp", "pkg"), default="pread")
     parser.add_argument("--expect-pair-marker", action="store_true",
                         help="require a test-kernel console marker from the paired UFS path")
+    parser.add_argument("--package-dir", type=Path,
+                        help="cached pkg, figlet, oniguruma, jq and tree archives for --probe-mode pkg")
     parser.add_argument("--pkg-archive", type=Path,
                         help="cached official pkg.pkg for an offline installed-UFS add/check")
     parser.add_argument("--log-dir", type=Path)
@@ -251,6 +294,11 @@ def main():
     if args.probe_mode == "smp":
         args.probe_source = Path(__file__).with_name("NativeSMP.c")
         args.success_marker = "Native SMP passed"
+    if args.probe_mode == "pkg":
+        if not args.package_dir or args.pkg_archive:
+            parser.error("package probe requires --package-dir alone")
+        args.probe_source = Path(__file__).with_name("NativePkg.c")
+        args.success_marker = "Native packages passed"
     args.probe_source = args.probe_source.expanduser().resolve(strict=True)
     args.success_marker = args.success_marker.encode("ascii")
     args.fastcall_marker = args.fastcall_marker.encode("ascii")
@@ -258,11 +306,16 @@ def main():
         args.pkg_archive = args.pkg_archive.expanduser().resolve(strict=True)
         if args.fs != "ufs":
             parser.error("--pkg-archive requires verified UFS")
-        manifest = json.loads(subprocess.check_output(
-            ["tar", "-xOf", args.pkg_archive, "+COMPACT_MANIFEST"]))
+    archives = {"pkg": args.pkg_archive} if args.pkg_archive else {}
+    if args.probe_mode == "pkg":
+        archives = {name: args.package_dir / (name + ".pkg")
+                    for name in ("pkg", "figlet", "oniguruma", "jq", "tree")}
+    for name, path in archives.items():
+        manifest = json.loads(subprocess.check_output(["tar", "-xOf", path, "+COMPACT_MANIFEST"]))
         abi = f"FreeBSD:15:{'aarch64' if args.arch == 'arm64' else 'amd64'}"
-        if manifest.get("name") != "pkg" or manifest.get("abi") != abi:
-            parser.error(f"expected cached pkg archive for {abi}")
+        if manifest.get("name") != name or manifest.get("abi") != abi:
+            parser.error(f"expected cached {name} archive for {abi}")
+        print(name, manifest["version"], abi, flush=True)
     source = args.image.expanduser().resolve(strict=True)
     if boot.disk_format(source) != "raw":
         raise ValueError("Expected an installed raw image")
@@ -276,25 +329,19 @@ def main():
         work = Path(directory)
         media = installer.reference.media(args.arch, args.fetch, work)
         disk = work / "installed.raw"
-        if sys.platform == "darwin":
-            subprocess.run(["cp", "-c", source, disk], check=True)
-        else:
-            shutil.copyfile(source, disk)
-        if source.samefile(disk):
-            raise ValueError("Expected an independent private disk")
-        disk.chmod(0o600)
+        clone(source, disk)
         try:
             reference(args, work, media, runtime, token, prepare=True)
+            if args.probe_mode == "pkg":
+                clone(disk, work / "generic.raw")
+                reference(args, work, media, runtime, token, prepare=False, benchmark=True)
             swiftbsd(args, work, runtime, token)
             reference(args, work, media, runtime, token, prepare=False)
         except Exception:
             # Keep the exact private disk that failed an import or cold check.
             # The source image is never attached to either guest.
             failure = args.logs / "failed-installed.raw"
-            if sys.platform == "darwin":
-                subprocess.run(["cp", "-c", disk, failure], check=True)
-            else:
-                shutil.copyfile(disk, failure)
+            clone(disk, failure)
             raise
         print(f"FreeBSD {args.arch} {args.fs} cold filesystem check passed", flush=True)
 

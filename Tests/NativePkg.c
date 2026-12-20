@@ -1,0 +1,85 @@
+/* Run unchanged under FreeBSD and SwiftBSD, then check the cold disk in FreeBSD. */
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <err.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static long long
+now(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t))
+        err(1, "clock_gettime");
+    return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+static void
+run(const char *name, char **args)
+{
+    int status;
+    long long start = now();
+    pid_t pid = fork();
+    if (pid == -1)
+        err(1, "fork");
+    if (pid == 0) {
+        execv(args[0], args);
+        err(1, "%s", args[0]);
+    }
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status))
+        errx(1, "%s failed", args[1]);
+    if (name)
+        printf("native-pkg %s us=%lld\n", name, now() - start);
+}
+
+static void
+grow(const char *name, size_t block, int verify)
+{
+    static unsigned char data[1048576], buf[65536];
+    for (size_t i = 0; i < sizeof(data); ++i)
+        data[i] = (i * 17 + (i >> 8) + (i >> 16)) & 255;
+    long long start = now();
+    if (!verify) {
+        int fd = open(name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd == -1)
+            err(1, "create %s", name);
+        for (size_t i = 0; i < sizeof(data); i += block)
+            if (write(fd, data + i, block) != (ssize_t)block)
+                err(1, "write %s at %zu", name, i);
+        if (fsync(fd) || close(fd))
+            err(1, "sync %s", name);
+        printf("native-pkg %s us=%lld\n", name, now() - start);
+    }
+    int fd = open(name, O_RDONLY);
+    if (fd == -1)
+        err(1, "open %s", name);
+    for (size_t i = 0; i < sizeof(data); i += sizeof(buf))
+        if (read(fd, buf, sizeof(buf)) != sizeof(buf) || memcmp(buf, data + i, sizeof(buf)))
+            errx(1, "data mismatch %s at %zu", name, i);
+    if (read(fd, buf, 1) || close(fd))
+        errx(1, "EOF %s", name);
+}
+
+int
+main(int argc, char **argv)
+{
+    int verify = argc == 2 && !strcmp(argv[1], "verify");
+    setvbuf(stdout, NULL, _IONBF, 0);
+    grow("grow4k", 4096, verify);
+    grow("grow64k", 65536, verify);
+    if (!verify) {
+        run("pkg", (char *[]){"./pkg-static", "add", "-f", "./pkg.pkg", NULL});
+        run("apps", (char *[]){"./pkg-static", "add", "./figlet.pkg", "./oniguruma.pkg",
+            "./jq.pkg", "./tree.pkg", NULL});
+    }
+    run(NULL, (char *[]){"/usr/local/sbin/pkg-static", "check", "-s",
+        "pkg", "figlet", "oniguruma", "jq", "tree", NULL});
+    run(NULL, (char *[]){"/usr/local/bin/jq", "-ne", "2+2 == 4", NULL});
+    puts("Native packages passed");
+    return 0;
+}
