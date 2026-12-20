@@ -24,6 +24,38 @@ Every UFS write submission and every new shared file mapping advances
 the counter. Scheduling another process leaves the copy valid. Files with
 existing shared mappings are ineligible because stores can bypass disk I/O.
 
+## Write buffering
+
+Each CPU can buffer one contiguous range of ordinary writes in 64 KiB
+of kernel memory. The range must fit inside an existing file larger than
+256 bytes, stay within one aligned 64 KiB window and pass the filesystem's
+allocation checks. All source pages must be resident. For UFS, the interval
+must cover whole sectors inside one allocated block. For ZFS, the log
+must have room for a full interval from every CPU. Other writes can still
+use the immediate path. The ZFS reserve ends at the next exclusive
+dispatch, so it does not reduce the capacity available to the scalar path.
+
+The kernel copies the bytes before returning to the application. The
+interval can grow in either direction within that window.
+A later write replaces overlapping bytes. A gap forces a commit, so the
+kernel never writes uninitialized bytes between two requests.
+
+A pending interval reserves the inode across calls. Another CPU trying
+to use that inode must retry under the directory writer. A read, stat,
+seek or sync on the owning CPU drains pending data before inspecting
+the file. The scheduler drains all pending intervals before exclusive
+dispatch, including close, fork, truncate, mapping, exit and reboot.
+This bounds the lifetime of buffered data to a scheduling interval.
+It can also put disk latency on the scheduler during a handoff.
+
+`O_SYNC` and `O_DSYNC` bypass the buffer. `fsync` and `fdatasync` wait
+for the commit. If that commit was for the requested inode, its final
+barrier satisfies the sync. Otherwise the kernel issues a device flush.
+A failed or short writeback disables writes to the root and latches an
+I/O error for later syncs. Unsynced data in memory can be lost on power
+failure. No writeback changes the ordering of a UFS commit or a ZFS log
+append.
+
 ## Block requests
 
 [The block driver](VirtioBlock.swift) reserves three descriptors per CPU.
@@ -40,15 +72,19 @@ Legacy requests and independent chains use different directory phases.
 AHCI and NVMe still use the original driver path.
 
 The UFS read cache admits simultaneous hits. A writer invalidates before
-submission. A miss can fill the cache only if it began with no writes in
+submission. A completed independent write of at most 8 KiB repopulates
+the affected sectors. A miss can fill the cache only if it began with no writes in
 flight and its generation did not change during I/O. Cache ownership never
 spans a request to the device.
 
 ## UFS durability
 
-Each admitted writer to an existing sector-aligned range in one filesystem
-block copies its bytes into its own staging buffer and offers its inode,
-offset and length. One of these writers checks the superblock, inode
+When ARM64 reports CRC32 support, the kernel computes UFS metadata
+checksums with CRC32C instructions. The software implementation remains
+available for other CPUs and for unusual input sizes.
+
+Each writer copies a sector-aligned range from a single filesystem block
+into its own staging buffer and offers its inode, offset and length. One of these writers checks the superblock, inode
 generations, allocation maps and physical ranges. It picks disjoint
 overwrites from the waiting requests. A lone writer proceeds immediately.
 Other writers wait for a change in the commit generation without competing
@@ -74,7 +110,10 @@ exclusive ownership of the volume. VM work can continue on another CPU.
 Readers take a shared volume grant, use private mutable node caches and
 share a stable replay index. The sector cache can serve committed blocks
 and published log records. Tail validation and read-back verification
-always use device I/O. Rotation tests bypass this cache.
+always use device I/O. An append can read the predecessor, blank targets
+and blank successor together if they fit in one 64 KiB request within
+the same log region. Each part is still validated. Rotation tests bypass
+the cache and use separate validation reads.
 
 One writer at a time appends to the pool's single intent log. The volume
 grant protects publication of the record index. Growth of the index
@@ -86,5 +125,6 @@ not change the disk format, log capacity or checkpoint procedure.
 `make test-virtqueue test-virtio-block test-ufs2` exercises the host-side
 drivers and filesystem. `python3 Tests/ufs.py arm64 --accel hvf` creates
 real FreeBSD volumes and exercises failures at every grouped write and
-flush boundary. See [the native SMP benchmark](../Docs/SMP.md#native-io-and-private-mappings)
+flush boundary. `python3 Tests/zfs_write.py arm64 --accel hvf` tests ZIL
+faults, recovery and FreeBSD import. See [the native write benchmarks](../Docs/SMP.md#native-write-performance)
 for the live guest tests and cold checks.

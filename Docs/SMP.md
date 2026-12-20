@@ -346,7 +346,72 @@ and cancellation with every secondary queued.
   an operation. A failed device operation returns its result to the caller
   without replaying a partially completed write.
 
+### Native write performance
+
+Single-worker times varied across runs. For this comparison the original
+kernel (`882716d`) and the buffered kernel (`36bd521`) ran the same timed
+loops. Each SwiftBSD build and stock FreeBSD 15.2 GENERIC ran the same
+probe binary on a disposable copy of the installation. Both guests used
+QEMU on ARM64 HVF, four vCPUs, 3 GiB of RAM and a VirtIO disk. The tables
+give medians of five samples.
+The FreeBSD column comes from the buffered kernel's pair.
+
+Each worker writes 384 KiB to an **existing 32 KiB file**. The first
+test overwrites it twelve times and calls `fsync` once. The adjacent
+test covers the same range twelve times in 4 KiB steps and syncs once.
+The last test calls `fsync` after each of twelve 32 KiB writes. That
+requires twelve separate commits. The multi-worker tests pin processes
+to separate CPUs and measure elapsed time until the last one finishes.
+
+#### UFS2 writes
+
+| Work per process | Workers | Before (µs) | After (µs) | FreeBSD (µs) |
+|---|---:|---:|---:|---:|
+| 32 KiB overwrites | 1 | 3,744 | 306 | 234 |
+| 32 KiB overwrites | 2 | 4,477 | 537 | 301 |
+| 32 KiB overwrites | 4 | 6,339 | 1,180 | 428 |
+| Adjacent 4 KiB writes | 1 | 28,228 | 506 | 267 |
+| Sync after each write | 1 | 3,908 | 2,311 | 1,152 |
+
+#### ZFS writes
+
+| Work per process | Workers | Before (µs) | After (µs) | FreeBSD (µs) |
+|---|---:|---:|---:|---:|
+| 32 KiB overwrites | 1 | 2,957 | 305 | 435 |
+| 32 KiB overwrites | 2 | 5,314 | 668 | 468 |
+| 32 KiB overwrites | 4 | 10,998 | 1,499 | 593 |
+| Adjacent 4 KiB writes | 1 | 18,713 | 475 | 524 |
+| Sync after each write | 1 | 3,078 | 2,009 | 2,249 |
+
+The original four-reader UFS test took 1,803 µs before and 1,828 µs
+after this change. The corresponding ZFS times were 5,954 and 5,609 µs.
+
+Most of the improvement comes from combining overlapping writes before
+a barrier. The [write buffering rules](../Kernel/UFSWriteConcurrency.md#write-buffering)
+also explain when the kernel writes immediately. Even with a sync after
+every write, both filesystems improved over the baseline. UFS still
+takes twice as long as FreeBSD in that test. These figures measure
+repeated writes to the same small range. They do not predict results for
+growing files, package extraction or writes to physical disks.
+
+The probe also checks that a second descriptor sees the correct bytes
+after overlapping writes, that gaps retain their original contents and
+that a bad source pointer leaves earlier writes intact. It covers
+`fdatasync`, close, `O_SYNC`, `O_DSYNC` and changes to `O_SYNC` through
+a duplicated descriptor. After a reboot GENERIC checked the four files
+on each disk. UFS passed `fsck_ufs -fn`, and the
+ZFS import and scrub reported zero errors. The UFS guest also installed
+and verified a cached `pkg` 2.9.2 archive.
+
+Use the [native test command](#reproduce) below with `--samples 5`.
+For the earlier kernel, supply its EFI application and add
+`--allow-serial-baseline`. This skips the overlap assertion and the
+new sync-flag checks on both guests in that pair.
+
 ### Native I/O and private mappings
+
+These earlier results measure the first parallel I/O implementation,
+before [write buffering](#native-write-performance).
 
 [NativeSMP.c](../Tests/NativeSMP.c) runs under FreeBSD 15.2 GENERIC and
 SwiftBSD on a disposable copy of the same installed root. Each guest has
