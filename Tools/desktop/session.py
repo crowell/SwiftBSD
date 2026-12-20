@@ -69,9 +69,9 @@ def prepare(c, *, persistent=False):
           b'string "org.freedesktop.DBus"')
 
 
-def visible(tree):
-    return (re.search(rb'"Xfce4-panel"\)\s+1024x[1-9][0-9]+\+', tree) and
-            re.search(rb'"Xfdesktop"\)\s+1024x768\+', tree) and
+def visible(tree, width=1024, height=768):
+    return (re.search(rb'"Xfce4-panel"\)\s+%dx[1-9][0-9]+\+' % width, tree) and
+            re.search(rb'"Xfdesktop"\)\s+%dx%d\+' % (width, height), tree) and
             all(name in tree for name in (b'"Xfwm4"', b'"Xfce4-session"', b'"Xfsettingsd"', b'"Thunar"')))
 
 
@@ -101,13 +101,25 @@ def windows(c, directory, check, label):
     raise RuntimeError(f"missing Xfce windows for {label}")
 
 
-def launch(c, directory):
+def follow_display(c):
+    # FreeBSD drm-kmod reports hotplug through devctl. This image has no
+    # devd running. Block on records instead of continually spawning xrandr.
+    # A mode set alone can use Xorg's cached preferred mode. Reprobe the
+    # outputs first, especially when the host asks for a new custom size.
+    c.run("sysctl hw.bus.devctl_queue=1")
+    c.send("cat /dev/devctl | while read -r event; do case \"$event\" in "
+           "'!system=DRM subsystem=CONNECTOR type=HOTPLUG cdev=dri/card0'*) "
+           "xrandr --query >/dev/null && xrandr --output Virtual-1 --preferred || echo 'RandR resize failed' ;; esac; done &")
+
+
+def launch(c, directory, *, kms=False):
     # Let D-Bus activate Xfconf via its packaged service descriptor.
     c.run("xfconf-query -l", b"xfce4-session")
     for setting in (
         "xfwm4 -p /general/use_compositing -n -t bool -s false",
         "xfce4-desktop -p /desktop-icons/style -n -t int -s 0",
-        "xfce4-desktop -p /backdrop/screen0/monitordefault/workspace0/last-image "
+        "xfce4-desktop -p /backdrop/screen0/monitor%s/workspace0/last-image "
+        % ("Virtual-1" if kms else "default") +
         "-n -t string -s /usr/local/share/backgrounds/xfce/xfce-blue.jpg",
         "xfce4-session -p /startup/ssh-agent/enabled -n -t bool -s false",
         "xsettings -p /Net/IconThemeName -t string -s Adwaita",
@@ -124,20 +136,20 @@ def launch(c, directory):
     # Check both the panel and desktop to rule out a black scan-out with a cursor.
     until = min(c.session.deadline, time.monotonic() + 175)
     while time.monotonic() < until:
-        frame = c.session.capture()
+        width, height, frame = c.session.frame()
         def pixel(x, y):
-            start = (1024 * y + x) * 3
+            start = (width * y + x) * 3
             return frame[start:start + 3]
-        if (len(set(frame[:24 * 3072])) > 24 and max(pixel(700, 12)) < 120 and
+        if (len(set(frame[:24 * width * 3])) > 24 and max(pixel(width * 2 // 3, 12)) < 120 and
                 all(pixel(x, y)[2] > pixel(x, y)[0] + 35
-                    for x in (150, 850) for y in (200, 600))):
+                    for x in (width // 7, width * 5 // 6) for y in (height // 4, height * 3 // 4))):
             break
         # Drain UART while waiting, without forking any guest processes.
         c.until(None, timeout=0.35)
     else:
         c.session.shot.replace(directory / "unpainted.ppm")
         raise RuntimeError("the mapped Xfce windows did not paint the framebuffer")
-    windows(c, directory, visible, "session")
+    windows(c, directory, lambda tree: visible(tree, width, height), "session")
     c.run("xprop -root _NET_SUPPORTING_WM_CHECK", b"_NET_SUPPORTING_WM_CHECK(WINDOW): window id")
     # Confirm identities and parentage, independent of window names.
     processes = c.run("ps -axo pid,ppid,comm")
@@ -484,7 +496,11 @@ def open_desktop_apps(c, directory, interactive=False, *, running=False):
     # by several seconds on TCG. Drain the console between QEMU captures.
     until = min(c.session.deadline, time.monotonic() + 30)
     while time.monotonic() < until:
-        if apps_painted(c.session.capture()):
+        width, height, frame = c.session.frame()
+        if interactive and (width, height) != (1024, 768):
+            print(f"Dillo and Xfce Terminal opened at {width}x{height}", flush=True)
+            return
+        if apps_painted(frame):
             c.session.shot.replace(directory / "xfce-desktop.ppm")
             print("PASS Dillo and Xfce Terminal with /bin/sh open together "
                   f"after {time.monotonic() - c.started:.2f} s from QEMU launch", flush=True)

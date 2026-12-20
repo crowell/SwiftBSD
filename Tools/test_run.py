@@ -43,10 +43,12 @@ class Runner(unittest.TestCase):
         self.assertIn("/a path/QEMU", launch)
         self.assertIn("--hold", launch)
         self.assertIn("--xfce", launch)
+        self.assertEqual(launch[launch.index("--gpu") + 1], "virtio")
         self.assertEqual(launch[launch.index("--cpus") + 1], "1")
         args = run.parse(["--arch", "x86_64", "--system", "--smoke", "--cpus", "4"])
         build, launch = run.boot(args, "qemu", "make")
         self.assertEqual(build[-1], ".build/x86_64/XfceSystem.img")
+        self.assertEqual(launch[launch.index("--gpu") + 1], "ramfb")
         self.assertEqual(launch[launch.index("--cpus") + 1], "4")
         self.assertIn("--system", launch)
         self.assertNotIn("--hold", launch)
@@ -210,10 +212,11 @@ class Runner(unittest.TestCase):
         prompt[start:start + 90] = b"\xff" * 90
         cursor = bytes(prompt)
         prompt[start:start + 90] = bytes(range(90))
-        console.session.capture.side_effect = [browser, terminal, empty, cursor, bytes(prompt)]
+        console.session.frame.side_effect = [(1024, 768, data) for data in
+                                             (browser, terminal, empty, cursor, bytes(prompt))]
         with patch.object(session, "windows"), contextlib.redirect_stdout(io.StringIO()):
             session.open_desktop_apps(console, self.root)
-        self.assertEqual(console.session.capture.call_count, 5)
+        self.assertEqual(console.session.frame.call_count, 5)
         self.assertEqual(console.until.call_count, 4)
         console.session.shot.replace.assert_called_once_with(self.root / "xfce-desktop.ppm")
 
@@ -297,7 +300,7 @@ class Runner(unittest.TestCase):
         replies = {("-machine", "help"): "virt   QEMU ARM Virtual Machine",
                    ("-accel", "help"): "tcg hvf",
                    ("-display", "help"): "none cocoa",
-                   ("-device", "help"): 'name "ramfb"\nname "virtio-keyboard-device"\n'
+                   ("-device", "help"): 'name "ramfb"\nname "virtio-gpu-device"\nname "virtio-keyboard-device"\n'
                    'name "virtio-rng-device"\nname "virtio-tablet-device"\nname "loader"'}
         with patch.object(run.shutil, "which", return_value="/bin/qemu"), \
              patch.object(run, "probe", side_effect=lambda _, *args: replies[args]):

@@ -62,6 +62,8 @@ def parse(argv):
                         help="allow the pinned macOS Swift toolchain download into .tools")
     parser.add_argument("--arch", choices=("arm64", "x86_64"),
                         help="guest CPU (default arm64 on Apple silicon, otherwise x86_64)")
+    parser.add_argument("--gpu", choices=("virtio", "ramfb"),
+                        help="VirtIO GPU for resizable ARM64 desktops, ramfb for fixed 1024x768")
     smoke.cpu_option(parser)
     parser.add_argument("--accel", default="auto", choices=("auto", "hvf", "tcg"),
                         help="use HVF on Apple silicon when available, otherwise TCG")
@@ -69,6 +71,10 @@ def parse(argv):
     args = parser.parse_args(argv)
     apple = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
     args.arch = args.arch or ("arm64" if apple else "x86_64")
+    if args.gpu is None:
+        args.gpu = "virtio" if args.arch == "arm64" and not args.smoke else "ramfb"
+    if args.gpu == "virtio" and args.arch != "arm64":
+        parser.error("--gpu virtio needs --arch arm64")
     if args.firefox and (not args.packages or args.smoke):
         parser.error("--firefox requires an interactive --packages desktop")
     if args.firefox_gui and (not args.online_firefox or args.apps):
@@ -139,7 +145,7 @@ def emulator(args):
         args.accel = "hvf" if args.hvf and "hvf" in accelerators else "tcg"
     if args.accel not in accelerators:
         raise Problem(f"{executable} lacks {args.accel} support. Check --qemu or --accel.")
-    required = {"ramfb", "loader"}
+    required = {"virtio-gpu-device" if args.gpu == "virtio" else "ramfb", "loader"}
     if arm:
         required.update(("virtio-keyboard-device", "virtio-tablet-device", "virtio-rng-device"))
     if args.system:
@@ -246,7 +252,7 @@ def boot(args, qemu, make):
         build = [make, "-f", "Arch/x86_64/Makefile", ".build/x86_64/" + image]
     launch = [sys.executable, "-u", "Tools/desktop/smoke.py", args.arch,
               "--system" if args.system else "--xfce", "--accel", args.accel, "--qemu", qemu,
-              "--cpus", str(args.cpus)]
+              "--cpus", str(args.cpus), "--gpu", args.gpu]
     if args.packages:
         launch.append("--packages")
         if args.disk_gib:

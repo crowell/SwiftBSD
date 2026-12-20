@@ -130,7 +130,12 @@ def command(args, directory, serial, http=None):
                   "-drive", f"file={kernel},format=raw,if=ide,snapshot=on"]
     if not args.x11:
         return flags + ["-nic", "none"]
-    flags += ["-device", "ramfb"]
+    if getattr(args, "gpu", "ramfb") == "virtio":
+        flags += ["-device", "virtio-gpu-device,xres=1024,yres=768"]
+        if args.hold and args.vnc is None and sys.platform == "darwin":
+            flags += ["-display", "cocoa,zoom-to-fit=on"]
+    else:
+        flags += ["-device", "ramfb"]
     if args.system:
         disk = prepare_disk(args, serial)
         nic = "virtio-net-device" if arm else "virtio-net-pci,disable-modern=on,addr=0x06"
@@ -241,15 +246,21 @@ def input_events(console, directory, before):
     print("PASS X pointer tracking, button and keyboard events")
 
 
-def start_xorg(console):
-    from session import XORG_CONFIG
-    console.send("cat >/tmp/xorg.conf <<EOF\n" + XORG_CONFIG + "EOF")
+def start_xorg(console, kms=False):
+    from session import KMS_CONFIG, XORG_CONFIG
+    config = KMS_CONFIG if kms else XORG_CONFIG
+    console.send("cat >/tmp/xorg.conf <<EOF\n" + config + "EOF")
     console.send("export DISPLAY=:1")
     console.send("/usr/local/libexec/Xorg :1 -dumbSched -config /tmp/xorg.conf -nolock -noreset -nolisten tcp "
                  "-logfile /tmp/Xorg.log -verbose 3 &")
     console.send("server=$!")
-    console.until(b"scfb: SaveScreen done\n")
-    console.run("xdpyinfo", b"1024x768 pixels")
+    if kms:
+        console.run("i=0; until xdpyinfo >/dev/null 2>&1; do kill -0 $server || break; "
+                    "i=$((i+1)); test $i -lt 50 || break; sleep .1; done; xrandr",
+                    b"Virtual-1 connected")
+    else:
+        console.until(b"scfb: SaveScreen done\n")
+        console.run("xdpyinfo", b"1024x768 pixels")
 
 
 def xeyes(console, directory):
@@ -361,9 +372,16 @@ def graphics(console, directory, args, http=None):
     if args.xfce:
         from session import prepare, launch, exercise, check_http
         prepare(console, persistent=args.packages)
-    start_xorg(console)
+    kms = getattr(args, "gpu", "ramfb") == "virtio"
+    start_xorg(console, kms)
     if args.xfce:
-        launch(console, directory)
+        launch(console, directory, kms=kms)
+        if kms:
+            from session import follow_display
+            follow_display(console)
+            if getattr(args, "resize_test", False):
+                import resize
+                resize.exercise(console, directory, args.resize_socket)
         if args.reopen and args.online_firefox:
             console.run("firefox --version", b"\nMozilla Firefox ")
             console.run("firefox --help", b"\nUsage: firefox [ options ... ] [URL]\n")
@@ -521,6 +539,11 @@ def smoke(args, directory, work):
             from session import local_server
             http = local_server(stack)
         argv = command(args, directory, work / "uart", http)
+        if getattr(args, "resize_test", False):
+            # Keep the RFB server private, including on hosts with long TMPDIRs.
+            private = stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))
+            args.resize_socket = Path(private) / "display"
+            argv += ["-vnc", "unix:" + str(args.resize_socket)]
         started = time.monotonic()
         guest = stack.enter_context(subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(guest.kill)
@@ -639,6 +662,9 @@ def main():
                         help="after --online-firefox, check the browser window and local page pixels")
     parser.add_argument("--packages", action="store_true", help="use the Xfce package image and persistent disk")
     parser.add_argument("--apps", action="store_true", help="open Dillo and Xfce Terminal together")
+    parser.add_argument("--resize-test", action="store_true",
+                        help="verify host-driven resizing with a private QEMU display")
+    parser.add_argument("--gpu", choices=("virtio", "ramfb"), default="ramfb")
     parser.add_argument("--hold", action="store_true", help="show X11 until Enter is pressed")
     parser.add_argument("--vnc", type=int, metavar="NUMBER", help="with --hold, use loopback-only VNC")
     parser.add_argument("--kernel", type=Path)
@@ -665,6 +691,12 @@ def main():
         parser.error("--vnc requires --hold and a display number between 0 and 99")
     if args.system:
         args.xfce = True
+    if args.resize_test:
+        if args.hold:
+            parser.error("--resize-test needs a disposable, headless guest")
+        args.gpu = "virtio"
+    if args.gpu == "virtio" and (args.arch != "arm64" or not args.xfce):
+        parser.error("VirtIO GPU needs the ARM64 Xfce kernel")
     if args.apps and not args.xfce:
         parser.error("--apps requires --xfce or --system")
     if args.hold or args.xfce:

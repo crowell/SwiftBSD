@@ -98,11 +98,26 @@ class Session:
         self.pointer(x, y, True)
         self.pointer(x, y, False)
 
-    def capture(self):
+    def frame(self):
         self.send("screendump", filename=str(self.shot))
         header, size, maximum, data = self.shot.read_bytes().split(b"\n", 3)
-        if (header, size, maximum, len(data)) != (b"P6", b"1024 768", b"255", 1024 * 768 * 3):
-            raise RuntimeError("ramfb mode mismatch")
+        width, height = map(int, size.split())
+        # QEMU's PPM writer emits Pixman's four-byte-aligned row stride.
+        # Older builds may omit this padding. Return packed RGB either way.
+        row = width * 3
+        stride = (row + 3) & ~3
+        if header != b"P6" or maximum != b"255" or width < 1 or height < 1:
+            raise RuntimeError("malformed QEMU screen capture")
+        if len(data) != row * height:
+            if len(data) != stride * height:
+                raise RuntimeError("malformed QEMU screen capture length")
+            data = b"".join(data[i:i + row] for i in range(0, len(data), stride))
+        return width, height, data
+
+    def capture(self):
+        width, height, data = self.frame()
+        if (width, height) != (1024, 768):
+            raise RuntimeError("expected 1024x768 scanout")
         return data
 
     def pixels(self, x, y, w, h, color, present=True):

@@ -221,6 +221,9 @@ enum Framebuffer {
         USBHost.poll()
         #endif
         guard available else { return false }
+        #if arch(arm64) && XFCE && !GOP
+        if DisplayEvents.poll() { return true }
+        #endif
         return access { state in
             #if GOP
             if !VideoConsole.hasPS2 { return before != state.vt.count + state.mouse.count }

@@ -1524,7 +1524,12 @@ struct SystemInfo {
         if !key.available { return .error(2) }
         if !translate && r.x4 != 0 {
             guard query == 0 else { return .error(1) }
-            if key.ifoffSetting || key == .maxUserWired || key == .hostID ||
+            #if arch(arm64) && GRAPHICS && XFCE && FRAMEBUFFER && !GOP
+            let displayQueue = key == .devctlQueue && KMS.available
+            #else
+            let displayQueue = false
+            #endif
+            if displayQueue || key.ifoffSetting || key == .maxUserWired || key == .hostID ||
                key == .domainname || key == .hostUUID {
                 guard uid == 0 else { return .error(1) }
             } else if key != .devname { // devname takes a device number as input
@@ -1977,7 +1982,22 @@ struct SystemInfo {
         case .jailIPv6: return number(16, 8)
         case .jailID, .jailParent, .jailChildren, .jailChildLimit, .jailPersist, .jailDying:
             return number(0)
-        case .devctlQueue, .jailVnet: return number(0)
+        case .jailVnet: return number(0)
+        case .devctlQueue:
+            #if arch(arm64) && GRAPHICS && XFCE && FRAMEBUFFER && !GOP
+            if KMS.available && r.x4 != 0 {
+                guard r.x5 == 4 else { return .error(22) }
+                guard let value = UserSpace.read(r.x4, 4, { $0[1] | $0[2] | $0[3] == 0 ? $0[0] : 255 })
+                else { return .error(14) }
+                guard value <= 1 else { return .error(22) }
+                let result = number(DisplayEvents.capacity)
+                if case .value = result { DisplayEvents.configure(value != 0) }
+                return result
+            }
+            return number(DisplayEvents.capacity)
+            #else
+            return number(0)
+            #endif
         #if NETWORK
         case .inet, .fibs: return number(1)
         case .currentFib: return number(0)
