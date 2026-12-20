@@ -887,3 +887,5 @@ check-driver-amd64: $(DRIVER_AMD64_OBJ)
 .PHONY: intel-efi
 intel-efi: $(DRIVER_AMD64_OBJ)
 	$(MAKE) -f Arch/uefi/Makefile native-efi NATIVE_LOGIN=1 INTEL_DRIVERS=1
+
+include Arch/armv7em/Makefile

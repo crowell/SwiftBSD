@@ -1,0 +1,67 @@
+# Included by the top-level Makefile. No FreeBSD base image or SDK required.
+QEMU_M ?= qemu-system-arm
+OBJCOPY_M ?= $(SWIFTBIN)llvm-objcopy
+M_DIR := Arch/armv7em
+M_BUILD := .build/swiftbsd-m
+M_SOURCES := $(M_DIR)/Shell.swift $(M_DIR)/Tasks.swift Kernel/ReadyQueues.swift Kernel/Console.swift
+M_TARGET := -target armv7em-none-none-eabi
+M_SWIFT = $(SAFE) $(M_TARGET) -target-cpu cortex-m4 -DSWIFTBSD_M -enable-experimental-feature Embedded \
+    -wmo -Osize -no-allocations -Xfrontend -function-sections -module-name SwiftBSDM \
+    -import-objc-header $(M_DIR)/platform.h -module-cache-path $(M_BUILD)/cache
+M_CLANG := $(M_TARGET) -mcpu=cortex-m4 -mthumb -mfloat-abi=soft -Oz -ffreestanding \
+    -ffunction-sections -fdata-sections -Wall -Wextra -Werror
+M_QFLAGS := -machine mps2-an386 -cpu cortex-m4 -display none
+
+.PHONY: swiftbsd-m swiftbsd-m-qemu check-swiftbsd-m
+swiftbsd-m: $(M_BUILD)/swiftbsd-m.uf2
+swiftbsd-m-qemu: $(M_BUILD)/mps2.elf
+	$(QEMU_M) $(M_QFLAGS) -serial mon:stdio -kernel $<
+check-swiftbsd-m: $(M_BUILD)/mps2.elf $(addprefix $(M_BUILD)/test-,cdc flashfs peripherals ble) check-s140
+	python3 Tests/boot_m.py $(QEMU_M) $(M_QFLAGS) -monitor none -serial stdio -kernel $<
+	$(M_BUILD)/test-cdc
+	$(M_BUILD)/test-flashfs
+	$(M_BUILD)/test-peripherals
+	$(M_BUILD)/test-ble
+	python3 -B Tests/test_uf2.py
+	$(MAKE) swiftbsd-m
+
+include Tests/s140.mk
+
+$(M_BUILD)/test-ble: CPPFLAGS += -DXIAO
+$(M_BUILD)/test-%: Tests/%.c $(M_DIR)/%.c $(wildcard $(M_DIR)/*.h) | $(M_BUILD)
+	$(CC) $(CPPFLAGS) -std=c11 -Wall -Wextra -Werror -I$(M_DIR) $(filter %.c,$^) -o $@
+
+$(M_BUILD):
+	mkdir -p $@
+
+M_COMMON := start.c tasks.c switch.S devices.c flash.c flashfs.c peripherals.c ble.c
+M_HW := xiao.c usb.c cdc.c s140.c
+M_SIM := mps2.c
+M_HEADERS := $(wildcard $(M_DIR)/*.h)
+
+$(M_BUILD)/mps2.elf: M_BASE = 0
+$(M_BUILD)/mps2.elf: $(addprefix $(M_DIR)/,$(M_SIM))
+$(M_BUILD)/xiao.elf: M_BASE = 0x27000
+$(M_BUILD)/xiao.elf: M_BOARD = -DXIAO
+$(M_BUILD)/xiao.elf: $(addprefix $(M_DIR)/,$(M_HW))
+$(M_BUILD)/mps2.elf $(M_BUILD)/xiao.elf: $(M_BUILD)/%.elf: $(addprefix $(M_DIR)/,$(M_COMMON)) \
+    $(M_HEADERS) $(M_DIR)/kernel.ld $(M_DIR)/Makefile $(M_SOURCES) Makefile | $(M_BUILD)
+	mkdir -p $(M_BUILD)/$*
+	$(SWIFTC) $(M_SWIFT) $(M_BOARD) -emit-object $(M_SOURCES) -o $(M_BUILD)/$*/swift.o
+	@set -e; for src in $(filter %.c %.S,$^); do \
+	    $(CLANG) $(M_CLANG) $(M_BOARD) -c $$src -o $(M_BUILD)/$*/$$(basename $$src).o; \
+	done
+	$(LD_LLD) --defsym=APP_BASE=$(M_BASE) -T $(M_DIR)/kernel.ld --gc-sections \
+	    -o $@ $(M_BUILD)/$*/swift.o $(addprefix $(M_BUILD)/$*/,$(addsuffix .o,$(notdir $(filter %.c %.S,$^))))
+
+$(M_BUILD)/swiftbsd-m.bin: $(M_BUILD)/xiao.elf
+	$(OBJCOPY_M) -O binary $< $@
+
+$(M_BUILD)/swiftbsd-m.uf2: $(M_BUILD)/swiftbsd-m.bin Tools/uf2.py
+	python3 Tools/uf2.py $< $@
+
+.PHONY: swiftbsd-m-ble-test
+swiftbsd-m-ble-test: $(M_BUILD)/xiao_ble
+$(M_BUILD)/xiao_ble: Tests/xiao_ble.swift Tests/xiao_ble.plist | $(M_BUILD)
+	/usr/bin/swiftc -module-cache-path $(M_BUILD)/mac-cache $< -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist \
+	    -Xlinker Tests/xiao_ble.plist -o $@

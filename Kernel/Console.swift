@@ -20,6 +20,7 @@ enum Console {
         put(32)
     }
 
+    #if !SWIFTBSD_M
     static func hex(_ value: UInt64) {
         write("0x")
         var shift = 60
@@ -45,10 +46,13 @@ enum Console {
         write("\n")
         power_off()
     }
+    #endif
 }
 
+#if !SWIFTBSD_M
 @_cdecl("kernel_fault")
 func kernelFault(_ esr: UInt64, _ pc: UInt64, _ far: UInt64) {
     Console.write("FAIL EL1 ")
     Console.fault(esr, pc, far)
 }
+#endif

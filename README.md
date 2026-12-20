@@ -54,6 +54,16 @@ with a blank virtual disk. Start with UFS2. Single-disk ZFS still requires
 [offline log renewal](Arch/uefi/BSDINSTALL.md#renew-a-swiftbsd-zfs-log).
 There’s also an [offline Xfce ISO for UTM](Arch/uefi/INSTALL.md).
 
+## SwiftBSD-M on Cortex-M4
+
+Run `make check-swiftbsd-m` to boot the Embedded Swift shell in QEMU, check
+USB control requests and build a Seeed XIAO nRF52840 UF2. Use
+`make swiftbsd-m-qemu` for an interactive session. This microcontroller
+target shares the ready queue and console with SwiftBSD. It supports
+preemptive background jobs, external flash files, GPIO, ADC, I²C, SPI and
+an optional Bluetooth LE Nordic UART service. See the
+[USB-C setup, commands and board tests](Docs/SwiftBSD-M.md).
+
 ## Kernel development
 
 The kernel builds with Swift’s strict memory safety checks and
