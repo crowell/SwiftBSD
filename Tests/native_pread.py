@@ -121,7 +121,7 @@ rm "$tmp"
         if args.success_marker not in output:
             raise RuntimeError(f"FreeBSD package check failed: {log}")
         if benchmark:
-            report_pkg(output, "GENERIC")
+            return report_pkg(output, "GENERIC")
     if prepare and not packages and args.success_marker not in output:
         raise RuntimeError(f"FreeBSD reference program failed: {log}")
     if args.probe_mode == "smp" and prepare:
@@ -132,10 +132,22 @@ rm "$tmp"
 
 def report_pkg(result, kernel):
     times = re.findall(rb"^native-pkg (\w+) us=(\d+)$", result, re.M)
-    if [name for name, t in times if int(t)] != [b"grow4k", b"grow64k", b"pkg", b"apps"]:
+    if [name for name, _ in times] != [b"grow4k", b"grow64k", b"pkg", b"apps"] or not all(
+            int(t) for _, t in times):
         raise RuntimeError(f"incomplete {kernel} package timings")
-    for name, t in times:
-        print(kernel, name.decode(), int(t), flush=True)
+    sample = {name.decode(): int(t) for name, t in times}
+    # Sum within a single installation before taking the median across disks.
+    sample["install"] = sample["pkg"] + sample["apps"]
+    for name, t in sample.items():
+        print(kernel, name, t, flush=True)
+    return sample
+
+
+def package_summary(samples):
+    for kernel, runs in samples.items():
+        for workload in runs[0]:
+            values = [run[workload] for run in runs]
+            print(kernel, workload, "median_us", statistics.median(values), values, flush=True)
 
 
 def report_smp(result, cpus, kernel, samples):
@@ -209,7 +221,7 @@ def swiftbsd(args, work, runtime, token):
                         raise RuntimeError("missing overlap evidence")
                     print("SwiftBSD overlap mask", int(flags[1]), flush=True)
             if args.probe_mode == "pkg":
-                report_pkg(result, "SwiftBSD")
+                package_times = report_pkg(result, "SwiftBSD")
             if args.expect_pair_marker and b"UFS paired sector write committed" not in result:
                 raise RuntimeError(f"UFS pair path was not executed: {log}")
             if args.pkg_archive:
@@ -240,6 +252,8 @@ def swiftbsd(args, work, runtime, token):
                 guest.kill()
                 guest.wait(timeout=20)
     print(f"SwiftBSD {args.arch} {args.fs} native {args.probe_mode} passed: {log}", flush=True)
+    if args.probe_mode == "pkg":
+        return package_times
 
 
 def clone(source, target):
@@ -334,6 +348,7 @@ def main():
             reference(args, work, media, runtime, token, prepare=True)
             prepared, logs = disk, args.logs
             repeat = args.samples if args.probe_mode == "pkg" else 1
+            results = {"GENERIC": [], "SwiftBSD": []}
             for sample in range(repeat):
                 run = work
                 if repeat > 1:
@@ -345,9 +360,14 @@ def main():
                     clone(prepared, disk)
                 if args.probe_mode == "pkg":
                     clone(prepared, run / "generic.raw")
-                    reference(args, run, media, runtime, token, prepare=False, benchmark=True)
-                swiftbsd(args, run, runtime, token)
+                    generic = reference(args, run, media, runtime, token, prepare=False, benchmark=True)
+                guest = swiftbsd(args, run, runtime, token)
                 reference(args, run, media, runtime, token, prepare=False)
+                if args.probe_mode == "pkg":
+                    results["GENERIC"].append(generic)
+                    results["SwiftBSD"].append(guest)
+            if repeat > 1:
+                package_summary(results)
         except Exception:
             # Keep the exact private disk that failed an import or cold check.
             # The source image is never attached to either guest.
