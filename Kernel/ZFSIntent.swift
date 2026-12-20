@@ -800,19 +800,6 @@ struct ZFSIntent {
         return Record(kind: kind, object: a, offset: b, length: n)
     }
 
-    // Append only to the checked blank tail and leave a blank successor.
-    // After any uncertain result disable writes until a fresh open.
-    private func commit(_ index: Int, block: inout ZILBlock, read: ZFSRead,
-                        write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
-        link(index, into: &block)
-        seal(index, block: &block)
-        var buf = ZILBlock(repeating: 0)
-        return load(index + 1, into: &buf, read: read) && buf.span.zfsZero &&
-               load(index, into: &buf, read: read) && buf.span.zfsZero &&
-               write(sector(index), block.span.extracting(0..<(index < 0 ? 4096 : 8192))) && flush() &&
-               load(index, into: &buf, read: read) && buf.span.zfsEquals(block.span)
-    }
-
     private mutating func prepare(_ disk: ZFSVdev, read: ZFSRead) -> Bool {
         enabled = false
         guard disk.stillExported(read: read) else { return false }
@@ -832,7 +819,13 @@ struct ZFSIntent {
         if headed { return true }
         var first = ZILBlock(repeating: 0)
         first.put(136, 184)
-        guard commit(-1, block: &first, read: read, write: write, flush: flush) else { return false }
+        link(-1, into: &first)
+        seal(-1, block: &first)
+        var buf = ZILBlock(repeating: 0)
+        guard load(0, into: &buf, read: read), buf.span.zfsZero,
+              load(-1, into: &buf, read: read), buf.span.zfsZero,
+              write(sector(-1), first.span.extracting(0..<4096)), flush(),
+              load(-1, into: &buf, read: read), buf.span.zfsEquals(first.span) else { return false }
         headed = true
         return true
     }
@@ -908,6 +901,23 @@ struct ZFSIntent {
             }
         }
 
+        guard commit(disk, slots: slots, payload: payload.span.extracting(0..<length),
+                     read: read, write: write, flush: flush) else { return false }
+        // No fallible operations past this point. Publish the entire batch
+        // only after its barrier and exact byte-for-byte verification.
+        for i in 0..<slots { remember(events[i]) }
+        enabled = true
+        return true
+    }
+
+    // Metadata, short writes and full batches use identical checks. Only
+    // contiguous log slots in one region may share a validation request.
+    @inline(never)
+    private mutating func commit(_ disk: ZFSVdev, slots: Int, payload: Span<UInt8>,
+                                 read: ZFSRead, write: (UInt64, Span<UInt8>) -> Bool,
+                                 flush: () -> Bool) -> Bool {
+        let length = slots * 8192
+        precondition(slots > 0 && slots <= Self.batchSlots && length == payload.count)
         let start = sector(count)
         var check = InlineArray<65536, UInt8>(repeating: 0)
         // Include both neighbours when the complete validation window
@@ -935,16 +945,10 @@ struct ZFSIntent {
             guard read(start, &target), target.count == length, target.span.zfsZero,
                   load(count + slots, into: &tail, read: read), tail.span.zfsZero else { return false }
         }
-        let sent = payload.span.extracting(0..<length)
         guard startLog(read: read, write: write, flush: flush),
-              write(start, sent), flush() else { return false }
+              write(start, payload), flush() else { return false }
         var target = check.mutableSpan._consumingExtracting(0..<length)
-        guard read(start, &target), target.span.zfsEquals(sent) else { return false }
-        // No fallible operations past this point. Publish the entire batch
-        // only after its barrier and exact byte-for-byte verification.
-        for i in 0..<slots { remember(events[i]) }
-        enabled = true
-        return true
+        return read(start, &target) && target.span.zfsEquals(payload)
     }
 
     mutating func append(_ object: UInt64, on disk: ZFSVdev, at offset: UInt64, bytes: Span<UInt8>,
@@ -1031,8 +1035,10 @@ struct ZFSIntent {
             event.replaced = replacing
             event.directory = directory
         }
-        guard prepare(disk, read: read), startLog(read: read, write: write, flush: flush),
-              commit(count, block: &block, read: read, write: write, flush: flush) else { return false }
+        link(count, into: &block)
+        seal(count, block: &block)
+        guard commit(disk, slots: 1, payload: block.span, read: read, write: write,
+                     flush: flush) else { return false }
         remember(event)
         enabled = true
         return true

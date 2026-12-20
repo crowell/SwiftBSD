@@ -340,6 +340,21 @@ struct ZFSWriteTests {
             precondition(pool.info(name, read: trial.read)?.size == UInt64(count))
         }
 
+        // A single record now checks the previous record, destination
+        // and blank successor in one read. Reject corruption in each one.
+        for slot in 0..<3 {
+            let trial = Trial(disk, after: base, fault: .corrupt(3))
+            trial.damageByte = 8192 * slot + 480
+            var active = seed
+            precondition(!active.truncate(file, size: 17, read: trial.read,
+                                          write: trial.write, flush: trial.flush))
+            precondition(!active.writable && trial.writes == 0 && trial.flushes == 0)
+        }
+        let single = Trial(disk, after: base)
+        var one = seed
+        precondition(one.truncate(file, size: 17, read: single.read, write: single.write, flush: single.flush))
+        precondition(single.reads == 4 && single.writes == 1 && single.flushes == 1)
+
         let ok = Trial(disk, after: base)
         var pool = seed
         precondition(pool.write(file, offset: 0, from: bytes.span,
