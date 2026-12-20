@@ -65,6 +65,33 @@ grow(const char *name, size_t block, int verify)
         errx(1, "EOF %s", name);
 }
 
+static void
+append_checks(int verify)
+{
+    const char *name = "append-check";
+    static const char expected[] = "abcdeXYZijklm";
+    char buf[sizeof(expected)];
+    struct stat st;
+    if (!verify) {
+        int fd = open(name, O_RDWR | O_APPEND | O_CREAT | O_EXCL, 0600);
+        int other = open(name, O_RDWR);
+        if (fd < 0 || other < 0)
+            err(1, "open append");
+        if (write(fd, "abc", 3) != 3 || write(fd, "de", 2) != 2 ||
+            write(fd, "fgh", 3) != 3 || pread(other, buf, 8, 0) != 8 ||
+            memcmp(buf, "abcdefgh", 8))
+            errx(1, "append visibility");
+        if (write(fd, "ijk", 3) != 3 || pwrite(other, "XYZ", 3, 5) != 3 ||
+            write(fd, "lm", 2) != 2 || fstat(other, &st) || st.st_size != 13 ||
+            lseek(other, 0, SEEK_END) != 13 || fdatasync(fd) || close(other) || close(fd))
+            errx(1, "append offset");
+    }
+    int fd = open(name, O_RDONLY);
+    if (fd == -1 || read(fd, buf, sizeof(buf)) != sizeof(expected) - 1 ||
+        memcmp(buf, expected, sizeof(expected) - 1) || close(fd))
+        errx(1, "append contents");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -77,6 +104,7 @@ main(int argc, char **argv)
         run("apps", (char *[]){"./pkg-static", "add", "./figlet.pkg", "./oniguruma.pkg",
             "./jq.pkg", "./tree.pkg", NULL});
     }
+    append_checks(verify);
     run(NULL, (char *[]){"/usr/local/sbin/pkg-static", "check", "-s",
         "pkg", "figlet", "oniguruma", "jq", "tree", NULL});
     run(NULL, (char *[]){"/usr/local/bin/jq", "-ne", "2+2 == 4", NULL});

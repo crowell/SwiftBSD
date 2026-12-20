@@ -269,7 +269,7 @@ def main():
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--allow-serial-baseline", action="store_true")
     parser.add_argument("--samples", type=int, choices=(1, 3, 5), default=1,
-                        help="repeat the native SMP workload and report median and raw microseconds")
+                        help="repeat the SMP workload or the package probe (fresh clones for each install)")
     parser.add_argument("--core-only", action="store_true",
                         help="run AP/copyout checks before the known open-target rename gap")
     parser.add_argument("--probe-mode", choices=("pread", "aio-pair", "smp", "pkg"), default="pread")
@@ -282,8 +282,8 @@ def main():
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("image", type=Path, help="installed raw image to copy before test")
     args = parser.parse_args()
-    if args.samples != 1 and args.probe_mode != "smp":
-        parser.error("repeated samples require --probe-mode smp")
+    if args.samples != 1 and args.probe_mode not in ("smp", "pkg"):
+        parser.error("repeated samples require --probe-mode smp or pkg")
     if args.probe_mode == "aio-pair" and args.fs != "ufs":
         parser.error("paired AIO probe requires installed UFS")
     if args.expect_pair_marker and args.probe_mode != "aio-pair":
@@ -332,11 +332,22 @@ def main():
         clone(source, disk)
         try:
             reference(args, work, media, runtime, token, prepare=True)
-            if args.probe_mode == "pkg":
-                clone(disk, work / "generic.raw")
-                reference(args, work, media, runtime, token, prepare=False, benchmark=True)
-            swiftbsd(args, work, runtime, token)
-            reference(args, work, media, runtime, token, prepare=False)
+            prepared, logs = disk, args.logs
+            repeat = args.samples if args.probe_mode == "pkg" else 1
+            for sample in range(repeat):
+                run = work
+                if repeat > 1:
+                    run = work / str(sample + 1)
+                    run.mkdir()
+                    args.logs = logs / run.name
+                    args.logs.mkdir()
+                    disk = run / "installed.raw"
+                    clone(prepared, disk)
+                if args.probe_mode == "pkg":
+                    clone(prepared, run / "generic.raw")
+                    reference(args, run, media, runtime, token, prepare=False, benchmark=True)
+                swiftbsd(args, run, runtime, token)
+                reference(args, run, media, runtime, token, prepare=False)
         except Exception:
             # Keep the exact private disk that failed an import or cold check.
             # The source image is never attached to either guest.
