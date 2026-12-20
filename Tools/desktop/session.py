@@ -23,6 +23,18 @@ EndSection
 """
 
 
+KMS_CONFIG = XORG_CONFIG + """Section "Device"
+Identifier "VirtIO"
+Driver "modesetting"
+Option "kmsdev" "/dev/dri/card0"
+Option "AccelMethod" "none"
+Option "SWcursor" "true"
+Option "ShadowFB" "true"
+Option "PageFlip" "false"
+EndSection
+"""
+
+
 def prepare(c, *, persistent=False):
     # Recreate the panel's transient menu and runtime directory on every
     # boot. Only package guests have a data disk sized for a desktop home.

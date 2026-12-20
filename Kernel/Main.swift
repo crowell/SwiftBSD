@@ -98,6 +98,10 @@ func kernelMain() {
     #endif
     let timerOnline = enable_preemption() != 0
     SMP.enableUsers(timerOnline)
+    #if arch(arm64) && GRAPHICS && XFCE && FRAMEBUFFER && !GOP
+    // The secondary CPUs reserve their low-bank stacks before scanout.
+    if VirtioGPU.available { KMS.start() }
+    #endif
     if timerOnline { Console.write("Timer preemption online\n") }
     Console.write("MMU online\n")
     var environment = KernelEnvironment()

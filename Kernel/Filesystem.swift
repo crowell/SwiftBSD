@@ -457,7 +457,7 @@ struct Filesystem {
     private static let closeOnExec: UInt32 = 0x0010_0000
 
     private enum Directory: Equatable {
-        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, pts, usrShare, usrMisc, tmp, run, varTmp, log, msgs, data
+        case root, etc, rescue, bin, lib, libexec, sbin, usr, usrBin, usrLib, dev, pts, dri, usrShare, usrMisc, tmp, run, varTmp, log, msgs, data
         case scratch(Int), base(Int)
 
         var inode: UInt64 {
@@ -474,6 +474,7 @@ struct Filesystem {
             case .usrLib: 11
             case .dev: 12
             case .pts: 21
+            case .dri: 22
             case .usrShare: 13
             case .usrMisc: 14
             case .tmp: 15
@@ -540,7 +541,7 @@ struct Filesystem {
             switch self {
             case .usrBin, .usrLib, .usrShare: .usr
             case .usrMisc: .usrShare
-            case .pts: .dev
+            case .pts, .dri: .dev
             case .run, .log, .msgs, .varTmp:
                 if let index = BaseImage.lookup(BaseImage.root, "var".utf8Span.span) {
                     .base(index)
@@ -593,6 +594,7 @@ struct Filesystem {
             case .root: body("/")
             case .dev: body("/dev")
             case .pts: body("/dev/pts")
+            case .dri: body("/dev/dri")
             case .etc: body("/etc")
             case .rescue: body("/rescue")
             case .bin: body("/bin")
@@ -793,7 +795,14 @@ struct Filesystem {
                     }
                     if !entry(name, .pty(i, master: false)) { return }
                 }
+            case .dri:
+                #if arch(arm64) && GRAPHICS && XFCE && FRAMEBUFFER && !GOP
+                if KMS.available { _ = entry("card0", .drm) }
+                #endif
             case .dev:
+                #if arch(arm64) && GRAPHICS && XFCE && FRAMEBUFFER && !GOP
+                if KMS.available && !entry("dri", .dir(.dri)) { return }
+                #endif
                 guard entry("pts", .dir(.pts)) else { return }
                 #if GRAPHICS && FRAMEBUFFER
                 if Framebuffer.available {
@@ -879,7 +888,7 @@ struct Filesystem {
         #endif
         case memoryDevice(kernel: Bool)
         #if GRAPHICS && FRAMEBUFFER
-        case framebuffer, video, mouse
+        case framebuffer, video, mouse, drm
         #endif
         case world(Int, Bool), temporary(Int), base(Int)
         case revoked(tty: Bool)
@@ -967,6 +976,7 @@ struct Filesystem {
             case .framebuffer: 39
             case .video: 40
             case .mouse: 41
+            case .drm: 42
             #endif
             case .random: 38
             case .world(let index, _): UInt64(64 + index)
@@ -1017,12 +1027,12 @@ struct Filesystem {
         var mount: UInt64 {
             switch self {
             #if GRAPHICS && FRAMEBUFFER
-            case .framebuffer, .video, .mouse: 2
+            case .framebuffer, .video, .mouse, .drm: 2
             #endif
             #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
             case .usbDisk: 2
             #endif
-            case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random, .memoryDisk, .memoryDevice: 2
+            case .dir(.dev), .dir(.pts), .dir(.dri), .pty, .console, .null, .tty, .zero, .random, .memoryDisk, .memoryDevice: 2
             case .dir(.data): 4
             #if PACKAGES && XFCE
             case .dir(.base(let index)): Filesystem.dataMounted && DataVolume.localParent(index, merging: true) != nil ? 4 : 1
@@ -1047,7 +1057,7 @@ struct Filesystem {
         var device: Bool {
             switch self {
             #if GRAPHICS && FRAMEBUFFER
-            case .framebuffer, .video, .mouse: true
+            case .framebuffer, .video, .mouse, .drm: true
             #endif
             #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
             case .usbDisk: true
@@ -1086,7 +1096,7 @@ struct Filesystem {
             case .binary, .world(_, true): 0o100555
             case .motd, .world(_, false): 0o100444
             #if GRAPHICS && FRAMEBUFFER
-            case .framebuffer, .video, .mouse: 0o020600
+            case .framebuffer, .video, .mouse, .drm: 0o020600
             #endif
             case .revoked: 0
             case .console: Table.access { 0o020000 | $0.terminal.mode }
@@ -1207,7 +1217,7 @@ struct Filesystem {
             }
             if self == .dir(.data) { return requested & 2 != 0 && uid != 0 ? 13 : nil }
             #if GRAPHICS && FRAMEBUFFER
-            if self == .framebuffer || self == .video || self == .mouse {
+            if self == .framebuffer || self == .video || self == .mouse || self == .drm {
                 return requested & 1 != 0 || (requested != 0 && uid != 0) ? 13 : nil
             }
             #endif
@@ -3034,6 +3044,9 @@ struct Filesystem {
                 #if GRAPHICS && FRAMEBUFFER
                 case .video: Framebuffer.vtClose(slot)
                 case .mouse: Framebuffer.mouseClose(slot)
+                #if arch(arm64) && XFCE && !GOP
+                case .drm: KMS.close(slot)
+                #endif
                 #endif
                 #if NETWORK && LOCAL_SOCKETS
                 case .local(let i, _, _):
@@ -5283,9 +5296,15 @@ struct Filesystem {
     // console fd is never authorized by its terminal name or by its number.
     func framebufferMode(_ fd: UInt64, uid: UInt64) -> ResultCode? {
         guard fd < descriptors.count, let handle = descriptors[Int(fd)],
-              let file = Table.file(handle.slot), file.node == .framebuffer || file.node == .video
+              let file = Table.file(handle.slot), file.node == .framebuffer || file.node == .video || file.node == .drm
         else { return nil }
         guard uid == 0, file.flags & 3 != 1 else { return .error(13) }
+        #if arch(arm64) && XFCE && !GOP
+        if file.node == .drm {
+            guard file.flags & 3 == 2, KMS.owns(handle.slot) else { return .error(13) }
+            return .value(6) // read/write with DRM offsets
+        }
+        #endif
         guard file.node == .framebuffer || Framebuffer.canMap(handle.slot) else { return .error(13) }
         return .value(UInt64(file.flags & 3))
     }
@@ -5695,6 +5714,9 @@ struct Filesystem {
             guard Pseudoterminal.withPair(i, { $0.openSlave() }) else { return .error(6) }
         }
         install(entry, flags: flags, at: target, slot: slot, lock: lock, chargeUID: uid)
+        #if arch(arm64) && GRAPHICS && XFCE && FRAMEBUFFER && !GOP
+        if entry == .drm && flags & 3 == 2 { KMS.open(slot) }
+        #endif
         if let i = entry.watchIndex { Table.access { $0.report(i, Inotify.open) } }
         return .value(UInt64(target))
     }
@@ -7167,6 +7189,7 @@ struct Filesystem {
         #endif
         #endif
         #if GRAPHICS && FRAMEBUFFER
+        case .drm: return 0 // no asynchronous page flips
         case .framebuffer: return events & 0x41 // read returns EOF
         case .video: return Framebuffer.ready(mouse: false) ? events & 0x41 : 0
         case .mouse: return Framebuffer.ready(mouse: true) ? events & 0x41 : 0
@@ -8461,7 +8484,7 @@ struct Filesystem {
                 }
                 #if GRAPHICS && FRAMEBUFFER
                 // Like fbd(4), pixels are accessed via mmap, not write(2).
-                if file.node == .framebuffer || file.node == .video || file.node == .mouse { return .error(45) }
+                if file.node == .framebuffer || file.node == .video || file.node == .mouse || file.node == .drm { return .error(45) }
                 #endif
                 if file.node == .console { return nil } // UART output is handled by the platform
                 var target = file
@@ -8555,6 +8578,12 @@ struct Filesystem {
                     }
                 }
                 #if GRAPHICS && FRAMEBUFFER
+                #if arch(arm64) && XFCE && !GOP
+                if file.node == .drm && (r.x1 >> 8) & 255 == 0x64 {
+                    guard uid == 0 else { return .error(13) }
+                    return KMS.ioctl(r.x1, r.x2, slot: handle.slot, writable: file.flags & 3 == 2)
+                }
+                #endif
                 if file.node == .framebuffer || file.node == .video || file.node == .mouse {
                     guard uid == 0 else { return .error(13) }
                     if r.x1 == 0x4004_667a { return Framebuffer.number(r.x2, file.node == .video ? 4 : 0) }
@@ -8655,6 +8684,7 @@ struct Filesystem {
                 guard file.flags & 3 != 1 else { return .error(9) }
                 if r.x8 == 3 {
                     #if GRAPHICS && FRAMEBUFFER
+                    if file.node == .drm { return .error(35) }
                     if file.node == .framebuffer { return .value(0) }
                     if file.node == .video || file.node == .mouse {
                         guard uid == 0 else { return .error(13) }

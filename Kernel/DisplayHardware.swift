@@ -157,8 +157,13 @@ private struct DisplayInputQueue {
                 else { key(code, value != 0) }
             case 3:
                 let position = min(Int(value), 32767)
-                if code == 0 { px = position * 1024 / 32768 }
-                if code == 1 { py = position * 768 / 32768 }
+                #if XFCE && FRAMEBUFFER
+                let width = Int(VirtioGPU.active.width), height = Int(VirtioGPU.active.height)
+                #else
+                let width = 1024, height = 768
+                #endif
+                if code == 0 { px = position * width / 32768 }
+                if code == 1 { py = position * height / 32768 }
             default: break
             }
         }

@@ -365,9 +365,9 @@ struct Process {
         if let access = fs.framebufferMode(fd, uid: uid) {
             guard case .value(let mode) = access else { return access }
             guard options == 1 else { return .error(22) } // MAP_SHARED only
-            guard prot & 4 == 0, prot & 2 == 0 || mode == 2 else { return .error(13) }
+            guard prot & 4 == 0, prot & 2 == 0 || mode & 2 != 0 else { return .error(13) }
             guard let mapping = Framebuffer.Mapping(offset: r.x5, count: r.x1,
-                                                     protection: prot, writable: mode == 2) else { return .error(22) }
+                                                     protection: prot, writable: mode & 2 != 0, drm: mode == 6) else { return .error(22) }
             guard let va = memory.allocate(hint: r.x0, length: r.x1, protection: 0,
                                            flags: 0x1002, descriptor: .max, offset: 0)
             else { return .error(memory.error) }

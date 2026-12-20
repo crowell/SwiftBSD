@@ -22,7 +22,18 @@ enum Framebuffer {
         let protection: UInt64
         let writable: Bool
 
-        init?(offset: UInt64, count: UInt64, protection: UInt64, writable: Bool) {
+        init?(offset: UInt64, count: UInt64, protection: UInt64, writable: Bool, drm: Bool = false) {
+            #if arch(arm64) && XFCE && !GOP
+            if drm {
+                guard writable, protection == 1 || protection == 3,
+                      let address = KMS.mapping(offset, count) else { return nil }
+                start = address
+                self.count = count
+                self.protection = protection
+                self.writable = true
+                return
+            }
+            #endif
             guard Framebuffer.available, let surface, offset & 4095 == 0,
                   offset < surface.size, count > 0, count <= surface.size - offset,
                   protection == 1 || (writable && protection == 3) else { return nil }
@@ -236,6 +247,10 @@ enum Framebuffer {
                 } else { state.scan(byte) }
             }
             #else
+            #if arch(arm64) && XFCE
+            let mode = VirtioGPU.active
+            state.mouse.setScreen(width: Int(mode.width), height: Int(mode.height))
+            #endif
             var input = state.input
             input.poll({
                 #if arch(arm64) && NATIVE_DISK && !XFCE
