@@ -27,6 +27,7 @@ REQUIRED = {"/usr/local/bin/" + name for name in BINARIES} | {
     "/usr/local/libexec/Xorg",
     "/usr/local/lib/xfce4/xfconf/xfconfd",
     "/usr/local/lib/xorg/modules/drivers/scfb_drv.so",
+    "/usr/local/lib/xorg/modules/drivers/modesetting_drv.so",
     "/usr/local/lib/xorg/modules/input/mouse_drv.so",
     "/usr/local/lib/xorg/modules/input/kbd_drv.so",
 }

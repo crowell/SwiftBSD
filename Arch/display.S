@@ -10,6 +10,10 @@ frame:
 #endif
 dma:
     .skip 20480
+#ifdef __aarch64__
+    // Optional VirtIO GPU control queue and its used ring.
+    .skip 8192
+#endif
 
 .text
 .global display_frame, display_dma, display_select, display_next

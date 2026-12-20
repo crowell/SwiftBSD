@@ -18,7 +18,7 @@ enum DisplayHardware {
     // Caller owns a whole DMA page while constructing a request, before
     // publishing it to fw_cfg or enabling the corresponding input queue.
     static func prepare(_ page: Int, _ body: (inout MutableSpan<UInt8>) -> Void) {
-        precondition(page >= 0 && page < 5)
+        precondition(page >= 0 && page < 7)
         let base = display_dma() + UInt64(page * 4096)
         let address = unsafe UnsafeMutablePointer<UInt8>(bitPattern: UInt(base))!
         let buffer = unsafe UnsafeMutableBufferPointer(start: address, count: 4096)
@@ -33,6 +33,9 @@ enum DisplayHardware {
     }
 
     static func attach() -> Bool {
+        #if arch(arm64) && XFCE && FRAMEBUFFER
+        if VirtioGPU.attach() { return true }
+        #endif
         display_select(0)
         guard number(4) == 0x51454d55 else { return false } // QEMU
         display_select(1)
