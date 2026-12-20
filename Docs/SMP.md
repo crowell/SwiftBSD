@@ -435,17 +435,70 @@ After each SwiftBSD run GENERIC checked the cold disk with `fsck_ufs -fn`
 or a ZFS import and scrub. All twelve copies passed, including byte and
 append checks, `pkg-static check -s` and a jq evaluation.
 
-SwiftBSD now combines adjacent appends, reuses cached blocks, shares the
-[UFS dirty marker](../Kernel/UFSWriteConcurrency.md) across bounded edits
-and reads adjacent ZFS intent log blocks together. Package time fell by
-37% on UFS and 34% on ZFS. Small growing writes on UFS still cost 57 times
-as much as on GENERIC.
+#### Small writes and package extraction
+
+On the next pass we repeated the original tests with the same hardware
+settings, FreeBSD release and packages. Each row gives the median of three
+runs in milliseconds on private disk clones. An additional probe on the
+new kernel and its paired GENERIC guest creates a second 1 MiB file in
+4 KiB writes after the installs. It uses the same sync and close sequence.
+The starting kernel did not run that extra probe in the clone comparison.
+
+| Workload | SwiftBSD `474f42e` | GENERIC | SwiftBSD `90b23d4` | GENERIC |
+|---|---:|---:|---:|---:|
+| UFS2, first file, 4 KiB | 62.954 | 0.949 | 42.340 | 1.070 |
+| UFS2, repeat, 4 KiB | — | — | 2.381 | 0.620 |
+| UFS2, 64 KiB | 10.050 | 0.589 | 1.590 | 0.601 |
+| UFS2, five packages | 723.711 | 150.424 | 536.715 | 153.885 |
+| ZFS, first file, 4 KiB | 8.826 | 3.508 | 5.511 | 3.669 |
+| ZFS, repeat, 4 KiB | — | — | 3.455 | 1.110 |
+| ZFS, 64 KiB | 5.831 | 0.577 | 3.028 | 0.590 |
+| ZFS, five packages | 681.842 | 125.785 | 515.242 | 130.235 |
+
+The new kernel [buffers up to 512 KiB per CPU](../Kernel/UFSWriteConcurrency.md)
+and can read an archive without flushing an unrelated output file.
+UFS combines adjacent disk writes up to 128 KiB. ZFS reuses directory
+listings across unrelated edits and submits log validation reads together.
+The five-package runs took 535.898–635.286 ms on UFS and 505.431–548.830 ms
+on ZFS, with medians 26% and 24% lower than the starting build. Other jobs
+shared the host during the baseline. The final package comparisons ran
+one at a time. GENERIC checked both filesystems and verified the installed
+packages on every cold disk, including the new directory mutation checks
+on the final build.
+
+The original 57× UFS result includes the first write to a freshly cloned
+disk. In a diagnostic run, creating the file consumed 40.985 ms of the
+44.223 ms total. Subsequent files in that boot took 2.798–3.318 ms each.
+The first file and the repeat measure different costs.
+
+To isolate the cost of a clone, we also ran both kernels on independent
+UFS images created with `qemu-img convert -f raw -O raw`. Both guests
+used the same copy method. Disk preparation stayed outside the timers.
+These are three-run medians in milliseconds with the same guest probe
+from `79a25cc` on both builds.
+
+| UFS2 workload | SwiftBSD `474f42e` | GENERIC | SwiftBSD `90b23d4` | GENERIC |
+|---|---:|---:|---:|---:|
+| First file, 4 KiB | 12.256 | 0.884 | 3.104 | 0.872 |
+| Repeat, 4 KiB | 7.069 | 0.620 | 2.090 | 0.600 |
+| 64 KiB | 6.463 | 0.633 | 1.453 | 0.617 |
+| Five packages | 559.758 | 131.553 | 496.829 | 125.153 |
+
+On independent raw disks, SwiftBSD cut the first-file time by 75%,
+the repeat by 70% and install time by 11%. The new kernel took 3.6×
+as long as GENERIC on the first file and 3.5× on the repeat. On a clone
+the corresponding ratios were 39.6× and 3.8×. The two guests reach the
+probe through different mount and startup paths. The timings include the first device
+write if it occurs during the probe. They cannot predict first-write
+latency on a physical drive.
 
 To reproduce, use the [native test command](#reproduce) with
 `--probe-mode pkg --samples 3 --package-dir /path/to/cache` in place of
 `--probe-mode smp --samples 3`. Supply the five FreeBSD 15 aarch64 archives
 named `pkg.pkg`, `figlet.pkg`, `oniguruma.pkg`, `jq.pkg` and `tree.pkg`.
-Use a fresh installed image for each filesystem.
+Use a fresh installed image for each filesystem. Add `--materialize`
+for the independent raw copies. The default on macOS uses `cp -c`
+for the three-run comparison.
 
 ### Native I/O and private mappings
 
