@@ -568,6 +568,10 @@ struct ZFS {
         return attrs.editable && file.generation == attrs.generation && links > 0 && (links == 1 || aliasesVerified)
     }
 
+    mutating func canOverwrite(_ file: ZFSFile, read: ZFSRead) -> Bool {
+        current(file, aliasesVerified: false, read: read)
+    }
+
     mutating func write(_ file: ZFSFile, offset: UInt64, from bytes: Span<UInt8>, read: ZFSRead,
                         write: (UInt64, Span<UInt8>) -> Bool, flush: () -> Bool) -> Bool {
         guard bytes.count <= Self.maxWriteSize * remainingTransactions else { return false }

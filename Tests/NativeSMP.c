@@ -197,6 +197,17 @@ write_checks(void)
     memcpy(expected + 6144, buf, 4096);
     memset(buf, 0, chunk);
     CHECK(pread(alias, buf, chunk, 0) == chunk && !memcmp(expected, buf, chunk));
+    // Grow backwards, leave a hole between writes, then fault the source.
+    // Bytes in the gap must survive and the failed copy must not publish.
+    CHECK(pwrite(fd, data, 4096, 12288) == 4096);
+    memcpy(expected + 12288, data, 4096);
+    CHECK(pwrite(fd, data, 4096, 8192) == 4096);
+    memcpy(expected + 8192, data, 4096);
+    CHECK(pwrite(fd, data, 4096, 24576) == 4096);
+    memcpy(expected + 24576, data, 4096);
+    errno = 0;
+    CHECK(pwrite(fd, (void *)(uintptr_t)1, 4096, 24576) == -1 && errno == EFAULT);
+    CHECK(pread(alias, buf, chunk, 0) == chunk && !memcmp(expected, buf, chunk));
     CHECK(pwrite(fd, data, chunk, 0) == chunk);
     CHECK(pwrite(fd, expected, chunk, 0) == chunk);
     CHECK(pwrite(fd, data, 512, 16384) == 512);

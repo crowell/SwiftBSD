@@ -378,9 +378,9 @@ enum VirtioBlock {
         }
     }
 
-    static func withBufferedWrite(_ slot: Int, count: Int, _ body: (Span<UInt8>) -> Void) {
-        precondition(slot >= 0 && slot < 4 && count > 0 && count <= 65536)
-        VirtioDMA.withBytes(interval(slot), count) { body($0.span) }
+    static func withBufferedWrite(_ slot: Int, offset: Int, count: Int, _ body: (Span<UInt8>) -> Void) {
+        precondition(slot >= 0 && slot < 4 && offset >= 0 && count > 0 && count <= 65536 - offset)
+        VirtioDMA.withBytes(interval(slot) + UInt64(offset), count) { body($0.span) }
     }
 
     static func stage(_ cpu: Int, _ bytes: Span<UInt8>) {

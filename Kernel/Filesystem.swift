@@ -443,6 +443,11 @@ struct TemporaryFile {
 
 struct Filesystem {
     private static let motd = "Welcome to SwiftBSD.\n"
+    #if NATIVE_DISK
+    private static let syncFlags: UInt32 = 0x0100_0080 // O_DSYNC and O_SYNC
+    #else
+    private static let syncFlags: UInt32 = 0
+    #endif
     private static let pathFlag: UInt32 = 0x0040_0000 // O_PATH
     private static let emptyPath: UInt32 = 0x0200_0000 // O_EMPTY_PATH
     private static let closeOnFork: UInt32 = 0x0800_0000
@@ -3319,7 +3324,7 @@ struct Filesystem {
                 line.session = session
                 serialGeneration = table.serialGeneration
             }
-            let status = (flags & (Self.pathFlag | 0x0104_008f)) | (pathEvents ? 0x0080_0000 : 0)
+            let status = (flags & (Self.pathFlag | Self.syncFlags | 0x4000f)) | (pathEvents ? 0x0080_0000 : 0)
             var opened = File(node: node, flags: status, descriptionID: table.freshDescriptionID(),
                               chargeUID: UInt32(truncatingIfNeeded: chargeUID), lock: lock)
             #if NATIVE_DISK
@@ -5406,7 +5411,7 @@ struct Filesystem {
         let allowEmpty = flags & Self.emptyPath != 0
         // Only the access mode is ignored. O_EXEC still requires VEXEC.
         let flags = pathOnly ? flags & ~3 : flags
-        guard flags & 3 != 3, flags & ~(0x09b6_8fbf | Self.pathFlag | Self.emptyPath) == 0,
+        guard flags & 3 != 3, flags & ~(0x08b6_8f3f | Self.syncFlags | Self.pathFlag | Self.emptyPath) == 0,
               !allowEmpty || flags & 0x200 == 0 else { return .error(22) }
         let search = flags & 0x40000 != 0
         // O_DIRECTORY is independent. On a regular file O_SEARCH
@@ -5636,7 +5641,7 @@ struct Filesystem {
                     offset = Int(size)
                 } else { offset = positioned ? Int(r.x3) : file.offset }
                 guard offset >= 0, !writing || UInt64(offset) + r.x2 <= fileSize.bytes else { return nil }
-                synchronous = file.flags & 0x0100_0080 != 0 // O_DSYNC or O_SYNC
+                synchronous = file.flags & Self.syncFlags != 0
                 return NativeFiles.claim(i, incarnation: file.nativeIncarnation, cpu: cpu,
                                          position: offset, length: Int(r.x2), writing: writing)
             }
@@ -8397,7 +8402,13 @@ struct Filesystem {
                 default: return line.ioctl(r.x1, r.x2)
                 }
             case 6:
+                #if NATIVE_DISK && hasFeature(Embedded)
+                let failed = file.node.mount == 1 && !NativeFiles.writebackOK
+                #endif
                 close(fd)
+                #if NATIVE_DISK && hasFeature(Embedded)
+                if failed { return .error(5) }
+                #endif
                 return .value(0)
             case 41: return duplicate(fd, 0, fixed: false, cloexec: false)
             case 90: return duplicate(fd, Int(Int32(truncatingIfNeeded: r.x1)), fixed: true, cloexec: false)
@@ -8417,7 +8428,7 @@ struct Filesystem {
                 case 4: // F_SETFL: O_NONBLOCK, O_APPEND
                     // Permit a F_GETFL round trip on O_SEARCH/O_EXEC.
                     // F_SETFL never changes the access mode.
-                    guard arg & ~0x0104_008f == 0 else { return .error(22) }
+                    guard arg & ~(0x4000f | Int(Self.syncFlags)) == 0 else { return .error(22) }
                     Table.access { $0.files[handle.slot]?.flags = (file.flags & ~12) | (UInt32(arg) & 12) }
                     return .value(0)
                 case 19, 20:

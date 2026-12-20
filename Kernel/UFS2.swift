@@ -1236,6 +1236,13 @@ extension UFS2 where Device: UFSWritableDevice {
         return plan
     }
 
+    // Validate allocation before accepting buffered data. Re-run all
+    // checks when the dirty interval actually reaches the device.
+    func canOverwrite(_ request: Overwrite) -> Bool {
+        var edit = UFSChange()
+        return loadSuper(&edit) && prepareSectorOverwrite(request, &edit) != nil
+    }
+
     // Only unavailable permits a caller to use the ordinary write path.
     // Failed means the dirty transition may already have reached the disk.
     enum SectorPairResult: Equatable { case unavailable, committed, failed }
