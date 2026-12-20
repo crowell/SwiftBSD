@@ -799,6 +799,9 @@ struct Filesystem {
                 // second socket. Follow it through ordinary name lookup.
                 guard entry("log", .logLink) else { return }
                 #endif
+                #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
+                guard USBHost.visit({ body($0, .usbDisk($1.unit * 5 + $1.slice, $1.generation)) }) else { return }
+                #endif
                 guard entry("mem", .memoryDevice(kernel: false)),
                       entry("kmem", .memoryDevice(kernel: true)),
                       entry("md1", .memoryDisk), entry("console", .console), entry("null", .null), entry("random", .random),
@@ -858,6 +861,9 @@ struct Filesystem {
         case dir(Directory), motd, binary, console, null, tty, zero, random, memoryDisk
         // FreeBSD libkvm tests for character devices before choosing its
         // live sysctl backend. These handles have no address space.
+        #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
+        case usbDisk(Int, UInt64)
+        #endif
         case memoryDevice(kernel: Bool)
         #if GRAPHICS && FRAMEBUFFER
         case framebuffer, video, mouse
@@ -937,6 +943,9 @@ struct Filesystem {
             case .revoked: 0
             case .console: 34
             case .null: 35
+            #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
+            case .usbDisk(let index, _): 0x100000 + UInt64(index)
+            #endif
             case .memoryDisk: SwapDevice.id
             case .memoryDevice(let kernel): kernel ? 45 : 44
             case .tty: 36
@@ -997,6 +1006,9 @@ struct Filesystem {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: 2
             #endif
+            #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
+            case .usbDisk: 2
+            #endif
             case .dir(.dev), .dir(.pts), .pty, .console, .null, .tty, .zero, .random, .memoryDisk, .memoryDevice: 2
             case .dir(.data): 4
             #if PACKAGES && XFCE
@@ -1023,6 +1035,9 @@ struct Filesystem {
             switch self {
             #if GRAPHICS && FRAMEBUFFER
             case .framebuffer, .video, .mouse: true
+            #endif
+            #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
+            case .usbDisk: true
             #endif
             case .pty, .console, .null, .tty, .zero, .random, .memoryDisk, .memoryDevice, .revoked: true
             default: false
@@ -1064,6 +1079,9 @@ struct Filesystem {
             case .console: Table.access { 0o020000 | $0.terminal.mode }
             case .null, .tty, .zero: 0o020666
             case .random: 0o020644
+            #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
+            case .usbDisk: 0o020600
+            #endif
             case .memoryDisk: 0o020600
             case .memoryDevice: 0o020400
             #if NETWORK
@@ -5474,6 +5492,11 @@ struct Filesystem {
             if let e = node.access(requested, uid: uid, groups: groups, checkText: true) { return .error(e) }
             // This provider belongs to the pager. Never expose its raw
             // backing or permit ordinary reads/writes of other tasks' data.
+            #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
+            if case .usbDisk = node {
+                guard uid == 0, root == .root, firstRoot == nil else { return .error(13) }
+            }
+            #endif
             if node == .memoryDisk { return .error(16) }
             // firstRoot also records a jail attached at the host root.
             if case .memoryDevice = node {
@@ -8188,6 +8211,48 @@ struct Filesystem {
                 default: break
                 }
             }
+            #if NATIVE_DISK && !XFCE && hasFeature(Embedded)
+            if case .usbDisk(let index, let generation) = file.node,
+               r.x8 != 6 && r.x8 != 41 && r.x8 != 90 && r.x8 != 92 {
+                guard let disk = USBHost.media(index, generation: generation) else { return .error(6) }
+                switch r.x8 {
+                case 3, 4, 475, 476:
+                    let writing = r.x8 == 4 || r.x8 == 476
+                    guard writing ? file.flags & 3 != 0 : file.readable else { return .error(9) }
+                    let offset = r.x8 >= 475 ? r.x3 : UInt64(file.offset)
+                    let result = USBHost.transfer(disk, writing: writing, offset: offset,
+                                                  address: r.x1, count: r.x2)
+                    if case .value(let n) = result {
+                        if r.x8 < 475 { Table.access { $0.files[handle.slot]?.offset = Int(offset + n) } }
+                        if writing && file.flags & Self.syncFlags != 0 && !USBHost.sync(disk) { return .error(5) }
+                    }
+                    return result
+                case 95, 550: return USBHost.sync(disk) ? .value(0) : .error(5)
+                case 478:
+                    let base: Int
+                    switch r.x2 {
+                    case 0: base = 0
+                    case 1: base = file.offset
+                    case 2: base = Int(disk.sectors * 512)
+                    default: return .error(22)
+                    }
+                    let (next, overflow) = base.addingReportingOverflow(Int(truncatingIfNeeded: r.x1))
+                    guard !overflow && next >= 0 else { return .error(22) }
+                    Table.access { $0.files[handle.slot]?.offset = next }
+                    return .value(UInt64(next))
+                case 54:
+                    switch r.x1 {
+                    case 0x4004667a: // FIODTYPE, D_DISK
+                        return UserSpace.write(r.x2, 4) { $0.put(0, 2, width: 4) } ? .value(0) : .error(14)
+                    case 0x40046480: return UserSpace.write(r.x2, 4) { $0.put(0, 512, width: 4) } ? .value(0) : .error(14)
+                    case 0x40086481: return UserSpace.write(r.x2, 8) { $0.put(0, disk.sectors * 512, width: 8) } ? .value(0) : .error(14)
+                    case 0x20006487: return USBHost.sync(disk) ? .value(0) : .error(5)
+                    default: return .error(25)
+                    }
+                default: return .error(45)
+                }
+            }
+            #endif
             if case .memoryDevice = file.node {
                 // No transfer (including positioned or vector I/O), seek,
                 // truncation or ioctl. Node.contents provides no mmap data.

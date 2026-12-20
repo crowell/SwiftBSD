@@ -67,6 +67,66 @@ enum USBHost {
         return keyboard
     }
 
+    static func visit(_ body: (Span<UInt8>, USBMedia) -> Bool) -> Bool {
+        guard controller == .xhci else { return true }
+        poll()
+        for index in 0..<80 {
+            guard let disk = unsafe xhci.media[index] else { continue }
+            var name = InlineArray<6, UInt8>(repeating: 0)
+            name[0] = 100; name[1] = 97
+            var n = 2
+            if disk.unit >= 10 { name[n] = 49; n += 1 }
+            name[n] = UInt8(48 + disk.unit % 10)
+            n += 1
+            if disk.slice > 0 {
+                name[n] = 115; name[n + 1] = UInt8(48 + disk.slice)
+                n += 2
+            }
+            if !body(name.span.extracting(0..<n), disk) { return false }
+        }
+        return true
+    }
+
+    static func media(_ index: Int, generation: UInt64) -> USBMedia? {
+        poll()
+        guard let disk = unsafe xhci.media[index], disk.generation == generation else { return nil }
+        return disk
+    }
+
+    static func sync(_ disk: USBMedia) -> Bool {
+        poll()
+        return unsafe xhci.sync(disk)
+    }
+
+    static func transfer(_ disk: USBMedia, writing: Bool, offset: UInt64,
+                         address: UInt64, count: UInt64) -> ResultCode {
+        poll()
+        guard unsafe xhci.media[disk.unit * 5 + disk.slice] == disk else { return .error(6) }
+        if count == 0 || (!writing && offset == disk.sectors * 512) { return .value(0) }
+        guard count <= Int.max, count & 511 == 0, offset & 511 == 0,
+              offset / 512 < disk.sectors else { return .error(22) }
+        let n = min(count, disk.sectors * 512 - offset)
+        guard address <= UInt64.max - n else { return .error(14) }
+        var done: UInt64 = 0
+        while done < n {
+            let amount = min(32768, n - done)
+            var ok = false
+            if writing {
+                guard let result = UserSpace.read(address + done, amount, { bytes in
+                    unsafe xhci.write(disk, offset: offset + done, bytes: bytes)
+                }) else { return done == 0 ? .error(14) : .value(done) }
+                ok = result
+            } else {
+                guard UserSpace.write(address + done, amount, { bytes in
+                    ok = unsafe xhci.read(disk, offset: offset + done, into: &bytes)
+                }) else { return done == 0 ? .error(14) : .value(done) }
+            }
+            if !ok { return done == 0 ? .error(5) : .value(done) }
+            done += amount
+        }
+        return .value(done)
+    }
+
     static func poll() {
         guard unsafe active else { return }
         #if arch(x86_64)

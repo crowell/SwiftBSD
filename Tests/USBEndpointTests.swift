@@ -28,6 +28,40 @@ enum USBEndpointTests {
             bad[index] = UInt8(byte)
             precondition(USBEndpoint(bad.span) == nil)
         }
-        print("USB HID endpoint checks passed")
+        let cfg: [UInt8] = [
+            9, 2, 32, 0, 1, 1, 0, 128, 50,
+            9, 4, 0, 0, 2, 8, 6, 80, 0,
+            7, 5, 129, 2, 0, 2, 0, 7, 5, 2, 2, 0, 2, 0
+        ]
+        let disk = USBStorageInterface(cfg.span, speed: 3)!
+        precondition(disk.input == 1 && disk.output == 2 && disk.packet == 512)
+        for (index, byte) in [(2, 31), (4, 2), (14, 3), (16, 98), (20, 128),
+                              (21, 3), (23, 4), (27, 130), (28, 1)] {
+            var bad = cfg
+            bad[index] = UInt8(byte)
+            precondition(USBStorageInterface(bad.span, speed: 3) == nil)
+        }
+        let read = USBStorageCommand(.read, tag: 0x1234, lba: 0x12345678, count: 1024)!
+        var cbw = [UInt8](repeating: 255, count: 31)
+        var bytes = cbw.mutableSpan
+        read.encode(&bytes)
+        precondition(cbw == [85,83,66,67,52,18,0,0,0,4,0,0,128,0,10,40,0,18,52,86,120,0,0,2,0,0,0,0,0,0,0])
+        var csw: [UInt8] = [85,83,66,83,52,18,0,0,0,0,0,0,0]
+        precondition(read.status(csw.span) == true)
+        csw[8] = 1
+        precondition(read.status(csw.span) == nil)
+        csw[12] = 1
+        precondition(read.status(csw.span) == false)
+        csw[4] = 0
+        precondition(read.status(csw.span) == nil)
+        let media = USBMedia(unit: 0, slot: 1, generation: 1, start: 0, sectors: 4096, slice: 0)
+        var mbr = [UInt8](repeating: 0, count: 512)
+        mbr[510] = 85; mbr[511] = 170; mbr[450] = 12; mbr[455] = 8; mbr[459] = 8
+        let part = media.partition(mbr.span, 1)!
+        precondition(part.lba(2047 * 512, count: 512) == 4095)
+        precondition(part.lba(2047 * 512, count: 1024) == nil)
+        mbr[458] = 1
+        precondition(media.partition(mbr.span, 1) == nil)
+        print("USB HID, bulk transport and disk bounds passed")
     }
 }
