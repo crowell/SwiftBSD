@@ -14,6 +14,8 @@ private final class Disk: UFSWritableDevice {
         group.checkpoint(now: ticks, interval: interval) { write(128, from: $0) && flush() }
     }
     var writes = 0
+    var maxWriteBytes = 65536
+    var largestWrite = 0
     var failFlush = false
     var flushes = 0
     var failWriteAt: Int?
@@ -24,8 +26,9 @@ private final class Disk: UFSWritableDevice {
         return !failFlush
     }
     func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool {
-        precondition(bytes.count >= 512 && bytes.count <= 65536 && bytes.count % 512 == 0)
+        precondition(bytes.count >= 512 && bytes.count <= maxWriteBytes && bytes.count % 512 == 0)
         precondition(sector < sectors && UInt64(bytes.count / 512) <= sectors - sector)
+        largestWrite = max(largestWrite, bytes.count)
         writes += 1
         if let failWriteAt, writes == failWriteAt { return false }
         let start = Int(sector) * 512
@@ -686,7 +689,12 @@ struct UFS2Tests {
         precondition(read(fs, fs.stat(large.inode)!, (16 << 20) - 1, 3) == [90, 90, 90])
         precondition(fs.truncate(large, size: 0, now: now))
         precondition(fs.usage()?.free == usage.free)
+        // Repeat on a transport that can join adjacent filesystem
+        // blocks into 128 KiB requests. The first run was capped at 64.
+        precondition(disk.largestWrite == 65536)
+        disk.maxWriteBytes = 131072
         precondition(fs.replace(large, from: bytes.span, now: now))
+        precondition(disk.largestWrite == 131072)
         // Exhaustion has to be reported before any groups are dirtied.
         let writes = disk.writes
         if count == 24 << 20 {

@@ -17,6 +17,7 @@ enum BootIdentity {
 }
 
 private struct RootPartition: UFSWritableDevice {
+    var maxWriteBytes: Int { 131072 }
     let sectors: UInt64
     #if hasFeature(Embedded)
     var independent = false

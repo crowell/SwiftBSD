@@ -6,12 +6,15 @@ protocol UFSBlockDevice {
 }
 
 protocol UFSWritableDevice: UFSBlockDevice {
+    var maxWriteBytes: Int { get }
     func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool
     func flush() -> Bool
     func primary(_ sector: UInt64, _ bytes: Span<UInt8>, dirty: Bool) -> Bool
 }
 
 extension UFSWritableDevice {
+    var maxWriteBytes: Int { 65536 }
+
     func primary(_ sector: UInt64, _ bytes: Span<UInt8>, dirty: Bool) -> Bool {
         write(sector, from: bytes) && flush()
     }
@@ -77,13 +80,13 @@ private typealias UFSSector = InlineArray<512, UInt8>
 
 private extension Span where Element == UInt8 {
     func ufs16(_ i: Int) -> UInt64 {
-        UInt64(self[i]) | UInt64(self[i + 1]) << 8
+        UInt64(bytes.load(fromByteOffset: i, as: UInt16.self))
     }
     func ufs32(_ i: Int) -> UInt64 {
-        ufs16(i) | ufs16(i + 2) << 16
+        UInt64(bytes.load(fromByteOffset: i, as: UInt32.self))
     }
     func ufs64(_ i: Int) -> UInt64 {
-        ufs32(i) | ufs32(i + 4) << 32
+        bytes.load(fromByteOffset: i, as: UInt64.self)
     }
 
     // ffs_calc_sbhash and ffs_verify_dinode_ckhash use CRC-32C with
@@ -1273,7 +1276,16 @@ extension UFS2 where Device: UFSWritableDevice {
             let skip = Int(inside % 512)
             let remaining = min(bytes.count - pos, Int(blockSize - inside))
             if skip == 0 && remaining >= 512 {
-                let n = remaining & ~511
+                // Preflight above checked every logical block. Join only
+                // physically adjacent sectors within the device limit.
+                var n = remaining & ~511
+                let limit = min(bytes.count - pos, device.maxWriteBytes) & ~511
+                while n < limit && (inside + UInt64(n)) % blockSize == 0 {
+                    let next = (location + UInt64(n)) / blockSize
+                    guard let sector = fileSector(file, block: next, cache: &cache) else { return false }
+                    if sector != addr + UInt64(n / 512) { break }
+                    n += min(limit - n, Int(blockSize))
+                }
                 guard device.write(addr, from: bytes.extracting(pos..<(pos + n))) else { return false }
                 pos += n
             } else {
