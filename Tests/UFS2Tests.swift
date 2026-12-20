@@ -1,6 +1,18 @@
 import Foundation
 
 private final class Disk: UFSWritableDevice {
+    var grouped = false
+    var group = UFSCommitGroup()
+    var ticks: UInt64 = 0
+    func primary(_ sector: UInt64, _ bytes: Span<UInt8>, dirty: Bool) -> Bool {
+        if grouped && (dirty ? group.reuse(now: ticks) : group.stage(bytes, now: ticks, interval: 10)) {
+            return true
+        }
+        return write(sector, from: bytes) && flush()
+    }
+    func checkpoint(_ interval: UInt64 = 0) -> Bool {
+        group.checkpoint(now: ticks, interval: interval) { write(128, from: $0) && flush() }
+    }
     var writes = 0
     var failFlush = false
     var flushes = 0
@@ -29,6 +41,7 @@ private final class Disk: UFSWritableDevice {
     func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
         precondition(bytes.count >= 512 && bytes.count <= 65536 && bytes.count % 512 == 0)
         precondition(sector < sectors && UInt64(bytes.count / 512) <= sectors - sector)
+        if grouped && sector == 128 && bytes.count == 8192 && group.read(into: &bytes) { return true }
         reads += 1
         if let failure, failure >= sector && failure - sector < UInt64(bytes.count / 512) { return false }
         let start = Int(sector) * 512
@@ -720,6 +733,40 @@ struct UFS2Tests {
         let prepared = seed.data
         let a = [UInt8](repeating: 0xa5, count: 512)
         let b = [UInt8](repeating: 0x5a, count: 512)
+
+        // Grouped edits keep the disk visibly dirty until the last barrier.
+        // Cold readers use only disk bytes. No in-memory candidate survives
+        // a failed second edit or a failed clean marker submission.
+        for failure in 0...4 {
+            let d = Disk(prepared)
+            d.grouped = true
+            let live = UFS2(d)!
+            precondition(!live.canAppend(left, windows: 4)) // pre-write size is stale
+            precondition(live.canAppend(live.stat(left.inode)!, windows: 4))
+            precondition(live.write(left, offset: 512, from: a.span, now: now) == 512)
+            precondition(live.writable() && !UFS2(Disk(d.data))!.writable())
+            if failure == 1 { d.failWriteAt = d.writes + 1 }
+            if failure == 2 { d.failFlushAt = d.flushes + 1 }
+            let n = live.write(right, offset: 512, from: b.span, now: now)
+            if failure == 1 || failure == 2 {
+                precondition(n == nil && d.checkpoint() && !UFS2(Disk(d.data))!.writable())
+                continue
+            }
+            precondition(n == 512 && d.checkpoint(10) && !UFS2(Disk(d.data))!.writable())
+            if failure == 3 { d.failWriteAt = d.writes + 1 }
+            if failure == 4 { d.failFlushAt = d.flushes + 1 }
+            d.ticks = 10
+            precondition(d.checkpoint(10) == (failure == 0))
+            let writes = d.writes
+            precondition(d.checkpoint() && d.writes == writes)
+            let cold = UFS2(Disk(d.data))!
+            precondition(cold.writable() == (failure != 3))
+            if failure == 0 {
+                precondition(cold.stat(left.inode)?.size == 1024 && cold.stat(right.inode)?.size == 1024)
+                precondition(cold.usage()?.free == live.usage()?.free)
+            }
+        }
+        print("UFS2 grouped growth, checkpoint and fault ordering passed")
 
         func attempt(writeFailure: Int? = nil, flushFailure: Int? = nil) -> Disk {
             let disk = Disk(prepared)

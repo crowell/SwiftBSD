@@ -8,6 +8,69 @@ protocol UFSBlockDevice {
 protocol UFSWritableDevice: UFSBlockDevice {
     func write(_ sector: UInt64, from bytes: Span<UInt8>) -> Bool
     func flush() -> Bool
+    func primary(_ sector: UInt64, _ bytes: Span<UInt8>, dirty: Bool) -> Bool
+}
+
+extension UFSWritableDevice {
+    func primary(_ sector: UInt64, _ bytes: Span<UInt8>, dirty: Bool) -> Bool {
+        write(sector, from: bytes) && flush()
+    }
+}
+
+// One exclusively mounted primary, with all state transitions serialized
+// by its owner. Pending means data, inode and allocation changes have
+// passed their barriers. The device still has its durable dirty marker.
+struct UFSCommitGroup: ~Copyable {
+    private var image = InlineArray<8192, UInt8>(repeating: 0)
+    private var length = 0
+    private var edits = 0
+    private var since: UInt64 = 0
+
+    // Consume the candidate before changing anything. A failed edit
+    // cannot publish the clean image of a previous successful edit.
+    mutating func reuse(now: UInt64) -> Bool {
+        if length > 0 {
+            length = 0
+            return true
+        }
+        edits = 0
+        since = now
+        return false
+    }
+
+    mutating func stage(_ source: Span<UInt8>, now: UInt64, interval: UInt64) -> Bool {
+        precondition(length == 0 && source.count > 0 && source.count <= 8192 && source.count % 512 == 0)
+        edits += 1
+        guard edits < 16 && now &- since < interval else { return false }
+        let input = source.bytes
+        var target = image.mutableSpan
+        var bytes = target.mutableBytes
+        for i in stride(from: 0, to: source.count, by: 16) {
+            bytes.storeBytes(of: input.load(fromByteOffset: i, as: UInt128.self),
+                             toByteOffset: i, as: UInt128.self)
+        }
+        length = source.count
+        return true
+    }
+
+    func read(into target: inout MutableSpan<UInt8>) -> Bool {
+        guard length > 0 && target.count >= length else { return false }
+        let input = image.span.bytes
+        var bytes = target.mutableBytes
+        for i in stride(from: 0, to: length, by: 16) {
+            bytes.storeBytes(of: input.load(fromByteOffset: i, as: UInt128.self),
+                             toByteOffset: i, as: UInt128.self)
+        }
+        return true
+    }
+
+    mutating func checkpoint(now: UInt64, interval: UInt64,
+                             publish: (Span<UInt8>) -> Bool) -> Bool {
+        guard length > 0 && now &- since >= interval else { return true }
+        let size = length
+        length = 0
+        return publish(image.span.extracting(0..<size))
+    }
 }
 
 private typealias UFSSector = InlineArray<512, UInt8>
@@ -794,7 +857,7 @@ extension UFS2 where Device: UFSWritableDevice {
         sb[1312] ^= 4 // FS_NEEDSFSCK
         let check = sb.span.extracting(0..<size).ufsCRC(zero: 1304)
         sb.putUFS(UInt64(check), 1304)
-        guard device.write(start + 128, from: sb.span.extracting(0..<size)), device.flush() else { return false }
+        guard device.primary(start + 128, sb.span.extracting(0..<size), dirty: dirty) else { return false }
         edit.started = dirty
         return true
     }

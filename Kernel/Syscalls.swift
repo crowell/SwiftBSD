@@ -532,7 +532,7 @@ struct Process {
         case 300...309, 337, 444: return KernelModules.call(r, uid: uid)
         case 36: // sync
             #if NATIVE_DISK && hasFeature(Embedded)
-            if !NativeFiles.writebackOK || !PosixSHM.syncNative() { return .error(5) }
+            if !NativeFiles.writebackOK || !PosixSHM.syncNative() || !NativeFiles.checkpoint() { return .error(5) }
             #endif
             #if STORAGE
             if !Filesystem.sync() { return .error(5) }
@@ -546,6 +546,7 @@ struct Process {
             guard r.x0 & 0x4008 != 0 else { return .error(45) }
             #if NATIVE_DISK && hasFeature(Embedded)
             if r.x0 & 4 == 0 && (!NativeFiles.writebackOK || !PosixSHM.syncNative()) { return .error(5) }
+            if !NativeFiles.checkpoint() { return .error(5) }
             #endif
             #if STORAGE
             if r.x0 & 4 == 0 && !Filesystem.sync() { return .error(5) } // RB_NOSYNC

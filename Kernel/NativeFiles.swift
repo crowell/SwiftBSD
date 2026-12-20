@@ -29,7 +29,34 @@ private struct RootPartition: UFSWritableDevice {
     static var bufferBytes: UInt64 { unsafe sectorsRead.bufferBytes }
     #endif
 
+    #if hasFeature(Embedded) && !XFCE
+    private nonisolated(unsafe) static var group = UFSCommitGroup()
+
+    func primary(_ sector: UInt64, _ bytes: Span<UInt8>, dirty: Bool) -> Bool {
+        if sector == 128 && VirtioBlock.transport == .virtio {
+            let deferred = Self.cache.write {
+                if dirty { return unsafe Self.group.reuse(now: clock_ticks()) }
+                return unsafe Self.group.stage(bytes, now: clock_ticks(), interval: SystemInfo.frequency / 100)
+            }
+            if deferred { return true }
+        }
+        return write(sector, from: bytes) && flush()
+    }
+
+    // Under exclusive volume or directory ownership. No cache lock spans I/O.
+    func checkpoint(dueOnly: Bool) -> Bool {
+        unsafe Self.group.checkpoint(now: clock_ticks(), interval: dueOnly ? SystemInfo.frequency / 100 : 0) {
+            write(128, from: $0) && flush()
+        }
+    }
+    #endif
+
     func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        #if hasFeature(Embedded) && !XFCE
+        if sector == 128 && bytes.count == 8192 && Self.cache.read({
+            unsafe Self.group.read(into: &bytes)
+        }) { return true }
+        #endif
         #if hasFeature(Embedded)
         if independent {
             #if !XFCE
@@ -1082,7 +1109,25 @@ extension NativeFiles {
         // barrier or the ZIL barrier and readback. Only that same inode
         // may use this commit to satisfy the caller's sync request.
         let committing = SMP.metadata { unsafe windows[cpu]?.number == inode }
-        return drain(cpu) && (committing || VirtioBlock.independentFlush())
+        return drain(cpu) && checkpoint(live: true) && (committing || VirtioBlock.independentFlush())
+    }
+
+    static func checkpoint(live: Bool = false, dueOnly: Bool = false) -> Bool {
+        #if !XFCE
+        guard unsafe ufs != nil else { return true }
+        let device = unsafe RootPartition(sectors: BootIdentity.sectors, independent: live)
+        let ok = live ? volume.write { device.checkpoint(dueOnly: dueOnly) } :
+            device.checkpoint(dueOnly: dueOnly)
+        if !ok {
+            SMP.metadata {
+                unsafe failedWriteback = true
+                unsafe readWrite = false
+            }
+        }
+        return ok
+        #else
+        return true
+        #endif
     }
 
     static func drain(_ slot: Int) -> Bool {
@@ -1108,6 +1153,7 @@ extension NativeFiles {
     // fork, mmap, nonresident I/O, explicit sync, exit and reboot.
     static func finishWrites() {
         for i in 0..<4 where unsafe windows[i] != nil { _ = drain(i) }
+        _ = checkpoint(dueOnly: true)
     }
 
     static func transfer(_ t: Transfer, cpu: Int, vm: Int, address: UInt64, writing: Bool,
@@ -1142,6 +1188,7 @@ extension NativeFiles {
         guard UserSpace.residentInput(vm, address, t.count, { bytes in
             result = writeTransfer(t, cpu: cpu, bytes: bytes, deferred: false)
         }) else { return nil }
+        if synchronous, case .value = result, !checkpoint(live: true) { return .error(5) }
         return result
     }
 

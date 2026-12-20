@@ -82,7 +82,7 @@ Legacy requests and independent chains use different directory phases.
 AHCI and NVMe still use the original driver path.
 
 The UFS read cache admits simultaneous hits. A writer invalidates before
-submission. A completed independent write of at most 8 KiB repopulates
+submission. A completed write of at most 64 KiB repopulates
 the affected sectors. A miss can fill the cache only if it began with no writes in
 flight and its generation did not change during I/O. Cache ownership never
 spans a request to the device.
@@ -106,8 +106,18 @@ for the queue ticket.
    data. A device error disconnects the ring and fails the group.
 3. Update inode times, revision counters and checksums in order. Re-read
    the inode sector for each update because adjacent inodes can share it.
-4. Flush the metadata, write the clean superblock and flush again. Release
-   the callers only after the commit succeeds.
+4. Flush the metadata. On the installed VirtIO root, keep the latest
+   checksummed clean superblock in memory while the disk stays dirty.
+   Other transports immediately write and flush the clean superblock.
+
+The next edit consumes the pending clean image before changing disk
+bytes. It can reuse the durable dirty marker. A second edit that fails
+leaves no previous clean image to publish. The staged counts are visible
+to allocation checks and statfs. On the sixteenth edit or the first
+finish or scheduler check after 10 ms, the kernel writes and flushes the
+clean image. A sync, synchronous write or normal shutdown also forces
+the clean barrier. A power loss while the primary is dirty can require
+a foreground FreeBSD fsck before another read/write mount.
 
 The group gives the filesystem a single dirty interval. An interruption
 can leave a subset of data writes on disk. Once the dirty transition has

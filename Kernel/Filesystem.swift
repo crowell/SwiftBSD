@@ -8270,6 +8270,10 @@ struct Filesystem {
                     target.offset = Int(r.x3)
                 }
                 let (result, next) = Self.write(target, r, limit: &fileSize)
+                #if NATIVE_DISK && hasFeature(Embedded)
+                if file.node.mount == 1 && file.flags & Self.syncFlags != 0 &&
+                    !NativeFiles.checkpoint() { return .error(5) }
+                #endif
                 #if STORAGE
                 guard Table.access({ $0.commitPending() }) else { return .error(5) }
                 #endif
@@ -8278,7 +8282,8 @@ struct Filesystem {
             case 95, 550: // fsync, fdatasync
                 #if NATIVE_DISK
                 #if hasFeature(Embedded)
-                if file.node.mount == 1 && (!NativeFiles.writebackOK || !PosixSHM.syncNative(inode: file.node.inode)) { return .error(5) }
+                if file.node.mount == 1 && (!NativeFiles.writebackOK || !PosixSHM.syncNative(inode: file.node.inode)
+                    || !NativeFiles.checkpoint()) { return .error(5) }
                 #endif
                 if file.node.mount == 1 && NativeFiles.active && !VirtioBlock.flushRoot() { return .error(5) }
                 #endif
