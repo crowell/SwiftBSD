@@ -132,7 +132,7 @@ rm "$tmp"
 
 def report_pkg(result, kernel):
     times = re.findall(rb"^native-pkg (\w+) us=(\d+)$", result, re.M)
-    if [name for name, _ in times] != [b"grow4k", b"grow64k", b"pkg", b"apps"] or not all(
+    if [name for name, _ in times] != [b"grow4k", b"grow64k", b"pkg", b"apps", b"repeat4k"] or not all(
             int(t) for _, t in times):
         raise RuntimeError(f"incomplete {kernel} package timings")
     sample = {name.decode(): int(t) for name, t in times}
@@ -256,8 +256,13 @@ def swiftbsd(args, work, runtime, token):
         return package_times
 
 
-def clone(source, target):
-    if sys.platform == "darwin":
+def clone(source, target, *, materialize=False):
+    if materialize:
+        # Force a separate raw allocation for each guest. In particular
+        # do not let a Darwin clone defer its first copy to a timed write.
+        subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "raw",
+                        source, target], check=True)
+    elif sys.platform == "darwin":
         subprocess.run(["cp", "-c", source, target], check=True)
     else:
         shutil.copyfile(source, target)
@@ -284,6 +289,8 @@ def main():
     parser.add_argument("--allow-serial-baseline", action="store_true")
     parser.add_argument("--samples", type=int, choices=(1, 3, 5), default=1,
                         help="repeat the SMP workload or the package probe (fresh clones for each install)")
+    parser.add_argument("--materialize", action="store_true",
+                        help="copy each prepared package disk with qemu-img instead of cloning it")
     parser.add_argument("--core-only", action="store_true",
                         help="run AP/copyout checks before the known open-target rename gap")
     parser.add_argument("--probe-mode", choices=("pread", "aio-pair", "smp", "pkg"), default="pread")
@@ -296,6 +303,8 @@ def main():
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("image", type=Path, help="installed raw image to copy before test")
     args = parser.parse_args()
+    if args.materialize and args.probe_mode != "pkg":
+        parser.error("--materialize requires --probe-mode pkg")
     if args.samples != 1 and args.probe_mode not in ("smp", "pkg"):
         parser.error("repeated samples require --probe-mode smp or pkg")
     if args.probe_mode == "aio-pair" and args.fs != "ufs":
@@ -351,15 +360,15 @@ def main():
             results = {"GENERIC": [], "SwiftBSD": []}
             for sample in range(repeat):
                 run = work
-                if repeat > 1:
+                if repeat > 1 or args.materialize:
                     run = work / str(sample + 1)
                     run.mkdir()
                     args.logs = logs / run.name
                     args.logs.mkdir()
                     disk = run / "installed.raw"
-                    clone(prepared, disk)
+                    clone(prepared, disk, materialize=args.materialize)
                 if args.probe_mode == "pkg":
-                    clone(prepared, run / "generic.raw")
+                    clone(prepared, run / "generic.raw", materialize=args.materialize)
                     generic = reference(args, run, media, runtime, token, prepare=False, benchmark=True)
                 guest = swiftbsd(args, run, runtime, token)
                 reference(args, run, media, runtime, token, prepare=False)

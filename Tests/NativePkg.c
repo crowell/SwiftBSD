@@ -3,6 +3,7 @@
 #include <sys/wait.h>
 #include <dirent.h>
 #include <err.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -101,12 +102,15 @@ listing(const char *name, const char *expected)
     int found = 0;
     if (!dir)
         err(1, "opendir %s", name);
+    errno = 0;
     while ((ent = readdir(dir)) != NULL) {
         if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
             continue;
         if (!expected || strcmp(ent->d_name, expected) || ++found != 1)
             errx(1, "unexpected entry in %s: %s", name, ent->d_name);
     }
+    if (errno)
+        err(1, "readdir %s", name);
     if (closedir(dir) || found != (expected != NULL))
         errx(1, "incomplete listing: %s", name);
 }
@@ -150,6 +154,9 @@ main(int argc, char **argv)
         run("apps", (char *[]){"./pkg-static", "add", "./figlet.pkg", "./oniguruma.pkg",
             "./jq.pkg", "./tree.pkg", NULL});
     }
+    /* Same size and sync policy as the first file, once the disk has
+       serviced writes. Keep it outside both original package timers. */
+    grow("repeat4k", 4096, verify);
     append_checks(verify);
     listing_checks(verify);
     run(NULL, (char *[]){"/usr/local/sbin/pkg-static", "check", "-s",
