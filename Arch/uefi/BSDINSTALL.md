@@ -264,10 +264,58 @@ off, enable **Edit → QEMU → Tweaks → Force PS/2 controller** and start
 the same disk with the ISO ejected. Upgrade the installed system before
 disabling that fallback. For a serial console, use COM1 at `0x3f8`.
 
-The USB drivers target UTM's QEMU ICH9 EHCI on Q35 and emulated xHCI
-on virt or Q35. They enumerate direct HID devices at boot. Physical USB
-controllers, external hubs, hotplug and forwarded host peripherals are
-outside this test coverage.
+The USB input drivers target UTM's QEMU ICH9 EHCI on Q35 and emulated
+xHCI on virt or Q35. The installed login kernel also supports experimental
+removable storage on direct xHCI ports.
+
+### Test a disposable USB disk
+
+Use a **scratch image**. Physical controllers and forwarded host drives
+have no test coverage. This code runs in the installed Swift kernel.
+The installer itself runs FreeBSD GENERIC.
+
+A supported disk appears as `/dev/da0` with primary MBR slices such as
+`/dev/da0s1`. Additional disks get separate unit numbers. Check the
+names in `/dev` before mounting. For a small compatible FAT32 test image
+with a file named `readme.txt`, run as root
+
+```sh
+ls /dev/da*
+mount -t msdosfs /dev/da0s1 /mnt
+cat /mnt/readme.txt
+cp /mnt/readme.txt /mnt/copy.txt
+fsync /mnt/copy.txt
+umount /mnt
+```
+
+Use 512-byte sectors, USB high or SuperSpeed Bulk-Only Transport and a
+flat FAT32 root that fits in one cluster. Both allocation tables must
+agree. Files must have contiguous allocation, short alphanumeric names
+with optional hyphens or underscores, and at most 64 KiB each. A long-name
+record is accepted only when it changes the casing of an 8.3 name.
+The driver checks the root and the allocation tables on mount, and
+keeps the file data in the bounded temporary inode pool. A write needs
+enough contiguous free space for the new contents before the old chain
+can be released. Unmount before unplugging. If interrupted during a write,
+check the image with FreeBSD before using it again.
+
+This version lacks directories below the root, unlink, rename, general
+long names, GPT slices, hubs, UAS, EHCI storage and secondary UFS or
+exFAT mounts. It does not enable USB boot.
+
+The [QEMU test](../../Tests/usb_storage.py) uses a private copy of an
+installed UFS login disk. It boots with a keyboard, tablet, mouse and a
+USB disk, then connects a second disk after login. The raw test removes
+the second device during a read. With `--fat`, GENERIC creates the
+volume and checks the contents again after the SwiftBSD guest shuts down.
+
+```sh
+python3 Tests/usb_storage.py --arch arm64 --accel hvf --log /tmp/usb.log /path/to/arm64.raw
+python3 Tests/usb_storage.py --arch arm64 --accel hvf --log /tmp/fat.log --fat /path/to/arm64.raw
+```
+
+For amd64 use `--arch amd64 --accel tcg` with the amd64 installation.
+The FAT32 test needs the cached FreeBSD release image for that architecture.
 
 ### Networking for the amd64 console
 

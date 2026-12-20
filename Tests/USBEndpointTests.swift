@@ -1,6 +1,7 @@
 @main
 enum USBEndpointTests {
     static func main() {
+        USBHost.test()
         let keyboard: [UInt8] = [
             9, 2, 34, 0, 1, 1, 0, 0x80, 50,
             9, 4, 0, 0, 1, 3, 1, 1, 0,

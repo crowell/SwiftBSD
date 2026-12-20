@@ -815,8 +815,8 @@ test-native-gpt: .build/test-NativeGPT .build/test-NativeMissCache .build/test-N
 .build/test-NativeMissCache: Tests/NativeMissCacheTests.swift Kernel/NativeMissCache.swift | .build
 	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
 .PHONY: test-usb-endpoint
-.build/test-USBEndpoint: Tests/USBEndpointTests.swift Kernel/USBEndpoint.swift Kernel/USBStorage.swift | .build
-	$(HOST_SWIFTC) $(SAFE) -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
+.build/test-USBEndpoint: Tests/USBEndpointTests.swift Tests/USBFATTests.swift Kernel/USBEndpoint.swift Kernel/USBStorage.swift Kernel/USBFAT.swift | .build
+	$(HOST_SWIFTC) $(SAFE) -default-isolation MainActor -O -DNATIVE_DISK -module-cache-path .build/host-cache $^ -o $@
 test-usb-endpoint: .build/test-USBEndpoint
 	$<
 test: test-usb-endpoint

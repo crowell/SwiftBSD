@@ -393,7 +393,7 @@ struct XHCI {
         Console.write("\n")
     }
 
-    private func present(_ disk: USBMedia) -> Bool {
+    func present(_ disk: USBMedia) -> Bool {
         media[disk.unit * 5 + disk.slice] == disk && storage[disk.slot]?.offline == false
     }
 

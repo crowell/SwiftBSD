@@ -122,6 +122,16 @@ enum Mounts {
             }
             #endif
             if id >= 6 {
+                #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                if Filesystem.describeFAT(id, { path, source, fat, readOnly in
+                    volume(212, "msdosfs", "", "", flags: readOnly ? 0x100d : 0x100c,
+                           block: UInt64(512 * fat.unit), blocks: UInt64(fat.clusters),
+                           free: UInt64(fat.free), files: 0, available: 0)
+                    word(184, 12)
+                    for j in 0..<source.count { data[start + 296 + j] = source[j] }
+                    for j in 0..<path.count { data[start + 1320 + j] = path[j] }
+                }) { return }
+                #endif
                 _ = Filesystem.describeMount(id) { path, fdesc, readOnly in
                     let flags: UInt64 = readOnly ? 0x100d : 0x100c
                     if fdesc {

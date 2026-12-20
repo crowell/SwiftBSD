@@ -89,8 +89,19 @@ enum USBHost {
 
     static func media(_ index: Int, generation: UInt64) -> USBMedia? {
         poll()
-        guard let disk = unsafe xhci.media[index], disk.generation == generation else { return nil }
+        guard let disk = unsafe xhci.media[index], disk.generation == generation,
+              unsafe xhci.present(disk) else { return nil }
         return disk
+    }
+
+    static func read(_ disk: USBMedia, sector: Int, into bytes: inout MutableSpan<UInt8>) -> Bool {
+        poll()
+        return unsafe xhci.read(disk, offset: UInt64(sector) * 512, into: &bytes)
+    }
+
+    static func write(_ disk: USBMedia, sector: Int, bytes: Span<UInt8>) -> Bool {
+        poll()
+        return unsafe xhci.write(disk, offset: UInt64(sector) * 512, bytes: bytes)
     }
 
     static func sync(_ disk: USBMedia) -> Bool {

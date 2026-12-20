@@ -360,6 +360,9 @@ struct TemporaryFile {
     // One-based index into Table.mounts for roots covering a base directory.
     // The parent of such a mount is not a volatile inode.
     var baseMount: UInt8 = 0
+    #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+    var fatEntry: USBFAT.Entry?
+    #endif
     var readOnly = false
     #if PACKAGES && XFCE
     // Small temporary files keep their own inline slot. Large files
@@ -696,10 +699,20 @@ struct Filesystem {
                 return Table.access { $0.diskChild(parent, name) }
             }
             #endif
+            #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+            let fold: Bool
+            if case .scratch(let i) = self { fold = Table.access { $0.fatIndex(i) != nil } }
+            else { fold = false }
+            #endif
             var match: Node?
             visit { candidate, child in
                 guard name.count == candidate.count else { return true }
-                for j in 0..<name.count where candidate[j] != name[j] { return true }
+                for j in 0..<name.count where candidate[j] != name[j] {
+                    #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                    if fold && USBFAT.upper(candidate[j]) == USBFAT.upper(name[j]) { continue }
+                    #endif
+                    return true
+                }
                 match = child
                 return false
             }
@@ -1806,6 +1819,86 @@ struct Filesystem {
         var mounts = InlineArray<8, Mounted?>(repeating: nil)
         var live: UInt64 = 0
         var nextMount: UInt64 = 6
+        #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+        var fat = InlineArray<8, USBFAT?>(repeating: nil)
+
+        func busy(_ disk: USBMedia) -> Bool {
+            for i in 0..<fat.count where fat[i]?.disk.generation == disk.generation { return true }
+            return false
+        }
+
+        func fatIndex(_ inode: Int) -> Int? {
+            guard inode >= 0, volume[inode].device >= 6 else { return nil }
+            for k in 0..<fat.count where fat[k] != nil && mounts.span[k]?.id == volume[inode].device {
+                return k
+            }
+            return nil
+        }
+
+        func ready(_ k: Int) -> Bool {
+            guard let fs = fat[k], !fs.failed else { return false }
+            let disk = fs.disk
+            return USBHost.media(disk.unit * 5 + disk.slice, generation: disk.generation) == disk
+        }
+
+        mutating func attachFAT(_ k: Int, disk: USBMedia) -> Bool {
+            guard var fs = USBFAT(disk), let mount = mounts[k] else { return false }
+            let geometry = fs
+            let ok = fs.load { entry, name in
+                var free: Int?
+                for i in 0..<volume.count {
+                    if let other = volume[i].fatEntry, volume[i].device == mount.id {
+                        guard !geometry.overlaps(entry, other) else { return false }
+                        if volume[i].name.count == name.count {
+                            var same = true
+                            for j in 0..<name.count where name[j] != volume[i].name.bytes[j] { same = false }
+                            if same { return false }
+                        }
+                    } else if free == nil && volume[i].reusable(i) { free = i }
+                }
+                guard let i = free else { return false }
+                attributes.clear(i)
+                volume[i] = TemporaryFile()
+                volume[i].device = mount.id
+                volume[i].parent = mount.index
+                volume[i].name = TemporaryFile.Name(name)
+                volume[i].fatEntry = entry
+                volume[i].size = entry.size
+                volume[i].readOnly = mount.request.readOnly || entry.protected
+                volume[i].attributes = FilePermissions(uid: mount.request.uid ?? 0, gid: mount.request.gid ?? 0,
+                                                       mode: (mount.request.fileMask ?? 0o644) & (entry.protected ? 0o444 : 0o666))
+                return geometry.contents(entry) { offset, data in
+                    storeTemporary(i, data, at: offset)
+                }
+            }
+            guard ok else { return false }
+            fat[k] = fs
+            return true
+        }
+
+        // Publish new bytes to readers only once the disk update succeeds.
+        mutating func updateFAT(_ i: Int, size: Int, input: Span<UInt8>, offset: Int) -> ResultCode? {
+            guard var entry = volume[i].fatEntry, let k = fatIndex(i) else { return nil }
+            guard !volume[i].readOnly else { return .error(30) }
+            guard ready(k) else { return .error(6) }
+            guard size <= Self.volatileCapacity else { return .error(27) }
+            if entry.size == size && input.isEmpty { return .value(0) }
+            var data = InlineArray<65536, UInt8>(repeating: 0)
+            let start = payloadOffset(i)
+            let n = min(entry.size, size)
+            bytes.withBytes(start..<(start + n)) { source in
+                for j in 0..<n { data[j] = source[j] }
+            }
+            for j in 0..<input.count { data[offset + j] = input[j] }
+            let new = data.span.extracting(0..<size)
+            guard fat[k]!.replace(&entry, bytes: new) else { return .error(fat[k]!.failed ? 5 : 28) }
+            volume[i].fatEntry = entry
+            volume[i].size = size
+            storeTemporary(i, new, at: 0)
+            modified(i)
+            return .value(UInt64(input.count))
+        }
+        #endif
         private var nextDescriptionID: UInt64 = 1
 
         mutating func freshDescriptionID() -> UInt64 {
@@ -2691,6 +2784,9 @@ struct Filesystem {
                 if let e = table.reserve(index, Int(length)) { return .error(e) }
                 #endif
                 #if NATIVE_DISK && !STORAGE
+                #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                if let result = table.updateFAT(index, size: Int(length), input: Span(), offset: 0) { return result }
+                #endif
                 if !table.resizeTail(index, to: Int(length)) { return .error(28) }
                 #endif
                 table.setSize(index, Int(length))
@@ -2721,6 +2817,10 @@ struct Filesystem {
                 if let e = table.reserve(index, length) { return .error(e) }
                 #endif
                 #if NATIVE_DISK && !STORAGE
+                #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                if let result = table.updateFAT(index, size: max(table.volume[index].size, offset + input.count),
+                                                input: input, offset: offset) { return result }
+                #endif
                 if offset + input.count > table.volume[index].size &&
                     !table.resizeTail(index, to: offset + input.count) { return .error(28) }
                 #endif
@@ -4619,6 +4719,20 @@ struct Filesystem {
                         table.volume[parent].times.touch(now)
                     }
                 }
+                #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                if let k = table.fatIndex(parent) {
+                    guard regular && !alias && !directory else { table.volume[i] = TemporaryFile(); return .error(45) }
+                    let leaf = name.bytes.span.extracting(0..<name.count)
+                    guard table.ready(k), let result = table.fat[k]!.create(leaf) else {
+                        table.volume[i] = TemporaryFile()
+                        return .error(5)
+                    }
+                    table.volume[i].fatEntry = result
+                    let options = table.mounts[k]!.request
+                    table.volume[i].attributes = FilePermissions(uid: options.uid ?? 0, gid: options.gid ?? 0,
+                                                                mode: (options.fileMask ?? 0o644) & 0o666)
+                }
+                #endif
                 table.volume[i].size = 0
                 if !disk { table.notify.send(parent, Inotify.create, directory: directory, name: name) }
                 return .found(directory ? .dir(.scratch(i)) : .temporary(i))
@@ -4837,6 +4951,9 @@ struct Filesystem {
     #endif
 
     private func remove(_ entry: Node, directory: Bool, pinned: Node?, uid: UInt64) -> ResultCode {
+        #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+        if let i = entry.temporaryIndex, Table.access({ $0.fatIndex(i) != nil }) { return .error(45) }
+        #endif
         if directory && entry.directory == nil { return .error(20) }
         if !directory && entry.directory != nil { return .error(1) }
         // Hard links may name the same vnode through different slots.
@@ -4923,6 +5040,9 @@ struct Filesystem {
         case .error(let e): return .error(e)
         case .found(let entry): from = entry
         }
+        #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+        if let i = from.temporaryIndex, Table.access({ $0.fatIndex(i) != nil }) { return .error(45) }
+        #endif
         #if NATIVE_DISK
         if let i = from.baseIndex, NativeFiles.stat(i) != nil {
             if let error = nativeRemoval(from, uid: uid, operation: .move) { return .error(error) }
@@ -5745,6 +5865,9 @@ struct Filesystem {
                 }
                 guard case .temporary(let i) = file.node, !Table.onDisk(i),
                       table.notify.active == 0, !table.volume[i].isDirectory else { return nil }
+                #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                guard table.volume[i].fatEntry == nil else { return nil }
+                #endif
                 let size = table.volume[i].size
                 guard size <= Table.volatileCapacity, !positioned || r.x3 <= Int.max else { return nil }
                 #if PACKAGES
@@ -5972,6 +6095,12 @@ struct Filesystem {
     }
 
     private static func read(_ file: File, into address: UInt64, count: UInt64) -> ResultCode {
+        #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+        if let i = file.node.temporaryIndex, Table.access({ table in
+            if let k = table.fatIndex(i) { return !table.ready(k) }
+            return false
+        }) { return .error(6) }
+        #endif
         guard file.node.directory == nil else { return .error(21) }
         if case .shm(let i) = file.node {
             return PosixSHM.access { $0.transfer(i, at: file.offset, address: address, count: count, writing: false) }
@@ -7530,6 +7659,9 @@ struct Filesystem {
         #if PACKAGES
         if Table.onDisk(index) && Self.dataFailed { return finish(.error(5), offset, length) }
         #endif
+        #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+        if Table.access({ $0.fatIndex(index) != nil }) { return finish(.error(45), offset, length) }
+        #endif
         // Match the VFS fallback for media with fixed allocation. Zero
         // existing bytes in the range, never extend or shrink the file.
         let end = min(file.node.size, offset + length)
@@ -8219,6 +8351,9 @@ struct Filesystem {
                 case 3, 4, 475, 476:
                     let writing = r.x8 == 4 || r.x8 == 476
                     guard writing ? file.flags & 3 != 0 : file.readable else { return .error(9) }
+                    #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                    if writing && Table.access({ $0.busy(disk) }) { return .error(16) }
+                    #endif
                     let offset = r.x8 >= 475 ? r.x3 : UInt64(file.offset)
                     let result = USBHost.transfer(disk, writing: writing, offset: offset,
                                                   address: r.x1, count: r.x2)
@@ -8345,6 +8480,13 @@ struct Filesystem {
                 if !positioned { Table.access { $0.files[handle.slot]?.offset = next } }
                 return result
             case 95, 550: // fsync, fdatasync
+                #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                if let i = file.node.temporaryIndex, let k = Table.access({ $0.fatIndex(i) }) {
+                    return Table.access { table in
+                        table.ready(k) && USBHost.sync(table.fat[k]!.disk) ? .value(0) : .error(5)
+                    }
+                }
+                #endif
                 #if NATIVE_DISK
                 #if hasFeature(Embedded)
                 if file.node.mount == 1 && (!NativeFiles.writebackOK || !PosixSHM.syncNative(inode: file.node.inode)
@@ -9000,6 +9142,19 @@ extension Filesystem {
         let request: MountRequest
     }
 
+    #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+    static func describeFAT(_ id: UInt64, _ body: (Span<UInt8>, Span<UInt8>, USBFAT, Bool) -> Void) -> Bool {
+        Table.access { table in
+            for k in 0..<table.mounts.count where table.mounts.span[k]?.id == id {
+                guard let fat = table.fat[k] else { return false }
+                let r = table.mounts[k]!.request
+                body(r.path.span.extracting(0..<r.count), r.source.span.extracting(0..<r.sourceLength), fat, r.readOnly)
+                return true
+            }
+            return false
+        }
+    }
+    #endif
     static var liveMounts: UInt64 { Table.access { $0.live } }
 
     static func mountNumber(_ ordinal: UInt64) -> UInt64 {
@@ -9088,7 +9243,7 @@ extension Filesystem {
         return Table.access { table in
             for k in 0..<table.mounts.count {
                 guard let tree = table.mounts.span[k], tree.id == id,
-                      type == (tree.request.fdesc ? 89 : 135) else { continue }
+                      type == tree.request.typeNumber else { continue }
                 return .found(.dir(.scratch(tree.index)))
             }
             return .error(2)
@@ -9135,6 +9290,9 @@ extension Filesystem {
                         table.discardTemporary(i)
                         table.volume[i] = TemporaryFile()
                     }
+                    #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                    table.fat[k] = nil
+                    #endif
                     table.mounts[k] = nil
                     table.live -= 1
                     return .value(0)
@@ -9149,6 +9307,20 @@ extension Filesystem {
         if r.x8 == 22 { return detach(r.x0, flags: r.x1) }
         var request = MountRequest()
         if let e = request.load(r) { return .error(e) }
+        #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+        var medium: USBMedia?
+        if request.msdos {
+            let source = request.source.span.extracting(5..<request.sourceLength)
+            _ = USBHost.visit { name, disk in
+                guard name.count == source.count else { return true }
+                for j in 0..<name.count where name[j] != source[j] { return true }
+                medium = disk
+                return false
+            }
+            guard let disk = medium else { return .error(6) }
+            if Table.access({ $0.busy(disk) }) { return .error(16) }
+        }
+        #endif
         let path = request.path.span.extracting(0..<request.count)
         let node: Node
         switch resolve(path, uid: uid) {
@@ -9207,7 +9379,7 @@ extension Filesystem {
                 file.readOnly = request.readOnly || request.fdesc
                 file.attributes = FilePermissions(uid: request.uid ?? original.uid,
                                                   gid: request.gid ?? original.gid,
-                                                  mode: request.fdesc ? 0o555 : request.mode ?? original.mode)
+                                                  mode: request.fdesc ? 0o555 : request.dirMask ?? request.mode ?? original.mode)
                 if let now = FileTime.now { file.times = FileTimes(access: now, modified: now, changed: now, birth: now) }
                 for k in 0..<table.mounts.count where table.mounts.span[k] == nil {
                     if base { file.baseMount = UInt8(k + 1) }
@@ -9217,6 +9389,16 @@ extension Filesystem {
                     table.attributes.clear(i)
                     table.discardTemporary(i)
                     table.volume[i] = file
+                    #if NATIVE_DISK && !XFCE && !STORAGE && hasFeature(Embedded)
+                    if let medium, !table.attachFAT(k, disk: medium) {
+                        for j in 0..<table.volume.count where table.volume[j].device == id {
+                            table.volume[j] = TemporaryFile()
+                        }
+                        table.mounts[k] = nil
+                        table.live -= 1
+                        return .error(22)
+                    }
+                    #endif
                     return .value(0)
                 }
             }

@@ -9,6 +9,12 @@ struct MountRequest {
     private(set) var path = InlineArray<1024, UInt8>(repeating: 0)
     private(set) var count = 0
     private var hasType = false
+    private(set) var msdos = false
+    private(set) var source = InlineArray<16, UInt8>(repeating: 0)
+    private(set) var sourceLength = 0
+    private(set) var fileMask: UInt64?
+    private(set) var dirMask: UInt64?
+    var typeNumber: UInt64 { msdos ? 212 : fdesc ? 89 : 135 }
 
     static func number(_ bytes: Span<UInt8>, base: UInt64) -> UInt64? {
         guard !bytes.isEmpty else { return nil }
@@ -25,6 +31,7 @@ struct MountRequest {
         if name.equals("fstype") {
             guard !hasType else { return 22 }
             if value.equals("fdescfs") { fdesc = true }
+            else if value.equals("msdosfs") { msdos = true }
             else if !value.equals("tmpfs") { return 22 }
             hasType = true
         } else if name.equals("fspath") {
@@ -32,7 +39,14 @@ struct MountRequest {
             count = value.count
             for i in 0..<count { path[i] = value[i] }
         } else if name.equals("from") {
-            guard value.equals("tmpfs") || value.equals("fdescfs") else { return 45 }
+            guard sourceLength == 0 else { return 22 }
+            if value.count > 7, value.count < source.count, value.extracting(0..<7).equals("/dev/da") {
+                sourceLength = value.count
+                for i in 0..<sourceLength { source[i] = value[i] }
+            } else if !value.equals("tmpfs") && !value.equals("fdescfs") { return 45 }
+        } else if name.equals("mask") || name.equals("dirmask") {
+            guard let n = Self.number(value, base: 10), n <= 0o777 else { return 22 }
+            if name[0] == 109 { fileMask = n } else { dirMask = n }
         } else if name.equals("mode") {
             guard let n = Self.number(value, base: 8), n <= 0o1777 else { return 22 }
             mode = n
@@ -95,6 +109,12 @@ struct MountRequest {
             guard hasType, count > 0 else { return 22 }
         }
         guard flags & ~0xd == 0 else { return 45 }
+        #if !NATIVE_DISK || XFCE || STORAGE || !hasFeature(Embedded)
+        if msdos { return 45 }
+        #endif
+        if msdos {
+            guard sourceLength > 0, mode == nil else { return 22 }
+        } else if sourceLength > 0 || fileMask != nil || dirMask != nil { return 22 }
         if fdesc && (mode != nil || uid != nil || gid != nil) { return 22 }
         return nil
     }
