@@ -30,7 +30,7 @@ private extension Span where Element == UInt8 {
         // UFS inodes, cylinder groups and superblocks consist of whole
         // 32-byte chunks. Clear just the checksum field in registers.
         // The loader can run before global storage has been initialized.
-        if polynomial == 0x82f63b78, count % 32 == 0, zero % 4 == 0, arm64_has_crc32() != 0 {
+        if polynomial == 0x82f63b78, count % 32 == 0, zero % 4 == 0, SMP.localCRC32 {
             var crc = initial
             let input = bytes
             var offset = 0

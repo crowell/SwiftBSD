@@ -27,6 +27,9 @@ extension SMP {
         var writer: UInt64?
         var traps: UInt64 = 0
         var minimumStack: UInt64 = .max
+        #if arch(arm64) && NATIVE_DISK
+        var hasCRC32 = false
+        #endif
 
         mutating func checkStack() {
             let remaining = smp_stack_remaining(id)
@@ -92,11 +95,24 @@ extension SMP {
         local(smp_cpu_id()) { precondition($0.writer == nil) }
     }
 
+    #if arch(arm64) && NATIVE_DISK
+    // Feature register reads can trap under virtualization. Probe once
+    // on each CPU and use the software checksum before CPU startup.
+    static var localCRC32: Bool {
+        let id = smp_cpu_id()
+        guard id < 4 else { return false }
+        return local(id) { $0.hasCRC32 }
+    }
+    #endif
+
     static func initializeCPU(_ id: UInt64) {
         precondition(smp_cpu_id() == id)
         local(id) { cpu in
             precondition(cpu.id == .max)
             cpu.id = id
+            #if arch(arm64) && NATIVE_DISK
+            cpu.hasCRC32 = arm64_has_crc32() != 0
+            #endif
             cpu.checkStack()
         }
     }

@@ -921,6 +921,7 @@ extension NativeFiles {
         let count: Int
         let generation: UInt64
         let size: UInt64
+        var needsDrain = false
     }
 
     // Under the metadata ticket. Keep writes to aliases requiring
@@ -945,7 +946,8 @@ extension NativeFiles {
         }
         guard SMP.claim(.native(info.inode), cpu: cpu) else { return nil }
         return unsafe Transfer(number: info.inode, index: i, offset: UInt64(position),
-                               count: count, generation: entries[i - first].generation, size: info.size)
+                               count: count, generation: entries[i - first].generation, size: info.size,
+                               needsDrain: windows[cpu] != nil || failedWriteback)
     }
 
     // A single mounted volume. Only operations which change UFS allocation
@@ -1060,7 +1062,9 @@ extension NativeFiles {
     static func transfer(_ t: Transfer, cpu: Int, vm: Int, address: UInt64, writing: Bool,
                          synchronous: Bool) -> ResultCode? {
         if writing && !synchronous && buffer(t, cpu, vm, address) { return .value(UInt64(t.count)) }
-        guard drain(cpu) else { return .error(5) }
+        // Only this CPU can acquire a new interval under the shared
+        // grant. The claim already checked for a conflicting owner.
+        if t.needsDrain && !drain(cpu) { return .error(5) }
         if !writing {
             if let fs = unsafe ufs?.usingQueue({ $0.independent = true }) {
                 return volume.read {
