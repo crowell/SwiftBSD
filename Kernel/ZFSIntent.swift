@@ -919,15 +919,16 @@ struct ZFSIntent {
         let length = slots * 8192
         precondition(slots > 0 && slots <= Self.batchSlots && length == payload.count)
         let start = sector(count)
-        var check = InlineArray<65536, UInt8>(repeating: 0)
+        // One eight-record batch plus its predecessor and successor.
+        // No change to the number of records exposed by a torn write.
+        var check = InlineArray<81920, UInt8>(repeating: 0)
         // Include both neighbours when the complete validation window
         // fits in one request in this region. Keep the predecessor check
         // independent of the all-zero check over the targets and successor.
         #if ZFS_ROTATION_TESTS
         let adjacent = false
         #else
-        let adjacent = headed && slots + 2 <= Self.batchSlots &&
-            count % 2048 > 0 && count % 2048 + slots < 2048
+        let adjacent = headed && count % 2048 > 0 && count % 2048 + slots < 2048
         #endif
         if adjacent {
             enabled = false

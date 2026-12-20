@@ -46,4 +46,27 @@ struct NativeMissCache {
         slots[i].length = 0
     }
 }
+
+// ZFS returns its registered children in slot order. Keep only the
+// bounds, never a copy of a directory entry or its attributes. A hit
+// still filters the live registry by exact parent and link count.
+struct NativeListingCache: ~Copyable {
+    private struct Listing {
+        let parent: Int
+        let slots: Range<Int>
+    }
+    private var table = InlineArray<64, Listing?>(repeating: nil)
+
+    subscript(_ parent: Int) -> Range<Int>? {
+        get {
+            guard let hit = table[parent & 63], hit.parent == parent else { return nil }
+            return hit.slots
+        }
+        set {
+            let index = parent & 63
+            if let slots = newValue { table[index] = Listing(parent: parent, slots: slots) }
+            else if table[index]?.parent == parent { table[index] = nil }
+        }
+    }
+}
 #endif

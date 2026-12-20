@@ -314,7 +314,7 @@ extension NativeFiles {
     nonisolated(unsafe) private static var entries = Registry()
     nonisolated(unsafe) private static var buckets = InlineArray<4096, Int>(repeating: 0)
     nonisolated(unsafe) private static var inodes = InlineArray<4096, Int>(repeating: 0)
-    nonisolated(unsafe) private static var listing: (parent: Int, slots: Range<Int>)?
+    nonisolated(unsafe) private static var listings = NativeListingCache()
     nonisolated(unsafe) private static var used = 0
     nonisolated(unsafe) private static var free = 0
     nonisolated(unsafe) private static var nextIncarnation: UInt64 = 0
@@ -441,7 +441,7 @@ extension NativeFiles {
                                          incarnation: incarnation, next: next, nextInode: nextInode)
         unsafe buckets[slot] = i
         unsafe inodes[key] = i
-        unsafe listing = nil
+        unsafe listings[info.parent] = nil
         return i
     }
 
@@ -459,7 +459,10 @@ extension NativeFiles {
         guard current == i else { return }
         if last == 0 { unsafe buckets[slot] = item.next }
         else { unsafe entries[last - first].next = item.next }
-        unsafe listing = nil
+        unsafe listings[info.parent] = nil
+        // An empty directory can be unlinked and its slot reused as a
+        // new parent. Its former listing must not follow that slot.
+        if info.mode & 0o170000 == 0o040000 { unsafe listings[i] = nil }
         if action == .move { return }
         let key = inodeBucket(info.inode)
         current = unsafe inodes[key]
@@ -537,6 +540,9 @@ extension NativeFiles {
     // parent attributes changed by a namespace record. Apply its delta
     // to the registered vnode instead of recounting the entire log.
     private static func changed(_ parent: Int, _ change: Change, folder: Bool) {
+        // Invalidate even for parents in the immutable boot index and
+        // replacements which leave the child count unchanged.
+        unsafe listings[parent] = nil
         guard let old = stat(parent) else { return }
         guard zfs else { _ = refresh(parent); return }
         if change == .unchanged { return }
@@ -586,8 +592,19 @@ extension NativeFiles {
     }
 
     @discardableResult
-    static func visit(_ parent: Int, pinned: (Int) -> Void = { _ in },
+    static func visit(_ parent: Int, _ body: (Span<UInt8>, Int) -> Bool) -> Bool {
+        visit(parent, replay: true, pinned: { _ in }, body)
+    }
+
+    // The desktop overlay explicitly asks to see pinned boot entries.
+    // They have no native slot, so always walk the underlying directory.
+    static func visit(_ parent: Int, pinned: (Int) -> Void,
                       _ body: (Span<UInt8>, Int) -> Bool) -> Bool {
+        visit(parent, replay: false, pinned: pinned, body)
+    }
+
+    private static func visit(_ parent: Int, replay: Bool, pinned: (Int) -> Void,
+                              _ body: (Span<UInt8>, Int) -> Bool) -> Bool {
         guard active else { return false }
         var valid = true
         if let fs = unsafe ufs {
@@ -611,17 +628,15 @@ extension NativeFiles {
         // entries and slots reused after an unlink. This avoids rescanning
         // every earlier package entry once for each new directory.
         // Subsequent getdirentries buffers for the same directory can
-        // reuse its registered slots until any name is added or removed.
-        // A pinned callback must still see every protected boot entry.
+        // reuse its registered slots until this directory changes.
         let slots: Range<Int>
-        if let cached = unsafe listing, cached.parent == parent {
-            slots = cached.slots
+        if replay, let cached = unsafe listings[parent] {
+            slots = cached
         } else {
-            var lower = unsafe used, upper = 0, hasPinned = false
+            var lower = unsafe used, upper = 0
             guard BaseImage.path(parent, { path in
                 unsafe pool?.visit(in: path, read: readStable) { name, file in
                     if let base = pinnedEntry(parent, name) {
-                        hasPinned = true
                         pinned(base)
                         return true
                     }
@@ -635,7 +650,7 @@ extension NativeFiles {
                 } == true
             }) == true, valid else { return false }
             slots = min(lower, upper)..<upper
-            if !hasPinned { unsafe listing = (parent, slots) }
+            unsafe listings[parent] = slots
         }
         for n in slots {
             let item = unsafe entries[n]
@@ -878,7 +893,6 @@ extension NativeFiles {
             }) == true else { return nil }
         }
         // The name is on disk even if an alias cannot be read back.
-        unsafe listing = nil
         changed(parent, .added, folder: false)
         guard refreshAliases(info.inode) else { return nil }
         unsafe misses.remove(parent, name)
@@ -1028,7 +1042,7 @@ extension NativeFiles {
     // Reserve enough room for one full interval per CPU in the one ZIL.
     // Each live direct write must leave this reserve intact. A near-full
     // pool drains to the serial path with normal partial-write accounting.
-    private static var reserve: Int { 4 * (1 + 65535 / ZFS.maxWriteSize) }
+    private static var reserve: Int { 4 * (1 + (VirtioBlock.intervalBytes - 1) / ZFS.maxWriteSize) }
 
     // An in-place UFS overwrite must lie in one allocated block. ZFS
     // uses immediate log records and reserves capacity for each CPU.
@@ -1051,11 +1065,7 @@ extension NativeFiles {
         } ?? false
     }
 
-    // The root type is fixed for the lifetime of the mount. ZFS still
-    // reserves the same number of log records for each 64 KiB interval.
-    private static var intervalMask: UInt64 {
-        unsafe ufs == nil ? 65535 : UInt64(VirtioBlock.intervalBytes - 1)
-    }
+    private static var intervalMask: UInt64 { UInt64(VirtioBlock.intervalBytes - 1) }
 
     // Use the low offset bits as the buffer index, so a write can extend
     // either end without moving accepted bytes. Never bridge a gap.

@@ -25,6 +25,16 @@
             cache.insert(0, bytes.span.extracting(0..<n))
             precondition(!cache.contains(0, bytes.span.extracting(0..<n)))
         }
-        print("PASS native negative lookups, collisions and invalidation")
+        var listings = NativeListingCache()
+        listings[1] = 5..<11
+        listings[2] = 0..<0
+        precondition(listings[1] == 5..<11 && listings[2] == 0..<0)
+        listings[directory] = 7..<8
+        precondition(listings[1] == nil)
+        listings[1] = nil
+        precondition(listings[directory] == 7..<8)
+        listings[2] = nil
+        precondition(listings[2] == nil && listings[directory] != nil)
+        print("PASS native negative lookups, directory bounds, collisions and invalidation")
     }
 }

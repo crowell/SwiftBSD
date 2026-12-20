@@ -23,7 +23,7 @@ private final class Disk {
     }
 
     func read(_ sector: UInt64, into bytes: inout MutableSpan<UInt8>) -> Bool {
-        precondition(!bytes.isEmpty && bytes.count <= 65536 && bytes.count % 512 == 0)
+        precondition(!bytes.isEmpty && bytes.count <= 81920 && bytes.count % 512 == 0)
         precondition(sector < sectors && UInt64(bytes.count / 512) <= sectors - sector)
         let end = sector + UInt64(bytes.count / 512)
         if let lost, sector <= lost && lost < end { return false }
@@ -360,19 +360,18 @@ struct ZFSWriteTests {
         precondition(pool.write(file, offset: 0, from: bytes.span,
                                 read: ok.read, write: ok.write, flush: ok.flush))
         precondition(ok.changes.map { $0.data.count } == [4096, 8192, 65536, 24576])
-        // The eight-record batch reads three validation ranges. The
-        // three-record batch fits both neighbours in the same request.
-        precondition(ok.reads == 10 && ok.writes == 2 && ok.flushes == 2)
+        // Both batches validate both neighbours in the same request.
+        precondition(ok.reads == 8 && ok.writes == 2 && ok.flushes == 2)
         check(&pool, ok, bytes.count)
         var recovered = ok.open()!
         check(&recovered, ok, bytes.count)
 
         for group in 0..<2 {
             var faults: [Trial.Fault] = [.write(group + 1), .flush(group + 1)]
-            let reads = group == 0 ? 6 : 4
+            let reads = 4
             for i in 1...reads {
-                faults.append(.read(group * 6 + i))
-                faults.append(.corrupt(group * 6 + i))
+                faults.append(.read(group * reads + i))
+                faults.append(.corrupt(group * reads + i))
             }
             for fault in faults {
                 let trial = Trial(disk, after: base, fault: fault)
@@ -386,7 +385,7 @@ struct ZFSWriteTests {
                 case .write: precondition(issued == group + 1 && trial.flushes == group)
                 case .flush: precondition(issued == group + 1 && trial.flushes == group + 1)
                 case .read(let index), .corrupt(let index):
-                    let expected = group + (index == group * 6 + reads ? 1 : 0)
+                    let expected = group + (index == group * reads + reads ? 1 : 0)
                     precondition(issued == expected && trial.flushes == expected)
                 case .none: preconditionFailure()
                 }
@@ -397,16 +396,19 @@ struct ZFSWriteTests {
             }
         }
 
-        // The second batch reads its predecessor, three targets and
-        // successor in a single request. Damage each block separately.
-        for slot in 0..<5 {
-            let trial = Trial(disk, after: base, fault: .corrupt(9))
-            trial.damageByte = 8192 * slot + 480
-            var active = seed
-            let n = active.writeSome(file, offset: 0, from: bytes.span, read: trial.read,
-                                     write: trial.write, flush: trial.flush)
-            precondition(n == 8 * unit && !active.writable && trial.writes == 1 && trial.flushes == 1)
-            check(&active, trial, 8 * unit)
+        // Damage every block of each validation request, including
+        // the predecessor and successor of a full eight-record batch.
+        for group in 0..<2 {
+            for slot in 0..<(group == 0 ? 10 : 5) {
+                let trial = Trial(disk, after: base, fault: .corrupt(4 * group + 3))
+                trial.damageByte = 8192 * slot + 480
+                var active = seed
+                let n = active.writeSome(file, offset: 0, from: bytes.span, read: trial.read,
+                                         write: trial.write, flush: trial.flush)
+                precondition(n == (group == 0 ? nil : 8 * unit) && !active.writable)
+                precondition(trial.writes == group && trial.flushes == group)
+                check(&active, trial, group * 8 * unit)
+            }
         }
 
         // All exact interruption points are recoverable prefixes. A torn

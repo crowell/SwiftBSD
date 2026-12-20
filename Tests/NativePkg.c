@@ -1,6 +1,7 @@
 /* Run unchanged under FreeBSD and SwiftBSD, then check the cold disk in FreeBSD. */
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <dirent.h>
 #include <err.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -92,6 +93,51 @@ append_checks(int verify)
         errx(1, "append contents");
 }
 
+static void
+listing(const char *name, const char *expected)
+{
+    DIR *dir = opendir(name);
+    struct dirent *ent;
+    int found = 0;
+    if (!dir)
+        err(1, "opendir %s", name);
+    while ((ent = readdir(dir)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+            continue;
+        if (!expected || strcmp(ent->d_name, expected) || ++found != 1)
+            errx(1, "unexpected entry in %s: %s", name, ent->d_name);
+    }
+    if (closedir(dir) || found != (expected != NULL))
+        errx(1, "incomplete listing: %s", name);
+}
+
+static void
+listing_checks(int verify)
+{
+    if (!verify) {
+        if (mkdir("listing-a", 0700) || mkdir("listing-b", 0700))
+            err(1, "mkdir");
+        listing("listing-a", NULL);
+        listing("listing-b", NULL);
+        int fd = open("listing-a/file", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd < 0 || close(fd))
+            err(1, "create listing entry");
+        listing("listing-a", "file");
+        listing("listing-b", NULL);
+        if (rename("listing-a/file", "listing-b/moved"))
+            err(1, "rename listing entry");
+        listing("listing-a", NULL);
+        listing("listing-b", "moved");
+        if (rmdir("listing-a") || mkdir("listing-c", 0700))
+            err(1, "replace directory");
+        listing("listing-c", NULL);
+        if (link("listing-b/moved", "listing-c/alias") || unlink("listing-b/moved"))
+            err(1, "move link");
+    }
+    listing("listing-c", "alias");
+    listing("listing-b", NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -105,6 +151,7 @@ main(int argc, char **argv)
             "./jq.pkg", "./tree.pkg", NULL});
     }
     append_checks(verify);
+    listing_checks(verify);
     run(NULL, (char *[]){"/usr/local/sbin/pkg-static", "check", "-s",
         "pkg", "figlet", "oniguruma", "jq", "tree", NULL});
     run(NULL, (char *[]){"/usr/local/bin/jq", "-ne", "2+2 == 4", NULL});
