@@ -1,13 +1,15 @@
-// One ELF at a time. PendSV schedules it like any job, but CONTROL.nPRIV
-// stays set throughout its thread-mode code.
+// The RAM-loaded ELF slot can coexist with the separate flash-resident
+// rescue processes. PendSV runs all user code with CONTROL.nPRIV set.
 #include "platform.h"
 #include "mabi.h"
 #include "process.h"
+#include "native.h"
 #include "elfload.h"
 #include "upload.h"
 #include "vfs.h"
 #include "net.h"
 #include "peripherals.h"
+#include "sensors.h"
 #ifdef XIAO
 #include "cdc.h"
 #include "s140.h"
@@ -24,8 +26,13 @@
 #define HFSR     REG(0xe000ed2cu)
 #define PSP_RETURN 0xfffffffdu
 
+#ifdef WITH_NATIVE
+__attribute__((section(".staging")))
+#endif
 _Alignas(4) unsigned char image_buffer[UPLOAD_LIMIT];
 static unsigned *volatile request;
+static unsigned owned_fds; // VFS handles belonging to the RAM-loaded program
+_Static_assert(M_FD_MAX <= 32, "descriptor mask");
 static volatile unsigned cleanup, last_pid, last_reason;
 static volatile int last_result;
 extern const unsigned char httpd_begin[], httpd_end[];
@@ -40,14 +47,18 @@ static void region(unsigned index, unsigned base, unsigned bits, unsigned access
     MPU_RASR = access | (1u << 19) | ((bits - 1) << 1) | 1;
 }
 
-static int protect(void) {
-    unsigned count = (MPU_TYPE >> 8) & 255;
-    if (count < 3 || MPU_CTRL) return 0;
-    const unsigned rx = 6u << 24, rw = (3u << 24) | (1u << 28);
+static void clear_unused(unsigned count) {
     for (unsigned i = 3; i < count; ++i) {
         MPU_RNR = i;
         MPU_RASR = 0;
     }
+}
+
+static int protect(void) {
+    unsigned count = (MPU_TYPE >> 8) & 255;
+    if (count < 3 || MPU_CTRL) return 0;
+    const unsigned rx = 6u << 24, rw = (3u << 24) | (1u << 28);
+    clear_unused(count);
     region(0, ELF_CODE_BASE, 15, rx);
     region(1, ELF_DATA_BASE, 14, rw);
     region(2, USER_STACK_BASE, 14, rw | (1u << 8));
@@ -62,6 +73,26 @@ static void unprotect(void) {
     MPU_CTRL = 0;
     sync();
 }
+
+#ifdef WITH_NATIVE
+void user_map(unsigned slot) {
+    if (MPU_CTRL) unprotect();
+    if (!slot) return;
+    if (slot == 1) {
+        if (!protect()) power_off();
+        return;
+    }
+    unsigned i = slot - 2;
+    const unsigned rx = 6u << 24, rw = (3u << 24) | (1u << 28);
+    clear_unused((MPU_TYPE >> 8) & 255);
+    region(0, N_ROM, 15, rx);
+    region(1, N_DATA(i), 12, rw);
+    region(2, N_STACK(i), 13, rw | (1u << 8));
+    sync();
+    MPU_CTRL = 5;
+    sync();
+}
+#endif
 
 void user_stopped(unsigned pid, unsigned reason, int result) {
     request = 0;
@@ -96,6 +127,12 @@ static int user_bytes(const unsigned *frame, unsigned addr, unsigned n, int writ
 void user_svc(unsigned *f, unsigned returning) {
     unsigned pid = task_current_user();
     if (returning != PSP_RETURN || !pid) power_off();
+#ifdef WITH_NATIVE
+    if (native_current()) {
+        native_svc(native_current()-1, f);
+        return;
+    }
+#endif
     if (((unsigned)f & 7) || !inside((unsigned)f, 32, USER_STACK_LOW + 32, USER_STACK_TOP) ||
         !inside(f[6] - 2, 2, ELF_CODE_BASE, ELF_CODE_BASE + ELF_CODE_SIZE) ||
         (f[6] & 1) || *(const unsigned short *)(f[6] - 2) != 0xdf01u) {
@@ -160,6 +197,7 @@ static void snapshot(struct m_snapshot *s) {
     unsigned mode = led_mode(-1);
     s->led = mode & 2 ? 2 : mode;
     s->adc = adc_sample(0);
+    sensor_snapshot(s);
     s->rx = net_stats.rx;
     s->tx = net_stats.tx;
     for (unsigned i = 0; i < TASK_SLOTS; ++i) {
@@ -190,9 +228,16 @@ static int do_io(const unsigned *f) {
             path[i] = src[i];
         }
         path[f[3]] = 0;
-        return vfs_open(path, f[2]);
+        int fd = vfs_open(path, f[2]);
+        if (fd >= 0) owned_fds |= 1u << fd;
+        return fd;
     }
-    if (f[0] == M_SYS_CLOSE) return vfs_close(f[1]);
+    if (f[1] >= M_FD_MAX || (f[1] >= 3 && !(owned_fds & (1u << f[1]))))
+        return -M_EBADF;
+    if (f[0] == M_SYS_CLOSE) {
+        owned_fds &= ~(1u << f[1]);
+        return vfs_close(f[1]);
+    }
     unsigned char *buf = (unsigned char *)f[2];
     if (f[0] == M_SYS_READ) return vfs_read(f[1], buf, f[3]);
     if (f[1] == 1 || f[1] == 2) {
@@ -209,7 +254,9 @@ void user_service(void) {
             net_listen(0);
             httpd_pid = 0;
         }
-        vfs_close_all();
+        for (unsigned fd = 3; fd < M_FD_MAX; ++fd)
+            if (owned_fds & (1u << fd)) vfs_close(fd);
+        owned_fds = 0;
         cleanup = 0;
     }
     unsigned *f = request;
@@ -367,4 +414,11 @@ int process_command(const char *cmd, const char *args) {
         put("usage: run PATH [&]\n");
     } else run(path, *name == '&', 0);
     return 1;
+}
+
+// The built-in HTTP daemon never consumes console input. Other user jobs
+// own their descriptors until they exit.
+int guest_console_free(void) {
+    user_service();
+    return !user_pid() || user_pid() == httpd_pid;
 }

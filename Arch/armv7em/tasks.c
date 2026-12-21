@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "process.h"
+#include "native.h"
 
 #define ICSR (*(volatile unsigned *)0xe000ed04u)
 #define GUARD 0x51acced0u
@@ -56,6 +57,11 @@ static void prepare(unsigned index, unsigned pid, unsigned kind, unsigned interv
     if (kind == TASK_USER) {
         base = (unsigned *)USER_STACK_LOW;
         sp = (unsigned *)USER_STACK_TOP - 16;
+#ifdef WITH_NATIVE
+    } else if (kind == TASK_BSD) {
+        base = (unsigned *)N_LOW(interval);
+        sp = (unsigned *)(N_TOP(interval) - 256u) - 16;
+#endif
     } else {
         *base = GUARD;
     }
@@ -63,6 +69,9 @@ static void prepare(unsigned index, unsigned pid, unsigned kind, unsigned interv
     // A user executable owns its startup stub and must exit through SVC.
     sp[13] = kind == TASK_USER ? 0 : (unsigned)power_off;
     sp[14] = (kind == TASK_USER ? interval : (unsigned)run) & ~1u;
+#ifdef WITH_NATIVE
+    if (kind == TASK_BSD) native_prepare(interval, sp+8);
+#endif
     sp[15] = 1u << 24; // Thumb state
     t->sp = sp;
     t->bottom = base;
@@ -90,6 +99,12 @@ unsigned *select_stack(unsigned *frame, const unsigned *regs) {
             unsigned p = (unsigned)frame;
             if ((p & 7) || p < USER_STACK_LOW + 32 || p > USER_STACK_TOP - 32)
                 task_exit_user(USER_FAULT, 0);
+#ifdef WITH_NATIVE
+        } else if (current->info.kind == TASK_BSD) {
+            unsigned p = (unsigned)frame, i = current->interval;
+            if ((p & 7) || p < N_LOW(i) + 32 || p > N_TOP(i) - 32)
+                task_exit_user(USER_FAULT, 0);
+#endif
         } else if (frame <= current->bottom + 8 || *current->bottom != GUARD) {
             power_off();
         }
@@ -109,7 +124,15 @@ unsigned *select_stack(unsigned *frame, const unsigned *regs) {
     if (slot >= TASK_SLOTS || !threads[slot].info.kind) power_off();
     if (slot >= 3) cursor = slot;
     current = threads + slot;
+#ifdef WITH_NATIVE
+    // Map the private address ranges of the incoming unprivileged task.
+    unsigned native = native_current();
+    unsigned mapping = current == program ? 1 : native ? 1 + native : 0;
+    user_map(mapping);
+    thread_control = mapping ? 3u : 2u;
+#else
     thread_control = current == program ? 3u : 2u; // PSP, nPRIV only for user
+#endif
     current->info.runs++;
     return current->sp;
 }
@@ -159,7 +182,8 @@ unsigned user_pid(void) {
 }
 
 unsigned task_current_user(void) {
-    return current && current == program ? current->info.pid : 0;
+    return current && (current == program || current->info.kind == TASK_BSD)
+               ? current->info.pid : 0;
 }
 
 void task_suspend_user(void) {
@@ -172,7 +196,32 @@ void task_resume_user(void) {
     if (program) program->blocked = 0;
 }
 
+#ifdef WITH_NATIVE
+unsigned native_current(void) {
+    return current && current->info.kind == TASK_BSD ? current->interval + 1 : 0;
+}
+
+void native_resume(unsigned pid) {
+    for (unsigned i = 3; i < TASK_SLOTS; ++i)
+        if (threads[i].info.kind == TASK_BSD && threads[i].info.pid == pid)
+            threads[i].blocked = 0;
+}
+
+static void stop_native(struct thread *t, unsigned reason, int result) {
+    t->info.kind = 0;
+    native_stopped(t->interval, reason, result);
+    threads[1].info.sleeping = 0;
+    if (t == current) task_request_switch();
+}
+#endif
+
 void task_exit_user(unsigned reason, int result) {
+#ifdef WITH_NATIVE
+    if (native_current()) {
+        stop_native(current, reason, result);
+        return;
+    }
+#endif
     struct thread *t = program;
     if (!t) return;
     program = 0;
@@ -191,6 +240,9 @@ int task_kill(unsigned pid) {
         if (info->kind && info->pid == pid) {
             if (info->kind == TASK_BLINK) board_aux_led(0);
             if (info->kind == TASK_USER) task_exit_user(USER_KILLED, 0);
+#ifdef WITH_NATIVE
+            else if (info->kind == TASK_BSD) stop_native(threads+i, USER_KILLED, 0);
+#endif
             else info->kind = 0;
             app_unlock(key);
             return 1;

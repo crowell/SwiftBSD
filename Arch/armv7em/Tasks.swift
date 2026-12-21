@@ -54,6 +54,7 @@ private func taskName(_ kind: UInt32) -> StaticString {
     case TASK_COUNT: return "count"
     case TASK_SLEEP: return "sleep"
     case TASK_USER: return "user"
+    case TASK_BSD: return "rescue"
     default: return "blink"
     }
 }

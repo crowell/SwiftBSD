@@ -101,7 +101,7 @@ blocks the caller during backpressure. The LED control uses the VFS.
 | Method | Path | Action |
 | --- | --- | --- |
 | GET | `/` | Return the self-contained dashboard. |
-| GET | `/api/status` | Read uptime in milliseconds, LED mode (0 off, 1 on, 2 blink), D0, RX and TX frame counters, tasks and RAM file metadata. |
+| GET | `/api/status` | Read uptime in milliseconds, LED mode (0 off, 1 on, 2 blink), D0, RX and TX frame counters, tasks, RAM file metadata and optional [Sense measurements](SwiftBSD-M-211.md#read-the-sense-sensors). |
 | POST | `/api/led/on`, `/api/led/off`, `/api/led/blink` | Set the red LED. Requires an empty body and the header `X-SwiftBSD: 1`. |
 
 Use a trusted direct USB link. The HTTP interface is unauthenticated.

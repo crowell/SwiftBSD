@@ -9,6 +9,14 @@ The shell loads an ARM ELF file at runtime from RAM or external flash.
 Built-in jobs still run in privileged mode. The microcontroller has
 its own syscall ABI and shell syntax.
 
+For [16 native utilities in one ARM ELF](SwiftBSD-M-native.md), run
+`make check-swiftbsd-m-native`. The native build supports three-stage
+pipelines alongside the Swift web server.
+
+For the [Sense sensors and optional 2.11BSD shell](SwiftBSD-M-211.md),
+use `make check-swiftbsd-m-211`. The ordinary firmware includes sensor
+drivers and omits the historical binaries.
+
 ## Test in QEMU first
 
 The build uses GNU Make, Python 3, a host C compiler, Swift 6.4.3 with the
@@ -140,6 +148,8 @@ you can replace a program over USB without rebuilding the kernel.
 | `/proc/uptime` | Read milliseconds since boot. |
 | `/proc/PID/status` | Read a snapshot of a live task's state and counters. |
 | `/dev/led/red` | Read or set the red LED with `0`, `1` or `blink`. Use `led blink` to resume the heartbeat. |
+| `/dev/accel0`, `/dev/gyro0`, `/dev/imu0` | Sense motion in mg and millidegrees per second after `imu on`. |
+| `/dev/audio0` | Peak frequency and levels after explicit `mic on`. |
 | `/dev/null`, `/dev/zero` | Discard writes. Reads return EOF or zero-filled bytes, respectively. |
 | `/flash/NAME` | Access the [external volume](SwiftBSD-M-storage.md) if mounted. Programs have read access. |
 
@@ -218,7 +228,7 @@ launching a program.
   stages R4–R11 on MSP, validates the outgoing stack and restores the
   incoming PSP and privilege level. The port uses soft-float with basic
   exception frames, a 24 KiB console stack, seven 3 KiB kernel task stacks
-  and a 32 KiB MSP region. The [shell](../Arch/armv7em/Shell.swift) uses
+  and a 20 KiB MSP region. The 12 KiB below MSP is reserved for guest pages. The [shell](../Arch/armv7em/Shell.swift) uses
   [Console](../Kernel/Console.swift) under strict memory safety and
   `-no-allocations`.
 - The [loader](../Arch/armv7em/elfload.c) checks two fixed-address load

@@ -331,6 +331,21 @@ int fs_remove(const char *name) {
     return result < 0 ? result : remove_file(&banks[active], f);
 }
 
+int fs_dir(unsigned index, char *name) {
+    if (!name) return -M_EFAULT;
+    int err = mount_files();
+    if (err) return err;
+    for (unsigned i = 0; i < FILES; ++i) {
+        const char *s = banks[active].files[i].name;
+        if (!*s) continue;
+        if (index) { --index; continue; }
+        // valid() checked the terminator and length during the mount.
+        do *name++ = *s; while (*s++);
+        return 1;
+    }
+    return 0;
+}
+
 int fs_list(void) {
     int err = mount_files();
     if (err) return err;

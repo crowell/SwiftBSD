@@ -123,7 +123,7 @@ def check_web(command, host, port):
         match(b"PID NAME STATE RUNS WORK", command(b"jobs"))
 
 
-def qemu(argv):
+def qemu(argv, check=None):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
@@ -136,7 +136,10 @@ def qemu(argv):
         try:
             match(rb"SwiftBSD-M armv7em Cortex-M4 QEMU MPS2-AN386\r\nType help for commands\.",
                   read_prompt(local))
-            check_web(lambda line: exchange(local.fileno(), line), "127.0.0.1", port)
+            if check is None:
+                check_web(lambda line: exchange(local.fileno(), line), "127.0.0.1", port)
+            else:
+                check(local, "127.0.0.1", port)
         finally:
             guest.terminate()
             try:

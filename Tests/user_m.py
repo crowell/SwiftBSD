@@ -23,8 +23,37 @@ def match(expr, data):
     return result
 
 
+def guest_prompt(fd, data, prompt=b"bsd# "):
+    buf = bytearray()
+    deadline = time.monotonic() + 10
+    pending = data
+    while pending:
+        if not select.select([], [fd], [], max(0, deadline - time.monotonic()))[1]:
+            raise RuntimeError("guest console write timed out")
+        try:
+            count = os.write(fd, pending)
+        except BlockingIOError:
+            continue
+        if not count:
+            raise RuntimeError("guest console closed")
+        pending = pending[count:]
+    while len(buf) < 4096 and not buf.endswith(prompt):
+        if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            break
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            break
+        buf.extend(chunk)
+    if not buf.endswith(prompt):
+        raise RuntimeError(f"guest prompt missing after {data!r}: {buf[-200:]!r}")
+    return bytes(buf[:-len(prompt)])
+
+
 def install_apps(command, folder):
-    command(b"ls /", b"bin  dev  flash  proc  tmp")
+    match(rb"bin  dev  flash  proc  (?:rescue  )?tmp", command(b"ls /"))
     for app in ("hello", "probe", "ticker"):
         image = (folder / f"{app}.elf").read_bytes()
         upload(command, f"/bin/{app}", image)

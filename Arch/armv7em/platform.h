@@ -29,7 +29,7 @@ void usb_flush(void);
 
 // The thread stacks and hardware register frames stay in the architecture layer.
 enum { TASK_SLOTS = 8, TASK_IDLE, TASK_SHELL, TASK_HEARTBEAT, TASK_SPIN,
-       TASK_COUNT, TASK_SLEEP, TASK_BLINK, TASK_USER };
+       TASK_COUNT, TASK_SLEEP, TASK_BLINK, TASK_USER, TASK_BSD };
 typedef struct {
     unsigned pid, kind, sleeping, runs, work;
 } TaskInfo;
@@ -56,4 +56,9 @@ static inline unsigned app_lock(void) {
 static inline void app_unlock(unsigned previous) {
     __asm__ volatile("msr basepri, %0\nisb" :: "r"(previous) : "memory");
 }
+#endif
+#include "pdp.h"
+
+#ifdef WITH_NATIVE
+int native_command(const unsigned char *bytes, unsigned length);
 #endif

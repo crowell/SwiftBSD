@@ -11,4 +11,6 @@ int fs_size(const char *name);
 int fs_read(const char *name, unsigned offset, unsigned char *dest, unsigned capacity);
 int fs_write(const char *name, const unsigned char *data, unsigned size, int append);
 int fs_remove(const char *name);
+// Copy one occupied name into a 24-byte or larger buffer. Zero means end.
+int fs_dir(unsigned index, char *name);
 int fs_list(void);

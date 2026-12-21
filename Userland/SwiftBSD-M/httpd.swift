@@ -86,6 +86,7 @@ private func taskName(_ kind: UInt32) -> StaticString {
     case 13: return "count"
     case 14: return "sleep"
     case 15: return "blink"
+    case 17: return "rescue"
     default: return "httpd"
     }
 }
@@ -107,6 +108,17 @@ private struct Response {
         if n >= 10 { number(n / 10) }
         byte(48 + UInt8(n % 10))
     }
+    mutating func sensor(_ s: inout m_snapshot, audio: Bool) {
+        guard (audio ? s.audio_ready : s.imu_ready) != 0 else { put("null"); return }
+        byte(91)
+        for i in 0..<UInt32(audio ? M_AUDIO_FIELDS : M_IMU_FIELDS) {
+            if i != 0 { byte(44) }
+            let value = unsafe m_sensor_value(&s, audio ? 1 : 0, i)
+            if value < 0 { byte(45) }
+            number(value.magnitude)
+        }
+        byte(93)
+    }
     mutating func json() {
         var s = m_snapshot()
         guard unsafe m_snapshot_read(&s) == 0 else { put("{}"); return }
@@ -114,6 +126,8 @@ private struct Response {
         put(",\"led\":"); number(s.led)
         put(",\"adc\":")
         if s.adc < 0 { put("-1") } else { number(UInt32(s.adc)) }
+        put(",\"imu\":"); sensor(&s, audio: false)
+        put(",\"audio\":"); sensor(&s, audio: true)
         put(",\"rx\":"); number(s.rx)
         put(",\"tx\":"); number(s.tx)
         put(",\"tasks\":[")

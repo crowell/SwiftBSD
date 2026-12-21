@@ -87,6 +87,9 @@ static void binary_files(void) {
 
     expect("fs", "format CONFIRM", "fs: formatted\n");
     changes = 0;
+    char name[24];
+    assert(fs_dir(0, name) == 0);
+    assert(fs_dir(0, NULL) == -M_EFAULT);
     assert(fs_size("hello") == -M_ENOENT);
     assert(fs_size("..") == -M_EINVAL);
     assert(fs_size("a/b") == -M_EINVAL);
@@ -98,6 +101,8 @@ static void binary_files(void) {
     assert(!changes);
     assert(fs_write("hello", image, sizeof image, 0) == sizeof image);
     assert(fs_size("hello") == sizeof image);
+    assert(fs_dir(0, name) == 1 && !strcmp(name, "hello"));
+    assert(fs_dir(1, name) == 0 && fs_dir(~0u, name) == 0);
     assert(fs_read("hello", 0, out, sizeof out) == sizeof image);
     assert(!memcmp(out, image, sizeof out));
     assert(fs_read("hello", FLASH_SECTOR - 2, out, 6) == 6);
@@ -114,6 +119,7 @@ static void binary_files(void) {
     chip[3 * FLASH_SECTOR] ^= 1;
     read_error = 1;
     assert(fs_read("hello", 0, out, 1) == -M_EIO);
+    assert(fs_dir(0, name) == -M_EIO);
     read_error = 0;
     length = 0;
     assert(!fs_list() && !strcmp(output, "hello 4127\n"));
@@ -157,6 +163,8 @@ int main(void) {
     assert(strstr(run("fs", "format"), "usage:"));
     assert(fs_write("hello", (const uint8_t *)"ok", 2, 0) == -M_ENODEV);
     assert(fs_list() == -M_ENODEV);
+    char name[24];
+    assert(fs_dir(0, name) == -M_ENODEV);
     assert(!changes);
     binary_files();
     expect("fs", "format CONFIRM", "fs: formatted\n");
@@ -198,6 +206,9 @@ int main(void) {
         snprintf(args, sizeof args, "f%u test", i);
         assert(strstr(run("write", args), "4 bytes"));
     }
+    assert(fs_dir(0, name) == 1 && !strcmp(name, "f63"));
+    assert(fs_dir(63, name) == 1 && !strcmp(name, "a"));
+    assert(fs_dir(64, name) == 0);
     expect("write", "extra test", "fs: directory full\n");
     assert(fs_write("extra", NULL, 0, 0) == -M_ENOSPC);
     expect("fs", "format CONFIRM", "fs: formatted\n");

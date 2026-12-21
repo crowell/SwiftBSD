@@ -40,7 +40,7 @@ button{border:0;background:none;color:var(--dim);border-radius:6px;cursor:pointe
 button:disabled{opacity:.6;cursor:wait}
 button:enabled:hover{background:#213748;color:white}
 button[aria-pressed=true]{color:var(--mint);background:#1c3c40}
-button:focus-visible{outline:2px solid var(--mint)}
+button:focus-visible,.scroll:focus-visible{outline:2px solid var(--mint)}
 #controls{margin-top:8px}
 .scroll{overflow:auto;max-height:264px}
 table{border-collapse:collapse;text-align:right;width:100%;white-space:nowrap}
@@ -53,10 +53,38 @@ td:first-child,th:first-child,.tasks :is(td,th):nth-child(-n+3){text-align:left}
 #notice{font-size:12px;color:#ffc478}
 #files td:first-child{white-space:normal;overflow-wrap:anywhere}
 footer{padding:18px 2px;font-size:10px}
+header,footer,#motionData .row,#bands .row{flex-wrap:wrap}
 @media(min-width:821px){section:last-child .scroll{max-height:192px}}
 @media(max-width:390px){.stats{display:grid}.row small{letter-spacing:.04em}#range{font-size:11px}}
 @media(max-width:940px){main{grid-template-columns:1.5fr 1fr}section{padding:16px}}
 @media(max-width:820px){main{grid-template-columns:1fr;gap:12px}header{padding:16px 0}#host{display:none}h1{font-size:20px}.tasks{font-size:12px}.tasks :is(td,th){padding-inline:3px}#plot{height:125px}}
+p{color:var(--dim);margin-bottom:0}
+p code{color:var(--mint)}
+#tilt{display:flex;align-items:center;gap:18px;margin:8px 0 16px}
+#stage{flex:1;perspective:500px;display:grid;place-items:center;height:148px}
+#pcb{position:relative;transform-style:preserve-3d;width:126px;height:106px;transition:transform .18s linear}
+#pcb div,#pcb:before{position:absolute;inset:0;content:"";background:repeating-linear-gradient(90deg,#ebbf7d 0 10px,transparent 10px 18px) 4px 0/100% 10px no-repeat,repeating-linear-gradient(90deg,#ebbf7d 0 10px,transparent 10px 18px) 4px 100%/100% 10px no-repeat #205555;border-radius:6px;transform-style:preserve-3d}
+#pcb:before{transform:translateZ(-6px);background:#163634}
+#pcb div:before,#pcb div:after,#pcb span{position:absolute;content:"";background:#41827a}
+#pcb div:before{inset:0 4px auto;height:6px;transform-origin:top;transform:rotateX(-90deg)}
+#pcb div:after{inset:auto 4px 0;height:6px;transform-origin:bottom;transform:rotateX(90deg)}
+#pcb span{inset:4px auto 4px 0;width:6px;transform-origin:left;transform:rotateY(90deg)}
+#pcb span+span{left:120px;transform-origin:right;transform:rotateY(-90deg)}
+#pcb em{position:absolute;inset:21px 7px 21px auto;width:16px;background:repeating-linear-gradient(90deg,#569786 0 2px,transparent 2px 5px)}
+#pcb b,#pcb i{position:absolute;display:grid;place-items:center;background:#9cb3c0;color:#16324b;box-shadow:0 0 0 1px #d6eaf3 inset;border-radius:4px}
+#pcb b{inset:24px 32px 24px 47px;transform:translateZ(4px)}
+#pcb i{inset:31px 99px 31px -8px;transform:translateZ(8px)}
+#pcb i:after{content:"";width:6px;height:31px;background:#182230;margin-right:20px;border-radius:4px}
+#tilt table{width:54%}
+#angles{font-size:12px}
+#bands{margin-top:19px}
+#fft{position:relative;height:102px;margin:15px 0 0 34px;display:flex;align-items:end;gap:1%;background:linear-gradient(#2b4152 1px,transparent 1px) 0 0/100% 25%;border-bottom:1px solid var(--edge)}
+#fft i{flex:1;background:linear-gradient(var(--mint),#217969);border-radius:2px 2px 0 0}
+#bands .ticks{margin-left:32px}
+@media(max-width:450px){#stage{zoom:.8}#tilt{gap:9px}#angles{font-size:11px}}
+@media(max-width:370px){#tilt{display:block}#tilt table{width:100%}#angles{font-size:12px}}
+@media(pointer:coarse){button{min-height:44px}}
+@media(prefers-reduced-motion:reduce){#pcb{transition:none}}
 </style>
 <header>
 <div class="row"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" fill="#62edc5" rx="10"/><path fill="none" stroke="#09111a" stroke-width="3" d="M8 10l8 8-8 8m10-1h10"/></svg><h1>SwiftBSD-M</h1></div>
@@ -92,13 +120,36 @@ footer{padding:18px 2px;font-size:10px}
 <div class="row"><small>Red LED</small><span id="notice" role="status"></span></div>
 <nav role="group" id="controls" aria-label="Set red LED mode"><button disabled>Off</button><button disabled>On</button><button disabled>Blink</button></nav>
 </section>
+<section id="motion" hidden>
+<div class="row"><h2>Motion</h2><small>Sense · Six-axis IMU</small></div>
+<p id="imuHint">Start in the serial shell with <code>imu on</code>.</p>
+<div id="motionData" hidden>
+<div id="tilt">
+<div id="stage" aria-hidden="true"><div id="pcb"><div></div><span></span><span></span><em></em><b>nRF</b><i></i></div></div>
+<table aria-label="Motion samples"><thead><tr><th>Axis<th aria-label="Acceleration in milligravity">mg<th aria-label="Angular velocity in degrees per second">°/s</thead><tbody id="axes"></tbody></table>
+</div>
+<div class="row"><small>Gravity tilt</small><code class="bright" id="angles"></code></div>
+</div>
+</section>
+<section id="sound" hidden>
+<div class="row"><h2>Audio spectrum</h2><small>16 kHz</small></div>
+<p id="micHint">Start in the serial shell with <code>mic on</code>.</p>
+<div id="bands" hidden>
+<div class="row"><code class="bright" id="peak"></code><code id="rms"></code></div>
+<div id="fft" role="img" aria-label="16 spectrum bands, each 500 Hz">
+<div class="axis"><span>0</span><span>−48</span><span>−96</span></div>
+</div>
+<div class="row ticks"><span>0</span><span>4</span><span>8 kHz</span></div>
+<p>Stop sampling with <code>mic off</code>.</p>
+</div>
+</section>
 <section>
 <div class="row"><h2>Processes</h2><code id="count"></code></div>
-<div class="scroll"><table class="tasks" aria-label="Processes"><thead><tr><th>PID<th>Name<th>State<th>Runs<th>Work</thead><tbody id="tasks"></tbody></table></div>
+<div class="scroll" tabindex="0"><table class="tasks" aria-label="Processes"><thead><tr><th>PID<th>Name<th>State<th>Runs<th>Work</thead><tbody id="tasks"></tbody></table></div>
 </section>
 <section>
 <div class="row"><h2>RAM files</h2><nav role="group" id="dirs" aria-label="Directory"><button aria-pressed="true">/bin</button><button aria-pressed="false">/tmp</button></nav></div>
-<div class="scroll"><table aria-label="Files"><thead><tr><th>Name<th>Bytes</thead><tbody id="files"></tbody></table></div>
+<div class="scroll" tabindex="0"><table aria-label="Files"><thead><tr><th>Name<th>Bytes</thead><tbody id="files"></tbody></table></div>
 </section>
 </main>
 <footer><span id="link">USB Ethernet</span><span>Embedded Swift</span></footer>
@@ -128,7 +179,7 @@ function graph(ms,adc,frames){
   if(samples.length && ms<samples.at(-1)[0]) samples=[]
   samples=samples.filter(p=>p[0]>ms-30000)
   samples.push([ms,adc])
-  if(samples.length>120)samples.shift()
+  if(samples.length>180)samples.shift()
   const values=samples.map(p=>p[1]).filter(v=>v>=0)
   const high=Math.max(...values)
   const top=qemu?Math.max(16,Math.ceil(high/8)*8):Math.min(4095,Math.max(256,Math.ceil(high/256)*256))
@@ -157,15 +208,15 @@ function graph(ms,adc,frames){
 }
 function rows(id,data){
   const body=$(id)
-  body.replaceChildren()
-  for(const row of data){
-    const tr=body.insertRow()
-    for(const value of row){
-      const c=tr.insertCell()
-      c.textContent=value
-      if(value==='running') c.className='bright'
-    }
-  }
+  while(body.rows.length>data.length)body.deleteRow(-1)
+  data.forEach((row,i)=>{
+    const tr=body.rows[i]||body.insertRow()
+    row.forEach((value,j)=>{
+      const c=tr.cells[j]||tr.insertCell()
+      if(c.textContent!==String(value))c.textContent=value
+      c.className=value==='running'?'bright':''
+    })
+  })
 }
 function list(){
   const shown=files.filter(f=>f.path.startsWith(dir+'/')).map(f=>[f.path.slice(5),f.size])
@@ -176,7 +227,43 @@ for(const b of $('dirs').children)b.onclick=()=>{
   for(const d of $('dirs').children)d.setAttribute('aria-pressed',b===d)
   list()
 }
+let fast=false,roll=0
+if(!qemu){
+  $('motion').hidden=$('sound').hidden=false
+  for(let i=0;i<16;i++)$('fft').append(document.createElement('i'))
+}
+function sensors({imu,audio}){
+  if(qemu)return
+  fast=!!(imu||audio)
+  $('motionData').hidden=!imu
+  $('imuHint').hidden=!!imu
+  $('bands').hidden=!audio
+  $('micHint').hidden=!!audio
+  if(imu){
+    const [x,y,z]=imu,deg=180/Math.PI
+    const pitch=-Math.atan2(x,Math.hypot(y,z))*deg,r=Math.atan2(y,z)*deg
+    const valid=Math.hypot(x,y,z)>100
+    if(valid){
+      if(Math.hypot(y,z)>20)roll=r+360*Math.round((roll-r)/360)
+      $('pcb').style.transform='rotateX(30deg) rotateZ(-20deg) rotateY('+pitch+'deg) rotateX('+roll+'deg)'
+    }
+    $('pcb').style.visibility=valid?'visible':'hidden'
+    text('angles',valid?'Pitch '+pitch.toFixed(1)+'° · Roll '+(Math.hypot(y,z)>20?r.toFixed(1)+'°':'—'):'Unavailable')
+    rows('axes',['X','Y','Z'].map((a,i)=>[a,imu[i],(imu[i+3]/1000).toFixed(2)]))
+  }
+  if(audio){
+    text('peak',audio[0]?'Peak '+audio[0]+' Hz':'No peak')
+    text('rms',audio[1]+' dBFS RMS')
+    $('fft').setAttribute('aria-label','500 Hz bands, low to high in dBFS: '+audio.slice(2).join(', '))
+    for(let i=0;i<16;i++){
+      const bar=$('fft').children[i+1],db=audio[i+2]
+      bar.style.height=(db+96)*100/96+'%'
+      bar.title=i*500+'–'+(i+1)*500+' Hz · '+db+' dBFS'
+    }
+  }
+}
 function update(s){
+  sensors(s)
   graph(s.ms,s.adc,s.rx+s.tx)
   const secs=Math.floor(s.ms/1000)
   text('up',[Math.floor(secs/3600),Math.floor(secs/60)%60,secs%60].map(n=>String(n).padStart(2,'0')).join(':'))
@@ -212,13 +299,14 @@ async function poll(){
   }catch{
     if(mode||pending)text('notice','Check LED state')
     pending=''
+    sensors({})
     text('status','Offline · retrying')
   }
   $('status').className=ok?'live':''
   for(const b of $('controls').children)b.disabled=!ok||!!pending
   busy=false
   if(pending)poll()
-  else timer=setTimeout(poll,ok?950:2000)
+  else timer=setTimeout(poll,ok?(fast?190:950):2000)
 }
 for(const b of $('controls').children)b.onclick=()=>{
   pending=b.textContent.toLowerCase()

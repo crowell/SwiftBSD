@@ -32,6 +32,9 @@ static inline int m_reply(unsigned token, const unsigned char *data, unsigned si
 static inline int m_snapshot_read(struct m_snapshot *snapshot) {
     return m_call(M_SYS_SNAPSHOT, 0, (unsigned)snapshot, sizeof *snapshot);
 }
+static inline int m_sensor_value(const struct m_snapshot *s, unsigned audio, unsigned i) {
+    return audio ? s->audio[i] : s->imu[i];
+}
 static inline struct m_task m_snapshot_task(const struct m_snapshot *s, unsigned index) {
     return s->tasks[index];
 }

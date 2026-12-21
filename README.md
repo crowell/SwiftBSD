@@ -69,6 +69,18 @@ system calls. Run `make swiftbsd-m-web` and type `web start` to try the
 [on-device Swift web server](Docs/SwiftBSD-M-web.md). See the
 [USB-C setup, commands and board tests](Docs/SwiftBSD-M.md).
 
+Run `make check-swiftbsd-m-native` to test the optional
+[native FreeBSD utilities](Docs/SwiftBSD-M-native.md) on Cortex-M4.
+One ARM executable provides 16 commands. Try `make swiftbsd-m-native-qemu`,
+then `rescue --list` and `echo one two three | grep two | wc -w`.
+
+On the [XIAO nRF52840 or Sense](Docs/SwiftBSD-M-211.md), run
+`make check-swiftbsd-m-211` to test the optional 2.11BSD userland.
+This target fetches 14 original PDP-11 programs. Type `bsd` for the
+Bourne shell, or try `bsd -c echo hello | grep hello`. The Sense
+dashboard displays tilt, acceleration, angular velocity and an opt-in
+microphone spectrum over the same USB cable.
+
 ## Kernel development
 
 The kernel builds with Swift’s strict memory safety checks and

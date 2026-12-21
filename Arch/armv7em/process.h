@@ -18,3 +18,4 @@ unsigned task_current_user(void);
 void task_suspend_user(void);
 void task_resume_user(void);
 void task_exit_user(unsigned reason, int result);
+int guest_console_free(void);

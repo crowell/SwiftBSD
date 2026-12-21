@@ -1,12 +1,18 @@
 // SwiftBSD-M namespace. All operations, including deferred user requests,
 // run on the console thread so flash transactions and RAM moves serialize.
 #include "vfs.h"
+#include "sensors.h"
 #include "flashfs.h"
 #include "mabi.h"
 #include "platform.h"
+#ifdef WITH_NATIVE
+#include "native.h"
+#endif
 
 enum { RAM_FILES = 32, RAM_BYTES = 32768, FIRST_FD = 3 };
-enum kind { CLOSED, BIN, TMP, FLASH, LED, ZERO, NUL, UPTIME, STATUS, DIRECTORY };
+// Internal access mode for guest /tmp handles, never accepted by vfs_open.
+enum { TMP_RDWR = M_O_APPEND + 1, ANONYMOUS = 1 };
+enum kind { CLOSED, BIN, TMP, FLASH, LED, ZERO, NUL, RESCUE, UPTIME, STATUS, DIRECTORY, SENSOR_BASE };
 struct file {
     char path[M_PATH_MAX + 1];
     unsigned size;
@@ -91,9 +97,21 @@ static int resolve(const char *path, TaskInfo *task) {
     if (same(path, "/") || same(path, "/tmp") || same(path, "/bin") ||
         same(path, "/flash") || same(path, "/dev") || same(path, "/dev/led") ||
         same(path, "/proc")) return DIRECTORY;
+#ifdef WITH_NATIVE
+    if (same(path, "/rescue")) return DIRECTORY;
+    if (starts(path, "/rescue/")) {
+        for (unsigned i = 0; native_name(i); ++i)
+            if (same(path+8, native_name(i))) return RESCUE;
+        return -M_ENOENT;
+    }
+#endif
     if (same(path, "/dev/led/red")) return LED;
     if (same(path, "/dev/null")) return NUL;
     if (same(path, "/dev/zero")) return ZERO;
+    if (same(path, "/dev/imu0")) return SENSOR_BASE + SENSOR_IMU;
+    if (same(path, "/dev/accel0")) return SENSOR_BASE + SENSOR_ACCEL;
+    if (same(path, "/dev/gyro0")) return SENSOR_BASE + SENSOR_GYRO;
+    if (same(path, "/dev/audio0")) return SENSOR_BASE + SENSOR_AUDIO;
     if (same(path, "/proc/uptime")) return UPTIME;
     if (starts(path, "/proc/")) {
         const char *rest = process(path + 6, task);
@@ -211,6 +229,7 @@ static const char *task_name(unsigned kind) {
     case TASK_SLEEP: return "sleep";
     case TASK_BLINK: return "blink";
     case TASK_USER: return "user";
+    case TASK_BSD: return "rescue";
     default: return "unknown";
     }
 }
@@ -230,7 +249,8 @@ int vfs_open(const char *path, unsigned flags) {
     int kind = resolve(path, &task);
     if (kind < 0) return kind;
     if (kind == DIRECTORY) return -M_EISDIR;
-    if (flags && (kind == BIN || kind == FLASH || kind == UPTIME || kind == STATUS))
+    if (flags && (kind == BIN || kind == FLASH || kind == RESCUE || kind == UPTIME || kind == STATUS ||
+                  kind >= SENSOR_BASE))
         return -M_EROFS;
     unsigned slot = 0;
     while (slot < M_FD_MAX - FIRST_FD && handles[slot].kind) ++slot;
@@ -245,6 +265,9 @@ int vfs_open(const char *path, unsigned flags) {
         int rc = fs_size(path + 7);
         if (rc < 0) return rc;
         copy(h->name, path + 7);
+    } else if (kind >= SENSOR_BASE) {
+        int rc = sensor_line(kind - SENSOR_BASE, h->text, sizeof h->text);
+        if (rc) return rc;
     } else if (kind == STATUS) status(h->text, task);
     else if (kind == UPTIME) copy(decimal(h->text, milliseconds()), "\n");
     else if (kind == LED) copy(h->text, (led_mode(-1) & 1) ? "1\n" : "0\n");
@@ -259,9 +282,31 @@ static struct handle *handle(unsigned fd) {
     return &handles[fd - FIRST_FD];
 }
 
+int vfs_open_tmp(const char *path, int truncate) {
+    TaskInfo task;
+    int kind = resolve(path, &task);
+    if (kind != TMP) return kind < 0 ? kind : -M_EROFS;
+    int fd = vfs_open(path, truncate ? M_O_TRUNC : M_O_APPEND);
+    if (fd >= 0) handle(fd)->flags = TMP_RDWR;
+    return fd;
+}
+
+int vfs_seek_tmp(unsigned fd, unsigned pos) {
+    struct handle *h = handle(fd);
+    if (!h || h->flags != TMP_RDWR) return -M_EBADF;
+    if (pos > RAM_BYTES) return -M_EFBIG;
+    h->offset = pos;
+    return 0;
+}
+
+int vfs_size_tmp(unsigned fd) {
+    struct handle *h = handle(fd);
+    return h && h->flags == TMP_RDWR ? (int)h->file->size : -M_EBADF;
+}
+
 int vfs_read(unsigned fd, unsigned char *dest, unsigned count) {
     struct handle *h = handle(fd);
-    if (!h || h->flags) return -M_EBADF;
+    if (!h || (h->flags && h->flags != TMP_RDWR)) return -M_EBADF;
     if (count > M_IO_MAX) return -M_EINVAL;
     if (!count || h->kind == NUL) return 0;
     if (!dest) return -M_EFAULT;
@@ -276,6 +321,12 @@ int vfs_read(unsigned fd, unsigned char *dest, unsigned count) {
     }
     const unsigned char *src;
     unsigned size;
+#ifdef WITH_NATIVE
+    if (h->kind == RESCUE) {
+        src = (const unsigned char *)N_ROM;
+        size = (unsigned)native_file_size;
+    } else
+#endif
     if (h->kind == BIN || h->kind == TMP) {
         src = pool + start(h->file);
         size = h->file->size;
@@ -323,28 +374,82 @@ int vfs_write(unsigned fd, const unsigned char *src, unsigned count) {
 int vfs_close(unsigned fd) {
     struct handle *h = handle(fd);
     if (!h) return -M_EBADF;
+    struct file *f = h->kind == TMP ? h->file : 0;
     h->kind = CLOSED;
+    if (f && f->path[0] == ANONYMOUS) {
+        for (unsigned i = 0; i < M_FD_MAX - FIRST_FD; ++i)
+            if (handles[i].kind == TMP && handles[i].file == f) return 0;
+        resize(f, 0);
+        f->path[0] = 0;
+    }
     return 0;
 }
 
 void vfs_close_all(void) {
-    for (unsigned i = 0; i < M_FD_MAX - FIRST_FD; ++i) handles[i].kind = CLOSED;
+    for (unsigned fd = FIRST_FD; fd < M_FD_MAX; ++fd) vfs_close(fd);
+}
+
+// Enumerate virtual nodes without opening, sampling or taking ownership
+// of a descriptor. The caller has already resolved the directory path.
+static const char *virtual_entry(const char *path, unsigned index, char *pid) {
+#ifdef WITH_NATIVE
+    if (same(path, "/rescue")) return native_name(index);
+    static const char *const root[] = { "bin", "dev", "flash", "proc", "rescue", "tmp" };
+#else
+    static const char *const root[] = { "bin", "dev", "flash", "proc", "tmp" };
+#endif
+    static const char *const dev[] = { "accel0", "audio0", "gyro0", "imu0", "led", "null", "zero" };
+    if (same(path, "/")) return index < sizeof root / sizeof *root ? root[index] : 0;
+    if (same(path, "/dev")) return index < sizeof dev / sizeof *dev ? dev[index] : 0;
+    if (same(path, "/dev/led")) return index ? 0 : "red";
+    if (starts(path, "/proc/")) return index ? 0 : "status";
+    if (same(path, "/proc")) {
+        if (!index) return "uptime";
+        for (unsigned i = 0; i < TASK_SLOTS; ++i) {
+            TaskInfo t = task_info(i);
+            if (t.kind && !--index) {
+                decimal(pid, t.pid);
+                return pid;
+            }
+        }
+    }
+    return 0;
+}
+
+int vfs_dir(const char *path, unsigned index, char *name) {
+    if (!path || !name) return -M_EFAULT;
+    if (same(path, ".")) path = "/";
+    TaskInfo task;
+    int kind = resolve(path, &task);
+    if (kind < 0) return kind;
+    if (kind != DIRECTORY) {
+        if ((kind == BIN || kind == TMP) && !lookup(path, 0)) return -M_ENOENT;
+        if (kind == FLASH) {
+            int size = fs_size(path + 7);
+            if (size < 0) return size;
+        }
+        return -M_ENOTDIR;
+    }
+    if (same(path, "/flash")) return fs_dir(index, name);
+    if (same(path, "/bin") || same(path, "/tmp")) {
+        for (unsigned i = 0; i < RAM_FILES; ++i) {
+            if (!starts(files[i].path, path)) continue;
+            if (index) { --index; continue; }
+            copy(name, files[i].path + 5);
+            return 1;
+        }
+        return 0;
+    }
+    char pid[11];
+    const char *leaf = virtual_entry(path, index, pid);
+    if (!leaf) return 0;
+    copy(name, leaf);
+    return 1;
 }
 
 static int list(const char *path) {
-    if (same(path, "/")) print("bin  dev  flash  proc  tmp\n");
-    else if (same(path, "/flash")) return fs_list();
-    else if (same(path, "/dev")) print("led  null  zero\n");
-    else if (same(path, "/dev/led")) print("red\n");
-    else if (same(path, "/proc")) {
-        print("uptime");
-        for (unsigned i = 0; i < TASK_SLOTS; ++i) {
-            TaskInfo t = task_info(i);
-            if (t.kind) { print("  "); number(t.pid); }
-        }
-        print("\n");
-    } else if (starts(path, "/proc/")) print("status\n");
-    else {
+    if (same(path, "/flash")) return fs_list();
+    if (same(path, "/tmp") || same(path, "/bin")) {
         int empty = 1;
         for (unsigned i = 0; i < RAM_FILES; ++i) {
             const struct file *f = files + i;
@@ -353,6 +458,15 @@ static int list(const char *path) {
             print(f->path + 5); print(" "); number(f->size); print("\n");
         }
         if (empty) print("(empty)\n");
+    } else {
+        char pid[11];
+        for (unsigned i = 0;; ++i) {
+            const char *leaf = virtual_entry(path, i, pid);
+            if (!leaf) break;
+            if (i) print("  ");
+            print(leaf);
+        }
+        print("\n");
     }
     return 0;
 }
@@ -369,6 +483,24 @@ static int remove_file(int kind, const char *path) {
     return 0;
 }
 
+int vfs_remove_tmp(const char *path) {
+    TaskInfo task;
+    int kind = resolve(path, &task);
+    if (kind < 0) return kind;
+    if (kind != TMP) return -M_EROFS;
+    int rc = remove_file(kind, path);
+    if (rc != -M_EBUSY) return rc;
+    // Preserve native busy semantics. Guest files lose their directory name
+    // immediately but keep their slot and bytes until the last close.
+    struct file *f = lookup(path, 0);
+    for (unsigned i = 0; i < M_FD_MAX - FIRST_FD; ++i) {
+        struct handle *h = &handles[i];
+        if (h->kind == TMP && h->file == f && h->flags != TMP_RDWR) return rc;
+    }
+    f->path[0] = ANONYMOUS;
+    return 0;
+}
+
 // The shell need not consume a userspace descriptor to inspect a task's files.
 static int cat(int kind, const char *path, TaskInfo *task) {
     if (kind == TMP || kind == BIN) {
@@ -381,6 +513,12 @@ static int cat(int kind, const char *path, TaskInfo *task) {
     } else if (kind == FLASH) {
         // Stream a potentially large flash file with one checksum pass.
         fs_command("cat", path + 7);
+    } else if (kind >= SENSOR_BASE) {
+        char text[112];
+        int rc = sensor_line(kind - SENSOR_BASE, text, sizeof text);
+        if (rc == -M_ENODEV) print("vfs: sensor off\n");
+        else if (rc) return rc;
+        else print(text);
     } else if (kind == STATUS) {
         char text[112];
         status(text, *task);
@@ -452,11 +590,11 @@ int vfs_command(const char *cmd, const char *args) {
     return 1;
 }
 
-// Snapshot metadata only. The privileged caller has zeroed each output slot.
+// Only occupied entries have a valid size. The caller clears path[0] first.
 void vfs_snapshot(struct m_file *out) {
     _Static_assert(RAM_FILES == M_FILE_COUNT, "snapshot file count");
     for (unsigned i = 0; i < RAM_FILES; ++i) {
-        if (!files[i].path[0]) continue;
+        if (files[i].path[0] != '/') continue;
         out[i].size = files[i].size;
         copy((char *)out[i].path, files[i].path);
     }

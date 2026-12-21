@@ -7,7 +7,8 @@ MEMORY {
     RAM (rw) : ORIGIN = 0x20008000, LENGTH = 96K
     /* User RX 32K, RW 16K and stack 16K at 0x20020000..0x2002ffff. */
     VFS (rw) : ORIGIN = 0x20030000, LENGTH = 32K
-    MSP (rw) : ORIGIN = 0x20038000, LENGTH = 32K
+    GUEST (rw) : ORIGIN = 0x20038000, LENGTH = 12K
+    MSP (rw) : ORIGIN = 0x2003b000, LENGTH = 20K
 }
 SECTIONS {
     .vectors : { KEEP(*(.vectors)) } > FLASH
@@ -16,6 +17,7 @@ SECTIONS {
         *(.rodata .rodata.*)
         . = ALIGN(4);
     } > FLASH
+    .staging (NOLOAD) : { *(.staging) } > RAM
     .data : {
         data_start = .;
         *(.data .data.* .got .got.*)
@@ -37,6 +39,11 @@ SECTIONS {
         ram_end = .;
     } > RAM
     .vfsram (NOLOAD) : { *(.vfsram .vfsram.*) } > VFS
+    .guest (NOLOAD) : { *(.guest) } > GUEST
+    .rescue 0x40000 : { KEEP(*(.rescue)) } > FLASH
+    native_file_size = SIZEOF(.rescue);
+    ASSERT(!SIZEOF(.staging) || (ADDR(.staging) == 0x20008000 && SIZEOF(.staging) == 24K), "bad staging area")
+    ASSERT(!SIZEOF(.rescue) || (LOADADDR(.data) + SIZEOF(.data) <= 0x40000), "native image overlap")
     stack_top = ORIGIN(MSP) + LENGTH(MSP);
     ASSERT(SIZEOF(.vectors) == 256, "incomplete Cortex-M4 vector table")
     ASSERT(ram_end <= ORIGIN(RAM) + LENGTH(RAM), "kernel overlaps user code")

@@ -39,6 +39,9 @@ def test_serial(guest):
              b"fs status  fs format CONFIRM  ls  df  cat  write  append  rm\r\n"
              b"gpio mode|read|write  adc  i2c read|write|reg  spi xfer\r\n"
              b"ble [on|off|status|recv|send TEXT]\r\n"
+             b"imu on|off|status|read  mic on|off|status|read\r\n" +
+             (b"rescue --list  rescue CMD  /rescue/CMD  native stats  pipes | < > >>\r\n" if os.getenv("M_NATIVE") == "1" else b"") +
+             (b"bsd [program args]  bsd -c COMMAND  bsd list|stats\r\n" if os.getenv("M_BSD211") == "1" else b"") +
              b"web start|status|stop\r\n"
              b"ls /  cat PATH  write PATH TEXT  run PATH [&]  ./NAME [&]  last  upload\r\n")
     exchange(b"uname -a\n", b"uname -a\r\n" + NAME)
@@ -110,6 +113,10 @@ def test_serial(guest):
     command(b"gpio write D2 1", b"ok")
     command(b"gpio read D2", b"1")
     command(b"gpio read D6", b"pin unavailable")
+    for name in (b"imu", b"mic"):
+        command(name + b" status", name + b": off")
+        command(name + b" on", name + b": unavailable in QEMU")
+        command(name + b" read", name + b": off")
     command(b"adc D0", b"unavailable in QEMU")
     command(b"ble on", b"ble: unavailable in QEMU")
     unknown = b"fs: unformatted or corrupt (fs format CONFIRM)"

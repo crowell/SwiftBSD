@@ -38,6 +38,11 @@ private func execute(_ line: Span<UInt8>) {
     while split < end && line[split] == 32 { split += 1 }
     let args = line.extracting(split..<end)
 
+    #if WITH_NATIVE
+    if line.extracting(start..<end).withUnsafeBufferPointer({ buffer in
+        unsafe native_command(buffer.baseAddress, UInt32(buffer.count)) != 0
+    }) { return }
+    #endif
     if matches(command, "echo") {
         for i in 0..<args.count { uart_write(args[i]) }
         uart_write(10)
@@ -65,6 +70,13 @@ private func execute(_ line: Span<UInt8>) {
         Console.write("fs status  fs format CONFIRM  ls  df  cat  write  append  rm\n")
         Console.write("gpio mode|read|write  adc  i2c read|write|reg  spi xfer\n")
         Console.write("ble [on|off|status|recv|send TEXT]\n")
+        Console.write("imu on|off|status|read  mic on|off|status|read\n")
+        #if WITH_NATIVE
+        Console.write("rescue --list  rescue CMD  /rescue/CMD  native stats  pipes | < > >>\n")
+        #endif
+        #if WITH_211BSD
+        Console.write("bsd [program args]  bsd -c COMMAND  bsd list|stats\n")
+        #endif
         Console.write("web start|status|stop\n")
         Console.write("ls /  cat PATH  write PATH TEXT  run PATH [&]  ./NAME [&]  last  upload\n")
     } else if matches(command, "uptime") {
@@ -135,6 +147,9 @@ private struct Shell {
 func swiftMain() {
     var shell = Shell()
     _ = led_mode(2)
+    #if WITH_211BSD
+    pdp_startup()
+    #endif
     systemName()
     Console.write("Type help for commands.\nswiftbsd-m# ")
     while true {

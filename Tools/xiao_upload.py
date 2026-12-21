@@ -75,7 +75,7 @@ def exchange(fd, line, timeout=5.0):
 
 
 @contextmanager
-def serial(path):
+def serial_console(path):
     """Open an explicit POSIX serial port and restore the terminal on exit."""
     fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     saved = None
@@ -86,8 +86,8 @@ def serial(path):
         settings[4] = settings[5] = termios.B115200
         termios.tcsetattr(fd, termios.TCSANOW, settings)
 
-        def command(line, reply=None):
-            result = exchange(fd, line)
+        def command(line, reply=None, *, timeout=5.0):
+            result = exchange(fd, line, timeout)
             if reply is not None and result != reply:
                 if result == b"upload: install error 19":
                     raise RuntimeError("external flash volume unavailable, check fs status or use /bin")
@@ -100,13 +100,19 @@ def serial(path):
         os.write(fd, b"\x15")
         time.sleep(0.1)
         command(b"uname -a", b"SwiftBSD-M armv7em Cortex-M4 XIAO nRF52840")
-        yield command
+        yield command, fd
     finally:
         try:
             if saved is not None:
                 termios.tcsetattr(fd, termios.TCSANOW, saved)
         finally:
             os.close(fd)
+
+
+@contextmanager
+def serial(path):
+    with serial_console(path) as (command, _):
+        yield command
 
 
 if __name__ == "__main__":

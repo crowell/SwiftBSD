@@ -7,7 +7,15 @@
 #include "mabi.h"
 #include "platform.h"
 #include "vfs.h"
+#include "sensors.h"
 
+static int sensor_reads, sensor_off;
+int sensor_line(enum sensor node, char *text, unsigned capacity) {
+    if (sensor_off) return -M_ENODEV;
+    int n = snprintf(text, capacity, "sample %d %d\n", node, ++sensor_reads);
+    assert(n > 0 && (unsigned)n < capacity);
+    return 0;
+}
 static unsigned led, now = 123, out;
 static char output[1024];
 unsigned milliseconds(void) { return now; }
@@ -56,6 +64,12 @@ int fs_remove(const char *name) {
     flash_size = -M_ENOENT;
     return 0;
 }
+int fs_dir(unsigned index, char *name) {
+    if (flash_size == -M_ENODEV) return flash_size;
+    if (index || flash_size < 0) return 0;
+    strcpy(name, "tool");
+    return 1;
+}
 int fs_list(void) { return flash_size == -M_ENODEV ? -M_ENODEV : 0; }
 int fs_command(const char *cmd, const char *args) {
     assert(!strcmp(cmd, "cat") && fs_size(args) >= 0);
@@ -75,6 +89,47 @@ static void check(const char *cmd, const char *args, const char *expected) {
     }
 }
 
+static void entry(const char *path, unsigned index, const char *expected) {
+    char leaf[M_PATH_MAX + 1];
+    memset(leaf, 0xa5, sizeof leaf);
+    assert(vfs_dir(path, index, leaf) == 1);
+    assert(!strcmp(leaf, expected));
+}
+
+static void directories(void) {
+    char leaf[M_PATH_MAX + 1];
+    assert(vfs_dir(NULL, 0, leaf) == -M_EFAULT);
+    assert(vfs_dir("/", 0, NULL) == -M_EFAULT);
+    entry(".", 0, "bin");
+    entry("/", 4, "tmp");
+    assert(vfs_dir("/", 5, leaf) == 0 && vfs_dir("/", ~0u, leaf) == 0);
+    entry("/dev", 1, "audio0");
+    entry("/dev", 3, "imu0");
+    entry("/dev/led", 0, "red");
+    assert(vfs_dir("/dev/led", 1, leaf) == 0);
+    assert(vfs_dir("/dev/imu0", 0, leaf) == -M_ENOTDIR);
+    assert(vfs_dir("/dev/audio0", 0, leaf) == -M_ENOTDIR);
+    assert(sensor_reads == 0);
+    entry("/proc", 0, "uptime");
+    entry("/proc", 1, "0");
+    entry("/proc", 3, "4294967295");
+    assert(vfs_dir("/proc", 4, leaf) == 0);
+    entry("/proc/1", 0, "status");
+    assert(vfs_dir("/proc/1/status", 0, leaf) == -M_ENOTDIR);
+    assert(vfs_dir("/proc/42", 0, leaf) == -M_ENOENT);
+    assert(vfs_dir("/tmp/a", 0, leaf) == -M_ENOENT);
+    assert(vfs_dir("/tmp", 0, leaf) == 0);
+    assert(vfs_dir("/bin", 0, leaf) == 0);
+    assert(vfs_dir("/flash", 0, leaf) == -M_ENODEV);
+    assert(vfs_dir("/flash/tool", 0, leaf) == -M_ENODEV);
+    int fd = vfs_open_tmp("/tmp/a", 1);
+    assert(fd == 3);
+    entry("/tmp", 0, "a");
+    assert(!vfs_remove_tmp("/tmp/a"));
+    assert(vfs_dir("/tmp", 0, leaf) == 0);
+    assert(!vfs_close(fd));
+}
+
 static void paths(void) {
     check("cat", "file", NULL);
     check("ls", "", NULL);
@@ -90,7 +145,23 @@ static void paths(void) {
     check("cat", "/proc/11/status", "vfs: not found\n");
     check("cat", "/proc/uptime", "123\n");
     check("write", "/proc/uptime 0", "vfs: read-only\n");
-    check("ls", "/dev", "led  null  zero\n");
+    check("ls", "/dev", "accel0  audio0  gyro0  imu0  led  null  zero\n");
+    sensor_off = 1;
+    check("cat", "/dev/imu0", "vfs: sensor off\n");
+    assert(vfs_open("/dev/audio0", 0) == -M_ENODEV);
+    sensor_off = 0;
+    check("cat", "/dev/accel0", "sample 1 1\n");
+    check("cat", "/dev/gyro0", "sample 2 2\n");
+    check("cat", "/dev/imu0", "sample 0 3\n");
+    check("write", "/dev/audio0 1", "vfs: read-only\n");
+    assert(vfs_open("/dev/imu0", M_O_TRUNC) == -M_EROFS);
+    int audio = vfs_open("/dev/audio0", M_O_RDONLY);
+    unsigned char sample[32];
+    assert(audio == 3 && vfs_read(audio, sample, 4) == 4);
+    assert(vfs_read(audio, sample + 4, 20) == 7);
+    assert(!memcmp(sample, "sample 3 4\n", 11));
+    assert(!vfs_read(audio, sample, sizeof sample) && sensor_reads == 4);
+    assert(!vfs_close(audio));
     check("ls", "/dev/led", "red\n");
     check("cat", "/dev/zero", "vfs: invalid argument\n");
     check("write", "/dev/led/red 1", "/dev/led/red: 1 bytes\n");
@@ -158,9 +229,18 @@ static void files_test(void) {
     check("write", "/tmp/n hi", "/tmp/n: 2 bytes\n");
     check("append", "/tmp/n !", "/tmp/n: 3 bytes\n");
     check("ls", "/tmp", "n 3\n");
+    char leaf[M_PATH_MAX + 1];
+    entry("/tmp", 0, "n");
+    entry("/bin", 0, "demo");
+    assert(!vfs_dir("/tmp", 1, leaf));
+    assert(vfs_dir("/tmp/n", 0, leaf) == -M_ENOTDIR);
+    assert(vfs_dir("/bin/demo", 0, leaf) == -M_ENOTDIR);
     check("cat", "/tmp/n", "hi!\n");
     assert(vfs_open("/tmp/n", 0) == 3 && vfs_read(3, data, 1) == 1 && *data == 'h');
     check("rm", "/tmp/n", "vfs: busy\n");
+    assert(vfs_remove_tmp("/tmp/n") == -M_EBUSY);
+    assert(vfs_remove_tmp("/bin/demo") == -M_EROFS);
+    assert(vfs_remove_tmp("/flash/tool") == -M_EROFS);
     check("rm", "/bin/demo", "removed\n"); // compaction preserves the live handle
     assert(vfs_install("/bin/demo", image, sizeof image) == 0);
     assert(vfs_open("/tmp/n", 2) == 4 && vfs_write(4, image, sizeof image) == 8);
@@ -172,7 +252,8 @@ static void files_test(void) {
     assert(vfs_install("/bin/demo", image, ~0u) == -M_ENOSPC);
     assert(vfs_fetch("/bin/demo", data, 16) == 8 && !memcmp(data, image, 8));
     vfs_close_all();
-    check("rm", "/tmp/n", "removed\n");
+    assert(!vfs_remove_tmp("/tmp/n"));
+    assert(vfs_remove_tmp("/tmp/n") == -M_ENOENT);
     static unsigned char big[32768];
     memset(big, 0x55, sizeof big);
     assert(vfs_install("/bin/full", big, sizeof big) == -M_ENOSPC);
@@ -192,6 +273,8 @@ static void files_test(void) {
         assert(!vfs_install(name, image, 8));
     }
     assert(vfs_install("/bin/extra", image, 8) == -M_ENOSPC);
+    entry("/bin", 31, "31");
+    assert(vfs_dir("/bin", 32, leaf) == 0);
 }
 
 static void flash_test(void) {
@@ -201,6 +284,10 @@ static void flash_test(void) {
     assert(vfs_install("/flash/tool", input, 4) == -M_ENODEV);
     flash_size = -M_ENOENT;
     assert(vfs_install("/flash/tool", input, 4) == 0);
+    char leaf[M_PATH_MAX + 1];
+    entry("/flash", 0, "tool");
+    assert(vfs_dir("/flash", 1, leaf) == 0);
+    assert(vfs_dir("/flash/tool", 0, leaf) == -M_ENOTDIR);
     assert(vfs_fetch("/flash/tool", data, 3) == -M_EFBIG);
     assert(vfs_fetch("/flash/tool", data, 4) == 4 && !memcmp(data, input, 4));
     assert(vfs_open("/flash/tool", 0) == 3);
@@ -214,6 +301,7 @@ static void flash_test(void) {
 }
 
 int main(void) {
+    directories();
     paths();
     descriptors();
     files_test();
