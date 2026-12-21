@@ -85,9 +85,9 @@ void user_map(unsigned slot) {
     unsigned i = slot - 2;
     const unsigned rx = 6u << 24, rw = (3u << 24) | (1u << 28);
     clear_unused((MPU_TYPE >> 8) & 255);
-    region(0, N_ROM, 15, rx);
+    region(0, N_ROM, 16, rx);
     region(1, N_DATA(i), 12, rw);
-    region(2, N_STACK(i), 13, rw | (1u << 8));
+    region(2, N_STACK(i), i == N_SH ? 14 : 13, rw | (1u << 8));
     sync();
     MPU_CTRL = 5;
     sync();

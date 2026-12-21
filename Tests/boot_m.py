@@ -40,7 +40,7 @@ def test_serial(guest):
              b"gpio mode|read|write  adc  i2c read|write|reg  spi xfer\r\n"
              b"ble [on|off|status|recv|send TEXT]\r\n"
              b"imu on|off|status|read  mic on|off|status|read\r\n" +
-             (b"rescue --list  rescue CMD  /rescue/CMD  native stats  pipes | < > >>\r\n" if os.getenv("M_NATIVE") == "1" else b"") +
+             (b"sh  rescue --list  rescue CMD  /rescue/CMD  native stats  pipes | < > >>\r\n" if os.getenv("M_NATIVE") == "1" else b"") +
              (b"bsd [program args]  bsd -c COMMAND  bsd list|stats\r\n" if os.getenv("M_BSD211") == "1" else b"") +
              b"web start|status|stop\r\n"
              b"ls /  cat PATH  write PATH TEXT  run PATH [&]  ./NAME [&]  last  upload\r\n")

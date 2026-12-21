@@ -71,8 +71,10 @@ system calls. Run `make swiftbsd-m-web` and type `web start` to try the
 
 Run `make check-swiftbsd-m-native` to test the optional
 [native FreeBSD utilities](Docs/SwiftBSD-M-native.md) on Cortex-M4.
-One ARM executable provides 16 commands. Try `make swiftbsd-m-native-qemu`,
-then `rescue --list` and `echo one two three | grep two | wc -w`.
+One ARM executable provides a Bourne-style shell and 24 utilities. Try
+`make swiftbsd-m-native-qemu`, then type `sh` at `swiftbsd-m#`. At the
+`rescue$` prompt try `for x in red blue; do echo $x | tr a-z A-Z; done`.
+Type `exit` to return to the Swift console.
 
 On the [XIAO nRF52840 or Sense](Docs/SwiftBSD-M-211.md), run
 `make check-swiftbsd-m-211` to test the optional 2.11BSD userland.

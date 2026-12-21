@@ -2,6 +2,7 @@
 import argparse
 import http.client
 import json
+import re
 from pathlib import Path
 import secrets
 import time
@@ -10,7 +11,7 @@ from user_m import exchange, guest_prompt, match, upload
 from xiao_upload import PROMPT, serial_console
 from web_m import BOARD, DASHBOARD, qemu
 
-APPLETS = b"basename cat cp cut dirname echo false grep head ls pwd rev rm true uniq wc".split()
+APPLETS = b"[ basename cat cp cut dirname echo expr false grep head hexdump ls printf pwd rev rm sed sh sort tail test tr true uniq wc".split()
 
 
 def status(command, stages, code):
@@ -23,8 +24,8 @@ def status(command, stages, code):
 
 
 def check_programs(command, size):
-    match(b"\r\n".join(APPLETS), command(b"rescue --list"))
-    match(b"\r\n".join(sorted(APPLETS + [b"rescue"])), command(b"rescue ls /rescue"))
+    match(re.escape(b"\r\n".join(APPLETS)), command(b"rescue --list"))
+    match(re.escape(b"\r\n".join(sorted(APPLETS + [b"rescue"]))), command(b"rescue ls /rescue"))
     match(b"rescue", command(b"ls / | grep -x rescue"))
     match(b"/", command(b"/rescue/pwd"))
     match(b"/", command(b"run /rescue/pwd"))
@@ -65,7 +66,7 @@ def check_programs(command, size):
     finally:
         match(b"", command(b"rescue rm -f " + path + b" " + other))
     match(b"rescue: cannot open input", command(b"wc < " + path))
-    print("16 utilities, RAM redirection, copy, unlink and error handling passed", flush=True)
+    print("Base utilities, RAM redirection, copy, unlink and error handling passed", flush=True)
 
 
 def request(host, port, path):
@@ -112,6 +113,86 @@ def interactive(command, fd, host, port):
     print("Three native PIDs alongside Swift httpd, Ctrl-D, Ctrl-C and cleanup passed", flush=True)
 
 
+SHELL = b"rescue$ "
+
+
+def shell(command, fd, host, port):
+    """Run unchanged over USB CDC and QEMU. Write only unique RAM files."""
+    def ask(text, expected=b"", prompt=SHELL):
+        answer = guest_prompt(fd, text+b"\r", prompt)
+        echo = text+b"\r\n"
+        if not answer.startswith(echo):
+            raise RuntimeError(f"missing shell echo: {answer!r}")
+        output = answer[len(echo):]
+        match(expected, output[:-2] if output.endswith(b"\r\n") else output)
+
+    match(b"42", command(b"sh -c 'expr 6 \\* 7'"))
+    match(b"safe", command(b"rescue sh -c 'false && echo bad || echo safe'"))
+    match(b"", command(b"sh -c 'exit 37'"))
+    status(command, 1, 37)
+    match(b"sh: syntax error", command(b"sh -c 'echo bad; echo oops || ;'"))
+    status(command, 1, 2)
+    ask(b"/rescue/sh")
+    ask(b"cd /tmp")
+    ask(b"pwd", b"/tmp")
+    ask(b"n=$(expr 40 + 2); echo \"$n\"", b"42")
+    ask(b"false; echo $?", b"1")
+    ask(b"v='a | b'; echo \"$v\"", rb"a \| b")
+    ask(b"if [ \"$n\" -eq 42 ]; then", prompt=b"> ")
+    ask(b"for c in red blue; do echo $c; done", prompt=b"> ")
+    ask(b"else echo no; fi", b"red\r\nblue")
+    ask(b"x=0; while test $x -lt 3; do x=$(expr $x + 1); done; echo $x", b"3")
+    ask(b"until [ $x = 4 ]; do x=4; done; echo $x", b"4")
+    ask(b"printf 'Zulu\\nalpha\\nAlpha\\n' | tr A-Z a-z | sort -u", b"alpha\r\nzulu")
+    ask(b"printf 'A\\000BC\\n' | hexdump -C", rb"00000000  41 00 42 43 0a +\|A.BC.\|\r\n00000005")
+    ask(b"printf '31\\n12\\n23\\n' | sort -n | tail -n 2", b"23\r\n31")
+    ask(b"printf 'up\\ndown\\n' | sed -n '2s/^/go /p'", b"go down")
+    ask(b"printf 'xyyzz' | tr -s yz", b"xyz")
+    ask(b"echo $(printf 'red\\nblue\\n' | grep blue)", b"blue")
+    print("Interactive sh, variables, loops, conditionals, substitution and eight new utilities passed", flush=True)
+
+    path = b"s" + secrets.token_hex(4).encode()
+    name = path+b".sh"
+    ask(b"echo 'n=9; echo $1 $n; cd /' > "+name)
+    ask(b"echo "+path+b"*", name)
+    ask(b"test -f "+name+b" && echo found", b"found")
+    ask(b"cp "+name+b" ./"+name, rb"cp: .*identical.*")
+    ask(b"sh "+name+b" ok", b"ok 9")
+    ask(b"echo $PWD $n", b"/tmp 42")
+    ask(b". ./"+name+b" sourced", b"sourced 9")
+    ask(b"echo $PWD $n", b"/ 9")
+    ask(b"cd -", b"/tmp")
+    ask(b"rm "+name)
+    match(b"", guest_prompt(fd, b"read input\r", b"read input\r\n"))
+    match(b"reply\r\n", guest_prompt(fd, b"reply\r", SHELL))
+    ask(b"echo $input", b"reply")
+    ask(b"echo recall", b"recall")
+    match(b"echo recall\r\nrecall\r\n", guest_prompt(fd, b"\x1b[A\r", SHELL))
+    ask(b"nosuchcmd", b"nosuchcmd: not found")
+    ask(b"echo $?", b"127")
+    print("Script arguments, sourcing, relative paths, globbing and history passed", flush=True)
+
+    # Four protected rescue PIDs plus httpd fill all available task slots.
+    cmd = b"cat | tr a-z A-Z | grep BLUE"
+    match(b"", guest_prompt(fd, cmd+b"\r",cmd+b"\r\n"))
+    try:
+        deadline = time.monotonic()+5
+        while True:
+            tasks = json.loads(request(host, port, "/api/status"))["tasks"]
+            if len({t["pid"] for t in tasks if t["name"] == "rescue"}) == 4:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"expected sh plus a pipeline, got {tasks}")
+            time.sleep(0.05)
+    finally:
+        match(rb"\^C\r\n", guest_prompt(fd,b"\x03",SHELL))
+    ask(b"echo $? $n",b"130 9")
+    match(rb"\r\n", guest_prompt(fd,b"\x04",PROMPT))
+    status(command,1,0)
+    command(b"rescue echo recovered")
+    print("Three children alongside sh and Swift httpd, Ctrl-C recovery and Ctrl-D passed", flush=True)
+
+
 def simulation(link, host, port):
     def command(line, expected=None):
         reply = exchange(link.fileno(), line)
@@ -121,12 +202,23 @@ def simulation(link, host, port):
 
     check_programs(command, size)
     interactive(command, link.fileno(), host, port)
+    shell(command, link.fileno(), host, port)
+    # The built-in-only loop must poll for cancellation even without children.
+    match(b"sh\r\n", guest_prompt(link.fileno(), b"sh\r", SHELL))
+    loop = b"while :; do :; done"
+    match(b"", guest_prompt(link.fileno(), loop+b"\r", loop+b"\r\n"))
+    time.sleep(0.05)
+    match(rb"\^C\r\n", guest_prompt(link.fileno(), b"\x03", SHELL))
+    match(rb"echo \$\?\r\n130\r\n", guest_prompt(link.fileno(), b"echo $?\r", SHELL))
+    match(b"exit\r\n", guest_prompt(link.fileno(), b"exit\r", PROMPT))
     command(b"web stop")
     # Only format disposable QEMU NOR. Exercise read-only mounting and aliases.
     command(b"fs format CONFIRM", b"fs: formatted")
     upload(command, "/flash/note", b"QEMU flash\n")
+    upload(command, "/flash/script", b'#!/rescue/sh\nfor x in red blue; do echo $x; done\n')
     command(b"reboot")
-    command(b"rescue ls /flash", b"note")
+    command(b"rescue ls /flash", b"note\r\nscript")
+    command(b"sh /flash/script", b"red\r\nblue")
     command(b"cat /flash/note | rev", b"hsalf UMEQ")
     command(b"echo changed > /flash/note", b"rescue: cannot open output")
     command(b"rescue cat /flash/note", b"QEMU flash")
@@ -145,6 +237,7 @@ if __name__ == "__main__":
         with serial_console(args.port) as (command, fd):
             check_programs(command, size)
             interactive(command, fd, BOARD, 80)
+            shell(command, fd, BOARD, 80)
         print(f"SwiftBSD-M USB native rescue passed. Open http://{BOARD}/")
     else:
         qemu(args.qemu, simulation)

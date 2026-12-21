@@ -110,3 +110,7 @@ void warn(const char *, ...) PRINTF_LIKE(1);
 void warnx(const char *, ...) PRINTF_LIKE(1);
 _Noreturn void err(int, const char *, ...) PRINTF_LIKE(2);
 _Noreturn void errx(int, const char *, ...) PRINTF_LIKE(2);
+
+// Resolve the path against the process cwd without opening it.
+// dest must be a separate PATH_MAX-byte buffer. Returns 0 or -M_E*.
+int m_absolute(const char *path, char *dest);

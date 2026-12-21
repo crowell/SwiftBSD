@@ -30,9 +30,9 @@
  * SUCH DAMAGE.
  */
 
-/* FreeBSD bin/pwd/pwd.c at b88a355f2f3d. All processes start in /
- * and SwiftBSD-M has neither chdir nor links. -L and -P therefore agree. */
+/* FreeBSD bin/pwd/pwd.c at b88a355f2f3d. SwiftBSD-M has no links. -L and -P therefore agree. */
 #include "bsd.h"
+#include "../user.h"
 
 static void
 usage(void)
@@ -57,7 +57,9 @@ pwd_main(int argc, char **argv)
 	}
 	if (argc != optind)
 		usage();
-	if (puts("/") == EOF || fflush(stdout) != 0)
+	char path[PATH_MAX];
+	if (m_call(M_SYS_GETCWD, (unsigned)path, 0, 0) ||
+	    puts(path) == EOF || fflush(stdout) != 0)
 		err(1, "stdout");
 	return (0);
 }

@@ -66,3 +66,22 @@ struct m_snapshot {
     struct m_task tasks[M_TASK_COUNT];
     struct m_file files[M_FILE_COUNT];
 };
+
+#define M_EINTR 4
+#define M_SYS_RUN 15
+#define M_SYS_GETCWD 16
+#define M_SYS_CHDIR 17
+#define M_SYS_TTY 18
+#define M_SYS_INTERRUPTED 19
+
+// Synchronous spawn/wait for an unprivileged shell. No user pointers.
+// argv contains the concatenated NUL-terminated words of all stages.
+#define M_STAGES 3
+#define M_ARGS 16
+#define M_WORDS 512
+#define M_CAPTURE 256
+struct m_pipeline {
+    unsigned count, argc[M_STAGES], append, capture;
+    char input[M_PATH_MAX+1], output[M_PATH_MAX+1];
+    char argv[M_WORDS], result[M_CAPTURE];
+};

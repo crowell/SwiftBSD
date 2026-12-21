@@ -9,9 +9,9 @@ The shell loads an ARM ELF file at runtime from RAM or external flash.
 Built-in jobs still run in privileged mode. The microcontroller has
 its own syscall ABI and shell syntax.
 
-For [16 native utilities in one ARM ELF](SwiftBSD-M-native.md), run
+For [a native shell and 24 utilities in one ARM ELF](SwiftBSD-M-native.md), run
 `make check-swiftbsd-m-native`. The native build supports three-stage
-pipelines alongside the Swift web server.
+pipelines alongside the Swift web server. Type `sh` to enter the shell.
 
 For the [Sense sensors and optional 2.11BSD shell](SwiftBSD-M-211.md),
 use `make check-swiftbsd-m-211`. The ordinary firmware includes sensor

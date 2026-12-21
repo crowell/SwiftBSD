@@ -18,6 +18,11 @@ SECTIONS {
         . = ALIGN(4);
     } > FLASH
     .staging (NOLOAD) : { *(.staging) } > RAM
+    /* Reserve 8 KiB for handler mode after rescue's upload buffer.
+       This releases the top 20 KiB for the unprivileged shell. */
+    .handler (NOLOAD) : {
+        . += SIZEOF(.staging) ? 8K : 0;
+    } > RAM
     .data : {
         data_start = .;
         *(.data .data.* .got .got.*)
@@ -44,7 +49,8 @@ SECTIONS {
     native_file_size = SIZEOF(.rescue);
     ASSERT(!SIZEOF(.staging) || (ADDR(.staging) == 0x20008000 && SIZEOF(.staging) == 24K), "bad staging area")
     ASSERT(!SIZEOF(.rescue) || (LOADADDR(.data) + SIZEOF(.data) <= 0x40000), "native image overlap")
-    stack_top = ORIGIN(MSP) + LENGTH(MSP);
+    stack_top = SIZEOF(.handler) ? ADDR(.handler) + SIZEOF(.handler) : ORIGIN(MSP) + LENGTH(MSP);
+    ASSERT(!SIZEOF(.rescue) || (stack_top == 0x20010000 && !SIZEOF(.guest)), "native stack layout")
     ASSERT(SIZEOF(.vectors) == 256, "incomplete Cortex-M4 vector table")
     ASSERT(ram_end <= ORIGIN(RAM) + LENGTH(RAM), "kernel overlaps user code")
     /DISCARD/ : { *(.ARM.exidx* .ARM.extab* .comment .note* .eh_frame* .swift* swift*) }

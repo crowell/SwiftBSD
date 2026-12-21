@@ -2,7 +2,7 @@
 OUTPUT_ARCH(arm)
 ENTRY(native_start)
 MEMORY {
-    FLASH (rx) : ORIGIN = 0x40000, LENGTH = 32K
+    FLASH (rx) : ORIGIN = 0x40000, LENGTH = 64K
     STATE (rw) : ORIGIN = 0x20038000, LENGTH = 4K
 }
 PHDRS {

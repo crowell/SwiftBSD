@@ -2,15 +2,25 @@
 // enter here unprivileged with private argc, argv and an R9-relative BSS.
 #include "bsd.h"
 #include "../user.h"
+#include "native_path.h"
 #define CMD(name) extern int name##_main(int, char **);
 #include "commands.def"
 #undef CMD
 static const struct { const char *name; int (*main)(int, char **); } commands[] = {
+    { "[", test_main },
 #define CMD(name) { #name, name##_main },
 #include "commands.def"
 #undef CMD
 };
 #define COUNT (sizeof commands / sizeof commands[0])
+
+int m_absolute(const char *path, char *dest) {
+    char cwd[PATH_MAX];
+    if (!path || !dest) return -M_EFAULT;
+    if (*path == '/') return native_path("/", path, dest);
+    int rc = m_call(M_SYS_GETCWD, (unsigned)cwd, 0, 0);
+    return rc ? rc : native_path(cwd, path, dest);
+}
 
 int m_dir(const char *path, unsigned index, char *name) {
     unsigned n = strlen(path);

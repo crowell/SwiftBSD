@@ -45,7 +45,7 @@ ls_main(int argc, char **argv)
 	}
 	if (argc - optind > 1)
 		usage();
-	path = argc == optind ? "/" : argv[optind];
+	path = argc == optind ? "." : argv[optind];
 	end = len = strlen(path);
 	while (end > 1 && path[end - 1] == '/')
 		path[--end] = '\0';

@@ -20,7 +20,11 @@ static struct thread *volatile program;
 unsigned thread_control; // PendSV epilogue consumes this with the incoming PSP
 static unsigned cursor, next_pid = 3;
 // The shell also runs the filesystem and peripheral commands.
+#ifdef WITH_NATIVE
+static _Alignas(8) unsigned shell_stack[4096];
+#else
 static _Alignas(8) unsigned shell_stack[6144];
+#endif
 static _Alignas(8) unsigned small_stacks[TASK_SLOTS - 1][768];
 
 void task_request_switch(void) {
@@ -53,14 +57,14 @@ static void run(void) {
 static void prepare(unsigned index, unsigned pid, unsigned kind, unsigned interval) {
     struct thread *t = threads + index;
     unsigned *base = index == 1 ? shell_stack : small_stacks[index ? index - 1 : 0];
-    unsigned *sp = base + (index == 1 ? 6144 : 768) - 16;
+    unsigned *sp = base + (index == 1 ? sizeof shell_stack / sizeof *shell_stack : 768) - 16;
     if (kind == TASK_USER) {
         base = (unsigned *)USER_STACK_LOW;
         sp = (unsigned *)USER_STACK_TOP - 16;
 #ifdef WITH_NATIVE
     } else if (kind == TASK_BSD) {
         base = (unsigned *)N_LOW(interval);
-        sp = (unsigned *)(N_TOP(interval) - 256u) - 16;
+        sp = (unsigned *)(N_TOP(interval) - N_START) - 16;
 #endif
     } else {
         *base = GUARD;

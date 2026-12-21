@@ -33,7 +33,7 @@
  * FreeBSD bin/cp/utils.c at b88a355f2f3d. The regular file copy loop
  * uses a stack buffer sized to the VFS transfer limit. This entry point
  * accepts one source and one explicit destination, without FTS, metadata
- * copying or link handling. The VFS only accepts canonical absolute paths.
+ * copying or link handling. Resolve aliases before truncating the target.
  */
 #include "bsd.h"
 
@@ -61,22 +61,47 @@ copy_fallback(int from_fd, int to_fd)
 }
 
 static int
+file_path(const char *path, char *abs)
+{
+	const char *leaf;
+	int rc;
+
+	if ((rc = m_absolute(path, abs)) < 0) {
+		errno = -rc;
+		warn("%s", path);
+		return (1);
+	}
+	/* Never let lexical normalization turn a directory operand into
+	 * a regular file that could be truncated. */
+	leaf = strrchr(path, '/');
+	leaf = leaf ? leaf + 1 : path;
+	if (!*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..")) {
+		warnx("%s: expected a file name", path);
+		return (1);
+	}
+	return (0);
+}
+
+static int
 copy_file(const char *from, const char *to)
 {
+	char src[PATH_MAX], dst[PATH_MAX];
 	ssize_t wcount;
 	int from_fd, rval, to_fd;
 
-	if ((from_fd = open(from, O_RDONLY)) < 0) {
+	if (file_path(from, src) || file_path(to, dst))
+		return (1);
+	if ((from_fd = open(src, O_RDONLY)) < 0) {
 		warn("%s", from);
 		return (1);
 	}
 	rval = 0;
-	if (strcmp(from, to) == 0) {
+	if (strcmp(src, dst) == 0) {
 		warnx("%s and %s are identical (not copied).", to, from);
 		rval = 1;
 		goto done;
 	}
-	to_fd = open(to, O_WRONLY | O_TRUNC | O_CREAT, 0666);
+	to_fd = open(dst, O_WRONLY | O_TRUNC | O_CREAT, 0666);
 	if (to_fd == -1) {
 		warn("%s", to);
 		rval = 1;

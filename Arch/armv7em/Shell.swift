@@ -72,7 +72,7 @@ private func execute(_ line: Span<UInt8>) {
         Console.write("ble [on|off|status|recv|send TEXT]\n")
         Console.write("imu on|off|status|read  mic on|off|status|read\n")
         #if WITH_NATIVE
-        Console.write("rescue --list  rescue CMD  /rescue/CMD  native stats  pipes | < > >>\n")
+        Console.write("sh  rescue --list  rescue CMD  /rescue/CMD  native stats  pipes | < > >>\n")
         #endif
         #if WITH_211BSD
         Console.write("bsd [program args]  bsd -c COMMAND  bsd list|stats\n")
