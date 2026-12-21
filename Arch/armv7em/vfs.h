@@ -17,3 +17,6 @@ int vfs_fetch(const char *path, unsigned char *dest, unsigned capacity);
 
 // Handle commands with absolute paths, preserving the bare flash commands.
 int vfs_command(const char *cmd, const char *args);
+
+struct m_file;
+void vfs_snapshot(struct m_file *out);

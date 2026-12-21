@@ -6,7 +6,10 @@
 #include "elfload.h"
 #include "upload.h"
 #include "vfs.h"
+#include "net.h"
+#include "peripherals.h"
 #ifdef XIAO
+#include "cdc.h"
 #include "s140.h"
 #endif
 
@@ -25,6 +28,8 @@ _Alignas(4) unsigned char image_buffer[UPLOAD_LIMIT];
 static unsigned *volatile request;
 static volatile unsigned cleanup, last_pid, last_reason;
 static volatile int last_result;
+extern const unsigned char httpd_begin[], httpd_end[];
+static unsigned httpd_pid; // Owned by the console task, like the TCP listener.
 
 static void sync(void) { __asm__ volatile("dsb\nisb" ::: "memory"); }
 
@@ -125,6 +130,21 @@ void user_svc(unsigned *f, unsigned returning) {
             return;
         }
         break;
+    case M_SYS_HTTP_RECV:
+    case M_SYS_HTTP_SEND:
+    case M_SYS_SNAPSHOT:
+        if (pid != httpd_pid) { f[0] = -M_EACCES; return; }
+        if ((f[0] == M_SYS_HTTP_RECV && f[3] != M_HTTP_HEADER) ||
+            (f[0] == M_SYS_HTTP_SEND && f[3] > M_HTTP_CHUNK) ||
+            (f[0] == M_SYS_SNAPSHOT && (f[3] != sizeof(struct m_snapshot) || (f[2] & 3)))) {
+            f[0] = -M_EINVAL;
+            return;
+        }
+        if (!user_bytes(f, f[2], f[3], f[0] != M_SYS_HTTP_SEND)) {
+            f[0] = -M_EFAULT;
+            return;
+        }
+        break;
     case M_SYS_CLOSE: break;
     default: f[0] = -M_ENOSYS; return;
     }
@@ -134,7 +154,34 @@ void user_svc(unsigned *f, unsigned returning) {
     task_suspend_user();
 }
 
+static void snapshot(struct m_snapshot *s) {
+    _Static_assert(TASK_SLOTS == M_TASK_COUNT, "snapshot task count");
+    s->ms = milliseconds();
+    unsigned mode = led_mode(-1);
+    s->led = mode & 2 ? 2 : mode;
+    s->adc = adc_sample(0);
+    s->rx = net_stats.rx;
+    s->tx = net_stats.tx;
+    for (unsigned i = 0; i < TASK_SLOTS; ++i) {
+        TaskInfo t = task_info(i);
+        s->tasks[i] = (struct m_task){ t.pid, t.kind, t.sleeping, t.runs, t.work };
+    }
+    for (unsigned i = 0; i < M_FILE_COUNT; ++i) s->files[i].path[0] = 0;
+    vfs_snapshot(s->files);
+}
+
 static int do_io(const unsigned *f) {
+    if (f[0] == M_SYS_SNAPSHOT) {
+        snapshot((struct m_snapshot *)f[2]);
+        return 0;
+    }
+    if (f[0] == M_SYS_HTTP_RECV) {
+        int token = net_receive((unsigned char *)f[2], f[3]);
+        return token ? token : -M_EAGAIN;
+    }
+    if (f[0] == M_SYS_HTTP_SEND)
+        return net_send(f[1] & ~M_HTTP_FINAL, (const unsigned char *)f[2], f[3],
+                        (f[1] & M_HTTP_FINAL) != 0);
     if (f[0] == M_SYS_OPEN) {
         const char *src = (const char *)f[1];
         char path[M_PATH_MAX + 1];
@@ -158,12 +205,19 @@ static int do_io(const unsigned *f) {
 // Serialized with shell I/O. USB, UART and flash are never used inside SVC.
 void user_service(void) {
     if (cleanup) {
+        if (httpd_pid) {
+            net_listen(0);
+            httpd_pid = 0;
+        }
         vfs_close_all();
         cleanup = 0;
     }
     unsigned *f = request;
     if (!f) return;
     int result = do_io(f);
+    // Keep the request pending while servicing Ethernet and console traffic.
+    if (result == -M_EAGAIN && (f[0] == M_SYS_HTTP_RECV || f[0] == M_SYS_HTTP_SEND))
+        return;
     unsigned key = app_lock();
     f[0] = (unsigned)result;
     request = 0;
@@ -203,7 +257,7 @@ static void report(void) {
     uart_write('\n');
 }
 
-static void run(const char *path, int background) {
+static void run(const char *path, int background, int web) {
     if (user_pid()) { put("run: user slot busy\n"); return; }
     if (upload_active()) { put("run: upload in progress\n"); return; }
 #ifdef XIAO
@@ -214,7 +268,9 @@ static void run(const char *path, int background) {
     }
 #endif
     user_service(); // reaping an earlier process closes all its descriptors
-    int size = vfs_fetch(path, image_buffer, sizeof image_buffer);
+    const unsigned char *image = web ? httpd_begin : image_buffer;
+    int size = web ? (int)((unsigned)httpd_end - (unsigned)httpd_begin)
+                   : vfs_fetch(path, image_buffer, sizeof image_buffer);
     if (size < 0) {
         if (size == -M_ENOENT) put("run: not found\n");
         else if (size == -M_ENODEV) put("run: flash not mounted\n");
@@ -222,7 +278,7 @@ static void run(const char *path, int background) {
         return;
     }
     unsigned entry;
-    if (elf_load(image_buffer, (unsigned)size, (unsigned char *)ELF_CODE_BASE,
+    if (elf_load(image, (unsigned)size, (unsigned char *)ELF_CODE_BASE,
                  (unsigned char *)ELF_DATA_BASE, &entry)) {
         put("run: invalid ARM executable\n");
         return;
@@ -231,6 +287,10 @@ static void run(const char *path, int background) {
     if (!protect()) { put("run: MPU unavailable\n"); return; }
     unsigned pid = task_spawn(TASK_USER, entry);
     if (!pid) { unprotect(); put("job table full\n"); return; }
+    if (web) {
+        httpd_pid = pid;
+        net_listen(1);
+    }
     if (background) {
         put("["); decimal(pid); put("] "); put(path); uart_write('\n');
         return;
@@ -244,7 +304,39 @@ static void run(const char *path, int background) {
     report();
 }
 
+static void web_command(const char *args) {
+    user_service();
+    if (same(args, "stop")) {
+        if (httpd_pid) {
+            task_kill(httpd_pid);
+            user_service();
+        }
+        put("web: stopped\n");
+        return;
+    }
+    if (same(args, "start")) {
+        if (!httpd_pid) run("httpd", 1, 1);
+        if (!httpd_pid) return;
+    } else if (*args && !same(args, "status")) {
+        put("usage: web start|status|stop\n");
+        return;
+    }
+    if (httpd_pid) {
+        put("web: running http://192.168.7.2/ pid ");
+        decimal(httpd_pid);
+    } else put("web: off");
+#ifdef XIAO
+    put(" ecm "); decimal(usb_network_state());
+#endif
+    put(" rx "); decimal(net_stats.rx); put(" tx "); decimal(net_stats.tx);
+    put(" dhcp "); decimal(net_stats.dhcp); put(" arp "); decimal(net_stats.arp);
+    put(" ping "); decimal(net_stats.ping); put(" syn "); decimal(net_stats.syn);
+    put(" requests "); decimal(net_stats.requests);
+    put(" retries "); decimal(net_stats.retries); uart_write('\n');
+}
+
 int process_command(const char *cmd, const char *args) {
+    if (same(cmd, "web")) { web_command(args); return 1; }
     if (same(cmd, "last")) {
         if (*args) put("usage: last\n");
         else report();
@@ -273,6 +365,6 @@ int process_command(const char *cmd, const char *args) {
     while (*name == ' ') ++name;
     if (used == start || (*name && !same(name, "&")) || (!explicit && *args && name != args)) {
         put("usage: run PATH [&]\n");
-    } else run(path, *name == '&');
+    } else run(path, *name == '&', 0);
     return 1;
 }

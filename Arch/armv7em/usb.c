@@ -1,7 +1,8 @@
-// nRF52840 USBD, full-speed CDC ACM. Only the foreground console touches
+// nRF52840 USBD, full-speed CDC ACM and ECM. Only the foreground console touches
 // USBD. Polling at each input byte and each TIMER1 wake keeps EasyDMA
 // serialized, with no USB operations from interrupt context.
 #include "cdc.h"
+#include "net.h"
 #include "platform.h"
 #include "s140.h"
 
@@ -27,6 +28,8 @@
 enum { SUSPEND = 1 << 8, RESUME = 1 << 9, AWAKE = 1 << 10, READY = 1 << 11 };
 
 static struct cdc_state cdc;
+static struct ecm_frame eth_rx, eth_tx;
+static int eth_busy, notify_busy;
 static enum { DETACHED, POWERING, CONNECTED } link_state;
 static int opened, announce, tx_busy;
 static uint8_t tx[512], rx[64];
@@ -35,7 +38,19 @@ static const uint8_t *control;
 static int remaining;
 static _Alignas(4) uint8_t packet[64];
 
+unsigned usb_network_state(void) {
+    if (link_state != CONNECTED) return 0;
+    return cdc.configured | (cdc.network << 1) | (cdc.filter_set << 2);
+}
+
+static void reset_ethernet(void) {
+    eth_rx.size = eth_tx.size = eth_tx.sent = 0;
+    eth_busy = 0;
+    net_reset();
+}
+
 static void disconnect(void) {
+    if (link_state == CONNECTED) reset_ethernet();
     if (link_state == CONNECTED && !LOWPOWER) USBPULLUP = 0;
     ENABLE = 0;
     link_state = DETACHED;
@@ -95,14 +110,31 @@ static void configure(void) {
     EPINEN = EPOUTEN = 1;
     EPDATASTATUS = EPDATASTATUS;
     tx_head = tx_tail = rx_pos = rx_count = 0;
-    opened = announce = tx_busy = 0;
+    opened = announce = tx_busy = notify_busy = 0;
+    reset_ethernet();
     if (cdc.configured) {
-        EPINEN = 7;
+        EPINEN = 7 | (1 << 4); // EP4 notifications are active even with data alt 0
         EPOUTEN = 3;
         unstall(0x01);
         unstall(0x81);
         unstall(0x82);
+        unstall(0x84);
         SIZE_OUT(1) = 0; // allow the first bulk OUT
+    }
+}
+
+// SET_INTERFACE on the Ethernet data interface must leave the console alone.
+static void ethernet_alt(void) {
+    EPINEN &= ~(1u << 3);
+    EPOUTEN &= ~(1u << 3);
+    EPDATASTATUS = (1 << 3) | (1 << 19);
+    reset_ethernet();
+    if (cdc.network) {
+        EPINEN |= 1 << 3;
+        EPOUTEN |= 1 << 3;
+        unstall(0x03);
+        unstall(0x83);
+        SIZE_OUT(3) = 0;
     }
 }
 
@@ -140,6 +172,7 @@ static void setup_request(void) {
     case CDC_CLEAR: unstall(setup[4]); break;
     case 0:
         if (setup[0] == 0 && setup[1] == 9) configure();
+        if (setup[0] == 1 && setup[1] == 11 && setup[4] == ECM_DATA) ethernet_alt();
         if (cdc.dtr != was_dtr) {
             opened = announce = cdc.dtr;
             tx_head = tx_tail = rx_count = rx_pos = 0;
@@ -169,6 +202,43 @@ static void control_ack(void) {
         remaining = 0;
     }
     EP0STATUS = 1;
+}
+
+// Each poll accepts at most one packet per direction. No endpoint waits for
+// host traffic, and only a short OUT (including a ZLP) completes a frame.
+static void ethernet_service(unsigned data) {
+    if (data & (1 << 4)) {
+        EPDATASTATUS = 1 << 4;
+        notify_busy = 0;
+    }
+    if (!notify_busy && !(cdc.halted & CDC_IN4) && cdc.notify) {
+        unsigned n = ecm_notify(&cdc, packet);
+        if (!dma(4, 1, n)) return;
+        notify_busy = 1;
+    }
+    if (!cdc.network) return;
+    if (data & (1 << 3)) {
+        EPDATASTATUS = 1 << 3;
+        eth_busy = 0;
+    }
+    if ((data & (1 << 19)) && !(cdc.halted & CDC_OUT3)) {
+        unsigned n = SIZE_OUT(3);
+        if (n > ECM_PACKET) { disconnect(); return; }
+        EPDATASTATUS = 1 << 19;
+        if (!n) SIZE_OUT(3) = 0; // rearm without starting an empty OUT DMA
+        else if (!dma(3, 0, n)) return;
+        unsigned size = ecm_receive(&eth_rx, packet, n);
+        if (size) net_input(eth_rx.data, size, milliseconds());
+    }
+    if (eth_busy || (cdc.halted & CDC_IN3)) return;
+    if (!eth_tx.size) {
+        unsigned n = net_output(eth_tx.data, ECM_FRAME, milliseconds());
+        if (n < 14 || n > ECM_FRAME || !ecm_accepts(&cdc, eth_tx.data)) return;
+        eth_tx.size = n;
+    }
+    unsigned n = ecm_transmit(&eth_tx, packet);
+    if (!dma(3, 1, n)) return;
+    eth_busy = 1;
 }
 
 void usb_service(void) {
@@ -238,6 +308,7 @@ void usb_service(void) {
         rx_count = n;
         if (n && !opened) opened = announce = 1; // terminals that omit DTR
     }
+    ethernet_service(data);
 }
 
 int usb_read(void) {

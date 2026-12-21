@@ -39,6 +39,7 @@ def test_serial(guest):
              b"fs status  fs format CONFIRM  ls  df  cat  write  append  rm\r\n"
              b"gpio mode|read|write  adc  i2c read|write|reg  spi xfer\r\n"
              b"ble [on|off|status|recv|send TEXT]\r\n"
+             b"web start|status|stop\r\n"
              b"ls /  cat PATH  write PATH TEXT  run PATH [&]  ./NAME [&]  last  upload\r\n")
     exchange(b"uname -a\n", b"uname -a\r\n" + NAME)
     exchange(b"  echo  hello  world \r", b"  echo  hello  world \r\nhello  world\r\n")

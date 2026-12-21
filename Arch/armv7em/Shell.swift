@@ -65,6 +65,7 @@ private func execute(_ line: Span<UInt8>) {
         Console.write("fs status  fs format CONFIRM  ls  df  cat  write  append  rm\n")
         Console.write("gpio mode|read|write  adc  i2c read|write|reg  spi xfer\n")
         Console.write("ble [on|off|status|recv|send TEXT]\n")
+        Console.write("web start|status|stop\n")
         Console.write("ls /  cat PATH  write PATH TEXT  run PATH [&]  ./NAME [&]  last  upload\n")
     } else if matches(command, "uptime") {
         decimal(milliseconds())

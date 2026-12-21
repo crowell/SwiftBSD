@@ -7,6 +7,8 @@ int device_command(const unsigned char *bytes, unsigned length);
 void shell_delay(unsigned ms);
 void upload_cancel(void);
 void usb_service(void);
+void lan_init(void);
+void lan_service(void);
 unsigned int milliseconds(void);
 void idle(void);
 void board_led(int on);

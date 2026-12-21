@@ -290,6 +290,11 @@ int vfs_read(unsigned fd, unsigned char *dest, unsigned count) {
 }
 
 static int set_led(const unsigned char *src, unsigned n) {
+    if (n == 5 && src[0] == 'b' && src[1] == 'l' && src[2] == 'i' &&
+        src[3] == 'n' && src[4] == 'k') {
+        led_mode(2);
+        return 5;
+    }
     if ((n != 1 && (n != 2 || src[1] != '\n')) || (src[0] != '0' && src[0] != '1'))
         return -M_EINVAL;
     led_mode(src[0] - '0');
@@ -445,4 +450,14 @@ int vfs_command(const char *cmd, const char *args) {
     default: print("vfs: invalid argument\n"); break;
     }
     return 1;
+}
+
+// Snapshot metadata only. The privileged caller has zeroed each output slot.
+void vfs_snapshot(struct m_file *out) {
+    _Static_assert(RAM_FILES == M_FILE_COUNT, "snapshot file count");
+    for (unsigned i = 0; i < RAM_FILES; ++i) {
+        if (!files[i].path[0]) continue;
+        out[i].size = files[i].size;
+        copy((char *)out[i].path, files[i].path);
+    }
 }

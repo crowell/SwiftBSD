@@ -36,6 +36,7 @@ requires rebuilding and uploading just the ELF.
 | [hello.swift](hello.swift) | Prints its PID, writes and reads `/tmp/hello.txt` and reads `/proc/uptime`. |
 | [ticker.swift](ticker.swift) | Updates `/tmp/ticks` about every 100 ms. Run it with `run /bin/ticker &` after uploading, then use `jobs` and `kill PID`. |
 | [probe.swift](probe.swift) | Checks syscall errors, descriptor handling, uptime, yielding and sleep. |
+| [httpd.swift](httpd.swift) | Serves the [device dashboard](../../Docs/SwiftBSD-M-web.md). Use `web start` for its built-in copy, which has access to the network calls. |
 | [fault.swift](fault.swift) | Deliberately stores to its own read-only segment to test process fault handling in QEMU. |
 
 ## API and executable layout

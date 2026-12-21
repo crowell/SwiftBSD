@@ -118,6 +118,8 @@ void shell_delay(unsigned ms) {
 #ifdef XIAO
         usb_service();
         ble_service();
+#else
+        lan_service();
 #endif
     } while (milliseconds() - start < ms);
 }
@@ -128,6 +130,8 @@ int board_read(void) {
     ble_service();
     int usb = usb_read();
     if (usb != -1) return usb;
+#else
+    lan_service();
 #endif
     unsigned key = app_lock();
     int byte = -1;

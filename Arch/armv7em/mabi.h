@@ -40,3 +40,22 @@
 #define M_EROFS 30
 #define M_ENAMETOOLONG 63
 #define M_ENOSYS 78
+
+// The built-in httpd gets one request at a time. The reply uses the
+// returned token, with M_HTTP_FINAL set on the last write.
+#define M_SYS_HTTP_RECV 10
+#define M_SYS_HTTP_SEND 11
+#define M_SYS_SNAPSHOT 12
+#define M_HTTP_FINAL 0x80000000u
+#define M_HTTP_HEADER 1536
+#define M_HTTP_CHUNK 1024
+#define M_TASK_COUNT 8
+#define M_FILE_COUNT 32
+struct m_task { unsigned pid, kind, sleeping, runs, work; };
+struct m_file { unsigned size; unsigned char path[M_PATH_MAX+1]; };
+struct m_snapshot {
+    unsigned ms, led, rx, tx;
+    int adc;
+    struct m_task tasks[M_TASK_COUNT];
+    struct m_file files[M_FILE_COUNT];
+};

@@ -139,7 +139,7 @@ you can replace a program over USB without rebuilding the kernel.
 | `/tmp/NAME` | Read or write a RAM file. Try `write /tmp/n hello` and `cat /tmp/n`. |
 | `/proc/uptime` | Read milliseconds since boot. |
 | `/proc/PID/status` | Read a snapshot of a live task's state and counters. |
-| `/dev/led/red` | Read or set the red LED with `0` or `1`. Use `led blink` to resume the heartbeat. |
+| `/dev/led/red` | Read or set the red LED with `0`, `1` or `blink`. Use `led blink` to resume the heartbeat. |
 | `/dev/null`, `/dev/zero` | Discard writes. Reads return EOF or zero-filled bytes, respectively. |
 | `/flash/NAME` | Access the [external volume](SwiftBSD-M-storage.md) if mounted. Programs have read access. |
 
@@ -176,6 +176,10 @@ The shell refuses to kill a system task. Reset clears all jobs.
 
 ## Use the board
 
+- [USB Ethernet and HTTP](SwiftBSD-M-web.md) share the USB-C cable with
+  the serial console. Run `web start` to serve the dashboard at
+  [http://192.168.7.2/](http://192.168.7.2/). Use `web status` to see
+  packet counters and `web stop` before running another user program.
 - [Flash storage](SwiftBSD-M-storage.md) provides a flat, 64-file volume.
   `fs id` probes the external chip. Expect `flash: JEDEC 856015` on a
   supported board. `fs status` checks the volume without writing. Formatting
@@ -233,7 +237,7 @@ launching a program.
   checks the SoftDevice metadata before calling S140. UART and TIMER1 use
   priority 6, PendSV uses 7 and application locks mask only those levels.
 - [USB](../Arch/armv7em/usb.c) uses the XIAO application identity
-  `2886:8044`, a CDC-ACM function and serialized EasyDMA transfers. The
+  `2886:8044`, CDC-ACM and CDC-ECM functions and serialized EasyDMA transfers. The
   implementation handles nRF52840 anomalies 171, 187 and 199. Opening the
   port with DTR or sending the first data packet presents a fresh prompt.
 

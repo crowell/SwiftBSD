@@ -65,7 +65,9 @@ an optional Bluetooth LE Nordic UART service. Run `make swiftbsd-m-demo`
 to try `./hello` and `./ticker &` in QEMU. The shell loads independent
 [Embedded Swift executables](Userland/SwiftBSD-M/README.md) into protected
 RAM at runtime. Programs access files, devices and task information through
-system calls. See the [USB-C setup, commands and board tests](Docs/SwiftBSD-M.md).
+system calls. Run `make swiftbsd-m-web` and type `web start` to try the
+[on-device Swift web server](Docs/SwiftBSD-M-web.md). See the
+[USB-C setup, commands and board tests](Docs/SwiftBSD-M.md).
 
 ## Kernel development
 

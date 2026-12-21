@@ -15,6 +15,10 @@ func main() -> Int32 {
     guard OS.open("/proc/uptime", .write) == -M_EROFS else { return 9 }
     guard OS.open("/flash/probe", .write) == -M_EROFS else { return 10 }
     guard m_call(UInt32(M_SYS_WRITE), 1, UInt32.max, 8) == -M_EFAULT else { return 11 }
+    // Uploaded programs do not inherit the bundled server's capabilities.
+    guard m_call(UInt32(M_SYS_HTTP_RECV), 0, 0, 0) == -M_EACCES else { return 14 }
+    guard m_call(UInt32(M_SYS_HTTP_SEND), 0, 0, 0) == -M_EACCES else { return 15 }
+    guard m_call(UInt32(M_SYS_SNAPSHOT), 0, 0, 0) == -M_EACCES else { return 16 }
     // Deliberately leave all five handles open to exercise exit cleanup.
     for expected: Int32 in 3...7 {
         if OS.open("/dev/null") != expected { return 12 }

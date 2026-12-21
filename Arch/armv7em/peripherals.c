@@ -181,7 +181,8 @@ static const char *spi_transfer(unsigned cs, unsigned count) {
     return i == count ? 0 : "spi timeout";
 }
 
-static void adc_read(unsigned pin) {
+int adc_sample(unsigned pin) {
+    if (pin > 5 || modes[pin] == OUTPUT) return -1;
     static const uint8_t positive[] = { 1, 2, 5, 6, 3, 4 }; // AIN0..7 encoded 1..8
     ADC(0x500) = 0;
     ADC(0x308) = ~0u;
@@ -211,8 +212,14 @@ static void adc_read(unsigned pin) {
     ADC(0x500) = 0;
     __asm__ volatile("dmb" ::: "memory");
     configure(pin, modes[pin]);
-    if (!done) { line("adc error"); return; }
-    unsigned value = conversion < 0 ? 0 : (unsigned)conversion;
+    if (!done) return -1;
+    return conversion < 0 ? 0 : conversion > 4095 ? 4095 : conversion;
+}
+
+static void adc_read(unsigned pin) {
+    int sample = adc_sample(pin);
+    if (sample < 0) { line("adc error"); return; }
+    unsigned value = (unsigned)sample;
     unsigned divisor = 1000;
     while (divisor > 1 && value < divisor) divisor /= 10;
     for (; divisor; divisor /= 10) uart_write('0' + (value / divisor) % 10);
@@ -220,6 +227,7 @@ static void adc_read(unsigned pin) {
 }
 #else
 // MPS2 tests exercise GPIO state and argument validation only.
+int adc_sample(unsigned pin) { (void)pin; return -1; }
 static uint8_t latch[PIN_COUNT], tx[MAX_BYTES];
 static void configure(unsigned pin, unsigned mode) { (void)pin; (void)mode; }
 static void drive(unsigned pin, unsigned high) { latch[pin] = high; }

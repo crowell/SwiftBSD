@@ -5,6 +5,7 @@
 #define LEDS (*(volatile unsigned *)0x40028000u)
 
 void board_init(void) {
+    lan_init();
     UART(0x10) = 217; // 25 MHz / 115200
     UART(0x08) = 11;   // TX, RX, RX interrupt
     *(volatile unsigned *)0xe000e100u = 1; // NVIC ISER0
