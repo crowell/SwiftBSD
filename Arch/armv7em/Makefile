@@ -12,20 +12,27 @@ M_CLANG := $(M_TARGET) -mcpu=cortex-m4 -mthumb -mfloat-abi=soft -Oz -ffreestandi
     -ffunction-sections -fdata-sections -Wall -Wextra -Werror
 M_QFLAGS := -machine mps2-an386 -cpu cortex-m4 -display none
 
-.PHONY: swiftbsd-m swiftbsd-m-qemu check-swiftbsd-m
+.PHONY: swiftbsd-m swiftbsd-m-qemu swiftbsd-m-demo check-swiftbsd-m
 swiftbsd-m: $(M_BUILD)/swiftbsd-m.uf2
 swiftbsd-m-qemu: $(M_BUILD)/mps2.elf
 	$(QEMU_M) $(M_QFLAGS) -serial mon:stdio -kernel $<
-check-swiftbsd-m: $(M_BUILD)/mps2.elf $(addprefix $(M_BUILD)/test-,cdc flashfs peripherals ble) check-s140
+swiftbsd-m-demo: $(M_BUILD)/mps2.elf swiftbsd-m-userspace
+	python3 -B Tests/user_m.py --dir $(M_USER_BUILD) --demo $(QEMU_M) $(M_QFLAGS) -monitor none -serial stdio -kernel $<
+check-swiftbsd-m: $(M_BUILD)/mps2.elf $(addprefix $(M_BUILD)/test-,cdc flashfs peripherals ble elfload upload vfs) check-s140 swiftbsd-m-userspace
 	python3 Tests/boot_m.py $(QEMU_M) $(M_QFLAGS) -monitor none -serial stdio -kernel $<
 	$(M_BUILD)/test-cdc
 	$(M_BUILD)/test-flashfs
 	$(M_BUILD)/test-peripherals
 	$(M_BUILD)/test-ble
+	$(M_BUILD)/test-elfload $(M_USER_ELFS)
+	$(M_BUILD)/test-vfs
+	$(M_BUILD)/test-upload
+	python3 -B Tests/user_m.py --dir $(M_USER_BUILD) --qemu $(QEMU_M) $(M_QFLAGS) -monitor none -serial stdio -kernel $<
 	python3 -B Tests/test_uf2.py
 	$(MAKE) swiftbsd-m
 
 include Tests/s140.mk
+include $(M_DIR)/user.mk
 
 $(M_BUILD)/test-ble: CPPFLAGS += -DXIAO
 $(M_BUILD)/test-%: Tests/%.c $(M_DIR)/%.c $(wildcard $(M_DIR)/*.h) | $(M_BUILD)
@@ -34,7 +41,7 @@ $(M_BUILD)/test-%: Tests/%.c $(M_DIR)/%.c $(wildcard $(M_DIR)/*.h) | $(M_BUILD)
 $(M_BUILD):
 	mkdir -p $@
 
-M_COMMON := start.c tasks.c switch.S devices.c flash.c flashfs.c peripherals.c ble.c
+M_COMMON := start.c tasks.c switch.S process.c elfload.c upload.c vfs.c devices.c flash.c flashfs.c peripherals.c ble.c
 M_HW := xiao.c usb.c cdc.c s140.c
 M_SIM := mps2.c
 M_HEADERS := $(wildcard $(M_DIR)/*.h)

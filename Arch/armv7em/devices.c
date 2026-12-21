@@ -1,5 +1,8 @@
 #include "platform.h"
 #include "ble.h"
+#include "vfs.h"
+#include "process.h"
+#include "upload.h"
 #include "flashfs.h"
 #include "peripherals.h"
 
@@ -12,5 +15,7 @@ int device_command(const unsigned char *bytes, unsigned length) {
     char *args = line;
     while (*args && *args != ' ') ++args;
     while (*args == ' ') *args++ = 0;
-    return fs_command(line, args) || peripheral_command(line, args) || ble_command(line, args);
+    return upload_command(line, args) || process_command(line, args) ||
+           vfs_command(line, args) || fs_command(line, args) ||
+           peripheral_command(line, args) || ble_command(line, args);
 }

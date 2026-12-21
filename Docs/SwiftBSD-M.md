@@ -3,9 +3,11 @@
 SwiftBSD-M boots a small Embedded Swift shell over USB-C. The firmware
 also mirrors output to the physical UART. PendSV switches between
 independent stacks on a 1 ms tick. Up to five background jobs run alongside
-the shell, red LED heartbeat and idle task. Tasks are built-in functions
-in one privileged address space. This target has no process isolation,
-FreeBSD program loader or POSIX shell.
+the shell, red LED heartbeat and idle task. One job slot can run a
+separately compiled Embedded Swift program in unprivileged mode.
+The shell loads an ARM ELF file at runtime from RAM or external flash.
+Built-in jobs still run in privileged mode. The microcontroller has
+its own syscall ABI and shell syntax.
 
 ## Test in QEMU first
 
@@ -17,17 +19,25 @@ On macOS with Command Line Tools, run from the SwiftBSD root.
 brew install qemu                     # if qemu-system-arm is missing
 sh Tools/bootstrap-swift-macos.sh     # if .tools/swift is missing
 make check-swiftbsd-m
-make swiftbsd-m-qemu
+make swiftbsd-m-demo
 ```
+
+The demo uploads three programs over QEMU's serial channel. Enter
+`ls /bin`, `./hello`, `cat /tmp/hello.txt` and `./probe`. Exit the demo
+with **Ctrl-]**. For an empty guest, run `make swiftbsd-m-qemu` and
+exit with **Ctrl-A**, then **X**.
 
 The check boots QEMU's MPS2-AN386 Cortex-M4, starts two jobs that never
 yield, measures progress under contention, fills the task table and tests
 job termination. It also checks line editing, overflow recovery, GPIO,
 flash persistence through a guest reset and S140 calls against a mock
 supervisor. Host tests cover USB setup, NOR power loss, peripheral commands,
-BLE queues and UF2 packaging. The final step builds the XIAO firmware.
-Exit an interactive QEMU session with **Ctrl-A**, then **X**. Nordic USB,
-BLE radio, physical flash and electrical signals need separate board tests.
+BLE queues, ELF validation, uploads, the VFS and UF2 packaging.
+[The userspace test](../Tests/user_m.py) uploads programs, verifies
+file I/O and syscall errors, kills a job, checks recovery from an MPU
+fault and runs an ELF from simulated flash after a guest reset.
+The final step builds the XIAO firmware. Nordic USB, BLE radio, physical
+flash and electrical signals need separate board tests.
 
 ## Install with a USB-C data cable
 
@@ -85,9 +95,61 @@ If there is no port, check for a data-capable cable, try a direct USB port
 and look for the red heartbeat. Double-tap reset to re-enter the UF2
 bootloader and restore a known-good application.
 
+## Run a Swift executable
+
+With the new firmware installed, close the terminal and leave BLE off.
+Use your own USB port in place of `/dev/cu.usbmodem101`.
+
+```sh
+make swiftbsd-m-userspace
+python3 -B Tests/user_m.py --port /dev/cu.usbmodem101
+screen /dev/cu.usbmodem101 115200
+```
+
+The test uploads `hello`, `probe` and `ticker` into `/bin`, then runs
+them. It replaces those RAM files, `/tmp/hello.txt` and `/tmp/ticks`.
+It leaves external flash untouched. Try these commands in the shell
+on the board or in the QEMU demo.
+
+```text
+ls /
+ls /bin
+./hello
+cat /tmp/hello.txt
+./ticker &
+ps
+cat /tmp/ticks
+```
+
+Read the counter again to see it advance. Use the PID printed by the
+shell in `cat /proc/PID/status`, then `kill PID` and `last`. For a
+foreground job, press **Ctrl-C** to stop it. `run hello`, `./hello`
+and `/bin/hello` all select the same file. The shell accepts an optional
+`&` after a program name. It does not pass arguments to the program.
+
+See [Write a SwiftBSD-M program](../Userland/SwiftBSD-M/README.md) for
+a standalone build and upload example. Once the loader is installed,
+you can replace a program over USB without rebuilding the kernel.
+
+## Files and devices
+
+| Path | Behavior |
+| --- | --- |
+| `/bin/NAME` | Upload a binary into RAM. Programs have read access. |
+| `/tmp/NAME` | Read or write a RAM file. Try `write /tmp/n hello` and `cat /tmp/n`. |
+| `/proc/uptime` | Read milliseconds since boot. |
+| `/proc/PID/status` | Read a snapshot of a live task's state and counters. |
+| `/dev/led/red` | Read or set the red LED with `0` or `1`. Use `led blink` to resume the heartbeat. |
+| `/dev/null`, `/dev/zero` | Discard writes. Reads return EOF or zero-filled bytes, respectively. |
+| `/flash/NAME` | Access the [external volume](SwiftBSD-M-storage.md) if mounted. Programs have read access. |
+
+`/tmp` and `/bin` share 32 KiB and 32 directory entries. Reset clears
+both. The directories are flat. Use `ls /` to list the root. Bare `ls`
+and filenames such as `cat note` still use the external volume.
+
 ## Run background jobs
 
-Start with an empty job table. The first user job after reset has PID 3.
+Start with an empty job table. The first job after reset has PID 3.
 Use the PID printed by the shell if you have already run other jobs.
 
 ```text
@@ -104,7 +166,8 @@ swiftbsd-m# jobs
 
 `ps` includes the three system tasks. `jobs` lists only background jobs.
 RUNS counts dispatches. WORK counts loop iterations, counter updates or
-LED changes. `spin` consumes otherwise idle CPU time, `blink` toggles the
+LED changes. For a loaded program, NAME is `user` and WORK counts
+system calls. `spin` consumes otherwise idle CPU time, `blink` toggles the
 blue LED every 250 ms in this example, and `count` increments a counter.
 The red heartbeat is independent. `sleep` exits after the interval. Without
 `&`, `sleep` delays the prompt while servicing USB and BLE. Durations are
@@ -135,7 +198,9 @@ For a manual BLE test, subscribe to notifications on NUS TX and write
 and 3 for TX. Check `ble status`, read `ble recv` and send `ble send pong`.
 Each packet holds up to 20 bytes. RX queues eight messages and counts
 excess drops. Disconnect clears the queue and resumes advertising.
-Use `ble off` to stop it.
+Use `ble off` to stop it. S140 intercepts supervisor calls while enabled,
+so stop any loaded program before `ble on` and run `ble off` before
+launching a program.
 
 ## Port details
 
@@ -146,12 +211,19 @@ Use `ble off` to stop it.
 - [Tasks.swift](../Arch/armv7em/Tasks.swift) uses SwiftBSD's
   [ReadyQueues](../Kernel/ReadyQueues.swift) to prioritize the heartbeat
   and console, then rotate runnable jobs. [PendSV](../Arch/armv7em/switch.S)
-  saves R4–R11 on the outgoing PSP and returns through the incoming stack.
-  The port uses soft-float with basic exception frames. There is a 24 KiB
-  console stack, seven 3 KiB stacks, a stack guard per task, and at least
-  16 KiB available for MSP. The [shell](../Arch/armv7em/Shell.swift) uses
+  stages R4–R11 on MSP, validates the outgoing stack and restores the
+  incoming PSP and privilege level. The port uses soft-float with basic
+  exception frames, a 24 KiB console stack, seven 3 KiB kernel task stacks
+  and a 32 KiB MSP region. The [shell](../Arch/armv7em/Shell.swift) uses
   [Console](../Kernel/Console.swift) under strict memory safety and
   `-no-allocations`.
+- The [loader](../Arch/armv7em/elfload.c) checks two fixed-address load
+  segments before replacing the previous image. The [process code](../Arch/armv7em/process.c)
+  configures the MPU for 32 KiB of read-only executable code at `0x20020000`,
+  16 KiB of writable, non-executable data at `0x20028000` and a 14 KiB
+  non-executable stack above a 2 KiB guard at `0x2002c000`. A user fault
+  terminates the task and records the fault status for `last`. Run only
+  trusted programs. The VFS and devices are shared and uploads are unsigned.
 - The [linker script](../Arch/armv7em/kernel.ld) reserves the low 32 KiB of
   SRAM, including bootloader scratch space. The initial stack pointer is
   `0x20040000`. The [UF2 packer](../Tools/uf2.py) targets family `0xADA52840`

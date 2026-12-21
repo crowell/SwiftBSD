@@ -65,6 +65,7 @@ private func execute(_ line: Span<UInt8>) {
         Console.write("fs status  fs format CONFIRM  ls  df  cat  write  append  rm\n")
         Console.write("gpio mode|read|write  adc  i2c read|write|reg  spi xfer\n")
         Console.write("ble [on|off|status|recv|send TEXT]\n")
+        Console.write("ls /  cat PATH  write PATH TEXT  run PATH [&]  ./NAME [&]  last  upload\n")
     } else if matches(command, "uptime") {
         decimal(milliseconds())
         Console.write(" ms\n")
@@ -88,15 +89,18 @@ private struct Shell {
         if skipLF { return }
         switch input {
         case 3, 21: // Ctrl-C or Ctrl-U
+            upload_cancel()
             Console.write(input == 3 ? "^C\n" : "^U\n")
         case 10, 13:
             uart_write(10)
             if discard {
+                upload_cancel()
                 Console.write("input overflow, line discarded\n")
             } else {
                 execute(line.span.extracting(0..<count))
             }
         case -3: // A USB terminal opened. Start with an empty line.
+            upload_cancel()
             systemName()
             Console.write("Type help for commands.\n")
         case -2:

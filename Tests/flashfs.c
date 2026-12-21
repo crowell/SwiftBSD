@@ -4,6 +4,7 @@
 #include <string.h>
 #include "flash.h"
 #include "flashfs.h"
+#include "mabi.h"
 
 static unsigned char chip[FLASH_BYTES], saved[FLASH_BYTES];
 static char output[16384];
@@ -74,6 +75,79 @@ static void power_loss(const char *cmd, const char *args, const char *expected) 
     memcpy(chip, saved, sizeof chip);
 }
 
+static void binary_files(void) {
+    // Include embedded NULs, non-ASCII bytes and a partial second sector.
+    uint8_t image[FLASH_SECTOR + 31], out[sizeof image];
+    for (unsigned i = 0; i < sizeof image; ++i) image[i] = (uint8_t)i;
+    image[0] = 0x7f;
+    image[1] = 'E';
+    image[2] = 'L';
+    image[3] = 'F';
+    image[4] = 0;
+
+    expect("fs", "format CONFIRM", "fs: formatted\n");
+    changes = 0;
+    assert(fs_size("hello") == -M_ENOENT);
+    assert(fs_size("..") == -M_EINVAL);
+    assert(fs_size("a/b") == -M_EINVAL);
+    assert(fs_size("123456789012345678901234") == -M_ENAMETOOLONG);
+    assert(fs_read("hello", 0, NULL, 1) == -M_EFAULT);
+    assert(fs_write("hello", NULL, 1, 0) == -M_EFAULT);
+    assert(fs_write("hello", image, UINT32_MAX, 0) == -M_EFBIG);
+    assert(fs_remove("missing") == -M_ENOENT);
+    assert(!changes);
+    assert(fs_write("hello", image, sizeof image, 0) == sizeof image);
+    assert(fs_size("hello") == sizeof image);
+    assert(fs_read("hello", 0, out, sizeof out) == sizeof image);
+    assert(!memcmp(out, image, sizeof out));
+    assert(fs_read("hello", FLASH_SECTOR - 2, out, 6) == 6);
+    assert(!memcmp(out, image + FLASH_SECTOR - 2, 6));
+    assert(fs_read("hello", FLASH_SECTOR + 30, out, UINT32_MAX) == 1);
+    assert(out[0] == image[FLASH_SECTOR + 30]);
+    assert(fs_read("hello", UINT32_MAX, out, 1) == 0);
+    assert(fs_read("hello", sizeof image, out, 1) == 0);
+    assert(fs_read("hello", 0, NULL, 0) == 0);
+    // Detect corruption outside a requested prefix as well as a full read.
+    chip[3 * FLASH_SECTOR] ^= 1;
+    assert(fs_read("hello", 0, out, 4) == -M_EIO);
+    assert(fs_read("hello", 0, out, sizeof out) == -M_EIO);
+    chip[3 * FLASH_SECTOR] ^= 1;
+    read_error = 1;
+    assert(fs_read("hello", 0, out, 1) == -M_EIO);
+    read_error = 0;
+    length = 0;
+    assert(!fs_list() && !strcmp(output, "hello 4127\n"));
+    assert(!fs_remove("hello"));
+    assert(fs_size("hello") == -M_ENOENT);
+    assert(fs_write("hello", NULL, 0, 1) == 0);
+    assert(fs_size("hello") == 0);
+
+    // Interrupt each erase/program of an overwrite or a cross-sector append.
+    // Remount after every simulated power loss to verify the old image.
+    const unsigned prefix = FLASH_SECTOR - 3;
+    assert(fs_write("hello", image, prefix, 0) == (int)prefix);
+    memcpy(saved, chip, sizeof chip);
+    for (int append = 0; append <= 1; ++append) {
+        unsigned skip = append ? prefix : 0;
+        unsigned size = sizeof image - skip;
+        memcpy(chip, saved, sizeof chip);
+        changes = 0;
+        assert(fs_write("hello", image + skip, size, append) == (int)size);
+        assert(fs_read("hello", 0, out, sizeof out) == sizeof image);
+        assert(!memcmp(out, image, sizeof out));
+        unsigned count = changes;
+        assert(count > 2);
+        for (interrupt_at = 1; interrupt_at <= count; ++interrupt_at) {
+            memcpy(chip, saved, sizeof chip);
+            changes = 0;
+            assert(fs_write("hello", image + skip, size, append) == -M_EIO);
+            assert(fs_read("hello", 0, out, sizeof out) == (int)prefix);
+            assert(!memcmp(out, image, prefix));
+        }
+        interrupt_at = 0;
+    }
+}
+
 int main(void) {
     memset(chip, 0xa5, sizeof chip);
     assert(!fs_command("uname", ""));
@@ -81,7 +155,10 @@ int main(void) {
     expect("fs", "status", "fs: unformatted or corrupt (fs format CONFIRM)\n");
     expect("write", "note hello", "fs: unformatted or corrupt (fs format CONFIRM)\n");
     assert(strstr(run("fs", "format"), "usage:"));
+    assert(fs_write("hello", (const uint8_t *)"ok", 2, 0) == -M_ENODEV);
+    assert(fs_list() == -M_ENODEV);
     assert(!changes);
+    binary_files();
     expect("fs", "format CONFIRM", "fs: formatted\n");
     expect("fs", "status", "fs: mounted\n");
     expect("df", "", "0 bytes, 510/510 sectors free, 0/64 files\n");
@@ -122,6 +199,7 @@ int main(void) {
         assert(strstr(run("write", args), "4 bytes"));
     }
     expect("write", "extra test", "fs: directory full\n");
+    assert(fs_write("extra", NULL, 0, 0) == -M_ENOSPC);
     expect("fs", "format CONFIRM", "fs: formatted\n");
     expect("ls", "", "(empty)\n");
     expect("write", "test hello", "test: 5 bytes\n");
@@ -138,10 +216,11 @@ int main(void) {
         assert(strstr(run("append", args), " bytes"));
     expect("df", "", "2084868 bytes, 0/510 sectors free, 2/64 files\n");
     expect("write", "keep replacement", "fs: no free sectors\n");
+    assert(fs_write("keep", (const uint8_t *)"replacement", 11, 0) == -M_ENOSPC);
     expect("append", "a end", "fs: no free sectors\n");
     expect("cat", "keep", "data\n");
     expect("rm", "a", "removed\n");
     expect("append", "keep !", "keep: 5 bytes\n");
     expect("cat", "keep", "data!\n");
-    puts("SwiftBSD-M NOR formatting, remount, updates, power loss, boundaries and corruption passed");
+    puts("SwiftBSD-M NOR formatting, binary I/O, remount, power loss, boundaries and corruption passed");
 }

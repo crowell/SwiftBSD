@@ -61,8 +61,11 @@ USB control requests and build a Seeed XIAO nRF52840 UF2. Use
 `make swiftbsd-m-qemu` for an interactive session. This microcontroller
 target shares the ready queue and console with SwiftBSD. It supports
 preemptive background jobs, external flash files, GPIO, ADC, I²C, SPI and
-an optional Bluetooth LE Nordic UART service. See the
-[USB-C setup, commands and board tests](Docs/SwiftBSD-M.md).
+an optional Bluetooth LE Nordic UART service. Run `make swiftbsd-m-demo`
+to try `./hello` and `./ticker &` in QEMU. The shell loads independent
+[Embedded Swift executables](Userland/SwiftBSD-M/README.md) into protected
+RAM at runtime. Programs access files, devices and task information through
+system calls. See the [USB-C setup, commands and board tests](Docs/SwiftBSD-M.md).
 
 ## Kernel development
 

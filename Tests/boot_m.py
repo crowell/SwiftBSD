@@ -38,7 +38,8 @@ def test_serial(guest):
              b"ps  jobs  kill PID  spin &  count MS &  blink MS &  sleep MS [&]\r\n"
              b"fs status  fs format CONFIRM  ls  df  cat  write  append  rm\r\n"
              b"gpio mode|read|write  adc  i2c read|write|reg  spi xfer\r\n"
-             b"ble [on|off|status|recv|send TEXT]\r\n")
+             b"ble [on|off|status|recv|send TEXT]\r\n"
+             b"ls /  cat PATH  write PATH TEXT  run PATH [&]  ./NAME [&]  last  upload\r\n")
     exchange(b"uname -a\n", b"uname -a\r\n" + NAME)
     exchange(b"  echo  hello  world \r", b"  echo  hello  world \r\nhello  world\r\n")
     exchange(b"echo ax\x7fb\x08c\r", b"echo ax\b \bb\b \bc\r\nac\r\n")

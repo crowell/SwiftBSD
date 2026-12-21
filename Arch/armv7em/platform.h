@@ -5,6 +5,7 @@ void uart_write(unsigned char byte);
 int board_read(void);
 int device_command(const unsigned char *bytes, unsigned length);
 void shell_delay(unsigned ms);
+void upload_cancel(void);
 void usb_service(void);
 unsigned int milliseconds(void);
 void idle(void);
@@ -26,7 +27,7 @@ void usb_flush(void);
 
 // The thread stacks and hardware register frames stay in the architecture layer.
 enum { TASK_SLOTS = 8, TASK_IDLE, TASK_SHELL, TASK_HEARTBEAT, TASK_SPIN,
-       TASK_COUNT, TASK_SLEEP, TASK_BLINK };
+       TASK_COUNT, TASK_SLEEP, TASK_BLINK, TASK_USER };
 typedef struct {
     unsigned pid, kind, sleeping, runs, work;
 } TaskInfo;

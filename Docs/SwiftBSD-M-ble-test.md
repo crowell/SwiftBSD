@@ -5,6 +5,10 @@ CoreBluetooth framework and a XIAO already running [SwiftBSD-M](SwiftBSD-M.md)
 with the factory S140 7.3.0 SoftDevice. No extra hardware or packages
 are needed. QEMU uses a simulated SoftDevice for driver tests. The radio test requires a board.
 
+Stop any loaded userspace job before the test. S140 and the application
+syscall handler share the supervisor call mechanism. Once the test leaves
+BLE off, user programs can run again.
+
 From the repo root on a Mac, run `make swiftbsd-m-ble-test`. This only
 builds the test executable. Running it requires Bluetooth access. If macOS
 asks, allow the terminal or test program to use Bluetooth.

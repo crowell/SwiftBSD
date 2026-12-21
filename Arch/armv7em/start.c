@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "ble.h"
+#include "process.h"
 
 #define REG(addr) (*(volatile unsigned *)(addr))
 #define SYST_CSR REG(0xe000e010u)
@@ -53,7 +54,8 @@ void reboot(void) {
 
 __attribute__((used, section(".vectors")))
 static const void *const vectors[64] = {
-    [0] = &stack_top, [1] = reset, [2 ... 13] = power_off, [14] = task_switch,
+    [0] = &stack_top, [1] = reset, [2] = power_off, [3 ... 6] = fault_entry,
+    [7 ... 10] = power_off, [11] = svc_entry, [12 ... 13] = power_off, [14] = task_switch,
 #ifdef XIAO
     [16 + 9] = board_timer_irq, // TIMER1
 #else
@@ -70,6 +72,9 @@ void start(void) {
     }
     SCB_ICSR = (1u << 25) | (1u << 27); // clear SysTick and PendSV
     SCB_VTOR = (unsigned)vectors;
+    REG(0xe000ed88u) &= ~(15u << 20); // CP10/11 off, basic frames only
+    REG(0xe000ed24u) |= 7u << 16; // MemManage, BusFault, UsageFault
+    *(volatile unsigned char *)0xe000ed1fu = 4 << 5; // SVC
     __asm__ volatile("dsb\nisb" ::: "memory");
     unsigned *src = &data_load;
     for (unsigned *dst = &data_start; dst < &data_end;) *dst++ = *src++;
@@ -109,6 +114,7 @@ void shell_delay(unsigned ms) {
     unsigned start = milliseconds();
     do {
         task_sleep(1);
+        user_service();
 #ifdef XIAO
         usb_service();
         ble_service();
@@ -117,6 +123,7 @@ void shell_delay(unsigned ms) {
 }
 
 int board_read(void) {
+    user_service();
 #ifdef XIAO
     ble_service();
     int usb = usb_read();

@@ -55,6 +55,25 @@ text literally, without adding newlines or separators. Use repeated
 `append` commands for text longer than one input line. Output replaces
 non-printable bytes with `?`.
 
+## Persistent executables
+
+`/flash/NAME` and the bare name `NAME` refer to the same stored file.
+On an already mounted volume, close the terminal and run the following
+from the repository root with the actual port. This replaces the file
+`hello` on external flash. For a volatile copy, use `/bin/hello` instead.
+
+```sh
+make swiftbsd-m-userspace
+python3 Tools/xiao_upload.py /dev/cu.usbmodem101 .build/swiftbsd-m/user/hello.elf /flash/hello
+```
+
+Reopen the terminal, check `ls /flash` and enter `run /flash/hello`.
+The uploader verifies the length and CRC before committing the file.
+The loader checks the stored file checksum and ELF layout on launch.
+It never starts an uploaded program automatically. The upload limit is
+24 KiB per file. A program can read files under `/flash`. Only the shell
+can modify that volume.
+
 ## Layout and failure handling
 
 [The filesystem](../Arch/armv7em/flashfs.c) uses two 4 KiB directory
